@@ -634,6 +634,7 @@ pub fn solve_integrals(
 enum VacuumTerminal {
     MixedBubbles(Vec<Vec<crate::mixed_bubbles::RadialTerm>>),
     DressedSunset(crate::massless_dressed_sunset::Plan),
+    KiteSunset(crate::massless_kite_sunset::Plan),
 }
 
 fn vacuum_terminal_plan(
@@ -652,6 +653,9 @@ fn vacuum_terminal_plan(
         }
         if let Some(sunset) = crate::massless_dressed_sunset::plan(family, targets)? {
             return Ok(Some(VacuumTerminal::DressedSunset(sunset)));
+        }
+        if let Some(kite) = crate::massless_kite_sunset::plan(family, targets)? {
+            return Ok(Some(VacuumTerminal::KiteSunset(kite)));
         }
         Ok(None)
     } else {
@@ -686,6 +690,10 @@ fn evaluate_sampled_targets(
             VacuumTerminal::DressedSunset(sunset) => (
                 sunset.evaluate(epsilon, precision)?,
                 "evaluated massless bubble insertions on an equal-mass vacuum sunset",
+            ),
+            VacuumTerminal::KiteSunset(kite) => (
+                kite.evaluate(epsilon, precision)?,
+                "evaluated a massless two-loop propagator against an equal-mass bubble",
             ),
         };
         if let Some(values) = values {

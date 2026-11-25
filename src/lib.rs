@@ -63,6 +63,8 @@ mod massless_banana;
 #[cfg(feature = "automatic")]
 mod massless_dressed_sunset;
 #[cfg(feature = "automatic")]
+mod massless_kite_sunset;
+#[cfg(feature = "automatic")]
 mod mixed_bubble_series;
 #[cfg(feature = "automatic")]
 mod mixed_bubbles;
