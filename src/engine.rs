@@ -635,6 +635,7 @@ enum VacuumTerminal {
     MixedBubbles(Vec<Vec<crate::mixed_bubbles::RadialTerm>>),
     DressedSunset(crate::massless_dressed_sunset::Plan),
     KiteSunset(crate::massless_kite_sunset::Plan),
+    EqualMassBubbles(crate::equal_mass_bubble_terms::Plan),
 }
 
 fn vacuum_terminal_plan(
@@ -657,7 +658,8 @@ fn vacuum_terminal_plan(
         if let Some(kite) = crate::massless_kite_sunset::plan(family, targets)? {
             return Ok(Some(VacuumTerminal::KiteSunset(kite)));
         }
-        Ok(None)
+        Ok(crate::equal_mass_bubble_terms::plan(family, targets)?
+            .map(VacuumTerminal::EqualMassBubbles))
     } else {
         Ok(None)
     }
@@ -694,6 +696,16 @@ fn evaluate_sampled_targets(
             VacuumTerminal::KiteSunset(kite) => (
                 kite.evaluate(epsilon, precision)?,
                 "evaluated a massless two-loop propagator against an equal-mass bubble",
+            ),
+            VacuumTerminal::EqualMassBubbles(bubbles) => (
+                crate::mixed_bubble_series::evaluate_equal(
+                    &bubbles.at_epsilon(epsilon)?,
+                    family.dimension,
+                    epsilon,
+                    precision,
+                    context,
+                )?,
+                "evaluated equal-mass and massless vacuum bubbles by radial integration",
             ),
         };
         if let Some(values) = values {

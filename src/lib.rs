@@ -38,6 +38,8 @@ pub mod engine;
 pub mod epsilon;
 pub mod epsilon_flow;
 pub mod epsilon_shearing;
+#[cfg(feature = "automatic")]
+mod equal_mass_bubble_terms;
 pub mod error;
 pub mod family;
 mod fixed_series;

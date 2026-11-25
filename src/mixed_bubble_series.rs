@@ -261,6 +261,110 @@ fn refined(
     Ok(Some(second.iter().map(|v| p.round(v)).collect()))
 }
 
+/// Euclidean t^s * B00(t)^a * Bmm(t)^b * T^k, including its rational
+/// coefficient at the requested regulator. Each matched target is a sum.
+#[derive(Clone, Debug)]
+pub(crate) struct EqualMassTerm {
+    pub coefficient: Rational,
+    pub t_power: i32,
+    pub massless_bubbles: usize,
+    pub massive_bubbles: usize,
+    pub tadpoles: usize,
+}
+
+/// For x=t/(4+t), y=1-x, the unit equal-mass bubble is
+///   G (1-x) 2F1(1,h-1/2;3/2;x)
+/// = H 4^(h-2) y^(2-h)(1-y)^(-1/2) + (T/2)y 2F1(1,h-1/2;h;y).
+/// The former follows by integrating its single Feynman parameter; the
+/// latter is the Gauss connection at infinity. B00=H t^(h-2) is exact.
+/// Thus all terms on each half are the same Gauss moments already used
+/// above, with a separate Mellin exponent also continuing IR pinches.
+fn integrate_equal(
+    targets: &[Vec<EqualMassTerm>],
+    h: &Rational,
+    p: Precision,
+    context: &RunContext,
+) -> Result<Option<Vec<C>>> {
+    let one = Rational::one();
+    let half = Rational::from((1, 2));
+    let gauss_a = h - &half;
+    let gamma = |x: &Rational| p.gamma_real(&p.rational(x).re);
+    let normalization = gamma(h)?;
+    let nu = Rational::from(2) - h;
+    let g = gamma(&nu)?;
+    let tad = gamma(&(&one - h))?;
+    let hard = p.div(
+        &p.mul(&g, &p.powi(&gamma(&(h - &one))?, 2)),
+        &gamma(&(h * &Rational::from(2) - Rational::from(2)))?,
+    );
+    let four = p.i(4);
+    let uv_hard = p.mul(&hard, &p.pow(&four, &p.rational(&(-nu.clone()))));
+    let uv_soft = p.scale(&tad, 1, 2);
+    let mut low = Moments::new(gauss_a.clone(), Rational::from((3, 2)), p, context);
+    let mut high = Moments::new(gauss_a, h.clone(), p, context);
+    let mut result = Vec::with_capacity(targets.len());
+    for terms in targets {
+        let mut sum = p.zero();
+        for t in terms {
+            context.cancellation.check()?;
+            let n = t.massive_bubbles;
+            // With only massless bubbles the remaining radial power
+            // integral is scaleless even if independent tadpoles remain.
+            if n == 0 || t.coefficient.is_zero() {
+                continue;
+            }
+            let u = h + &Rational::from(i64::from(t.t_power))
+                - &nu * &Rational::from(t.massless_bubbles as i64);
+            let b = Rational::from(n as i64) - &u - &one;
+            let Some(cv) = low.get(u.clone(), b, n)? else {
+                return Ok(None);
+            };
+            let mut moment = p.mul(&p.powi(&g, n as i64), &C::new(cv, p.real(0)));
+            let mut choose = 1_i64;
+            for j in 0..=n {
+                let m = n - j;
+                let alpha = -u.clone() + Rational::from(j as i64) + &nu * &Rational::from(m as i64);
+                let b = &u - &one - Rational::from((m as i64, 2));
+                let Some(v) = high.get(alpha, b, j)? else {
+                    return Ok(None);
+                };
+                let factor = p.mul(&p.powi(&uv_hard, m as i64), &p.powi(&uv_soft, j as i64));
+                moment = p.add(
+                    &moment,
+                    &p.mul(&p.mul(&p.i(choose), &factor), &C::new(v, p.real(0))),
+                );
+                choose = choose * m as i64 / (j as i64 + 1);
+            }
+            let weight = p.mul(&p.rational(&t.coefficient), &p.pow(&four, &p.rational(&u)));
+            let weight = p.mul(&weight, &p.powi(&hard, t.massless_bubbles as i64));
+            let weight = p.mul(&weight, &p.powi(&tad, t.tadpoles as i64));
+            sum = p.add(&sum, &p.mul(&moment, &weight));
+        }
+        result.push(p.div(&sum, &normalization));
+    }
+    Ok(Some(result))
+}
+
+pub(crate) fn evaluate_equal(
+    targets: &[Vec<EqualMassTerm>],
+    dimension: i64,
+    epsilon: &Rational,
+    p: Precision,
+    context: &RunContext,
+) -> Result<Option<Vec<C>>> {
+    if targets.iter().flatten().any(|t| {
+        t.t_power.unsigned_abs() > 12
+            || t.massless_bubbles > 8
+            || t.massive_bubbles > 8
+            || t.tadpoles > 8
+    }) {
+        return Ok(None);
+    }
+    refined(dimension, epsilon, p, |h, p| {
+        integrate_equal(targets, h, p, context)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,4 +418,64 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn massive_bubble_moments_match_single_bubble_gamma_and_doubled_bubble_reference() -> Result<()>
+    {
+        let p = Precision::decimal(45)?;
+        let gamma = |x: &Rational| p.gamma_real(&p.rational(x).re);
+        let term = |s, a, b| EqualMassTerm {
+            coefficient: Rational::one(),
+            t_power: s,
+            massless_bubbles: a,
+            massive_bubbles: b,
+            tadpoles: 0,
+        };
+        let ctx = RunContext::default();
+        // Integrating the radial power at fixed Feynman parameter leaves
+        // beta(1-u,1-u). This checks the low-endpoint continuation (u<0).
+        let eps = Rational::from((3, 100));
+        let h = Rational::from((3, 2)) - &eps;
+        let u = &h * &Rational::from(2) - Rational::from(4);
+        let value = evaluate_equal(&[vec![term(-2, 1, 1)]], 3, &eps, p, &ctx)?.unwrap();
+        let hard = p.div(
+            &p.mul(
+                &gamma(&(Rational::from(2) - &h))?,
+                &p.powi(&gamma(&(&h - &Rational::one()))?, 2),
+            ),
+            &gamma(&(&h * &Rational::from(2) - Rational::from(2)))?,
+        );
+        let expected = p.div(
+            &p.mul(
+                &p.mul(
+                    &p.mul(&hard, &gamma(&u)?),
+                    &gamma(&(Rational::from(2) - &h - &u))?,
+                ),
+                &p.powi(&gamma(&(Rational::one() - &u))?, 2),
+            ),
+            &p.mul(
+                &gamma(&h)?,
+                &gamma(&(Rational::from(2) - &u * &Rational::from(2)))?,
+            ),
+        );
+        assert!(p.close(&value[0], &expected, 40));
+
+        // One massless and two equal-mass bubbles, six unit lines. Direct
+        // radial quadrature with an analytic UV subtraction at D=3-1/80000.
+        let eps = Rational::from((1, 160000));
+        let values = evaluate_equal(
+            &[vec![term(0, 1, 2)], vec![term(1, 3, 0)]],
+            3,
+            &eps,
+            p,
+            &ctx,
+        )?
+        .unwrap();
+        assert!(p.close(
+            &values[0],
+            &p.parse("7792245.04065514541721034751723628567434162919", "0")?,
+            35
+        ));
+        assert_eq!(values[1], p.zero());
+        Ok(())
+    }
 }
