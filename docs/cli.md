@@ -85,6 +85,19 @@ refinement, initial-reduction skipping and symbolic caching. The default values
 match `FlowOptions`. Persistent numerical snapshots and symbolic reduction caches
 serve different purposes and use separate paths.
 
+For uncut graphs using automatic recursive AMF boundaries, set
+`options.recursive_cache_directory` to a shared directory to reuse completed
+child integral vectors across jobs. The Python `EvaluationOptions` constructor
+accepts the same optional keyword. Each entry is tied to its exact family,
+ordered targets, regulator value, working precision, solver settings, build
+and backend. Entries are checksummed and published atomically in the
+`boundary-values-v1` subdirectory. Concurrent misses may compute the same
+vector. A custom terminal provider bypasses this cache. These values are
+finite-regulator checkpoints; the Laurent fit still requires independent
+refinement to establish its verified digits. The `transport` command's
+`cache_directory` holds verified physical boundary seeds with separate
+accuracy and continuation requirements.
+
 `options.mass_mode` accepts `"automatic"` (the default), `"all"`, `"mass"`,
 `"propagator"`, `"branch"`, or `"loop"`. To select particular physical
 propagators, set `"deformed_propagator_slots": [2]`. Slots are zero-based

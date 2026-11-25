@@ -808,6 +808,70 @@ fn boundary_batches_share_preparations_and_preserve_mass_choices() {
 }
 
 #[test]
+fn completed_boundary_vectors_are_reused_only_with_matching_sources_and_precision() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Custom;
+    impl recursive::TerminalProvider for Custom {
+        fn evaluate(
+            &self,
+            _: &IntegralFamily,
+            _: &Integral,
+            _: &Rational,
+            _: Precision,
+        ) -> Result<Option<ComplexFloat>> {
+            Ok(None)
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("rustflow-boundary-vector-{}", std::process::id()));
+    std::fs::create_dir(&tmp)?;
+    let options = FlowOptions {
+        recursive_cache_directory: Some(tmp.clone()),
+        ..Default::default()
+    };
+    let mut family = sunset();
+    family.propagators[1].constant = Atom::num(-2);
+    family.propagators[2].constant = Atom::num(-1);
+    let target = Integral(vec![1, 1, 0]);
+    let eps = Rational::from((1, 100));
+    let p = Precision::decimal(60)?;
+    let backend = RustRedBackend::default();
+    let prepared = Arc::new(AtomicUsize::new(0));
+    let count = prepared.clone();
+    let context = RunContext {
+        progress: Some(Arc::new(move |event| {
+            if matches!(event, Progress::Prepared { .. }) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        ..Default::default()
+    };
+    let fresh = || recursive::RecursiveBoundary::new(&backend, &options, &context);
+    let cold = fresh().evaluate(&family, &target, &eps, p)?;
+    assert!(prepared.swap(0, Ordering::Relaxed) > 0);
+    let warm = fresh();
+    assert_eq!(warm.evaluate(&family, &target, &eps, p)?, cold);
+    assert_eq!(prepared.load(Ordering::Relaxed), 0);
+    assert!(tmp.join("boundary-values-v1").read_dir()?.next().is_some());
+    // A custom source (even one that delegates this target) cannot inherit
+    // either the disk entry or a value just retrieved into the in-memory memo.
+    assert_eq!(
+        warm.with_terminal(&Custom)
+            .evaluate(&family, &target, &eps, p)?,
+        cold
+    );
+    assert!(prepared.swap(0, Ordering::Relaxed) > 0);
+    fresh().evaluate(&family, &target, &Rational::from((1, 101)), p)?;
+    assert!(prepared.swap(0, Ordering::Relaxed) > 0);
+    fresh().evaluate(&family, &target, &eps, Precision::decimal(80)?)?;
+    assert!(prepared.load(Ordering::Relaxed) > 0);
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+#[test]
 fn connected_boundary_batch_preserves_recursive_siblings_and_refinement() {
     use std::sync::{
         Arc,

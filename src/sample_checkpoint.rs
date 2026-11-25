@@ -45,28 +45,102 @@ pub(crate) fn evaluate(
     let Some(directory) = &options.sample_cache_directory else {
         return compute();
     };
+    let p = Precision::decimal(options.digits + options.guard_digits)?;
+    let key = value_key(
+        family,
+        integrals,
+        epsilon,
+        options,
+        backend,
+        p,
+        ("completed-integral-sample-v1", source_identity),
+    )?;
+    checked_vector(
+        directory,
+        &key,
+        options.reuse_samples,
+        p,
+        integrals.len(),
+        compute,
+    )
+}
+
+/// Reuse the exact finite-epsilon child value only under the built-in
+/// boundary contract. Caller-supplied terminal providers have no public
+/// source identity and must bypass this cache, including their descendants.
+pub(crate) fn evaluate_boundary(
+    family: &IntegralFamily,
+    integrals: &[Integral],
+    epsilon: &Rational,
+    options: &FlowOptions,
+    backend: &dyn crate::ReductionBackend,
+    p: Precision,
+    compute: impl FnOnce() -> Result<Vec<ComplexFloat>>,
+) -> Result<Vec<ComplexFloat>> {
+    let Some(directory) = &options.recursive_cache_directory else {
+        return compute();
+    };
+    let key = value_key(
+        family,
+        integrals,
+        epsilon,
+        options,
+        backend,
+        p,
+        ("builtin-recursive-boundary-v1", None),
+    )?;
+    checked_vector(
+        &directory.join("boundary-values-v1"),
+        &key,
+        options.reuse_samples,
+        p,
+        integrals.len(),
+        compute,
+    )
+}
+
+fn value_key(
+    family: &IntegralFamily,
+    integrals: &[Integral],
+    epsilon: &Rational,
+    options: &FlowOptions,
+    backend: &dyn crate::ReductionBackend,
+    p: Precision,
+    source: (&str, Option<&str>),
+) -> Result<String> {
     let mut settings = options.clone();
     settings.cache_directory = None;
     settings.sample_cache_directory = None;
+    settings.recursive_cache_directory = None;
     settings.reuse_samples = true;
     settings.workers = 1;
-    let p = Precision::decimal(options.digits + options.guard_digits)?;
     let identity = serde_json::json!([
-        "completed-integral-sample-v1",
+        source.0,
         crate::cache::system_key(family, integrals, backend, options)?,
         format!("{settings:?}"),
         epsilon.to_string(),
         p.bits,
-        source_identity,
+        source.1,
     ]);
     let key =
         blake3::hash(&serde_json::to_vec(&identity).map_err(|e| Error::Cache(e.to_string()))?)
             .to_hex()
             .to_string();
+    Ok(key)
+}
+
+fn checked_vector(
+    directory: &std::path::Path,
+    key: &str,
+    reuse: bool,
+    p: Precision,
+    width: usize,
+    compute: impl FnOnce() -> Result<Vec<ComplexFloat>>,
+) -> Result<Vec<ComplexFloat>> {
     let path = directory.join(format!("sample-{key}.bin"));
     let validate = |entry: &CompletedSample| -> Result<()> {
         if entry.working_bits != p.bits
-            || entry.values.len() != integrals.len()
+            || entry.values.len() != width
             || entry
                 .values
                 .iter()
@@ -78,7 +152,7 @@ pub(crate) fn evaluate(
         }
         Ok(())
     };
-    if options.reuse_samples {
+    if reuse {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let envelope: Envelope =
@@ -108,7 +182,7 @@ pub(crate) fn evaluate(
     let payload = bincode::serde::encode_to_vec(&entry, bincode::config::standard())
         .map_err(|e| Error::Cache(e.to_string()))?;
     let envelope = Envelope {
-        key: key.clone(),
+        key: key.to_owned(),
         digest: blake3::hash(&payload).to_hex().to_string(),
         payload,
     };

@@ -43,6 +43,7 @@ struct Settings {
     skip_reduction: bool,
     sampled_reduction: bool,
     symbolic_cache: Option<PathBuf>,
+    recursive_cache_directory: Option<PathBuf>,
     progress: bool,
 }
 impl Default for Settings {
@@ -70,6 +71,7 @@ impl Default for Settings {
             skip_reduction: f.skip_reduction,
             sampled_reduction: f.sampled_reduction,
             symbolic_cache: None,
+            recursive_cache_directory: None,
             progress: false,
         }
     }
@@ -119,6 +121,10 @@ impl Settings {
             skip_reduction: self.skip_reduction,
             sampled_reduction: self.sampled_reduction,
             cache_directory: self.symbolic_cache.as_ref().map(|p| directory.join(p)),
+            recursive_cache_directory: self
+                .recursive_cache_directory
+                .as_ref()
+                .map(|p| directory.join(p)),
             ..Default::default()
         };
         options.validate()?;
@@ -1110,6 +1116,23 @@ fn main() {
 #[cfg(test)]
 mod step_size_settings_tests {
     use super::*;
+    #[test]
+    fn recursive_cache_is_opt_in_and_relative_to_the_card() {
+        let root = Path::new("/tmp/test-card");
+        assert!(
+            Settings::default()
+                .options(root)
+                .unwrap()
+                .recursive_cache_directory
+                .is_none()
+        );
+        let settings: Settings =
+            serde_json::from_value(json!({"recursive_cache_directory": "child-values"})).unwrap();
+        assert_eq!(
+            settings.options(root).unwrap().recursive_cache_directory,
+            Some(root.join("child-values"))
+        );
+    }
     #[test]
     fn automatic_boundary_errors_are_default_and_validated() {
         assert_eq!(

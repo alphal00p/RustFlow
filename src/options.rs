@@ -230,6 +230,9 @@ pub struct FlowOptions {
     /// Completed finite-epsilon samples, separate from verified boundary data.
     /// Only automatic integral projections use this checkpoint directory.
     pub sample_cache_directory: Option<std::path::PathBuf>,
+    /// Optional shared disk cache for completed built-in recursive AMF boundary
+    /// vectors. Child results have their own namespace, separate from fit nodes.
+    pub recursive_cache_directory: Option<std::path::PathBuf>,
     /// False forces fresh numerical samples while retaining exact reductions.
     /// Successfully recomputed samples still replace their checkpoints.
     pub reuse_samples: bool,
@@ -259,6 +262,7 @@ impl Default for FlowOptions {
             sampled_reduction: true,
             cache_directory: None,
             sample_cache_directory: None,
+            recursive_cache_directory: None,
             reuse_samples: true,
         }
     }

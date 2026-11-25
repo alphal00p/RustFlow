@@ -54,6 +54,9 @@ impl<'a> RecursiveBoundary<'a> {
         }
     }
     pub fn with_terminal(mut self, terminal: &'a dyn TerminalProvider) -> Self {
+        // Values computed with a prior provider may satisfy the same family,
+        // target and precision key while having a different boundary source.
+        self.memo = Arc::default();
         self.terminal = Some(terminal);
         self
     }
@@ -220,64 +223,79 @@ impl<'a> RecursiveBoundary<'a> {
                 .iter()
                 .map(|(target, _, _)| target.clone())
                 .collect::<Vec<_>>();
-            // PreparedFlow stores a reduction for each target. A family-only
-            // cache key would accidentally reuse another target's projection.
-            let mut key = format!(
-                "{family_key}:{placement:?}:{targets:?}:{}:{}",
-                options.skip_reduction, options.refine_basis
-            );
-            if sampled {
-                key.push_str(&format!(":epsilon={epsilon}"));
-            }
-            let cached = self
-                .memo
-                .lock()
-                .map_err(memo_error)?
-                .flows
-                .get(&key)
-                .cloned();
-            let prepared = if let Some(v) = cached {
-                v
-            } else {
-                let v = Arc::new(if sampled {
-                    PreparedFlow::new_at_epsilon(
-                        family,
-                        &targets,
-                        &KinematicPoint::default(),
-                        self.backend,
-                        &options,
-                        self.context,
-                        epsilon,
-                    )?
-                } else {
-                    PreparedFlow::new(
-                        family,
-                        &targets,
-                        &KinematicPoint::default(),
-                        self.backend,
-                        &options,
-                        self.context,
-                    )?
-                });
-                self.memo
+            let compute = || {
+                // PreparedFlow stores a reduction for each target. A family-only
+                // cache key would accidentally reuse another target's projection.
+                let mut key = format!(
+                    "{family_key}:{placement:?}:{targets:?}:{}:{}",
+                    options.skip_reduction, options.refine_basis
+                );
+                if sampled {
+                    key.push_str(&format!(":epsilon={epsilon}"));
+                }
+                let cached = self
+                    .memo
                     .lock()
                     .map_err(memo_error)?
                     .flows
-                    .insert(key, v.clone());
-                v
+                    .get(&key)
+                    .cloned();
+                let prepared = if let Some(v) = cached {
+                    v
+                } else {
+                    let v = Arc::new(if sampled {
+                        PreparedFlow::new_at_epsilon(
+                            family,
+                            &targets,
+                            &KinematicPoint::default(),
+                            self.backend,
+                            &options,
+                            self.context,
+                            epsilon,
+                        )?
+                    } else {
+                        PreparedFlow::new(
+                            family,
+                            &targets,
+                            &KinematicPoint::default(),
+                            self.backend,
+                            &options,
+                            self.context,
+                        )?
+                    });
+                    self.memo
+                        .lock()
+                        .map_err(memo_error)?
+                        .flows
+                        .insert(key, v.clone());
+                    v
+                };
+                // One ancestry frame per recursive solve, regardless of batch size.
+                let child = self.child(
+                    requests
+                        .iter()
+                        .map(|(_, problem, _)| problem.clone())
+                        .collect(),
+                );
+                let provider = RecursiveBoundary {
+                    options: &options,
+                    ..child
+                };
+                prepared.evaluate(epsilon, &options, &provider, self.context)
             };
-            // One ancestry frame per recursive solve, regardless of batch size.
-            let child = self.child(
-                requests
-                    .iter()
-                    .map(|(_, problem, _)| problem.clone())
-                    .collect(),
-            );
-            let provider = RecursiveBoundary {
-                options: &options,
-                ..child
+            let values = if self.terminal.is_none() {
+                crate::sample_checkpoint::evaluate_boundary(
+                    family,
+                    &targets,
+                    epsilon,
+                    &options,
+                    self.backend,
+                    p,
+                    compute,
+                )?
+            } else {
+                compute()?
             };
-            let values = prepared.evaluate(epsilon, &options, &provider, self.context)?;
             if values.len() != requests.len() {
                 return Err(Error::Numerical("boundary batch result dimension".into()));
             }
