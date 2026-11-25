@@ -128,6 +128,53 @@ mod high_order_memory_tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn resonance_width_uses_only_reachable_orders_and_jordan_chains() -> Result<()> {
+        let x = symbol!("frobenius_memory::reachable");
+        let inv = Atom::one() / Atom::var(x);
+        let mut matrix = vec![vec![Atom::new(); 6]; 6];
+        // The eigenvalue 1 has a size-two Jordan block. Three semisimple
+        // columns at 1/3 lie outside the resonance class of 0 and 1.
+        for i in 1..=2 {
+            matrix[i][i] = inv.clone();
+        }
+        matrix[1][2] = inv.clone();
+        for (i, row) in matrix.iter_mut().enumerate().skip(3) {
+            row[i] = &inv / Atom::num(3);
+        }
+        let prepared = DifferentialSystem {
+            variable: x,
+            matrix,
+        }
+        .prepare_frobenius(&RunContext::default())?;
+        assert_eq!(prepared.full_log_width(0, false), 2);
+        assert_eq!(prepared.full_log_width(1, false), 3);
+        assert_eq!(prepared.full_log_width(1, true), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn full_basis_admits_small_resonance_and_guards_actual_dense_retries() -> Result<()> {
+        let mut admission = FullBasisAdmission {
+            p: Precision::decimal(116)?,
+            order: 80,
+            dimension: 66,
+            retained_solvers: 81 * (66 * 66 + 66),
+            log_width: std::cell::Cell::new(2),
+            source_values: 0,
+        };
+        admission.matrix(2 * 66)?;
+        assert!(matches!(admission.matrix(66 * 66), Err(Error::Limit(_))));
+        // A source and a coupled solve can each fit separately yet exceed
+        // the cap once the retained full basis and solvers are charged.
+        let bytes = crate::series_limits::complex_bytes(admission.p);
+        let spare = crate::series_limits::MAX_ESTIMATED_BYTES - admission.peak_bytes(0);
+        admission.source_values = spare / bytes;
+        assert!(matches!(admission.matrix(30 * 66), Err(Error::Limit(_))));
+        assert!(matches!(admission.column(3), Err(Error::Limit(_))));
+        Ok(())
+    }
 }
 
 /// Reject parameter specialization that changes the symbolic resonance pattern.
@@ -461,6 +508,90 @@ impl DifferentialSystem {
     }
 }
 
+/// Per-evaluation budget for the materialized basis. Keep the greatest
+/// observed log width across all columns, since earlier columns stay live.
+struct FullBasisAdmission {
+    p: Precision,
+    order: usize,
+    dimension: u128,
+    retained_solvers: u128,
+    log_width: std::cell::Cell<usize>,
+    source_values: u128,
+}
+
+impl FullBasisAdmission {
+    fn new(prepared: &PreparedFrobenius, p: Precision, order: usize, strict: bool) -> Self {
+        let n = prepared.source.matrix.len() as u128;
+        let blocks = prepared
+            .blocks
+            .iter()
+            .map(|b| (b.len() as u128).saturating_pow(2))
+            .sum::<u128>();
+        let mut solvers = n.saturating_pow(2).saturating_add(blocks);
+        if prepared
+            .eigenspaces
+            .iter()
+            .any(|space| space.leading.len() > 1)
+        {
+            solvers = solvers.saturating_mul(order as u128 + 1);
+        }
+        Self {
+            p,
+            order,
+            dimension: n,
+            retained_solvers: solvers,
+            log_width: std::cell::Cell::new(prepared.full_log_width(order, strict)),
+            source_values: 0,
+        }
+    }
+
+    /// 'coupled' is the actual flattened dimension for the imminent dense
+    /// singular solve. RREF retries may exceed the exact log bound due to
+    /// numerical rank decisions, so never use that bound to admit a matrix.
+    fn peak_bytes(&self, coupled: usize) -> u128 {
+        let n = self.dimension;
+        let matrix = n.saturating_pow(2);
+        let length = self.order as u128 + 257;
+        let column = length
+            .saturating_mul(n)
+            .saturating_mul(self.log_width.get() as u128);
+        let all_columns = column.saturating_mul(n);
+        let solve = (coupled as u128)
+            .saturating_pow(2)
+            .saturating_mul(8)
+            .max(matrix.saturating_mul(2));
+        let recurrence = self.retained_solvers.saturating_add(solve);
+        let transformation = column.saturating_add(matrix.saturating_mul(257));
+        self.source_values
+            .saturating_add(all_columns)
+            .saturating_add(recurrence.max(transformation))
+            .saturating_mul(crate::series_limits::complex_bytes(self.p))
+    }
+
+    fn matrix(&self, size: usize) -> Result<()> {
+        crate::series_limits::admit_bytes(
+            self.order,
+            self.peak_bytes(size),
+            "full Frobenius resonant workspace",
+        )
+    }
+
+    fn column(&self, logs: usize) -> Result<()> {
+        if logs > self.log_width.get() {
+            let previous = self.log_width.replace(logs);
+            if let Err(error) = crate::series_limits::admit_bytes(
+                self.order,
+                self.peak_bytes(0),
+                "full Frobenius log growth",
+            ) {
+                self.log_width.set(previous);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl PreparedFrobenius {
     fn identity_transformation(&self) -> bool {
         self.transformation.iter().enumerate().all(|(i, row)| {
@@ -474,71 +605,48 @@ impl PreparedFrobenius {
         })
     }
 
-    fn estimated_numerical_peak_bytes(&self, p: Precision, order: usize, strict: bool) -> u128 {
-        let n = self.source.matrix.len() as u128;
-        // New logarithms can appear at positive integer differences of
-        // indicial exponents. Generic numerical specialization is checked
-        // before recurrence evaluation; strict endpoint mode keeps the full
-        // dimension bound because it does not apply that genericity check.
-        let resonant = strict
-            || self.eigenspaces.iter().enumerate().any(|(i, a)| {
-                self.eigenspaces[..i].iter().any(|b| {
-                    (&a.exponent - &b.exponent)
-                        .together()
-                        .cancel()
-                        .to_string()
-                        .parse::<Integer>()
-                        .is_ok_and(|difference| !difference.is_zero())
-                })
-            });
-        let logs = if resonant {
-            n
-        } else {
-            self.eigenspaces
-                .iter()
-                .flat_map(|space| &space.leading)
-                .map(|column| column.len() as u128)
-                .max()
-                .unwrap_or(1)
-        };
-        let columns = self
+    /// At a positive resonant order k, forcing a Jordan block of size m at
+    /// lambda+k can add at most m logarithms: solving (d/dlog(x)+N)y=f
+    /// requires at most m integrations before N^m vanishes. Nonresonant
+    /// orders cannot increase polynomial log degree. The prepared leading
+    /// vectors span each generalized eigenspace, hence their maximal log
+    /// width is the block's nilpotency index. This bounds the retained basis;
+    /// each actual coupled allocation is checked as well, including retries.
+    fn full_log_width(&self, order: usize, strict: bool) -> usize {
+        if strict {
+            // Strict endpoint evaluation does not enforce generic exponents.
+            return self.source.matrix.len();
+        }
+        let widths = self
             .eigenspaces
             .iter()
-            .map(|space| space.leading.len() as u128)
-            .sum::<u128>();
-        // Basis normalization can extend a column by at most 256 powers.
-        let length = (order as u128).saturating_add(257);
-        let coefficients = length
-            .saturating_mul(n)
-            .saturating_mul(columns)
-            .saturating_mul(logs);
-        let matrix = n.saturating_mul(n);
-        let block_factors = self
-            .blocks
+            .map(|space| space.leading.iter().map(Vec::len).max().unwrap_or(1))
+            .collect::<Vec<_>>();
+        self.eigenspaces
             .iter()
-            .map(|block| (block.len() as u128).saturating_pow(2))
-            .sum::<u128>();
-        let retained_solvers = if self.eigenspaces.iter().any(|space| space.leading.len() > 1) {
-            (order as u128 + 1).saturating_mul(matrix.saturating_add(block_factors))
-        } else {
-            matrix.saturating_add(block_factors)
-        };
-        let resonant_workspace = if resonant {
-            n.saturating_pow(4).saturating_mul(8)
-        } else {
-            matrix.saturating_mul(2)
-        };
-        let recurrence_peak = coefficients
-            .saturating_add(retained_solvers)
-            .saturating_add(resonant_workspace);
-        // Transformation replaces one column at a time and retains its short
-        // exact coefficient list alongside the untransformed columns.
-        let transformation_peak = coefficients
-            .saturating_add(length.saturating_mul(n).saturating_mul(logs))
-            .saturating_add(matrix.saturating_mul(257));
-        recurrence_peak
-            .max(transformation_peak)
-            .saturating_mul(crate::series_limits::complex_bytes(p))
+            .zip(&widths)
+            .map(|(space, &initial)| {
+                self.eigenspaces
+                    .iter()
+                    .zip(&widths)
+                    .filter(|(other, _)| {
+                        let offset = (&other.exponent - &space.exponent).together().cancel();
+                        offset
+                            .to_string()
+                            .parse::<usize>()
+                            .is_ok_and(|k| k > 0 && k <= order)
+                    })
+                    .fold(initial, |width, (_, &additional)| {
+                        width.saturating_add(additional)
+                    })
+            })
+            .max()
+            .unwrap_or(1)
+    }
+
+    #[cfg(test)]
+    fn estimated_numerical_peak_bytes(&self, p: Precision, order: usize, strict: bool) -> u128 {
+        FullBasisAdmission::new(self, p, order, strict).peak_bytes(0)
     }
 
     /// Original exact connection, including expressions before rational cancellation.
@@ -601,8 +709,19 @@ impl PreparedFrobenius {
         context: &RunContext,
         strict: bool,
     ) -> Result<FrobeniusBasis> {
-        let (prepared_rows, _) = self.numerical_rows(p, values, order, context, strict, true)?;
-        self.numerical_recurrence(p, values, order, context, strict, &prepared_rows)
+        let mut admission = FullBasisAdmission::new(self, p, order, strict);
+        let (prepared_rows, source_values) =
+            self.numerical_rows(p, values, order, context, strict, Some(&admission))?;
+        admission.source_values = source_values;
+        self.numerical_recurrence(
+            p,
+            values,
+            order,
+            context,
+            strict,
+            &prepared_rows,
+            &admission,
+        )
     }
 
     fn numerical_rows(
@@ -612,11 +731,11 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
         strict: bool,
-        full_basis: bool,
+        full_basis: Option<&FullBasisAdmission>,
     ) -> Result<(crate::ode::prepared::PreparedRows, u128)> {
         phase(context, "evaluating the prepared Frobenius recurrence")?;
-        let solution_peak = if full_basis {
-            self.estimated_numerical_peak_bytes(p, order, strict)
+        let solution_peak = if let Some(admission) = full_basis {
+            admission.peak_bytes(0)
         } else {
             streaming::StreamingAdmission::estimated_column_bytes(
                 p,

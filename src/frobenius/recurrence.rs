@@ -72,12 +72,17 @@ pub(super) trait CoefficientDomain {
     }
 }
 
+enum NumericalAdmission<'a> {
+    Full(&'a FullBasisAdmission),
+    Stream(&'a super::streaming::StreamingAdmission),
+}
+
 struct NumericalDomain<'a> {
     p: Precision,
     values: &'a ahash::HashMap<Atom, C>,
     strict: bool,
     prepared_rows: &'a crate::ode::prepared::PreparedRows,
-    streaming: Option<&'a super::streaming::StreamingAdmission>,
+    admission: NumericalAdmission<'a>,
 }
 impl CoefficientDomain for NumericalDomain<'_> {
     type Scalar = C;
@@ -86,16 +91,16 @@ impl CoefficientDomain for NumericalDomain<'_> {
         self.p.zero()
     }
     fn preflight_column(&self, dimension: usize, order: usize, logs: usize) -> Result<()> {
-        if let Some(admission) = self.streaming {
-            admission.column(dimension, order, logs)?;
+        match self.admission {
+            NumericalAdmission::Full(admission) => admission.column(logs),
+            NumericalAdmission::Stream(admission) => admission.column(dimension, order, logs),
         }
-        Ok(())
     }
     fn preflight_matrix(&self, dimension: usize) -> Result<()> {
-        if let Some(admission) = self.streaming {
-            admission.matrix(dimension)?;
+        match self.admission {
+            NumericalAdmission::Full(admission) => admission.matrix(dimension),
+            NumericalAdmission::Stream(admission) => admission.matrix(dimension),
         }
-        Ok(())
     }
     fn integer(&self, value: i64) -> C {
         self.p.i(value)
@@ -209,6 +214,7 @@ impl CoefficientDomain for NumericalDomain<'_> {
 }
 
 impl PreparedFrobenius {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn numerical_recurrence(
         &self,
         p: Precision,
@@ -217,13 +223,14 @@ impl PreparedFrobenius {
         context: &RunContext,
         strict: bool,
         prepared_rows: &crate::ode::prepared::PreparedRows,
+        admission: &FullBasisAdmission,
     ) -> Result<FrobeniusBasis> {
         let domain = NumericalDomain {
             p,
             values,
             strict,
             prepared_rows,
-            streaming: None,
+            admission: NumericalAdmission::Full(admission),
         };
         let normal = self.recurrence_normal(&domain, order, context)?;
         let columns = self.transform_recurrence(&domain, normal, order, context)?;
@@ -255,7 +262,7 @@ impl PreparedFrobenius {
             values,
             strict: false,
             prepared_rows,
-            streaming: Some(admission),
+            admission: NumericalAdmission::Stream(admission),
         };
         self.recurrence_normal_visit(
             &domain,

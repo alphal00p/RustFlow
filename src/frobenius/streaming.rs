@@ -269,7 +269,7 @@ impl PreparedFrobenius {
     ) -> Result<()> {
         let n = self.source.matrix.len();
         let (prepared_rows, source_values) =
-            self.numerical_rows(p, parameters, order, context, false, false)?;
+            self.numerical_rows(p, parameters, order, context, false, None)?;
         let log = evaluate::logarithm(p, point, winding)?;
         let admission =
             StreamingAdmission::new(p, order, source_values, self.identity_transformation());
