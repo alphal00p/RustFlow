@@ -104,6 +104,13 @@ precision for prepared AMF transport and its recursive boundaries, retaining
 the requested accuracy and local-error targets. This differs from
 `guard_digits`, which also participates in ordinary fit precision selection.
 
+`options.interpolation_margin_digits` (also a Python `EvaluationOptions`
+keyword) defaults to 64 and accepts values of at least 32. It sets the
+additional working precision for automatic Laurent interpolation. Refinements
+add half this margin per attempt, with an independent minimum precision
+increase of 32 decimal digits between grids. The sample radii, node counts,
+pole bounds and coefficient agreement requirements stay the same.
+
 `options.mass_mode` accepts `"automatic"` (the default), `"all"`, `"mass"`,
 `"propagator"`, `"branch"`, or `"loop"`. To select particular physical
 propagators, set `"deformed_propagator_slots": [2]`. Slots are zero-based

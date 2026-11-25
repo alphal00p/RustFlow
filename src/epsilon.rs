@@ -189,6 +189,17 @@ pub fn symmetric_epsilon_samples(count: usize, radius: &Rational) -> Result<Vec<
         .collect())
 }
 
+pub(crate) const DEFAULT_INTERPOLATION_MARGIN_DIGITS: u32 = 64;
+
+pub(crate) fn validate_interpolation_margin(digits: u32) -> Result<()> {
+    if digits < 32 {
+        return Err(Error::InvalidInput(
+            "interpolation_margin_digits must be at least 32".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A bounded-size proposal for independently refined numerical Laurent fits.
 /// The radius balances omitted-order suppression against the guard precision
 /// needed to extract the requested coefficients. It is not an accuracy claim.
@@ -207,6 +218,27 @@ impl EpsilonFitProfile {
         last: i32,
         refinement: usize,
     ) -> Result<Self> {
+        Self::with_interpolation_margin(
+            digits,
+            guard_digits,
+            leading,
+            last,
+            refinement,
+            DEFAULT_INTERPOLATION_MARGIN_DIGITS,
+        )
+    }
+
+    /// Choose the additional decimal precision margin for Laurent interpolation.
+    /// The margin must be at least 32. The sample count and radii are unchanged.
+    pub fn with_interpolation_margin(
+        digits: u32,
+        guard_digits: u32,
+        leading: i32,
+        last: i32,
+        refinement: usize,
+        interpolation_margin_digits: u32,
+    ) -> Result<Self> {
+        validate_interpolation_margin(interpolation_margin_digits)?;
         if digits == 0 || last < leading || refinement > 16 {
             return Err(Error::InvalidInput("epsilon fit profile parameters".into()));
         }
@@ -222,7 +254,8 @@ impl EpsilonFitProfile {
             .div_ceil(initial_count - width)
             .max(3)
             + refinement as u64;
-        let fit_guard = (width - 1) * radius_digits + 64 + 32 * refinement as u64;
+        let margin = u64::from(interpolation_margin_digits);
+        let fit_guard = (width - 1) * radius_digits + margin + (margin / 2) * refinement as u64;
         let working_digits = u64::from(digits) + fit_guard.max(u64::from(guard_digits));
         let working_digits = u32::try_from(working_digits)
             .map_err(|_| Error::Limit("epsilon fit precision overflow".into()))?;
@@ -274,6 +307,25 @@ mod tests {
         assert!(EpsilonFitProfile::new(0, 40, -1, 4, 0).is_err());
         assert!(EpsilonFitProfile::new(20, 40, 1, 0, 0).is_err());
         assert!(EpsilonFitProfile::new(u32::MAX, 40, -1, 4, 0).is_err());
+    }
+
+    #[test]
+    fn narrower_interpolation_margin_changes_only_working_precision() {
+        for (refinement, standard_digits, narrow_digits) in [(0, 116, 84), (1, 156, 108)] {
+            let standard = EpsilonFitProfile::new(20, 40, -8, 0, refinement).unwrap();
+            let narrow =
+                EpsilonFitProfile::with_interpolation_margin(20, 40, -8, 0, refinement, 32)
+                    .unwrap();
+            assert_eq!(standard.radius, narrow.radius);
+            assert_eq!(standard.samples, narrow.samples);
+            assert_eq!(standard.working_digits, standard_digits);
+            assert_eq!(narrow.working_digits, narrow_digits);
+        }
+        assert!(EpsilonFitProfile::with_interpolation_margin(20, 40, -8, 0, 0, 31).is_err());
+        assert!(EpsilonFitProfile::with_interpolation_margin(20, 40, -8, 0, 0, u32::MAX).is_err());
+        let guard_floor =
+            EpsilonFitProfile::with_interpolation_margin(20, 96, -8, 0, 0, 32).unwrap();
+        assert_eq!(guard_floor.working_digits, 116);
     }
 
     #[test]

@@ -202,6 +202,9 @@ pub struct FlowOptions {
     /// working precision and the local budget. Recursive boundaries keep the
     /// same accuracy targets and the same extra digits at every level.
     pub arithmetic_guard_digits: u32,
+    /// Additional decimal precision for automatic Laurent interpolation (minimum 32).
+    /// Independent coefficient verification still uses the requested accuracy.
+    pub interpolation_margin_digits: u32,
     pub series_order: usize,
     pub pade: Option<PadeOptions>,
     pub residual_arithmetic: ResidualArithmetic,
@@ -243,6 +246,7 @@ impl Default for FlowOptions {
             digits: 20,
             guard_digits: 40,
             arithmetic_guard_digits: 0,
+            interpolation_margin_digits: crate::epsilon::DEFAULT_INTERPOLATION_MARGIN_DIGITS,
             series_order: 80,
             pade: None,
             residual_arithmetic: ResidualArithmetic::Ball,
@@ -283,6 +287,7 @@ impl FlowOptions {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        crate::epsilon::validate_interpolation_margin(self.interpolation_margin_digits)?;
         if cfg!(feature = "wasm") && self.workers != 1 {
             return Err(Error::Unsupported(
                 "the browser build supports exactly one worker".into(),

@@ -25,6 +25,7 @@ struct Settings {
     digits: u32,
     guard_digits: u32,
     arithmetic_guard_digits: u32,
+    interpolation_margin_digits: u32,
     series_order: usize,
     pade_degree: Option<usize>,
     residual_arithmetic: String,
@@ -54,6 +55,7 @@ impl Default for Settings {
             digits: f.digits,
             guard_digits: f.guard_digits,
             arithmetic_guard_digits: f.arithmetic_guard_digits,
+            interpolation_margin_digits: f.interpolation_margin_digits,
             series_order: f.series_order,
             pade_degree: None,
             residual_arithmetic: "ball".into(),
@@ -84,6 +86,7 @@ impl Settings {
             digits: self.digits,
             guard_digits: self.guard_digits,
             arithmetic_guard_digits: self.arithmetic_guard_digits,
+            interpolation_margin_digits: self.interpolation_margin_digits,
             series_order: self.series_order,
             pade: self.pade_degree.map(|degree| PadeOptions {
                 degree,
@@ -1135,6 +1138,25 @@ mod step_size_settings_tests {
         assert_eq!(options.arithmetic_guard_digits, 160);
         assert_eq!((options.digits, options.guard_digits), (20, 40));
     }
+    #[test]
+    fn interpolation_margin_is_optional_and_validated() {
+        let path = Path::new(".");
+        let default: Settings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            default.options(path).unwrap().interpolation_margin_digits,
+            64
+        );
+        let narrow: Settings =
+            serde_json::from_value(json!({"interpolation_margin_digits": 32})).unwrap();
+        assert_eq!(
+            narrow.options(path).unwrap().interpolation_margin_digits,
+            32
+        );
+        let invalid: Settings =
+            serde_json::from_value(json!({"interpolation_margin_digits": 31})).unwrap();
+        assert!(invalid.options(path).is_err());
+    }
+
     #[test]
     fn recursive_cache_is_opt_in_and_relative_to_the_card() {
         let root = Path::new("/tmp/test-card");

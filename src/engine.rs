@@ -1152,12 +1152,13 @@ pub(crate) fn fit_samples_refined_leading(
     let mut previous: Option<Vec<LaurentExpansion>> = None;
     let mut retry_digits = 0;
     for attempt in 0..=options.max_precision_attempts {
-        let profile = epsilon::EpsilonFitProfile::new(
+        let profile = epsilon::EpsilonFitProfile::with_interpolation_margin(
             options.digits,
             options.guard_digits,
             leading,
             last,
             attempt,
+            options.interpolation_margin_digits,
         )?;
         let current_digits = profile.working_digits.max(retry_digits);
         let mut refined = options.clone();
@@ -1307,6 +1308,39 @@ mod tests {
         let p = Precision::decimal(100)?;
         for power in -4..=2 {
             assert!(p.close(&fits[0].coefficients[&power], &p.i(1), 20));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrower_margin_verifies_the_full_four_loop_pole_with_independent_grids() -> Result<()> {
+        let options = FlowOptions {
+            interpolation_margin_digits: 32,
+            ..Default::default()
+        };
+        let profiles = std::cell::RefCell::new(Vec::new());
+        let fits = fit_samples_refined(1, 4, 0, &options, |samples, refined| {
+            let working_digits = refined.digits + refined.guard_digits;
+            profiles.borrow_mut().push((samples.len(), working_digits));
+            let p = Precision::decimal(working_digits)?;
+            Ok(samples
+                .iter()
+                .map(|sample| {
+                    let epsilon = p.rational(sample);
+                    let regular = p.sub(&p.i(1), &p.scale(&epsilon, 7, 1));
+                    vec![p.div(&p.i(1), &p.mul(&p.powi(&epsilon, 8), &regular))]
+                })
+                .collect())
+        })?;
+        assert_eq!(profiles.into_inner(), [(32, 84), (36, 116)]);
+        let fit = &fits[0];
+        assert_eq!(fit.verified_digits, Some(20));
+        assert_eq!(fit.validation_samples, 32);
+        assert_eq!(fit.samples, 36);
+        let p = Precision::decimal(100)?;
+        for power in -8..=0 {
+            let expected = p.i(7_i64.pow((power + 8) as u32));
+            assert!(p.close(&fit.coefficients[&power], &expected, 20));
         }
         Ok(())
     }
