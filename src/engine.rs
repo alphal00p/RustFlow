@@ -584,6 +584,13 @@ pub fn solve_integrals(
         );
     }
     if options.sampled_reduction && !options.refine_basis && family.loops.len() > 1 {
+        let mut specialized = family.at(point);
+        specialized.dimension = options.dimension;
+        specialized.validate()?;
+        for integral in targets {
+            specialized.validate_integral(integral)?;
+        }
+        let terminal = vacuum_terminal_plan(&specialized, targets, options)?;
         let boundary = crate::recursive::RecursiveBoundary::new(backend, options, context);
         return fit_samples_refined(
             targets.len(),
@@ -596,10 +603,16 @@ pub fn solve_integrals(
                         index,
                         total: samples.len(),
                     })?;
-                    let prepared = PreparedFlow::new_at_epsilon(
-                        family, targets, point, backend, refined, context, epsilon,
-                    )?;
-                    prepared.evaluate(epsilon, refined, &boundary, context)
+                    evaluate_sampled_targets(
+                        &specialized,
+                        targets,
+                        terminal.as_ref(),
+                        epsilon,
+                        refined,
+                        backend,
+                        &boundary,
+                        context,
+                    )
                 };
                 if options.workers == 1 {
                     samples.iter().enumerate().map(evaluate).collect()
@@ -616,6 +629,74 @@ pub fn solve_integrals(
     let prepared = PreparedFlow::new(family, targets, point, backend, options, context)?;
     let boundary = crate::recursive::RecursiveBoundary::new(backend, options, context);
     solve_prepared(&prepared, last, options, &boundary, context)
+}
+
+enum VacuumTerminal {
+    MixedBubbles(Vec<Vec<crate::mixed_bubbles::RadialTerm>>),
+}
+
+fn vacuum_terminal_plan(
+    family: &IntegralFamily,
+    targets: &[Integral],
+    options: &FlowOptions,
+) -> Result<Option<VacuumTerminal>> {
+    if family.dimension == 3
+        && family.external.is_empty()
+        && !options.skip_reduction
+        && options.prescription == Prescription::PlusI0
+        && matches!(options.mass_mode, MassMode::Auto | MassMode::Mass)
+    {
+        if let Some(terms) = crate::mixed_bubbles::plan(family, targets)? {
+            return Ok(Some(VacuumTerminal::MixedBubbles(terms)));
+        }
+        Ok(None)
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_sampled_targets(
+    family: &IntegralFamily,
+    targets: &[Integral],
+    terminal: Option<&VacuumTerminal>,
+    epsilon: &Rational,
+    options: &FlowOptions,
+    backend: &dyn ReductionBackend,
+    boundary: &dyn BoundaryProvider,
+    context: &RunContext,
+) -> Result<Vec<ComplexFloat>> {
+    if let Some(plan) = terminal {
+        let precision = Precision::decimal(options.digits + options.guard_digits)?;
+        let (values, method) = match plan {
+            VacuumTerminal::MixedBubbles(terms) => (
+                crate::mixed_bubble_series::evaluate(
+                    terms,
+                    family.dimension,
+                    epsilon,
+                    precision,
+                    context,
+                )?,
+                "evaluated mixed vacuum bubbles by radial integration",
+            ),
+        };
+        if let Some(values) = values {
+            context.emit(Progress::Stage {
+                name: method.into(),
+            })?;
+            return Ok(values);
+        }
+    }
+    PreparedFlow::new_at_epsilon(
+        family,
+        targets,
+        &KinematicPoint::default(),
+        backend,
+        options,
+        context,
+        epsilon,
+    )?
+    .evaluate(epsilon, options, boundary, context)
 }
 
 pub fn solve_prepared(
@@ -729,7 +810,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
     enum Preparation {
         Amf(PreparedFlow),
         Linear(crate::linear::PreparedLinearFlow),
-        Sampled,
+        Sampled(Option<VacuumTerminal>),
         Ft,
     }
     let mut prepared = Vec::new();
@@ -811,7 +892,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
                 context,
             )?)
         } else if options.sampled_reduction && !options.refine_basis && family.loops.len() > 1 {
-            Preparation::Sampled
+            Preparation::Sampled(vacuum_terminal_plan(&family, &integrals, options)?)
         } else {
             Preparation::Amf(PreparedFlow::new(
                 &family,
@@ -859,16 +940,16 @@ pub(crate) fn solve_integral_projections_with_preparer(
                             Preparation::Linear(flow) => {
                                 flow.evaluate(epsilon, refined, backend, context)?.values
                             }
-                            Preparation::Sampled => PreparedFlow::new_at_epsilon(
+                            Preparation::Sampled(terminal) => evaluate_sampled_targets(
                                 family,
                                 integrals,
-                                &KinematicPoint::default(),
-                                backend,
-                                refined,
-                                context,
+                                terminal.as_ref(),
                                 epsilon,
-                            )?
-                            .evaluate(epsilon, refined, &boundary, context)?,
+                                refined,
+                                backend,
+                                &boundary,
+                                context,
+                            )?,
                             Preparation::Ft => integrals
                                 .iter()
                                 .map(|i| ft.evaluate(family, i, epsilon, refined))
