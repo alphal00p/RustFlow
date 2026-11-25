@@ -11,6 +11,14 @@ pub struct LeadingBoundary {
 }
 
 pub trait BoundaryProvider: Send + Sync {
+    /// Whether this provider matches a complete inventory of physical powers
+    /// at auxiliary-mass infinity and enforces zero on all absent classes.
+    /// A provider of leading data or arbitrary matching constants cannot
+    /// certify that an unrecognized sampled homogeneous mode is absent.
+    fn matches_complete_regions(&self) -> bool {
+        false
+    }
+
     /// Match the explicitly prepared deformation. Custom providers which use
     /// `constants` retain their supplied-boundary contract; automatic providers
     /// must use this mask rather than reconstructing it from evaluation options.

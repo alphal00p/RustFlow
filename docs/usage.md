@@ -40,6 +40,14 @@ to that one epsilon value. `solve_prepared` accepts a custom `BoundaryProvider`.
 A `TerminalProvider` can augment recursive terminal integrals through
 `RecursiveBoundary::with_terminal`.
 
+When reducing at a fixed epsilon, a redundant differential system can contain
+homogeneous solutions outside the physical hard/soft expansion. At multiloop
+auxiliary-mass infinity, the recursive provider matches the full inventory
+of region powers. A rational indicial root without a dimensional lift can
+pass this check only when its matched integration constant is exactly zero.
+Ambiguous lifts and unresolved resonances still fail. The physical endpoint
+retains the original dimensional-lift requirement.
+
 For unrelated linear ODEs, construct `DifferentialSystem { variable, matrix }`,
 compile at a `Precision` and parameter map, then call `transport` with supplied
 `BoundaryData` and a path. `plan_path` constructs pole-avoiding paths with a

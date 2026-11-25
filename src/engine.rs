@@ -8,6 +8,8 @@ use symbolica::prelude::*;
 
 mod euclidean;
 mod frobenius_cache;
+#[cfg(test)]
+mod sampled_infinity_tests;
 mod supplied;
 pub use supplied::SuppliedAuxiliarySystem;
 mod spectral;
@@ -166,12 +168,33 @@ impl PreparedFlow {
         Ok(flow)
     }
 
-    fn lift_exponents(&self, basis: &mut frobenius::FrobeniusBasis) -> Result<()> {
+    fn lift_exponents(
+        &self,
+        basis: &mut frobenius::FrobeniusBasis,
+        allow_unmatched: bool,
+    ) -> Result<Vec<usize>> {
         let Some(epsilon) = &self.epsilon_sample else {
-            return Ok(());
+            return Ok(Vec::new());
         };
-        let limit = 2 * self.family.loops.len() as i64;
-        for column in &mut basis.columns {
+        Self::lift_sampled_exponents(
+            basis,
+            epsilon,
+            self.family.epsilon,
+            self.family.loops.len(),
+            allow_unmatched,
+        )
+    }
+
+    fn lift_sampled_exponents(
+        basis: &mut frobenius::FrobeniusBasis,
+        epsilon: &Rational,
+        regulator: Symbol,
+        loops: usize,
+        allow_unmatched: bool,
+    ) -> Result<Vec<usize>> {
+        let limit = 2 * loops as i64;
+        let mut unmatched = Vec::new();
+        for (index, column) in basis.columns.iter_mut().enumerate() {
             let value = if let AtomView::Num(n) = column.exponent.as_view() {
                 if let symbolica::coefficient::Coefficient::Complex(c) =
                     n.get_coeff_view().to_owned()
@@ -198,6 +221,12 @@ impl PreparedFlow {
                         .then_some((base, slope))
                 })
                 .collect::<Vec<_>>();
+            if candidates.is_empty() && allow_unmatched {
+                // Preserve the exact rational exponent. Full region matching
+                // must subsequently prove its homogeneous constant is zero.
+                unmatched.push(index);
+                continue;
+            }
             if candidates.len() != 1 {
                 return Err(Error::Unsupported(format!(
                     "sample epsilon={epsilon} does not uniquely identify dimensional indicial sector {value} ({} candidates); a redundant reduction basis may require a deeper IBP search",
@@ -205,10 +234,28 @@ impl PreparedFlow {
                 )));
             }
             let (base, slope) = &candidates[0];
-            column.exponent =
-                Atom::num(base.clone()) + Atom::num(*slope) * Atom::var(self.family.epsilon);
+            column.exponent = Atom::num(base.clone()) + Atom::num(*slope) * Atom::var(regulator);
         }
-        Ok(())
+        // Without an epsilon lift on either side, an integer difference
+        // between two sampled exponents could be an accidental resonance.
+        // Defer such cases to symbolic preparation.
+        for (i, &index) in unmatched.iter().enumerate() {
+            for &prior in &unmatched[..i] {
+                let delta = (&basis.columns[index].exponent - &basis.columns[prior].exponent)
+                    .together()
+                    .cancel();
+                if let AtomView::Num(value) = delta.as_view()
+                    && let symbolica::coefficient::Coefficient::Complex(c) =
+                        value.get_coeff_view().to_owned()
+                    && c.re.is_integer()
+                {
+                    return Err(Error::Unsupported(
+                        "resonant unmatched sampled exponents at auxiliary-mass infinity".into(),
+                    ));
+                }
+            }
+        }
+        Ok(unmatched)
     }
 
     pub fn evaluate(
@@ -308,7 +355,10 @@ impl PreparedFlow {
             .frobenius_preparations
             .get(&self.system, true, context)?
             .evaluate(p, &parameters, options.series_order, context)?;
-        self.lift_exponents(&mut infinity)?;
+        let unmatched = self.lift_exponents(
+            &mut infinity,
+            self.family.loops.len() > 1 && boundary.matches_complete_regions(),
+        )?;
         ensure_generic_indicial(&infinity, &parameters)?;
         stage("generating and matching native asymptotic boundary regions")?;
         let constants = boundary.constants_with_deformation(
@@ -319,6 +369,7 @@ impl PreparedFlow {
             p,
             &infinity,
         )?;
+        check_unmatched_infinity_constants(&infinity, &constants, &unmatched)?;
         let maximum = compiled
             .poles
             .iter()
@@ -390,7 +441,7 @@ impl PreparedFlow {
             .frobenius_preparations
             .get(&self.system, false, context)?
             .evaluate(p, &parameters, options.series_order, context)?;
-        self.lift_exponents(&mut endpoint)?;
+        self.lift_exponents(&mut endpoint, false)?;
         ensure_generic_indicial(&endpoint, &parameters)?;
         let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
         stage("extracting the dimensionally regulated physical limit")?;
@@ -425,6 +476,27 @@ impl PreparedFlow {
             .transpose()?;
         Ok((values, arm))
     }
+}
+
+fn check_unmatched_infinity_constants(
+    basis: &frobenius::FrobeniusBasis,
+    constants: &[ComplexFloat],
+    unmatched: &[usize],
+) -> Result<()> {
+    if constants.len() != basis.columns.len() {
+        return Err(Error::InvalidInput(
+            "boundary constant vector dimension".into(),
+        ));
+    }
+    for &index in unmatched {
+        if constants[index] != basis.precision.zero() {
+            return Err(Error::Unsupported(format!(
+                "unmatched sampled indicial sector {} has nonzero amplitude at auxiliary-mass infinity",
+                basis.columns[index].exponent
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_generic_indicial(

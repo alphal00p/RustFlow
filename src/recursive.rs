@@ -435,6 +435,10 @@ fn vacuum_terminal(
 }
 
 impl BoundaryProvider for RecursiveBoundary<'_> {
+    fn matches_complete_regions(&self) -> bool {
+        true
+    }
+
     fn leading(
         &self,
         family: &IntegralFamily,
