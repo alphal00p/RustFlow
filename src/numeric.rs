@@ -381,9 +381,19 @@ pub fn solve(
 
 pub(crate) fn solve_constraints(
     p: Precision,
+    a: Vec<Vec<ComplexFloat>>,
+    b: Vec<ComplexFloat>,
+    columns: usize,
+) -> Result<Vec<ComplexFloat>> {
+    solve_constraints_at_digits(p, a, b, columns, p.bits / 5)
+}
+
+pub(crate) fn solve_constraints_at_digits(
+    p: Precision,
     mut a: Vec<Vec<ComplexFloat>>,
     mut b: Vec<ComplexFloat>,
     columns: usize,
+    check_digits: u32,
 ) -> Result<Vec<ComplexFloat>> {
     if a.len() != b.len() || a.iter().any(|r| r.len() != columns) {
         return Err(Error::InvalidInput("constraint dimensions".into()));
@@ -391,7 +401,7 @@ pub(crate) fn solve_constraints(
     let equations = (a.clone(), b.clone());
     let mut row = 0;
     let mut pivots = Vec::new();
-    let tolerance = p.tolerance(p.bits / 5);
+    let tolerance = p.tolerance(check_digits);
     for col in 0..columns {
         let Some(pivot) = (row..a.len())
             .max_by(|&i, &j| p.norm(&a[i][col]).partial_cmp(&p.norm(&a[j][col])).unwrap())

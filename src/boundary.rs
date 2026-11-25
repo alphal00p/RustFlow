@@ -1,6 +1,6 @@
 //! Boundary providers and matching of asymptotic data to a Frobenius basis.
 use crate::frobenius::FrobeniusBasis;
-use crate::numeric::solve_constraints;
+use crate::numeric::solve_constraints_at_digits;
 use crate::{ComplexFloat as C, Error, Integral, IntegralFamily, Precision, Result};
 use symbolica::prelude::*;
 
@@ -168,6 +168,13 @@ impl FrobeniusBasis {
     /// Fix constants from asymptotic leading coefficients and absence of other
     /// power sectors. Only valid when the provider supplies all contributing regions.
     pub fn match_leading(&self, leading: &[LeadingBoundary]) -> Result<Vec<C>> {
+        self.match_leading_at_digits(leading, self.precision.bits / 5)
+    }
+    pub(crate) fn match_leading_at_digits(
+        &self,
+        leading: &[LeadingBoundary],
+        check_digits: u32,
+    ) -> Result<Vec<C>> {
         let p = self.precision;
         let n = self.columns.len();
         if leading.len() != n {
@@ -229,7 +236,7 @@ impl FrobeniusBasis {
                 });
             }
         }
-        solve_constraints(p, equations, rhs, n)
+        solve_constraints_at_digits(p, equations, rhs, n, check_digits)
     }
 }
 
@@ -244,6 +251,13 @@ impl FrobeniusBasis {
     /// Match every supplied power and require logarithmic coefficients to vanish.
     /// Distinct epsilon-dependent exponent classes are kept separate.
     pub fn match_regions(&self, data: &[Vec<RegionBoundary>]) -> Result<Vec<C>> {
+        self.match_regions_at_digits(data, self.precision.bits / 5)
+    }
+    pub(crate) fn match_regions_at_digits(
+        &self,
+        data: &[Vec<RegionBoundary>],
+        check_digits: u32,
+    ) -> Result<Vec<C>> {
         let p = self.precision;
         let n = self.columns.len();
         if data.len() != n {
@@ -387,7 +401,7 @@ impl FrobeniusBasis {
                 rhs.push(p.zero());
             }
         }
-        solve_constraints(p, rows, rhs, n)
+        solve_constraints_at_digits(p, rows, rhs, n, check_digits)
     }
 }
 
@@ -399,6 +413,14 @@ impl FrobeniusBasis {
         &self,
         powers: &[Vec<Atom>],
         max_half_order: usize,
+    ) -> Result<Vec<Vec<Option<usize>>>> {
+        self.region_orders_at_digits(powers, max_half_order, self.precision.bits / 5)
+    }
+    pub(crate) fn region_orders_at_digits(
+        &self,
+        powers: &[Vec<Atom>],
+        max_half_order: usize,
+        check_digits: u32,
     ) -> Result<Vec<Vec<Option<usize>>>> {
         use std::collections::BTreeMap;
         let p = self.precision;
@@ -419,7 +441,7 @@ impl FrobeniusBasis {
             .iter()
             .map(|regions| vec![None; regions.len()])
             .collect();
-        let mut independent = IndependentBoundaryRows::new(p);
+        let mut independent = IndependentBoundaryRows::new(p, check_digits);
         // Classes absent from every region have zero integration constants.
         for (j, column) in self.columns.iter().enumerate() {
             if !powers
@@ -521,12 +543,14 @@ fn half_offset(a: &Atom, b: &Atom) -> Option<i64> {
 
 struct IndependentBoundaryRows {
     p: Precision,
+    tolerance: Float,
     rows: Vec<(usize, Vec<C>)>,
 }
 impl IndependentBoundaryRows {
-    fn new(p: Precision) -> Self {
+    fn new(p: Precision, check_digits: u32) -> Self {
         Self {
             p,
+            tolerance: p.tolerance(check_digits),
             rows: Vec::new(),
         }
     }
@@ -538,7 +562,7 @@ impl IndependentBoundaryRows {
                 row[j] = p.sub(&row[j], &p.mul(&factor, &previous[j]));
             }
         }
-        let Some(pivot) = row.iter().position(|v| p.norm(v) > p.tolerance(p.bits / 5)) else {
+        let Some(pivot) = row.iter().position(|v| p.norm(v) > self.tolerance) else {
             return false;
         };
         row[..pivot].fill(p.zero());

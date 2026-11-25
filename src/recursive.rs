@@ -471,6 +471,7 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         solutions: &FrobeniusBasis,
     ) -> Result<Vec<ComplexFloat>> {
         crate::boundary::validate_deformation_mask(family, shifted)?;
+        let check_digits = boundary_constraint_digits(self.options, p)?;
         if family.loops.len() == 1
             && crate::boundary::all_physical_lines_shifted(family, shifted)
             && family
@@ -478,7 +479,8 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                 .iter()
                 .all(|d| d.scalar_products.first() == Some(&Atom::num(1)))
         {
-            return solutions.match_leading(&self.leading(family, basis, epsilon, p)?);
+            return solutions
+                .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits);
         }
         let regions = crate::regions::enumerate_regions(family, 10000)?;
         let parameters =
@@ -495,7 +497,7 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
-        let orders = solutions.region_orders(&powers, 32)?;
+        let orders = solutions.region_orders_at_digits(&powers, 32, check_digits)?;
         self.context.emit(Progress::BoundaryPlan {
             basis_size: basis.len(),
             region_series: orders
@@ -628,18 +630,34 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
             data[coefficient.component][coefficient.series].coefficients[coefficient.order] =
                 p.mul(&value, &coefficient.jacobian);
         }
-        solutions.match_regions(&data)
+        solutions.match_regions_at_digits(&data, check_digits)
     }
 }
 
-/// Options for boundary children that are evaluated in the parent's working
-/// precision `p`.
+fn nominal_working_digits(parent: &FlowOptions, p: Precision) -> u32 {
+    (((u64::from(p.bits.saturating_sub(16)) * 1000) / 3322) as u32)
+        .saturating_sub(parent.arithmetic_guard_digits)
+        .max(parent.digits + parent.guard_digits)
+}
+
+fn boundary_constraint_digits(parent: &FlowOptions, p: Precision) -> Result<u32> {
+    if parent.arithmetic_guard_digits == 0 {
+        return Ok(p.bits / 5);
+    }
+    // Keep the unguarded epsilon profile's check on every equation. Extra
+    // arithmetic precision still applies to every pivot and every residual.
+    Ok(Precision::decimal(nominal_working_digits(parent, p))?
+        .bits
+        .min(p.bits)
+        / 5)
+}
+
+/// Options for boundary children that are evaluated in the parent's working precision.
 fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     let mut options = parent.clone();
     // Extra arithmetic digits are not an accuracy target: children keep
     // the parent's targets and receive the same extra digits themselves.
-    let working_digits = (((u64::from(p.bits.saturating_sub(16)) * 1000) / 3322) as u32)
-        .saturating_sub(options.arithmetic_guard_digits);
+    let working_digits = nominal_working_digits(parent, p);
     let extra = working_digits.saturating_sub(options.digits + options.guard_digits);
     options.guard_digits = options
         .guard_digits
@@ -652,6 +670,80 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
 #[cfg(test)]
 mod arithmetic_guard_tests {
     use super::*;
+
+    #[test]
+    fn arithmetic_guard_preserves_region_checks_across_epsilon_grids() {
+        use crate::frobenius::FrobeniusColumn;
+        let plain = FlowOptions {
+            digits: 20,
+            ..Default::default()
+        };
+        let guarded = FlowOptions {
+            arithmetic_guard_digits: 160,
+            ..plain.clone()
+        };
+        for digits in [116, 156, 196, 236] {
+            let nominal = Precision::decimal(digits).unwrap();
+            let working = Precision::decimal(digits + 160).unwrap();
+            assert_eq!(
+                boundary_constraint_digits(&plain, nominal).unwrap(),
+                boundary_constraint_digits(&guarded, working).unwrap()
+            );
+        }
+        let p = Precision::decimal(396).unwrap();
+        let digits = boundary_constraint_digits(&guarded, p).unwrap();
+        assert_eq!((p.bits, digits), (1332, 160));
+        // y(z) = c(1+z). Its two boundary coefficients independently fix c.
+        let basis = FrobeniusBasis {
+            precision: p,
+            columns: vec![FrobeniusColumn {
+                exponent: Atom::zero(),
+                coefficients: vec![vec![vec![p.i(1)]]; 2],
+            }],
+        };
+        let data = |size| {
+            vec![vec![RegionBoundary {
+                exponent: Atom::zero(),
+                coefficients: vec![
+                    p.i(1),
+                    p.add(&p.i(1), &ComplexFloat::new(p.tolerance(size), p.real(0))),
+                ],
+            }]]
+        };
+        assert!(matches!(
+            basis.match_regions(&data(194)),
+            Err(Error::Numerical(_))
+        ));
+        let accepted = basis.match_regions_at_digits(&data(194), digits).unwrap();
+        assert!(p.close(&accepted[0], &p.i(1), digits));
+        assert!(matches!(
+            basis.match_regions_at_digits(&data(150), digits),
+            Err(Error::Numerical(_))
+        ));
+        // A tiny pivot alone cannot fix a constant at the nominal cutoff,
+        // even when extra arithmetic digits can represent it.
+        let weak = FrobeniusBasis {
+            precision: p,
+            columns: vec![FrobeniusColumn {
+                exponent: Atom::zero(),
+                coefficients: vec![vec![vec![ComplexFloat::new(p.tolerance(200), p.real(0))]]],
+            }],
+        };
+        assert!(matches!(
+            weak.region_orders_at_digits(&[vec![Atom::zero()]], 0, digits),
+            Err(Error::IncompleteReduction(_))
+        ));
+        assert!(matches!(
+            weak.match_regions_at_digits(
+                &[vec![RegionBoundary {
+                    exponent: Atom::zero(),
+                    coefficients: vec![p.i(1)]
+                }]],
+                digits
+            ),
+            Err(Error::IncompleteReduction(_))
+        ));
+    }
 
     fn targets(options: &FlowOptions) -> String {
         let mut options = options.clone();
