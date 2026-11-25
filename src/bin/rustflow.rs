@@ -24,6 +24,7 @@ type CliResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Settings {
     digits: u32,
     guard_digits: u32,
+    arithmetic_guard_digits: u32,
     series_order: usize,
     pade_degree: Option<usize>,
     residual_arithmetic: String,
@@ -52,6 +53,7 @@ impl Default for Settings {
         Self {
             digits: f.digits,
             guard_digits: f.guard_digits,
+            arithmetic_guard_digits: f.arithmetic_guard_digits,
             series_order: f.series_order,
             pade_degree: None,
             residual_arithmetic: "ball".into(),
@@ -81,6 +83,7 @@ impl Settings {
         let options = FlowOptions {
             digits: self.digits,
             guard_digits: self.guard_digits,
+            arithmetic_guard_digits: self.arithmetic_guard_digits,
             series_order: self.series_order,
             pade: self.pade_degree.map(|degree| PadeOptions {
                 degree,
@@ -1116,6 +1119,22 @@ fn main() {
 #[cfg(test)]
 mod step_size_settings_tests {
     use super::*;
+    #[test]
+    fn extra_arithmetic_precision_preserves_accuracy_settings() {
+        let path = Path::new(".");
+        assert_eq!(
+            Settings::default()
+                .options(path)
+                .unwrap()
+                .arithmetic_guard_digits,
+            0
+        );
+        let configured: Settings =
+            serde_json::from_value(json!({"arithmetic_guard_digits":160})).unwrap();
+        let options = configured.options(path).unwrap();
+        assert_eq!(options.arithmetic_guard_digits, 160);
+        assert_eq!((options.digits, options.guard_digits), (20, 40));
+    }
     #[test]
     fn recursive_cache_is_opt_in_and_relative_to_the_card() {
         let root = Path::new("/tmp/test-card");

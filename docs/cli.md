@@ -98,6 +98,12 @@ refinement to establish its verified digits. The `transport` command's
 `cache_directory` holds verified physical boundary seeds with separate
 accuracy and continuation requirements.
 
+`options.arithmetic_guard_digits` (also a Python `EvaluationOptions`
+keyword) defaults to zero. A positive value adds decimal digits of working
+precision for prepared AMF transport and its recursive boundaries, retaining
+the requested accuracy and local-error targets. This differs from
+`guard_digits`, which also participates in ordinary fit precision selection.
+
 `options.mass_mode` accepts `"automatic"` (the default), `"all"`, `"mass"`,
 `"propagator"`, `"branch"`, or `"loop"`. To select particular physical
 propagators, set `"deformed_propagator_slots": [2]`. Slots are zero-based
