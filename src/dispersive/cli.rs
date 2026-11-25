@@ -23,7 +23,7 @@
 //! LANESPEC = {"de", "class_config", "chain", "p14_sample", "template", "m0", "minf", "w", "wf", "two_precision": "dW,dWF",
 //! optional "input_budget", "p14_producer", "accept_digits" (default: the threshold recorded by the producer), "require_quality"
 //! (refuse a P14 sample without a gluing quality record)}. The P14 sample's gluing quality (RustFlow main >= 444c9571) is re-checked
-//! with spectral::gluing::GluingAcceptance (Acceptance::Require semantics; a sample produced with --no-acceptance is refused) and
+//! with spectral::quality::GluingAcceptance (Acceptance::Require semantics; a sample produced with --no-acceptance is refused) and
 //! carried into the provenance. (paths may
 //! contain {d0} = NUM_DEN of the sample's d0). Resumable like the sample (its own stage files under <workdir>/lane).
 //! Hidden diagnostic flags (not part of a production run): --lane-only 1 (stop after the lane stage, print its provenance);
@@ -1012,7 +1012,7 @@ pub fn lane_stage(
 }
 
 /// Acceptance::Require on a P14 sample's recorded gluing quality (RustFlow main >= 444c9571 writes `quality`): rebuilt as
-/// spectral::gluing::GluingQuality and checked by GluingAcceptance::violations at `min_digits` (default: the producer's recorded
+/// spectral::quality::GluingQuality and checked by GluingAcceptance::violations at `min_digits` (default: the producer's recorded
 /// threshold). Ok(record for the provenance) or Err(violations). A sample without a record passes only if `require` is false.
 pub fn p14_quality_gate(
     sample: &Value,
@@ -1034,7 +1034,7 @@ pub fn p14_quality_gate(
         .or(q["acceptance"]["min_digits"].as_f64())
         .ok_or("no acceptance threshold recorded or given")?;
     let f = |k: &str| q[k].as_f64().unwrap_or(f64::NAN);
-    let gq = crate::spectral::gluing::GluingQuality {
+    let gq = crate::spectral::quality::GluingQuality {
         min_master_tail_split_digits: f("min_master_tail_split_digits"),
         min_contour_tail_split_digits: f("min_contour_tail_split_digits"),
         min_asym_vs_node_digits: f("min_asym_vs_node_digits"),
@@ -1043,7 +1043,7 @@ pub fn p14_quality_gate(
         log_terms_residual: f("log_terms_residual"),
         endpoint_imaginary_relative: f("endpoint_imaginary_relative"),
     };
-    let v = crate::spectral::gluing::GluingAcceptance { min_digits: thr }.violations(&gq);
+    let v = crate::spectral::quality::GluingAcceptance { min_digits: thr }.violations(&gq);
     if !v.is_empty() {
         return Err(format!("gluing acceptance at {thr} digits violated: {v:?}"));
     }

@@ -32,6 +32,7 @@ use crate::{Error, Result};
 
 #[cfg(feature = "automatic")]
 pub mod gluing;
+pub mod quality;
 
 pub type R = rug::Float;
 pub type C = rug::Complex;
