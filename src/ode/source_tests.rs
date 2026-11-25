@@ -148,6 +148,70 @@ fn ordinary_transport_uses_the_same_exact_source_evidence() {
 }
 
 #[test]
+fn shorter_step_can_certify_a_width_limited_exact_source_and_recertification_preserves_the_step() {
+    let p = Precision::decimal(60).unwrap();
+    let a = Atom::num(Integer::from(2).pow(300) + Integer::one());
+    // y0' = a y1 - (a/2) y2 vanishes identically for this boundary.
+    // The outward-rounded products still produce a nonzero enclosure width.
+    let system = DifferentialSystem {
+        variable: variable(),
+        matrix: vec![
+            vec![Atom::zero(), a.clone(), -a / Atom::num(2)],
+            vec![Atom::zero(); 3],
+            vec![Atom::zero(); 3],
+        ],
+    }
+    .compile(p, &Default::default())
+    .unwrap();
+    let initial = BoundaryData {
+        point: p.zero(),
+        values: vec![p.zero(), p.i(1), p.i(2)],
+    };
+    let settings = options(60);
+    let (_, chart) = system
+        .local_chart_with_options(
+            &initial.point,
+            &initial.values,
+            80,
+            &(),
+            &settings,
+            &RunContext::default(),
+        )
+        .unwrap();
+    let unit_bound = system
+        .whole_segment_residual(&chart, &p.i(1))
+        .unwrap()
+        .unwrap();
+    assert!(unit_bound[0] > p.real(0));
+    let tolerance = p.tolerance(50);
+    // This constant defect scales linearly with the trial radius. Choose an
+    // interval whose whole-disk bound is 1.5 times the same solver tolerance.
+    let target = ComplexFloat::new(tolerance.clone() * 3 / 2 / &unit_bound[0], p.real(0));
+    assert!(matches!(
+        system.whole_segment_residual_with_budget(&chart, &target, &initial.values, &tolerance),
+        Err(Error::InsufficientPrecision { .. })
+    ));
+    assert!(
+        system
+            .whole_segment_residual_with_budget(
+                &chart,
+                &p.scale(&target, 1, 2),
+                &initial.values,
+                &tolerance
+            )
+            .unwrap()
+            .unwrap()[0]
+            < tolerance
+    );
+    let result = system
+        .transport(&initial, &[target], &settings, &RunContext::default())
+        .unwrap();
+    assert_eq!(result.values, initial.values);
+    assert_eq!(result.diagnostics.steps, 1);
+    assert_eq!(result.diagnostics.rejected_steps, 0);
+}
+
+#[test]
 fn exact_polynomial_cancellation_and_epsilon_channels_are_preserved() {
     let p = Precision::decimal(60).unwrap();
     let ordinary = DifferentialSystem {

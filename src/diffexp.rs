@@ -550,6 +550,9 @@ pub(crate) fn rational_disk_bound(
 }
 
 impl SeriesSystem for CompiledEpsilonSystem {
+    fn exact_taylor_source(&self) -> Option<(&CompiledSystem, usize)> {
+        Some((&self.rows, self.count))
+    }
     type State = ();
     type Chart = crate::ode::residual::RationalResidualChart;
     fn initial_state(&self, _: &BoundaryData) -> Result<()> {

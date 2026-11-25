@@ -356,15 +356,7 @@ impl ExactSourceResidual {
             if let Some((values, tolerance)) = budget {
                 // Use a lower component modulus for the mixed-scale budget so
                 // rounding cannot enlarge the allowed local error.
-                let re = values[i].re.norm();
-                let im = values[i].im.norm();
-                let magnitude = if re > im { re } else { im };
-                let scale = if magnitude > p.real(1) {
-                    magnitude
-                } else {
-                    p.real(1)
-                };
-                let threshold = tolerance.mul_round(&scale, p.bits, RoundingDirection::Down);
+                let threshold = local_budget(p, &values[i], tolerance);
                 if threshold.is_zero() {
                     return Err(Error::InsufficientPrecision {
                         minimum_bits: p.bits.saturating_mul(2),
@@ -403,6 +395,33 @@ fn real_upper(value: &RealBall) -> Float {
     let lower = value.lower_bound().norm();
     let upper = value.upper_bound().norm();
     if lower > upper { lower } else { upper }
+}
+
+/// Compare certified upper bounds to the same downward-rounded local
+/// threshold used by the exact-source enclosure.
+pub(crate) fn bounds_fit_budget(
+    p: Precision,
+    bounds: &[Float],
+    values: &[C],
+    tolerance: &Float,
+) -> bool {
+    bounds.len() == values.len()
+        && bounds
+            .iter()
+            .zip(values)
+            .all(|(bound, value)| *bound <= local_budget(p, value, tolerance))
+}
+
+fn local_budget(p: Precision, value: &C, tolerance: &Float) -> Float {
+    let re = value.re.norm();
+    let im = value.im.norm();
+    let magnitude = if re > im { re } else { im };
+    let scale = if magnitude > p.real(1) {
+        magnitude
+    } else {
+        p.real(1)
+    };
+    tolerance.mul_round(&scale, p.bits, RoundingDirection::Down)
 }
 
 pub(crate) fn complex_upper(value: &ComplexBall, p: Precision) -> Float {

@@ -10,7 +10,7 @@ use super::source::{
 };
 use crate::{CancellationToken, ComplexFloat as C, Error, Precision, Result};
 use std::sync::{Arc, Mutex};
-use symbolica::domains::float::{FloatField, RoundingDirection};
+use symbolica::domains::float::FloatField;
 use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::prelude::*;
 
@@ -651,19 +651,7 @@ impl AdaptiveResidual {
                     return result;
                 };
                 match result {
-                    Ok(bounds)
-                        if bounds.iter().zip(values).all(|(bound, value)| {
-                            let re = value.re.norm();
-                            let im = value.im.norm();
-                            let magnitude = if re > im { re } else { im };
-                            let scale = if magnitude > p.real(1) {
-                                magnitude
-                            } else {
-                                p.real(1)
-                            };
-                            *bound <= tolerance.mul_round(&scale, p.bits, RoundingDirection::Down)
-                        }) =>
-                    {
+                    Ok(bounds) if source::bounds_fit_budget(p, &bounds, values, tolerance) => {
                         Ok(bounds)
                     }
                     Err(error @ (Error::InvalidInput(_) | Error::Cancelled)) => Err(error),

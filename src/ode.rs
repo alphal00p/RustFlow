@@ -746,6 +746,11 @@ pub(crate) trait SeriesSystem {
     fn precision(&self) -> Precision;
     fn dimension(&self) -> usize;
     fn poles(&self) -> &[C];
+    /// Original rational rows and number of coupled epsilon orders, for an
+    /// independently rounded defect certificate of the stored Taylor polynomial.
+    fn exact_taylor_source(&self) -> Option<(&CompiledSystem, usize)> {
+        None
+    }
     /// Owners with a bounded high-order chart implementation provide its
     /// conservative workspace estimate. Other owners retain the former cap.
     fn extended_order_workspace_bytes(&self, _order: usize) -> Result<u128> {
@@ -840,6 +845,9 @@ pub(crate) trait SeriesSystem {
 impl SeriesSystem for CompiledSystem {
     type State = ();
     type Chart = RationalResidualChart;
+    fn exact_taylor_source(&self) -> Option<(&CompiledSystem, usize)> {
+        Some((self, 1))
+    }
     fn initial_state(&self, _: &BoundaryData) -> Result<()> {
         Ok(())
     }
@@ -1106,8 +1114,67 @@ struct StepTrial<'a, S: SeriesSystem> {
     conditioning: &'a ConditioningChart,
     conditioning_digits: u32,
     pade: Option<&'a pade::RationalCandidate>,
+    context: &'a RunContext,
+    retained_bytes: u128,
 }
 impl<S: SeriesSystem> StepTrial<'_, S> {
+    /// Re-enclose precisely the same dyadic polynomial against the same
+    /// rational source. Increasing interval arithmetic precision cannot
+    /// restore a wrong Taylor coefficient or relax the error budget.
+    fn recertify(&self, minimum_bits: u32, step: &C, values: &[C]) -> Result<Option<Vec<Float>>> {
+        let Some((system, channels)) = self.system.exact_taylor_source() else {
+            return Ok(None);
+        };
+        let p = Precision {
+            bits: minimum_bits.min(system.p.bits.saturating_mul(2)),
+        };
+        if p.bits <= system.p.bits {
+            return Ok(None);
+        }
+        self.context.cancellation.check()?;
+        let mapped;
+        let (compiled, center) = match self.coordinate {
+            TaylorCoordinate::Identity => (system, self.center.clone()),
+            _ => {
+                mapped = system.in_coordinate(self.coordinate)?;
+                (&mapped, system.p.zero())
+            }
+        };
+        // The old chart coexists with a new one of at most twice its limb
+        // width. Include the actual transformed source degrees in the estimate.
+        let workspace = compiled.taylor_workspace_bytes(self.coefficients.len() - 1, channels);
+        if workspace
+            .saturating_mul(3)
+            .saturating_add(self.retained_bytes)
+            > crate::series_limits::MAX_ESTIMATED_BYTES
+        {
+            return Ok(None);
+        }
+        let source = source::ExactSourceResidual::new(
+            p,
+            &compiled.exact_source_rows,
+            &center,
+            self.coefficients,
+            channels,
+        )?;
+        self.context.cancellation.check()?;
+        let bounds = match source.defect_bounds(p, step, Some((values, self.tolerance))) {
+            Ok(bounds) => bounds,
+            Err(Error::Accuracy(_) | Error::InsufficientPrecision { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Preserve the original precision hint when tighter intervals still
+        // cannot certify the candidate, including genuine cancellation loss.
+        if source::bounds_fit_budget(p, &bounds, values, self.tolerance) {
+            self.context.emit(Progress::Stage {
+                name: format!("recertified the Taylor source defect at {} bits", p.bits),
+            })?;
+            Ok(Some(bounds))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn evaluate(
         &self,
         step: &C,
@@ -1237,6 +1304,14 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
             Err(Error::Accuracy(message)) => {
                 *rejection = format!("whole-segment differential defect: {message}");
                 return Ok(None);
+            }
+            Err(error @ Error::InsufficientPrecision { minimum_bits, .. })
+                if candidate.is_none() =>
+            {
+                Some(
+                    self.recertify(minimum_bits, &local, &values)?
+                        .ok_or(error)?,
+                )
             }
             Err(error) => return Err(error),
         };
@@ -1488,6 +1563,8 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 conditioning: &conditioning,
                 conditioning_digits: options.digits,
                 pade: pade.as_deref(),
+                context,
+                retained_bytes,
             };
             let bracketed = options.step_size_strategy == StepSizeStrategy::Bracketed;
             let mut accepted = None;

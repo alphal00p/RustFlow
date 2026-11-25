@@ -219,6 +219,8 @@ fn mapped_trial_uses_declared_point_for_local_argument_jacobian_and_state() -> R
         tolerance: &tolerance,
         conditioning: &conditioning,
         conditioning_digits: 20,
+        context: &RunContext::default(),
+        retained_bytes: 0,
     }
     .evaluate(&delta, &mut String::new(), &mut FlowDiagnostics::default())?
     .expect("the exact mapped quadratic must pass the shared predicate");
