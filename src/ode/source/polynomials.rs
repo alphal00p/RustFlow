@@ -12,6 +12,7 @@ pub(super) fn construct<T>(
     channels: usize,
     dyadic: impl Fn(&C) -> T,
     exact: impl Fn(&Gaussian) -> T,
+    shift_source: impl Fn(Polynomial<T>, &T, &Arc<PolyVariable>) -> Polynomial<T>,
     multiply_solution: impl Fn(&Polynomial<T>, &Polynomial<T>, &Arc<PolyVariable>) -> Polynomial<T>,
 ) -> (
     Vec<Polynomial<T>>,
@@ -24,18 +25,21 @@ where
     let size = n * channels;
     let variable = Arc::new(PolyVariable::Temporary(0));
     let polynomial = |a| Polynomial::from_coefficients(&ring, a, variable.clone());
-    let exact_polynomial = |a: &[Gaussian]| polynomial(a.iter().map(&exact).collect());
+    let shifted = |a: &[Gaussian]| {
+        let source = polynomial(a.iter().map(&exact).collect());
+        shift_source(source, &center, &variable)
+    };
     let solutions = (0..size)
         .map(|i| polynomial(coefficients.iter().map(|r| dyadic(&r[i])).collect()))
         .collect::<Vec<_>>();
     let mut residuals = vec![polynomial(vec![ring.zero()]); size];
     let mut denominators = Vec::with_capacity(n);
     for (i, row) in rows.iter().enumerate() {
-        let denominator = exact_polynomial(&row.denominator).shift_var(&center);
+        let denominator = shifted(&row.denominator);
         let entries = row
             .entries
             .iter()
-            .map(|(j, a)| (*j, exact_polynomial(a).shift_var(&center)))
+            .map(|(j, a)| (*j, shifted(a)))
             .collect::<Vec<_>>();
         for channel in 0..channels {
             let index = channel * n + i;
@@ -52,16 +56,15 @@ where
         let factors = row
             .denominator_factors
             .iter()
-            .map(|(a, multiplicity)| (exact_polynomial(a).shift_var(&center), *multiplicity))
+            .map(|(a, multiplicity)| (shifted(a), *multiplicity))
             .collect();
         denominators.push((denominator, factors));
     }
     (residuals, denominators)
 }
 
-/// The solution polynomial consists of stored dyadics. In a product with a
-/// nonzero point interval, monotonicity selects the same two directed corners
-/// as the exhaustive interval product.
+/// In a product with a nonzero stored dyadic, monotonicity selects the same
+/// two directed corners as the exhaustive interval product.
 fn multiply_by_point(interval: &RealBall, point: &RealBall) -> RealBall {
     if !point.radius.is_zero()
         || point.center.is_zero()
@@ -96,6 +99,33 @@ fn multiply_coefficient(left: &ComplexBall, right: &ComplexBall) -> ComplexBall 
     ComplexBall::new(
         multiply_by_point(&left.re, &right.re) - multiply_by_point(&left.im, &right.im),
         multiply_by_point(&left.re, &right.im) + multiply_by_point(&left.im, &right.re),
+    )
+}
+
+pub(super) fn shift_complex_source(
+    polynomial: BallPolynomial,
+    center: &ComplexBall,
+    variable: &Arc<PolyVariable>,
+) -> BallPolynomial {
+    let degree = polynomial.degree();
+    if degree == 0 {
+        return polynomial;
+    }
+
+    let mut coefficients = polynomial.coefficients().to_vec();
+    // Follow the field's triangular translation in the same order. The
+    // center is usually a stored point, so only the product can use fewer
+    // directed corners.
+    for first in 0..degree {
+        for j in (first..degree).rev() {
+            let (lower, higher) = coefficients.split_at_mut(j + 1);
+            lower[j] = multiply_coefficient(&higher[0], center) + &lower[j];
+        }
+    }
+    BallPolynomial::from_coefficients(
+        polynomial.coefficient_ring(),
+        coefficients,
+        variable.clone(),
     )
 }
 
@@ -159,8 +189,18 @@ pub(super) fn promote(p: Precision, polynomial: Polynomial<RealBall>) -> BallPol
 mod tests {
     use super::*;
 
+    fn assert_same_complex_polynomial(actual: &BallPolynomial, expected: &BallPolynomial) {
+        assert_eq!(actual.coefficients().len(), expected.coefficients().len());
+        for (actual, expected) in actual.coefficients().iter().zip(expected.coefficients()) {
+            for (actual, expected) in [(&actual.re, &expected.re), (&actual.im, &expected.im)] {
+                assert_eq!(actual.center.serialize(), expected.center.serialize());
+                assert_eq!(actual.radius.serialize(), expected.radius.serialize());
+            }
+        }
+    }
+
     #[test]
-    fn point_products_match_the_directed_field() {
+    fn point_products_and_shifts_match_the_directed_field() {
         for bits in [53, 201, 614] {
             let p = Precision { bits };
             let ball = |center, radius| {
@@ -198,12 +238,18 @@ mod tests {
             ]);
             let expected = &left * &right;
             let actual = multiply_complex_solution(&left, &right, &variable);
-            assert_eq!(actual.coefficients().len(), expected.coefficients().len());
-            for (actual, expected) in actual.coefficients().iter().zip(expected.coefficients()) {
-                for (actual, expected) in [(&actual.re, &expected.re), (&actual.im, &expected.im)] {
-                    assert_eq!(actual.center.serialize(), expected.center.serialize());
-                    assert_eq!(actual.radius.serialize(), expected.radius.serialize());
-                }
+            assert_same_complex_polynomial(&actual, &expected);
+
+            for center in [
+                c(point(0), point(-2)),
+                c(point(-2), point(3)),
+                c(point(2), point(0)),
+                c(ball(4, 2), point(3)),
+                ring.zero(),
+            ] {
+                let expected = left.shift_var(&center);
+                let actual = shift_complex_source(left.clone(), &center, &variable);
+                assert_same_complex_polynomial(&actual, &expected);
             }
         }
     }
@@ -241,6 +287,7 @@ mod tests {
                 2,
                 exact_dyadic,
                 Clone::clone,
+                |polynomial, center, _| polynomial.shift_var(center),
                 |left, right, _| left * right,
             );
             for (actual, exact) in actual.residuals.iter().zip(exact) {

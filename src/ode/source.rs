@@ -244,6 +244,7 @@ impl ExactSourceResidual {
                 channels,
                 dyadic,
                 |a| RealBall::from_rational_ball(&a.re, &Rational::zero(), p.bits),
+                |polynomial, center, _| polynomial.shift_var(center),
                 |left, right, _| left * right,
             );
             (
@@ -273,6 +274,7 @@ impl ExactSourceResidual {
                 channels,
                 |a| dyadic_ball(p, a),
                 |a| exact_ball(a, p),
+                polynomials::shift_complex_source,
                 polynomials::multiply_complex_solution,
             )
         };
