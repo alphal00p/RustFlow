@@ -569,3 +569,12 @@ Every trial uses the same tail, midpoint/endpoint defect and branch checks;
 all 1544 candidate trials include the 178 successful results later superseded.
 Production adoption remains subject to complete outer-budget accounting and
 broader validation. See the [raw outputs, source and provenance](../reports/performance/step-bracket-leg100.json).
+## Replaying an AMF Frobenius subsystem
+
+Use `cargo run --release --example benchmark_cached_frobenius -- SYSTEM.json zero 80 402`
+to measure an actual cached, fixed-regulator reduction at the physical endpoint.
+Use `infinity` for the inverted auxiliary-mass variable. The last two arguments
+are Taylor order and working bits. The example verifies the cache key and payload
+checksum, times exact preparation and numerical recurrence separately, and hashes
+every exponent and complex series coefficient for comparisons between builds.
+Its timings exclude cache input, digest calculation, transport and boundary matching.
