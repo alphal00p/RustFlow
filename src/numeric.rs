@@ -522,7 +522,8 @@ type BlockFactors = (Vec<usize>, Vec<Vec<ComplexFloat>>, Vec<usize>);
 
 pub(crate) struct BlockSolve {
     p: Precision,
-    matrix: Vec<Vec<ComplexFloat>>,
+    /// Nonzero coefficients in previously solved blocks, in original column order.
+    predecessors: Vec<Vec<(usize, ComplexFloat)>>,
     factors: Vec<BlockFactors>,
 }
 impl BlockSolve {
@@ -538,9 +539,10 @@ impl BlockSolve {
                 owners[i] = k;
             }
         }
+        let zero = p.zero();
         for (i, row) in matrix.iter().enumerate() {
             for (j, a) in row.iter().enumerate() {
-                if owners[j] > owners[i] && *a != p.zero() {
+                if owners[j] > owners[i] && *a != zero {
                     return Err(Error::Numerical("invalid triangular block order".into()));
                 }
             }
@@ -579,23 +581,40 @@ impl BlockSolve {
             }
             factors.push((block.clone(), lu, permutation));
         }
-        Ok(Self { p, matrix, factors })
+        // All intra-block coefficients are now held by the LU factors.
+        // Consume the input so repeated right-hand sides visit only actual
+        // dependencies. Keep their order to preserve floating-point sums.
+        let predecessors = matrix
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.into_iter()
+                    .enumerate()
+                    .filter(|(j, value)| owners[*j] < owners[i] && *value != zero)
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            p,
+            predecessors,
+            factors,
+        })
     }
     pub(crate) fn solve(&self, rhs: &[ComplexFloat]) -> Vec<ComplexFloat> {
         let p = self.p;
-        let mut out = vec![p.zero(); rhs.len()];
+        let zero = p.zero();
+        let mut out = vec![zero.clone(); rhs.len()];
         for (block, lu, permutation) in &self.factors {
             let b = block
                 .iter()
                 .map(|&i| {
-                    self.matrix[i]
+                    self.predecessors[i]
                         .iter()
-                        .zip(&out)
-                        .fold(rhs[i].clone(), |a, (m, x)| {
-                            if *m == p.zero() || *x == p.zero() {
+                        .fold(rhs[i].clone(), |a, (j, coefficient)| {
+                            if out[*j] == zero {
                                 a
                             } else {
-                                p.sub(&a, &p.mul(m, x))
+                                p.sub(&a, &p.mul(coefficient, &out[*j]))
                             }
                         })
                 })
@@ -620,5 +639,45 @@ impl BlockSolve {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod block_solve_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_substitution_keeps_permuted_blocks_and_complex_predecessors() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        let z = p.zero();
+        let imaginary = p.parse("0", "1")?;
+        let mut matrix = vec![
+            vec![p.i(1), z.clone(), imaginary.clone(), p.i(2)],
+            vec![p.i(-5), p.i(1), p.i(3), p.i(1)],
+            vec![z.clone(), z.clone(), p.i(2), z.clone()],
+            vec![p.i(2), z.clone(), p.i(4), z.clone()],
+        ];
+        let blocks = [vec![2], vec![3, 0], vec![1]];
+        let factor = BlockSolve::new(p, matrix.clone(), &blocks)?;
+        // The middle block requires a row pivot. Reuse the same factors with
+        // both a nonzero and a vanishing predecessor in the first block.
+        for first in [imaginary, z] {
+            let expected = vec![p.i(-2), p.i(3), first, p.i(4)];
+            let rhs = matrix
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .zip(&expected)
+                        .fold(p.zero(), |s, (a, x)| p.add(&s, &p.mul(a, x)))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(factor.solve(&rhs), expected);
+        }
+        matrix[2][3] = p.i(1);
+        assert!(matches!(
+            BlockSolve::new(p, matrix, &blocks),
+            Err(Error::Numerical(_))
+        ));
+        Ok(())
     }
 }
