@@ -351,23 +351,37 @@ impl PreparedFlow {
         let mut compiled = self.system.compile(p, &parameters)?;
         compiled.exclude_polynomials(&guards)?;
         stage("constructing the expansion at auxiliary-mass infinity")?;
-        let mut infinity = self
+        let preparation = self
             .frobenius_preparations
-            .get(&self.system, true, context)?
-            .evaluate(p, &parameters, options.series_order, context)?;
-        let unmatched = self.lift_exponents(
-            &mut infinity,
-            self.family.loops.len() > 1 && boundary.matches_complete_regions(),
-        )?;
+            .get(&self.system, true, context)?;
+        let allow_unmatched = self.family.loops.len() > 1 && boundary.matches_complete_regions();
+        let mut infinity = preparation.evaluate(p, &parameters, options.series_order, context)?;
+        let unmatched = self.lift_exponents(&mut infinity, allow_unmatched)?;
         ensure_generic_indicial(&infinity, &parameters)?;
         stage("generating and matching native asymptotic boundary regions")?;
-        let constants = boundary.constants_with_deformation(
+        let constants = boundary.constants_with_refinement(
             &self.family,
             &self.reduced.basis,
             &self.deformation_mask,
             eps,
             p,
-            &infinity,
+            &mut infinity,
+            &|precision| {
+                stage("regenerating the infinity boundary basis at higher precision")?;
+                let parameters = ahash::HashMap::from_iter([(
+                    Atom::var(self.family.epsilon),
+                    precision.rational(eps),
+                )]);
+                let mut refined =
+                    preparation.evaluate(precision, &parameters, options.series_order, context)?;
+                if self.lift_exponents(&mut refined, allow_unmatched)? != unmatched {
+                    return Err(Error::Numerical(
+                        "infinity exponent classes changed under arithmetic refinement".into(),
+                    ));
+                }
+                ensure_generic_indicial(&refined, &parameters)?;
+                Ok(refined)
+            },
         )?;
         check_unmatched_infinity_constants(&infinity, &constants, &unmatched)?;
         let maximum = compiled

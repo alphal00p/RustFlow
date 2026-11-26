@@ -390,13 +390,39 @@ pub(crate) fn solve_constraints(
 
 pub(crate) fn solve_constraints_at_digits(
     p: Precision,
+    a: Vec<Vec<ComplexFloat>>,
+    b: Vec<ComplexFloat>,
+    columns: usize,
+    check_digits: u32,
+) -> Result<Vec<ComplexFloat>> {
+    solve_constraints_with_precision_hint(p, a, b, columns, check_digits)
+        .map_err(|failure| failure.error)
+}
+
+#[derive(Debug)]
+pub(crate) struct ConstraintFailure {
+    pub error: Error,
+    pub refined_precision: Option<Precision>,
+}
+
+impl From<Error> for ConstraintFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            refined_precision: None,
+        }
+    }
+}
+
+pub(crate) fn solve_constraints_with_precision_hint(
+    p: Precision,
     mut a: Vec<Vec<ComplexFloat>>,
     mut b: Vec<ComplexFloat>,
     columns: usize,
     check_digits: u32,
-) -> Result<Vec<ComplexFloat>> {
+) -> std::result::Result<Vec<ComplexFloat>, ConstraintFailure> {
     if a.len() != b.len() || a.iter().any(|r| r.len() != columns) {
-        return Err(Error::InvalidInput("constraint dimensions".into()));
+        return Err(Error::InvalidInput("constraint dimensions".into()).into());
     }
     let equations = (a.clone(), b.clone());
     let mut row = 0;
@@ -434,26 +460,32 @@ pub(crate) fn solve_constraints_at_digits(
         return Err(Error::IncompleteReduction(format!(
             "boundary data fix {} of {columns} constants",
             pivots.len()
-        )));
+        ))
+        .into());
     }
     let mut out = vec![p.zero(); columns];
     for (i, &j) in pivots.iter().enumerate() {
         out[j] = b[i].clone();
     }
     let check = ConstraintResiduals::new(p, &equations.0, &equations.1, &out);
-    if check.violated(&tolerance) > 0 {
-        return Err(Error::Numerical(format!(
-            "inconsistent asymptotic boundary constraints ({} of {} equations violated; \
-             max relative residual {:.3e}, tolerance {:.3e}, max absolute residual {:.3e}, \
-             max |constant| {:.3e}, {columns} constants, {} bits)",
-            check.violated(&tolerance),
-            equations.0.len(),
-            check.max_relative().to_f64(),
-            tolerance.to_f64(),
-            check.max_absolute().to_f64(),
-            check.max_constant(&out).to_f64(),
-            p.bits
-        )));
+    let violated = check.violated(&tolerance);
+    if violated > 0 {
+        let max_relative = check.max_relative();
+        let refined_precision = check.refinement_precision(&equations.0, &equations.1, &tolerance);
+        return Err(ConstraintFailure {
+            error: Error::Numerical(format!(
+                "inconsistent asymptotic boundary constraints ({violated} of {} equations violated; \
+                 max relative residual {:.3e}, tolerance {:.3e}, max absolute residual {:.3e}, \
+                 max |constant| {:.3e}, {columns} constants, {} bits)",
+                equations.0.len(),
+                max_relative.to_f64(),
+                tolerance.to_f64(),
+                check.max_absolute().to_f64(),
+                check.max_constant(&out).to_f64(),
+                p.bits
+            )),
+            refined_precision,
+        });
     }
     Ok(out)
 }
@@ -501,6 +533,42 @@ impl ConstraintResiduals {
     fn violated(&self, tolerance: &Float) -> usize {
         self.relative.iter().filter(|r| *r > tolerance).count()
     }
+    fn refinement_precision(
+        &self,
+        rows: &[Vec<ComplexFloat>],
+        rhs: &[ComplexFloat],
+        tolerance: &Float,
+    ) -> Option<Precision> {
+        let one = self.p.real(1);
+        // A large Frobenius coefficient in a homogeneous equation can amplify
+        // roundoff in the generated basis. The recorded RHS is zero.
+        // Keep this a retry hint; every equation must pass at the same tolerance.
+        let fails_homogeneous_rows =
+            self.relative
+                .iter()
+                .zip(rows)
+                .zip(rhs)
+                .all(|((residual, coefficients), value)| {
+                    residual <= tolerance
+                        || (value.re.is_zero()
+                            && value.im.is_zero()
+                            && coefficients.iter().any(|c| self.p.norm(c) > one))
+                });
+        if !fails_homogeneous_rows {
+            return None;
+        }
+        let ratio = self
+            .max_relative()
+            .div_round(tolerance, self.p.bits, Nearest);
+        let extra_bits = ratio.to_f64().log2().ceil() + 64.0;
+        if !(64.0..=512.0).contains(&extra_bits) {
+            return None;
+        }
+        Some(Precision {
+            bits: self.p.bits.checked_add(extra_bits as u32)?,
+        })
+    }
+
     fn maximum(&self, values: &[Float]) -> Float {
         values
             .iter()

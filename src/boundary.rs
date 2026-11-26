@@ -1,6 +1,8 @@
 //! Boundary providers and matching of asymptotic data to a Frobenius basis.
 use crate::frobenius::FrobeniusBasis;
-use crate::numeric::solve_constraints_at_digits;
+use crate::numeric::{
+    ConstraintFailure, solve_constraints_at_digits, solve_constraints_with_precision_hint,
+};
 use crate::{ComplexFloat as C, Error, Integral, IntegralFamily, Precision, Result};
 use symbolica::prelude::*;
 
@@ -34,6 +36,21 @@ pub trait BoundaryProvider: Send + Sync {
     ) -> Result<Vec<C>> {
         validate_deformation_mask(family, shifted)?;
         self.constants(family, basis, epsilon, p, solutions)
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn constants_with_refinement(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        _refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
+    ) -> Result<Vec<C>> {
+        self.constants_with_deformation(family, basis, shifted, epsilon, p, solutions)
     }
 
     fn constants(
@@ -258,10 +275,20 @@ impl FrobeniusBasis {
         data: &[Vec<RegionBoundary>],
         check_digits: u32,
     ) -> Result<Vec<C>> {
+        self.match_regions_with_precision_hint(data, self.precision, check_digits)
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn match_regions_with_precision_hint(
+        &self,
+        data: &[Vec<RegionBoundary>],
+        rhs_precision: Precision,
+        check_digits: u32,
+    ) -> std::result::Result<Vec<C>, ConstraintFailure> {
         let p = self.precision;
         let n = self.columns.len();
         if data.len() != n {
-            return Err(Error::InvalidInput("region boundary dimension".into()));
+            return Err(Error::InvalidInput("region boundary dimension".into()).into());
         }
         let mut rows = Vec::new();
         let mut rhs = Vec::new();
@@ -297,7 +324,7 @@ impl FrobeniusBasis {
                     .max();
                 if let Some(end) = end {
                     if end >= column.coefficients.len() {
-                        return Err(Error::Accuracy("insufficient boundary series".into()));
+                        return Err(Error::Accuracy("insufficient boundary series".into()).into());
                     }
                     for k in 0..=end {
                         powers.insert((&column.exponent + Atom::num(k as i64)).together().cancel());
@@ -346,7 +373,7 @@ impl FrobeniusBasis {
                 }) {
                     continue;
                 }
-                let mut desired = p.zero();
+                let mut desired = rhs_precision.zero();
                 for region in regions {
                     if let Ok(k) = (&exponent - &region.exponent)
                         .together()
@@ -355,7 +382,7 @@ impl FrobeniusBasis {
                         .parse::<usize>()
                         && let Some(value) = region.coefficients.get(k)
                     {
-                        desired = p.add(&desired, value);
+                        desired = rhs_precision.add(&desired, value);
                     }
                 }
                 let mut logarithms = vec![vec![p.zero(); n]];
@@ -372,7 +399,8 @@ impl FrobeniusBasis {
                             }
                             return Err(Error::Accuracy(
                                 "insufficient Frobenius boundary order".into(),
-                            ));
+                            )
+                            .into());
                         };
                         logarithms.resize(logarithms.len().max(terms.len()), vec![p.zero(); n]);
                         for (l, row) in terms.iter().enumerate() {
@@ -401,7 +429,7 @@ impl FrobeniusBasis {
                 rhs.push(p.zero());
             }
         }
-        solve_constraints_at_digits(p, rows, rhs, n, check_digits)
+        solve_constraints_with_precision_hint(p, rows, rhs, n, check_digits)
     }
 }
 

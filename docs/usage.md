@@ -40,6 +40,11 @@ to that one epsilon value. `solve_prepared` accepts a custom `BoundaryProvider`.
 A `TerminalProvider` can augment recursive terminal integrals through
 `RecursiveBoundary::with_terminal`.
 
+If large Frobenius coefficients leave a residual in a homogeneous region
+equation, the recursive provider can regenerate the infinity basis once
+at higher arithmetic precision. It reuses the evaluated region values
+and checks every equation in the regenerated basis at the original tolerance.
+
 When reducing at a fixed epsilon, a redundant differential system can contain
 homogeneous solutions outside the physical hard/soft expansion. At multiloop
 auxiliary-mass infinity, the recursive provider matches the full inventory

@@ -470,6 +470,41 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         p: Precision,
         solutions: &FrobeniusBasis,
     ) -> Result<Vec<ComplexFloat>> {
+        self.match_boundary(family, basis, shifted, epsilon, p, solutions, None)
+            .map(|(constants, _)| constants)
+    }
+
+    fn constants_with_refinement(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
+    ) -> Result<Vec<ComplexFloat>> {
+        let (constants, refined) =
+            self.match_boundary(family, basis, shifted, epsilon, p, solutions, Some(refine))?;
+        if let Some(refined) = refined {
+            *solutions = refined;
+        }
+        Ok(constants)
+    }
+}
+
+impl RecursiveBoundary<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn match_boundary(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &FrobeniusBasis,
+        refine: Option<&dyn Fn(Precision) -> Result<FrobeniusBasis>>,
+    ) -> Result<(Vec<ComplexFloat>, Option<FrobeniusBasis>)> {
         crate::boundary::validate_deformation_mask(family, shifted)?;
         let check_digits = boundary_constraint_digits(self.options, p)?;
         if family.loops.len() == 1
@@ -480,7 +515,8 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                 .all(|d| d.scalar_products.first() == Some(&Atom::num(1)))
         {
             return solutions
-                .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits);
+                .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits)
+                .map(|constants| (constants, None));
         }
         let regions = crate::regions::enumerate_regions(family, 10000)?;
         let parameters =
@@ -630,7 +666,31 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
             data[coefficient.component][coefficient.series].coefficients[coefficient.order] =
                 p.mul(&value, &coefficient.jacobian);
         }
-        solutions.match_regions_at_digits(&data, check_digits)
+        match_region_constants(solutions, &data, check_digits, refine)
+    }
+}
+
+fn match_region_constants(
+    solutions: &FrobeniusBasis,
+    data: &[Vec<RegionBoundary>],
+    check_digits: u32,
+    refine: Option<&dyn Fn(Precision) -> Result<FrobeniusBasis>>,
+) -> Result<(Vec<ComplexFloat>, Option<FrobeniusBasis>)> {
+    match solutions.match_regions_with_precision_hint(data, solutions.precision, check_digits) {
+        Ok(constants) => Ok((constants, None)),
+        Err(failure) => {
+            let (Some(refine), Some(precision)) = (refine, failure.refined_precision) else {
+                return Err(failure.error);
+            };
+            // Region values have already been collected at the original
+            // precision. Regenerate only the differential-equation basis and
+            // check the same region inventory at the original tolerance.
+            let refined = refine(precision)?;
+            let constants = refined
+                .match_regions_with_precision_hint(data, solutions.precision, check_digits)
+                .map_err(|failure| failure.error)?;
+            Ok((constants, Some(refined)))
+        }
     }
 }
 
@@ -665,6 +725,80 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     options.series_order += extra as usize * 4 / 5;
     options.refine_rational_order(extra.div_ceil(20) as usize);
     options
+}
+
+#[cfg(test)]
+mod boundary_refinement_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn fixture(p: Precision, has_spurious_coefficient: bool) -> FrobeniusBasis {
+        FrobeniusBasis {
+            precision: p,
+            columns: vec![crate::frobenius::FrobeniusColumn {
+                exponent: Atom::zero(),
+                coefficients: vec![
+                    vec![vec![p.i(if has_spurious_coefficient { 2 } else { 0 })]],
+                    vec![vec![p.powi(&p.i(2), 130)]],
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn regenerates_only_the_basis_and_keeps_the_boundary_rhs() -> Result<()> {
+        let p = Precision::decimal(80)?;
+        let data = vec![vec![
+            RegionBoundary {
+                exponent: Atom::num(1),
+                coefficients: vec![p.i(7)],
+            },
+            RegionBoundary {
+                exponent: Atom::num(1),
+                coefficients: vec![p.powi(&p.i(2), -i64::from(p.bits))],
+            },
+        ]];
+        let calls = Cell::new(0);
+        let refine = |precision: Precision| {
+            assert!(precision.bits > p.bits);
+            calls.set(calls.get() + 1);
+            Ok(fixture(precision, false))
+        };
+        let (improved, refined) =
+            match_region_constants(&fixture(p, true), &data, 50, Some(&refine))?;
+        let precision = refined.unwrap().precision;
+        assert_eq!(calls.get(), 1);
+        let (regular, refined) =
+            match_region_constants(&fixture(p, false), &data, 50, Some(&refine))?;
+        assert!(refined.is_none());
+        assert_eq!(calls.get(), 1);
+        assert!(p.close(&improved[0], &regular[0], 75));
+        assert_eq!(
+            precision.mul(&improved[0], &precision.powi(&precision.i(2), 130)),
+            precision.i(7)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_rejecting_inconsistent_homogeneous_equations() -> Result<()> {
+        let p = Precision::decimal(80)?;
+        let data = vec![vec![RegionBoundary {
+            exponent: Atom::num(1),
+            coefficients: vec![p.i(7)],
+        }]];
+        let calls = Cell::new(0);
+        let refine = |precision: Precision| {
+            calls.set(calls.get() + 1);
+            Ok(fixture(precision, true))
+        };
+        assert!(matches!(
+            match_region_constants(&fixture(p, true), &data, 50, Some(&refine)),
+            Err(Error::Numerical(_))
+        ));
+        assert_eq!(calls.get(), 1);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
