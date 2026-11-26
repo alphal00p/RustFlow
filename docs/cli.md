@@ -100,9 +100,10 @@ accuracy and continuation requirements.
 
 `options.arithmetic_guard_digits` (also a Python `EvaluationOptions`
 keyword) defaults to zero. A positive value adds decimal digits of working
-precision for prepared AMF transport and its recursive boundaries, retaining
-the requested accuracy and local-error targets. This differs from
-`guard_digits`, which also participates in ordinary fit precision selection.
+precision for prepared AMF transport and its recursive boundaries. Local
+transport, recursive boundary matching, and physical endpoint projection use
+the nominal accuracy targets. `guard_digits` participates in ordinary fit
+precision selection.
 
 `options.interpolation_margin_digits` (also a Python `EvaluationOptions`
 keyword) defaults to 64 and accepts values of at least 32. It sets the

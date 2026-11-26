@@ -445,6 +445,8 @@ impl PreparedFlow {
         ensure_generic_indicial(&endpoint, &parameters)?;
         let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
         stage("extracting the dimensionally regulated physical limit")?;
+        let endpoint_check_digits =
+            Precision::decimal(digits - options.arithmetic_guard_digits)?.bits / 5;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
         let values = self
@@ -458,13 +460,14 @@ impl PreparedFlow {
                     .iter()
                     .map(|i| target.get(i).cloned().unwrap_or_default())
                     .collect::<Vec<_>>();
-                project_limit(
+                frobenius::project_limit_at_digits(
                     &endpoint,
                     &constants,
                     &weights,
                     self.family.epsilon,
                     self.system.variable,
                     &parameters,
+                    endpoint_check_digits,
                 )
             })
             .collect::<Result<Vec<_>>>()?;

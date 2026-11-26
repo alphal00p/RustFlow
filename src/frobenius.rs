@@ -976,6 +976,26 @@ pub(crate) fn project_limit(
     eta: Symbol,
     parameters: &ahash::HashMap<Atom, C>,
 ) -> Result<C> {
+    project_limit_at_digits(
+        basis,
+        constants,
+        weights,
+        epsilon,
+        eta,
+        parameters,
+        basis.precision.bits / 5,
+    )
+}
+
+pub(crate) fn project_limit_at_digits(
+    basis: &FrobeniusBasis,
+    constants: &[C],
+    weights: &[Atom],
+    epsilon: Symbol,
+    eta: Symbol,
+    parameters: &ahash::HashMap<Atom, C>,
+    check_digits: u32,
+) -> Result<C> {
     basis.validate()?;
     let p = basis.precision;
     if constants.len() != basis.columns.len() || weights.len() != basis.columns.len() {
@@ -1072,11 +1092,15 @@ pub(crate) fn project_limit(
             }
         }
     }
+    let tolerance = p.tolerance(check_digits);
     for ((power, log), value) in &terms {
-        if (*power < Rational::zero() || *log > 0) && p.norm(value) > p.tolerance(p.bits / 5) {
-            return Err(Error::Numerical(
-                "uncancelled physical endpoint divergence".into(),
-            ));
+        if *power < Rational::zero() || *log > 0 {
+            let norm = p.norm(value);
+            if norm > tolerance {
+                return Err(Error::Numerical(format!(
+                    "uncancelled physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, tolerance {tolerance:.3e}"
+                )));
+            }
         }
     }
     Ok(terms

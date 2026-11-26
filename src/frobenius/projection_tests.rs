@@ -46,3 +46,44 @@ fn weighted_endpoint_preserves_pole_cancellation_across_distinct_exponents() -> 
     }
     Ok(())
 }
+
+#[test]
+fn arithmetic_precision_does_not_tighten_the_physical_endpoint_constraint() {
+    let nominal = Precision::decimal(60).unwrap();
+    let p = Precision::decimal(220).unwrap();
+    let residual = C::new(p.tolerance(80), p.real(0));
+    let basis = FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(-1),
+                coefficients: vec![vec![vec![p.i(1), p.zero()]], vec![vec![p.i(1), p.zero()]]],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(-1),
+                coefficients: vec![vec![vec![p.i(-1), p.zero()]], vec![vec![p.zero(), p.i(1)]]],
+            },
+        ],
+    };
+    let project = |constants: &[C], check_digits| {
+        project_limit_at_digits(
+            &basis,
+            constants,
+            &[Atom::num(1), Atom::new()],
+            symbol!("guard_endpoint_test_eps"),
+            symbol!("guard_endpoint_test_eta"),
+            &ahash::HashMap::default(),
+            check_digits,
+        )
+    };
+    let cancelling = [p.i(1), p.add(&p.i(1), &residual)];
+    assert_eq!(project(&cancelling, nominal.bits / 5).unwrap(), p.i(1));
+    assert!(matches!(
+        project(&cancelling, p.bits / 5),
+        Err(Error::Numerical(_))
+    ));
+    assert!(matches!(
+        project(&[p.i(1), p.zero()], nominal.bits / 5),
+        Err(Error::Numerical(_))
+    ));
+}
