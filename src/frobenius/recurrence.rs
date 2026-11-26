@@ -370,6 +370,19 @@ impl PreparedFrobenius {
             context.cancellation.check()?;
             let lambda = &space.exponent;
             let exponent = domain.evaluate(lambda)?;
+            // A resonance depends on the exponent, order and domain, not on the
+            // leading vector. Build this prefix lazily so an early error or
+            // cancellation does not require examining the rest of the series.
+            let mut resonances = Vec::new();
+            let mut resonance_at = |k: usize| -> Result<bool> {
+                if let Some(&resonant) = resonances.get(k - 1) {
+                    return Ok(resonant);
+                }
+                debug_assert_eq!(k, resonances.len() + 1);
+                let resonant = self.recurrence_resonance(domain, lambda, k)?;
+                resonances.push(resonant);
+                Ok(resonant)
+            };
             // Numerical constants can be combined before recurrence only when
             // no positive-order singular solve can be reached. Use precisely
             // the original exact-or-near predicate, including all exponents.
@@ -377,7 +390,7 @@ impl PreparedFrobenius {
             if contracted {
                 'orders: for k in 1..=order {
                     context.cancellation.check()?;
-                    if self.recurrence_resonance(domain, lambda, k)? {
+                    if resonance_at(k)? {
                         contracted = false;
                         break 'orders;
                     }
@@ -430,15 +443,20 @@ impl PreparedFrobenius {
                 let mut coefficients = vec![leading];
                 for k in 1..=order {
                     context.cancellation.check()?;
-                    let mut m = a[0]
-                        .iter()
-                        .map(|r| r.iter().map(|v| domain.neg(v)).collect::<Vec<_>>())
-                        .collect::<Vec<_>>();
-                    for (i, row) in m.iter_mut().enumerate() {
-                        row[i] =
-                            domain.add(&row[i], &domain.add(&exponent, &domain.integer(k as i64)));
-                    }
-                    let resonance = self.recurrence_resonance(domain, lambda, k)?;
+                    // A cached factorization already owns everything needed
+                    // to solve this shifted system for another leading vector.
+                    let shifted_residue = || {
+                        let shift = domain.add(&exponent, &domain.integer(k as i64));
+                        let mut matrix = a[0]
+                            .iter()
+                            .map(|row| row.iter().map(|v| domain.neg(v)).collect::<Vec<_>>())
+                            .collect::<Vec<_>>();
+                        for (i, row) in matrix.iter_mut().enumerate() {
+                            row[i] = domain.add(&row[i], &shift);
+                        }
+                        matrix
+                    };
+                    let resonance = resonance_at(k)?;
                     if contracted && resonance {
                         return Err(Error::Numerical(
                             "contracted Frobenius group reached a singular recurrence".into(),
@@ -496,6 +514,7 @@ impl PreparedFrobenius {
                     }
                     let mut next = vec![vec![domain.zero(); n]; logs];
                     if resonance {
+                        let m = shifted_residue();
                         let mut result = None;
                         for extra in 0..=n {
                             context.cancellation.check()?;
@@ -543,11 +562,16 @@ impl PreparedFrobenius {
                         // of single-use factorizations is otherwise substantial.
                         let fresh_solver;
                         let solver = if !retain_solvers || space.leading.len() == 1 {
-                            fresh_solver = domain.solver(m, &self.blocks, context)?;
+                            fresh_solver =
+                                domain.solver(shifted_residue(), &self.blocks, context)?;
                             &fresh_solver
                         } else {
                             if solvers[k].is_none() {
-                                solvers[k] = Some(domain.solver(m, &self.blocks, context)?);
+                                solvers[k] = Some(domain.solver(
+                                    shifted_residue(),
+                                    &self.blocks,
+                                    context,
+                                )?);
                             }
                             solvers[k].as_ref().unwrap()
                         };
