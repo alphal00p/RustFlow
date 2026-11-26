@@ -244,6 +244,7 @@ impl ExactSourceResidual {
                 channels,
                 dyadic,
                 |a| RealBall::from_rational_ball(&a.re, &Rational::zero(), p.bits),
+                |left, right, _| left * right,
             );
             (
                 residuals
@@ -272,6 +273,7 @@ impl ExactSourceResidual {
                 channels,
                 |a| dyadic_ball(p, a),
                 |a| exact_ball(a, p),
+                polynomials::multiply_complex_solution,
             )
         };
         let denominators = denominators

@@ -3,7 +3,7 @@ use super::*;
 
 type Polynomial<T> = UnivariatePolynomial<FloatField<T>>;
 
-#[allow(clippy::type_complexity)] // One recurrence, with either coefficient field.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // One recurrence, with either coefficient field.
 pub(super) fn construct<T>(
     ring: FloatField<T>,
     rows: &[ExactPolynomialRow],
@@ -12,6 +12,7 @@ pub(super) fn construct<T>(
     channels: usize,
     dyadic: impl Fn(&C) -> T,
     exact: impl Fn(&Gaussian) -> T,
+    multiply_solution: impl Fn(&Polynomial<T>, &Polynomial<T>, &Arc<PolyVariable>) -> Polynomial<T>,
 ) -> (
     Vec<Polynomial<T>>,
     Vec<(Polynomial<T>, Vec<(Polynomial<T>, usize)>)>,
@@ -43,7 +44,7 @@ where
                 let shift = column / n;
                 if shift <= channel {
                     let source = (channel - shift) * n + column % n;
-                    numerator = &numerator - &(a * &solutions[source]);
+                    numerator = &numerator - &multiply_solution(a, &solutions[source], &variable);
                 }
             }
             residuals[index] = numerator;
@@ -56,6 +57,77 @@ where
         denominators.push((denominator, factors));
     }
     (residuals, denominators)
+}
+
+/// The solution polynomial consists of stored dyadics. In a product with a
+/// nonzero point interval, monotonicity selects the same two directed corners
+/// as the exhaustive interval product.
+fn multiply_by_point(interval: &RealBall, point: &RealBall) -> RealBall {
+    if !point.radius.is_zero()
+        || point.center.is_zero()
+        || point.center.prec() != point.get_precision()
+        || !point.center.is_finite()
+        || !interval.center.is_finite()
+        || !interval.radius.is_finite()
+    {
+        return interval.clone() * point;
+    }
+
+    let precision = interval.get_precision().min(point.get_precision());
+    let lower = interval.lower_bound();
+    let upper = interval.upper_bound();
+    let (lower, upper) = if point.center.is_sign_negative() {
+        (upper, lower)
+    } else {
+        (lower, upper)
+    };
+    RealBall::from_bounds(
+        lower.mul_round(&point.center, precision, RoundingDirection::Down),
+        upper.mul_round(&point.center, precision, RoundingDirection::Up),
+    )
+}
+
+fn multiply_coefficient(left: &ComplexBall, right: &ComplexBall) -> ComplexBall {
+    if left.im.is_exact_zero() && right.im.is_exact_zero() {
+        // The field handles the real-axis case, including signed zeros.
+        return left * right;
+    }
+
+    ComplexBall::new(
+        multiply_by_point(&left.re, &right.re) - multiply_by_point(&left.im, &right.im),
+        multiply_by_point(&left.re, &right.im) + multiply_by_point(&left.im, &right.re),
+    )
+}
+
+pub(super) fn multiply_complex_solution(
+    left: &BallPolynomial,
+    right: &BallPolynomial,
+    variable: &Arc<PolyVariable>,
+) -> BallPolynomial {
+    if left.degree() == 0 || right.degree() == 0 {
+        return left * right;
+    }
+
+    let right_terms = right
+        .coefficients()
+        .iter()
+        .enumerate()
+        .filter(|(_, coefficient)| !coefficient.is_exact_zero())
+        .collect::<Vec<_>>();
+    let ring = left.coefficient_ring();
+    let mut coefficients = vec![ring.zero(); left.degree() + right.degree() + 1];
+    // Keep the field's convolution and summation order. Only the interval
+    // products inside each complex coefficient multiplication are specialized.
+    for (i, left) in left.coefficients().iter().enumerate() {
+        if left.is_exact_zero() {
+            continue;
+        }
+        for &(j, right) in &right_terms {
+            let sum = &mut coefficients[i + j];
+            *sum = multiply_coefficient(left, right) + &*sum;
+        }
+    }
+    BallPolynomial::from_coefficients(ring, coefficients, variable.clone())
 }
 
 pub(super) fn all_real(rows: &[ExactPolynomialRow], center: &C, coefficients: &[Vec<C>]) -> bool {
@@ -86,6 +158,55 @@ pub(super) fn promote(p: Precision, polynomial: Polynomial<RealBall>) -> BallPol
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_products_match_the_directed_field() {
+        for bits in [53, 201, 614] {
+            let p = Precision { bits };
+            let ball = |center, radius| {
+                RealBall::from_rational_ball(
+                    &Rational::from((center, 7)),
+                    &Rational::from((radius, 11)),
+                    bits,
+                )
+            };
+            let point = |value| RealBall::exact(p.real(value));
+            for interval in [ball(4, 2), ball(-4, 2), ball(0, 2), point(0)] {
+                for right in [point(-3), point(0), point(2), ball(4, 2)] {
+                    let expected = interval.clone() * &right;
+                    let actual = multiply_by_point(&interval, &right);
+                    assert_eq!(actual.center.serialize(), expected.center.serialize());
+                    assert_eq!(actual.radius.serialize(), expected.radius.serialize());
+                }
+            }
+
+            let c = ComplexBall::new;
+            let ring = FloatField::from_rep(dyadic_ball(p, &p.zero()));
+            let variable = Arc::new(PolyVariable::Temporary(0));
+            let polynomial = |a| BallPolynomial::from_coefficients(&ring, a, variable.clone());
+            let left = polynomial(vec![
+                c(ball(3, 2), ball(-4, 2)),
+                ring.zero(),
+                c(ball(1, 2), point(0)),
+                c(ball(-2, 2), ball(3, 1)),
+            ]);
+            let right = polynomial(vec![
+                c(point(0), point(-2)),
+                c(point(0), point(3)),
+                ring.zero(),
+                c(point(2), point(0)),
+            ]);
+            let expected = &left * &right;
+            let actual = multiply_complex_solution(&left, &right, &variable);
+            assert_eq!(actual.coefficients().len(), expected.coefficients().len());
+            for (actual, expected) in actual.coefficients().iter().zip(expected.coefficients()) {
+                for (actual, expected) in [(&actual.re, &expected.re), (&actual.im, &expected.im)] {
+                    assert_eq!(actual.center.serialize(), expected.center.serialize());
+                    assert_eq!(actual.radius.serialize(), expected.radius.serialize());
+                }
+            }
+        }
+    }
 
     #[test]
     fn real_field_encloses_the_exact_rational_residual_in_each_channel() {
@@ -120,6 +241,7 @@ mod tests {
                 2,
                 exact_dyadic,
                 Clone::clone,
+                |left, right, _| left * right,
             );
             for (actual, exact) in actual.residuals.iter().zip(exact) {
                 assert_eq!(actual.coefficients().len(), exact.coefficients().len());
