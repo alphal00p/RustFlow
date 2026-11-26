@@ -40,6 +40,24 @@ to that one epsilon value. `solve_prepared` accepts a custom `BoundaryProvider`.
 A `TerminalProvider` can augment recursive terminal integrals through
 `RecursiveBoundary::with_terminal`.
 
+For automatic AMF boundary matching, a reduction condition may have roots
+far outside every pole of the differential equation. RustFlow still plans
+the contour with all exclusions. If those roots inflate the outer radius by
+more than a factor of eight, it can evaluate the infinity series farther
+along that same contour. The skipped prefix stays in one half-plane outside
+eight times the connection pole radius (with a minimum matching radius of
+eight). The new point lies exactly on the retained segment. RustFlow checks
+the matched values with 16 additional orders and 64 extra arithmetic bits
+at the nominal boundary tolerance. It then fits this extended basis to the
+original solution at a distinct, farther point on the same contour. It
+requires that fit to reproduce both the farther point and the proposed start
+at the local transport tolerance. The accepted seed comes from the original
+physically matched basis. Region matching and independent regulator fits
+supply the separate physical accuracy checks.
+An unsuccessful numerical check retains the original start. Supplied
+connections, spectral arms and providers that lack complete region matching
+use their original matching points.
+
 If large Frobenius coefficients leave a residual in a homogeneous region
 equation, the recursive provider can regenerate the infinity basis once
 at higher arithmetic precision. It reuses the evaluated region values

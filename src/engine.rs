@@ -8,6 +8,7 @@ use symbolica::prelude::*;
 
 mod euclidean;
 mod frobenius_cache;
+mod infinity_match;
 #[cfg(test)]
 mod sampled_infinity_tests;
 mod supplied;
@@ -349,6 +350,11 @@ impl PreparedFlow {
         };
         stage("compiling the auxiliary-mass differential equation")?;
         let mut compiled = self.system.compile(p, &parameters)?;
+        let source_outer = compiled
+            .poles
+            .iter()
+            .map(|x| p.norm(x))
+            .fold(p.real(1), |a, b| if a > b { a } else { b });
         compiled.exclude_polynomials(&guards)?;
         stage("constructing the expansion at auxiliary-mass infinity")?;
         let preparation = self
@@ -359,6 +365,21 @@ impl PreparedFlow {
         let unmatched = self.lift_exponents(&mut infinity, allow_unmatched)?;
         ensure_generic_indicial(&infinity, &parameters)?;
         stage("generating and matching native asymptotic boundary regions")?;
+        let regenerate =
+            |precision: Precision, order: usize| -> Result<frobenius::FrobeniusBasis> {
+                let parameters = ahash::HashMap::from_iter([(
+                    Atom::var(self.family.epsilon),
+                    precision.rational(eps),
+                )]);
+                let mut refined = preparation.evaluate(precision, &parameters, order, context)?;
+                if self.lift_exponents(&mut refined, allow_unmatched)? != unmatched {
+                    return Err(Error::Numerical(
+                        "infinity exponent classes changed under arithmetic refinement".into(),
+                    ));
+                }
+                ensure_generic_indicial(&refined, &parameters)?;
+                Ok(refined)
+            };
         let constants = boundary.constants_with_refinement(
             &self.family,
             &self.reduced.basis,
@@ -368,19 +389,7 @@ impl PreparedFlow {
             &mut infinity,
             &|precision| {
                 stage("regenerating the infinity boundary basis at higher precision")?;
-                let parameters = ahash::HashMap::from_iter([(
-                    Atom::var(self.family.epsilon),
-                    precision.rational(eps),
-                )]);
-                let mut refined =
-                    preparation.evaluate(precision, &parameters, options.series_order, context)?;
-                if self.lift_exponents(&mut refined, allow_unmatched)? != unmatched {
-                    return Err(Error::Numerical(
-                        "infinity exponent classes changed under arithmetic refinement".into(),
-                    ));
-                }
-                ensure_generic_indicial(&refined, &parameters)?;
-                Ok(refined)
+                regenerate(precision, options.series_order)
             },
         )?;
         check_unmatched_infinity_constants(&infinity, &constants, &unmatched)?;
@@ -403,15 +412,36 @@ impl PreparedFlow {
         } else {
             ComplexFloat::new(p.real(0), maximum * (8 * direction))
         };
-        let at_start = infinity.evaluate(&p.div(&p.i(1), &start), &parameters)?;
-        let initial: Vec<ComplexFloat> = at_start
+        let minimum = compiled
+            .poles
             .iter()
-            .map(|row| {
-                row.iter()
-                    .zip(&constants)
-                    .fold(p.zero(), |s, (v, c)| p.add(&s, &p.mul(v, c)))
-            })
-            .collect();
+            .map(|v| p.norm(v))
+            .filter(|v| *v > p.real(0))
+            .fold(p.real(1), |a, b| if a < b { a } else { b });
+        let end = if positive_mass_contour {
+            ComplexFloat::new(minimum / 8, p.real(0))
+        } else {
+            ComplexFloat::new(p.real(0), (minimum / 8) * direction)
+        };
+        let path = compiled.plan_path(&start, &end, -direction)?;
+        let candidate =
+            if spectral.is_none() && self.supplied.is_none() && boundary.matches_complete_regions()
+            {
+                infinity_match::matching_points(p, &start, &path, &source_outer)
+            } else {
+                None
+            };
+        let initial = {
+            let at_start = infinity.evaluate(&p.div(&p.i(1), &start), &parameters)?;
+            at_start
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .zip(&constants)
+                        .fold(p.zero(), |s, (v, c)| p.add(&s, &p.mul(v, c)))
+                })
+                .collect::<Vec<_>>()
+        };
         let spectral = spectral
             .map(|request| {
                 self.spectral_prepare(
@@ -425,31 +455,41 @@ impl PreparedFlow {
                 )
             })
             .transpose()?;
-        // A long infinity basis is no longer needed once its initial values
-        // have been formed. Release it before allocating Taylor chart buffers.
-        drop(infinity);
-        let minimum = compiled
-            .poles
-            .iter()
-            .map(|v| p.norm(v))
-            .filter(|v| *v > p.real(0))
-            .fold(p.real(1), |a, b| if a < b { a } else { b });
-        let end = if positive_mass_contour {
-            ComplexFloat::new(minimum / 8, p.real(0))
-        } else {
-            ComplexFloat::new(p.real(0), (minimum / 8) * direction)
+        let mut entrance = BoundaryData {
+            point: start,
+            values: initial,
         };
-        let path = compiled.plan_path(&start, &end, -direction)?;
+        let mut remaining = path.as_slice();
+        if let Some(points) = candidate {
+            if let Some(values) = infinity_match::check_point(
+                infinity,
+                &constants,
+                &points,
+                self.family.epsilon,
+                eps,
+                options,
+                regenerate,
+            )? {
+                let skip = points.first_waypoint;
+                let point = points.start;
+                stage(&format!(
+                    "matching the infinity solution on the guarded contour (radius {:.8e} to {:.8e}, {skip} exterior waypoints)",
+                    p.norm(&entrance.point),
+                    p.norm(&point)
+                ))?;
+                entrance = BoundaryData {
+                    point,
+                    values: values.iter().map(|v| p.round(v)).collect(),
+                };
+                remaining = &path[skip..];
+            } else {
+                stage("retaining the outer infinity match after checking the nearer point")?;
+            }
+        } else {
+            drop(infinity);
+        }
         stage("transporting the auxiliary-mass solution")?;
-        let transported = compiled.transport(
-            &BoundaryData {
-                point: start,
-                values: initial,
-            },
-            &path,
-            options,
-            context,
-        )?;
+        let transported = compiled.transport(&entrance, remaining, options, context)?;
         stage("constructing the physical endpoint expansion")?;
         let mut endpoint = self
             .frobenius_preparations

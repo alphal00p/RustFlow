@@ -51,6 +51,61 @@ fn genuine_two_loop_flow_generates_vacuum_boundary() {
 }
 
 #[test]
+fn remote_reduction_guard_preserves_the_analytic_vacuum_value() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let eps = Rational::from((1, 10));
+    let p = Precision::decimal(60)?;
+    let options = FlowOptions {
+        mass_mode: MassMode::Propagators(vec![0]),
+        ..Default::default()
+    };
+    let backend = RustRedBackend::default();
+    let matched = Arc::new(AtomicBool::new(false));
+    let signal = matched.clone();
+    let context = RunContext {
+        progress: Some(Arc::new(move |event| {
+            if matches!(event, Progress::Stage { name } if name.starts_with("matching the infinity solution on the guarded contour"))
+            {
+                signal.store(true, Ordering::Relaxed);
+            }
+        })),
+        ..Default::default()
+    };
+    let mut flow = PreparedFlow::new(
+        &sunset(),
+        &[Integral(vec![1, 1, 1])],
+        &KinematicPoint::default(),
+        &backend,
+        &options,
+        &context,
+    )?;
+    // This root is on the normal positive vacuum ray. The guarded contour
+    // must detour around it before reaching the matching plane.
+    flow.reduced
+        .nonzero_conditions
+        .push(Atom::var(flow.system.variable) - Atom::num(1_000_000));
+    let provider = recursive::RecursiveBoundary::new(&backend, &options, &context);
+    let result = flow.evaluate(&eps, &options, &provider, &context)?;
+    let reference = vacuum::single_mass_sunset([1, 1, 1], &p.i(3), &Rational::from((19, 5)), p)?;
+    assert!(matched.load(Ordering::Relaxed));
+    assert!(p.close(&result[0], &reference, 20));
+
+    // A condition which fails at this sample still rejects the reduction.
+    flow.reduced
+        .nonzero_conditions
+        .push(Atom::var(flow.family.epsilon) - Atom::num(eps.clone()));
+    assert!(matches!(
+        flow.evaluate(&eps, &options, &provider, &context),
+        Err(Error::Reduction(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn product_of_tadpoles_uses_recursive_soft_and_hard_families() {
     let mut family = sunset();
     family.propagators[1].constant = Atom::num(-2);

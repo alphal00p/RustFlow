@@ -1068,6 +1068,15 @@ fn residual_is_small<S: SeriesSystem>(
     Ok(true)
 }
 
+pub(crate) fn transport_check_digits(p: Precision, options: &FlowOptions) -> u32 {
+    let nominal = options
+        .digits
+        .saturating_add(8)
+        .max((options.digits + options.guard_digits).saturating_sub(10));
+    let available = (u64::from(p.bits) * 1000 / 3322) as u32;
+    nominal.min(available.saturating_sub(3))
+}
+
 pub(crate) fn transport_series(
     system: &impl SeriesSystem,
     boundary: &BoundaryData,
@@ -1522,12 +1531,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             };
             // Regulator fitting and endpoint matching consume guard digits too.
             // Keep the same truncation target under either proposal policy.
-            let truncation_digits = options
-                .digits
-                .saturating_add(8)
-                .max((options.digits + options.guard_digits).saturating_sub(10));
-            let available_digits = (u64::from(p.bits) * 1000 / 3322) as u32;
-            let tolerance = p.tolerance(truncation_digits.min(available_digits.saturating_sub(3)));
+            let tolerance = p.tolerance(transport_check_digits(p, options));
             let conditioning = ConditioningChart::new(p, &coefficients)?;
             let pade = if let Some(pade_options) = &options.pade {
                 match system.pade_candidate(
