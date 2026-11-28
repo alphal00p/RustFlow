@@ -1,0 +1,315 @@
+//! Series of the registered roots and of the connection letters at one
+//! chart center.
+use super::*;
+
+/// Series of the registered roots and of every `dlog(letter)/dl` at one center.
+pub(super) struct Connection<A: Arithmetic> {
+    /// Root series with `order + 1` coefficients each.
+    pub(super) roots: Vec<Vec<A::Number>>,
+    /// `dlog(letter)/dl` with `order` coefficients for every kept letter.
+    pub(super) letters: Vec<Vec<A::Number>>,
+    /// Estimated absolute rounding error of each letter's leading coefficient.
+    pub(super) letter_errors: Vec<f64>,
+}
+
+impl CanonicalKernel {
+    /// Evaluate one polynomial in variables and roots as a series in `l`.
+    /// Returns the series and the sum of the moduli of its leading terms.
+    pub(super) fn polynomial_series<A: Arithmetic>(
+        &self,
+        ar: A,
+        polynomial: &NumericPolynomial<A::Number>,
+        powers: &[Vec<Vec<A::Number>>],
+        center_moduli: &[f64],
+        patterns: &[Vec<A::Number>],
+        order: usize,
+    ) -> (Vec<A::Number>, f64) {
+        let mut result = vec![ar.zero(); order + 1];
+        let mut scale = 0.0_f64;
+        for group in &polynomial.groups {
+            let line = line_polynomial(
+                ar,
+                group
+                    .terms
+                    .iter()
+                    .map(|term| (&term.coefficient, term.exponents.as_slice())),
+                powers,
+                order,
+            );
+            let leading = group
+                .terms
+                .iter()
+                .map(|term| {
+                    term.exponents
+                        .iter()
+                        .zip(center_moduli)
+                        .fold(term.magnitude, |product, (&e, modulus)| {
+                            product * modulus.powi(i32::from(e))
+                        })
+                })
+                .sum::<f64>();
+            if group.pattern == 0 {
+                for (total, value) in result.iter_mut().zip(&line) {
+                    *total = ar.add(total, value);
+                }
+                scale += leading;
+            } else {
+                let roots = &patterns[group.pattern];
+                for (i, a) in line.iter().enumerate() {
+                    for (j, b) in roots.iter().enumerate().take(order + 1 - i) {
+                        result[i + j] = ar.add(&result[i + j], &ar.mul(a, b));
+                    }
+                }
+                scale += leading * ar.magnitude(&roots[0]);
+            }
+        }
+        (result, scale)
+    }
+
+    /// Series of every radicand at the exact chart center `parameter` in the
+    /// chart variable `m = (l - parameter) / unit`, from its exact restriction
+    /// to the segment, rounded once.
+    pub(super) fn radicand_series<A: Arithmetic>(
+        &self,
+        ar: A,
+        exact: &ExactLine<'_>,
+        parameter: &Rational,
+        unit: &Rational,
+        order: usize,
+    ) -> Result<Vec<Vec<A::Number>>> {
+        let round = |polynomial: &LinePolynomial| -> Vec<A::Number> {
+            let mut series = polynomial
+                .shifted(parameter, unit, order + 1)
+                .iter()
+                .map(|(re, im)| ar.rational(re, im))
+                .collect::<Vec<_>>();
+            series.resize(order + 1, ar.zero());
+            series
+        };
+        exact
+            .radicands
+            .iter()
+            .map(|(numerator, denominator)| {
+                let numerator = round(numerator);
+                let Some(denominator) = denominator else {
+                    return Ok(numerator);
+                };
+                let denominator = round(denominator);
+                if ar.is_zero(&denominator[0]) {
+                    return Err(Error::Numerical(
+                        "chart center lies on a pole of a registered radicand".into(),
+                    ));
+                }
+                Ok(series_quotient(ar, &numerator, &denominator, order + 1))
+            })
+            .collect()
+    }
+
+    /// Roots on their sheets and the connection letters at the exact chart
+    /// center `parameter`, as series in the chart variable
+    /// `m = (l - parameter) / unit`. `center` is the rounded point and
+    /// `direction` the rounded segment direction times `unit`. `signs` are
+    /// approximate root values that select the sheet; each root is recomputed
+    /// from its radicand at the working precision.
+    ///
+    /// Root-free letter parts come from their exact restriction to the
+    /// segment, so their value and every derivative at the center are rounded
+    /// once from exact numbers. Parts with registered roots are evaluated in
+    /// the working arithmetic, and their cancellation is estimated. A part of
+    /// the shape `P + Q m` whose rounding estimate exceeds `rounding_limit` is
+    /// evaluated from the exact restrictions of `P` and `Q` instead, and if
+    /// `P` and `Q m` cancel, as `dlog(P^2 - Q^2 m^2) - dlog(P - Q m)` with the
+    /// norm `P^2 - Q^2 m^2` restricted exactly.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn connection<A: Arithmetic>(
+        &self,
+        ar: A,
+        tables: &Tables<A>,
+        exact: &ExactLine<'_>,
+        parameter: &Rational,
+        unit: &Rational,
+        center: &[A::Number],
+        direction: &[A::Number],
+        signs: &[A::Number],
+        order: usize,
+        rounding_limit: f64,
+    ) -> Result<Connection<A>> {
+        let numerical = exact
+            .letters
+            .iter()
+            .flat_map(|(numerator, denominator)| std::iter::once(numerator).chain(denominator))
+            .any(|part| !matches!(part, LinePart::Exact(_)));
+        let (powers, center_moduli) = if numerical {
+            (
+                linear_powers(ar, center, direction, &self.max_exponents, order),
+                center
+                    .iter()
+                    .map(|value| ar.magnitude(value))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let radicands = self.radicand_series(ar, exact, parameter, unit, order)?;
+        let mut roots = Vec::with_capacity(radicands.len());
+        for (radicand, sign) in radicands.iter().zip(signs) {
+            let principal = ar.principal_sqrt(&radicand[0])?;
+            let opposite = ar.neg(&principal);
+            let near = ar.magnitude(&ar.sub(&principal, sign));
+            let far = ar.magnitude(&ar.sub(&opposite, sign));
+            let (best, other, leading) = if near <= far {
+                (near, far, principal)
+            } else {
+                (far, near, opposite)
+            };
+            if !(best * 4.0 < other) {
+                return Err(Error::Accuracy(
+                    "continued square root does not select a sheet at this chart center".into(),
+                ));
+            }
+            roots.push(series_sqrt(ar, radicand, &leading, order + 1));
+        }
+        let mut patterns = Vec::with_capacity(self.patterns.len());
+        patterns.push(vec![ar.one()]);
+        for pattern in &self.patterns[1..] {
+            let mut product: Option<Vec<A::Number>> = None;
+            for &(root, power) in pattern {
+                for _ in 0..power {
+                    product = Some(match product {
+                        None => roots[root].clone(),
+                        Some(previous) => series_product(ar, &previous, &roots[root], order + 1),
+                    });
+                }
+            }
+            patterns.push(product.expect("nonempty root monomial"));
+        }
+        let epsilon = ar.epsilon();
+        let round = |polynomial: &LinePolynomial| -> Vec<A::Number> {
+            let mut series = polynomial
+                .shifted(parameter, unit, order + 1)
+                .iter()
+                .map(|(re, im)| ar.rational(re, im))
+                .collect::<Vec<_>>();
+            series.resize(order + 1, ar.zero());
+            series
+        };
+        // `dlog` of one letter part and its rounding estimate, from its series
+        // and the sum `scale` of the moduli of the terms of its value.
+        let logarithm = |series: Vec<A::Number>, scale: f64| -> Result<(Vec<A::Number>, f64)> {
+            let leading = ar.magnitude(&series[0]);
+            if !(leading > 0.0) || !leading.is_finite() {
+                return Err(Error::Numerical(
+                    "chart center lies on a singular point of a canonical letter".into(),
+                ));
+            }
+            let derivative = logarithmic_derivative(ar, &series, order);
+            // Cancellation in the letter value limits both it and its
+            // derivative to `scale / leading` rounding units.
+            let slope = series.get(1).map_or(0.0, |next| ar.magnitude(next)) / leading;
+            let error = 4.0 * epsilon * (scale / leading) * slope.max(ar.magnitude(&derivative[0]));
+            Ok((derivative, error))
+        };
+        let part = |polynomial: &NumericPolynomial<A::Number>,
+                    line: &LinePart<'_>|
+         -> Result<(Vec<A::Number>, f64)> {
+            let (p, q, pattern, lines) = match line {
+                LinePart::Exact(line) => {
+                    // Correctly rounded: no cancellation to account for.
+                    let series = round(line);
+                    let scale = ar.magnitude(&series[0]);
+                    return logarithm(series, scale);
+                }
+                LinePart::Numerical => {
+                    let (series, scale) = self.polynomial_series(
+                        ar,
+                        polynomial,
+                        &powers,
+                        &center_moduli,
+                        &patterns,
+                        order,
+                    );
+                    return logarithm(series, scale);
+                }
+                LinePart::Conjugate {
+                    p,
+                    q,
+                    pattern,
+                    lines,
+                } => (p, q, *pattern, lines),
+            };
+            let (series, scale) =
+                self.polynomial_series(ar, polynomial, &powers, &center_moduli, &patterns, order);
+            if let Ok((derivative, error)) = logarithm(series, scale)
+                && error <= rounding_limit
+            {
+                return Ok((derivative, error));
+            }
+            // The terms cancel beyond what the budget allows, or the value
+            // rounds to zero. Round P and Q from their exact restrictions,
+            // and if P and Q m still cancel, use
+            // dlog(P + Q m) = dlog(P^2 - Q^2 m^2) - dlog(P - Q m)
+            // with the norm exact and P - Q m free of cancellation.
+            let lines = exact.conjugate(self, p, q, pattern, lines);
+            let p = round(&lines.p);
+            let q_m = series_product(ar, &round(&lines.q), &patterns[pattern], order + 1);
+            let scale = ar.magnitude(&p[0]) + ar.magnitude(&q_m[0]);
+            let sum = p
+                .iter()
+                .zip(&q_m)
+                .map(|(a, b)| ar.add(a, b))
+                .collect::<Vec<_>>();
+            let difference = p
+                .iter()
+                .zip(&q_m)
+                .map(|(a, b)| ar.sub(a, b))
+                .collect::<Vec<_>>();
+            if ar.magnitude(&sum[0]) >= ar.magnitude(&difference[0]) {
+                return logarithm(sum, scale);
+            }
+            let norm = round(&lines.norm);
+            let norm_scale = ar.magnitude(&norm[0]);
+            let (mut derivative, norm_error) = logarithm(norm, norm_scale)?;
+            let (conjugate, conjugate_error) = logarithm(difference, scale)?;
+            for (value, subtrahend) in derivative.iter_mut().zip(&conjugate) {
+                *value = ar.sub(value, subtrahend);
+            }
+            Ok((derivative, norm_error + conjugate_error))
+        };
+        let mut letters = Vec::with_capacity(tables.letters.len());
+        let mut letter_errors = Vec::with_capacity(tables.letters.len());
+        for (letter, parts) in tables.letters.iter().zip(&exact.letters) {
+            let (mut series, mut error) = part(&letter.numerator, &parts.0)?;
+            if let (Some(denominator), Some(line)) = (&letter.denominator, &parts.1) {
+                let (other, other_error) = part(denominator, line)?;
+                for (value, subtrahend) in series.iter_mut().zip(&other) {
+                    *value = ar.sub(value, subtrahend);
+                }
+                error += other_error;
+            }
+            letters.push(series);
+            letter_errors.push(error);
+        }
+        Ok(Connection {
+            roots,
+            letters,
+            letter_errors,
+        })
+    }
+}
+
+/// `sum_k series[k] * h^k` and the same for the derivative, by Horner's rule.
+pub(super) fn horner<A: Arithmetic>(
+    ar: A,
+    series: &[A::Number],
+    h: &A::Number,
+) -> (A::Number, A::Number) {
+    let mut value = ar.zero();
+    let mut derivative = ar.zero();
+    for (k, coefficient) in series.iter().enumerate().rev() {
+        value = ar.add(&ar.mul(&value, h), coefficient);
+        if k > 0 {
+            derivative = ar.add(&ar.mul(&derivative, h), &ar.times_integer(coefficient, k));
+        }
+    }
+    (value, derivative)
+}

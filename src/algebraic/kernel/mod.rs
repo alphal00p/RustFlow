@@ -1,0 +1,1156 @@
+//! Path-independent numerical kernel of a canonical d-log connection.
+//!
+//! [`CanonicalAlgebraicSystem::pullback`] restricts the exact connection to one
+//! path; exact preparation and numerical compilation of that restriction then
+//! precede every series, and all of it is repeated for the next path. For
+//! `dY = epsilon sum_a M_a dlog(L_a) Y` none of that algebra is needed to
+//! *evaluate* the connection. On a straight line `x(l) = x0 + l (x1 - x0)` the
+//! letters `L_a` are polynomials in `l` and the registered roots, so the Taylor
+//! series of every `dlog(L_a)/dl` at a chart center follows from finite
+//! arithmetic on short series. The exact letters, radicands, constant matrices
+//! and singular polynomials are extracted once per system by
+//! [`CanonicalKernel::new`]; afterwards each transport is numerical, except
+//! that the root-free radicands and letter parts are restricted exactly to the
+//! segment and Taylor-shifted exactly to each chart center before they are
+//! rounded, which removes their cancellation near the surfaces where they
+//! vanish. Each chart is expanded in its own step as unit, so its
+//! coefficients stay in range however close a singular point is.
+//!
+//! One integration is performed, in double-double or MPFR arithmetic chosen
+//! from the requested digits. Its error estimate does not come from a second
+//! profile. For the Taylor polynomial `P` of one chart the differential defect
+//! `D = P' - A P` determines the error `e = P - Y` through `e' = A e + D`,
+//! `e(center) = 0`. The kernel evaluates `D` at the end and the middle of each
+//! step with the connection recomputed from the exact letters at those exact
+//! points, adds a geometric bound on the Taylor tail from the known distance to
+//! the nearest singular point, the rounding of the series arithmetic and of
+//! the letter evaluation. Everything is propagated, together with the
+//! uncertainty inherited from the boundary, by the weighted Dyson bound of
+//! the checked interface and by a componentwise bound that follows the sparse
+//! connection; the smaller of the two is reported. These are estimates in
+//! finite arithmetic, not interval proofs; `docs/canonical-kernel.md` records
+//! their scope and tests.
+use super::{CanonicalAlgebraicSystem, decoded, principal_sqrt, rational};
+use crate::family::imaginary_parameter;
+use crate::stage_timing::{Stage, stage};
+use crate::transport_cache::{RootGerm, RootSheet};
+use crate::{ComplexFloat as C, Error, FlowOptions, Precision, Result, RunContext};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::OnceLock;
+use symbolica::domains::float::{DoubleFloat, Real, RealLike};
+use symbolica::prelude::*;
+
+mod arithmetic;
+mod chart;
+mod connection;
+mod series;
+mod singular;
+#[cfg(test)]
+mod tests;
+
+use arithmetic::*;
+// The kernel's own `Ring`, not the one of Symbolica's prelude.
+use arithmetic::Ring;
+use chart::*;
+use connection::*;
+use series::*;
+use singular::*;
+
+/// Largest fraction of the distance to the nearest singular point covered by
+/// one chart. Smaller steps need fewer Taylor orders; one quarter is close to
+/// the minimum of the total work along a long path.
+const STEP_FRACTION: f64 = 0.25;
+/// Halvings of a rejected step inside one chart before the chart is abandoned.
+const MAX_HALVINGS: usize = 8;
+/// Decimal digits of double-double arithmetic that a request may consume
+/// before the multiprecision arithmetic is selected from the start.
+const DOUBLE_DOUBLE_DIGITS: u32 = 27;
+/// Decimal digits kept between the local error budget and the rounding unit
+/// of the multiprecision arithmetic.
+const ARITHMETIC_RESERVE_DIGITS: u32 = 8;
+/// Largest `digits + guard_digits`: error estimates are kept in binary64.
+const MAX_LOCAL_DIGITS: u32 = 280;
+/// Double-double runs repeated with a relaxed local budget, after rounding
+/// exceeded the requested one, before the arithmetic is escalated.
+const MAX_BUDGET_RELAXATIONS: usize = 3;
+/// Share of a chart's local budget that the rounding estimate of one letter
+/// part of the shape `P + Q m` may take in the working arithmetic. Beyond it,
+/// the part is evaluated from exact restrictions instead.
+const CONJUGATE_SHARE: f64 = 1e-3;
+/// Beginning of the provenance of every boundary the kernel returns through
+/// [`crate::RustFlow::transport_from`]. Text for people only: the evidence
+/// kind is the typed [`crate::transport_cache::EvidenceKind`].
+pub(crate) const KERNEL_PROVENANCE: &str = "single numerical pass of the canonical kernel";
+
+// ---------------------------------------------------------------------------
+// Exact data
+// ---------------------------------------------------------------------------
+
+/// One monomial `(re + i im) * prod_j x_j^exponents[j]` in the variables.
+#[derive(Clone, Debug)]
+struct Term {
+    re: Rational,
+    im: Rational,
+    exponents: Vec<u16>,
+}
+
+/// The terms that multiply one monomial of registered roots.
+#[derive(Clone, Debug)]
+struct Group {
+    /// Index into [`CanonicalKernel::patterns`].
+    pattern: usize,
+    terms: Vec<Term>,
+}
+
+/// A polynomial in the variables and the registered roots.
+#[derive(Clone, Debug, Default)]
+struct Polynomial {
+    groups: Vec<Group>,
+}
+
+/// A quotient of polynomials. A constant denominator is folded into the
+/// numerator's logarithmic derivative and therefore not stored.
+#[derive(Clone, Debug)]
+struct Fraction {
+    numerator: Polynomial,
+    denominator: Option<Polynomial>,
+}
+
+/// One nonzero position of the summed constant matrices.
+#[derive(Clone, Debug)]
+struct Entry {
+    column: usize,
+    /// Letters contributing to this position with their exact constants.
+    letters: Vec<(usize, Rational, Rational)>,
+}
+
+/// Exact, path-independent data of one canonical system.
+///
+/// Construction costs a few exact conversions per letter and one exact
+/// factorization of the singular polynomials. The result is immutable and can
+/// be shared by reference between threads; every transport allocates only its
+/// own numerical workspace.
+#[derive(Debug)]
+pub struct CanonicalKernel {
+    variables: Vec<Symbol>,
+    roots: Vec<Symbol>,
+    dimension: usize,
+    /// Root monomials `prod_i r_i^power` that occur in any letter. Entry 0 is
+    /// the empty monomial.
+    patterns: Vec<Vec<(usize, u16)>>,
+    radicands: Vec<Fraction>,
+    /// Only letters with a nonzero constant matrix are kept.
+    letters: Vec<Fraction>,
+    entries: Vec<Entry>,
+    /// Column of every entry, in entry order.
+    columns: Vec<usize>,
+    /// `entries[rows[i]]` are the nonzero positions of row `i`.
+    rows: Vec<Range<usize>>,
+    /// Distinct irreducible polynomials in the variables whose zeros contain
+    /// every singular point of the connection on any sheet.
+    singular: Vec<Polynomial>,
+    /// Highest power of each variable in any stored polynomial.
+    max_exponents: Vec<u16>,
+    double_tables: OnceLock<Tables<DoubleDouble>>,
+}
+
+fn gaussian(value: &Atom) -> Result<(Rational, Rational)> {
+    let value = decoded(value);
+    if let AtomView::Num(n) = value.as_view()
+        && let symbolica::coefficient::Coefficient::Complex(c) = n.get_coeff_view().to_owned()
+    {
+        return Ok((c.re, c.im));
+    }
+    Err(Error::InvalidInput(
+        "canonical kernel requires exact Gaussian rational constants".into(),
+    ))
+}
+
+fn real_rational(value: &Atom) -> Result<Rational> {
+    let (re, im) = gaussian(&value.together().cancel())?;
+    if !im.is_zero() {
+        return Err(Error::Unsupported(
+            "the canonical kernel transports along real straight lines only".into(),
+        ));
+    }
+    Ok(re)
+}
+
+struct Converter<'a> {
+    variables: &'a [Symbol],
+    roots: &'a [Symbol],
+    patterns: Vec<Vec<(usize, u16)>>,
+    max_exponents: Vec<u16>,
+}
+
+impl Converter<'_> {
+    fn pattern(&mut self, pattern: Vec<(usize, u16)>) -> usize {
+        if let Some(index) = self.patterns.iter().position(|known| *known == pattern) {
+            return index;
+        }
+        self.patterns.push(pattern);
+        self.patterns.len() - 1
+    }
+
+    fn polynomial(
+        &mut self,
+        source: &MultivariatePolynomial<IntegerRing, u16>,
+    ) -> Result<Polynomial> {
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Imaginary,
+            Variable(usize),
+            Root(usize),
+        }
+        let slots = source
+            .get_vars_ref()
+            .iter()
+            .map(|variable| {
+                let PolyVariable::Symbol(symbol) = variable else {
+                    return Err(Error::Unsupported(
+                        "canonical kernel letters must be polynomial in declared symbols".into(),
+                    ));
+                };
+                if *symbol == imaginary_parameter() {
+                    Ok(Slot::Imaginary)
+                } else if let Some(index) = self.variables.iter().position(|v| v == symbol) {
+                    Ok(Slot::Variable(index))
+                } else if let Some(index) = self.roots.iter().position(|r| r == symbol) {
+                    Ok(Slot::Root(index))
+                } else {
+                    Err(Error::Unsupported(
+                        "canonical kernel letter contains an undeclared symbol".into(),
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut groups = BTreeMap::<usize, Vec<Term>>::new();
+        for monomial in source {
+            let mut exponents = vec![0_u16; self.variables.len()];
+            let mut pattern = Vec::new();
+            let mut imaginary = 0_u32;
+            for (slot, &exponent) in slots.iter().zip(monomial.exponents) {
+                if exponent == 0 {
+                    continue;
+                }
+                match *slot {
+                    Slot::Imaginary => imaginary += u32::from(exponent),
+                    Slot::Variable(index) => {
+                        exponents[index] = exponent;
+                        self.max_exponents[index] = self.max_exponents[index].max(exponent);
+                    }
+                    Slot::Root(index) => pattern.push((index, exponent)),
+                }
+            }
+            pattern.sort_unstable();
+            let coefficient = Rational::from(monomial.coefficient);
+            let zero = Rational::zero();
+            // The imaginary unit was encoded as a symbol: restore i^n.
+            let (re, im) = match imaginary % 4 {
+                0 => (coefficient, zero),
+                1 => (zero, coefficient),
+                2 => (-coefficient, zero),
+                _ => (zero, -coefficient),
+            };
+            let pattern = self.pattern(pattern);
+            groups
+                .entry(pattern)
+                .or_default()
+                .push(Term { re, im, exponents });
+        }
+        Ok(Polynomial {
+            groups: groups
+                .into_iter()
+                .map(|(pattern, terms)| Group { pattern, terms })
+                .collect(),
+        })
+    }
+
+    fn fraction(&mut self, value: &Atom, allowed: &BTreeSet<Atom>) -> Result<Fraction> {
+        let fraction = rational(value, allowed)?;
+        let numerator = self.polynomial(&fraction.numerator)?;
+        if numerator.groups.is_empty() {
+            return Err(Error::InvalidInput(
+                "a canonical letter or radicand vanishes identically".into(),
+            ));
+        }
+        let denominator = if fraction.denominator.is_constant() {
+            None
+        } else {
+            Some(self.polynomial(&fraction.denominator)?)
+        };
+        Ok(Fraction {
+            numerator,
+            denominator,
+        })
+    }
+}
+
+impl CanonicalKernel {
+    /// Extract the exact data of `system`. Use
+    /// [`CanonicalAlgebraicSystem::kernel`] to build it once per system.
+    pub fn new(system: &CanonicalAlgebraicSystem) -> Result<Self> {
+        let _stage = stage(Stage::ExactPreparation);
+        let variables = system.variables().to_vec();
+        let roots = system.roots().iter().map(|r| r.symbol).collect::<Vec<_>>();
+        let dimension = system.dimension();
+        let physical = variables
+            .iter()
+            .copied()
+            .chain([imaginary_parameter()])
+            .map(Atom::var)
+            .collect::<BTreeSet<_>>();
+        let mut allowed = physical.clone();
+        allowed.extend(roots.iter().map(|&r| Atom::var(r)));
+        let mut converter = Converter {
+            variables: &variables,
+            roots: &roots,
+            patterns: vec![Vec::new()],
+            max_exponents: vec![0; variables.len()],
+        };
+        let radicands = system
+            .roots()
+            .iter()
+            .map(|root| {
+                let fraction = converter.fraction(&root.radicand, &physical)?;
+                Ok(fraction)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Sum the constant matrices position by position, keeping only letters
+        // that occur with a nonzero coefficient.
+        let mut letter_index = BTreeMap::<usize, usize>::new();
+        let mut letters = Vec::new();
+        let mut positions = BTreeMap::<(usize, usize), Vec<(usize, Rational, Rational)>>::new();
+        for (index, (letter, matrix)) in system
+            .letters()
+            .iter()
+            .zip(system.constant_matrices())
+            .enumerate()
+        {
+            for (row, values) in matrix.iter().enumerate() {
+                for (column, value) in values.iter().enumerate() {
+                    if value.is_zero() {
+                        continue;
+                    }
+                    let (re, im) = gaussian(value)?;
+                    if re.is_zero() && im.is_zero() {
+                        continue;
+                    }
+                    let kept = match letter_index.get(&index) {
+                        Some(&kept) => kept,
+                        None => {
+                            letters.push(converter.fraction(letter, &allowed)?);
+                            letter_index.insert(index, letters.len() - 1);
+                            letters.len() - 1
+                        }
+                    };
+                    positions
+                        .entry((row, column))
+                        .or_default()
+                        .push((kept, re, im));
+                }
+            }
+        }
+        let mut entries = Vec::with_capacity(positions.len());
+        let mut rows = Vec::with_capacity(dimension);
+        let mut positions = positions.into_iter().peekable();
+        for row in 0..dimension {
+            let start = entries.len();
+            while let Some(((_, column), letters)) =
+                positions.next_if(|((entry_row, _), _)| *entry_row == row)
+            {
+                entries.push(Entry { column, letters });
+            }
+            rows.push(start..entries.len());
+        }
+        // Every singular point on any sheet is a zero of one of the system's
+        // retained nonzero conditions. Keep their distinct irreducible factors.
+        let mut seen = BTreeSet::new();
+        let mut singular = Vec::new();
+        for condition in system.nonzero_conditions() {
+            let fraction = rational(condition, &physical)?;
+            for part in [&fraction.numerator, &fraction.denominator] {
+                for (factor, _) in part.factor() {
+                    if factor.is_constant() || !seen.insert(factor.to_expression()) {
+                        continue;
+                    }
+                    singular.push(converter.polynomial(&factor)?);
+                }
+            }
+        }
+        if singular
+            .iter()
+            .any(|polynomial| polynomial.groups.iter().any(|group| group.pattern != 0))
+        {
+            return Err(Error::InvalidInput(
+                "canonical domain conditions must not contain root generators".into(),
+            ));
+        }
+        let Converter {
+            patterns,
+            max_exponents,
+            ..
+        } = converter;
+        Ok(Self {
+            variables,
+            roots,
+            dimension,
+            patterns,
+            max_exponents,
+            radicands,
+            letters,
+            columns: entries.iter().map(|entry| entry.column).collect(),
+            entries,
+            rows,
+            singular,
+            double_tables: OnceLock::new(),
+        })
+    }
+
+    /// Number of master integrals.
+    pub fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    /// Number of letters that enter the connection with a nonzero matrix.
+    pub fn letter_count(&self) -> usize {
+        self.letters.len()
+    }
+
+    /// Number of nonzero positions of the summed constant matrices.
+    pub fn nonzero_entries(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of distinct irreducible singular polynomials.
+    pub fn singular_polynomials(&self) -> usize {
+        self.singular.len()
+    }
+
+    /// Total degree of every singular polynomial in the variables.
+    pub fn singular_degrees(&self) -> Vec<usize> {
+        self.singular
+            .iter()
+            .map(|polynomial| {
+                polynomial
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.terms)
+                    .map(|term| term.exponents.iter().map(|&e| usize::from(e)).sum())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Number of monomials of all kept letters, numerators and denominators.
+    pub fn letter_terms(&self) -> usize {
+        self.letters
+            .iter()
+            .flat_map(|letter| std::iter::once(&letter.numerator).chain(&letter.denominator))
+            .flat_map(|polynomial| &polynomial.groups)
+            .map(|group| group.terms.len())
+            .sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+/// One transport request of the numerical kernel.
+///
+/// Build it with [`KernelRequest::new`]; more fields may be added.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct KernelRequest<'a> {
+    /// Exact real rational coordinates of the boundary point.
+    pub source: &'a BTreeMap<Symbol, Atom>,
+    /// Exact real rational coordinates of the destination.
+    pub destination: &'a BTreeMap<Symbol, Atom>,
+    /// Sheet of every registered root at the boundary point; `None` exactly
+    /// when the system registers no roots.
+    pub germ: Option<&'a RootGerm>,
+    /// Boundary coefficients, indexed by epsilon order and then by component.
+    pub coefficients: &'a [Vec<C>],
+    /// Absolute error estimates of the boundary coefficients, same layout.
+    pub errors: &'a [Vec<Float>],
+    /// Accuracy claimed for the boundary on the scale `max(1, |coefficient|)`.
+    pub verified_digits: u32,
+    /// Whether `errors` bound the error of every coefficient on their own, as
+    /// the estimates of a previous kernel transport do. When `false`, the
+    /// uniform floor `10^-verified_digits max(1, |coefficient|)` is added to
+    /// every inherited error, as the checked interface does; that floor keeps
+    /// the claimed digits, not the per-coefficient errors, as the measure of
+    /// the boundary.
+    pub errors_are_complete: bool,
+}
+
+impl<'a> KernelRequest<'a> {
+    /// A request whose `errors` receive the uniform floor of the checked
+    /// interface (`errors_are_complete` is `false`).
+    pub fn new(
+        source: &'a BTreeMap<Symbol, Atom>,
+        destination: &'a BTreeMap<Symbol, Atom>,
+        germ: Option<&'a RootGerm>,
+        coefficients: &'a [Vec<C>],
+        errors: &'a [Vec<Float>],
+        verified_digits: u32,
+    ) -> Self {
+        Self {
+            source,
+            destination,
+            germ,
+            coefficients,
+            errors,
+            verified_digits,
+            errors_are_complete: false,
+        }
+    }
+
+    /// Declare whether `errors` bound every coefficient's error on their own,
+    /// as the estimates of a previous kernel transport do.
+    pub fn with_complete_errors(mut self, complete: bool) -> Self {
+        self.errors_are_complete = complete;
+        self
+    }
+}
+
+/// What one kernel transport did and how its error estimate is composed.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct KernelDiagnostics {
+    /// Accepted charts.
+    pub steps: usize,
+    /// Step proposals that failed the local error budget.
+    pub rejected_steps: usize,
+    /// Working precision of the accepted run, in bits per real component.
+    pub working_bits: u32,
+    /// Decimal digits of the local error budget of the accepted run:
+    /// `digits + guard_digits`, or fewer after a double-double run was
+    /// repeated with a relaxed budget.
+    pub budget_digits: u32,
+    /// Largest Taylor order of any chart.
+    pub series_order: usize,
+    /// Largest ratio of a step to the distance of the nearest singular point.
+    pub largest_step_ratio: f64,
+    /// Weighted integrated norm of the connection along the path.
+    pub integrated_norm: f64,
+    /// Weighted bound on the growth of an error along the path, from that
+    /// norm. The reported errors use the componentwise bound where it is
+    /// smaller.
+    pub amplification: f64,
+    /// Inherited boundary error on the weighted scale, before amplification.
+    pub inherited_error: f64,
+    /// Sum of the local truncation and differential-defect estimates.
+    pub truncation_error: f64,
+    /// Sum of the local rounding estimates.
+    pub rounding_error: f64,
+    /// Arithmetics abandoned for insufficient precision before this run.
+    pub precision_escalations: usize,
+    /// Double-double runs repeated with a relaxed local budget, because
+    /// rounding alone exceeded the requested budget, before this run.
+    pub budget_relaxations: usize,
+}
+
+/// Retries that preceded one run of [`CanonicalKernel::transport`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Attempts {
+    escalations: usize,
+    relaxations: usize,
+}
+
+/// What one run tells [`CanonicalKernel::transport`] about a retry.
+#[derive(Debug, Default)]
+struct Feedback {
+    /// Largest local rounding estimate, relative to the budget's scale, of a
+    /// chart that rounding alone kept from its budget.
+    rounding_floor: std::cell::Cell<f64>,
+    /// Largest error estimate of a coefficient, on the scale
+    /// `max(1, |coefficient|)`, from the inherited boundary error alone,
+    /// propagated along the whole path. Set by a run that reached the end.
+    inherited: std::cell::Cell<f64>,
+}
+
+fn nonfinite_account() -> Error {
+    Error::Numerical("nonfinite error account in a canonical kernel chart".into())
+}
+
+/// Result of [`CanonicalKernel::transport`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct KernelSolution {
+    /// Coefficients at the destination, same layout as the request.
+    pub coefficients: Vec<Vec<C>>,
+    /// Absolute error estimates including the inherited boundary error.
+    pub errors: Vec<Vec<Float>>,
+    /// The same estimates without the inherited boundary error. Two transports
+    /// of identical boundary values should differ by no more than the sum of
+    /// these estimates.
+    pub transport_errors: Vec<Vec<Float>>,
+    /// Sheet of every registered root at the destination.
+    pub germ: Option<RootGerm>,
+    /// Largest `d` with every error below `10^-d max(1, |coefficient|)`,
+    /// capped by the boundary and by the working precision.
+    pub verified_digits: u32,
+    /// Precision of the returned numbers in bits.
+    pub working_bits: u32,
+    /// Steps, orders and the composition of the error estimate.
+    pub diagnostics: KernelDiagnostics,
+}
+
+/// Round a step down to 24 significant bits so that exact chart centers keep
+/// short binary expansions.
+fn round_step(step: f64) -> f64 {
+    if !(step > 0.0) || !step.is_finite() {
+        return step;
+    }
+    let unit = 2.0_f64.powi(step.log2().floor() as i32 - 23);
+    (step / unit).floor() * unit
+}
+
+fn exact_f64(value: f64) -> Result<Rational> {
+    Rational::try_from(value).map_err(|message| Error::Numerical(message.into()))
+}
+
+/// `sum_{n < count} x^n / n!`: growth bound of a connection whose products of
+/// `count` factors vanish, as in the checked interface.
+fn dyson(integral: f64, count: usize) -> f64 {
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    for n in 1..count {
+        term *= integral / n as f64;
+        sum += term;
+    }
+    sum
+}
+
+impl CanonicalKernel {
+    /// Carry componentwise error bounds across one step. An error of epsilon
+    /// order `e` obeys `err_e' = A err_{e-1} + defect_e`, so with the lower
+    /// order already bounded at the end of the step, where it is largest,
+    /// `bound_e(end) <= bound_e(start) + local_e + (integral |A|) bound_{e-1}(end)`.
+    fn propagate(&self, bound: &mut [f64], local: &[f64], entry_integrals: &[f64]) {
+        let n = self.dimension;
+        for e in 0..bound.len() / n {
+            for row in 0..n {
+                let mut value = bound[e * n + row] + local[e * n + row];
+                if e > 0 {
+                    for index in self.rows[row].clone() {
+                        value += entry_integrals[index] * bound[(e - 1) * n + self.columns[index]];
+                    }
+                }
+                bound[e * n + row] = value;
+            }
+        }
+    }
+
+    fn coordinates(&self, point: &BTreeMap<Symbol, Atom>) -> Result<Vec<Rational>> {
+        if point.len() != self.variables.len() {
+            return Err(Error::InvalidInput(
+                "canonical kernel point must give exactly the system variables".into(),
+            ));
+        }
+        self.variables
+            .iter()
+            .map(|variable| {
+                real_rational(point.get(variable).ok_or_else(|| {
+                    Error::InvalidInput("canonical kernel point misses a variable".into())
+                })?)
+            })
+            .collect()
+    }
+
+    fn tables<'a, A: Arithmetic>(
+        &'a self,
+        ar: A,
+        cache: Option<&'a OnceLock<Tables<A>>>,
+        owned: &'a mut Option<Tables<A>>,
+    ) -> &'a Tables<A> {
+        match cache {
+            Some(cache) => cache.get_or_init(|| Tables::new(ar, self)),
+            None => owned.insert(Tables::new(ar, self)),
+        }
+    }
+
+    /// Transport boundary coefficients along the straight line from
+    /// `request.source` to `request.destination`.
+    ///
+    /// `options.digits` is the accuracy to reach on the scale
+    /// `max(1, |coefficient|)`, `options.guard_digits` the additional digits of
+    /// the local error budget of each chart, and `options.series_order` the
+    /// largest Taylor order of a chart; the order actually used follows from
+    /// the step length. Double-double arithmetic is used when
+    /// `digits + guard_digits + arithmetic_guard_digits` fits it and replaced
+    /// by MPFR arithmetic otherwise. When rounding alone exceeds the local
+    /// budget of a chart, the run is first repeated in double-double
+    /// arithmetic with a budget one digit above the rounding estimate, as
+    /// long as that budget keeps at least one guard digit beyond `digits`, and
+    /// only then escalated to MPFR. A relaxed run whose estimate misses
+    /// `digits` is escalated too, unless the inherited boundary error alone,
+    /// propagated along the path, already misses them: no working precision
+    /// changes that share, so the call fails at once. The call fails with
+    /// [`Error::Accuracy`] if
+    /// the error estimate including the inherited boundary error misses the
+    /// requested digits, with [`Error::Unsupported`] if the segment meets a
+    /// singular point, and with [`Error::Numerical`] if a value or an error
+    /// account is not finite.
+    pub fn transport(
+        &self,
+        request: &KernelRequest<'_>,
+        options: &FlowOptions,
+        context: &RunContext,
+    ) -> Result<KernelSolution> {
+        options.validate()?;
+        context.cancellation.check()?;
+        let count = request.coefficients.len();
+        if count == 0
+            || request
+                .coefficients
+                .iter()
+                .any(|row| row.len() != self.dimension)
+            || request.errors.len() != count
+            || request.errors.iter().any(|row| row.len() != self.dimension)
+        {
+            return Err(Error::InvalidInput(
+                "canonical kernel boundary dimensions".into(),
+            ));
+        }
+        if request.verified_digits < options.digits {
+            return Err(Error::Accuracy(
+                "boundary accuracy is below the requested digits".into(),
+            ));
+        }
+        match (self.roots.is_empty(), request.germ) {
+            (true, None) => {}
+            (false, Some(germ))
+                if germ.sheets.len() == self.roots.len()
+                    && self.roots.iter().all(|root| germ.sheets.contains_key(root)) => {}
+            _ => {
+                return Err(Error::InvalidInput(
+                    "canonical root germ must name exactly the registered roots".into(),
+                ));
+            }
+        }
+        let start = self.coordinates(request.source)?;
+        let end = self.coordinates(request.destination)?;
+        let direction = start
+            .iter()
+            .zip(&end)
+            .map(|(a, b)| b - a)
+            .collect::<Vec<_>>();
+        let singularities = {
+            let _stage = stage(Stage::Compilation);
+            self.singularities(&start, &direction, options.digits, context)?
+        };
+        let local_digits = options
+            .digits
+            .checked_add(options.guard_digits)
+            .ok_or_else(|| Error::Limit("working precision overflow".into()))?;
+        if local_digits > MAX_LOCAL_DIGITS {
+            return Err(Error::Unsupported(format!(
+                "the canonical kernel keeps its error accounts in binary64 and supports at most {MAX_LOCAL_DIGITS} digits plus guard digits; use the checked interface"
+            )));
+        }
+        let arithmetic_digits = local_digits
+            .checked_add(options.arithmetic_guard_digits)
+            .and_then(|digits| digits.checked_add(ARITHMETIC_RESERVE_DIGITS))
+            .ok_or_else(|| Error::Limit("working precision overflow".into()))?;
+        // Exact restrictions of every root-free radicand and letter part to
+        // this segment, shared by all arithmetics and retries.
+        let exact = {
+            let _stage = stage(Stage::Compilation);
+            let gaussian = |values: &[Rational]| {
+                values
+                    .iter()
+                    .map(|x| (x.clone(), Rational::zero()))
+                    .collect::<Vec<_>>()
+            };
+            let powers = linear_powers(
+                Exact,
+                &gaussian(&start),
+                &gaussian(&direction),
+                &self.max_exponents,
+                usize::MAX - 1,
+            );
+            ExactLine::new(self, powers)
+        };
+        let mut attempts = Attempts::default();
+        let mut last = None;
+        if local_digits.saturating_add(options.arithmetic_guard_digits) <= DOUBLE_DOUBLE_DIGITS {
+            let mut owned = None;
+            let tables = self.tables(DoubleDouble, Some(&self.double_tables), &mut owned);
+            let mut budget_digits = local_digits;
+            loop {
+                let feedback = Feedback::default();
+                match self.run(
+                    DoubleDouble,
+                    tables,
+                    &exact,
+                    request,
+                    &start,
+                    &direction,
+                    &singularities,
+                    options,
+                    context,
+                    budget_digits,
+                    &feedback,
+                    attempts,
+                ) {
+                    Err(Error::InsufficientPrecision {
+                        minimum_bits,
+                        context,
+                    }) => {
+                        // Rounding alone exceeded the local budget. While the
+                        // requested digits remain reachable with at least one
+                        // guard digit, repeat in double-double arithmetic with
+                        // a budget one digit above the largest rounding
+                        // estimate before paying for multiprecision.
+                        let floor = feedback.rounding_floor.get();
+                        let relaxed = (-(10.0 * floor).log10()).floor();
+                        if attempts.relaxations < MAX_BUDGET_RELAXATIONS
+                            && floor > 0.0
+                            && relaxed.is_finite()
+                            && relaxed >= f64::from(options.digits + 1)
+                            && relaxed < f64::from(budget_digits)
+                        {
+                            attempts.relaxations += 1;
+                            budget_digits = relaxed as u32;
+                            continue;
+                        }
+                        attempts.escalations += 1;
+                        last = Some((minimum_bits, context));
+                    }
+                    // The inherited boundary error alone, amplified along the
+                    // path, already misses the requested digits: no working
+                    // precision can meet them, so none is tried.
+                    Err(Error::Accuracy(message))
+                        if attempts.relaxations > 0
+                            && feedback.inherited.get()
+                                > 10.0_f64.powi(-(options.digits as i32)) =>
+                    {
+                        return Err(Error::Accuracy(format!(
+                            "{message}; the inherited boundary error alone gives {:.3e}, so multiprecision arithmetic was not tried",
+                            feedback.inherited.get()
+                        )));
+                    }
+                    // Otherwise a relaxed budget that misses the requested
+                    // digits does not decide the request: the full budget in
+                    // multiprecision arithmetic may still meet it.
+                    Err(Error::Accuracy(message)) if attempts.relaxations > 0 => {
+                        attempts.escalations += 1;
+                        last = Some((
+                            2 * DoubleDouble.bits(),
+                            format!(
+                                "double-double arithmetic with a relaxed local budget of {budget_digits} digits: {message}"
+                            ),
+                        ));
+                    }
+                    other => return other,
+                }
+                break;
+            }
+        }
+        let mut digits = arithmetic_digits.max(40);
+        for _ in 0..=options.max_precision_attempts {
+            context.cancellation.check()?;
+            let p = Precision::decimal(digits)?;
+            let mut owned = None;
+            let tables = {
+                let _stage = stage(Stage::Compilation);
+                self.tables(p, None, &mut owned)
+            };
+            match self.run(
+                p,
+                tables,
+                &exact,
+                request,
+                &start,
+                &direction,
+                &singularities,
+                options,
+                context,
+                local_digits,
+                &Feedback::default(),
+                attempts,
+            ) {
+                Err(Error::InsufficientPrecision {
+                    minimum_bits,
+                    context,
+                }) => {
+                    attempts.escalations += 1;
+                    digits = Precision::refinement_digits(digits, minimum_bits)?;
+                    last = Some((minimum_bits, context));
+                }
+                other => return other,
+            }
+        }
+        let (minimum_bits, context) = last.expect("at least one precision attempt");
+        Err(Error::InsufficientPrecision {
+            minimum_bits,
+            context: format!("precision retry budget exhausted; last diagnostic: {context}"),
+        })
+    }
+
+    /// One integration in arithmetic `ar` with the local budget
+    /// `10^-budget_digits`. A chart whose rounding alone exceeds the budget
+    /// raises `feedback.rounding_floor` to its relative rounding estimate and
+    /// ends the run with [`Error::InsufficientPrecision`]. A completed run
+    /// records the share of its error estimate that the inherited boundary
+    /// error alone accounts for in `feedback.inherited`.
+    #[allow(clippy::too_many_arguments)]
+    fn run<A: Arithmetic>(
+        &self,
+        ar: A,
+        tables: &Tables<A>,
+        exact: &ExactLine<'_>,
+        request: &KernelRequest<'_>,
+        start: &[Rational],
+        direction: &[Rational],
+        singularities: &Singularities,
+        options: &FlowOptions,
+        context: &RunContext,
+        budget_digits: u32,
+        feedback: &Feedback,
+        attempts: Attempts,
+    ) -> Result<KernelSolution> {
+        let n = self.dimension;
+        let count = request.coefficients.len();
+        let size = n * count;
+        let zero = Rational::zero();
+        let mut values = request
+            .coefficients
+            .iter()
+            .flatten()
+            .map(|value| ar.import(value))
+            .collect::<Vec<_>>();
+        // The weighted scale of the checked interface: max(1, |boundary|).
+        let weights = values
+            .iter()
+            .map(|value| ar.magnitude(value).max(1.0))
+            .collect::<Vec<_>>();
+        if weights.iter().any(|weight| !weight.is_finite()) {
+            return Err(Error::InvalidInput(
+                "nonfinite canonical kernel boundary".into(),
+            ));
+        }
+        let mut inherited = request
+            .errors
+            .iter()
+            .flatten()
+            .zip(&weights)
+            .map(|(error, weight)| error.to_f64() / weight)
+            .fold(0.0_f64, f64::max);
+        if !(inherited >= 0.0) || !inherited.is_finite() {
+            return Err(Error::InvalidInput(
+                "canonical kernel boundary errors must be finite and nonnegative".into(),
+            ));
+        }
+        // Unless the boundary's errors are complete per coefficient, as the
+        // kernel's own are, no coefficient is taken to be better known than
+        // the boundary's claimed digits: the checked interface adds the same
+        // floor to inherited errors.
+        let floor = if request.errors_are_complete {
+            0.0
+        } else {
+            10.0_f64.powi(-(request.verified_digits as i32))
+        };
+        inherited += floor;
+        // Componentwise bounds, with and without the inherited error, with
+        // the same floor as the weighted bound.
+        let mut componentwise = request
+            .errors
+            .iter()
+            .flatten()
+            .zip(&weights)
+            .map(|(error, weight)| error.to_f64() + floor * weight)
+            .collect::<Vec<_>>();
+        let mut componentwise_transport = vec![0.0; size];
+        let mut diagnostics = KernelDiagnostics {
+            working_bits: ar.bits(),
+            budget_digits,
+            inherited_error: inherited,
+            precision_escalations: attempts.escalations,
+            budget_relaxations: attempts.relaxations,
+            ..Default::default()
+        };
+        let run = Run {
+            kernel: self,
+            ar,
+            tables,
+            exact,
+            count,
+            start,
+            direction,
+            weights: &weights,
+            singularities,
+            budget: 10.0_f64.powi(-(budget_digits as i32)),
+            max_order: options.series_order,
+            rounding_floor: &feedback.rounding_floor,
+        };
+        let one = Rational::one();
+        // Roots on the requested sheets at the boundary point.
+        let mut signs = Vec::with_capacity(self.roots.len());
+        if let Some(germ) = request.germ {
+            for (root, radicand) in self
+                .roots
+                .iter()
+                .zip(self.radicand_series(ar, exact, &zero, &one, 0)?)
+            {
+                let principal = ar.principal_sqrt(&radicand[0])?;
+                signs.push(match germ.sheets[root] {
+                    RootSheet::Principal => principal,
+                    RootSheet::Opposite => ar.neg(&principal),
+                });
+            }
+        }
+        let mut center = Rational::zero();
+        let mut evaluation = vec![0.0; size];
+        while center < one {
+            context.cancellation.check()?;
+            if diagnostics.steps + diagnostics.rejected_steps >= options.max_steps {
+                return Err(Error::Limit(format!(
+                    "canonical kernel step budget exhausted ({} accepted, {} rejected) at parameter {}",
+                    diagnostics.steps,
+                    diagnostics.rejected_steps,
+                    center.to_f64()
+                )));
+            }
+            let (next, accepted) = run.step(&center, &values, &signs, &mut diagnostics, context)?;
+            diagnostics.steps += 1;
+            diagnostics.truncation_error += accepted.truncation;
+            diagnostics.rounding_error += accepted.rounding;
+            diagnostics.integrated_norm += accepted.integrated_norm;
+            self.propagate(
+                &mut componentwise,
+                &accepted.local,
+                &accepted.entry_integrals,
+            );
+            self.propagate(
+                &mut componentwise_transport,
+                &accepted.local,
+                &accepted.entry_integrals,
+            );
+            values = accepted.values;
+            signs = accepted.roots;
+            evaluation = accepted.evaluation;
+            center = next;
+        }
+        // Two bounds on the growth of the local and inherited errors. The
+        // weighted one is the scalar Dyson bound of the checked interface for
+        // the whole path; the last evaluation rounding is not propagated any
+        // further. The componentwise one follows the sparse connection and is
+        // usually much smaller on long paths. The smaller of the two is
+        // reported for each coefficient.
+        let amplification = dyson(diagnostics.integrated_norm, count);
+        diagnostics.amplification = amplification;
+        let local = diagnostics.truncation_error + diagnostics.rounding_error;
+        let germ = if self.roots.is_empty() {
+            None
+        } else {
+            // Compare the continued roots with the principal roots at the
+            // exact destination.
+            let mut sheets = BTreeMap::new();
+            for ((root, radicand), value) in self
+                .roots
+                .iter()
+                .zip(self.radicand_series(ar, exact, &one, &one, 0)?)
+                .zip(&signs)
+            {
+                let principal = ar.principal_sqrt(&radicand[0])?;
+                let scale = ar.magnitude(&principal);
+                let plus = ar.magnitude(&ar.sub(value, &principal));
+                let minus = ar.magnitude(&ar.add(value, &principal));
+                let sheet = if plus * 4.0 < scale {
+                    RootSheet::Principal
+                } else if minus * 4.0 < scale {
+                    RootSheet::Opposite
+                } else {
+                    return Err(Error::Accuracy(
+                        "transported root sheet is ambiguous".into(),
+                    ));
+                };
+                sheets.insert(*root, sheet);
+            }
+            Some(RootGerm { sheets })
+        };
+        let bits = ar.bits().max(107);
+        let mut coefficients = Vec::with_capacity(count);
+        let mut errors = Vec::with_capacity(count);
+        let mut transport_errors = Vec::with_capacity(count);
+        let mut worst = 0.0_f64;
+        let mut worst_inherited = 0.0_f64;
+        for e in 0..count {
+            let mut row = Vec::with_capacity(n);
+            let mut error_row = Vec::with_capacity(n);
+            let mut transport_row = Vec::with_capacity(n);
+            for i in 0..n {
+                let index = e * n + i;
+                let value = &values[index];
+                let weighted = weights[index] * amplification * local + evaluation[index];
+                let transport = weighted.min(componentwise_transport[index]);
+                let total = (weighted + weights[index] * amplification * inherited)
+                    .min(componentwise[index]);
+                if !total.is_finite() {
+                    return Err(nonfinite_account());
+                }
+                let scale = ar.magnitude(value).max(1.0);
+                worst = worst.max(total / scale);
+                // The part of `total` that the inherited error alone accounts
+                // for: the componentwise propagation is linear, so its share
+                // is the difference of the bounds with and without it.
+                let inherited_part = (weights[index] * amplification * inherited)
+                    .min(componentwise[index] - componentwise_transport[index]);
+                worst_inherited = worst_inherited.max(inherited_part / scale);
+                row.push(ar.export(value, bits));
+                // Round the binary64 estimates upward when widening them.
+                error_row.push(Float::with_val(bits, total * (1.0 + 4.0 * f64::EPSILON)));
+                transport_row.push(Float::with_val(
+                    bits,
+                    transport * (1.0 + 4.0 * f64::EPSILON),
+                ));
+            }
+            coefficients.push(row);
+            errors.push(error_row);
+            transport_errors.push(transport_row);
+        }
+        feedback.inherited.set(worst_inherited);
+        if !(worst <= 10.0_f64.powi(-(options.digits as i32))) {
+            return Err(Error::Accuracy(format!(
+                "canonical kernel error estimate {worst:.3e} misses the requested {} digits (inherited {:.3e}, truncation {:.3e}, rounding {:.3e}, amplification {:.3e}); provide a more accurate or closer boundary, or more guard digits",
+                options.digits,
+                inherited,
+                diagnostics.truncation_error,
+                diagnostics.rounding_error,
+                amplification,
+            )));
+        }
+        // Largest advertised accuracy that the estimates, the boundary and the
+        // arithmetic support. As in the checked interface, two decimal digits
+        // are kept beyond what is advertised.
+        let arithmetic_cap = ((f64::from(ar.bits()) * 0.30103) as u32).saturating_sub(4);
+        let mut cap = request.verified_digits.min(arithmetic_cap).max(1);
+        while cap > 1 && Precision::decimal(cap)?.bits > bits {
+            cap -= 1;
+        }
+        let supported = if worst > 0.0 {
+            (-(worst * (1.0 + 1e-9)).log10()).floor().clamp(0.0, 1e6) as u32
+        } else {
+            u32::MAX
+        };
+        let verified_digits = supported
+            .saturating_sub(2)
+            .min(cap.saturating_sub(2))
+            .max(options.digits.min(cap));
+        Ok(KernelSolution {
+            coefficients,
+            errors,
+            transport_errors,
+            germ,
+            verified_digits,
+            working_bits: bits,
+            diagnostics,
+        })
+    }
+}
