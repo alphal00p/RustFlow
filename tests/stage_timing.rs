@@ -110,9 +110,13 @@ fn rational_transport_enters_each_leaf_stage_once_per_operation() -> Result<()> 
         times.calls(Stage::Recurrence),
         times.calls(Stage::ResidualChart)
     );
+    // One chart per accepted step: a rejected trial halves the step on the
+    // same chart. The diagnostics describe the last profile; both profiles
+    // take four steps on this path, without rejected trials.
+    assert_eq!(diagnostics.rejected_steps, 0);
     assert_eq!(
         times.calls(Stage::Recurrence),
-        (diagnostics.steps + diagnostics.rejected_steps) as u64 * passes
+        diagnostics.steps as u64 * passes
     );
     assert_eq!(times.calls(Stage::ProfileComparison), passes - 1);
     assert_eq!(times.calls(Stage::UncertaintyAdmission), 1);
@@ -191,9 +195,14 @@ fn canonical_transport_enters_each_leaf_stage_once_per_operation() -> Result<()>
     // The route's pole check and one compilation per profile; the last
     // profile's compilation is reused by the uncertainty admission.
     assert_eq!(times.calls(Stage::Compilation), passes + 1);
-    // Root series, solution recurrence and residual chart once per chart.
+    // Root series, solution recurrence and residual chart once per chart, and
+    // one chart per accepted step: a rejected trial halves the step on the
+    // same chart. The diagnostics describe the last profile; both profiles
+    // take nine steps on this path, and the last one's rejected trials build
+    // no chart.
     let charts = times.calls(Stage::KernelSeries);
-    assert!(charts >= (diagnostics.steps + diagnostics.rejected_steps) as u64);
+    assert!(diagnostics.rejected_steps > 0);
+    assert_eq!(charts, diagnostics.steps as u64 * passes);
     assert_eq!(times.calls(Stage::Recurrence), charts);
     assert_eq!(times.calls(Stage::ResidualChart), charts);
     assert_eq!(times.calls(Stage::ProfileComparison), passes - 1);

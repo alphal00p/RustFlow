@@ -220,6 +220,17 @@ impl Collector {
         }
         self.mark = now;
     }
+
+    /// Fold a finished inner collection into this one at `now`: its times
+    /// count here too, and its unattributed time was spent inside this
+    /// collection's open stage, which was flushed when the inner one started.
+    fn fold_child(&mut self, child: &StageTimes, now: Instant) {
+        self.times.merge(child);
+        if let Some(top) = self.stack.last() {
+            self.times.exclusive[top.stage.index()] += child.unattributed();
+        }
+        self.mark = now;
+    }
 }
 
 /// Process-wide, so that a guard can never match a collection of another
@@ -278,21 +289,13 @@ pub fn collect<T>(work: impl FnOnce() -> T) -> (T, StageTimes) {
                     collector.flush(now);
                     collector.times.total = now.saturating_duration_since(collector.started);
                     if collectors.len() > position {
-                        let parent = &mut collectors.last_mut()?.times;
-                        parent.merge(&collector.times);
+                        collectors.last_mut()?.fold_child(&collector.times, now);
                     } else {
                         finished = collector.times;
                     }
                 }
                 if let Some(outer) = collectors.last_mut() {
-                    outer.times.merge(&finished);
-                    // The enclosing open stage was flushed when this
-                    // collection started; the inner unattributed time was
-                    // spent inside it as well.
-                    if let Some(top) = outer.stack.last() {
-                        outer.times.exclusive[top.stage.index()] += finished.unattributed();
-                    }
-                    outer.mark = now;
+                    outer.fold_child(&finished, now);
                 }
                 Some(finished)
             })
@@ -330,6 +333,7 @@ pub fn collect<T>(work: impl FnOnce() -> T) -> (T, StageTimes) {
 /// Guard of one entered stage. Dropping it resumes the enclosing stage of the
 /// collection that was innermost when the stage was entered; a guard dropped
 /// after that collection has finished is ignored.
+#[must_use = "the stage ends when the guard is dropped"]
 pub(crate) struct StageGuard {
     token: Option<(u64, u64)>,
 }
@@ -616,6 +620,51 @@ mod tests {
         assert!(times.seconds(Stage::Compilation) >= 0.005 - SLACK);
         assert_partition(&times);
         assert!(!active());
+    }
+
+    /// Open a collection as `collect` does, without the scope that closes it,
+    /// as if an inner collection had been left open.
+    fn open_collection() {
+        let started = Instant::now();
+        let id = NEXT_COLLECTION.fetch_add(1, Ordering::Relaxed);
+        with_collectors(|collectors| {
+            if let Some(outer) = collectors.last_mut() {
+                outer.flush(started);
+            }
+            collectors.push(Collector {
+                id,
+                started,
+                stack: Vec::new(),
+                next_serial: 0,
+                mark: started,
+                times: StageTimes::default(),
+            });
+        });
+    }
+
+    #[test]
+    fn an_inner_collection_left_open_is_folded_into_its_parent_once() {
+        // `collect` always closes its own collection, so this state is built
+        // by hand: the outer collection finishes while an inner one is still
+        // open above it and folds it in.
+        let ((), outer) = collect(|| {
+            std::mem::forget(stage(Stage::AcceptanceChecks));
+            spin(Duration::from_millis(5));
+            open_collection();
+            {
+                let _inner = stage(Stage::Recurrence);
+                spin(Duration::from_millis(10));
+            }
+            // Inside the open inner collection but outside its stages.
+            spin(Duration::from_millis(10));
+        });
+        assert!(!active());
+        assert_eq!(outer.calls(Stage::Recurrence), 1);
+        assert!(outer.seconds(Stage::Recurrence) >= 0.01 - SLACK);
+        // The open outer stage keeps its own 5 ms and the inner unattributed
+        // 10 ms, but not the inner recurrence a second time.
+        assert!(outer.seconds(Stage::AcceptanceChecks) >= 0.015 - SLACK);
+        assert_partition(&outer);
     }
 
     #[test]
