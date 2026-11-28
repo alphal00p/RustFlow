@@ -217,6 +217,14 @@ rejected step is halved inside the same chart, up to eight times. A distance
 `R` or a step below the binary64 normal range (`2.2e-308`) is
 `Error::Numerical`: the step control cannot resolve it. Steps are rounded to
 24 significant bits with an exact power of two as unit, down to that range.
+Because the zeros are resolved at 256 bits, complex zeros closer than about
+`1e-77` to the segment whose real part is not a short binary fraction can
+exhaust `max_steps` at their real part (for example `(7x - 3)^2 + 10^-160`);
+the transport then fails cleanly. A letter is stored with its integer constant
+denominator dropped, and a stored letter value outside the binary64 range at a
+chart center (for example `(x + 10^-103)^3`, stored as `(10^103 x + 1)^3`, near
+`x = 1`) is refused in either arithmetic; double-double refuses above about
+`1e300` already, where MPFR may still transport.
 
 Every series of a chart is expanded in `m = (l - center) / h`, where `h` is the
 first proposed step of that chart, so the step ends at `m = 1` (or `1/2`,

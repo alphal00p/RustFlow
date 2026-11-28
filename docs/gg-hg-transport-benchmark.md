@@ -648,13 +648,16 @@ path checks included. Paired per transport, fastest of the
 five in-process medians, the median ratio after / before is 0.993 (16/4) and
 0.986 (16/8) planar, 0.974 and 0.990 nonplanar, 0.986 over all 800 (quartiles
 0.967 and 1.001); the pooled medians are 3.87 -> 3.81 ms and 4.21 -> 4.10 ms
-planar, 6.64 -> 6.52 ms and 7.26 -> 7.01 ms nonplanar. A ratio below one cannot
-come from added work: the cost of the check is below the resolution of this
-measurement, about two percent at this load. Timed directly (fastest of five
-times 3,000 calls on sources of the same shape), the check takes 12 us for 48
-masters and 15 us for 61 masters at five epsilon orders, from 107 to 282 bits,
-0.3 and 0.2 percent of the median transports above; the multiprecision
-comparison alone would take 68 to 133 us.
+planar, 6.64 -> 6.52 ms and 7.26 -> 7.01 ms nonplanar. The ratio measures the
+net effect of two changes: the new check of the source (timed directly, fastest
+of five times 3,000 calls on sources of the same shape: 12 us for 48 masters
+and 15 us for 61 masters at five epsilon orders, from 107 to 282 bits, 0.3 and
+0.2 percent of the median transports above) and the binary64 decision that the
+check of every exported boundary now shares, which before took the
+multiprecision comparison (68 us for 48 and 85 us for 61 masters at 107 bits;
+up to 133 us at higher precision). The expected net saving, about 45 to 55 us
+per transport or 0.8 to 1.1 percent, matches the measured 0.986: the change is
+cost-neutral or slightly faster.
 
 ## Reading the numbers
 
