@@ -270,6 +270,7 @@ impl AlgebraicKinematicSystem {
         path: &crate::kinematics::KinematicPath,
         order: usize,
     ) -> Result<AlgebraicSystem> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Pullback);
         self.validate()?;
         path.validate()?;
         if path.parameter == self.epsilon
@@ -1097,6 +1098,7 @@ impl SeriesSystem for AlgebraicRun<'_> {
         // A square root satisfies a rational scalar differential equation:
         // r'=(R'/2R)r. Reuse the already-tested finite-polynomial recurrence;
         // accepted endpoint sheets still supply its initial values.
+        let kernel_stage = crate::stage_timing::stage(crate::stage_timing::Stage::KernelSeries);
         let root_coefficients = if let Some(system) = &c.root_system {
             system.taylor(
                 center,
@@ -1130,6 +1132,8 @@ impl SeriesSystem for AlgebraicRun<'_> {
             }
             kernels.push(coefficients(&kernel, order)?);
         }
+        drop(kernel_stage);
+        let recurrence_stage = crate::stage_timing::stage(crate::stage_timing::Stage::Recurrence);
         let mut result = vec![vec![p.zero(); self.dimension()]; order + 1];
         result[0] = values.to_vec();
         for k in 0..order {
@@ -1149,7 +1153,10 @@ impl SeriesSystem for AlgebraicRun<'_> {
                 *value = p.scale(value, 1, k as i64 + 1);
             }
         }
+        drop(recurrence_stage);
+        let residual_stage = crate::stage_timing::stage(crate::stage_timing::Stage::ResidualChart);
         let residual = AlgebraicResidualChart::new(c, center, &result, &root_coefficients)?;
+        drop(residual_stage);
         Ok((
             result,
             RootChart {

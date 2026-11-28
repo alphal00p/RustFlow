@@ -179,6 +179,7 @@ impl CanonicalAlgebraicSystem {
     /// Restrict each exact letter before assembling a dense derivative matrix.
     /// All original domains are restricted first, including stationary variables.
     pub fn pullback(&self, path: &KinematicPath, order: usize) -> Result<AlgebraicSystem> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Pullback);
         let restricted = self.restrict_path(path)?;
         let allowed = self.original_symbols();
         let letters = self

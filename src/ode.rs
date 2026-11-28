@@ -583,6 +583,7 @@ impl CompiledSystem {
         order: usize,
         channels: usize,
     ) -> Result<Vec<Vec<C>>> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Recurrence);
         let p = self.p;
         let n = self.dimension();
         let size = n
@@ -1114,6 +1115,7 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
         rejection: &mut String,
         diagnostics: &mut FlowDiagnostics,
     ) -> Result<CheckedStep<S::State>> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::AcceptanceChecks);
         if let Some(candidate) = self.pade {
             diagnostics.pade_trials += 1;
             match self.evaluate_candidate(step, rejection, Some(candidate)) {
@@ -1453,7 +1455,11 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 .max((options.digits + options.guard_digits).saturating_sub(10));
             let available_digits = (u64::from(p.bits) * 1000 / 3322) as u32;
             let tolerance = p.tolerance(truncation_digits.min(available_digits.saturating_sub(3)));
-            let conditioning = ConditioningChart::new(p, &coefficients)?;
+            let conditioning = {
+                let _stage =
+                    crate::stage_timing::stage(crate::stage_timing::Stage::AcceptanceChecks);
+                ConditioningChart::new(p, &coefficients)?
+            };
             let pade = if let Some(pade_options) = &options.pade {
                 match system.pade_candidate(
                     &coordinate,

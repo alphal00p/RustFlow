@@ -165,6 +165,7 @@ impl EpsilonSystem {
         p: Precision,
         values: &ahash::HashMap<Atom, C>,
     ) -> Result<CompiledEpsilonSystem> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Compilation);
         self.validate()?;
         // One denominator LCM per physical row across all epsilon orders.
         // Reuse these finite polynomials at every coefficient order; there is
@@ -900,7 +901,15 @@ pub(crate) fn refine_epsilon_transport_with_metadata<M>(
         refined.refine_rational_order(attempt);
         refined.validate()?;
         let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-        let (mut result, metadata) = match run(p, &refined) {
+        let pass_started = std::time::Instant::now();
+        let outcome = run(p, &refined);
+        crate::stage_timing::record_pass(
+            p.bits,
+            refined.series_order,
+            pass_started,
+            outcome.is_ok(),
+        );
+        let (mut result, metadata) = match outcome {
             Ok(result) => result,
             Err(Error::InsufficientPrecision {
                 minimum_bits,
@@ -918,6 +927,7 @@ pub(crate) fn refine_epsilon_transport_with_metadata<M>(
             .checked_add(20)
             .ok_or_else(|| Error::Limit("working precision overflow".into()))?;
         if let Some((old, old_metadata)) = &previous {
+            let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::ProfileComparison);
             if old.leading != result.leading {
                 return Err(Error::InvalidInput(
                     "boundary provider changed the leading epsilon power".into(),

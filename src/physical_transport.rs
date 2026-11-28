@@ -14,6 +14,7 @@ use crate::algebraic::{
 };
 use crate::diffexp::{EpsilonSolution, EpsilonSystem, transport_epsilon};
 use crate::kinematics::{KinematicPath, KinematicSystem};
+use crate::stage_timing::{Stage, stage};
 use crate::transport_cache::{
     BoundaryAccuracy, BoundaryIdentity, BoundaryQuery, CachedBoundary, CachedPoint, EpsilonRange,
     PhysicalContinuation, PointKind, RootGerm, RootSheet, RustFlowCache, TransportCost,
@@ -659,6 +660,7 @@ enum Connection<'a> {
 }
 impl Connection<'_> {
     fn pullback(&self, path: &KinematicPath, order: usize) -> Result<PulledConnection> {
+        let _stage = stage(Stage::Pullback);
         Ok(match self {
             Self::Rational(system) => {
                 PulledConnection::Rational(EpsilonSystem::from_differential_system(
@@ -678,6 +680,7 @@ enum PulledConnection {
 }
 impl PulledConnection {
     fn prepare(self, context: &RunContext) -> Result<PreparedConnection> {
+        let _stage = stage(Stage::ExactPreparation);
         context.cancellation.check()?;
         Ok(match self {
             Self::Rational(system) => PreparedConnection::Rational(system),
@@ -698,6 +701,7 @@ struct RefinedTransport {
 }
 impl PreparedConnection {
     fn compile(&self, p: Precision, context: &RunContext) -> Result<CompiledConnection> {
+        let _stage = stage(Stage::Compilation);
         context.cancellation.check()?;
         let compiled = match self {
             Self::Rational(system) => {
@@ -840,14 +844,16 @@ fn evaluate_physical_with<T>(
     let mut last_accuracy = None;
     for _ in 0..options.max_boundary_attempts {
         context.cancellation.check()?;
-        let Some((index, matched)) = cache.best_excluding_with_germ_policy(
+        let selection = stage(Stage::SourceSelection);
+        let selected = cache.best_excluding_with_germ_policy(
             &query,
             &guarded_policy,
             p,
             &excluded,
             mode.is_prescribed() || !identity.roots().is_empty(),
-        )?
-        else {
+        )?;
+        drop(selection);
+        let Some((index, matched)) = selected else {
             return Err(if let Some(message) = last_accuracy {
                 Error::Accuracy(format!(
                     "none of {} compatible cached boundaries reached the target accuracy; last attempt: {message}",
@@ -885,6 +891,7 @@ fn evaluate_physical_with<T>(
             result.boundary_attempts.push(diagnostic.clone());
             let (output, endpoints) = complete(result)?;
             context.cancellation.check()?;
+            let _stage = stage(Stage::CacheAdmission);
             cache.insert_batch(pending, endpoints)?;
             Ok(output)
         }) {
@@ -955,13 +962,16 @@ fn evaluate_from_source(
             &coordinates,
             &destination,
         )?;
-        if !identity.conditions_admit_straight_path_with_context(
+        let admission = stage(Stage::PathAdmission);
+        let admitted = identity.conditions_admit_straight_path_with_context(
             &source.point,
             &target,
             p,
             options.digits,
             context,
-        )? {
+        )?;
+        drop(admission);
+        if !admitted {
             return Err(Error::Unsupported(
                 "selected physical path leaves the reduction domain".into(),
             ));
@@ -1009,7 +1019,11 @@ fn evaluate_from_source(
     context.cancellation.check()?;
     // Retry only supplied-error admission; both proofs borrow this one centrally
     // refined trajectory, and commit their error/checkpoint candidate atomically.
-    uncertainty::admit(&prepared, &source, &mut solution, options, context)?;
+    {
+        let _stage = stage(Stage::UncertaintyAdmission);
+        uncertainty::admit(&prepared, &source, &mut solution, options, context)?;
+    }
+    let _admission = stage(Stage::CacheAdmission);
     let evidence_cap = source
         .accuracy
         .verified_digits()

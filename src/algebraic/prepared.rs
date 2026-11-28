@@ -37,6 +37,7 @@ impl AlgebraicSystem {
     /// Prepare exact data with cancellation checks between native operations.
     /// Individual native algebra calls retain their existing interruption granularity.
     pub fn prepare_with_context(&self, context: &RunContext) -> Result<PreparedAlgebraicSystem> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::ExactPreparation);
         context.cancellation.check()?;
         self.validate()?;
         context.cancellation.check()?;
@@ -191,6 +192,7 @@ impl PreparedAlgebraicSystem {
                 "algebraic precision must be at least two bits".into(),
             ));
         }
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Compilation);
         context.cancellation.check()?;
         let source = &self.source;
         let mut residual_rows = self

@@ -42,6 +42,7 @@ impl RationalResidualChart {
         options: &crate::FlowOptions,
         context: &crate::RunContext,
     ) -> Result<Self> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::ResidualChart);
         let constructor = match options.residual_arithmetic {
             crate::ResidualArithmetic::Ball => super::integer_residual::AdaptiveResidual::ball,
             crate::ResidualArithmetic::AdaptiveInteger => {
