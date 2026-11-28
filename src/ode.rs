@@ -583,7 +583,6 @@ impl CompiledSystem {
         order: usize,
         channels: usize,
     ) -> Result<Vec<Vec<C>>> {
-        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Recurrence);
         let p = self.p;
         let n = self.dimension();
         let size = n
@@ -885,7 +884,10 @@ impl SeriesSystem for CompiledSystem {
         context: &RunContext,
     ) -> Result<(Vec<Vec<C>>, Self::Chart)> {
         context.cancellation.check()?;
-        let coefficients = self.taylor(center, values, order)?;
+        let coefficients = {
+            let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Recurrence);
+            self.taylor(center, values, order)?
+        };
         let chart = RationalResidualChart::new_with_options(
             self.p,
             &self.exact_source_rows,
@@ -928,7 +930,10 @@ impl SeriesSystem for CompiledSystem {
     ) -> Result<MappedTaylorChart<Self::Chart>> {
         context.cancellation.check()?;
         let mapped = self.in_coordinate(coordinate)?;
-        let coefficients = mapped.taylor(&self.p.zero(), values, order)?;
+        let coefficients = {
+            let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Recurrence);
+            mapped.taylor(&self.p.zero(), values, order)?
+        };
         let chart = RationalResidualChart::new_with_options(
             self.p,
             &mapped.exact_source_rows,

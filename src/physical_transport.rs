@@ -660,9 +660,10 @@ enum Connection<'a> {
 }
 impl Connection<'_> {
     fn pullback(&self, path: &KinematicPath, order: usize) -> Result<PulledConnection> {
-        let _stage = stage(Stage::Pullback);
+        // The algebraic pullbacks enter `Stage::Pullback` themselves.
         Ok(match self {
             Self::Rational(system) => {
+                let _stage = stage(Stage::Pullback);
                 PulledConnection::Rational(EpsilonSystem::from_differential_system(
                     &system.pullback(path)?,
                     system.epsilon,
@@ -680,7 +681,8 @@ enum PulledConnection {
 }
 impl PulledConnection {
     fn prepare(self, context: &RunContext) -> Result<PreparedConnection> {
-        let _stage = stage(Stage::ExactPreparation);
+        // A rational connection needs no preparation; the algebraic one
+        // enters `Stage::ExactPreparation` itself.
         context.cancellation.check()?;
         Ok(match self {
             Self::Rational(system) => PreparedConnection::Rational(system),
@@ -701,7 +703,7 @@ struct RefinedTransport {
 }
 impl PreparedConnection {
     fn compile(&self, p: Precision, context: &RunContext) -> Result<CompiledConnection> {
-        let _stage = stage(Stage::Compilation);
+        // Both compilers enter `Stage::Compilation` themselves.
         context.cancellation.check()?;
         let compiled = match self {
             Self::Rational(system) => {
