@@ -11,11 +11,16 @@ family, with epsilon orders 0 to 4:
   `pullback`, `prepare`, `compile` and `CompiledAlgebraicSystem::transport`,
   which carries no accuracy evidence;
 - **kernel**: `RustFlow::transport_from`, one pass of the
-  [canonical kernel](canonical-kernel.md) with its own error estimate.
+  [canonical kernel](canonical-kernel.md) with its own error estimate;
+- **single-pass**: `RustFlow::evaluate_single_pass`, the same pass after
+  selecting the source in a bank of every source boundary of the family.
 
 The sources are the sixteen supplied boundary records of
 `fixtures/gg-hg/full-systems.json` (W and Z, four crossings, both families).
-Their values carry 100 decimal digits and 24 digits of evidence.
+Their values carry 100 decimal digits and 24 digits of evidence. `--fixture`
+accepts any set of records in the same format; the
+[Monte Carlo scenarios](#monte-carlo-scenarios) below use 1,236 pairs of
+neighbouring records of the original solver's boundary grids.
 
 ## Running it
 
@@ -27,6 +32,13 @@ cargo run --release --locked --example gg_hg_transport_benchmark -- \
   --distances fixture,1,10 --repeats 3 > timing.jsonl
 python3 scripts/gg_hg_transport_table.py timing timing.jsonl
 python3 scripts/gg_hg_transport_table.py accuracy timing.jsonl
+# Monte Carlo scenarios: near-singular destinations and a bank
+cargo run --release --locked --example gg_hg_transport_benchmark -- \
+  --cases W-Planar_EW1-2,W-NP_EW1-2 --modes kernel --digits 16 --guards 4,8 \
+  --orders 80 --distances collinear1:4,collinear2:4,soft:4 --repeats 3 --no-reference > near.jsonl
+cargo run --release --locked --example gg_hg_transport_benchmark -- \
+  --cases all --bank 200 --bank-check --digits 16 --guards 4 --orders 80 > bank.jsonl
+python3 scripts/gg_hg_transport_table.py bank bank.jsonl
 ```
 
 A destination is one of
@@ -42,8 +54,29 @@ A destination is one of
   `b` by 0.54), and the fixture holds an independently generated boundary
   there.
 
+- `collinear1:K`, `collinear2:K`, `soft:K`: the record's start moved to
+  relative distance `10^-K` of a collinear or soft surface. Of the start
+  `(x1, x2, b)` with `x3 = b - x1 - x2`, exactly one coordinate `x_p` of a
+  crossing of a physical point is positive (and above `b`). `collinear1`
+  multiplies the first negative coordinate by `10^-K` and `collinear2` the
+  second, the remaining negative one absorbing the change; `soft` moves `x_p`
+  to `b + (x_p - b) 10^-K` and scales both negative coordinates by `10^-K`.
+
 `--binary64` first rounds the destination coordinates to binary64, as
-kinematics from a Monte Carlo generator would be. `--threads N` runs each
+kinematics from a Monte Carlo generator would be.
+
+`--bank N` replaces the per-record destinations by a bank scenario. The bank
+holds every source boundary of the fixture and every recorded destination
+value with its recorded error rounded up to a power of ten. For each family
+of the selected cases, `N` destinations are drawn near random bank entries
+(`s` and `t` multiplied by independent factors in `1 +- R`, `R` set by
+`--bank-radius`, default 0.02, then rounded to binary64; `b` stays exact) and
+redrawn until they lie in the entry's chamber. Each is transported by the
+kernel from its nearest bank entry of the same mass and chamber (relative
+distance in `s` and `t`), as an integrator with its own index would. With
+`--bank-check` it is also transported from the second-nearest entry, an
+independent boundary, and the difference is divided by the sum of both
+complete error estimates. `--seed` fixes the destinations. `--threads N` runs each
 measurement on `N` threads at once: the workers are started once and each
 performs all repetitions on one shared flow.
 
@@ -92,7 +125,7 @@ The kernel at 16/8 runs in 106-bit double-double arithmetic, at 16/20 in 163-bit
 
 ### Seconds per phase-space point, one core
 
-One phase-space point of the amplitude needs fourteen transports: four planar and three nonplanar crossings for W and for Z. The first nonplanar crossing does not enter the form factors. Each of the fourteen supplied records was transported to its recorded destination.
+One phase-space point of the amplitude needs fourteen transports: four planar and three nonplanar crossings for W and for Z. The first nonplanar crossing does not enter the form factors. Each of the fourteen supplied records was transported to its recorded destination, 0.001 away: these are the shortest transports of this document, not the cost of a Monte Carlo point. With nearest neighbours of a bank as sources the kernel needs 0.11 to 0.16 s per point at 16/4 ([Monte Carlo scenarios](#monte-carlo-scenarios)).
 
 | Route | Planar, 8 transports | Nonplanar, 6 transports | 14 transports |
 | --- | ---: | ---: | ---: |
@@ -235,6 +268,170 @@ All sixteen records. `Reference` counts the destinations for which the checked r
 | nonplanar | partner record | 16/8 | 106 | 8 | 0 | 4 | 2-3 | 0.0469 | 19 | 0.0217 | 6.6e-11 | 1.7e-27 |
 | nonplanar | partner record | 16/20 | 163 | 8 | 0 | 4 | 2-3 | 2.69 | 19 | 0.0883 | 3.6e-23 | 5.5e-30 |
 
+## Monte Carlo scenarios
+
+A Monte Carlo integration transports to many destinations from the nearest
+boundary of a dense bank, including destinations close to collinear and soft
+surfaces. The scenarios below measure that use. They were recorded on
+2026-11-28 on the same host at a load of 90 to 220, one single-threaded
+process per core and up to sixteen processes at a time, so timings are again
+indicative; the controlled comparison is noted where it was made. Settings are
+requested digits / guard digits; the order cap is 80 and was not reached.
+*Before* is the kernel as first recorded above, *after* the kernel with exact
+root-free letters, scaled charts and relaxed double-double budgets
+([canonical kernel](canonical-kernel.md)).
+
+### Neighbouring records of the original solver's grids
+
+Sources and destinations are pairs of boundary records of the original
+solver's grids for the W and Z mass ratios, in all three sign chambers of the
+crossings (fixtures in the format of `full-systems.json`, built from the
+original plugin's grids, which are not part of this repository). *Nearest
+neighbour*: a record and its nearest record of the same chamber; *near-collinear*
+and *soft*: the records closest to `t = 0`, `u = 0` or the soft point, each from
+its nearest neighbour (down to `|t|/mV^2 = 1.8e-6`); *hard*: the records of largest
+energy; *far and cross-boson*: random pairs of one chamber and pairs between the
+W and Z grids. The destination record's own values are the reference: *largest
+difference* is the largest difference on the scale `max(1, |value|)`; no
+result differed by more than its advertised accuracy plus ten times the
+record's error. The 22 refused nonplanar pairs cross a singular surface
+(`Error::Unsupported`), before and after.
+
+| System | Destinations | Transports | Setting | Before: median / mean / max ms | Before: left double-double | After: median / mean / max ms | After: relaxed budget | After: largest difference | After: smallest verified digits |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| planar | nearest neighbour | 240 | 16/4 | 6.3 / 10.6 / 143 | 0 | 4.9 / 9.0 / 145 | 0 | 1.1e-23 | 18 |
+| planar | nearest neighbour | 240 | 16/8 | 5.8 / 11.1 / 175 | 0 | 5.7 / 11.0 / 183 | 0 | 5.7e-28 | 18 |
+| planar | near-collinear | 120 | 16/4 | 88.7 / 93.9 / 282 | 0 | 78.4 / 90.9 / 287 | 0 | 9.3e-24 | 16 |
+| planar | near-collinear | 120 | 16/8 | 130.9 / 2355.1 / 11639 | 48 | 97.4 / 113.9 / 361 | 0 | 5.6e-28 | 16 |
+| planar | soft | 60 | 16/4 | 59.8 / 78.4 / 258 | 0 | 57.1 / 75.9 / 251 | 0 | 2.5e-24 | 16 |
+| planar | soft | 60 | 16/8 | 823.7 / 2271.4 / 10173 | 34 | 71.1 / 95.1 / 320 | 0 | 2.4e-28 | 16 |
+| planar | hard | 60 | 16/4 | 22.1 / 27.9 / 78 | 0 | 16.2 / 24.4 / 62 | 0 | 4.1e-25 | 18 |
+| planar | hard | 60 | 16/8 | 20.9 / 30.4 / 75 | 0 | 20.4 / 30.4 / 77 | 0 | 3.8e-29 | 19 |
+| planar | far and cross-boson | 138 | 16/4 | 94.7 / 109.6 / 443 | 0 | 86.0 / 96.3 / 339 | 0 | 7.2e-23 | 16 |
+| planar | far and cross-boson | 138 | 16/8 | 105.1 / 257.5 / 13138 | 2 | 108.0 / 120.5 / 428 | 0 | 3.9e-27 | 16 |
+| planar | all | 618 | 16/4 | 23.5 / 57.1 / 443 | 0 | 22.0 / 52.4 / 339 | 0 | 7.2e-23 | 16 |
+| planar | all | 618 | 16/8 | 27.4 / 742.6 / 13138 | 84 | 27.5 / 65.5 / 428 | 0 | 3.9e-27 | 16 |
+| nonplanar | nearest neighbour | 240 | 16/4 | 9.4 / 16.2 / 275 | 0 | 8.2 / 14.7 / 244 | 0 | 3.3e-24 | 17 |
+| nonplanar | nearest neighbour | 240 | 16/8 | 9.4 / 121.1 / 9472 | 7 | 9.5 / 17.7 / 278 | 2 | 4.1e-25 | 17 |
+| nonplanar | near-collinear | 120 | 16/4 | 134.7 / 156.7 / 601 | 0 | 125.8 / 152.0 / 479 | 0 | 1.1e-23 | 16 |
+| nonplanar | near-collinear | 120 | 16/8 | 4570.2 / 5552.4 / 19721 | 95 | 165.6 / 234.1 / 1100 | 71 | 1.1e-23 | 16 |
+| nonplanar | soft | 60 | 16/4 | 91.9 / 135.0 / 565 | 0 | 94.5 / 126.7 / 434 | 0 | 1.1e-23 | 16 |
+| nonplanar | soft | 60 | 16/8 | 3893.9 / 4941.2 / 15509 | 60 | 154.4 / 214.7 / 1000 | 48 | 1.1e-23 | 16 |
+| nonplanar | hard | 60 | 16/4 | 31.0 / 44.0 / 115 | 0 | 29.0 / 41.1 / 109 | 0 | 1.2e-24 | 18 |
+| nonplanar | hard | 60 | 16/8 | 40.3 / 52.3 / 136 | 0 | 33.8 / 51.5 / 131 | 0 | 6.4e-29 | 18 |
+| nonplanar | far and cross-boson | 138 (22 refused) | 16/4 | 125.7 / 157.3 / 653 | 0 | 119.3 / 145.4 / 587 | 0 | 2.8e-23 | 16 |
+| nonplanar | far and cross-boson | 138 (22 refused) | 16/8 | 157.9 / 621.8 / 19491 | 5 | 150.2 / 182.6 / 701 | 2 | 4.6e-26 | 16 |
+| nonplanar | all | 618 (22 refused) | 16/4 | 35.8 / 86.7 / 653 | 0 | 35.3 / 81.7 / 587 | 0 | 2.8e-23 | 16 |
+| nonplanar | all | 618 (22 refused) | 16/8 | 47.5 / 1790.4 / 19721 | 167 | 45.7 / 116.6 / 1100 | 123 | 1.1e-23 | 16 |
+
+Before the change, 251 of the 1,236 transports at 16/8 left double-double
+arithmetic and took 0.6 to 20 s each in MPFR; after it none does. At 16/4 no
+transport needed MPFR before or after. At 16/8, 123 nonplanar transports, all
+but four near a collinear or soft surface, stay in double-double only by
+repeating the run with a relaxed budget; letters with registered roots are
+still evaluated in the working arithmetic, and their cancellation is what the
+relaxation absorbs. Results agree with the records to `7e-23` or better at
+16/4, far inside the advertised 16 to 18 digits.
+
+The exact evaluation of root-free letters costs little. Run on pinned cores
+side by side on 72 of these transports per family (24 nearest-neighbour,
+24 near-collinear, 24 soft) at 16/4, with five repetitions, the median ratio of
+the new to the old time per transport was 1.02 to 1.03 (planar) and 1.04 to
+1.06 (nonplanar), with identical charts.
+
+**One phase-space point.** Fourteen transports drawn at random from these
+distributions (eight planar, six nonplanar; 20,000 draws), in seconds:
+
+| Destinations | Setting | Before: median / mean | After: median / mean | After: 99th percentile |
+| --- | --- | ---: | ---: | ---: |
+| nearest neighbour | 16/4 | 0.164 / 0.182 | 0.144 / 0.161 | 0.394 |
+| nearest neighbour | 16/8 | 0.177 / 0.816 | 0.173 / 0.194 | 0.472 |
+| near-collinear and soft | 16/4 | 1.59 / 1.61 | 1.54 / 1.55 | 2.41 |
+| near-collinear and soft | 16/8 | 50.2 / 50.7 | 2.15 / 2.23 | 3.97 |
+
+At 16/8 the mean of a nearest-neighbour point was 4.6 times its median before
+and is 1.1 times it after.
+
+### Random binary64 destinations from a bank
+
+`--bank 200 --bank-check` per family, with a bank of 876 boundaries: both
+records of each of the 438 nearest-neighbour, hard, far and cross-boson pairs
+above (a record can occur more than once). The relative
+distance to the nearest bank entry had a median of 0.015 and a maximum of
+0.028 (radius 0.02). Every transport stayed in double-double arithmetic without
+relaxing its budget, and none failed. *Path check* is the largest difference
+between the transports from the nearest and from the second-nearest entry,
+divided by the sum of both complete error estimates.
+
+| System | Setting | Median / mean / max ms | Charts, median / max | Smallest verified digits | Path check |
+| --- | --- | ---: | ---: | ---: | ---: |
+| planar | 16/4 | 3.9 / 6.5 / 56 | 1 / 7 | 19 | 0.027 |
+| planar | 16/8 | 4.2 / 7.5 / 71 | 1 / 7 | 19 | 4.3e-5 |
+| nonplanar | 16/4 | 6.5 / 11.8 / 201 | 1 / 15 | 17 | 0.031 |
+| nonplanar | 16/8 | 7.2 / 13.8 / 251 | 1 / 15 | 17 | 1.8e-4 |
+
+A phase-space point (eight planar and six nonplanar draws) then costs 0.111 s
+median and 0.123 s mean at 16/4 (0.128 s and 0.143 s at 16/8). With only the
+sixteen boundaries per family of `full-systems.json` as the bank (eight records
+and their recorded end points; `--cases all --bank 20`),
+transports took 3.5 ms (planar) and 5.9 ms (nonplanar) and the path check was
+below `1e-6`.
+
+### Near-singular destinations far from the bank
+
+When the bank has no point near a collinear or soft surface, the transport
+starts far away. From the W record of the second crossing
+(`s = 156.1`, `t = -86.1`, `b = 2.42`; about 85 away in the units `mV^2 = 1`),
+`--distances collinear1:K,collinear2:K,soft:K`, three repetitions:
+
+| System | Destination | Charts | 16/4 ms | 16/8 ms | 16/8 relaxed runs | Verified digits |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| planar | `t` at `10^-2` | 17 | 138 | 157 | 0 | 17 |
+| planar | `t` at `10^-4` | 33 | 252 | 310 | 0 | 17 |
+| planar | `t` at `10^-8` | 65 | 498 | 620 | 0 | 16 |
+| planar | `u` at `10^-8` | 65 | 497 | 633 | 0 | 16 |
+| planar | soft at `10^-8` | 65 | 510 | 640 | 0 | 16 |
+| nonplanar | `t` at `10^-2` | 17 | 208 | 260 | 0 | 18 |
+| nonplanar | `t` at `10^-4` | 33 | 409 | 514 | 0 | 17 |
+| nonplanar | `t` at `10^-8` | 65 | 820 | 1881 | 1 | 16 |
+| nonplanar | `u` at `10^-8` | 65 | 816 | 2338 | 2 | 16 |
+| nonplanar | soft at `10^-6` | 49 | 632 | 1399 | 1 | 16 |
+| nonplanar | soft at `10^-8` | - | fails | fails | - | - |
+
+Each decade of approach costs eight charts. A relaxed run repeats the whole
+transport, which is why the nonplanar 16/8 times double where it occurs. The
+nonplanar soft destination at `10^-8` fails with `Error::Accuracy` (estimate
+`1.7e-16` at 16/4): the 24-digit source error, grown over 85 units into the
+soft region, no longer supports 16 digits. From a nearer source, as in the
+soft scenario above, such points succeed.
+
+### Source selection of evaluate_single_pass
+
+On a bank of the 40 sources of nearest-neighbour pairs of one chamber
+(W, `s > 0`, `t < 0`), each pair's destination was evaluated with
+`transport_from` from its own source and with `evaluate_single_pass` on the
+bank (`--modes kernel,single-pass`, 16/4, three repetitions). Per call, median
+over the 40 destinations:
+
+| System | transport_from | evaluate_single_pass | Difference (paired median) | Source selection and path admission |
+| --- | ---: | ---: | ---: | ---: |
+| planar | 5.1 ms | 11.4 ms | 6.3 ms | 6.2 ms |
+| nonplanar | 8.4 ms | 53.7 ms | 44.7 ms | 43.6 ms |
+
+The selection scans the bank in MPFR and admits the path exactly; for the
+nonplanar family that is five times the transport itself. In an integrator,
+pick the source with an index of your own and call `transport_from`.
+
+### Settings for Monte Carlo integration
+
+Use 16 digits and 4 guard digits. Every scenario above stayed in double-double
+arithmetic with the full `10^-20` budget at that setting, transports are about
+15 percent faster than with guard 8, and the requested 16 digits are checked
+against the final estimate either way. Guard 8 buys margin for long paths and
+smaller estimates (agreement with the grid records to `1e-27` instead of
+`1e-23`), at the price of relaxed budgets for nonplanar destinations near
+singular surfaces.
+
 ## Reading the numbers
 
 **Checked call.** For a single chart the Taylor recurrence in MPFR arithmetic
@@ -275,10 +472,12 @@ digits selects the arithmetic: up to 27 it is double-double, beyond it MPFR.
 The order follows from the step: 8 at a step ratio of `10^-5` and 45 at the
 largest ratio of one quarter.
 
-**Phase-space point.** Fourteen transports from supplied boundaries to nearby
-destinations take 0.049 s with the kernel on one core, against 104 s for the
-checked call at its 20/40/64 setting and an estimated 39 s at its cheapest
-setting shown.
+**Phase-space point.** Fourteen transports from supplied boundaries to
+destinations 0.001 away take 0.049 s with the kernel on one core, against
+104 s for the checked call at its 20/40/64 setting and an estimated 39 s at its
+cheapest setting shown. The 0.049 s are for these 1e-3-long transports only;
+from the nearest neighbour in a bank a point costs 0.11 to 0.16 s at 16/4, see
+below.
 
 **Threads and memory.** Calls on one shared flow scale with 0.6 to 0.97 of
 ideal per thread up to eight threads on this busy host and 0.34 to 0.75 at
@@ -317,3 +516,13 @@ bound. On the partner paths its values agree with the independent records to
 - The checked call's cost per path is unchanged by this work.
 - Destinations in different directions do not share a chart. Sharing would
   need an expansion in several variables.
+- A double-double run whose rounding exceeds its budget is repeated from the
+  start with the relaxed budget; continuing from the failing chart would save
+  the repeated charts (up to a factor two on the nonplanar near-singular paths
+  at 16/8).
+- Letters with registered roots are still evaluated in the working
+  arithmetic; near singular surfaces their cancellation is what the relaxed
+  budgets absorb at 16/8.
+- A bank needs points near collinear and soft surfaces: each decade of
+  approach costs eight charts, and over long paths into the soft region the
+  inherited error of a 24-digit source no longer supports 16 digits.

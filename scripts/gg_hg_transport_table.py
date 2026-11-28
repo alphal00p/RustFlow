@@ -5,6 +5,7 @@ Usage:
     gg_hg_transport_table.py timing     FILE...   seconds and stage times
     gg_hg_transport_table.py accuracy   FILE...   differences against references
     gg_hg_transport_table.py summary    FILE...   one line per mode and destination
+    gg_hg_transport_table.py bank       FILE...   the summaries of --bank runs
 
 Only the Python standard library is used. Every number printed is read from
 the input records; nothing is recomputed except sums and extrema.
@@ -38,7 +39,12 @@ def records(paths):
 
 
 def measurements(paths):
-    return [r for r in records(paths) if r.get("record") == "measurement"]
+    # Bank-scenario records have their own table.
+    return [
+        r
+        for r in records(paths)
+        if r.get("record") == "measurement" and r.get("scenario") != "bank"
+    ]
 
 
 def number(value, digits=3):
@@ -151,10 +157,51 @@ def summary(paths):
         )
 
 
+def bank(paths):
+    rows = list(records(paths))
+    print(
+        "| Family | Digits | Guard | Destinations | Failed | Median seconds | Mean seconds | Maximum seconds | "
+        "Left double-double | Relaxed budget | Smallest verified | Worst path check |"
+    )
+    print("|" + " --- |" + " ---: |" * 11)
+    for r in rows:
+        if r.get("record") != "summary" or r.get("scenario") != "bank":
+            continue
+        members = [
+            m
+            for m in rows
+            if m.get("record") == "measurement"
+            and m.get("scenario") == "bank"
+            and m["family"] == r["family"]
+            and m["digits"] == r["digits"]
+            and m["guard_digits"] == r["guard_digits"]
+            and m["series_order"] == r["series_order"]
+        ]
+        verified = [m["verified_digits"] for m in members if "verified_digits" in m]
+        checks = [m["max_difference_over_both_errors"] for m in members if m.get("max_difference_over_both_errors") is not None]
+        print(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+                r["family"],
+                r["digits"],
+                r["guard_digits"],
+                r["destinations"],
+                r["failed"],
+                number(r["seconds_median"]),
+                number(r["seconds_mean"]),
+                number(r["seconds_maximum"]),
+                r["left_double_double"],
+                r["relaxed_budget"],
+                min(verified) if verified else "-",
+                number(max(checks)) if checks else "-",
+            )
+        )
+
+
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("timing", "accuracy", "summary"):
+    modes = {"timing": timing, "accuracy": accuracy, "summary": summary, "bank": bank}
+    if len(sys.argv) < 3 or sys.argv[1] not in modes:
         sys.exit(__doc__)
-    {"timing": timing, "accuracy": accuracy, "summary": summary}[sys.argv[1]](sys.argv[2:])
+    modes[sys.argv[1]](sys.argv[2:])
 
 
 if __name__ == "__main__":

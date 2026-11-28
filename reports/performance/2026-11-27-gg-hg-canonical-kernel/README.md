@@ -23,7 +23,10 @@ One core, supplied 24-digit boundaries, epsilon orders 0 to 4.
 | Kernel to the partner record, double-double | 0.023 s | 0.041 s |
 
 Fourteen transports of one phase-space point: 0.049 s with the kernel, 104 s
-with the checked call at 20 digits, guard 40 and order 64.
+with the checked call at 20 digits, guard 40 and order 64. These are
+transports to the recorded destinations, 0.001 away; with nearest neighbours
+of a bank as sources a point costs 0.11 to 0.16 s at 16 digits and guard 4
+(later measurement, [Monte Carlo scenarios](../../../docs/gg-hg-transport-benchmark.md#monte-carlo-scenarios)).
 
 All 480 kernel measurements succeeded. For the 468 with a checked reference
 the largest difference is 0.23 of the kernel's transport-only error estimate.

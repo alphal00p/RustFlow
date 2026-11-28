@@ -20,6 +20,10 @@
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one
   fixed integration and the canonical kernel on the supplied Higgs+jet boundary records. See `docs/gg-hg-transport-benchmark.md`.
+  Monte Carlo scenarios: near-singular destinations (`--distances collinear1:K,collinear2:K,soft:K`), random binary64
+  destinations transported from their nearest bank entry (`--bank`, `--bank-check`), and `evaluate_single_pass` on a bank
+  (`--modes single-pass`); measurements on neighbouring old-grid records in
+  `reports/performance/2026-11-28-gg-hg-kernel-monte-carlo`.
 - Dispersive mode (`src/dispersive`, `examples/dispersive.rs`): values at fixed `D` from the discontinuity of one line's
   auxiliary-mass equation (exact e-block from a RustRed DE; mod-p structure and MPFR Frobenius families at zero and infinity; soft
   boundary from lower-loop samples with a full-rank and consistency gate; optional native four-loop prism-lane stage; matching at `S`

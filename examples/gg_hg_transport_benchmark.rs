@@ -8,6 +8,11 @@
 //! of `symbolica_amflow::stage_timing`, the accuracy against a checked
 //! reference, and the process peak resident memory.
 //!
+//! Besides destinations derived from each record, two scenarios model a Monte
+//! Carlo integration over a bank of boundaries: near-singular destinations
+//! (`--distances collinear1:K,collinear2:K,soft:K`) and random binary64
+//! destinations transported from their nearest bank entry (`--bank N`).
+//!
 //! Run: cargo run --release --locked --example gg_hg_transport_benchmark -- --help
 //! Method and recorded numbers: docs/gg-hg-transport-benchmark.md
 use serde_json::{Value, json};
@@ -18,7 +23,7 @@ use symbolica::prelude::*;
 use symbolica_amflow::algebraic::{CanonicalAlgebraicSystem, RootSeed, SquareRoot};
 use symbolica_amflow::diffexp::EpsilonBoundary;
 use symbolica_amflow::kinematics::KinematicPath;
-use symbolica_amflow::physical_transport::RustFlow;
+use symbolica_amflow::physical_transport::{KernelTransport, RustFlow};
 use symbolica_amflow::stage_timing::{self, StageTimes};
 use symbolica_amflow::transport_cache::{
     BoundaryAccuracy, CachedBoundary, CachedPoint, EpsilonRange, PointKind, RootGerm, RootSheet,
@@ -35,7 +40,10 @@ gg_hg_transport_benchmark [options]
   --fixture PATH        boundary records (default fixtures/gg-hg/full-systems.json)
   --cases LIST          comma-separated case labels or indices, or `all`,
                         `planar`, `nonplanar` (default W-Planar_EW1-2,W-NP_EW1-2)
-  --modes LIST          checked,single,kernel (default checked,single,kernel)
+  --modes LIST          checked,single,kernel,single-pass (default
+                        checked,single,kernel); single-pass is
+                        RustFlow::evaluate_single_pass on a bank of every
+                        source boundary of the case's family in the fixture
   --digits LIST         requested digits (default 16,20)
   --guards LIST         guard digits (default 8,20,40)
   --orders LIST         series orders (default 16,32,64)
@@ -43,7 +51,10 @@ gg_hg_transport_benchmark [options]
                         step direction (destination = start + D * 1000 *
                         (recorded destination - start)), `fixture` for the
                         recorded destination, `partner` for the other vector
-                        boson's start of the same crossing
+                        boson's start of the same crossing, and
+                        `collinear1:K`, `collinear2:K`, `soft:K` for the
+                        start moved to relative distance 10^-K of a
+                        collinear or soft surface (see below)
                         (default fixture,0.01,0.1,1)
   --binary64            round destination coordinates to binary64 first
   --repeats N           timed repetitions per measurement (default 3)
@@ -55,7 +66,27 @@ gg_hg_transport_benchmark [options]
   --reference-guard N   guard digits of the checked reference (default 40)
   --reference-order N   starting order of the checked reference (default 64)
   --no-reference        skip the checked reference and its comparisons
+  --bank N              instead of the per-record destinations: for every
+                        family of the selected cases, N random destinations
+                        near random bank entries, each transported by the
+                        kernel from its nearest bank entry of the same
+                        chamber (default 0: off). The bank holds every
+                        source of the fixture and every recorded destination
+                        value with its recorded error.
+  --bank-radius R       relative perturbation of s and t around the drawn
+                        bank entry; s and t are then rounded to binary64,
+                        b stays exact (default 0.02)
+  --bank-check          also transport from the second-nearest entry and
+                        report the difference over the summed errors
+  --seed N              seed of the bank destinations (default 1)
   --help                print this text
+
+Near-singular destinations: of the record's start (x1, x2, b), with
+x3 = b - x1 - x2, exactly one coordinate x_p is positive and above b for a
+crossing of a physical point. collinear1:K multiplies the first negative
+coordinate by 10^-K, collinear2:K the second, and the remaining negative one
+absorbs the change; soft:K moves x_p to b + (x_p - b) 10^-K and scales both
+negative coordinates by 10^-K. b is unchanged.
 ";
 
 fn atom(text: &str) -> Result<Atom> {
@@ -88,6 +119,9 @@ struct Family {
     flow: RustFlow<CanonicalAlgebraicSystem>,
     roots: Vec<Symbol>,
     construction_seconds: f64,
+    /// Every source boundary of this family in the fixture, for the
+    /// `single-pass` mode; empty unless that mode is selected.
+    bank: RustFlowCache,
 }
 
 /// One supplied boundary record.
@@ -101,6 +135,9 @@ struct Case {
     germ: RootGerm,
     source: CachedBoundary,
     recorded_reference: Vec<Vec<ComplexFloat>>,
+    /// The recorded destination values as a boundary, with the recorded
+    /// error of that end point, when the fixture states one.
+    recorded_boundary: Option<CachedBoundary>,
 }
 
 fn load_family(f: &Value) -> Result<Family> {
@@ -155,6 +192,7 @@ fn load_family(f: &Value) -> Result<Family> {
         flow,
         roots: root_symbols,
         construction_seconds: started.elapsed().as_secs_f64(),
+        bank: RustFlowCache::default(),
     })
 }
 
@@ -191,23 +229,26 @@ fn load_case(case: &Value, families: &[Family]) -> Result<Case> {
         .position(|f| f.name == case["family"].as_str().unwrap())
         .ok_or_else(|| invalid("case names an unknown family"))?;
     let owner = &families[family];
-    let germ = RootGerm {
-        sheets: owner
-            .roots
-            .iter()
-            .zip(case["source_root_germs"].as_array().unwrap())
-            .map(|(&root, g)| {
-                Ok((
-                    root,
-                    match g.as_str().unwrap() {
-                        "principal" => RootSheet::Principal,
-                        "opposite_principal" => RootSheet::Opposite,
-                        _ => return Err(invalid("unknown root germ")),
-                    },
-                ))
-            })
-            .collect::<Result<_>>()?,
+    let germ_of = |sheets: &Value| -> Result<RootGerm> {
+        Ok(RootGerm {
+            sheets: owner
+                .roots
+                .iter()
+                .zip(sheets.as_array().unwrap())
+                .map(|(&root, g)| {
+                    Ok((
+                        root,
+                        match g.as_str().unwrap() {
+                            "principal" => RootSheet::Principal,
+                            "opposite_principal" => RootSheet::Opposite,
+                            _ => return Err(invalid("unknown root germ")),
+                        },
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        })
     };
+    let germ = germ_of(&case["source_root_germs"])?;
     // The records carry 100 decimal digits; their evidence is capped at 24.
     let p = Precision::decimal(140)?;
     let start = coordinates(case, "start")?;
@@ -235,16 +276,55 @@ fn load_case(case: &Value, families: &[Family]) -> Result<Case> {
             "Inherited original delta rounded upward plus decimal serialization reserve; cap24",
         )?,
     };
+    let recorded_destination = coordinates(case, "destination")?;
+    let recorded_reference = numbers(p, &case["reference_values"])?;
+    // The end point's recorded error, rounded up to a power of ten, as for the
+    // sources; its claimed digits never exceed the sources' 24.
+    let delta = ["destination_delta", "endpoint_delta"]
+        .into_iter()
+        .find_map(|key| case[key].as_str())
+        .and_then(|text| text.replace("*^", "e").parse::<f64>().ok());
+    let destination_germ = match case.get("destination_root_germs") {
+        Some(sheets) if sheets.is_array() => germ_of(sheets)?,
+        _ => germ.clone(),
+    };
+    let recorded_boundary = match delta {
+        Some(delta) if delta > 0.0 && delta.is_finite() => {
+            let exponent = delta.log10().ceil() as i32;
+            let digits = (-exponent).clamp(0, 24) as u32;
+            if digits < 16 {
+                None
+            } else {
+                let error = p.tolerance((-exponent) as u32);
+                Some(CachedBoundary {
+                    identity: owner.flow.identity().clone(),
+                    point: CachedPoint::Exact(recorded_destination.clone())
+                        .with_root_germ(destination_germ)?,
+                    kind: PointKind::Physical,
+                    range: EpsilonRange::new(0, 4)?,
+                    coefficients: recorded_reference.clone(),
+                    accuracy: BoundaryAccuracy::supplied(
+                        digits,
+                        p.bits,
+                        vec![vec![error; recorded_reference[0].len()]; recorded_reference.len()],
+                        "Recorded end point; recorded delta rounded upward to a power of ten",
+                    )?,
+                })
+            }
+        }
+        _ => None,
+    };
     Ok(Case {
         label: case["label"].as_str().unwrap().to_owned(),
         family,
         mass: case["mass"].as_str().unwrap().to_owned(),
         permutation: case["permutation"].as_u64().unwrap(),
         start,
-        recorded_destination: coordinates(case, "destination")?,
+        recorded_destination,
         germ,
         source,
-        recorded_reference: numbers(p, &case["reference_values"])?,
+        recorded_reference,
+        recorded_boundary,
     })
 }
 
@@ -285,6 +365,64 @@ fn exact_decimal(text: &str) -> Result<Atom> {
     })
 }
 
+/// The exact rational value of a numeric atom.
+fn exact(value: &Atom) -> Result<Rational> {
+    let value = value.together().cancel();
+    if let AtomView::Num(n) = value.as_view()
+        && let symbolica::coefficient::Coefficient::Complex(c) = n.get_coeff_view().to_owned()
+        && c.im.is_zero()
+    {
+        return Ok(c.re);
+    }
+    Err(invalid("coordinates must be exact real rationals"))
+}
+
+/// The record's start moved towards a collinear or soft surface; see the usage.
+fn near_singular(case: &Case, kind: &str, decades: u32) -> Result<BTreeMap<Symbol, Atom>> {
+    let [s, t, b] = ["s", "t", "b"].map(|name| exact(&case.start[&symbol(name)]));
+    let (s, t, b) = (s?, t?, b?);
+    let mut x = [s.clone(), t.clone(), &(&b - &s) - &t];
+    let zero = Rational::zero();
+    let positive = (0..3).filter(|&i| x[i] > zero).collect::<Vec<_>>();
+    let [p] = positive[..] else {
+        return Err(invalid(format!(
+            "{}: near-singular destinations need exactly one positive invariant",
+            case.label
+        )));
+    };
+    if x[p] <= b {
+        return Err(invalid(format!(
+            "{}: the positive invariant does not exceed b",
+            case.label
+        )));
+    }
+    let negative = (0..3).filter(|&i| i != p).collect::<Vec<_>>();
+    let factor = Rational::from((1, 1)) / Rational::from(Integer::from(10).pow(u64::from(decades)));
+    match kind {
+        "collinear1" | "collinear2" => {
+            let (moved, other) = if kind == "collinear1" {
+                (negative[0], negative[1])
+            } else {
+                (negative[1], negative[0])
+            };
+            x[moved] = &x[moved] * &factor;
+            x[other] = &(&b - &x[p]) - &x[moved];
+        }
+        "soft" => {
+            x[p] = &b + &(&(&x[p] - &b) * &factor);
+            for &i in &negative {
+                x[i] = &x[i] * &factor;
+            }
+        }
+        _ => return Err(invalid(format!("unknown destination {kind}"))),
+    }
+    Ok(BTreeMap::from([
+        (symbol("s"), Atom::num(x[0].clone())),
+        (symbol("t"), Atom::num(x[1].clone())),
+        (symbol("b"), Atom::num(b)),
+    ]))
+}
+
 fn binary64_image(value: &Atom) -> Result<Atom> {
     let p = Precision { bits: 53 };
     let rounded = p.eval(value, &Default::default())?;
@@ -313,6 +451,13 @@ fn destination(case: &Case, cases: &[Case], name: &str, binary64: bool) -> Resul
                 partner.start.clone(),
                 Some(partner.source.coefficients.clone()),
             )
+        }
+        near if near.contains(':') => {
+            let (kind, decades) = near.split_once(':').unwrap();
+            let decades = decades
+                .parse()
+                .map_err(|_| invalid(format!("decades in `{near}`")))?;
+            (near_singular(case, kind, decades)?, None)
         }
         multiple => {
             let scale = exact_decimal(multiple)? * Atom::num(1000);
@@ -506,8 +651,36 @@ fn kernel(
         options,
         &RunContext::default(),
     )?;
+    Ok(kernel_outcome(result))
+}
+
+/// `RustFlow::evaluate_single_pass` on a bank of every source boundary of the
+/// family: source selection with exact path admission, then one kernel pass.
+fn single_pass(
+    family: &Family,
+    case: &Case,
+    destination: &Destination,
+    options: &FlowOptions,
+) -> Result<Outcome> {
+    let policy = ScaledDistance {
+        scales: BTreeMap::new(),
+        admissible: |_: &CachedBoundary, _: &CachedPoint| Ok(true),
+    };
+    let result = family.flow.evaluate_single_pass(
+        &family.bank,
+        &destination.point,
+        Some(&case.germ),
+        EpsilonRange::new(0, 4)?,
+        options,
+        &RunContext::default(),
+        &policy,
+    )?;
+    Ok(kernel_outcome(result))
+}
+
+fn kernel_outcome(result: KernelTransport) -> Outcome {
     let diagnostics = result.diagnostics.unwrap_or_default();
-    Ok(Outcome {
+    Outcome {
         errors: Some(result.boundary.accuracy.comparison_errors().to_vec()),
         transport_errors: Some(result.transport_errors),
         verified_digits: Some(result.boundary.accuracy.verified_digits()),
@@ -527,7 +700,7 @@ fn kernel(
             "budget_digits": diagnostics.budget_digits,
             "budget_relaxations": diagnostics.budget_relaxations,
         })),
-    })
+    }
 }
 
 /// Largest difference on the mixed scale `max(1, |reference|)`, and the
@@ -616,6 +789,10 @@ struct Arguments {
     reference_guard: u32,
     reference_order: usize,
     reference: bool,
+    bank: usize,
+    bank_radius: f64,
+    bank_check: bool,
+    seed: u64,
 }
 
 fn arguments() -> Result<Option<Arguments>> {
@@ -637,6 +814,10 @@ fn arguments() -> Result<Option<Arguments>> {
         reference_guard: 40,
         reference_order: 64,
         reference: true,
+        bank: 0,
+        bank_radius: 0.02,
+        bank_check: false,
+        seed: 1,
     };
     let mut input = std::env::args().skip(1);
     while let Some(flag) = input.next() {
@@ -673,6 +854,12 @@ fn arguments() -> Result<Option<Arguments>> {
                     value()?.parse().map_err(|_| invalid("--reference-order"))?
             }
             "--no-reference" => parsed.reference = false,
+            "--bank" => parsed.bank = value()?.parse().map_err(|_| invalid("--bank"))?,
+            "--bank-radius" => {
+                parsed.bank_radius = value()?.parse().map_err(|_| invalid("--bank-radius"))?
+            }
+            "--bank-check" => parsed.bank_check = true,
+            "--seed" => parsed.seed = value()?.parse().map_err(|_| invalid("--seed"))?,
             other => return Err(invalid(format!("unknown option {other}\n{USAGE}"))),
         }
     }
@@ -689,6 +876,7 @@ fn route(mode: &str) -> Result<Route> {
         "checked" => Ok(checked),
         "single" => Ok(single),
         "kernel" => Ok(kernel),
+        "single-pass" => Ok(single_pass),
         _ => Err(invalid(format!("unknown mode {mode}"))),
     }
 }
@@ -703,7 +891,7 @@ fn main() -> Result<()> {
             .map_err(|e| invalid(format!("{}: {e}", arguments.fixture)))?,
     )
     .map_err(|e| invalid(e.to_string()))?;
-    let families = fixture["systems"]
+    let mut families = fixture["systems"]
         .as_array()
         .unwrap()
         .iter()
@@ -754,6 +942,15 @@ fn main() -> Result<()> {
     if selected.is_empty() {
         return Err(invalid("no case selected"));
     }
+    if arguments.bank > 0 {
+        return bank_scenario(&arguments, &families, &cases, &selected);
+    }
+    if arguments.modes.iter().any(|mode| mode == "single-pass") {
+        for case in &cases {
+            families[case.family].bank.insert(case.source.clone())?;
+        }
+    }
+    let families = families;
     for case in selected {
         let family = &families[case.family];
         for name in &arguments.distances {
@@ -845,6 +1042,269 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sign of every chamber surface of the Higgs+jet systems at `(s, t, b)`:
+/// `s`, `t`, `u`, `b`, `4 - b` and, for the nonplanar family, `s - b` and
+/// `4 - b + s`. `None` on a surface. Equal chambers are necessary for a
+/// straight transport.
+fn chamber(family: &str, [s, t, b]: &[Rational; 3]) -> Option<Vec<std::cmp::Ordering>> {
+    let four = Rational::from(4);
+    let mut surfaces = vec![s.clone(), t.clone(), &(b - s) - t, b.clone(), &four - b];
+    if family == "NP_EW1" {
+        surfaces.push(s - b);
+        surfaces.push(&(&four - b) + s);
+    }
+    let zero = Rational::zero();
+    surfaces
+        .iter()
+        .map(|value| match value.cmp(&zero) {
+            std::cmp::Ordering::Equal => None,
+            ordering => Some(ordering),
+        })
+        .collect()
+}
+
+/// One boundary of the bank scenario.
+struct BankEntry<'a> {
+    label: String,
+    family: usize,
+    point: [Rational; 3],
+    chamber: Vec<std::cmp::Ordering>,
+    boundary: &'a CachedBoundary,
+}
+
+/// SplitMix64, so that the destinations depend on `--seed` alone.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    /// Uniform in `[0, 1)`.
+    fn uniform(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.uniform() * n as f64) as usize % n
+    }
+}
+
+/// Random binary64 destinations near the bank, each transported by the kernel
+/// from its nearest bank entry of the same family, mass and chamber, as a
+/// Monte Carlo integration over a bank would. Prints one measurement per
+/// destination and setting and one summary per family and setting.
+fn bank_scenario(
+    arguments: &Arguments,
+    families: &[Family],
+    cases: &[Case],
+    selected: &[&Case],
+) -> Result<()> {
+    let point_of = |boundary: &CachedBoundary| -> Result<[Rational; 3]> {
+        let coordinates = boundary.point.restart_coordinates()?;
+        let [s, t, b] = ["s", "t", "b"].map(|name| exact(&coordinates[&symbol(name)]));
+        Ok([s?, t?, b?])
+    };
+    let mut entries = Vec::new();
+    for case in cases {
+        let family = &families[case.family];
+        for (suffix, boundary) in std::iter::once(("start", &case.source))
+            .chain(case.recorded_boundary.iter().map(|b| ("destination", b)))
+        {
+            let point = point_of(boundary)?;
+            let Some(chamber) = chamber(&family.name, &point) else {
+                continue;
+            };
+            entries.push(BankEntry {
+                label: format!("{}:{suffix}", case.label),
+                family: case.family,
+                point,
+                chamber,
+                boundary,
+            });
+        }
+    }
+    let mut chosen = selected.iter().map(|case| case.family).collect::<Vec<_>>();
+    chosen.sort_unstable();
+    chosen.dedup();
+    let range = EpsilonRange::new(0, 4)?;
+    let distance = |a: &[Rational; 3], b: &[Rational; 3]| {
+        // Relative distance in s and t; b is fixed per vector boson.
+        (0..2)
+            .map(|i| {
+                let scale = a[i].to_f64().abs().max(1e-12);
+                ((a[i].to_f64() - b[i].to_f64()) / scale).powi(2)
+            })
+            .sum::<f64>()
+            .sqrt()
+    };
+    for &index in &chosen {
+        let family = &families[index];
+        let pool = entries
+            .iter()
+            .filter(|e| e.family == index)
+            .collect::<Vec<_>>();
+        if pool.is_empty() {
+            return Err(invalid(format!("no bank entry for {}", family.name)));
+        }
+        // The destinations do not depend on the settings.
+        let mut random = Random(arguments.seed ^ (index as u64).wrapping_mul(0x5851_f42d));
+        let mut destinations = Vec::with_capacity(arguments.bank);
+        while destinations.len() < arguments.bank {
+            let anchor = pool[random.below(pool.len())];
+            let mut moved = anchor.point.clone();
+            for value in moved.iter_mut().take(2) {
+                let factor = 1.0 + arguments.bank_radius * (2.0 * random.uniform() - 1.0);
+                *value = Rational::try_from(value.to_f64() * factor)
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+            if chamber(&family.name, &moved).as_ref() != Some(&anchor.chamber) {
+                continue;
+            }
+            let mut candidates = pool
+                .iter()
+                .filter(|e| e.point[2] == moved[2] && e.chamber == anchor.chamber)
+                .map(|e| (distance(&moved, &e.point), *e))
+                .collect::<Vec<_>>();
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            destinations.push((moved, candidates));
+        }
+        for &digits in &arguments.digits {
+            for &guard in &arguments.guards {
+                for &order in &arguments.orders {
+                    let options = options(digits, guard, order);
+                    let mut seconds = Vec::new();
+                    let mut failed = 0;
+                    let mut left = 0;
+                    let mut relaxed = 0;
+                    for (number, (moved, candidates)) in destinations.iter().enumerate() {
+                        let point = BTreeMap::from([
+                            (symbol("s"), Atom::num(moved[0].clone())),
+                            (symbol("t"), Atom::num(moved[1].clone())),
+                            (symbol("b"), Atom::num(moved[2].clone())),
+                        ]);
+                        let (gap, source) = candidates[0];
+                        let germ = source.boundary.point.root_germ().cloned();
+                        let run = |from: &CachedBoundary| {
+                            family.flow.transport_from(
+                                from,
+                                &point,
+                                germ.as_ref(),
+                                range,
+                                &options,
+                                &RunContext::default(),
+                            )
+                        };
+                        let mut times = Vec::with_capacity(arguments.repeats);
+                        let mut last = None;
+                        for _ in 0..arguments.repeats {
+                            let started = Instant::now();
+                            let result = run(source.boundary);
+                            times.push(started.elapsed().as_secs_f64());
+                            last = Some(result);
+                        }
+                        times.sort_by(f64::total_cmp);
+                        let median = times[times.len() / 2];
+                        let mut record = json!({
+                            "record": "measurement", "scenario": "bank", "mode": "kernel",
+                            "case": format!("bank-{}-{number}", family.name),
+                            "family": family.name, "source": source.label,
+                            "relative_distance": gap, "digits": digits,
+                            "guard_digits": guard, "series_order": order,
+                            "repeats": arguments.repeats, "seconds_median": median,
+                        });
+                        let fields = record.as_object_mut().unwrap();
+                        match last.expect("at least one repetition") {
+                            Err(error) => {
+                                failed += 1;
+                                fields.insert("error".into(), json!(error.to_string()));
+                            }
+                            Ok(result) => {
+                                seconds.push(median);
+                                let diagnostics = result.diagnostics.clone().unwrap_or_default();
+                                left += usize::from(diagnostics.working_bits > 106);
+                                relaxed += usize::from(diagnostics.budget_relaxations > 0);
+                                for (key, value) in [
+                                    ("steps", json!(diagnostics.steps)),
+                                    ("rejected_steps", json!(diagnostics.rejected_steps)),
+                                    ("working_bits", json!(diagnostics.working_bits)),
+                                    ("final_series_order", json!(diagnostics.series_order)),
+                                    ("budget_digits", json!(diagnostics.budget_digits)),
+                                    ("budget_relaxations", json!(diagnostics.budget_relaxations)),
+                                    (
+                                        "verified_digits",
+                                        json!(result.boundary.accuracy.verified_digits()),
+                                    ),
+                                ] {
+                                    fields.insert(key.into(), value);
+                                }
+                                // Path independence: the second-nearest entry is an
+                                // independent boundary; both complete estimates
+                                // must cover the difference.
+                                if arguments.bank_check
+                                    && let Some(&(second_gap, second)) = candidates.get(1)
+                                {
+                                    match run(second.boundary) {
+                                        Ok(other) => {
+                                            let (difference, ratio) = compare(
+                                                &result.boundary.coefficients,
+                                                Some(result.boundary.accuracy.comparison_errors()),
+                                                &other.boundary.coefficients,
+                                                Some(other.boundary.accuracy.comparison_errors()),
+                                            );
+                                            fields.insert(
+                                                "second_source".into(),
+                                                json!(second.label),
+                                            );
+                                            fields.insert(
+                                                "second_relative_distance".into(),
+                                                json!(second_gap),
+                                            );
+                                            fields.insert(
+                                                "max_scaled_difference_to_second_source".into(),
+                                                json!(difference),
+                                            );
+                                            fields.insert(
+                                                "max_difference_over_both_errors".into(),
+                                                json!(ratio),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            fields.insert(
+                                                "second_source_error".into(),
+                                                json!(error.to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        println!("{record}");
+                    }
+                    seconds.sort_by(f64::total_cmp);
+                    let count = seconds.len();
+                    let mean = seconds.iter().sum::<f64>() / count.max(1) as f64;
+                    println!(
+                        "{}",
+                        json!({"record": "summary", "scenario": "bank", "family": family.name,
+                               "digits": digits, "guard_digits": guard, "series_order": order,
+                               "destinations": destinations.len(), "failed": failed,
+                               "seconds_median": seconds.get(count / 2),
+                               "seconds_mean": mean,
+                               "seconds_maximum": seconds.last(),
+                               "left_double_double": left, "relaxed_budget": relaxed,
+                               "bank_entries": pool.len(),
+                               "peak_resident_kib": peak_resident_kib()})
+                    );
                 }
             }
         }

@@ -33,6 +33,14 @@ merged later with `RustFlowCache::insert_many`. `evaluate_single_pass` selects
 its source with the caller's `TransportCost` policy, the exact straight-path
 admission and the accuracy fallback of `evaluate_to`.
 
+That selection is not cheap next to the kernel: on a bank of 40 Higgs+jet
+boundaries it added a median of 6.3 ms (planar) and 45 ms (nonplanar) per call
+to transports of 5 ms and 8 ms, almost all of it the linear MPFR scan and the
+exact path admission ([benchmark](gg-hg-transport-benchmark.md#source-selection-of-evaluate_single_pass)).
+In a Monte Carlo inner loop, select the source with an index of your own (for
+example a binary64 nearest-neighbour search within the destination's chamber)
+and call `transport_from`.
+
 The lower-level `CanonicalKernel::transport` takes explicit coordinates,
 coefficients, errors and a root germ, and `CanonicalAlgebraicSystem::kernel`
 returns the kernel of a system, built on first use and shared by its clones.
@@ -50,6 +58,17 @@ returns the kernel of a system, built on first use and shared by its clones.
 
 The default `guard_digits = 40` selects MPFR arithmetic. A request such as
 `digits = 16, guard_digits = 8` runs in double-double arithmetic.
+
+For Monte Carlo integration use `digits = 16, guard_digits = 4`. On 1,236
+Higgs+jet transports between neighbouring boundary records, including
+destinations close to collinear and soft surfaces, every transport stayed in
+double-double arithmetic with the full `10^-20` budget, verified at least 16
+digits and agreed with the destination record within its advertised accuracy;
+guard 8 gives about 15 percent slower transports and, for the nonplanar family
+near singular surfaces, often needs a relaxed budget (see
+[the benchmark](gg-hg-transport-benchmark.md#monte-carlo-scenarios)). More
+guard digits buy margin for long paths, not accuracy: the requested `digits`
+are checked either way.
 
 ## What is exact and what is numerical
 
