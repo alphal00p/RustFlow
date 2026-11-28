@@ -326,6 +326,60 @@ fn boundary_evidence_caps_repeated_transport_and_rejects_false_labels() {
 }
 
 #[test]
+fn claimed_accuracy_is_decided_as_in_multiprecision_near_its_threshold() {
+    // The accuracy test of a boundary decides most coefficients in binary64
+    // and falls back to the multiprecision comparison near its threshold:
+    // every decision must equal that comparison at the working precision.
+    let (s, _, _, identity) = fixture();
+    let mut decisions = [0_usize; 2];
+    for digits in [10_u32, 40, 330] {
+        let p = Precision::decimal(digits + 20).unwrap();
+        // Below 64 bits only the multiprecision comparison decides.
+        for bits in [Precision::decimal(digits).unwrap().bits, p.bits] {
+            let q = Precision { bits };
+            let tolerance = q.tolerance(digits);
+            for value in [
+                q.zero(),
+                q.scale(&q.i(1), 1, 3),
+                q.complex(3, -4),
+                q.scale(&q.i(7), 1, 1_000_000_000_000_000),
+                q.mul(&q.i(1 << 50), &q.i(1 << 50)),
+                q.powi(&q.i(10), 400),
+            ] {
+                let norm = q.norm(&value);
+                let scale = if norm > q.real(1) { norm } else { q.real(1) };
+                let threshold = tolerance.clone() * scale;
+                for (offset, sign) in [(20, 1), (20, -1), (45, 1), (45, -1), (0, 0), (400, 1)] {
+                    let factor = q.add(&q.i(1), &q.mul(&q.i(sign), &q.powi(&q.i(2), -offset)));
+                    let error = threshold.clone() * factor.re;
+                    let mut boundary = entry(&identity, s, Atom::num(1), 40);
+                    boundary.coefficients = vec![vec![q.i(1)], vec![value.clone()]];
+                    boundary.accuracy = BoundaryAccuracy::supplied(
+                        digits,
+                        bits,
+                        vec![vec![q.real(0)], vec![error.clone()]],
+                        "threshold probe",
+                    )
+                    .unwrap();
+                    let exceeds = error > threshold;
+                    let result = boundary.validate();
+                    assert_eq!(
+                        matches!(result, Err(Error::Accuracy(_))),
+                        exceeds,
+                        "digits {digits}, bits {bits}, value {value}, offset {sign} 2^-{offset}: {result:?}"
+                    );
+                    if !exceeds {
+                        result.unwrap();
+                    }
+                    decisions[usize::from(exceeds)] += 1;
+                }
+            }
+        }
+    }
+    assert!(decisions[0] > 0 && decisions[1] > 0, "{decisions:?}");
+}
+
+#[test]
 fn exact_input_and_regular_point_checks_reject_invalid_cache_entries() {
     let (s, epsilon, _, identity) = fixture();
     let mut invalid = entry(&identity, s, Atom::num(Float::with_val(80, 1)), 20);

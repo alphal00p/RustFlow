@@ -725,6 +725,13 @@ impl RustFlow<CanonicalAlgebraicSystem> {
     /// estimate, otherwise [`Error::Accuracy`] is returned.
     /// The straight segment must be real and free of singular points.
     ///
+    /// `source` need not come from a bank and is checked as a bank would
+    /// check it: the coefficients of the requested orders must be stored at
+    /// its declared working precision ([`Error::InvalidInput`] otherwise) and
+    /// their errors must lie within its claimed digits ([`Error::Accuracy`]
+    /// otherwise), whether a kernel runs or the destination is the source's
+    /// own point.
+    ///
     /// Use [`Self::evaluate_to`] when an independently recomputed result is
     /// required, for example to grow a bank that later transports start from.
     pub fn transport_from(
@@ -748,20 +755,17 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 "boundary belongs to a different system or basis identity".into(),
             ));
         }
-        // The fields of a boundary are public, so its accuracy record and its
-        // dimensions are checked here, before any coefficient is read. The
-        // kernel itself rejects nonfinite coefficients and nonfinite or
-        // negative errors, propagates the errors it is given and caps the
-        // advertised digits at the source's, so the per-coefficient
-        // comparison of CachedBoundary::validate is not needed for the
-        // estimate and is not repeated per transport. Neither is the exact
-        // domain test of the point when a kernel runs: for an identity with
+        // The fields of a boundary are public and the source need not come
+        // from a bank, so its accuracy record, its dimensions and every
+        // coefficient that either path reads (stored at the declared working
+        // precision, error within the claimed digits) are checked here, as
+        // CachedBoundary::validate would check them. The exact domain test of
+        // the point is not repeated when a kernel runs: for an identity with
         // the system's own conditions the kernel rejects a start or
         // destination on any singular surface of the connection, and caller
         // conditions are tested along the path below. An exact-coordinate
-        // hit runs no kernel, so there the point's domain test and the
-        // evidence per coefficient are checked before the source is returned:
-        // the source need not come from a bank.
+        // hit runs no kernel, so there the domain test of the point is run
+        // before the source is returned.
         source.point.validate()?;
         source.validate_dimensions()?;
         let count = range.count()?;
@@ -776,6 +780,7 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 "boundary accuracy is below the requested digits".into(),
             ));
         }
+        source.validate_coefficients(count)?;
         let target = self.kernel_target(destination, germ)?;
         if source.point.root_germ() == target.root_germ()
             && source.point.same_coordinates(&target)?
@@ -788,11 +793,6 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 source.accuracy.comparison_errors()[..count].to_vec(),
                 "compatible exact-coordinate cache hit",
             )?;
-            // The source is returned without a kernel run, which would reject
-            // a nonfinite coefficient and cap the advertised digits: its
-            // stored precision and claimed accuracy are checked here, per
-            // coefficient, as for every boundary the kernel returns.
-            boundary.validate_evidence()?;
             return Ok(KernelTransport {
                 boundary,
                 starting_point: source.point.clone(),

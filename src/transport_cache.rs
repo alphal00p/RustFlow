@@ -1311,16 +1311,34 @@ impl CachedBoundary {
     /// domain test of the point.
     pub(crate) fn validate_evidence(&self) -> Result<()> {
         self.validate_dimensions()?;
+        self.validate_coefficients(self.coefficients.len())
+    }
+
+    /// Stored precision and claimed accuracy of the coefficients of the first
+    /// `count` epsilon orders, after [`Self::validate_dimensions`]: each is
+    /// finite and stored at the declared working precision, and its error is
+    /// at most `10^-verified_digits * max(1, |c|)`.
+    ///
+    /// The accuracy comparison is decided in binary64 where the two sides
+    /// differ by more than `2^-40` relative, and in multiprecision otherwise.
+    /// Binary64 decides only at a working precision of 64 bits or more and a
+    /// normal tolerance, where its rounding (a few units of `2^-53`) and that
+    /// of the multiprecision comparison are far below the margin, so both
+    /// decide every coefficient the same way.
+    pub(crate) fn validate_coefficients(&self, count: usize) -> Result<()> {
+        const MARGIN: f64 = 1.0 / (1u64 << 40) as f64;
         let p = Precision {
             bits: self.accuracy.working_bits,
         };
         let tolerance = p.tolerance(self.accuracy.verified_digits);
+        let binary64 = Some(tolerance.to_f64()).filter(|t| p.bits >= 64 && t.is_normal());
         let one = p.real(1);
         for (value, error) in self
             .coefficients
             .iter()
+            .take(count)
             .flatten()
-            .zip(self.accuracy.comparison_errors.iter().flatten())
+            .zip(self.accuracy.comparison_errors.iter().take(count).flatten())
         {
             if !p.finite(value)
                 || value.re.as_raw().prec() < p.bits
@@ -1330,12 +1348,24 @@ impl CachedBoundary {
                     "cached coefficient lacks declared working precision".into(),
                 ));
             }
+            let exceeds =
+                || Error::Accuracy("cached comparison error exceeds claimed accuracy".into());
+            if let Some(tolerance) = binary64 {
+                let bound = tolerance * value.re.to_f64().hypot(value.im.to_f64()).max(1.0);
+                let error = error.to_f64();
+                if bound.is_normal() && error.is_finite() {
+                    if error <= bound * (1.0 - MARGIN) {
+                        continue;
+                    }
+                    if error > bound * (1.0 + MARGIN) {
+                        return Err(exceeds());
+                    }
+                }
+            }
             let norm = p.norm(value);
             let scale = if norm > one { norm } else { one.clone() };
             if *error > tolerance.clone() * scale {
-                return Err(Error::Accuracy(
-                    "cached comparison error exceeds claimed accuracy".into(),
-                ));
+                return Err(exceeds());
             }
         }
         Ok(())

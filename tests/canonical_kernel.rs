@@ -1537,6 +1537,52 @@ fn malformed_boundaries_and_errors_are_rejected_before_any_transport() -> Result
     let mut coarse = good.clone();
     coarse.coefficients[1][0] = ComplexFloat::new(Float::with_val(53, 0.5), Float::with_val(53, 0));
     assert!(matches!(exact_hit(&coarse), Err(Error::InvalidInput(_))));
+    // Third review follow-up: the kernel path enforces the same invariants.
+    // It used to accept these sources and export boundaries that passed
+    // CachedBoundary::validate, with the source's claimed digits: a
+    // coefficient stored at 53 bits, the review's 10-bit approximation of
+    // 1/3 (at 16/4 and 30/10), and errors of 1e-5 against 40 claimed digits
+    // at a request of 3 digits, which those errors meet.
+    assert!(matches!(transport(&coarse), Err(Error::InvalidInput(_))));
+    let mut third = good.clone();
+    third.coefficients[0][0] =
+        ComplexFloat::new(Float::with_val(10, 1) / 3_u32, Float::with_val(10, 0));
+    for (digits, guard) in [(16, 4), (30, 10)] {
+        let result = flow.transport_from(
+            &third,
+            &point(&[("s", "2")]),
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        );
+        assert!(
+            matches!(result, Err(Error::InvalidInput(_))),
+            "{digits}/{guard}: {result:?}"
+        );
+    }
+    let result = flow.transport_from(
+        &loose,
+        &point(&[("s", "2")]),
+        Some(&sheets),
+        range,
+        &options(3, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(result, Err(Error::Accuracy(_))), "{result:?}");
+    // Only the requested orders are read: a coarse coefficient beyond them
+    // does not reject the source.
+    let mut beyond = good.clone();
+    beyond.coefficients[3][0] = ComplexFloat::new(Float::with_val(53, 0), Float::with_val(53, 0));
+    flow.transport_from(
+        &beyond,
+        &point(&[("s", "2")]),
+        Some(&sheets),
+        EpsilonRange::new(0, 2)?,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    assert!(matches!(transport(&beyond), Err(Error::InvalidInput(_))));
     // The kernel itself: negative and NaN errors, NaN coefficients.
     let kernel = flow.system().kernel()?;
     let values = vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]];
