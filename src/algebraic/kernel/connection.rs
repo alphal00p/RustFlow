@@ -9,8 +9,8 @@ pub(super) struct Connection<A: Arithmetic> {
     /// `dlog(letter)/dl` with `order` coefficients for every kept letter.
     pub(super) letters: Vec<Vec<A::Number>>,
     /// Estimated absolute rounding error of every coefficient of each letter's
-    /// series.
-    pub(super) letter_errors: Vec<f64>,
+    /// series, with an exponent beyond the binary64 range (see [`Wide`]).
+    pub(super) letter_errors: Vec<Wide>,
 }
 
 impl CanonicalKernel {
@@ -41,12 +41,19 @@ impl CanonicalKernel {
                 .terms
                 .iter()
                 .map(|term| {
-                    term.exponents
-                        .iter()
-                        .zip(center_moduli)
-                        .fold(term.magnitude, |product, (&e, modulus)| {
-                            product * modulus.powi(i32::from(e))
-                        })
+                    term.exponents.iter().zip(center_moduli).fold(
+                        term.magnitude,
+                        |product, (&e, &modulus)| {
+                            let power = modulus.powi(i32::from(e));
+                            if power >= f64::MIN_POSITIVE || modulus == 0.0 || e == 0 {
+                                mul_up(product, power)
+                            } else {
+                                // Below the binary64 range: one factor at a
+                                // time from the coefficient's modulus.
+                                (0..e).fold(product, |product, _| mul_up(product, modulus))
+                            }
+                        },
+                    )
                 })
                 .sum::<f64>();
             if group.pattern == 0 {
@@ -61,7 +68,7 @@ impl CanonicalKernel {
                         result[i + j] = ar.add(&result[i + j], &ar.mul(a, b));
                     }
                 }
-                scale += leading * ar.magnitude(&roots[0]);
+                scale += mul_up(leading, ar.magnitude(&roots[0]));
             }
         }
         (result, scale)
@@ -196,7 +203,7 @@ impl CanonicalKernel {
         let logarithm = |series: Vec<A::Number>, scale: f64| logarithm(ar, series, scale, order);
         let part = |polynomial: &NumericPolynomial<A::Number>,
                     line: &LinePart<'_>|
-         -> Result<(Vec<A::Number>, f64)> {
+         -> Result<(Vec<A::Number>, Wide)> {
             let (p, q, pattern, lines) = match line {
                 LinePart::Exact(line) => {
                     // Correctly rounded: no cancellation to account for.
@@ -225,7 +232,7 @@ impl CanonicalKernel {
             let (series, scale) =
                 self.polynomial_series(ar, polynomial, &powers, &center_moduli, &patterns, order);
             if let Ok((derivative, error)) = logarithm(series, scale)
-                && error <= rounding_limit
+                && error.value() <= rounding_limit
             {
                 return Ok((derivative, error));
             }
@@ -258,7 +265,7 @@ impl CanonicalKernel {
             for (value, subtrahend) in derivative.iter_mut().zip(&conjugate) {
                 *value = ar.sub(value, subtrahend);
             }
-            Ok((derivative, norm_error + conjugate_error))
+            Ok((derivative, norm_error.plus(conjugate_error)))
         };
         let mut letters = Vec::with_capacity(tables.letters.len());
         let mut letter_errors = Vec::with_capacity(tables.letters.len());
@@ -269,7 +276,7 @@ impl CanonicalKernel {
                 for (value, subtrahend) in series.iter_mut().zip(&other) {
                     *value = ar.sub(value, subtrahend);
                 }
-                error += other_error;
+                error = error.plus(other_error);
             }
             letters.push(series);
             letter_errors.push(error);
@@ -301,18 +308,30 @@ pub(super) fn horner<A: Arithmetic>(
 
 /// `dlog` of one letter part to `order` coefficients and its rounding
 /// estimate, from `order + 1` coefficients of its series and the sum `scale` of
-/// the moduli of the terms of its value.
+/// the moduli of the terms of its value. The estimate keeps its exponent
+/// beyond the binary64 range: above 1075 bits the rounding unit alone is
+/// below it.
 pub(super) fn logarithm<A: Arithmetic>(
     ar: A,
     series: Vec<A::Number>,
     scale: f64,
     order: usize,
-) -> Result<(Vec<A::Number>, f64)> {
-    let leading = ar.magnitude(&series[0]);
+) -> Result<(Vec<A::Number>, Wide)> {
+    // A lower bound of the modulus of the value, which divides the
+    // estimate below.
+    let leading = magnitude_below(ar, &series[0]);
     if !(leading > 0.0) || !leading.is_finite() {
         return Err(Error::Numerical(
             "chart center lies on a singular point of a canonical letter".into(),
         ));
+    }
+    if leading < ar.smallest_accurate() {
+        // Double-double arithmetic holds such a value with less than its
+        // relative precision; multiprecision arithmetic holds it exactly.
+        return Err(Error::InsufficientPrecision {
+            minimum_bits: ar.bits().saturating_mul(2),
+            context: "a letter value at a chart center lies below the double-double range".into(),
+        });
     }
     let derivative = logarithmic_derivative(ar, &series, order);
     // Cancellation in the letter value limits both it and its derivative to
@@ -320,16 +339,34 @@ pub(super) fn logarithm<A: Arithmetic>(
     // over the whole series: at a stationary point of the letter its leading
     // coefficient vanishes while the next ones carry the same relative
     // rounding.
-    let slope = series
-        .iter()
-        .skip(1)
-        .map(|next| ar.magnitude_bound(next))
-        .fold(0.0, nan_max)
-        / leading;
+    let slope = div_up(
+        series
+            .iter()
+            .skip(1)
+            .map(|next| ar.magnitude_bound(next))
+            .fold(0.0, nan_max),
+        leading,
+    );
     let size = derivative
         .iter()
         .map(|value| ar.magnitude_bound(value))
         .fold(0.0, nan_max);
-    let error = 4.0 * ar.epsilon() * (scale / leading) * nan_max(slope, size);
+    // As four rounding units times the cancellation `scale / leading` times
+    // the size of the series, where that product is a normal number (the
+    // plain product of earlier versions), and with a wide exponent
+    // otherwise.
+    let cancellation = scale / leading;
+    let product = cancellation * nan_max(slope, size);
+    let error = if cancellation.is_normal()
+        && (product == 0.0 || (product >= f64::MIN_POSITIVE && product <= f64::MAX / 4.0))
+    {
+        Wide::from(4.0 * product)
+    } else {
+        Wide::from(scale)
+            .over(leading)
+            .times(4.0)
+            .times(nan_max(slope, size))
+    }
+    .scaled(ar.rounding_exponent());
     Ok((derivative, error))
 }

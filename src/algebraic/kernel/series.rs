@@ -41,8 +41,15 @@ impl std::fmt::Debug for Tables<DoubleDouble> {
     }
 }
 
+/// Modulus of an exact constant for the error accounts, at least
+/// `f64::MIN_POSITIVE` when the constant is nonzero.
 pub(super) fn modulus(re: &Rational, im: &Rational) -> f64 {
-    re.to_f64().hypot(im.to_f64())
+    let modulus = re.to_f64().hypot(im.to_f64());
+    if modulus < f64::MIN_POSITIVE && !(re.is_zero() && im.is_zero()) {
+        f64::MIN_POSITIVE
+    } else {
+        modulus
+    }
 }
 
 impl<A: Arithmetic> Tables<A> {

@@ -2794,3 +2794,435 @@ fn complex_radicand_germs_flip_across_the_negative_real_axis() -> Result<()> {
     assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Fourth review follow-up (PR #34)
+// ---------------------------------------------------------------------------
+
+/// A scalar boundary at `x = 0` with one coefficient per epsilon order, its
+/// errors and its claimed digits, stored at `bits`.
+fn scalar_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    values: &[ComplexFloat],
+    errors: &[Float],
+    digits: u32,
+    bits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision { bits };
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, values.len() as i32 - 1)?,
+        coefficients: values.iter().map(|value| vec![p.round(value)]).collect(),
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            bits,
+            errors
+                .iter()
+                .map(|error| vec![Float::with_val(bits, error.as_raw())])
+                .collect(),
+            "supplied test boundary",
+        )?,
+    })
+}
+
+/// `Y(x1)` of `dY = eps dlog(x + c) Y` from `Y(0)`: with
+/// `lambda = log((x1 + c) / c)`, `Y_k(x1) = sum_j lambda^j / j! Y_{k-j}(0)`.
+fn shifted_logarithm(
+    p: Precision,
+    c: &ComplexFloat,
+    x1: &ComplexFloat,
+    start: &[ComplexFloat],
+) -> Vec<ComplexFloat> {
+    let lambda = p.log(&p.div(&p.add(x1, c), c));
+    (0..start.len())
+        .map(|k| {
+            let mut term = p.i(1);
+            let mut sum = p.zero();
+            for j in 0..=k {
+                if j > 0 {
+                    term = p.div(&p.mul(&term, &lambda), &p.i(j as i64));
+                }
+                sum = p.add(&sum, &p.mul(&term, &start[k - j]));
+            }
+            sum
+        })
+        .collect()
+}
+
+/// Every coefficient of a scalar result lies within its reported error of
+/// `expected`; the largest ratio of true to reported error.
+fn covered(
+    p: Precision,
+    label: &str,
+    values: &[Vec<ComplexFloat>],
+    errors: &[Vec<Float>],
+    expected: &[ComplexFloat],
+) -> f64 {
+    let mut worst = 0.0_f64;
+    for (order, ((value, error), expected)) in values.iter().zip(errors).zip(expected).enumerate() {
+        let difference = p.norm(&p.sub(&value[0], expected));
+        assert!(
+            difference <= error[0],
+            "{label}, order {order}: true error {:e} exceeds the reported {:e}",
+            difference.to_f64(),
+            error[0].to_f64()
+        );
+        let (difference, error) = (difference.to_f64(), error[0].to_f64());
+        if difference.is_normal() && error.is_normal() {
+            worst = worst.max(difference / error);
+        }
+    }
+    worst
+}
+
+/// `dY = eps dlog(1/10^20 + r - w) Y` with `r^2 = x`, `w^2 = x + 10^-15`: the
+/// letter is a difference of two roots that agree to about 15 digits, so its
+/// value is evaluated in the working arithmetic with that cancellation.
+fn cancelling_roots_flow() -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom("1/10^20 + r - w")],
+            &[vec![vec![Atom::one()]]],
+            vec![
+                SquareRoot {
+                    symbol: symbol("r"),
+                    radicand: atom("x"),
+                },
+                SquareRoot {
+                    symbol: symbol("w"),
+                    radicand: atom("x + 1/10^15"),
+                },
+            ],
+        )?,
+        &[atom("U")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "1 <= x <= 2 on the principal sheets; explicit root germ",
+    )
+}
+
+#[test]
+fn rounding_estimates_survive_working_precisions_beyond_1023_bits() -> Result<()> {
+    // Finding 1: the relative rounding unit 2^(1 - bits) was computed with
+    // powi, which returns zero from 1024 bits on (and 2^(1 - bits) is below
+    // the binary64 range from 1076 bits on), so every rounding estimate
+    // vanished and the exact norm of a root letter was never used.
+    let reference = Precision::decimal(1000)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let third = reference.scale(&reference.i(1), 1, 3);
+    let stored = Precision::decimal(700)?;
+    let zero_errors = |count: usize| vec![Float::with_val(stored.bits, 0); count];
+    let one = point(&[("x", "1")]);
+    // (a) L = x + 10^50, Y = (1, 10^305 + 1/3) with 600 claimed digits, at
+    // 50/10 with 250 arithmetic guard digits (1073 bits). The second
+    // coefficient carries a rounding error of about 10^305 2^-1073.
+    let flow = plain_flow(&["x + 10^50"], &[vec![vec!["1"]]], &[])?;
+    let values = vec![stored.i(1), stored.round(&reference.add(&ten(305), &third))];
+    let expected = shifted_logarithm(reference, &ten(50), &reference.i(1), &values);
+    let wide = FlowOptions {
+        arithmetic_guard_digits: 250,
+        ..options(50, 10)
+    };
+    let result = flow.transport_from(
+        &scalar_seed(&flow, &values, &zero_errors(2), 600, stored.bits)?,
+        &one,
+        None,
+        EpsilonRange::new(0, 1)?,
+        &wide,
+        &RunContext::default(),
+    )?;
+    assert_eq!(result.diagnostics.as_ref().unwrap().working_bits, 1073);
+    covered(
+        reference,
+        "x + 10^50 from a supplied source at 1073 bits",
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        &expected,
+    );
+    // The same through the kernel with complete zero errors (no floor).
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let errors = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    let source = point(&[("x", "0")]);
+    let kernel = flow.system().kernel()?;
+    let solution = kernel.transport(
+        &KernelRequest::new(&source, &one, None, &rows, &errors, 600).with_complete_errors(true),
+        &wide,
+        &RunContext::default(),
+    )?;
+    covered(
+        reference,
+        "x + 10^50 with complete errors at 1073 bits",
+        &solution.coefficients,
+        &solution.errors,
+        &expected,
+    );
+    // (b) An O(1) boundary: Y = (1/3, 0) for L = x + 10000 at 200/80 with
+    // 20 arithmetic guard digits (1040 bits); the rounding of 1/3 there is
+    // about 1.4e-314, below the binary64 normal range.
+    let flow = plain_flow(&["x + 10000"], &[vec![vec!["1"]]], &[])?;
+    let values = vec![stored.round(&third), stored.zero()];
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let expected = shifted_logarithm(reference, &ten(4), &reference.i(1), &values);
+    let narrow = FlowOptions {
+        arithmetic_guard_digits: 20,
+        ..options(200, 80)
+    };
+    let solution = flow.system().kernel()?.transport(
+        &KernelRequest::new(&source, &one, None, &rows, &errors, 600).with_complete_errors(true),
+        &narrow,
+        &RunContext::default(),
+    )?;
+    assert_eq!(solution.diagnostics.working_bits, 1040);
+    covered(
+        reference,
+        "x + 10000 at 1040 bits",
+        &solution.coefficients,
+        &solution.errors,
+        &expected,
+    );
+    // (c) The escalation of the arithmetic leaves 1023 bits: at 150/10 the
+    // cancellation of 1/10^20 + r - w exceeds the budget at 575 bits, and the
+    // retry runs at 1173 bits, where U = (10^250 + 1/3, 10^250 + 1/7) is
+    // rounded by about 10^250 2^-1173 (3.7e-104 in U_0, reported as zero
+    // before). With U_1 = 0 the weights of the two orders differ by 10^250,
+    // the weighted growth bound overflows, and the componentwise bound alone
+    // is reported (before: a nonfinite error account).
+    let flow = cancelling_roots_flow()?;
+    let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+    let two = point(&[("x", "2")]);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let letter = |x: i64| {
+        let x = reference.i(x);
+        reference.sub(
+            &reference.add(&ten(-20), &reference.pow(&x, &half)),
+            &reference.pow(&reference.add(&x, &ten(-15)), &half),
+        )
+    };
+    let lambda = reference.log(&reference.div(&letter(2), &letter(1)));
+    let seventh = reference.scale(&reference.i(1), 1, 7);
+    for second in [reference.add(&ten(250), &seventh), reference.zero()] {
+        let values = vec![
+            stored.round(&reference.add(&ten(250), &third)),
+            stored.round(&second),
+        ];
+        let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+        let solution = flow.system().kernel()?.transport(
+            &KernelRequest::new(&one, &two, Some(&sheets), &rows, &errors, 600)
+                .with_complete_errors(true),
+            &options(150, 10),
+            &RunContext::default(),
+        )?;
+        assert!(
+            solution.diagnostics.working_bits > 1100
+                && solution.diagnostics.precision_escalations >= 1,
+            "{:?}",
+            solution.diagnostics
+        );
+        let expected = vec![
+            values[0].clone(),
+            reference.add(&values[1], &reference.mul(&lambda, &values[0])),
+        ];
+        covered(
+            reference,
+            "cancelling roots after an escalation",
+            &solution.coefficients,
+            &solution.errors,
+            &expected,
+        );
+    }
+    // (d) The exact norm of a root letter above 1023 bits: 1 - r with
+    // r^2 = x from 1 - 10^-250 to 1 - 10^-251 at 200/80 with 20 arithmetic
+    // guard digits needs dlog(1 - r) = dlog(1 - x) - dlog(1 + r).
+    let flow = conjugate_flow("1 - r")?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let start = point(&[("x", "1 - 1/10^250")]);
+    let s = Precision::decimal(300)?;
+    let seed = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(start).with_root_germ(sheets.clone())?,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients: vec![vec![s.i(1)], vec![s.zero()], vec![s.zero()], vec![s.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            280,
+            s.bits,
+            vec![vec![s.real(0)]; 4],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &seed,
+        &point(&[("x", "1 - 1/10^251")]),
+        Some(&sheets),
+        EpsilonRange::new(0, 3)?,
+        &FlowOptions {
+            arithmetic_guard_digits: 20,
+            series_order: 500,
+            ..options(200, 80)
+        },
+        &RunContext::default(),
+    )?;
+    assert_eq!(result.diagnostics.as_ref().unwrap().working_bits, 1040);
+    let value = |x: &ComplexFloat| reference.sub(&reference.i(1), &reference.pow(x, &half));
+    let ratio = reference.div(
+        &value(&reference.sub(&reference.i(1), &ten(-251))),
+        &value(&reference.sub(&reference.i(1), &ten(-250))),
+    );
+    let logarithm = reference.log(&ratio);
+    let mut expected = vec![reference.i(1)];
+    for order in 1..4 {
+        let next = reference.div(
+            &reference.mul(&expected[order - 1], &logarithm),
+            &reference.i(order as i64),
+        );
+        expected.push(next);
+    }
+    covered(
+        reference,
+        "1 - r through its exact norm at 1040 bits",
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        &expected,
+    );
+    Ok(())
+}
+
+#[test]
+fn supplied_floors_and_tiny_errors_survive_binary64_underflow() -> Result<()> {
+    // Finding 2: the floor 10^-verified_digits of supplied evidence was
+    // computed with powi (zero from 309 digits on, and -(digits as i32)
+    // overflows above i32::MAX), tiny errors were converted to binary64
+    // without a lower bound, and the quotients error / weight underflowed, so
+    // that the weighted bound won the minimum with an erased error.
+    let reference = Precision::decimal(1000)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let stored = Precision::decimal(700)?;
+    let flow = plain_flow(&["x + 10^50"], &[vec![vec!["1"]]], &[])?;
+    let lambda = reference.log(&reference.add(&reference.i(1), &ten(-50)));
+    let one = point(&[("x", "1")]);
+    // 100 and 60 digits, each with 350 arithmetic guard digits (1571 and
+    // 1438 bits).
+    let wide = |digits: u32| FlowOptions {
+        arithmetic_guard_digits: 350,
+        ..options(digits, 10)
+    };
+    let run = |values: &[ComplexFloat], errors: &[Float], claim: u32, digits: u32| {
+        flow.transport_from(
+            &scalar_seed(&flow, values, errors, claim, stored.bits)?,
+            &one,
+            None,
+            EpsilonRange::new(0, 1)?,
+            &wide(digits),
+            &RunContext::default(),
+        )
+    };
+    // (a) A 309-digit source Y = (10^290, -10^290 lambda + 5e-70): the second
+    // coefficient lies 5e-70 from the true -10^290 lambda, within its claim
+    // 10^-309 10^240, and the true transported Y_1 is zero. Its floor,
+    // propagated, misses 100 digits on the scale one of the destination
+    // (before: an Ok with zero errors); 60 digits are met, with errors that
+    // cover the 5e-70.
+    let tiny = reference.mul(&reference.i(5), &ten(-70));
+    let values = vec![
+        stored.round(&ten(290)),
+        stored.round(&reference.add(&reference.neg(&reference.mul(&ten(290), &lambda)), &tiny)),
+    ];
+    let zero_errors = vec![Float::with_val(stored.bits, 0); 2];
+    let refused = run(&values, &zero_errors, 309, 100);
+    assert!(matches!(refused, Err(Error::Accuracy(_))), "{refused:?}");
+    let result = run(&values, &zero_errors, 309, 60)?;
+    covered(
+        reference,
+        "309-digit source",
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        &[ten(290), reference.zero()],
+    );
+    // (b) A 325-digit source Y = (10^290 + 10^-35, Y_1) with the error
+    // 10^-35 of its first coefficient: the true boundary may be (10^290,
+    // Y_1). With Y_1 = -10^290 lambda both weights are large and the
+    // weighted bound won the minimum with the erased error (before: an Ok
+    // at 100 digits with zero errors, true errors 1e-35 and 1e-85); with
+    // Y_1 = 0 the weights differ by 10^290 and the weighted bound overflows
+    // (before: a nonfinite error account).
+    let errors = vec![
+        Float::with_val(stored.bits, ten(-35).re.as_raw()),
+        Float::with_val(stored.bits, 0),
+    ];
+    let leading = stored.round(&reference.add(&ten(290), &ten(-35)));
+    for (second, digits) in [
+        (reference.neg(&reference.mul(&ten(290), &lambda)), 60),
+        (reference.zero(), 100),
+    ] {
+        let values = vec![leading.clone(), stored.round(&second)];
+        let result = run(&values, &errors, 325, digits)?;
+        covered(
+            reference,
+            "325-digit source with an explicit error",
+            &result.boundary.coefficients,
+            result.boundary.accuracy.comparison_errors(),
+            &[
+                ten(290),
+                reference.add(&values[1], &reference.mul(&lambda, &ten(290))),
+            ],
+        );
+    }
+    let values = vec![
+        leading,
+        stored.round(&reference.neg(&reference.mul(&ten(290), &lambda))),
+    ];
+    let refused = run(&values, &errors, 325, 100);
+    assert!(matches!(refused, Err(Error::Accuracy(_))), "{refused:?}");
+    // (c) A zero boundary whose first coefficient may be 10^-330 (complete
+    // errors, so no floor), in double-double and multiprecision arithmetic.
+    let kernel = flow.system().kernel()?;
+    let source = point(&[("x", "0")]);
+    let rows = vec![vec![stored.zero()], vec![stored.zero()]];
+    let errors = vec![
+        vec![Float::with_val(stored.bits, ten(-330).re.as_raw())],
+        vec![Float::with_val(stored.bits, 0)],
+    ];
+    for settings in [options(16, 4), options(100, 10)] {
+        let solution = kernel.transport(
+            &KernelRequest::new(&source, &one, None, &rows, &errors, 320)
+                .with_complete_errors(true),
+            &settings,
+            &RunContext::default(),
+        )?;
+        covered(
+            reference,
+            "zero boundary with an error of 10^-330",
+            &solution.coefficients,
+            &solution.errors,
+            &[ten(-330), reference.mul(&lambda, &ten(-330))],
+        );
+    }
+    // (d) Claimed digits beyond i32::MAX, through the kernel directly: the
+    // floor is the binary64 resolution of the error accounts, not zero
+    // (2^31 digits, before) and not ten (u32::MAX digits, whose negation
+    // wrapped to one).
+    let third = reference.scale(&reference.i(1), 1, 3);
+    let values = vec![stored.round(&third), stored.zero()];
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let zero_rows = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    let expected = shifted_logarithm(reference, &ten(50), &reference.i(1), &values);
+    for digits in [309, 1 << 31, u32::MAX] {
+        let solution = kernel.transport(
+            &KernelRequest::new(&source, &one, None, &rows, &zero_rows, digits),
+            &wide(100),
+            &RunContext::default(),
+        )?;
+        covered(
+            reference,
+            &format!("{digits} claimed digits"),
+            &solution.coefficients,
+            &solution.errors,
+            &expected,
+        );
+    }
+    Ok(())
+}

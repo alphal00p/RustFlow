@@ -35,6 +35,9 @@ pub(super) const NORM_INTERVALS: usize = 4;
 /// convergence are poles, logarithms or algebraic branch points, whose
 /// coefficients carry at most slowly varying factors on top of
 /// `radius^-l`; the factor two covers those factors, not arbitrary growth.
+///
+/// The products are plain binary64 products, all with factors at most one
+/// after the first; callers add an [`underflow_slack`].
 pub(super) fn geometric_tail(terms: &[f64], ratio: f64) -> f64 {
     2.0 * carried_term(terms, ratio) * ratio / (1.0 - ratio)
 }
@@ -66,12 +69,16 @@ fn carried_term(terms: &[f64], ratio: f64) -> f64 {
 /// `sum_l |a_l| b^l` at the sub-interval's right end `b`, so the maximum over
 /// rows of those suprema, times the sub-interval length, bounds the integral
 /// of the norm there.
+///
+/// `powers` are the powers of `span` from [`span_powers`], at least as many
+/// as the series have coefficients.
 pub(super) fn connection_bounds(
     kernel: &CanonicalKernel,
     count: usize,
     weights: &[f64],
     matrix_moduli: &[Vec<f64>],
     span: f64,
+    powers: &[f64],
     ratio: f64,
 ) -> (Vec<f64>, f64) {
     let n = kernel.dimension;
@@ -91,7 +98,11 @@ pub(super) fn connection_bounds(
     for (k, (fraction, factor)) in fractions.iter_mut().zip(&mut tail_factors).enumerate() {
         *fraction = (k + 1) as f64 / NORM_INTERVALS as f64;
         let scaled = ratio * *fraction;
-        *factor = 2.0 * fraction.powi(last) * scaled / (1.0 - scaled);
+        // A power below the binary64 range is raised to its normal floor,
+        // and so is its product with the ratio: the factor multiplies a
+        // carried term that may be large.
+        let power = fraction.powi(last).max(f64::MIN_POSITIVE);
+        *factor = mul_up(2.0 * power, scaled) / (1.0 - scaled);
     }
     let mut integrals = Vec::with_capacity(matrix_moduli.len());
     let mut suprema = vec![[0.0_f64; NORM_INTERVALS]; matrix_moduli.len()];
@@ -100,22 +111,30 @@ pub(super) fn connection_bounds(
     for (moduli, supremum) in matrix_moduli.iter().zip(&mut suprema) {
         terms.clear();
         integral_terms.clear();
-        let mut power = 1.0;
-        for (modulus, factor) in moduli.iter().zip(&integral_factors) {
+        // Every factor below is at most one (the tail factors at most
+        // 8/3), so plain products lose at most half a subnormal unit each
+        // below the binary64 range; the slack covers that for a series with
+        // a nonzero coefficient, whose modulus is at least f64::MIN_POSITIVE.
+        let slack = underflow_slack(moduli.len(), moduli.iter().any(|&modulus| modulus > 0.0));
+        for ((modulus, factor), power) in moduli.iter().zip(&integral_factors).zip(powers) {
             let term = modulus * power;
             terms.push(term);
             integral_terms.push(term * factor);
-            power *= span;
         }
-        integrals.push(integral_terms.iter().sum::<f64>() + geometric_tail(&integral_terms, ratio));
+        integrals.push(
+            integral_terms.iter().sum::<f64>() + geometric_tail(&integral_terms, ratio) + slack,
+        );
         let carried = carried_term(&terms, ratio);
-        for ((value, &fraction), &factor) in supremum.iter_mut().zip(&fractions).zip(&tail_factors)
-        {
-            let sum = terms
-                .iter()
-                .rev()
-                .fold(0.0, |sum, term| sum * fraction + term);
-            *value = sum + carried * factor;
+        // The Horner sums at the four fractions, as independent chains in one
+        // pass.
+        let mut sums = [0.0_f64; NORM_INTERVALS];
+        for &term in terms.iter().rev() {
+            for (sum, &fraction) in sums.iter_mut().zip(&fractions) {
+                *sum = *sum * fraction + term;
+            }
+        }
+        for ((value, sum), &factor) in supremum.iter_mut().zip(sums).zip(&tail_factors) {
+            *value = sum + carried * factor + slack;
         }
     }
     let mut integrated_norm = 0.0_f64;
@@ -128,10 +147,10 @@ pub(super) fn connection_bounds(
                     sum += suprema[index][interval]
                         * weights[(e - 1) * n + kernel.entries[index].column];
                 }
-                norm = nan_max(norm, sum / weights[e * n + row]);
+                norm = nan_max(norm, div_up(sum, weights[e * n + row]));
             }
         }
-        integrated_norm += norm * interval_length;
+        integrated_norm += mul_up(norm, interval_length);
     }
     (integrals, integrated_norm)
 }
@@ -157,6 +176,56 @@ pub(super) struct Run<'a, A: Arithmetic> {
 /// A step below the binary64 normal range: no chart can be built from it.
 fn step_underflow() -> Error {
     Error::Numerical("canonical kernel step underflowed below the binary64 normal range".into())
+}
+
+/// Rounding estimates of the connection entries.
+pub(super) enum EntryRounding {
+    /// In binary64, where every letter estimate and every product with a
+    /// constant's modulus is a normal number: the plain sums of earlier
+    /// versions.
+    Plain(Vec<f64>),
+    /// With the wide exponent of the letter estimates, above 1075 bits or for
+    /// constants below the binary64 range, so that a coefficient of 10^300
+    /// does not multiply an estimate raised to the binary64 floor.
+    Wide(Vec<Wide>),
+}
+
+/// `sum modulus * letter estimate` for every entry.
+pub(super) fn entry_rounding<N>(
+    constants: &[Vec<(usize, N, f64)>],
+    letters: &[Wide],
+) -> EntryRounding {
+    if let Some(normal) = letters
+        .iter()
+        .map(|error| error.normal())
+        .collect::<Option<Vec<_>>>()
+    {
+        let mut plain = Vec::with_capacity(constants.len());
+        let mut underflow = false;
+        for entry in constants {
+            let mut error = 0.0;
+            for (letter, _, modulus) in entry {
+                let product = modulus * normal[*letter];
+                underflow |=
+                    (product < f64::MIN_POSITIVE) & (*modulus > 0.0) & (normal[*letter] > 0.0);
+                error += product;
+            }
+            plain.push(error);
+        }
+        if !underflow {
+            return EntryRounding::Plain(plain);
+        }
+    }
+    EntryRounding::Wide(
+        constants
+            .iter()
+            .map(|entry| {
+                entry.iter().fold(Wide::ZERO, |sum, (letter, _, modulus)| {
+                    sum.plus(letters[*letter].times(*modulus))
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Maximum of two error accounts that keeps a NaN instead of dropping it.
@@ -268,7 +337,7 @@ impl<A: Arithmetic> Run<'_, A> {
         if !(step >= f64::MIN_POSITIVE) {
             return Err(step_underflow());
         }
-        let ratio = step / radius;
+        let ratio = div_up(step, radius);
         let order =
             (((digits + 1.5) / -ratio.log10()).ceil() as usize + 2).clamp(8, self.max_order.max(8));
         diagnostics.series_order = diagnostics.series_order.max(order);
@@ -298,21 +367,18 @@ impl<A: Arithmetic> Run<'_, A> {
         let mut matrix = Vec::with_capacity(self.kernel.entries.len());
         let mut matrix_shapes = Vec::with_capacity(self.kernel.entries.len());
         let mut matrix_moduli = Vec::with_capacity(self.kernel.entries.len());
-        let mut matrix_errors = Vec::with_capacity(self.kernel.entries.len());
         for letters in &self.tables.constants {
             let mut series = vec![ar.zero(); order];
-            let mut error = 0.0;
-            for (letter, constant, modulus) in letters {
+            for (letter, constant, _) in letters {
                 for (total, value) in series.iter_mut().zip(&connection.letters[*letter]) {
                     *total = ar.add(total, &ar.mul(constant, value));
                 }
-                error += modulus * connection.letter_errors[*letter];
             }
             matrix_moduli.push(series.iter().map(|a| ar.magnitude(a)).collect::<Vec<_>>());
             matrix_shapes.push(ar.shape(&series));
             matrix.push(series);
-            matrix_errors.push(error);
         }
+        let matrix_errors = entry_rounding(&self.tables.constants, &connection.letter_errors);
         drop(kernel_stage);
 
         let recurrence_stage = stage(Stage::Recurrence);
@@ -358,7 +424,6 @@ impl<A: Arithmetic> Run<'_, A> {
         drop(recurrence_stage);
 
         let _checks = stage(Stage::AcceptanceChecks);
-        let epsilon = ar.epsilon();
         let zero = Rational::zero();
         for attempt in 0..=MAX_HALVINGS {
             context.cancellation.check()?;
@@ -370,8 +435,9 @@ impl<A: Arithmetic> Run<'_, A> {
                 }
                 step_exact = exact_f64(step)?;
             }
-            let ratio = step / radius;
-            // The step in the chart variable: 1, then 1/2, 1/4, ... exactly.
+            let ratio = div_up(step, radius);
+            // The step in the chart variable: 1, then at most 1/2, 1/4, ...
+            // (a halved step is rounded down to 24 significant bits).
             let span_exact = &step_exact / &unit;
             let span = span_exact.to_f64();
             // Values, derivatives, Taylor tails and evaluation rounding at
@@ -386,6 +452,7 @@ impl<A: Arithmetic> Run<'_, A> {
             let mut tails = Vec::with_capacity(size);
             let mut sums = Vec::with_capacity(size);
             let mut terms = Vec::with_capacity(order + 1);
+            let powers = span_powers(span, order + 1);
             for (series, moduli) in solution.iter().zip(&solution_moduli) {
                 let (value, derivative) = horner(ar, series, &h);
                 end.push(value);
@@ -394,18 +461,23 @@ impl<A: Arithmetic> Run<'_, A> {
                 middle.push(value);
                 middle_derivative.push(derivative);
                 terms.clear();
-                let mut power = 1.0;
-                for modulus in moduli {
-                    terms.push(modulus * power);
-                    power *= span;
-                }
+                terms.extend(
+                    moduli
+                        .iter()
+                        .zip(&powers)
+                        .map(|(&modulus, &power)| modulus * power),
+                );
                 // The solution is analytic in the disk up to the nearest
                 // singular point, where the canonical form makes it a
                 // combination of logarithms and algebraic functions; the
                 // neglected terms are estimated by a geometric series in the
                 // step ratio (see `geometric_tail`).
-                tails.push(geometric_tail(&terms, ratio));
-                sums.push(terms.iter().sum::<f64>());
+                // Plain products with factors at most one: the slack covers
+                // their underflow (see `underflow_slack`).
+                let slack =
+                    underflow_slack(moduli.len(), moduli.iter().any(|&modulus| modulus > 0.0));
+                tails.push(geometric_tail(&terms, ratio) + slack);
+                sums.push(terms.iter().sum::<f64>() + slack);
             }
             // Roots at the end and the middle, continued by their series.
             let roots_at = |h: &A::Number| -> Vec<A::Number> {
@@ -470,17 +542,26 @@ impl<A: Arithmetic> Run<'_, A> {
                 self.weights,
                 &matrix_moduli,
                 span,
+                &powers,
                 ratio,
             );
+            // The letter rounding carried by the solution, see
+            // `entry_rounding`.
             let mut kernel_rounding = vec![0.0_f64; size];
             for e in 1..self.count {
                 for row in 0..n {
-                    let mut rounding = 0.0;
-                    for index in self.kernel.rows[row].clone() {
-                        let column = (e - 1) * n + self.kernel.entries[index].column;
-                        rounding += matrix_errors[index] * span * sums[column];
-                    }
-                    kernel_rounding[e * n + row] = rounding;
+                    let entries = self.kernel.rows[row].clone();
+                    let column = |index: usize| (e - 1) * n + self.kernel.entries[index].column;
+                    kernel_rounding[e * n + row] = match &matrix_errors {
+                        EntryRounding::Plain(errors) => entries.fold(0.0, |rounding, index| {
+                            rounding + mul_up(mul_up(errors[index], span), sums[column(index)])
+                        }),
+                        EntryRounding::Wide(errors) => entries
+                            .fold(Wide::ZERO, |rounding, index| {
+                                rounding.plus(errors[index].times(span).times(sums[column(index)]))
+                            })
+                            .value(),
+                    };
                 }
             }
             if !integrated_norm.is_finite() || entry_integrals.iter().any(|x| !x.is_finite()) {
@@ -503,12 +584,16 @@ impl<A: Arithmetic> Run<'_, A> {
                     ));
                 }
                 let scale = magnitude.max(1.0);
-                let local_truncation =
-                    nan_max(span * nan_max(end_defect[i], middle_defect[i]), tails[i]);
+                let local_truncation = nan_max(
+                    mul_up(span, nan_max(end_defect[i], middle_defect[i])),
+                    tails[i],
+                );
                 // Rounding of the recurrence and of the defect evaluation
-                // itself, of the letters, and of the final evaluation.
-                let noise = 4.0 * epsilon * span * nan_max(end_scale[i], middle_scale[i]);
-                let horner_rounding = 4.0 * epsilon * sums[i];
+                // itself, of the letters, and of the final evaluation, each
+                // a magnitude times the rounding unit (see
+                // `Arithmetic::rounding`).
+                let noise = 4.0 * ar.rounding(mul_up(span, nan_max(end_scale[i], middle_scale[i])));
+                let horner_rounding = 4.0 * ar.rounding(sums[i]);
                 let local_rounding = noise + kernel_rounding[i] + horner_rounding;
                 if !local_truncation.is_finite() || !local_rounding.is_finite() {
                     return Err(nonfinite_account());
@@ -518,11 +603,14 @@ impl<A: Arithmetic> Run<'_, A> {
                     // A step cannot shrink what rounding alone exceeds.
                     if local_rounding > self.budget * scale {
                         precision_limited = true;
-                        rounding_floor = rounding_floor.max(local_rounding / scale);
+                        rounding_floor = rounding_floor.max(div_up(local_rounding, scale));
                     }
                 }
-                truncation = truncation.max(local_truncation / self.weights[i]);
-                rounding = rounding.max(local_rounding / self.weights[i]);
+                // Quotients by large weights are kept at the binary64 floor:
+                // an underflow would let the weighted bound win the minimum
+                // with an erased estimate.
+                truncation = truncation.max(div_up(local_truncation, self.weights[i]));
+                rounding = rounding.max(div_up(local_rounding, self.weights[i]));
                 evaluation.push(horner_rounding);
                 local.push(local_truncation + local_rounding);
             }

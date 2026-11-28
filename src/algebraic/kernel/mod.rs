@@ -702,17 +702,6 @@ fn round_step(step: f64) -> f64 {
     (step / unit).floor() * unit
 }
 
-/// `2^k` exactly, also below the normal range, where `powi` returns zero
-/// (it divides one by `2^-k`, which overflows); zero below `2^-1074`.
-fn power_of_two(k: i32) -> f64 {
-    match k {
-        1024.. => f64::INFINITY,
-        -1022..=1023 => f64::from_bits(((k + 1023) as u64) << 52),
-        -1074..=-1023 => f64::from_bits(1 << (k + 1074)),
-        _ => 0.0,
-    }
-}
-
 /// Factor by which the binary64 error estimates are widened when exported, to
 /// cover the rounding of their own evaluation.
 const WIDENING: f64 = 1.0 + 4.0 * f64::EPSILON;
@@ -729,8 +718,20 @@ fn exact_f64(value: f64) -> Result<Rational> {
     Rational::try_from(value).map_err(|message| Error::Numerical(message.into()))
 }
 
+/// `weight * amplification * error` of the weighted bound: zero for a zero
+/// error also when the product of weight and amplification overflows, and
+/// otherwise finite or infinite, never NaN.
+fn grown(weight: f64, amplification: f64, error: f64) -> f64 {
+    if error == 0.0 {
+        0.0
+    } else {
+        weight * amplification * error
+    }
+}
+
 /// `sum_{n < count} x^n / n!`: growth bound of a connection whose products of
-/// `count` factors vanish, as in the checked interface.
+/// `count` factors vanish, as in the checked interface. Terms below the
+/// binary64 range are negligible next to the leading one.
 fn dyson(integral: f64, count: usize) -> f64 {
     let mut term = 1.0;
     let mut sum = 1.0;
@@ -753,7 +754,10 @@ impl CanonicalKernel {
                 let mut value = bound[e * n + row] + local[e * n + row];
                 if e > 0 {
                     for index in self.rows[row].clone() {
-                        value += entry_integrals[index] * bound[(e - 1) * n + self.columns[index]];
+                        value += mul_up(
+                            entry_integrals[index],
+                            bound[(e - 1) * n + self.columns[index]],
+                        );
                     }
                 }
                 bound[e * n + row] = value;
@@ -1057,35 +1061,49 @@ impl CanonicalKernel {
         }
         // Every error is tested on its own: a maximum would drop a NaN and
         // hide a negative error, which would then shrink the componentwise
-        // bound below zero.
+        // bound below zero. The sign is tested before the conversion, which
+        // rounds a tiny negative error to -0. A positive error below the
+        // binary64 range is kept as `f64::MIN_POSITIVE`, and so is its
+        // quotient by a large weight: both bounds then keep it.
+        let mut errors = Vec::with_capacity(weights.len());
         let mut inherited = 0.0_f64;
         for (error, weight) in request.errors.iter().flatten().zip(&weights) {
-            let error = error.to_f64();
-            if !(error >= 0.0) || !error.is_finite() {
+            let converted = account_f64(error);
+            if error.is_negative() || !(converted >= 0.0) || !converted.is_finite() {
                 return Err(Error::InvalidInput(
                     "canonical kernel boundary errors must be finite and nonnegative".into(),
                 ));
             }
-            inherited = inherited.max(error / weight);
+            inherited = inherited.max(div_up(converted, *weight));
+            errors.push(converted);
         }
         // Unless the boundary's errors are complete per coefficient, as the
         // kernel's own are, no coefficient is taken to be better known than
         // the boundary's claimed digits: the checked interface adds the same
-        // floor to inherited errors.
-        let floor = if request.errors_are_complete {
-            0.0
-        } else {
-            10.0_f64.powi(-(request.verified_digits as i32))
-        };
-        inherited += floor;
+        // floor to inherited errors. Beyond 307 digits the relative floor is
+        // `f64::MIN_POSITIVE`, and the absolute floor of each coefficient is
+        // formed from its weight by decimal steps.
+        let complete = request.errors_are_complete;
+        let digits = request.verified_digits;
+        let relative_floor = decimal_floor(digits);
+        if !complete {
+            inherited += relative_floor;
+        }
         // Componentwise bounds, with and without the inherited error, with
         // the same floor as the weighted bound.
-        let mut componentwise = request
-            .errors
+        let mut componentwise = errors
             .iter()
-            .flatten()
             .zip(&weights)
-            .map(|(error, weight)| error.to_f64() + floor * weight)
+            .map(|(error, &weight)| {
+                error
+                    + if complete {
+                        0.0
+                    } else if digits <= 307 {
+                        mul_up(relative_floor, weight)
+                    } else {
+                        scaled_decimal_floor(weight, digits)
+                    }
+            })
             .collect::<Vec<_>>();
         let mut componentwise_transport = vec![0.0; size];
         let mut diagnostics = KernelDiagnostics {
@@ -1106,7 +1124,7 @@ impl CanonicalKernel {
             direction,
             weights: &weights,
             singularities,
-            budget: 10.0_f64.powi(-(budget_digits as i32)),
+            budget: decimal_floor(budget_digits),
             max_order: options.series_order,
             rounding_floor: &feedback.rounding_floor,
         };
@@ -1170,7 +1188,9 @@ impl CanonicalKernel {
         // smaller one is reported for each coefficient. The evaluation
         // rounding of the last chart is part of its local estimate and is
         // added once more, unpropagated, to the weighted bound, which is
-        // conservative.
+        // conservative. When the weights of two epsilon orders differ by
+        // hundreds of decimal orders, the weighted bound overflows; it is
+        // then no bound, and the componentwise one is reported.
         let amplification = dyson(diagnostics.integrated_norm, count);
         diagnostics.amplification = amplification;
         let local = diagnostics.truncation_error + diagnostics.rounding_error;
@@ -1216,10 +1236,11 @@ impl CanonicalKernel {
             for i in 0..n {
                 let index = e * n + i;
                 let value = &values[index];
-                let weighted = weights[index] * amplification * local + evaluation[index];
-                let weighted_total = weighted + weights[index] * amplification * inherited;
-                // Test every bound before `min`, which would drop a NaN.
-                if !weighted_total.is_finite()
+                let weighted = grown(weights[index], amplification, local) + evaluation[index];
+                let weighted_total = weighted + grown(weights[index], amplification, inherited);
+                // Test every bound before `min`, which would drop a NaN. An
+                // infinite weighted bound loses the minimum.
+                if weighted_total.is_nan()
                     || !componentwise[index].is_finite()
                     || !componentwise_transport[index].is_finite()
                 {
@@ -1236,13 +1257,13 @@ impl CanonicalKernel {
                 let scale = magnitude.max(1.0);
                 // The exported error is widened by four rounding units; the
                 // accuracy is judged on that widened value.
-                worst = worst.max(total * WIDENING / scale);
+                worst = worst.max(div_up(total * WIDENING, scale));
                 // The part of `total` that the inherited error alone accounts
                 // for: the componentwise propagation is linear, so its share
                 // is the difference of the bounds with and without it.
-                let inherited_part = (weights[index] * amplification * inherited)
+                let inherited_part = grown(weights[index], amplification, inherited)
                     .min(componentwise[index] - componentwise_transport[index]);
-                worst_inherited = worst_inherited.max(inherited_part / scale);
+                worst_inherited = worst_inherited.max(div_up(inherited_part, scale));
                 row.push(ar.export(value, bits));
                 // Round the binary64 estimates upward when widening them.
                 error_row.push(Float::with_val(bits, total * WIDENING));

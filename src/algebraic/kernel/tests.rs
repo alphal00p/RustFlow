@@ -126,7 +126,7 @@ fn double_double_dot_products_match_multiprecision_for_every_shape() {
         }
         for result in results {
             let error = p.norm(&p.sub(&ar.export(&result, 400), &expected)).to_f64();
-            assert!(error <= 64.0 * ar.epsilon() * scale, "{shape:?}: {error:e}");
+            assert!(error <= ar.rounding(64.0 * scale), "{shape:?}: {error:e}");
             assert!(error <= 1e-29 * scale, "{shape:?}: {error:e}");
         }
     }
@@ -587,7 +587,9 @@ fn the_weighted_norm_bounds_the_integral_of_the_row_maximum() {
     let moduli = vec![row0, row1];
     let count = 3;
     let weights = vec![1.0; 2 * count];
-    let (integrals, norm) = connection_bounds(&kernel, count, &weights, &moduli, 0.25, 0.25);
+    let powers = span_powers(0.25, order);
+    let (integrals, norm) =
+        connection_bounds(&kernel, count, &weights, &moduli, 0.25, &powers, 0.25);
     let (integral_of_maximum, growth) =
         growth_of_two_rows(|x| 310.0 * x / (1.0 - x * x), |x| 35.0 / (1.0 - x), 0.25);
     // Each entry integral bounds its own exact value.
@@ -848,7 +850,8 @@ fn letter_rounding_counts_the_whole_derivative_series() {
     let (derivative, error) = logarithm(ar, vec![r(2), r(0), r(-1)], 1000.0, 2).unwrap();
     assert!(ar.magnitude(&derivative[0]) == 0.0);
     assert!((ar.magnitude(&derivative[1]) - 1.0).abs() < 1e-30);
-    let expected = 4.0 * ar.epsilon() * (1000.0 / 2.0) * 1.0;
+    let error = error.value();
+    let expected = ar.rounding(4.0 * (1000.0 / 2.0) * 1.0);
     assert!(error >= expected, "{error:e} {expected:e}");
 }
 
@@ -980,4 +983,224 @@ fn every_higgs_jet_root_letter_part_of_shape_p_plus_q_m_is_recognised() {
         }
         assert_eq!((rooted, shaped), (with_roots, conjugate), "{kind:?}");
     }
+}
+
+/// `value` as a 64-bit multiprecision number, exactly.
+fn exact(value: f64) -> Float {
+    Float::with_val(64, value)
+}
+
+/// `value * 2^exponent`, exactly.
+fn exact_scaled(value: f64, exponent: i64) -> Float {
+    let p = Precision { bits: 64 };
+    exact(value) * p.powi(&p.i(2), exponent).re
+}
+
+#[test]
+fn rounding_estimates_never_vanish_below_the_binary64_range() {
+    // Fourth review of PR #34, finding 1: the rounding unit 2^(1 - bits) was
+    // zero from 1024 bits on (powi) and is below the binary64 range from
+    // 1076 bits on. Every estimate is now a magnitude times the unit by
+    // exponent arithmetic: equal to the exact product where that is normal,
+    // f64::MIN_POSITIVE where it is positive and smaller.
+    let magnitudes = [
+        0.0,
+        f64::from_bits(1),
+        1e-310,
+        f64::MIN_POSITIVE,
+        1e-300,
+        1e-150,
+        1.0 / 3.0,
+        1e150,
+        1e300,
+        f64::MAX,
+    ];
+    let mut cases = vec![(DoubleDouble.rounding_exponent(), DoubleDouble.rounding(1.0))];
+    for bits in [
+        53, 106, 107, 500, 1000, 1023, 1024, 1025, 1074, 1075, 1076, 1100, 2000, 5000, 100_000,
+    ] {
+        let ar = Precision { bits };
+        assert_eq!(ar.rounding_exponent(), 1 - i64::from(bits));
+        cases.push((ar.rounding_exponent(), ar.rounding(1.0)));
+        for magnitude in magnitudes {
+            // black_box: with constant arguments the compiler may fold the
+            // arithmetic exactly.
+            let rounding = ar.rounding(std::hint::black_box(magnitude));
+            let product = exact_scaled(magnitude, ar.rounding_exponent());
+            if magnitude == 0.0 {
+                assert_eq!(rounding, 0.0);
+            } else if product >= exact(f64::MIN_POSITIVE) {
+                assert!(exact(rounding) == product, "{bits} bits, {magnitude:e}");
+            } else {
+                assert_eq!(rounding, f64::MIN_POSITIVE, "{bits} bits, {magnitude:e}");
+            }
+        }
+    }
+    // The double-double unit is 2^-100.
+    assert_eq!(cases[0], (-100, power_of_two(-100)));
+    // NaN and infinity pass through for the callers to refuse.
+    assert!(scaled_up(f64::NAN, -2000).is_nan());
+    assert_eq!(scaled_up(f64::INFINITY, -2000), f64::INFINITY);
+}
+
+#[test]
+fn binary64_accounts_stay_upper_bounds_below_the_normal_range() {
+    // Fourth review of PR #34, finding 2: floors, conversions and quotients.
+    let ten = |digits: u32| {
+        let p = Precision { bits: 128 };
+        p.powi(&p.i(10), -i64::from(digits)).re
+    };
+    // The relative floor 10^-digits: unchanged up to 307 digits (powi,
+    // within a few rounding units of the exact power), then the normal
+    // floor, which exceeds it; never zero, also beyond i32::MAX digits.
+    for digits in [0, 1, 16, 300, 307, 308, 309, 324, 400, 1 << 31, u32::MAX] {
+        let floor = decimal_floor(std::hint::black_box(digits));
+        assert!(floor >= f64::MIN_POSITIVE, "{digits}");
+        if digits <= 307 {
+            assert_eq!(floor, 10.0_f64.powi(-(digits as i32)));
+            let ratio = (exact(floor) / ten(digits)).to_f64();
+            assert!((ratio - 1.0).abs() < 1e-14, "{digits}: {ratio}");
+        } else {
+            assert_eq!(floor, f64::MIN_POSITIVE, "{digits}");
+            if digits < 1000 {
+                assert!(exact(floor) >= ten(digits), "{digits}");
+            }
+        }
+    }
+    // The absolute floor scale * 10^-digits keeps what a large scale lifts
+    // into the binary64 range, within a few rounding units.
+    for scale in [1.0, 3.5, 1e100, 1e290, f64::MAX] {
+        for digits in [16, 300, 307, 308, 325, 600, 700, 1000, u32::MAX] {
+            let floor = scaled_decimal_floor(std::hint::black_box(scale), digits);
+            let product = exact(scale) * ten(digits.min(1000));
+            assert!(floor >= f64::MIN_POSITIVE, "{scale:e} {digits}");
+            if product >= exact(f64::MIN_POSITIVE) {
+                let ratio = (exact(floor) / product).to_f64();
+                assert!((ratio - 1.0).abs() < 1e-14, "{scale:e} {digits}: {ratio}");
+            } else {
+                assert_eq!(floor, f64::MIN_POSITIVE, "{scale:e} {digits}");
+            }
+        }
+    }
+    // Positive multiprecision accounts below the binary64 range.
+    let p = Precision { bits: 200 };
+    let power = |k: i64| p.powi(&p.i(10), k).re;
+    assert_eq!(account_f64(&power(-400)), f64::MIN_POSITIVE);
+    assert_eq!(account_f64(&power(-320)), f64::MIN_POSITIVE);
+    assert_eq!(account_f64(&power(-300)), 1e-300);
+    assert_eq!(account_f64(&p.real(0)), 0.0);
+    let negative = -power(-400);
+    assert!(account_f64(&negative) <= 0.0 && negative.is_negative());
+    // Products and quotients of positive accounts never vanish.
+    assert_eq!(
+        mul_up(std::hint::black_box(1e-200), 1e-200),
+        f64::MIN_POSITIVE
+    );
+    assert_eq!(mul_up(0.0, 1e-200), 0.0);
+    assert_eq!(mul_up(3.0, 0.5), 1.5);
+    assert_eq!(
+        div_up(std::hint::black_box(1e-35), 1e290),
+        f64::MIN_POSITIVE
+    );
+    assert_eq!(div_up(0.0, 1e290), 0.0);
+    assert_eq!(div_up(1.0, 4.0), 0.25);
+    assert!(mul_up(f64::NAN, 1.0).is_nan() && div_up(f64::NAN, 1.0).is_nan());
+    // Moduli: at least the binary64 floor for nonzero numbers, and a lower
+    // bound of the modulus for divisors.
+    let tiny = DoubleComplex {
+        re: DoubleFloat::from(1e-310),
+        im: DoubleFloat::from(0.0),
+    };
+    assert_eq!(DoubleDouble.magnitude(&tiny), f64::MIN_POSITIVE);
+    assert_eq!(DoubleDouble.magnitude_bound(&tiny), f64::MIN_POSITIVE);
+    assert_eq!(DoubleDouble.nearest_magnitude(&tiny), 1e-310);
+    assert!(magnitude_below(DoubleDouble, &tiny) < 1e-310);
+    let small = C::new(power(-400), p.real(0));
+    assert_eq!(p.magnitude(&small), f64::MIN_POSITIVE);
+    assert_eq!(p.nearest_magnitude(&small), 0.0);
+    assert_eq!(magnitude_below(p, &small), 0.0);
+    assert_eq!(
+        modulus(&Rational::from((1, 3)), &Rational::zero()),
+        1.0 / 3.0
+    );
+    let constant = Rational::from(1) / Rational::from(Integer::from(10).pow(400));
+    assert_eq!(modulus(&constant, &Rational::zero()), f64::MIN_POSITIVE);
+}
+
+#[test]
+fn wide_accounts_match_binary64_and_extend_its_exponent() {
+    // Inside the normal range every operation is the binary64 operation.
+    let values = [1.0 / 3.0, 7.25e-200, 3.0e150, 2.5e-30, 1.0e10, 6.02e23];
+    for &a in &values {
+        for &b in &values {
+            for &c in &values {
+                let wide = Wide::from(a).times(b).plus(Wide::from(c).over(b));
+                let plain = a * b + c / b;
+                if plain.is_normal() && (a * b).is_normal() && (c / b).is_normal() {
+                    assert_eq!(wide.value(), plain, "{a:e} {b:e} {c:e}");
+                    assert_eq!(wide.normal(), Some(plain));
+                }
+            }
+        }
+    }
+    // Beyond it the exponent is kept: 3 2^-2000 10^300 is normal although
+    // its first factor is not.
+    let wide = Wide::from(3.0).scaled(-2000).times(1e300);
+    assert!(wide.normal().is_some());
+    let expected = exact_scaled(3.0, -2000) * exact(1e300);
+    let ratio = (exact(wide.value()) / expected).to_f64();
+    assert!((ratio - 1.0).abs() < 1e-15, "{ratio}");
+    assert_eq!(Wide::from(3.0).scaled(-2000).normal(), None);
+    // Below the range the value is the binary64 floor, above it infinite.
+    assert_eq!(Wide::from(3.0).scaled(-2000).value(), f64::MIN_POSITIVE);
+    assert_eq!(Wide::from(3.0).scaled(2000).value(), f64::INFINITY);
+    // Sums keep the larger exponent; zero is neutral.
+    let sum = Wide::from(1.0)
+        .scaled(-2000)
+        .plus(Wide::from(1.0).scaled(-1990))
+        .plus(Wide::ZERO);
+    let expected = exact_scaled(1.0, -2000) + exact_scaled(1.0, -1990);
+    let back = sum.times(power_of_two(1000)).times(power_of_two(1000));
+    assert!(
+        exact(back.value()) == expected * exact(power_of_two(1000)) * exact(power_of_two(1000))
+    );
+    assert!(Wide::ZERO.plus(Wide::from(f64::NAN)).value().is_nan());
+}
+
+#[test]
+fn letter_values_below_the_double_double_range_escalate() {
+    // A letter value whose low part would be subnormal is not held to 106
+    // bits by double-double arithmetic: the run is repeated in MPFR.
+    let ar = DoubleDouble;
+    let value = |x: f64| DoubleComplex {
+        re: DoubleFloat::from(x),
+        im: DoubleFloat::from(0.0),
+    };
+    let result = logarithm(ar, vec![value(1e-300), value(1e-301)], 1e-300, 1);
+    assert!(
+        matches!(result, Err(Error::InsufficientPrecision { .. })),
+        "{result:?}"
+    );
+    // In multiprecision arithmetic above 1075 bits the estimate is positive.
+    let p = Precision { bits: 2000 };
+    let r = |n: i64| p.rational(&Rational::from(n), &Rational::zero());
+    let (_, error) = logarithm(p, vec![r(2), r(1), r(-1)], 1000.0, 2).unwrap();
+    let expected = Wide::from(1000.0 / 2.0)
+        .times(4.0)
+        .times(0.5)
+        .scaled(p.rounding_exponent());
+    assert!(error.value() > 0.0);
+    assert!(
+        exact(
+            error
+                .times(power_of_two(1000))
+                .times(power_of_two(1000))
+                .value()
+        ) >= exact(
+            expected
+                .times(power_of_two(1000))
+                .times(power_of_two(1000))
+                .value()
+        )
+    );
 }

@@ -34,11 +34,22 @@ pub(super) trait Arithmetic: Ring {
     fn over_integer(self, a: &Self::Number, n: usize) -> Self::Number;
     /// Principal square root with a negative real axis mapped to `+i sqrt|a|`.
     fn principal_sqrt(self, a: &Self::Number) -> Result<Self::Number>;
+    /// The modulus in binary64 for the error accounts: at least
+    /// `f64::MIN_POSITIVE` for a nonzero number, see [`normal_up`].
     fn magnitude(self, a: &Self::Number) -> f64;
+    /// The modulus rounded to the nearest binary64 number, which can be
+    /// subnormal or zero for a nonzero number: for divisors, see
+    /// [`magnitude_below`].
+    fn nearest_magnitude(self, a: &Self::Number) -> f64;
     /// An upper bound of the modulus within a few rounding units, cheaper
     /// than [`Arithmetic::magnitude`] where it is only a scale.
     fn magnitude_bound(self, a: &Self::Number) -> f64 {
         self.magnitude(a)
+    }
+    /// Smallest modulus that this arithmetic holds with its full relative
+    /// precision; multiprecision numbers have no such limit.
+    fn smallest_accurate(self) -> f64 {
+        0.0
     }
     /// Whether every coefficient of a series is real or imaginary.
     fn shape(self, _series: &[Self::Number]) -> Shape {
@@ -88,9 +99,306 @@ pub(super) trait Arithmetic: Ring {
         }
         sum
     }
-    /// Relative rounding unit of one operation.
-    fn epsilon(self) -> f64 {
-        2.0_f64.powi(1 - self.bits() as i32)
+    /// Binary exponent of the relative rounding unit of one operation.
+    fn rounding_exponent(self) -> i64 {
+        1 - i64::from(self.bits())
+    }
+    /// `magnitude` times the relative rounding unit of one operation, by
+    /// exponent arithmetic: the unit itself leaves the binary64 range above
+    /// 1075 bits, but the product never vanishes for a positive magnitude
+    /// (see [`scaled_up`]). Every rounding estimate of the kernel is formed
+    /// this way, never as a product with the unit.
+    fn rounding(self, magnitude: f64) -> f64 {
+        scaled_up(magnitude, self.rounding_exponent())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary64 error accounts
+// ---------------------------------------------------------------------------
+//
+// The error estimates of a transport are nonnegative binary64 numbers. A
+// product, quotient or conversion whose exact value is positive but below the
+// binary64 normal range is raised to `f64::MIN_POSITIVE` by the helpers
+// below: it is then never zero, and never smaller than its exact value, so a
+// later product with a large factor (a weight or a coefficient of 10^300)
+// cannot erase an error. Within the normal range the helpers return the
+// plain binary64 result, whose relative rounding the export widening covers.
+
+/// `2^k` exactly, also below the normal range, where `powi` returns zero
+/// (it divides one by `2^-k`, which overflows); zero below `2^-1074`.
+pub(super) fn power_of_two(k: i32) -> f64 {
+    match k {
+        1024.. => f64::INFINITY,
+        -1022..=1023 => f64::from_bits(((k + 1023) as u64) << 52),
+        -1074..=-1023 => f64::from_bits(1 << (k + 1074)),
+        _ => 0.0,
+    }
+}
+
+/// The smallest subnormal binary64 number, `2^-1074`: a product or quotient
+/// whose exact value lies below the normal range is rounded by at most half
+/// of it.
+pub(super) const SUBNORMAL_UNIT: f64 = f64::from_bits(1);
+
+/// Slack for a sum of `terms` products whose factors after the first are at
+/// most one (at most 8/3 in a geometric tail): each loses at most half a
+/// subnormal unit below the normal range, and later factors only shrink
+/// that. Three units per term and eight more cover such a sum with its tail;
+/// the slack vanishes in the rounding of every sum above `2^-1012`, so it
+/// changes no bound in the normal range. Zero for a series that is zero,
+/// whose sums are exact.
+#[inline(always)]
+pub(super) fn underflow_slack(terms: usize, nonzero: bool) -> f64 {
+    if nonzero {
+        (3 * terms + 8) as f64 * SUBNORMAL_UNIT
+    } else {
+        0.0
+    }
+}
+
+/// `value`, raised to `f64::MIN_POSITIVE` if it is positive and below the
+/// normal range.
+#[inline(always)]
+pub(super) fn normal_up(value: f64) -> f64 {
+    if value > 0.0 && value < f64::MIN_POSITIVE {
+        f64::MIN_POSITIVE
+    } else {
+        value
+    }
+}
+
+/// `a * b` of nonnegative accounts, raised to `f64::MIN_POSITIVE` if both
+/// factors are positive and the product is below the normal range. NaN and
+/// infinity pass through.
+#[inline(always)]
+pub(super) fn mul_up(a: f64, b: f64) -> f64 {
+    let product = a * b;
+    // Non-short-circuit `&`: a select, not branches, in the hot loops.
+    if (product < f64::MIN_POSITIVE) & (a > 0.0) & (b > 0.0) {
+        f64::MIN_POSITIVE
+    } else {
+        product
+    }
+}
+
+/// `a / b` of a nonnegative account by a positive finite scale, raised to
+/// `f64::MIN_POSITIVE` if `a` is positive and the quotient is below the
+/// normal range. NaN passes through.
+#[inline(always)]
+pub(super) fn div_up(a: f64, b: f64) -> f64 {
+    let quotient = a / b;
+    if (quotient < f64::MIN_POSITIVE) & (a > 0.0) {
+        f64::MIN_POSITIVE
+    } else {
+        quotient
+    }
+}
+
+/// `span^l` for `l < length` by repeated multiplication from one, each power
+/// raised to `f64::MIN_POSITIVE` below the binary64 range. One table per
+/// attempt serves every series, so no product chain runs per series.
+pub(super) fn span_powers(span: f64, length: usize) -> Vec<f64> {
+    let mut powers = Vec::with_capacity(length);
+    let mut power = 1.0;
+    for _ in 0..length {
+        powers.push(power);
+        power = mul_up(power, span);
+    }
+    powers
+}
+
+/// `magnitude * 2^exponent` for a nonnegative `magnitude` and `exponent <= 0`,
+/// by exponent arithmetic: each factor `2^k`, `-1022 <= k < 0`, is normal, and
+/// a product that stays in the normal range is exact. A positive result below
+/// the normal range is raised to `f64::MIN_POSITIVE`, an upper bound of the
+/// exact product. NaN and infinity pass through.
+pub(super) fn scaled_up(magnitude: f64, exponent: i64) -> f64 {
+    let positive = magnitude > 0.0;
+    let mut value = magnitude;
+    let mut exponent = exponent;
+    while exponent < 0 && value >= f64::MIN_POSITIVE && value.is_finite() {
+        let k = exponent.max(-1022);
+        value *= power_of_two(k as i32);
+        exponent -= k;
+    }
+    if positive && value < f64::MIN_POSITIVE {
+        f64::MIN_POSITIVE
+    } else {
+        value
+    }
+}
+
+/// `10^-digits`, at least `f64::MIN_POSITIVE`: `powi` up to 307 digits, where
+/// its result is normal, and the normal floor beyond (`-(digits as i32)`
+/// would also overflow above `i32::MAX`).
+pub(super) fn decimal_floor(digits: u32) -> f64 {
+    if digits <= 307 {
+        10.0_f64.powi(-(digits as i32))
+    } else {
+        f64::MIN_POSITIVE
+    }
+}
+
+/// `scale * 10^-digits` for `scale >= 1`, at least `f64::MIN_POSITIVE`: the
+/// product with [`decimal_floor`] up to 307 digits, and beyond by decimal
+/// factors of at most `10^-300`, so that a large scale keeps a floor that
+/// `10^-digits` alone cannot represent (`10^290 * 10^-325 = 10^-35`).
+pub(super) fn scaled_decimal_floor(scale: f64, digits: u32) -> f64 {
+    if digits <= 307 {
+        return mul_up(decimal_floor(digits), scale);
+    }
+    let mut value = scale;
+    let mut remaining = digits;
+    while remaining > 0 && value >= f64::MIN_POSITIVE && value.is_finite() {
+        let step = remaining.min(300);
+        value *= 10.0_f64.powi(-(step as i32));
+        remaining -= step;
+    }
+    normal_up(value).max(f64::MIN_POSITIVE)
+}
+
+/// A nonnegative account `mantissa * 2^exponent` whose exponent is not
+/// limited to the binary64 range. The rounding estimates of the letters are
+/// kept this way: a rounding unit far below `2^-1074` (above 1075 bits) is
+/// multiplied by a letter's cancellation, a constant and coefficients up to
+/// `10^308` before the result is an error of a coefficient. Each operation
+/// rounds the mantissas once and adds exponents exactly, so wherever the
+/// plain binary64 products stay in the normal range the result equals them
+/// bit for bit.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Wide {
+    /// Zero, NaN, infinity, or in `[1, 2)`.
+    mantissa: f64,
+    exponent: i64,
+}
+
+impl Wide {
+    pub(super) const ZERO: Self = Self {
+        mantissa: 0.0,
+        exponent: 0,
+    };
+
+    /// `value` with its binary exponent split off.
+    pub(super) fn from(value: f64) -> Self {
+        let (mantissa, exponent) = split(value);
+        Self { mantissa, exponent }
+    }
+
+    /// `self * factor`.
+    pub(super) fn times(self, factor: f64) -> Self {
+        let (mantissa, exponent) = split(factor);
+        let (mantissa, shift) = split(self.mantissa * mantissa);
+        Self {
+            mantissa,
+            exponent: self.exponent + exponent + shift,
+        }
+    }
+
+    /// `self / divisor` for a positive divisor.
+    pub(super) fn over(self, divisor: f64) -> Self {
+        let (mantissa, exponent) = split(divisor);
+        let (mantissa, shift) = split(self.mantissa / mantissa);
+        Self {
+            mantissa,
+            exponent: self.exponent - exponent + shift,
+        }
+    }
+
+    /// `self * 2^exponent`, exactly.
+    pub(super) fn scaled(self, exponent: i64) -> Self {
+        Self {
+            mantissa: self.mantissa,
+            exponent: self.exponent + exponent,
+        }
+    }
+
+    /// `self + other`; a term below `2^-1074` of the other is below the
+    /// rounding of the sum.
+    pub(super) fn plus(self, other: Self) -> Self {
+        let (large, small) = if !(other.mantissa.is_finite() && other.mantissa != 0.0)
+            || (self.mantissa.is_finite()
+                && self.mantissa != 0.0
+                && self.exponent >= other.exponent)
+        {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        if small.mantissa == 0.0 {
+            return large;
+        }
+        let shift = (small.exponent - large.exponent).max(-1075) as i32;
+        let (mantissa, carry) = split(large.mantissa + small.mantissa * power_of_two(shift));
+        Self {
+            mantissa,
+            exponent: large.exponent + carry,
+        }
+    }
+
+    /// The value in binary64: infinite above the binary64 range, and raised
+    /// to `f64::MIN_POSITIVE` below it when positive.
+    pub(super) fn value(self) -> f64 {
+        if !self.mantissa.is_finite() || self.mantissa == 0.0 {
+            return self.mantissa;
+        }
+        if self.exponent > 1023 {
+            return f64::INFINITY;
+        }
+        if self.exponent >= -1022 {
+            return self.mantissa * power_of_two(self.exponent as i32);
+        }
+        scaled_up(self.mantissa, self.exponent)
+    }
+
+    /// The value, if it lies in the binary64 normal range or is zero.
+    pub(super) fn normal(self) -> Option<f64> {
+        (self.mantissa == 0.0
+            || (self.mantissa.is_finite() && (-1022..=1023).contains(&self.exponent)))
+        .then(|| self.mantissa * power_of_two(self.exponent as i32))
+    }
+}
+
+/// `value = mantissa * 2^exponent` with the mantissa in `[1, 2)`; zero, NaN
+/// and infinity are returned with exponent zero.
+#[inline(always)]
+fn split(value: f64) -> (f64, i64) {
+    if value == 0.0 || !value.is_finite() {
+        return (value, 0);
+    }
+    let (value, offset) = if value.abs() < f64::MIN_POSITIVE {
+        (value * power_of_two(64), -64)
+    } else {
+        (value, 0)
+    };
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mantissa = f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52));
+    (mantissa, exponent + offset)
+}
+
+/// A lower bound of the modulus of `a` for a divisor of an error account:
+/// the nearest binary64 modulus, less one subnormal unit below the normal
+/// range, where the nearest value lies within half a unit of the exact one
+/// but may be far from it relatively. Zero when no positive bound is known.
+pub(super) fn magnitude_below<A: Arithmetic>(ar: A, a: &A::Number) -> f64 {
+    let nearest = ar.nearest_magnitude(a);
+    if nearest < f64::MIN_POSITIVE {
+        (nearest - f64::from_bits(1)).max(0.0)
+    } else {
+        nearest
+    }
+}
+
+/// A nonnegative multiprecision account in binary64, at least
+/// `f64::MIN_POSITIVE` when it is positive. NaN, infinity and negative values
+/// pass through for the caller to refuse.
+pub(super) fn account_f64(value: &Float) -> f64 {
+    let rounded = value.to_f64();
+    if rounded < f64::MIN_POSITIVE && !value.is_negative() && !value.is_zero() && rounded >= 0.0 {
+        f64::MIN_POSITIVE
+    } else {
+        rounded
     }
 }
 
@@ -180,6 +488,9 @@ impl Arithmetic for Precision {
         principal_sqrt(self, a)
     }
     fn magnitude(self, a: &C) -> f64 {
+        account_f64(&self.norm(a))
+    }
+    fn nearest_magnitude(self, a: &C) -> f64 {
         self.norm(a).to_f64()
     }
 }
@@ -356,10 +667,13 @@ impl Arithmetic for DoubleDouble {
         })
     }
     fn magnitude(self, a: &DoubleComplex) -> f64 {
+        normal_up(self.nearest_magnitude(a))
+    }
+    fn nearest_magnitude(self, a: &DoubleComplex) -> f64 {
         a.re.to_f64().hypot(a.im.to_f64())
     }
     fn magnitude_bound(self, a: &DoubleComplex) -> f64 {
-        a.re.to_f64().abs() + a.im.to_f64().abs()
+        normal_up(a.re.to_f64().abs() + a.im.to_f64().abs())
     }
     fn shape(self, series: &[DoubleComplex]) -> Shape {
         if series.iter().all(DoubleComplex::real_only) {
@@ -393,10 +707,15 @@ impl Arithmetic for DoubleDouble {
     ) -> DoubleComplex {
         double_row(entries, columns, offset, matrix, shapes, solution, k, first)
     }
-    fn epsilon(self) -> f64 {
+    fn rounding_exponent(self) -> i64 {
         // The dot products accumulate their low parts in binary64, which
         // costs a few of the 106 bits on long sums.
-        2.0_f64.powi(-100)
+        -100
+    }
+    fn smallest_accurate(self) -> f64 {
+        // Below 2^-969 the low part of a double-double number is subnormal,
+        // and its relative precision falls below 106 bits.
+        power_of_two(-969)
     }
 }
 
