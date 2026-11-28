@@ -202,3 +202,5 @@ partner paths, the checked interface on each record and a restart in MPFR
 arithmetic. Unit tests in `src/algebraic/kernel.rs` cover the series
 arithmetic, the double-double accumulation against MPFR and the exact segment
 tests.
+
+Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).

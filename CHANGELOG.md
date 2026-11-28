@@ -10,6 +10,8 @@
   `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
+- `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one
+  fixed integration and the canonical kernel on the supplied Higgs+jet boundary records. See `docs/gg-hg-transport-benchmark.md`.
 - Dispersive mode (`src/dispersive`, `examples/dispersive.rs`): values at fixed `D` from the discontinuity of one line's
   auxiliary-mass equation (exact e-block from a RustRed DE; mod-p structure and MPFR Frobenius families at zero and infinity; soft
   boundary from lower-loop samples with a full-rank and consistency gate; optional native four-loop prism-lane stage; matching at `S`

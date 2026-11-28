@@ -177,7 +177,8 @@ supports persistent transport caches across processes.
   in double-double or MPFR arithmetic. `RustFlow::transport_from` and
   `RustFlow::evaluate_single_pass` use it through shared references and return
   an error estimate from the differential defect of that pass. The checked
-  `evaluate_to` is unchanged.
+  `evaluate_to` is unchanged. The [Higgs+jet benchmark](docs/gg-hg-transport-benchmark.md)
+  records times and the agreement with the checked interface.
 - [`contour::PrescribedContour`](docs/prescribed-contours.md) constructs real-axis
   detours from explicit polynomial prescriptions, retaining exact root identities
   and certified isolation disks from Symbolica.

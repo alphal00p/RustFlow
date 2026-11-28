@@ -1,0 +1,115 @@
+{
+  "schema": "rustflow-performance-report-v1",
+  "date": "2026-11-27",
+  "scope": "Higgs+jet canonical master-integral transport from supplied boundaries: checked call, one fixed integration, canonical kernel. Not a matrix-element timing.",
+  "host": {
+    "cpu": "2 x AMD EPYC 9754 128-Core",
+    "load_average_during_runs": "200-300 on 384 hardware threads",
+    "pinning": "taskset, one hardware thread per process; sixteen for thread runs"
+  },
+  "toolchain": {
+    "rustc": "1.99.1",
+    "profile": "release",
+    "target_cpu_flag": null
+  },
+  "inputs": {
+    "fixture": "fixtures/gg-hg/full-systems.json",
+    "records": 16,
+    "source_verified_digits": 24,
+    "epsilon_orders": "0..4"
+  },
+  "seconds_per_transport_one_core": {
+    "planar": {
+      "checked_16_8_16": 1.5175,
+      "checked_20_20_32": 2.316,
+      "checked_16_20_64": 4.0623,
+      "single_16_8_16": 0.6423,
+      "single_16_20_64": 1.3507,
+      "kernel_16_8_double_double": 0.0026,
+      "kernel_16_20_mpfr": 0.0291,
+      "partner_checked_16_20_64": 18.489,
+      "partner_single_16_20_64": 7.565,
+      "partner_kernel_16_8": 0.0231,
+      "partner_kernel_16_20": 1.449
+    },
+    "nonplanar": {
+      "checked_16_8_16": 4.4465,
+      "checked_20_20_32": 6.0424,
+      "checked_16_20_64": 9.8187,
+      "single_16_8_16": 2.2204,
+      "single_16_20_64": 3.9023,
+      "kernel_16_8_double_double": 0.0041,
+      "kernel_16_20_mpfr": 0.0492,
+      "partner_checked_16_20_64": 68.263,
+      "partner_single_16_20_64": 26.983,
+      "partner_kernel_16_8": 0.041,
+      "partner_kernel_16_20": 2.585
+    }
+  },
+  "seconds_per_phase_space_point_one_core": {
+    "transports": 14,
+    "kernel_16_8": 0.0489,
+    "checked_20_40_64": 103.8,
+    "checked_16_8_16_estimated": 38.8,
+    "single_16_8_16_estimated": 18.5
+  },
+  "validation": {
+    "kernel_measurements": 480,
+    "kernel_failures": 0,
+    "with_checked_reference": 468,
+    "checked_references": 112,
+    "checked_reference_failures": 6,
+    "largest_difference_over_transport_estimate": 0.2297,
+    "largest_difference_over_both_estimates": 4.5e-06,
+    "largest_scaled_difference_to_partner_records": 1.68e-27,
+    "smallest_verified_digits_at_16_requested": 19,
+    "smallest_verified_digits_at_20_requested": 20
+  },
+  "binary64_destinations": {
+    "checked_16_8_16": "fails in both families: unresolved or ill-conditioned pole roots",
+    "checked_20_40_64_planar_seconds": [
+      11.66,
+      12.88
+    ],
+    "checked_20_40_64_nonplanar": "fails",
+    "kernel_seconds": [
+      0.004,
+      0.0048,
+      0.0075,
+      0.0102
+    ]
+  },
+  "threads_kernel_transports_per_second": {
+    "planar_recorded_destination": {
+      "1": 379.0,
+      "2": 487.0,
+      "4": 929.3,
+      "8": 1874.7,
+      "15": 2701.9
+    },
+    "nonplanar_recorded_destination": {
+      "1": 251.2,
+      "2": 464.5,
+      "4": 697.6,
+      "8": 1258.2,
+      "15": 1295.8
+    }
+  },
+  "peak_resident_mib": {
+    "loaded_systems": 57,
+    "kernel": 57,
+    "checked_planar_partner": 115,
+    "checked_nonplanar_partner": 169,
+    "timing_campaign_nonplanar_process": 365
+  },
+  "tests": {
+    "canonical_kernel": "8 passed",
+    "gg_hg_canonical_kernel_including_ignored": "2 passed",
+    "note": "see the commit message and docs/canonical-kernel.md"
+  },
+  "evidence": {
+    "file": "evidence.tar.gz",
+    "sha256": "ca57f8d705eb883ba6adc55389eb2a00c55d20cba62da9324e653b93008494e2"
+  },
+  "limits": "Shared busy host; single observations per setting with three repetitions; no statistical claim."
+}
