@@ -715,6 +715,53 @@ fn quadratic_zeros_of_large_coefficients_stay_in_range() {
 }
 
 #[test]
+fn near_real_complex_quadratic_zeros_come_from_the_exact_discriminant() {
+    // Third review of PR #34, finding 3: the discriminant of these real
+    // quadratics, recomputed at 256 bits from rounded coefficients, cancelled
+    // to zero and gave a double real zero on the segment.
+    let zeros_of = |letter: &str| {
+        CanonicalKernel::new(
+            &CanonicalAlgebraicSystem::new(
+                symbol("eps"),
+                &[symbol("x")],
+                &[atom(letter)],
+                &[vec![vec![Atom::one()]]],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .singularities(
+            &[Rational::zero()],
+            &[Rational::one()],
+            &RunContext::default(),
+        )
+        .unwrap()
+    };
+    let close = |radius: f64, expected: f64| (radius - expected).abs() <= 1e-12 * expected;
+    // Zeros 1/2 +- 10^-40 i.
+    let first = zeros_of("(2 x - 1)^2 + 4/10^80");
+    let radius = first.radius(&Rational::from((1, 2)));
+    assert!(close(radius, 1e-40), "{radius:e}");
+    for sign in [1.0, -1.0] {
+        assert!(
+            first
+                .points
+                .iter()
+                .any(|&(re, im)| (re - 0.5).abs() < 1e-15 && close(sign * im, 1e-40)),
+            "{:?}",
+            first.points
+        );
+    }
+    // Zeros (1 +- 10^-39 i) / 3.
+    let second = zeros_of("(3 x - 1)^2 + 1/10^78");
+    let radius = second.radius(&Rational::from((1, 3)));
+    assert!(close(radius, 1e-39 / 3.0), "{radius:e}");
+    let radius = second.radius(&Rational::from((1, 2)));
+    assert!(close(radius, 1.0 / 6.0), "{radius:e}");
+}
+
+#[test]
 fn cubic_surfaces_are_decided_exactly_on_tangent_and_near_real_lines() {
     // Review of PR #34, finding 3.
     let kernel_of = |letter: &str| {

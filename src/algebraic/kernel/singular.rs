@@ -264,17 +264,19 @@ fn to_complex(p: Precision, a: &[Gaussian]) -> Vec<C> {
     a.iter().map(|(re, im)| Ring::rational(p, re, im)).collect()
 }
 
-/// Zeros of `c0 + c1 z + c2 z^2` without cancellation: `q = -(c1 + s)/2` with
+/// Zeros of the real quadratic `c0 + c1 z + c2 z^2` with the exact
+/// discriminant `c1^2 - 4 c0 c2`, without cancellation: `q = -(c1 + s)/2` with
 /// the square root `s` of the discriminant on the side of `c1`, then `q / c2`
 /// and `c0 / q`. All in multiprecision, so no intermediate overflows binary64.
-fn quadratic_zeros(p: Precision, a: &[Gaussian]) -> Result<Vec<C>> {
+/// The discriminant is rounded once, from its exact value: recomputed from
+/// rounded coefficients it can cancel to zero or change its sign for complex
+/// zeros next to the real line, which would then appear real.
+fn quadratic_zeros(p: Precision, a: &[Gaussian], discriminant: &Rational) -> Result<Vec<C>> {
     let c = to_complex(p, a);
-    let four = p.i(4);
-    let discriminant = p.sub(&p.mul(&c[1], &c[1]), &p.mul(&four, &p.mul(&c[0], &c[2])));
-    let mut root = if discriminant == p.zero() {
+    let mut root = if discriminant.is_zero() {
         p.zero()
     } else {
-        principal_sqrt(p, &discriminant)?
+        principal_sqrt(p, &Ring::rational(p, discriminant, &Rational::zero()))?
     };
     // Re(conj(c1) s) >= 0 keeps |c1 + s| >= |c1 - s|.
     let alignment = c[1].re.clone() * root.re.clone() + c[1].im.clone() * root.im.clone();
@@ -472,7 +474,7 @@ impl CanonicalKernel {
                             return Err(on_path());
                         }
                     }
-                    for zero in quadratic_zeros(p, &line)? {
+                    for zero in quadratic_zeros(p, &line, &discriminant)? {
                         zeros.push(zero)?;
                     }
                 }

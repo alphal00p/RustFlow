@@ -2592,3 +2592,63 @@ fn steps_below_the_binary64_normal_range_are_errors_not_panics() -> Result<()> {
     assert!(result.diagnostics.unwrap().steps > 3000);
     Ok(())
 }
+
+#[test]
+fn complex_zeros_within_the_quadratic_rounding_of_the_segment_do_not_obstruct_it() -> Result<()> {
+    // Finding 3: the complex zeros of (2x - 1)^2 + 4 10^-80 (1/2 +- 10^-40 i)
+    // and of (3x - 1)^2 + 10^-78 ((1 +- 10^-39 i)/3) were computed from a
+    // discriminant rounded at 256 bits, which cancelled to a double real
+    // zero on the segment.
+    let p = Precision::decimal(120)?;
+    let ten = |k: i64| p.powi(&p.i(10), k);
+    for (letter, destination, value) in [
+        (
+            "(2*x - 1)^2 + 4/10^80",
+            "3/4",
+            Box::new(|x: &ComplexFloat| {
+                let u = p.sub(&p.mul(&p.i(2), x), &p.i(1));
+                p.add(&p.mul(&u, &u), &p.mul(&p.i(4), &ten(-80)))
+            }) as Box<dyn Fn(&ComplexFloat) -> ComplexFloat>,
+        ),
+        (
+            "(3*x - 1)^2 + 1/10^78",
+            "1",
+            Box::new(|x: &ComplexFloat| {
+                let u = p.sub(&p.mul(&p.i(3), x), &p.i(1));
+                p.add(&p.mul(&u, &u), &ten(-78))
+            }),
+        ),
+    ] {
+        let flow = plain_flow(&[letter], &[vec![vec!["1"]]], &[])?;
+        let result = flow.transport_from(
+            &plain_seed(&flow, 30)?,
+            &point(&[("x", destination)]),
+            None,
+            EpsilonRange::new(0, 1)?,
+            &FlowOptions {
+                max_steps: 5000,
+                ..options(16, 4)
+            },
+            &RunContext::default(),
+        )?;
+        // The letter is positive on the segment: Y_1 = log(L(x1) / L(0)).
+        let x1 = match destination {
+            "1" => p.i(1),
+            _ => p.scale(&p.i(3), 1, 4),
+        };
+        let expected = p.log(&p.div(&value(&x1), &value(&p.i(0))));
+        assert!(
+            within(
+                p,
+                &result.boundary.coefficients[1][0],
+                &expected,
+                &result.boundary.accuracy.comparison_errors()[1][0]
+            ),
+            "{letter}: {} vs {expected}",
+            result.boundary.coefficients[1][0]
+        );
+        // The path passes within 10^-39 of the zeros, in many short charts.
+        assert!(result.diagnostics.unwrap().steps > 200, "{letter}");
+    }
+    Ok(())
+}
