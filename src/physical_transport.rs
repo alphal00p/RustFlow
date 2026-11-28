@@ -101,13 +101,22 @@ pub struct KernelTransport {
     pub boundary: CachedBoundary,
     /// The boundary point the transport started from.
     pub starting_point: CachedPoint,
-    /// Error estimates without the inherited boundary uncertainty; empty for
-    /// an exact-coordinate hit. Two transports of the same boundary values
-    /// should differ by no more than the sum of these estimates. They leave
-    /// out the final rounding of the exported coefficients to the working
-    /// precision (half a unit in the last place), which the complete errors
-    /// of `boundary` include; it matters only where the connection vanishes
-    /// identically and the transport errors are exactly zero.
+    /// Error estimates of the transport alone, per coefficient; empty for an
+    /// exact-coordinate hit. Two transports of the same boundary values
+    /// should differ by no more than the sum of these estimates.
+    ///
+    /// They are the errors of `boundary` without the inherited boundary
+    /// uncertainty: the same two bounds, the weighted Dyson bound and the
+    /// componentwise one, of which the smaller is reported, propagated from
+    /// zero instead of from the source's errors (plus, unless those are
+    /// kernel estimates, the floor `10^-verified_digits` of the source).
+    /// They therefore never exceed the errors of `boundary` and differ from
+    /// them only by the propagated inherited error. Both include the rounding
+    /// of the final polynomial evaluation, four rounding units of the
+    /// arithmetic times the summed moduli of the terms, which exceeds the
+    /// rounding of the exported coefficients (at most half a unit at 107 bits
+    /// or more), so neither adds a separate term for that; both are widened
+    /// by four binary64 rounding units.
     pub transport_errors: Vec<Vec<Float>>,
     /// Steps, orders, precision and the composition of the error estimate;
     /// `None` for an exact-coordinate hit.
