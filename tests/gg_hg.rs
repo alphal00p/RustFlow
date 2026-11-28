@@ -61,7 +61,7 @@ fn canonical_kernel_matches_original_endpoints_and_an_independent_record() -> Re
 fn canonical_kernel_matches_all_original_endpoints_and_partner_records() -> Result<()> {
     let fixture = gg_hg::fixture();
     for index in 0..16 {
-        let kernel = gg_hg::kernel_case(&fixture, index, None, 16, 8)?;
+        let kernel = gg_hg::kernel_case(&fixture, index, None, 16, 8)?.boundary;
         // The checked interface from the same boundary: both carry their own
         // estimates, and the kernel must also agree with it directly.
         let checked = gg_hg::evaluate_case(&fixture, index, 40, 64)?;
@@ -85,9 +85,13 @@ fn canonical_kernel_matches_all_original_endpoints_and_partner_records() -> Resu
     // the kernel repeats the transport in double-double arithmetic with a
     // relaxed budget instead of restarting in MPFR.
     let relaxed = gg_hg::kernel_case(&fixture, 9, Some(13), 18, 9)?;
-    assert_eq!(relaxed.accuracy.working_bits(), 107);
+    assert_eq!(relaxed.boundary.accuracy.working_bits(), 107);
+    let diagnostics = relaxed.diagnostics.as_ref().unwrap();
+    assert!(diagnostics.budget_relaxations >= 1, "{diagnostics:?}");
+    assert!(diagnostics.budget_digits < 18 + 9, "{diagnostics:?}");
+    assert_eq!(diagnostics.precision_escalations, 0, "{diagnostics:?}");
     // One more guard digit selects MPFR arithmetic from the start.
     let multiprecision = gg_hg::kernel_case(&fixture, 9, Some(13), 18, 10)?;
-    assert!(multiprecision.accuracy.working_bits() > 107);
+    assert!(multiprecision.boundary.accuracy.working_bits() > 107);
     Ok(())
 }

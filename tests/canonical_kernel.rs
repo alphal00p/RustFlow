@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use symbolica::domains::float::RealLike;
 use symbolica::prelude::*;
-use symbolica_amflow::algebraic::{CanonicalAlgebraicSystem, SquareRoot};
+use symbolica_amflow::algebraic::{CanonicalAlgebraicSystem, KernelRequest, SquareRoot};
 use symbolica_amflow::transport_cache::*;
 use symbolica_amflow::{
     ComplexFloat, Error, FlowOptions, Precision, Prescription, Result, RunContext, RustFlow,
@@ -1240,14 +1240,528 @@ fn hopeless_inherited_errors_fail_without_multiprecision_after_a_relaxed_run() -
         let diagnostics = escalated?.diagnostics.unwrap();
         assert!(diagnostics.working_bits > 106, "{diagnostics:?}");
     }
-    // The relaxed double-double runs cost a fraction of one MPFR run.
+    // The relaxed double-double runs cost a fraction of one MPFR run; the
+    // times are printed, not compared, since wall-clock comparisons on a
+    // shared host can fail spuriously. The message above shows that no
+    // multiprecision run was made.
     println!("hopeless request {hopeless_seconds:.4} s, MPFR transport {mpfr_seconds:.4} s");
-    assert!(
-        hopeless_seconds < mpfr_seconds,
-        "hopeless request {hopeless_seconds:.3} s, MPFR transport {mpfr_seconds:.3} s"
-    );
     // A boundary that supports the request still succeeds on the relaxed run.
     let (relaxed, _) = run(&precise, 16, 8);
     assert!(relaxed?.diagnostics.unwrap().budget_relaxations >= 1);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Review follow-up (PR #34)
+// ---------------------------------------------------------------------------
+
+/// A flow without roots on one variable `x`.
+fn plain_flow(
+    letters: &[&str],
+    matrices: &[Vec<Vec<&str>>],
+    conditions: &[&str],
+) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    let matrices = matrices
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|row| row.iter().map(|value| atom(value)).collect())
+                .collect()
+        })
+        .collect::<Vec<Vec<Vec<Atom>>>>();
+    let dimension = matrices[0].len();
+    RustFlow::with_canonical_conditions(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &letters.iter().map(|l| atom(l)).collect::<Vec<_>>(),
+            &matrices,
+            vec![],
+        )?,
+        &(0..dimension)
+            .map(|i| atom(&format!("J{i}")))
+            .collect::<Vec<_>>(),
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real x on the segment",
+        &conditions.iter().map(|c| atom(c)).collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn reported_errors_cover_the_growth_of_rows_peaking_in_different_parts() -> Result<()> {
+    // Review finding 1: dY = eps (M1 dlog(1 - x) + M2 dlog(1 - x^2)) Y on
+    // [0, 1/4] with (M1)_21 = -35 and (M2)_12 = -155. Both entries integrate
+    // to about 10, but row 0 peaks at the end and row 1 at the start, so an
+    // error grows by 76.14 at the second epsilon order (by quadrature
+    // below), more than the 61.76 of a Dyson bound from the larger integral.
+    let flow = plain_flow(
+        &["1 - x", "1 - x^2"],
+        &[
+            vec![vec!["0", "0"], vec!["-35", "0"]],
+            vec![vec!["0", "-155"], vec!["0", "0"]],
+        ],
+        &[],
+    )?;
+    let kernel = flow.system().kernel()?;
+    let p = Precision::decimal(40)?;
+    let steps = 200_000;
+    let h = 0.25 / steps as f64;
+    let (mut ia, mut ib, mut iiab, mut iiba) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for k in 0..steps {
+        let x = (k as f64 + 0.5) * h;
+        let (a, b) = (310.0 * x / (1.0 - x * x), 35.0 / (1.0 - x));
+        iiab += a * (ib + b * h / 2.0) * h;
+        iiba += b * (ia + a * h / 2.0) * h;
+        ia += a * h;
+        ib += b * h;
+    }
+    let growth = (1.0 + ia + iiab).max(1.0 + ib + iiba);
+    assert!((growth - 76.14).abs() < 0.01, "{growth}");
+    // Unit boundary values with complete errors delta on every coefficient.
+    let delta = 1e-14;
+    let values = vec![vec![p.i(1), p.i(1)], vec![p.zero(); 2], vec![p.zero(); 2]];
+    let errors = vec![vec![Float::with_val(p.bits, delta); 2]; 3];
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1/4")]);
+    let options = options(10, 6);
+    let solution = kernel.transport(
+        &KernelRequest::new(&source, &destination, None, &values, &errors, 20)
+            .with_complete_errors(true),
+        &options,
+        &RunContext::default(),
+    )?;
+    let diagnostics = &solution.diagnostics;
+    assert!(diagnostics.amplification >= growth, "{diagnostics:?}");
+    // The same boundary shifted by +delta everywhere: by linearity the
+    // difference is the propagated perturbation, with all signs aligned.
+    let step = ComplexFloat::new(Float::with_val(p.bits, delta), p.real(0));
+    let shifted = values
+        .iter()
+        .map(|row| row.iter().map(|v| p.add(v, &step)).collect())
+        .collect::<Vec<Vec<ComplexFloat>>>();
+    let zero_errors = vec![vec![p.tolerance(60); 2]; 3];
+    let other = kernel.transport(
+        &KernelRequest::new(&source, &destination, None, &shifted, &zero_errors, 20)
+            .with_complete_errors(true),
+        &options,
+        &RunContext::default(),
+    )?;
+    let difference = p
+        .norm(&p.sub(&other.coefficients[2][0], &solution.coefficients[2][0]))
+        .to_f64();
+    assert!(
+        (difference / delta - growth).abs() < 0.05 * growth,
+        "{difference:e}"
+    );
+    for (order, row) in solution.errors.iter().enumerate() {
+        for (component, error) in row.iter().enumerate() {
+            let difference = p
+                .norm(&p.sub(
+                    &other.coefficients[order][component],
+                    &solution.coefficients[order][component],
+                ))
+                .to_f64();
+            assert!(
+                difference <= error.to_f64(),
+                "({order}, {component}): {difference:e} > {:e}",
+                error.to_f64()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn destinations_next_to_a_singular_point_beyond_the_end_are_reached() -> Result<()> {
+    // Review finding 2: the letter x - c with c = 1 + 2^-60 vanishes beyond
+    // the destination x = 1, closer to it than binary64 resolves near 1.
+    let flow = plain_flow(&["x - 1 - 1/1152921504606846976"], &[vec![vec!["1"]]], &[])?;
+    let p = Precision::decimal(60)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &FlowOptions {
+            max_steps: 2000,
+            ..options(16, 4)
+        },
+        &RunContext::default(),
+    )?;
+    // Y_1 = log((x - c)/(0 - c)) = log(2^-60 / (1 + 2^-60)).
+    let c = p.add(&p.i(1), &p.powi(&p.i(2), -60));
+    let expected = p.log(&p.div(&p.sub(&c, &p.i(1)), &c));
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &expected,
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    assert!(result.diagnostics.unwrap().steps > 100);
+    Ok(())
+}
+
+#[test]
+fn segments_tangent_to_a_cubic_surface_are_transported() -> Result<()> {
+    // Review finding 3: y - x^3 restricted to the tangent line y = 12 x - 16
+    // between x = -1 and x = 0 is -(l - 3)^2 (l + 3), with a double zero
+    // outside the segment.
+    let flow = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x"), symbol("y")],
+            &[atom("y - x^3")],
+            &[vec![vec![Atom::one()]]],
+            vec![],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real x, y",
+    )?;
+    let p = Precision::decimal(60)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "-1"), ("y", "-28")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "0"), ("y", "-16")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    let expected = p.log(&p.div(&p.i(16), &p.i(27)));
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &expected,
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    Ok(())
+}
+
+#[test]
+fn malformed_boundaries_and_errors_are_rejected_before_any_transport() -> Result<()> {
+    // Review finding 4: the fields of a cached boundary are public, and the
+    // kernel must not accept NaN or negative errors.
+    let flow = logarithm_flow()?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let range = EpsilonRange::new(0, 3)?;
+    let good = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 40)?;
+    let transport = |source: &CachedBoundary| {
+        flow.transport_from(
+            source,
+            &point(&[("s", "2")]),
+            Some(&sheets),
+            range,
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    assert!(transport(&good).is_ok());
+    // Fewer coefficients than the range declares.
+    let mut short = good.clone();
+    short.coefficients.truncate(2);
+    assert!(matches!(transport(&short), Err(Error::InvalidInput(_))));
+    // A coefficient row of the wrong dimension.
+    let mut wide = good.clone();
+    let extra = wide.coefficients[1][0].clone();
+    wide.coefficients[1].push(extra);
+    assert!(matches!(transport(&wide), Err(Error::InvalidInput(_))));
+    // A NaN coefficient.
+    let p = Precision::decimal(80)?;
+    let mut nan = good.clone();
+    nan.coefficients[1][0] = ComplexFloat::new(Float::with_val(p.bits, f64::NAN), p.real(0));
+    assert!(matches!(transport(&nan), Err(Error::InvalidInput(_))));
+    // An exact-coordinate hit validates the boundary as well.
+    let hit = flow.transport_from(
+        &short,
+        &point(&[("s", "1")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(hit, Err(Error::InvalidInput(_))));
+    // The kernel itself: negative and NaN errors, NaN coefficients.
+    let kernel = flow.system().kernel()?;
+    let values = vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]];
+    let source = point(&[("s", "1")]);
+    let destination = point(&[("s", "2")]);
+    let request = |values: &[Vec<ComplexFloat>], errors: &[Vec<Float>]| {
+        kernel.transport(
+            &KernelRequest::new(&source, &destination, Some(&sheets), values, errors, 40)
+                .with_complete_errors(true),
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    let mut errors = vec![vec![p.real(0)]; 4];
+    assert!(request(&values, &errors).is_ok());
+    errors[2][0] = Float::with_val(p.bits, -1e-30);
+    assert!(matches!(
+        request(&values, &errors),
+        Err(Error::InvalidInput(_))
+    ));
+    errors[2][0] = Float::with_val(p.bits, f64::NAN);
+    assert!(matches!(
+        request(&values, &errors),
+        Err(Error::InvalidInput(_))
+    ));
+    let mut bad = values.clone();
+    bad[3][0] = ComplexFloat::new(p.real(0), Float::with_val(p.bits, f64::NAN));
+    assert!(matches!(
+        request(&bad, &vec![vec![p.real(0)]; 4]),
+        Err(Error::InvalidInput(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn caller_conditions_are_tested_along_the_whole_segment() -> Result<()> {
+    // Review finding 8: x - 1/2 is a condition of the identity only, not a
+    // letter, so the kernel itself does not know it.
+    let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &["x - 1/2"])?;
+    let p = Precision::decimal(60)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let to = |x: &str| {
+        flow.transport_from(
+            &source,
+            &point(&[("x", x)]),
+            None,
+            EpsilonRange::new(0, 1)?,
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    assert!(to("1/4").is_ok());
+    // Both ends satisfy the condition, the segment crosses x = 1/2.
+    assert!(matches!(to("1"), Err(Error::Unsupported(_))));
+    // A destination on the condition's surface.
+    assert!(to("1/2").is_err());
+    Ok(())
+}
+
+#[test]
+fn single_pass_evaluation_skips_sources_off_the_real_line() -> Result<()> {
+    // Review finding 8: a bank may hold sources that the real straight
+    // kernel cannot start from; they are skipped, not fatal.
+    let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &[])?;
+    let p = Precision::decimal(60)?;
+    let seed = |coordinates: CachedPoint| -> Result<CachedBoundary> {
+        Ok(CachedBoundary {
+            identity: flow.identity().clone(),
+            point: coordinates,
+            kind: PointKind::Physical,
+            range: EpsilonRange::new(0, 1)?,
+            coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+            accuracy: BoundaryAccuracy::supplied(
+                30,
+                p.bits,
+                vec![vec![p.real(0)]; 2],
+                "exact normalization",
+            )?,
+        })
+    };
+    let mut bank = RustFlowCache::default();
+    // A complex source next to the destination, a real one farther away.
+    bank.insert(seed(CachedPoint::Exact(point(&[("x", "1 + 1/100 𝑖")])))?)?;
+    bank.insert(seed(CachedPoint::Exact(point(&[("x", "0")])))?)?;
+    let result = flow.evaluate_single_pass(
+        &bank,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &options(16, 4),
+        &RunContext::default(),
+        &policy(),
+    )?;
+    assert_eq!(result.boundary_attempts.len(), 1);
+    assert_eq!(
+        result.starting_point.restart_coordinates()?,
+        point(&[("x", "0")])
+    );
+    // Y_1 = log(2).
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &p.log(&p.i(2)),
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    Ok(())
+}
+
+#[test]
+fn kernel_evidence_survives_the_binary_cache_and_old_json_reads_as_supplied() -> Result<()> {
+    // Review finding 9: version 9 of the binary bank keeps the evidence kind,
+    // the hop count and the origin; evidence serialized before the field
+    // existed reads as supplied and keeps the uniform floor.
+    let flow = logarithm_flow()?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let range = EpsilonRange::new(0, 3)?;
+    let source = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 40)?;
+    let origin = source.accuracy.provenance().to_owned();
+    let first = flow.transport_from(
+        &source,
+        &point(&[("s", "2")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    let mut bank = RustFlowCache::default();
+    bank.insert(first.boundary.clone())?;
+    let directory = std::env::temp_dir().join(format!(
+        "canonical-kernel-evidence-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    bank.save(&directory)?;
+    let loaded = RustFlowCache::load(&directory);
+    std::fs::remove_dir_all(&directory).unwrap();
+    let loaded = loaded?;
+    assert_eq!(loaded.len(), 1);
+    let stored = &loaded.entries()[0];
+    assert_eq!(stored.accuracy.evidence(), EvidenceKind::KernelEstimate);
+    assert_eq!(stored.accuracy.kernel_hops(), 1);
+    assert_eq!(
+        stored.accuracy.provenance(),
+        first.boundary.accuracy.provenance()
+    );
+    // The next hop continues the chain from the stored origin.
+    let second = flow.transport_from(
+        stored,
+        &point(&[("s", "3")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    assert_eq!(second.boundary.accuracy.kernel_hops(), 2);
+    assert!(
+        second
+            .boundary
+            .accuracy
+            .provenance()
+            .ends_with(&format!("origin: {origin}"))
+    );
+    // The kernel's errors are complete: no floor on the next hop.
+    let inherited = second.diagnostics.as_ref().unwrap().inherited_error;
+    assert!(
+        inherited < 10f64.powi(-(stored.accuracy.verified_digits() as i32)),
+        "{inherited:e}"
+    );
+    // JSON written before the evidence field existed.
+    let mut json = serde_json::to_value(&first.boundary.accuracy).unwrap();
+    assert_eq!(json["evidence"]["KernelEstimate"]["hops"], 1);
+    json.as_object_mut().unwrap().remove("evidence");
+    let old: BoundaryAccuracy = serde_json::from_value(json).unwrap();
+    assert_eq!(old.evidence(), EvidenceKind::Supplied);
+    assert_eq!(old.kernel_hops(), 0);
+    let mut supplied = first.boundary.clone();
+    supplied.accuracy = old;
+    let floored = flow.transport_from(
+        &supplied,
+        &point(&[("s", "3")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    let inherited = floored.diagnostics.as_ref().unwrap().inherited_error;
+    assert!(
+        inherited >= 10f64.powi(-(supplied.accuracy.verified_digits() as i32)),
+        "{inherited:e}"
+    );
+    assert_eq!(floored.boundary.accuracy.kernel_hops(), 1);
+    Ok(())
+}
+
+#[test]
+fn complex_zeros_next_to_the_segment_do_not_obstruct_it() -> Result<()> {
+    // Review finding 3: the irreducible cubic
+    // 10^61 ((2x - 1)^2 + 4 10^-60)(x + 5) + 1 has its complex zeros at
+    // 1/2 +- 1.002e-30 i. No real zero lies on the segment from 0 to 1, which
+    // Sturm's theorem decides exactly; an imaginary-part tolerance of 10^-28
+    // refused the path.
+    let letter = "4*10^61 x^3 + 16*10^61 x^2 + (40 - 19*10^61) x + 5*10^61 + 201";
+    let flow = plain_flow(&[letter], &[vec![vec!["1"]]], &[])?;
+    let p = Precision::decimal(80)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &FlowOptions {
+            max_steps: 5000,
+            ..options(16, 4)
+        },
+        &RunContext::default(),
+    )?;
+    // Y_1 = log(P(1) / P(0)) with P(1) = 6 10^61 + 241, P(0) = 5 10^61 + 201.
+    let ten = p.powi(&p.i(10), 61);
+    let expected = p.log(&p.div(
+        &p.add(&p.mul(&p.i(6), &ten), &p.i(241)),
+        &p.add(&p.mul(&p.i(5), &ten), &p.i(201)),
+    ));
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &expected,
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    // The path passes within 10^-30 of the zeros, in many short charts.
+    assert!(result.diagnostics.unwrap().steps > 200);
     Ok(())
 }

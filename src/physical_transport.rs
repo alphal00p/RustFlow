@@ -675,9 +675,7 @@ impl RustFlow<CanonicalAlgebraicSystem> {
             RouteMode::Straight,
         )
     }
-}
 
-impl RustFlow<CanonicalAlgebraicSystem> {
     fn kernel_target(
         &self,
         destination: &BTreeMap<Symbol, Atom>,
@@ -746,12 +744,16 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 "boundary belongs to a different system or basis identity".into(),
             ));
         }
-        // A boundary is validated when it enters a bank or is constructed by
-        // CachedBoundary::validate; that exact point check is not repeated
-        // per transport. The kernel itself rejects a start or destination on
-        // any singular surface of the connection, and the returned boundary
-        // is validated in full below.
+        // The fields of a boundary are public, so its dimensions, precision
+        // and claimed accuracy are checked here, before any coefficient is
+        // read. The exact domain test of its point runs when it enters a bank
+        // or is checked with CachedBoundary::validate and is not repeated per
+        // transport: for an identity with the system's own conditions the
+        // kernel rejects a start or destination on any singular surface of
+        // the connection, and caller conditions are tested along the path
+        // below. The returned boundary is validated in full.
         source.point.validate()?;
+        source.validate_evidence()?;
         let count = range.count()?;
         if !source.range.covers(range) {
             return Err(Error::InvalidInput(
@@ -768,6 +770,9 @@ impl RustFlow<CanonicalAlgebraicSystem> {
         if source.point.root_germ() == target.root_germ()
             && source.point.same_coordinates(&target)?
         {
+            if !self.identity.conditions_are_system_domain() {
+                self.identity.validate_point(&target)?;
+            }
             let mut boundary = source.clone();
             boundary.range = range;
             boundary.coefficients.truncate(count);
@@ -782,6 +787,24 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 diagnostics: None,
                 boundary_attempts: Vec::new(),
             });
+        }
+        if !self.identity.conditions_are_system_domain() {
+            // Conditions supplied in addition to the system's own are not
+            // known to the kernel: test them, with both end points, along
+            // the whole straight path.
+            let p = Precision::decimal(options.digits + options.guard_digits)?;
+            let _stage = stage(Stage::PathAdmission);
+            if !self.identity.conditions_admit_straight_path_with_context(
+                &source.point,
+                &target,
+                p,
+                options.digits,
+                context,
+            )? {
+                return Err(Error::Unsupported(
+                    "straight path leaves the domain of the identity's nonzero conditions".into(),
+                ));
+            }
         }
         let kernel = self.system.kernel()?;
         let start = source.point.restart_coordinates()?;
@@ -883,7 +906,8 @@ impl RustFlow<CanonicalAlgebraicSystem> {
         let mut excluded = std::collections::BTreeSet::new();
         let mut attempts = Vec::new();
         let mut last_accuracy = None;
-        for _ in 0..options.max_boundary_attempts {
+        // Skipped sources are not attempts and do not use up the budget.
+        while attempts.len() < options.max_boundary_attempts {
             context.cancellation.check()?;
             let selection = stage(Stage::SourceSelection);
             let selected = cache.best_excluding_with_germ_policy(
@@ -905,6 +929,11 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 });
             };
             excluded.insert(index);
+            // The kernel starts from real coordinates only; a source with
+            // complex coordinates is skipped, not attempted.
+            if !kernel_can_start_from(&matched.boundary.point)? {
+                continue;
+            }
             let mut diagnostic = BoundaryAttempt {
                 starting_point: matched.boundary.point.clone(),
                 cost: matched.cost,
@@ -938,6 +967,18 @@ impl RustFlow<CanonicalAlgebraicSystem> {
             last_accuracy.unwrap_or_default()
         )))
     }
+}
+
+/// Whether every restart coordinate of `point` is a real rational number, as
+/// the canonical kernel requires of its straight segments. Numerical points
+/// qualify through the exact values of their rounded real coordinates.
+fn kernel_can_start_from(point: &CachedPoint) -> Result<bool> {
+    Ok(point.restart_coordinates()?.values().all(|value| {
+        let value = value.together().cancel();
+        matches!(value.as_view(), AtomView::Num(n)
+            if matches!(n.get_coeff_view().to_owned(),
+                symbolica::coefficient::Coefficient::Complex(c) if c.im.is_zero()))
+    }))
 }
 
 #[derive(Clone, Copy)]

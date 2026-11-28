@@ -234,7 +234,7 @@ pub fn kernel_case(
     partner: Option<usize>,
     digits: u32,
     guard: u32,
-) -> Result<CachedBoundary> {
+) -> Result<symbolica_amflow::physical_transport::KernelTransport> {
     let case = &fixture["cases"][index];
     let f = fixture["systems"]
         .as_array()
@@ -375,7 +375,7 @@ pub fn kernel_case(
         diagnostics.working_bits,
         result.boundary.accuracy.verified_digits(),
     );
-    Ok(result.boundary)
+    Ok(result)
 }
 
 fn scalar(p: Precision, z: &Value) -> Result<ComplexFloat> {
