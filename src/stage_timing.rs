@@ -47,8 +47,9 @@ pub enum Stage {
 }
 
 impl Stage {
-    /// Every stage, in reporting order.
-    pub const ALL: [Self; 12] = [
+    /// Every stage, in reporting order. A slice, so that adding a stage does
+    /// not change the type of this constant.
+    pub const ALL: &'static [Self] = &[
         Self::SourceSelection,
         Self::PathAdmission,
         Self::Pullback,
