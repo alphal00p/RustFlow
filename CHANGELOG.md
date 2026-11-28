@@ -9,13 +9,21 @@
   weighted and componentwise propagation of local and inherited errors; shared-reference calls for concurrent use. The checked
   `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
 - Canonical kernel robustness: root-free radicands and letter parts are restricted exactly to the segment and Taylor-shifted
-  exactly to each chart center before rounding (no cancellation of `b - s - t` near collinear or soft points); each chart is
+  exactly to each chart center before rounding (no cancellation of `b - s - t` near collinear or soft points); letter parts
+  `P + Q m` whose terms cancel are evaluated from exact restrictions of `P`, `Q` and the norm `P^2 - Q^2 m^2`; each chart is
   expanded in its own step, so no error account overflows near a singular surface, and non-finite accounts are `Error::Numerical`;
   a double-double run whose rounding exceeds the local budget is repeated with a relaxed budget while the requested digits stay
-  reachable, before MPFR; boundaries returned by the kernel are inherited without the uniform `10^-verified_digits` floor
-  (`KernelRequest::errors_are_complete`); `KernelDiagnostics::{budget_digits, budget_relaxations}`; `KernelDiagnostics`,
-  `KernelSolution` and `KernelTransport` are `#[non_exhaustive]`; a root germ that does not name exactly the registered roots
-  is reported as such.
+  reachable, before MPFR, and a relaxed run that misses them is not escalated when the inherited boundary error alone already
+  misses them; `KernelDiagnostics::{budget_digits, budget_relaxations}`; `KernelDiagnostics`, `KernelSolution`,
+  `KernelTransport` and `KernelRequest` are `#[non_exhaustive]` (`KernelRequest::new`, `with_complete_errors`); a root germ that
+  does not name exactly the registered roots is reported as such.
+- Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
+  `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
+  inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not
+  fail on it; their advertised digits still fall by up to two per hop down to the requested digits. The kind is kept by
+  exact-coordinate hits and reindexing, never read from the provenance, and defaults to `Supplied` when deserialized without
+  it. A kernel boundary's provenance records its hop count and its origin instead of nesting every hop. The binary boundary
+  cache format is version 9.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one
