@@ -150,7 +150,7 @@ fn singular_points_of_a_line_are_decided_exactly_at_low_degree() {
     let line = |kernel: &CanonicalKernel, from: [(i64, i64); 2], to: [(i64, i64); 2]| {
         let start = from.map(Rational::from);
         let direction = [0, 1].map(|i| &Rational::from(to[i]) - &start[i]);
-        kernel.singularities(&start, &direction, 20, &RunContext::default())
+        kernel.singularities(&start, &direction, &RunContext::default())
     };
     let has = |points: &Singularities, re: f64, im: f64| {
         points
@@ -164,7 +164,7 @@ fn singular_points_of_a_line_are_decided_exactly_at_low_degree() {
     // 1/2 + l/4 = +-sqrt(7)/2
     assert!(has(&inside, 2.0 * 7.0_f64.sqrt() - 2.0, 0.0));
     assert!(has(&inside, -2.0 * 7.0_f64.sqrt() - 2.0, 0.0));
-    assert!((inside.radius(0.0) - (2.0 * 7.0_f64.sqrt() - 2.0)).abs() < 1e-12);
+    assert!((inside.radius(&Rational::zero()) - (2.0 * 7.0_f64.sqrt() - 2.0)).abs() < 1e-12);
     // One zero between the ends: the end values change sign.
     assert!(matches!(
         line(&circle, [(1, 2), (1, 2)], [(2, 1), (1, 2)]),
@@ -221,7 +221,7 @@ fn singular_points_of_a_line_are_decided_exactly_at_low_degree() {
         Err(Error::Unsupported(_))
     ));
     let free = line(&cubic, [(0, 1), (0, 1)], [(1, 1), (0, 1)]).unwrap();
-    assert!((free.radius(0.0) - 2.0_f64.cbrt()).abs() < 1e-12);
+    assert!((free.radius(&Rational::zero()) - 2.0_f64.cbrt()).abs() < 1e-12);
     // A path inside a singular surface is not a transport problem.
     assert!(matches!(
         line(&kernel_of("x - y"), [(1, 1), (1, 1)], [(2, 1), (2, 1)]),
@@ -389,4 +389,393 @@ fn step_rounding_keeps_short_exact_centers() {
     let exact = exact_f64(step).unwrap();
     assert!(exact.denominator() <= Integer::from(1_u64 << 27));
     assert_eq!(dyson(2.0, 3), 5.0);
+}
+
+/// `int_0^L max(f, g)` and the true second-order growth of the error of
+/// `dY = eps A Y`, `A = [[0, a], [b, 0]]`, by the midpoint rule.
+fn growth_of_two_rows(a: impl Fn(f64) -> f64, b: impl Fn(f64) -> f64, length: f64) -> (f64, f64) {
+    let steps = 200_000;
+    let h = length / steps as f64;
+    let (mut ia, mut ib, mut iiab, mut iiba, mut imax) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for k in 0..steps {
+        let x = (k as f64 + 0.5) * h;
+        let (am, bm) = (a(x), b(x));
+        iiab += am * (ib + bm * h / 2.0) * h;
+        iiba += bm * (ia + am * h / 2.0) * h;
+        imax += am.abs().max(bm.abs()) * h;
+        ia += am * h;
+        ib += bm * h;
+    }
+    let growth = (1.0 + ia.abs() + iiab.abs()).max(1.0 + ib.abs() + iiba.abs());
+    (imax, growth)
+}
+
+/// `dY = eps (M1 dlog(1 - x) + M2 dlog(1 - x^2)) Y` with one nonzero entry
+/// in each matrix, so that the two rows peak at different ends of [0, 1/4].
+fn two_row_kernel() -> CanonicalKernel {
+    let zero = Atom::new();
+    CanonicalKernel::new(
+        &CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom("1 - x"), atom("1 - x^2")],
+            &[
+                vec![
+                    vec![zero.clone(), zero.clone()],
+                    vec![atom("-35"), zero.clone()],
+                ],
+                vec![vec![zero.clone(), atom("-155")], vec![zero.clone(), zero]],
+            ],
+            vec![],
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_weighted_norm_bounds_the_integral_of_the_row_maximum() {
+    // Review of PR #34, finding 1: a maximum over rows of integrals is below
+    // the integral of the maximum when the rows peak in different parts of a
+    // step, and the Dyson bound built from it underestimates the growth.
+    let kernel = two_row_kernel();
+    // Row 0 holds 310 x / (1 - x^2) = 310 (x + x^3 + ...), row 1
+    // 35 / (1 - x) = 35 (1 + x + ...); one chart of length 1/4 at x = 0.
+    let order = 40;
+    let row0 = (0..order)
+        .map(|l| if l % 2 == 1 { 310.0 } else { 0.0 })
+        .collect::<Vec<f64>>();
+    let row1 = vec![35.0; order];
+    // Entry order follows the rows.
+    assert_eq!(kernel.entries.len(), 2);
+    assert_eq!(kernel.entries[0].column, 1);
+    let moduli = vec![row0, row1];
+    let count = 3;
+    let weights = vec![1.0; 2 * count];
+    let (integrals, norm) = connection_bounds(&kernel, count, &weights, &moduli, 0.25, 0.25);
+    let (integral_of_maximum, growth) =
+        growth_of_two_rows(|x| 310.0 * x / (1.0 - x * x), |x| 35.0 / (1.0 - x), 0.25);
+    // Each entry integral bounds its own exact value.
+    assert!(integrals[0] >= 155.0 * (16.0_f64 / 15.0).ln());
+    assert!(integrals[1] >= 35.0 * (4.0_f64 / 3.0).ln());
+    let maximum_of_integrals = integrals[0].max(integrals[1]);
+    assert!(
+        dyson(maximum_of_integrals, count) < growth,
+        "the counterexample needs the old bound below the true growth"
+    );
+    assert!(norm >= integral_of_maximum, "{norm} {integral_of_maximum}");
+    assert!(
+        dyson(norm, count) >= growth,
+        "{} {growth}",
+        dyson(norm, count)
+    );
+    // Four sub-intervals stay within 15 % of the integral of the maximum.
+    assert!(
+        norm <= 1.15 * integral_of_maximum,
+        "{norm} {integral_of_maximum}"
+    );
+}
+
+#[test]
+fn geometric_tails_survive_vanishing_last_terms() {
+    // Review of PR #34, finding 1: an even series has every other term zero,
+    // so a tail estimated from the last term alone would vanish.
+    let ratio = 0.5_f64;
+    let terms = (0..8)
+        .map(|l| if l % 2 == 0 { ratio.powi(l) } else { 0.0 })
+        .collect::<Vec<_>>();
+    let exact = (8..200).step_by(2).map(|l| ratio.powi(l)).sum::<f64>();
+    assert_eq!(terms[7], 0.0);
+    let tail = geometric_tail(&terms, ratio);
+    assert!(tail >= exact, "{tail} {exact}");
+    assert!(geometric_tail(&[1.0, f64::NAN, 0.0], ratio).is_nan());
+}
+
+#[test]
+fn zeros_beyond_the_end_keep_their_distance_to_the_end() {
+    // Review of PR #34, finding 2: a zero at 1 + 2^-60 rounds to 1 in
+    // binary64; measured from the rounded value, a chart center within 2^-53
+    // of the end would sit on it.
+    let kernel = CanonicalKernel::new(
+        &CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom("x - 1 - 1/1152921504606846976")],
+            &[vec![vec![Atom::one()]]],
+            vec![],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let zeros = kernel
+        .singularities(
+            &[Rational::zero()],
+            &[Rational::one()],
+            &RunContext::default(),
+        )
+        .unwrap();
+    let delta = 2.0_f64.powi(-60);
+    for exponent in [2_u64, 20, 58, 70, 100] {
+        let gap = &Rational::one() / &Rational::from(2_i64).pow(exponent);
+        let center = &Rational::one() - &gap;
+        let expected = 2.0_f64.powi(-(exponent as i32)) + delta;
+        let radius = zeros.radius(&center);
+        // Binary64 distances are used down to 2^-30 and are accurate to
+        // 1e-6 there; below, the multiprecision zero is used.
+        assert!(
+            (radius - expected).abs() <= 1e-6 * expected,
+            "{exponent}: {radius:e} {expected:e}"
+        );
+        if exponent >= 58 {
+            assert!(
+                (radius - expected).abs() <= 1e-14 * expected,
+                "{exponent}: {radius:e} {expected:e}"
+            );
+        }
+    }
+    assert!((zeros.radius(&Rational::zero()) - 1.0).abs() < 1e-15);
+}
+
+#[test]
+fn quadratic_zeros_of_large_coefficients_stay_in_range() {
+    // Review of PR #34, finding 2: the discriminant of these restrictions
+    // exceeds the binary64 range.
+    let zeros_of = |letter: &str| {
+        CanonicalKernel::new(
+            &CanonicalAlgebraicSystem::new(
+                symbol("eps"),
+                &[symbol("x")],
+                &[atom(letter)],
+                &[vec![vec![Atom::one()]]],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .singularities(
+            &[Rational::zero()],
+            &[Rational::one()],
+            &RunContext::default(),
+        )
+        .unwrap()
+    };
+    // Complex zeros next to the segment, (1/2 +- i sqrt(3)/2) to O(10^-160).
+    let complex = zeros_of("(10^160 + 1) x^2 - 10^160 x + 10^160 + 1");
+    for sign in [1.0, -1.0] {
+        assert!(complex.points.iter().any(|&(re, im)| {
+            (re - 0.5).abs() < 1e-12 && (im - sign * 0.75_f64.sqrt()).abs() < 1e-12
+        }));
+    }
+    assert!((complex.radius(&Rational::from((1, 2))) - 0.75_f64.sqrt()).abs() < 1e-12);
+    // Real zeros near -10^-170 and -10^170: the small one is no zero at the
+    // start.
+    let real = zeros_of("x^2 + 10^170 x + 1");
+    let radius = real.radius(&Rational::zero());
+    assert!((radius - 1e-170).abs() < 1e-12 * 1e-170, "{radius:e}");
+    assert!(
+        real.points
+            .iter()
+            .any(|&(re, _)| (re + 1e170).abs() < 1e158)
+    );
+}
+
+#[test]
+fn cubic_surfaces_are_decided_exactly_on_tangent_and_near_real_lines() {
+    // Review of PR #34, finding 3.
+    let kernel_of = |letter: &str| {
+        CanonicalKernel::new(
+            &CanonicalAlgebraicSystem::new(
+                symbol("eps"),
+                &[symbol("x"), symbol("y")],
+                &[atom(letter)],
+                &[vec![vec![Atom::one()]]],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let line = |kernel: &CanonicalKernel, from: [(i64, i64); 2], to: [(i64, i64); 2]| {
+        let start = from.map(Rational::from);
+        let direction = [0, 1].map(|i| &Rational::from(to[i]) - &start[i]);
+        kernel.singularities(&start, &direction, &RunContext::default())
+    };
+    // The line y = 12 x - 16 touches y = x^3 at x = 2, beyond the segment
+    // from x = -1 to x = 0: y - x^3 restricts to -(l - 3)^2 (l + 3), whose
+    // double zero the numerical root finder alone cannot separate.
+    let cubic = kernel_of("y - x^3");
+    assert_eq!(cubic.singular_degrees(), [3]);
+    let tangent = line(&cubic, [(-1, 1), (-28, 1)], [(0, 1), (-16, 1)]).unwrap();
+    for zero in [3.0, -3.0] {
+        assert!(
+            tangent
+                .points
+                .iter()
+                .any(|&(re, im)| (re - zero).abs() < 1e-12 && im.abs() < 1e-12)
+        );
+    }
+    // The same surface crossed inside the segment.
+    assert!(matches!(
+        line(&cubic, [(-1, 1), (0, 1)], [(1, 1), (0, 1)]),
+        Err(Error::Unsupported(_))
+    ));
+    // An irreducible cubic with complex zeros 1/2 +- 1.002e-30 i: no real
+    // zero obstructs the segment, however close to it the zeros are. A
+    // numerical test with a tolerance of 10^-28 refused it.
+    let near = kernel_of("4*10^61 x^3 + 16*10^61 x^2 + (40 - 19*10^61) x + 5*10^61 + 201 + 0*y");
+    assert_eq!(near.singular_degrees(), [3]);
+    let admitted = line(&near, [(0, 1), (0, 1)], [(1, 1), (0, 1)]).unwrap();
+    let radius = admitted.radius(&Rational::from((1, 2)));
+    assert!((radius - 1.0022e-30).abs() < 1e-33, "{radius:e}");
+    // A real zero inside: (x - 1/3)(x^2 + 1) + y is irreducible and has
+    // its real zero at x = 1/3 on the line y = 0.
+    let inside = kernel_of("3 x^3 - x^2 + 3 x - 1 + 3 y");
+    assert!(matches!(
+        line(&inside, [(0, 1), (0, 1)], [(1, 1), (0, 1)]),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn gaussian_constants_are_not_singular_polynomials() {
+    // Review of PR #34, finding 11: the imaginary unit is a variable of the
+    // factorization, so 1 + I is not a constant there.
+    let kernel = CanonicalKernel::new(
+        &CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom("(1 + 𝑖) (x - 2)")],
+            &[vec![vec![Atom::one()]]],
+            vec![],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kernel.singular_degrees(), [1]);
+}
+
+#[test]
+fn letter_rounding_counts_the_whole_derivative_series() {
+    // Review of PR #34, finding 6: at a stationary point of a letter both its
+    // first Taylor coefficient and the leading coefficient of its logarithmic
+    // derivative vanish; the next coefficients carry the same rounding.
+    let ar = DoubleDouble;
+    let r = |n: i64| ar.rational(&Rational::from(n), &Rational::zero());
+    // L = 2 - m^2 around m = 0, with terms of modulus 1000 cancelling to 2.
+    let (derivative, error) = logarithm(ar, vec![r(2), r(0), r(-1)], 1000.0, 2).unwrap();
+    assert!(ar.magnitude(&derivative[0]) == 0.0);
+    assert!((ar.magnitude(&derivative[1]) - 1.0).abs() < 1e-30);
+    let expected = 4.0 * ar.epsilon() * (1000.0 / 2.0) * 1.0;
+    assert!(error >= expected, "{error:e} {expected:e}");
+}
+
+#[test]
+fn double_double_division_and_roots_keep_extreme_magnitudes() {
+    // Review of PR #34, finding 7: squares of components beyond 1e154 or
+    // below 1e-154 leave the binary64 range. (Double-double products split
+    // their factors, which limits the arithmetic itself to about 1e300.)
+    let ar = DoubleDouble;
+    let p = Precision { bits: 200 };
+    let pair = |re: f64, im: f64| DoubleComplex {
+        re: DoubleFloat::from(re),
+        im: DoubleFloat::from(im),
+    };
+    let reference = |z: &DoubleComplex| ar.export(z, 200);
+    for scale in [1e200, 1e-200, 1e250, 1e-250, 1.0] {
+        let a = pair(3.0 * scale, -4.0 * scale);
+        let b = pair(1.0 * scale, 2.0 * scale);
+        let quotient = ar.div(&a, &b);
+        let expected = p.div(&reference(&a), &reference(&b));
+        let difference = p.norm(&p.sub(&reference(&quotient), &expected)).to_f64();
+        assert!(
+            difference <= 1e-30 * p.norm(&expected).to_f64(),
+            "{scale:e}"
+        );
+        for z in [a, b, pair(-scale, 1e-3 * scale)] {
+            let root = ar.principal_sqrt(&z).unwrap();
+            let expected = principal_sqrt(p, &reference(&z)).unwrap();
+            let difference = p.norm(&p.sub(&reference(&root), &expected)).to_f64();
+            assert!(
+                difference <= 1e-30 * p.norm(&expected).to_f64(),
+                "{scale:e}: {difference:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn accepted_estimates_pass_the_multiprecision_accuracy_test() {
+    // Review of PR #34, finding 5: an estimate at the threshold must not be
+    // accepted when its widened export fails CachedBoundary's test.
+    let bits = 107;
+    let p = Precision { bits };
+    for digits in [8_u32, 16, 20, 30] {
+        let tolerance = p.tolerance(digits);
+        for scale in [1.0_f64, 3.7, 1e12] {
+            for k in 0..200 {
+                let total =
+                    10.0_f64.powi(-(digits as i32)) * scale * (1.0 - k as f64 * f64::EPSILON);
+                let worst = total * WIDENING / scale;
+                if meets_digits(worst, digits) {
+                    let error = Float::with_val(bits, total * WIDENING);
+                    let modulus = p.real(1) * Float::with_val(bits, scale);
+                    assert!(error <= tolerance.clone() * modulus, "{digits} {scale} {k}");
+                }
+            }
+            // Exactly at the threshold the widened error exceeds it.
+            assert!(!meets_digits(
+                10.0_f64.powi(-(digits as i32)) * WIDENING,
+                digits
+            ));
+        }
+    }
+}
+
+#[test]
+fn every_higgs_jet_root_letter_part_of_shape_p_plus_q_m_is_recognised() {
+    // The documented counts: all 48 nonplanar letters with registered roots
+    // and 8 of the 11 planar ones have their root parts of the shape P + Q m.
+    use crate::gg_hg::{HiggsJetIntegralSystem, PluginFamilyKind};
+    for (kind, with_roots, conjugate) in [
+        (PluginFamilyKind::Planar, 11, 8),
+        (PluginFamilyKind::Nonplanar, 48, 48),
+    ] {
+        let system = HiggsJetIntegralSystem::load(kind, "kernel_letter_shapes").unwrap();
+        let kernel = CanonicalKernel::new(system.canonical_system()).unwrap();
+        let start = vec![Rational::from((1, 3)); kernel.variables.len()];
+        let direction = vec![Rational::from((1, 7)); kernel.variables.len()];
+        let gaussian = |values: &[Rational]| {
+            values
+                .iter()
+                .map(|x| (x.clone(), Rational::zero()))
+                .collect::<Vec<_>>()
+        };
+        let exact = ExactLine::new(
+            &kernel,
+            linear_powers(
+                Exact,
+                &gaussian(&start),
+                &gaussian(&direction),
+                &kernel.max_exponents,
+                usize::MAX - 1,
+            ),
+        );
+        let mut rooted = 0;
+        let mut shaped = 0;
+        for (numerator, denominator) in &exact.letters {
+            let parts = std::iter::once(numerator).chain(denominator.as_ref());
+            let parts = parts.collect::<Vec<_>>();
+            if parts.iter().all(|part| matches!(part, LinePart::Exact(_))) {
+                continue;
+            }
+            rooted += 1;
+            if parts
+                .iter()
+                .all(|part| !matches!(part, LinePart::Numerical))
+            {
+                shaped += 1;
+            }
+        }
+        assert_eq!((rooted, shaped), (with_roots, conjugate), "{kind:?}");
+    }
 }

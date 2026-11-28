@@ -375,7 +375,18 @@ impl CanonicalKernel {
                     if factor.is_constant() || !seen.insert(factor.to_expression()) {
                         continue;
                     }
-                    singular.push(converter.polynomial(&factor)?);
+                    let polynomial = converter.polynomial(&factor)?;
+                    // The imaginary unit is a variable of the factorization,
+                    // so a Gaussian constant such as 1 + I is not constant
+                    // there; it has no zeros either.
+                    let constant = polynomial
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.terms)
+                        .all(|term| term.exponents.iter().all(|&e| e == 0));
+                    if !constant {
+                        singular.push(polynomial);
+                    }
                 }
             }
         }
@@ -525,7 +536,10 @@ pub struct KernelDiagnostics {
     pub steps: usize,
     /// Step proposals that failed the local error budget.
     pub rejected_steps: usize,
-    /// Working precision of the accepted run, in bits per real component.
+    /// Working precision of the accepted run, in bits per real component:
+    /// 106 for double-double arithmetic (two binary64 significands). The
+    /// returned numbers carry at least 107 bits, see
+    /// [`KernelSolution::working_bits`].
     pub working_bits: u32,
     /// Decimal digits of the local error budget of the accepted run:
     /// `digits + guard_digits`, or fewer after a double-double run was
@@ -535,11 +549,14 @@ pub struct KernelDiagnostics {
     pub series_order: usize,
     /// Largest ratio of a step to the distance of the nearest singular point.
     pub largest_step_ratio: f64,
-    /// Weighted integrated norm of the connection along the path.
+    /// Upper bound of the integral along the path of the weighted operator
+    /// norm `max_{e,i} sum_j |A_ij| w_{e-1,j} / w_{e,i}` of the connection,
+    /// with `w = max(1, |boundary|)`, from the suprema of the connection
+    /// entries on quarters of every chart.
     pub integrated_norm: f64,
     /// Weighted bound on the growth of an error along the path, from that
-    /// norm. The reported errors use the componentwise bound where it is
-    /// smaller.
+    /// norm: `sum_{k < orders} integrated_norm^k / k!`. The reported errors
+    /// use the componentwise bound where it is smaller.
     pub amplification: f64,
     /// Inherited boundary error on the weighted scale, before amplification.
     pub inherited_error: f64,
@@ -594,7 +611,9 @@ pub struct KernelSolution {
     /// Largest `d` with every error below `10^-d max(1, |coefficient|)`,
     /// capped by the boundary and by the working precision.
     pub verified_digits: u32,
-    /// Precision of the returned numbers in bits.
+    /// Precision of the returned numbers in bits: the working precision, but
+    /// at least 107, the smallest MPFR precision that holds every
+    /// double-double number exactly.
     pub working_bits: u32,
     /// Steps, orders and the composition of the error estimate.
     pub diagnostics: KernelDiagnostics,
@@ -608,6 +627,18 @@ fn round_step(step: f64) -> f64 {
     }
     let unit = 2.0_f64.powi(step.log2().floor() as i32 - 23);
     (step / unit).floor() * unit
+}
+
+/// Factor by which the binary64 error estimates are widened when exported, to
+/// cover the rounding of their own evaluation.
+const WIDENING: f64 = 1.0 + 4.0 * f64::EPSILON;
+
+/// Whether a largest exported error `worst`, relative to `max(1, |value|)`
+/// in binary64, meets `digits` also in the multiprecision test of
+/// [`crate::transport_cache::CachedBoundary`]: the margin covers the binary64
+/// rounding of `10^-digits`, of the modulus and of the quotient.
+fn meets_digits(worst: f64, digits: u32) -> bool {
+    worst * (1.0 + 64.0 * f64::EPSILON) <= 10.0_f64.powi(-(digits as i32))
 }
 
 fn exact_f64(value: f64) -> Result<Rational> {
@@ -689,8 +720,9 @@ impl CanonicalKernel {
     /// long as that budget keeps at least one guard digit beyond `digits`, and
     /// only then escalated to MPFR. A relaxed run whose estimate misses
     /// `digits` is escalated too, unless the inherited boundary error alone,
-    /// propagated along the path, already misses them: no working precision
-    /// changes that share, so the call fails at once. The call fails with
+    /// propagated along the path, already misses them: a multiprecision run
+    /// propagates the same error and differs only through its partition into
+    /// charts, so the call fails at once. The call fails with
     /// [`Error::Accuracy`] if
     /// the error estimate including the inherited boundary error misses the
     /// requested digits, with [`Error::Unsupported`] if the segment meets a
@@ -742,7 +774,7 @@ impl CanonicalKernel {
             .collect::<Vec<_>>();
         let singularities = {
             let _stage = stage(Stage::Compilation);
-            self.singularities(&start, &direction, options.digits, context)?
+            self.singularities(&start, &direction, context)?
         };
         let local_digits = options
             .digits
@@ -823,8 +855,9 @@ impl CanonicalKernel {
                         last = Some((minimum_bits, context));
                     }
                     // The inherited boundary error alone, amplified along the
-                    // path, already misses the requested digits: no working
-                    // precision can meet them, so none is tried.
+                    // path, already misses the requested digits. A
+                    // multiprecision run propagates the same error and differs
+                    // only through its partition into charts, so none is tried.
                     Err(Error::Accuracy(message))
                         if attempts.relaxations > 0
                             && feedback.inherited.get()
@@ -926,26 +959,30 @@ impl CanonicalKernel {
             .map(|value| ar.import(value))
             .collect::<Vec<_>>();
         // The weighted scale of the checked interface: max(1, |boundary|).
-        let weights = values
-            .iter()
-            .map(|value| ar.magnitude(value).max(1.0))
-            .collect::<Vec<_>>();
-        if weights.iter().any(|weight| !weight.is_finite()) {
-            return Err(Error::InvalidInput(
-                "nonfinite canonical kernel boundary".into(),
-            ));
+        // Finiteness is tested before the maximum with one, which would
+        // turn a NaN into one.
+        let mut weights = Vec::with_capacity(values.len());
+        for value in &values {
+            let magnitude = ar.magnitude(value);
+            if !magnitude.is_finite() {
+                return Err(Error::InvalidInput(
+                    "nonfinite canonical kernel boundary".into(),
+                ));
+            }
+            weights.push(magnitude.max(1.0));
         }
-        let mut inherited = request
-            .errors
-            .iter()
-            .flatten()
-            .zip(&weights)
-            .map(|(error, weight)| error.to_f64() / weight)
-            .fold(0.0_f64, f64::max);
-        if !(inherited >= 0.0) || !inherited.is_finite() {
-            return Err(Error::InvalidInput(
-                "canonical kernel boundary errors must be finite and nonnegative".into(),
-            ));
+        // Every error is tested on its own: a maximum would drop a NaN and
+        // hide a negative error, which would then shrink the componentwise
+        // bound below zero.
+        let mut inherited = 0.0_f64;
+        for (error, weight) in request.errors.iter().flatten().zip(&weights) {
+            let error = error.to_f64();
+            if !(error >= 0.0) || !error.is_finite() {
+                return Err(Error::InvalidInput(
+                    "canonical kernel boundary errors must be finite and nonnegative".into(),
+                ));
+            }
+            inherited = inherited.max(error / weight);
         }
         // Unless the boundary's errors are complete per coefficient, as the
         // kernel's own are, no coefficient is taken to be better known than
@@ -1038,11 +1075,18 @@ impl CanonicalKernel {
             center = next;
         }
         // Two bounds on the growth of the local and inherited errors. The
-        // weighted one is the scalar Dyson bound of the checked interface for
-        // the whole path; the last evaluation rounding is not propagated any
-        // further. The componentwise one follows the sparse connection and is
-        // usually much smaller on long paths. The smaller of the two is
-        // reported for each coefficient.
+        // weighted one is the Dyson bound of the checked interface for the
+        // whole path: with `I` an upper bound of the integral of the weighted
+        // operator norm of the connection along the path (summed over the
+        // charts), every propagator between two points of the path has
+        // weighted norm at most `sum_{k < count} I^k / k!`, because products
+        // of `count` connection factors vanish. The componentwise one follows
+        // the sparse connection, chart by chart, and is usually much smaller
+        // on long paths. Both bound the propagated local estimates; the
+        // smaller one is reported for each coefficient. The evaluation
+        // rounding of the last chart is part of its local estimate and is
+        // added once more, unpropagated, to the weighted bound, which is
+        // conservative.
         let amplification = dyson(diagnostics.integrated_norm, count);
         diagnostics.amplification = amplification;
         let local = diagnostics.truncation_error + diagnostics.rounding_error;
@@ -1089,14 +1133,26 @@ impl CanonicalKernel {
                 let index = e * n + i;
                 let value = &values[index];
                 let weighted = weights[index] * amplification * local + evaluation[index];
-                let transport = weighted.min(componentwise_transport[index]);
-                let total = (weighted + weights[index] * amplification * inherited)
-                    .min(componentwise[index]);
-                if !total.is_finite() {
+                let weighted_total = weighted + weights[index] * amplification * inherited;
+                // Test every bound before `min`, which would drop a NaN.
+                if !weighted_total.is_finite()
+                    || !componentwise[index].is_finite()
+                    || !componentwise_transport[index].is_finite()
+                {
                     return Err(nonfinite_account());
                 }
-                let scale = ar.magnitude(value).max(1.0);
-                worst = worst.max(total / scale);
+                let transport = weighted.min(componentwise_transport[index]);
+                let total = weighted_total.min(componentwise[index]);
+                let magnitude = ar.magnitude(value);
+                if !magnitude.is_finite() {
+                    return Err(Error::Numerical(
+                        "nonfinite value in canonical kernel transport".into(),
+                    ));
+                }
+                let scale = magnitude.max(1.0);
+                // The exported error is widened by four rounding units; the
+                // accuracy is judged on that widened value.
+                worst = worst.max(total * WIDENING / scale);
                 // The part of `total` that the inherited error alone accounts
                 // for: the componentwise propagation is linear, so its share
                 // is the difference of the bounds with and without it.
@@ -1105,18 +1161,15 @@ impl CanonicalKernel {
                 worst_inherited = worst_inherited.max(inherited_part / scale);
                 row.push(ar.export(value, bits));
                 // Round the binary64 estimates upward when widening them.
-                error_row.push(Float::with_val(bits, total * (1.0 + 4.0 * f64::EPSILON)));
-                transport_row.push(Float::with_val(
-                    bits,
-                    transport * (1.0 + 4.0 * f64::EPSILON),
-                ));
+                error_row.push(Float::with_val(bits, total * WIDENING));
+                transport_row.push(Float::with_val(bits, transport * WIDENING));
             }
             coefficients.push(row);
             errors.push(error_row);
             transport_errors.push(transport_row);
         }
         feedback.inherited.set(worst_inherited);
-        if !(worst <= 10.0_f64.powi(-(options.digits as i32))) {
+        if !meets_digits(worst, options.digits) {
             return Err(Error::Accuracy(format!(
                 "canonical kernel error estimate {worst:.3e} misses the requested {} digits (inherited {:.3e}, truncation {:.3e}, rounding {:.3e}, amplification {:.3e}); provide a more accurate or closer boundary, or more guard digits",
                 options.digits,

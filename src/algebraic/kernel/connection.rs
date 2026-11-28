@@ -8,7 +8,8 @@ pub(super) struct Connection<A: Arithmetic> {
     pub(super) roots: Vec<Vec<A::Number>>,
     /// `dlog(letter)/dl` with `order` coefficients for every kept letter.
     pub(super) letters: Vec<Vec<A::Number>>,
-    /// Estimated absolute rounding error of each letter's leading coefficient.
+    /// Estimated absolute rounding error of every coefficient of each letter's
+    /// series.
     pub(super) letter_errors: Vec<f64>,
 }
 
@@ -183,7 +184,6 @@ impl CanonicalKernel {
             }
             patterns.push(product.expect("nonempty root monomial"));
         }
-        let epsilon = ar.epsilon();
         let round = |polynomial: &LinePolynomial| -> Vec<A::Number> {
             let mut series = polynomial
                 .shifted(parameter, unit, order + 1)
@@ -193,22 +193,7 @@ impl CanonicalKernel {
             series.resize(order + 1, ar.zero());
             series
         };
-        // `dlog` of one letter part and its rounding estimate, from its series
-        // and the sum `scale` of the moduli of the terms of its value.
-        let logarithm = |series: Vec<A::Number>, scale: f64| -> Result<(Vec<A::Number>, f64)> {
-            let leading = ar.magnitude(&series[0]);
-            if !(leading > 0.0) || !leading.is_finite() {
-                return Err(Error::Numerical(
-                    "chart center lies on a singular point of a canonical letter".into(),
-                ));
-            }
-            let derivative = logarithmic_derivative(ar, &series, order);
-            // Cancellation in the letter value limits both it and its
-            // derivative to `scale / leading` rounding units.
-            let slope = series.get(1).map_or(0.0, |next| ar.magnitude(next)) / leading;
-            let error = 4.0 * epsilon * (scale / leading) * slope.max(ar.magnitude(&derivative[0]));
-            Ok((derivative, error))
-        };
+        let logarithm = |series: Vec<A::Number>, scale: f64| logarithm(ar, series, scale, order);
         let part = |polynomial: &NumericPolynomial<A::Number>,
                     line: &LinePart<'_>|
          -> Result<(Vec<A::Number>, f64)> {
@@ -312,4 +297,39 @@ pub(super) fn horner<A: Arithmetic>(
         }
     }
     (value, derivative)
+}
+
+/// `dlog` of one letter part to `order` coefficients and its rounding
+/// estimate, from `order + 1` coefficients of its series and the sum `scale` of
+/// the moduli of the terms of its value.
+pub(super) fn logarithm<A: Arithmetic>(
+    ar: A,
+    series: Vec<A::Number>,
+    scale: f64,
+    order: usize,
+) -> Result<(Vec<A::Number>, f64)> {
+    let leading = ar.magnitude(&series[0]);
+    if !(leading > 0.0) || !leading.is_finite() {
+        return Err(Error::Numerical(
+            "chart center lies on a singular point of a canonical letter".into(),
+        ));
+    }
+    let derivative = logarithmic_derivative(ar, &series, order);
+    // Cancellation in the letter value limits both it and its derivative to
+    // `scale / leading` rounding units. The size of the derivative is taken
+    // over the whole series: at a stationary point of the letter its leading
+    // coefficient vanishes while the next ones carry the same relative
+    // rounding.
+    let slope = series
+        .iter()
+        .skip(1)
+        .map(|next| ar.magnitude(next))
+        .fold(0.0, nan_max)
+        / leading;
+    let size = derivative
+        .iter()
+        .map(|value| ar.magnitude(value))
+        .fold(0.0, nan_max);
+    let error = 4.0 * ar.epsilon() * (scale / leading) * nan_max(slope, size);
+    Ok((derivative, error))
 }

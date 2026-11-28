@@ -7,13 +7,107 @@ pub(super) struct Accepted<A: Arithmetic> {
     pub(super) roots: Vec<A::Number>,
     pub(super) truncation: f64,
     pub(super) rounding: f64,
+    /// Upper bound of the integral over the step of the weighted operator
+    /// norm `max_{e,i} sum_j |A_ij| w_{e-1,j} / w_{e,i}` of the connection.
     pub(super) integrated_norm: f64,
     /// Rounding of the final polynomial evaluation, per component.
     pub(super) evaluation: Vec<f64>,
     /// Local error estimate of this step, per component.
     pub(super) local: Vec<f64>,
-    /// Integral over the step of the modulus of every connection entry.
+    /// Upper bound of the integral over the step of the modulus of every
+    /// connection entry.
     pub(super) entry_integrals: Vec<f64>,
+}
+
+/// Sub-intervals of a step over which the supremum of every connection entry
+/// is bounded separately for the weighted norm. More sub-intervals bring the
+/// bound closer to the integral of the norm; each costs one pass over the
+/// moduli of the connection series.
+pub(super) const NORM_INTERVALS: usize = 4;
+
+/// Estimate of `sum_{l >= n} t_l` for the moduli `t_0, ..., t_{n-1}` of the
+/// terms of a series evaluated at a point whose ratio to the radius of
+/// convergence is `ratio`. The largest of the last six terms is carried to the
+/// last index as if the terms fell like `ratio^l`, continued geometrically and
+/// doubled. Taking the largest of six terms keeps the estimate when single
+/// terms vanish, as every other term of an even or odd series does. The
+/// geometric decay assumes that the singularities on the circle of
+/// convergence are poles, logarithms or algebraic branch points, whose
+/// coefficients carry at most slowly varying factors on top of
+/// `radius^-l`; the factor two covers those factors, not arbitrary growth.
+pub(super) fn geometric_tail(terms: &[f64], ratio: f64) -> f64 {
+    let n = terms.len();
+    let mut tail = 0.0_f64;
+    for (l, &term) in terms.iter().enumerate().skip(n.saturating_sub(6)) {
+        tail = nan_max(tail, term * ratio.powi((n - 1 - l) as i32));
+    }
+    2.0 * tail * ratio / (1.0 - ratio)
+}
+
+/// Upper bounds over one step of length `span` (in the chart variable) for a
+/// connection given by the moduli of its series coefficients.
+///
+/// `entry_integrals[index]` bounds `int_0^span |A_index(m)| dm` from
+/// `|A(m)| <= sum_l |a_l| m^l`; it feeds the componentwise propagation.
+///
+/// The returned norm bounds `int_0^span ||A(m)||_W dm` for the weighted
+/// operator norm `||A||_W = max_{e,i} sum_j |A_ij| w_{e-1,j} / w_{e,i}` of the
+/// epsilon-graded connection, which the Dyson series needs. A maximum of
+/// integrals would not do: rows that peak in different parts of the step make
+/// the integral of the maximum larger. On each of `NORM_INTERVALS` equal
+/// sub-intervals every entry is bounded by its supremum
+/// `sum_l |a_l| b^l` at the sub-interval's right end `b`, so the maximum over
+/// rows of those suprema, times the sub-interval length, bounds the integral
+/// of the norm there.
+pub(super) fn connection_bounds(
+    kernel: &CanonicalKernel,
+    count: usize,
+    weights: &[f64],
+    matrix_moduli: &[Vec<f64>],
+    span: f64,
+    ratio: f64,
+) -> (Vec<f64>, f64) {
+    let n = kernel.dimension;
+    let mut terms = Vec::new();
+    let entry_integrals = matrix_moduli
+        .iter()
+        .map(|moduli| {
+            terms.clear();
+            let mut power = span;
+            for (l, modulus) in moduli.iter().enumerate() {
+                terms.push(modulus * power / (l + 1) as f64);
+                power *= span;
+            }
+            terms.iter().sum::<f64>() + geometric_tail(&terms, ratio)
+        })
+        .collect::<Vec<_>>();
+    let mut integrated_norm = 0.0_f64;
+    let mut suprema = vec![0.0; matrix_moduli.len()];
+    for interval in 1..=NORM_INTERVALS {
+        let fraction = interval as f64 / NORM_INTERVALS as f64;
+        let end = span * fraction;
+        for (supremum, moduli) in suprema.iter_mut().zip(matrix_moduli) {
+            terms.clear();
+            let mut power = 1.0;
+            for modulus in moduli {
+                terms.push(modulus * power);
+                power *= end;
+            }
+            *supremum = terms.iter().sum::<f64>() + geometric_tail(&terms, ratio * fraction);
+        }
+        let mut norm = 0.0_f64;
+        for e in 1..count {
+            for row in 0..n {
+                let mut sum = 0.0;
+                for index in kernel.rows[row].clone() {
+                    sum += suprema[index] * weights[(e - 1) * n + kernel.entries[index].column];
+                }
+                norm = nan_max(norm, sum / weights[e * n + row]);
+            }
+        }
+        integrated_norm += norm * span / NORM_INTERVALS as f64;
+    }
+    (entry_integrals, integrated_norm)
 }
 
 pub(super) struct Run<'a, A: Arithmetic> {
@@ -112,7 +206,7 @@ impl<A: Arithmetic> Run<'_, A> {
         let one = Rational::one();
         let remaining_exact = &one - center;
         let remaining = remaining_exact.to_f64();
-        let radius = self.singularities.radius(center.to_f64());
+        let radius = self.singularities.radius(center);
         if !(radius > 0.0) {
             return Err(Error::Numerical(
                 "chart center reached a singular point of the canonical connection".into(),
@@ -226,6 +320,11 @@ impl<A: Arithmetic> Run<'_, A> {
             if attempt > 0 {
                 diagnostics.rejected_steps += 1;
                 step = round_step(step / 2.0);
+                if !(step > 0.0) {
+                    return Err(Error::Numerical(
+                        "canonical kernel step underflowed to zero".into(),
+                    ));
+                }
                 step_exact = exact_f64(step)?;
             }
             let ratio = step / radius;
@@ -243,6 +342,7 @@ impl<A: Arithmetic> Run<'_, A> {
             let mut middle_derivative = Vec::with_capacity(size);
             let mut tails = Vec::with_capacity(size);
             let mut sums = Vec::with_capacity(size);
+            let mut terms = Vec::with_capacity(order + 1);
             for (series, moduli) in solution.iter().zip(&solution_moduli) {
                 let (value, derivative) = horner(ar, series, &h);
                 end.push(value);
@@ -250,23 +350,19 @@ impl<A: Arithmetic> Run<'_, A> {
                 let (value, derivative) = horner(ar, series, &half);
                 middle.push(value);
                 middle_derivative.push(derivative);
+                terms.clear();
                 let mut power = 1.0;
-                let mut sum = 0.0;
-                let mut tail = 0.0_f64;
-                for (k, modulus) in moduli.iter().enumerate() {
-                    let term = modulus * power;
-                    sum += term;
-                    if k + 6 > order {
-                        // |c_k| radius^k, expressed at the truncation order.
-                        tail = nan_max(tail, term * ratio.powi((order - k) as i32));
-                    }
+                for modulus in moduli {
+                    terms.push(modulus * power);
                     power *= span;
                 }
-                // Coefficients of a solution that is regular inside the disk
-                // grow no faster than radius^-k, so the neglected terms are
-                // bounded by a geometric series in the step ratio.
-                tails.push(2.0 * tail * ratio / (1.0 - ratio));
-                sums.push(sum);
+                // The solution is analytic in the disk up to the nearest
+                // singular point, where the canonical form makes it a
+                // combination of logarithms and algebraic functions; the
+                // neglected terms are estimated by a geometric series in the
+                // step ratio (see `geometric_tail`).
+                tails.push(geometric_tail(&terms, ratio));
+                sums.push(terms.iter().sum::<f64>());
             }
             // Roots at the end and the middle, continued by their series.
             let roots_at = |h: &A::Number| -> Vec<A::Number> {
@@ -323,38 +419,28 @@ impl<A: Arithmetic> Run<'_, A> {
             };
             let (end_defect, end_scale) = defect(&end_matrix, &end, &end_derivative);
             let (middle_defect, middle_scale) = defect(&middle_matrix, &middle, &middle_derivative);
-            // Integrated weighted norm of the connection over the step, from
-            // the moduli of its series with a geometric remainder.
-            let mut integrated_norm = 0.0_f64;
-            let mut kernel_rounding = vec![0.0; size];
-            let entry_integrals = matrix_moduli
-                .iter()
-                .map(|moduli| {
-                    let mut power = span;
-                    let mut sum = 0.0;
-                    let mut last = 0.0;
-                    for (l, modulus) in moduli.iter().enumerate() {
-                        last = modulus * power / (l + 1) as f64;
-                        sum += last;
-                        power *= span;
-                    }
-                    sum + last * ratio / (1.0 - ratio)
-                })
-                .collect::<Vec<_>>();
+            // Bounds of the integrated connection over the step, entry by
+            // entry and in the weighted operator norm.
+            let (entry_integrals, integrated_norm) = connection_bounds(
+                self.kernel,
+                self.count,
+                self.weights,
+                &matrix_moduli,
+                span,
+                ratio,
+            );
+            let mut kernel_rounding = vec![0.0_f64; size];
             for e in 1..self.count {
                 for row in 0..n {
-                    let mut norm = 0.0;
                     let mut rounding = 0.0;
                     for index in self.kernel.rows[row].clone() {
                         let column = (e - 1) * n + self.kernel.entries[index].column;
-                        norm += entry_integrals[index] * self.weights[column];
                         rounding += matrix_errors[index] * span * sums[column];
                     }
-                    integrated_norm = nan_max(integrated_norm, norm / self.weights[e * n + row]);
                     kernel_rounding[e * n + row] = rounding;
                 }
             }
-            if !integrated_norm.is_finite() {
+            if !integrated_norm.is_finite() || entry_integrals.iter().any(|x| !x.is_finite()) {
                 return Err(nonfinite_account());
             }
             let mut truncation = 0.0_f64;

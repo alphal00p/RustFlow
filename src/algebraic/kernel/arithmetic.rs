@@ -264,10 +264,22 @@ impl Arithmetic for DoubleDouble {
                 im: a.im / b.re,
             };
         }
-        let norm = b.re * b.re + b.im * b.im;
-        DoubleComplex {
-            re: (a.re * b.re + a.im * b.im) / norm,
-            im: (a.im * b.re - a.re * b.im) / norm,
+        // Smith's division: the ratio of the components of `b` stays at most
+        // one, so no square of a component can overflow or underflow.
+        if b.re.to_f64().abs() >= b.im.to_f64().abs() {
+            let ratio = b.im / b.re;
+            let denominator = b.re + b.im * ratio;
+            DoubleComplex {
+                re: (a.re + a.im * ratio) / denominator,
+                im: (a.im - a.re * ratio) / denominator,
+            }
+        } else {
+            let ratio = b.re / b.im;
+            let denominator = b.re * ratio + b.im;
+            DoubleComplex {
+                re: (a.re * ratio + a.im) / denominator,
+                im: (a.im * ratio - a.re) / denominator,
+            }
         }
     }
     fn neg(self, a: &DoubleComplex) -> DoubleComplex {
@@ -312,18 +324,31 @@ impl Arithmetic for DoubleDouble {
             });
         }
         // sqrt(z) = u + i v with u >= 0, from the larger of the two real parts
-        // to avoid cancellation.
+        // to avoid cancellation. The radicand is first scaled by an even
+        // power of two that brings its larger component near one, exactly,
+        // so that its squared modulus neither overflows nor underflows; the
+        // root is scaled back by the square root of that power.
+        let exponent = re.abs().max(im.abs()).log2().floor() as i32;
+        let half = exponent.div_euclid(2);
+        // 2^-half twice: one factor 2^-(2 half) would leave the binary64
+        // range for subnormal radicands.
+        let down = DoubleFloat::from(2.0_f64.powi(-half));
+        let up = DoubleFloat::from(2.0_f64.powi(half));
+        let (x, y) = (a.re * down * down, a.im * down * down);
         let two = DoubleFloat::from(2.0);
-        let norm = (a.re * a.re + a.im * a.im).sqrt();
+        let norm = (x * x + y * y).sqrt();
         let (u, v) = if re >= 0.0 {
-            let u = ((norm + a.re) / two).sqrt();
-            (u, a.im / (two * u))
+            let u = ((norm + x) / two).sqrt();
+            (u, y / (two * u))
         } else {
-            let v = ((norm - a.re) / two).sqrt();
+            let v = ((norm - x) / two).sqrt();
             let v = if im < 0.0 { -v } else { v };
-            (a.im / (two * v), v)
+            (y / (two * v), v)
         };
-        Ok(DoubleComplex { re: u, im: v })
+        Ok(DoubleComplex {
+            re: u * up,
+            im: v * up,
+        })
     }
     fn magnitude(self, a: &DoubleComplex) -> f64 {
         a.re.to_f64().hypot(a.im.to_f64())
