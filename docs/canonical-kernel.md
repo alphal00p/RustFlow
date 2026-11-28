@@ -73,9 +73,18 @@ against every singular polynomial, the exact domain test of the destination is
 not repeated when the identity carries no caller-supplied conditions; with such
 conditions the full `CachedBoundary::validate` runs as usual.
 
+Also exact, once per transport, is the restriction to the segment of every
+polynomial without root generators: each radicand, and the numerator and
+denominator of each letter that contains no registered root. At a chart center
+these polynomials in the segment parameter are Taylor-shifted in exact
+rational arithmetic and only then rounded. Their value and every derivative at
+the center are therefore correctly rounded, whatever the cancellation between
+the terms of the letter: `u = b - s - t` at a point where `u` is ten orders of
+magnitude smaller than `s` costs no digits.
+
 Everything else is numerical. At a chart center the registered roots are
-recomputed from their radicands on the sheet selected by continuation, the
-letters are expanded as short series in the segment parameter, and
+recomputed from their radicands on the sheet selected by continuation, letters
+that contain roots are expanded as short series in the working arithmetic, and
 `dlog(L_a)` follows by series division. The solution coefficients then satisfy
 `(k + 1) Y_{e, k+1} = sum_l A_l Y_{e-1, k-l}` with `A = sum_a M_a dlog(L_a)`.
 
@@ -84,8 +93,17 @@ letters are expanded as short series in the segment parameter, and
 Requests with `digits + guard_digits + arithmetic_guard_digits <= 27` use
 Symbolica's 106-bit `DoubleFloat`. The convolutions of the recurrence
 accumulate error-free products in a double-double accumulator and use the
-processor's fused multiply-add when it is detected at run time. If the rounding
-estimate of a chart exceeds its budget the call restarts in MPFR arithmetic.
+processor's fused multiply-add when it is detected at run time.
+
+If the rounding estimate of a chart alone exceeds its budget, the run stops.
+When a budget one digit above that estimate still leaves at least one guard
+digit beyond `digits`, the transport is repeated in double-double arithmetic
+with that relaxed budget, up to three times; otherwise, or when the relaxed run
+misses the requested digits, the call restarts in MPFR arithmetic with the full
+budget. `KernelDiagnostics::budget_digits` and `budget_relaxations` report what
+was used. The requested `digits` are always checked against the final
+estimate, so a relaxation can only cost speed, never the accuracy contract.
+
 Larger requests start in MPFR at `digits + guard_digits +
 arithmetic_guard_digits + 8` decimal digits, at least 40. MPFR precision is
 raised up to `max_precision_attempts` times on further rounding failures.
@@ -97,6 +115,14 @@ the segment parameter. A step covers at most `R / 4`. Its Taylor order is the
 smallest that reaches the local budget for the ratio `step / R`, at least 8 and
 at most `series_order`; a small `series_order` shortens the step instead. A
 rejected step is halved inside the same chart, up to eight times.
+
+Every series of a chart is expanded in `m = (l - center) / h`, where `h` is the
+first proposed step of that chart, so the step ends at `m = 1` (or `1/2`,
+`1/4`, ... after halvings). The Taylor coefficients then decrease like
+`(h / R)^k <= 4^-k` instead of growing like `R^-k`, and no error account
+overflows binary64 however close the destination lies to a singular surface.
+A non-finite value or error account is a hard `Error::Numerical`; it is never
+mistaken for insufficient precision.
 
 ## Error estimate
 
@@ -131,13 +157,22 @@ coefficient.
   `sum_{n < orders} I^n / n!`, so a coefficient's error is at most
   `w_i * growth * (inherited + sum of local estimates)` plus the rounding of
   the last evaluation, with
-  `inherited = max_i(boundary_error_i / w_i) + 10^-verified_digits`.
+  `inherited = max_i(boundary_error_i / w_i) + floor` and
+  `floor = 10^-verified_digits`, as in the checked interface.
 - **Componentwise.** An error of epsilon order `e` obeys
   `err_e' = A err_{e-1} + D_e`. With the lower order bounded at the end of a
   step, where its bound is largest,
   `bound_e(end) <= bound_e(start) + local_e + (integral of |A| over the step) bound_{e-1}(end)`,
   row by row through the sparse connection. The start values are
-  `boundary_error_i + 10^-verified_digits * w_i`, the same floor as above.
+  `boundary_error_i + floor * w_i`, with the same floor as above.
+
+The floor keeps a boundary's claimed digits, not its per-coefficient errors, as
+the measure of what is known. A boundary that the kernel itself returned
+(its provenance starts with `single numerical pass of the canonical kernel`)
+carries complete per-coefficient estimates and advertises two digits fewer
+than they support; for such a source the floor is zero
+(`KernelRequest::errors_are_complete`). Without this, every hop of a chain
+would lose at least two digits to the floor and long second hops would fail.
 
 Both use the moduli of the connection series of each chart, with a geometric
 remainder, as the integral of `|A|`. The weighted bound multiplies the worst
@@ -187,9 +222,22 @@ reported error:
   root germs and at three accuracy requests;
 - a system without roots at nine epsilon orders, where the first step
   proposals fail the local budget and are halved inside their chart;
+- a destination `10^-8` from the zero of the letter `1000 - x - y`, which
+  stays in double-double arithmetic at 16 + 8 digits only because root-free
+  letters are evaluated exactly (before that change: `insufficient working
+  precision (at least 2684 bits)`);
+- the same approach with a letter that contains a root, where the rounding
+  estimate exceeds a `10^-24` budget: the run is repeated in double-double
+  arithmetic with a relaxed budget at 16 + 8 digits and escalated to MPFR at
+  24 + 3 digits;
+- a destination `10^-10` from a square-root branch point at 16 + 4, 16 + 8 and
+  20 + 6 digits, about 80 charts of orders up to 48 (before the scaled chart
+  variable: `did not meet its local error budget after 8 halvings`);
 - propagation of inherited boundary uncertainty and the two accuracy failures;
 - a chain of two kernel transports against the direct one, and a checked
   transport that starts from a kernel boundary held in a bank;
+- that a kernel source is inherited without the uniform floor and the same
+  values with supplied evidence with it;
 - rejection of singular segments and destinations, wrong germs, foreign
   boundaries and cancelled calls;
 - bitwise equal results from concurrent and sequential calls on one flow;
@@ -198,9 +246,11 @@ reported error:
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent
 boundary record. Its ignored test covers all sixteen records, their sixteen
-partner paths, the checked interface on each record and a restart in MPFR
-arithmetic. Unit tests in `src/algebraic/kernel.rs` cover the series
-arithmetic, the double-double accumulation against MPFR and the exact segment
-tests.
+partner paths, the checked interface on each record, a long nonplanar path
+whose rounding exceeds a `10^-27` budget and is repeated in double-double
+arithmetic with a relaxed budget, and the same path in MPFR arithmetic. Unit
+tests in `src/algebraic/kernel.rs` cover the series arithmetic, the
+double-double accumulation against MPFR, the exact segment tests and the exact
+Taylor shift of root-free polynomials.
 
 Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).

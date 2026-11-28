@@ -9,7 +9,12 @@
 //! series of every `dlog(L_a)/dl` at a chart center follows from finite
 //! arithmetic on short series. The exact letters, radicands, constant matrices
 //! and singular polynomials are extracted once per system by
-//! [`CanonicalKernel::new`]; afterwards each transport is numerical.
+//! [`CanonicalKernel::new`]; afterwards each transport is numerical, except
+//! that the root-free radicands and letter parts are restricted exactly to the
+//! segment and Taylor-shifted exactly to each chart center before they are
+//! rounded, which removes their cancellation near the surfaces where they
+//! vanish. Each chart is expanded in its own step as unit, so its
+//! coefficients stay in range however close a singular point is.
 //!
 //! One integration is performed, in double-double or MPFR arithmetic chosen
 //! from the requested digits. Its error estimate does not come from a second
@@ -50,6 +55,12 @@ const DOUBLE_DOUBLE_DIGITS: u32 = 27;
 const ARITHMETIC_RESERVE_DIGITS: u32 = 8;
 /// Largest `digits + guard_digits`: error estimates are kept in binary64.
 const MAX_LOCAL_DIGITS: u32 = 280;
+/// Double-double runs repeated with a relaxed local budget, after rounding
+/// exceeded the requested one, before the arithmetic is escalated.
+const MAX_BUDGET_RELAXATIONS: usize = 3;
+/// Beginning of the provenance of every boundary the kernel returns through
+/// [`crate::RustFlow::transport_from`].
+pub(crate) const KERNEL_PROVENANCE: &str = "single numerical pass of the canonical kernel";
 
 // ---------------------------------------------------------------------------
 // Exact data
@@ -945,9 +956,10 @@ struct NumericFraction<N> {
     denominator: Option<NumericPolynomial<N>>,
 }
 
-/// Exact constants rounded once to one arithmetic.
+/// Exact constants rounded once to one arithmetic. Radicands and root-free
+/// letter parts are not needed here: they are restricted exactly to each
+/// segment.
 struct Tables<A: Arithmetic> {
-    radicands: Vec<NumericFraction<A::Number>>,
     letters: Vec<NumericFraction<A::Number>>,
     /// For every entry: its letters with their rounded constants and moduli.
     constants: Vec<Vec<(usize, A::Number, f64)>>,
@@ -998,11 +1010,6 @@ impl<A: Arithmetic> Tables<A> {
     }
     fn new(ar: A, kernel: &CanonicalKernel) -> Self {
         Self {
-            radicands: kernel
-                .radicands
-                .iter()
-                .map(|f| Self::fraction(ar, f))
-                .collect(),
             letters: kernel
                 .letters
                 .iter()
@@ -1194,6 +1201,117 @@ fn logarithmic_derivative<A: Arithmetic>(ar: A, f: &[A::Number], length: usize) 
     result
 }
 
+// ---------------------------------------------------------------------------
+// Exact restrictions to one segment
+// ---------------------------------------------------------------------------
+
+/// Exact restriction of a polynomial in the variables alone to the segment
+/// `x(l) = start + l direction`: its coefficients of `l^k`, `k = 0..=degree`.
+#[derive(Clone, Debug)]
+struct LinePolynomial(Vec<(Rational, Rational)>);
+
+impl LinePolynomial {
+    /// Coefficients of `p(center + unit m)` in `m`, the first `length` of them,
+    /// in exact arithmetic. Both `center` and `unit` are exact rationals, so the
+    /// value and every derivative at the chart center are exact before they are
+    /// rounded once; differences such as `b - s - t` at a point close to the
+    /// surface where they vanish lose nothing to cancellation.
+    fn shifted(
+        &self,
+        center: &Rational,
+        unit: &Rational,
+        length: usize,
+    ) -> Vec<(Rational, Rational)> {
+        // Taylor shift by repeated synthetic division: afterwards
+        // b_k = sum_{j >= k} binomial(j, k) a_j center^(j - k).
+        let mut b = self.0.clone();
+        let degree = b.len() - 1;
+        if !center.is_zero() {
+            for i in 0..degree {
+                for j in (i..degree).rev() {
+                    let (re, im) = (&b[j + 1].0 * center, &b[j + 1].1 * center);
+                    b[j].0 = &b[j].0 + &re;
+                    b[j].1 = &b[j].1 + &im;
+                }
+            }
+        }
+        b.truncate(length);
+        let mut power = Rational::one();
+        for coefficient in b.iter_mut().skip(1) {
+            power = &power * unit;
+            coefficient.0 = &coefficient.0 * &power;
+            coefficient.1 = &coefficient.1 * &power;
+        }
+        b
+    }
+}
+
+/// Exact restrictions to one segment of every polynomial without root
+/// generators: all radicands, and the numerators and denominators of the
+/// root-free letters. `None` marks a part that contains a registered root and
+/// is therefore evaluated numerically.
+#[derive(Debug)]
+struct ExactLine {
+    radicands: Vec<(LinePolynomial, Option<LinePolynomial>)>,
+    letters: Vec<(Option<LinePolynomial>, Option<LinePolynomial>)>,
+}
+
+impl ExactLine {
+    fn new(kernel: &CanonicalKernel, powers: &[Vec<Vec<(Rational, Rational)>>]) -> Self {
+        let restrict = |polynomial: &Polynomial| -> Option<LinePolynomial> {
+            if polynomial.groups.iter().any(|group| group.pattern != 0) {
+                return None;
+            }
+            let terms = polynomial
+                .groups
+                .iter()
+                .flat_map(|group| &group.terms)
+                .map(|term| {
+                    (
+                        (term.re.clone(), term.im.clone()),
+                        term.exponents.as_slice(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut line = line_polynomial(
+                Exact,
+                terms.iter().map(|(c, e)| (c, *e)),
+                powers,
+                usize::MAX - 1,
+            );
+            while line.len() > 1 && Exact.is_zero(line.last().unwrap()) {
+                line.pop();
+            }
+            Some(LinePolynomial(line))
+        };
+        Self {
+            radicands: kernel
+                .radicands
+                .iter()
+                .map(|radicand| {
+                    (
+                        restrict(&radicand.numerator).expect("radicands are root-free"),
+                        radicand
+                            .denominator
+                            .as_ref()
+                            .map(|d| restrict(d).expect("radicands are root-free")),
+                    )
+                })
+                .collect(),
+            letters: kernel
+                .letters
+                .iter()
+                .map(|letter| {
+                    (
+                        restrict(&letter.numerator),
+                        letter.denominator.as_ref().and_then(restrict),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Series of the registered roots and of every `dlog(letter)/dl` at one center.
 struct Connection<A: Arithmetic> {
     /// Root series with `order + 1` coefficients each.
@@ -1258,33 +1376,35 @@ impl CanonicalKernel {
         (result, scale)
     }
 
-    /// Value of every radicand at an exact point of the line.
+    /// Series of every radicand at the exact chart center `parameter` in the
+    /// chart variable `m = (l - parameter) / unit`, from its exact restriction
+    /// to the segment, rounded once.
     fn radicand_series<A: Arithmetic>(
         &self,
         ar: A,
-        tables: &Tables<A>,
-        powers: &[Vec<Vec<A::Number>>],
-        center_moduli: &[f64],
+        exact: &ExactLine,
+        parameter: &Rational,
+        unit: &Rational,
         order: usize,
     ) -> Result<Vec<Vec<A::Number>>> {
-        let unit = [vec![ar.one()]];
-        tables
+        let round = |polynomial: &LinePolynomial| -> Vec<A::Number> {
+            let mut series = polynomial
+                .shifted(parameter, unit, order + 1)
+                .iter()
+                .map(|(re, im)| ar.rational(re, im))
+                .collect::<Vec<_>>();
+            series.resize(order + 1, ar.zero());
+            series
+        };
+        exact
             .radicands
             .iter()
-            .map(|radicand| {
-                let (numerator, _) = self.polynomial_series(
-                    ar,
-                    &radicand.numerator,
-                    powers,
-                    center_moduli,
-                    &unit,
-                    order,
-                );
-                let Some(denominator) = &radicand.denominator else {
+            .map(|(numerator, denominator)| {
+                let numerator = round(numerator);
+                let Some(denominator) = denominator else {
                     return Ok(numerator);
                 };
-                let (denominator, _) =
-                    self.polynomial_series(ar, denominator, powers, center_moduli, &unit, order);
+                let denominator = round(denominator);
                 if ar.is_zero(&denominator[0]) {
                     return Err(Error::Numerical(
                         "chart center lies on a pole of a registered radicand".into(),
@@ -1295,24 +1415,49 @@ impl CanonicalKernel {
             .collect()
     }
 
-    /// Roots on their sheets and the connection letters at one chart center.
-    /// `signs` are approximate root values that select the sheet; each root is
-    /// recomputed from its radicand at the working precision.
+    /// Roots on their sheets and the connection letters at the exact chart
+    /// center `parameter`, as series in the chart variable
+    /// `m = (l - parameter) / unit`. `center` is the rounded point and
+    /// `direction` the rounded segment direction times `unit`. `signs` are
+    /// approximate root values that select the sheet; each root is recomputed
+    /// from its radicand at the working precision.
+    ///
+    /// Root-free letter parts come from their exact restriction to the
+    /// segment, so their value and every derivative at the center are rounded
+    /// once from exact numbers. Parts with registered roots are evaluated in
+    /// the working arithmetic, and their cancellation is estimated.
+    #[allow(clippy::too_many_arguments)]
     fn connection<A: Arithmetic>(
         &self,
         ar: A,
         tables: &Tables<A>,
+        exact: &ExactLine,
+        parameter: &Rational,
+        unit: &Rational,
         center: &[A::Number],
         direction: &[A::Number],
         signs: &[A::Number],
         order: usize,
     ) -> Result<Connection<A>> {
-        let powers = linear_powers(ar, center, direction, &self.max_exponents, order);
-        let center_moduli = center
+        let numerical = exact
+            .letters
             .iter()
-            .map(|value| ar.magnitude(value))
-            .collect::<Vec<_>>();
-        let radicands = self.radicand_series(ar, tables, &powers, &center_moduli, order)?;
+            .zip(&tables.letters)
+            .any(|(parts, letter)| {
+                parts.0.is_none() || (letter.denominator.is_some() && parts.1.is_none())
+            });
+        let (powers, center_moduli) = if numerical {
+            (
+                linear_powers(ar, center, direction, &self.max_exponents, order),
+                center
+                    .iter()
+                    .map(|value| ar.magnitude(value))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let radicands = self.radicand_series(ar, exact, parameter, unit, order)?;
         let mut roots = Vec::with_capacity(radicands.len());
         for (radicand, sign) in radicands.iter().zip(signs) {
             let principal = ar.principal_sqrt(&radicand[0])?;
@@ -1348,17 +1493,32 @@ impl CanonicalKernel {
         let epsilon = ar.epsilon();
         let mut letters = Vec::with_capacity(tables.letters.len());
         let mut letter_errors = Vec::with_capacity(tables.letters.len());
-        for letter in &tables.letters {
+        for (letter, parts) in tables.letters.iter().zip(&exact.letters) {
             let mut error = 0.0_f64;
-            let mut part = |polynomial: &NumericPolynomial<A::Number>| -> Result<Vec<A::Number>> {
-                let (series, scale) = self.polynomial_series(
-                    ar,
-                    polynomial,
-                    &powers,
-                    &center_moduli,
-                    &patterns,
-                    order,
-                );
+            let mut part = |polynomial: &NumericPolynomial<A::Number>,
+                            exact: Option<&LinePolynomial>|
+             -> Result<Vec<A::Number>> {
+                let (series, scale) = match exact {
+                    Some(exact) => {
+                        let mut series = exact
+                            .shifted(parameter, unit, order + 1)
+                            .iter()
+                            .map(|(re, im)| ar.rational(re, im))
+                            .collect::<Vec<_>>();
+                        series.resize(order + 1, ar.zero());
+                        // Correctly rounded: no cancellation to account for.
+                        let scale = ar.magnitude(&series[0]);
+                        (series, scale)
+                    }
+                    None => self.polynomial_series(
+                        ar,
+                        polynomial,
+                        &powers,
+                        &center_moduli,
+                        &patterns,
+                        order,
+                    ),
+                };
                 let leading = ar.magnitude(&series[0]);
                 if !(leading > 0.0) || !leading.is_finite() {
                     return Err(Error::Numerical(
@@ -1373,9 +1533,9 @@ impl CanonicalKernel {
                     4.0 * epsilon * (scale / leading) * slope.max(ar.magnitude(&derivative[0]));
                 Ok(derivative)
             };
-            let mut series = part(&letter.numerator)?;
+            let mut series = part(&letter.numerator, parts.0.as_ref())?;
             if let Some(denominator) = &letter.denominator {
-                let other = part(denominator)?;
+                let other = part(denominator, parts.1.as_ref())?;
                 for (value, subtrahend) in series.iter_mut().zip(&other) {
                     *value = ar.sub(value, subtrahend);
                 }
@@ -1589,10 +1749,18 @@ pub struct KernelRequest<'a> {
     pub errors: &'a [Vec<Float>],
     /// Accuracy claimed for the boundary on the scale `max(1, |coefficient|)`.
     pub verified_digits: u32,
+    /// Whether `errors` bound the error of every coefficient on their own, as
+    /// the estimates of a previous kernel transport do. When `false`, the
+    /// uniform floor `10^-verified_digits max(1, |coefficient|)` is added to
+    /// every inherited error, as the checked interface does; that floor keeps
+    /// the claimed digits, not the per-coefficient errors, as the measure of
+    /// the boundary.
+    pub errors_are_complete: bool,
 }
 
 /// What one kernel transport did and how its error estimate is composed.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct KernelDiagnostics {
     /// Accepted charts.
     pub steps: usize,
@@ -1600,6 +1768,10 @@ pub struct KernelDiagnostics {
     pub rejected_steps: usize,
     /// Working precision of the accepted run, in bits per real component.
     pub working_bits: u32,
+    /// Decimal digits of the local error budget of the accepted run:
+    /// `digits + guard_digits`, or fewer after a double-double run was
+    /// repeated with a relaxed budget.
+    pub budget_digits: u32,
     /// Largest Taylor order of any chart.
     pub series_order: usize,
     /// Largest ratio of a step to the distance of the nearest singular point.
@@ -1618,10 +1790,25 @@ pub struct KernelDiagnostics {
     pub rounding_error: f64,
     /// Arithmetics abandoned for insufficient precision before this run.
     pub precision_escalations: usize,
+    /// Double-double runs repeated with a relaxed local budget, because
+    /// rounding alone exceeded the requested budget, before this run.
+    pub budget_relaxations: usize,
+}
+
+/// Retries that preceded one run of [`CanonicalKernel::transport`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Attempts {
+    escalations: usize,
+    relaxations: usize,
+}
+
+fn nonfinite_account() -> Error {
+    Error::Numerical("nonfinite error account in a canonical kernel chart".into())
 }
 
 /// Result of [`CanonicalKernel::transport`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct KernelSolution {
     /// Coefficients at the destination, same layout as the request.
     pub coefficients: Vec<Vec<C>>,
@@ -1686,15 +1873,27 @@ struct Run<'a, A: Arithmetic> {
     kernel: &'a CanonicalKernel,
     ar: A,
     tables: &'a Tables<A>,
+    exact: &'a ExactLine,
     count: usize,
     start: &'a [Rational],
     direction: &'a [Rational],
-    direction_numbers: Vec<A::Number>,
     weights: &'a [f64],
     singularities: &'a Singularities,
     /// Local error budget on the scale `max(1, |value|)`.
     budget: f64,
     max_order: usize,
+    /// Largest local rounding estimate, relative to the budget's scale, of a
+    /// chart that rounding alone kept from its budget.
+    rounding_floor: &'a std::cell::Cell<f64>,
+}
+
+/// Maximum of two error accounts that keeps a NaN instead of dropping it.
+fn nan_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
 }
 
 impl<A: Arithmetic> Run<'_, A> {
@@ -1707,14 +1906,33 @@ impl<A: Arithmetic> Run<'_, A> {
             .collect()
     }
 
-    /// Connection matrix entries at one exact point, from the exact letters.
-    fn matrix_at(&self, parameter: &Rational, signs: &[A::Number]) -> Result<Vec<A::Number>> {
+    /// The segment direction times the chart unit, rounded once.
+    fn scaled_direction(&self, unit: &Rational) -> Vec<A::Number> {
+        let zero = Rational::zero();
+        self.direction
+            .iter()
+            .map(|d| self.ar.rational(&(d * unit), &zero))
+            .collect()
+    }
+
+    /// Connection matrix entries at one exact point, from the exact letters,
+    /// in the chart variable of `unit`.
+    fn matrix_at(
+        &self,
+        parameter: &Rational,
+        unit: &Rational,
+        direction: &[A::Number],
+        signs: &[A::Number],
+    ) -> Result<Vec<A::Number>> {
         let ar = self.ar;
         let connection = self.kernel.connection(
             ar,
             self.tables,
+            self.exact,
+            parameter,
+            unit,
             &self.point(parameter),
-            &self.direction_numbers,
+            direction,
             signs,
             1,
         )?;
@@ -1768,13 +1986,22 @@ impl<A: Arithmetic> Run<'_, A> {
             (((digits + 1.5) / -ratio.log10()).ceil() as usize + 2).clamp(8, self.max_order.max(8));
         diagnostics.series_order = diagnostics.series_order.max(order);
         diagnostics.largest_step_ratio = diagnostics.largest_step_ratio.max(ratio);
+        // Every series of this chart is expanded in m = (l - center) / unit,
+        // with the first proposed step as unit. Its coefficients then fall
+        // like (step / radius)^k instead of growing like radius^-k, so no
+        // account overflows however close the nearest singular point is.
+        let unit = step_exact.clone();
+        let direction = self.scaled_direction(&unit);
 
         let kernel_stage = stage(Stage::KernelSeries);
         let connection = self.kernel.connection(
             ar,
             self.tables,
+            self.exact,
+            center,
+            &unit,
             &self.point(center),
-            &self.direction_numbers,
+            &direction,
             signs,
             order,
         )?;
@@ -1853,11 +2080,14 @@ impl<A: Arithmetic> Run<'_, A> {
                 step_exact = exact_f64(step)?;
             }
             let ratio = step / radius;
+            // The step in the chart variable: 1, then 1/2, 1/4, ... exactly.
+            let span_exact = &step_exact / &unit;
+            let span = span_exact.to_f64();
             // Values, derivatives, Taylor tails and evaluation rounding at
             // the end of the step.
-            let h = ar.rational(&step_exact, &zero);
+            let h = ar.rational(&span_exact, &zero);
             let half_exact = &step_exact / &Rational::from(2);
-            let half = ar.rational(&half_exact, &zero);
+            let half = ar.rational(&(&span_exact / &Rational::from(2)), &zero);
             let mut end = Vec::with_capacity(size);
             let mut end_derivative = Vec::with_capacity(size);
             let mut middle = Vec::with_capacity(size);
@@ -1879,9 +2109,9 @@ impl<A: Arithmetic> Run<'_, A> {
                     sum += term;
                     if k + 6 > order {
                         // |c_k| radius^k, expressed at the truncation order.
-                        tail = tail.max(term * ratio.powi((order - k) as i32));
+                        tail = nan_max(tail, term * ratio.powi((order - k) as i32));
                     }
-                    power *= step;
+                    power *= span;
                 }
                 // Coefficients of a solution that is regular inside the disk
                 // grow no faster than radius^-k, so the neglected terms are
@@ -1899,12 +2129,17 @@ impl<A: Arithmetic> Run<'_, A> {
             };
             let end_parameter = center + &step_exact;
             let end_roots = roots_at(&h);
-            let end_matrix = match self.matrix_at(&end_parameter, &end_roots) {
+            let end_matrix = match self.matrix_at(&end_parameter, &unit, &direction, &end_roots) {
                 Ok(matrix) => matrix,
                 Err(Error::Accuracy(_)) => continue,
                 Err(error) => return Err(error),
             };
-            let middle_matrix = match self.matrix_at(&(center + &half_exact), &roots_at(&half)) {
+            let middle_matrix = match self.matrix_at(
+                &(center + &half_exact),
+                &unit,
+                &direction,
+                &roots_at(&half),
+            ) {
                 Ok(matrix) => matrix,
                 Err(Error::Accuracy(_)) => continue,
                 Err(error) => return Err(error),
@@ -1946,13 +2181,13 @@ impl<A: Arithmetic> Run<'_, A> {
             let entry_integrals = matrix_moduli
                 .iter()
                 .map(|moduli| {
-                    let mut power = step;
+                    let mut power = span;
                     let mut sum = 0.0;
                     let mut last = 0.0;
                     for (l, modulus) in moduli.iter().enumerate() {
                         last = modulus * power / (l + 1) as f64;
                         sum += last;
-                        power *= step;
+                        power *= span;
                     }
                     sum + last * ratio / (1.0 - ratio)
                 })
@@ -1964,11 +2199,14 @@ impl<A: Arithmetic> Run<'_, A> {
                     for index in self.kernel.rows[row].clone() {
                         let column = (e - 1) * n + self.kernel.entries[index].column;
                         norm += entry_integrals[index] * self.weights[column];
-                        rounding += matrix_errors[index] * step * sums[column];
+                        rounding += matrix_errors[index] * span * sums[column];
                     }
-                    integrated_norm = integrated_norm.max(norm / self.weights[e * n + row]);
+                    integrated_norm = nan_max(integrated_norm, norm / self.weights[e * n + row]);
                     kernel_rounding[e * n + row] = rounding;
                 }
+            }
+            if !integrated_norm.is_finite() {
+                return Err(nonfinite_account());
             }
             let mut truncation = 0.0_f64;
             let mut rounding = 0.0_f64;
@@ -1976,30 +2214,43 @@ impl<A: Arithmetic> Run<'_, A> {
             let mut local = Vec::with_capacity(size);
             let mut accepted = true;
             let mut precision_limited = false;
+            let mut rounding_floor = 0.0_f64;
             for i in 0..size {
-                let scale = ar.magnitude(&end[i]).max(1.0);
-                if !scale.is_finite() {
+                // Test before taking the maximum with one, which would hide
+                // a NaN.
+                let magnitude = ar.magnitude(&end[i]);
+                if !magnitude.is_finite() {
                     return Err(Error::Numerical(
                         "nonfinite value in canonical kernel transport".into(),
                     ));
                 }
-                let local_truncation = (step * end_defect[i].max(middle_defect[i])).max(tails[i]);
+                let scale = magnitude.max(1.0);
+                let local_truncation =
+                    nan_max(span * nan_max(end_defect[i], middle_defect[i]), tails[i]);
                 // Rounding of the recurrence and of the defect evaluation
                 // itself, of the letters, and of the final evaluation.
-                let noise = 4.0 * epsilon * step * end_scale[i].max(middle_scale[i]);
+                let noise = 4.0 * epsilon * span * nan_max(end_scale[i], middle_scale[i]);
                 let horner_rounding = 4.0 * epsilon * sums[i];
                 let local_rounding = noise + kernel_rounding[i] + horner_rounding;
-                if !(local_truncation + local_rounding <= self.budget * scale) {
+                if !local_truncation.is_finite() || !local_rounding.is_finite() {
+                    return Err(nonfinite_account());
+                }
+                if local_truncation + local_rounding > self.budget * scale {
                     accepted = false;
                     // A step cannot shrink what rounding alone exceeds.
-                    if !(local_rounding <= self.budget * scale) {
+                    if local_rounding > self.budget * scale {
                         precision_limited = true;
+                        rounding_floor = rounding_floor.max(local_rounding / scale);
                     }
                 }
                 truncation = truncation.max(local_truncation / self.weights[i]);
                 rounding = rounding.max(local_rounding / self.weights[i]);
                 evaluation.push(horner_rounding);
                 local.push(local_truncation + local_rounding);
+            }
+            if precision_limited {
+                self.rounding_floor
+                    .set(self.rounding_floor.get().max(rounding_floor));
             }
             if accepted {
                 return Ok((
@@ -2088,10 +2339,15 @@ impl CanonicalKernel {
     /// largest Taylor order of a chart; the order actually used follows from
     /// the step length. Double-double arithmetic is used when
     /// `digits + guard_digits + arithmetic_guard_digits` fits it and replaced
-    /// by MPFR arithmetic otherwise, or when its rounding exceeds the local
-    /// budget. The call fails with [`Error::Accuracy`] if the error estimate
-    /// including the inherited boundary error misses the requested digits,
-    /// and with [`Error::Unsupported`] if the segment meets a singular point.
+    /// by MPFR arithmetic otherwise. When rounding alone exceeds the local
+    /// budget of a chart, the run is first repeated in double-double
+    /// arithmetic with a budget one digit above the rounding estimate, as
+    /// long as that budget keeps at least one guard digit beyond `digits`, and
+    /// only then escalated to MPFR. The call fails with [`Error::Accuracy`] if
+    /// the error estimate including the inherited boundary error misses the
+    /// requested digits, with [`Error::Unsupported`] if the segment meets a
+    /// singular point, and with [`Error::Numerical`] if a value or an error
+    /// account is not finite.
     pub fn transport(
         &self,
         request: &KernelRequest<'_>,
@@ -2153,30 +2409,86 @@ impl CanonicalKernel {
             .checked_add(options.arithmetic_guard_digits)
             .and_then(|digits| digits.checked_add(ARITHMETIC_RESERVE_DIGITS))
             .ok_or_else(|| Error::Limit("working precision overflow".into()))?;
-        let mut escalations = 0;
+        // Exact restrictions of every root-free radicand and letter part to
+        // this segment, shared by all arithmetics and retries.
+        let exact = {
+            let _stage = stage(Stage::Compilation);
+            let gaussian = |values: &[Rational]| {
+                values
+                    .iter()
+                    .map(|x| (x.clone(), Rational::zero()))
+                    .collect::<Vec<_>>()
+            };
+            let powers = linear_powers(
+                Exact,
+                &gaussian(&start),
+                &gaussian(&direction),
+                &self.max_exponents,
+                usize::MAX - 1,
+            );
+            ExactLine::new(self, &powers)
+        };
+        let mut attempts = Attempts::default();
         let mut last = None;
         if local_digits.saturating_add(options.arithmetic_guard_digits) <= DOUBLE_DOUBLE_DIGITS {
             let mut owned = None;
             let tables = self.tables(DoubleDouble, Some(&self.double_tables), &mut owned);
-            match self.run(
-                DoubleDouble,
-                tables,
-                request,
-                &start,
-                &direction,
-                &singularities,
-                options,
-                context,
-                escalations,
-            ) {
-                Err(Error::InsufficientPrecision {
-                    minimum_bits,
+            let mut budget_digits = local_digits;
+            loop {
+                let floor = std::cell::Cell::new(0.0);
+                match self.run(
+                    DoubleDouble,
+                    tables,
+                    &exact,
+                    request,
+                    &start,
+                    &direction,
+                    &singularities,
+                    options,
                     context,
-                }) => {
-                    escalations += 1;
-                    last = Some((minimum_bits, context));
+                    budget_digits,
+                    &floor,
+                    attempts,
+                ) {
+                    Err(Error::InsufficientPrecision {
+                        minimum_bits,
+                        context,
+                    }) => {
+                        // Rounding alone exceeded the local budget. While the
+                        // requested digits remain reachable with at least one
+                        // guard digit, repeat in double-double arithmetic with
+                        // a budget one digit above the largest rounding
+                        // estimate before paying for multiprecision.
+                        let floor = floor.get();
+                        let relaxed = (-(10.0 * floor).log10()).floor();
+                        if attempts.relaxations < MAX_BUDGET_RELAXATIONS
+                            && floor > 0.0
+                            && relaxed.is_finite()
+                            && relaxed >= f64::from(options.digits + 1)
+                            && relaxed < f64::from(budget_digits)
+                        {
+                            attempts.relaxations += 1;
+                            budget_digits = relaxed as u32;
+                            continue;
+                        }
+                        attempts.escalations += 1;
+                        last = Some((minimum_bits, context));
+                    }
+                    // A relaxed budget that misses the requested digits does
+                    // not decide the request: the full budget in
+                    // multiprecision arithmetic may still meet it.
+                    Err(Error::Accuracy(message)) if attempts.relaxations > 0 => {
+                        attempts.escalations += 1;
+                        last = Some((
+                            2 * DoubleDouble.bits(),
+                            format!(
+                                "double-double arithmetic with a relaxed local budget of {budget_digits} digits: {message}"
+                            ),
+                        ));
+                    }
+                    other => return other,
                 }
-                other => return other,
+                break;
             }
         }
         let mut digits = arithmetic_digits.max(40);
@@ -2191,19 +2503,22 @@ impl CanonicalKernel {
             match self.run(
                 p,
                 tables,
+                &exact,
                 request,
                 &start,
                 &direction,
                 &singularities,
                 options,
                 context,
-                escalations,
+                local_digits,
+                &std::cell::Cell::new(0.0),
+                attempts,
             ) {
                 Err(Error::InsufficientPrecision {
                     minimum_bits,
                     context,
                 }) => {
-                    escalations += 1;
+                    attempts.escalations += 1;
                     digits = Precision::refinement_digits(digits, minimum_bits)?;
                     last = Some((minimum_bits, context));
                 }
@@ -2217,18 +2532,25 @@ impl CanonicalKernel {
         })
     }
 
+    /// One integration in arithmetic `ar` with the local budget
+    /// `10^-budget_digits`. A chart whose rounding alone exceeds the budget
+    /// raises `rounding_floor` to its relative rounding estimate and ends the
+    /// run with [`Error::InsufficientPrecision`].
     #[allow(clippy::too_many_arguments)]
     fn run<A: Arithmetic>(
         &self,
         ar: A,
         tables: &Tables<A>,
+        exact: &ExactLine,
         request: &KernelRequest<'_>,
         start: &[Rational],
         direction: &[Rational],
         singularities: &Singularities,
         options: &FlowOptions,
         context: &RunContext,
-        escalations: usize,
+        budget_digits: u32,
+        rounding_floor: &std::cell::Cell<f64>,
+        attempts: Attempts,
     ) -> Result<KernelSolution> {
         let n = self.dimension;
         let count = request.coefficients.len();
@@ -2262,11 +2584,18 @@ impl CanonicalKernel {
                 "canonical kernel boundary errors must be finite and nonnegative".into(),
             ));
         }
-        let floor = 10.0_f64.powi(-(request.verified_digits as i32));
+        // Unless the boundary's errors are complete per coefficient, as the
+        // kernel's own are, no coefficient is taken to be better known than
+        // the boundary's claimed digits: the checked interface adds the same
+        // floor to inherited errors.
+        let floor = if request.errors_are_complete {
+            0.0
+        } else {
+            10.0_f64.powi(-(request.verified_digits as i32))
+        };
         inherited += floor;
-        // Componentwise bounds, with and without the inherited error. They
-        // use the same floor as the weighted bound: no coefficient is taken
-        // to be better known than the boundary's claimed digits.
+        // Componentwise bounds, with and without the inherited error, with
+        // the same floor as the weighted bound.
         let mut componentwise = request
             .errors
             .iter()
@@ -2277,33 +2606,34 @@ impl CanonicalKernel {
         let mut componentwise_transport = vec![0.0; size];
         let mut diagnostics = KernelDiagnostics {
             working_bits: ar.bits(),
+            budget_digits,
             inherited_error: inherited,
-            precision_escalations: escalations,
+            precision_escalations: attempts.escalations,
+            budget_relaxations: attempts.relaxations,
             ..Default::default()
         };
         let run = Run {
             kernel: self,
             ar,
             tables,
+            exact,
             count,
             start,
             direction,
-            direction_numbers: direction.iter().map(|d| ar.rational(d, &zero)).collect(),
             weights: &weights,
             singularities,
-            budget: 10.0_f64.powi(-((options.digits + options.guard_digits) as i32)),
+            budget: 10.0_f64.powi(-(budget_digits as i32)),
             max_order: options.series_order,
+            rounding_floor,
         };
+        let one = Rational::one();
         // Roots on the requested sheets at the boundary point.
         let mut signs = Vec::with_capacity(self.roots.len());
         if let Some(germ) = request.germ {
-            let center = run.point(&zero);
-            let powers = linear_powers(ar, &center, &run.direction_numbers, &self.max_exponents, 0);
-            let moduli = center.iter().map(|x| ar.magnitude(x)).collect::<Vec<_>>();
             for (root, radicand) in self
                 .roots
                 .iter()
-                .zip(self.radicand_series(ar, tables, &powers, &moduli, 0)?)
+                .zip(self.radicand_series(ar, exact, &zero, &one, 0)?)
             {
                 let principal = ar.principal_sqrt(&radicand[0])?;
                 signs.push(match germ.sheets[root] {
@@ -2312,7 +2642,6 @@ impl CanonicalKernel {
                 });
             }
         }
-        let one = Rational::one();
         let mut center = Rational::zero();
         let mut evaluation = vec![0.0; size];
         while center < one {
@@ -2359,14 +2688,11 @@ impl CanonicalKernel {
         } else {
             // Compare the continued roots with the principal roots at the
             // exact destination.
-            let point = run.point(&one);
-            let powers = linear_powers(ar, &point, &run.direction_numbers, &self.max_exponents, 0);
-            let moduli = point.iter().map(|x| ar.magnitude(x)).collect::<Vec<_>>();
             let mut sheets = BTreeMap::new();
             for ((root, radicand), value) in self
                 .roots
                 .iter()
-                .zip(self.radicand_series(ar, tables, &powers, &moduli, 0)?)
+                .zip(self.radicand_series(ar, exact, &one, &one, 0)?)
                 .zip(&signs)
             {
                 let principal = ar.principal_sqrt(&radicand[0])?;
@@ -2403,9 +2729,7 @@ impl CanonicalKernel {
                 let total = (weighted + weights[index] * amplification * inherited)
                     .min(componentwise[index]);
                 if !total.is_finite() {
-                    return Err(Error::Accuracy(
-                        "canonical kernel error estimate exceeds the numerical range".into(),
-                    ));
+                    return Err(nonfinite_account());
                 }
                 worst = worst.max(total / ar.magnitude(value).max(1.0));
                 row.push(ar.export(value, bits));
@@ -2722,6 +3046,44 @@ mod tests {
         assert!(kernel.letters[1].denominator.is_some());
         // x, x + y, 1 + x y, and the norm x y of 1 +- r.
         assert!(kernel.singular_polynomials() >= 3);
+    }
+
+    #[test]
+    fn exact_restrictions_shift_and_scale_without_rounding() {
+        let r = |n: i64, d: i64| Rational::from((n, d));
+        // p(l) = 2 - 3 l + l^3 + i (1 + l^2) at center 1/2 in m = (l - 1/2) / (1/8):
+        // p(1/2 + m/8) = 5/8 + i 5/4 + (-9/4 + i 1) m/8 + (3/2 + i) m^2/64 + m^3/512.
+        let p = LinePolynomial(vec![
+            (r(2, 1), r(1, 1)),
+            (r(-3, 1), r(0, 1)),
+            (r(0, 1), r(1, 1)),
+            (r(1, 1), r(0, 1)),
+        ]);
+        let shifted = p.shifted(&r(1, 2), &r(1, 8), 4);
+        let expected = [
+            (r(5, 8), r(5, 4)),
+            (r(-9, 32), r(1, 8)),
+            (r(3, 128), r(1, 64)),
+            (r(1, 512), r(0, 1)),
+        ];
+        assert_eq!(shifted, expected);
+        assert_eq!(p.shifted(&r(1, 2), &r(1, 8), 2), expected[..2]);
+        // A center close to a zero keeps the small value exactly: for
+        // u = 1000 - x - y on x = 600, y = 399 + l, u(1 - 10^-12) = 10^-12.
+        let u = LinePolynomial(vec![(r(1, 1), r(0, 1)), (r(-1, 1), r(0, 1))]);
+        let tiny = r(1, 1_000_000_000_000);
+        let near = u.shifted(&(&Rational::one() - &tiny), &r(1, 1), 1);
+        assert_eq!(near[0], (tiny, r(0, 1)));
+    }
+
+    #[test]
+    fn error_account_maxima_keep_nan() {
+        assert!(nan_max(f64::NAN, 1.0).is_nan());
+        assert!(nan_max(1.0, f64::NAN).is_nan());
+        assert_eq!(nan_max(1.0, 2.0), 2.0);
+        assert_eq!(nan_max(3.0, f64::INFINITY), f64::INFINITY);
+        // The standard maximum drops a NaN, which the accounts must not.
+        assert_eq!(f64::NAN.max(1.0), 1.0);
     }
 
     #[test]

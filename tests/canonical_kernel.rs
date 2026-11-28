@@ -434,6 +434,21 @@ fn kernel_rejects_singular_paths_wrong_sheets_and_foreign_boundaries() -> Result
         run(&[("x", "3/4"), ("y", "2")], None),
         Err(Error::InvalidInput(_))
     ));
+    // A germ that does not name exactly the registered roots is reported as
+    // such, not as a change of sheet along the path.
+    match run(
+        &[("x", "3/4"), ("y", "2")],
+        Some(&germ(&[
+            ("u", RootSheet::Principal),
+            ("w", RootSheet::Principal),
+        ])),
+    ) {
+        Err(Error::InvalidInput(message)) => assert!(
+            message.contains("must name exactly the registered roots"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
     // A boundary of another identity is refused.
     let other = logarithm_flow()?;
     assert!(matches!(
@@ -746,5 +761,237 @@ fn kernel_boundaries_chain_and_enter_a_checked_bank() -> Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+/// One letter `1000 - x - y` with `x` fixed: `Y = (u / u0)^eps` for
+/// `u = 1000 - x - y`, so the coefficients are `log(u / u0)^k / k!`.
+fn cancelling_flow(root: bool) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    // With `root`, the letter is multiplied by `1 + r`, `r^2 = x`, which is
+    // constant along the paths below; its value is then evaluated in the
+    // working arithmetic, with the cancellation of `1000 - x - y` estimated.
+    let (letter, roots) = if root {
+        (
+            "(1000 - x - y)*(1 + r)",
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom("x"),
+            }],
+        )
+    } else {
+        ("1000 - x - y", vec![])
+    };
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x"), symbol("y")],
+            &[atom(letter)],
+            &[vec![vec![Atom::one()]]],
+            roots,
+        )?,
+        &[atom("U")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "x > 1 and x + y < 1000; explicit root germ",
+    )
+}
+
+fn check_logarithm_series(
+    p: Precision,
+    result: &symbolica_amflow::physical_transport::KernelTransport,
+    ratio: &ComplexFloat,
+) {
+    let logarithm = p.log(ratio);
+    let mut expected = p.i(1);
+    for order in 0..4 {
+        if order > 0 {
+            expected = p.div(&p.mul(&expected, &logarithm), &p.i(order as i64));
+        }
+        let value = &result.boundary.coefficients[order][0];
+        let reported = &result.transport_errors[order][0];
+        assert!(
+            within(p, value, &expected, reported),
+            "order {order}: {value} vs {expected}, reported {reported}"
+        );
+    }
+}
+
+#[test]
+fn exact_letter_values_keep_near_singular_destinations_in_double_double() -> Result<()> {
+    // u = 1000 - x - y falls from 1 to 10^-8 at x = 600: the letter value is
+    // a difference of numbers of order 10^3 that is ten orders of magnitude
+    // smaller. Evaluated in double-double arithmetic its rounding would
+    // exceed a 10^-24 budget long before the destination. The kernel restricts
+    // root-free letters exactly to the segment and rounds their values and
+    // derivatives at each exact chart center once, so it stays in
+    // double-double arithmetic without relaxing its budget.
+    let flow = cancelling_flow(false)?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let source = unit_seed(&flow, point(&[("x", "600"), ("y", "399")]), None, 45)?;
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "600"), ("y", "400 - 1/100000000")]),
+        None,
+        range,
+        &options(16, 8),
+        &RunContext::default(),
+    )?;
+    let diagnostics = result.diagnostics.as_ref().unwrap();
+    assert_eq!(diagnostics.working_bits, 106, "{diagnostics:?}");
+    assert_eq!(diagnostics.precision_escalations, 0);
+    assert_eq!(diagnostics.budget_relaxations, 0);
+    assert_eq!(diagnostics.budget_digits, 24);
+    // About eight charts per decade of approach.
+    assert!(diagnostics.steps > 40, "{diagnostics:?}");
+    assert!(result.boundary.accuracy.verified_digits() >= 16);
+    check_logarithm_series(p, &result, &p.div(&p.i(1), &p.i(100_000_000)));
+    Ok(())
+}
+
+#[test]
+fn rounding_beyond_the_budget_relaxes_it_in_double_double_or_escalates() -> Result<()> {
+    // The same approach, u from 1 to 10^-4, with the letter multiplied by
+    // 1 + r: its value contains a registered root and is evaluated in the
+    // working arithmetic, where the cancellation of 1000 - x - y costs up to
+    // seven digits of the 30 that double-double arithmetic holds.
+    let flow = cancelling_flow(true)?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let source = unit_seed(
+        &flow,
+        point(&[("x", "600"), ("y", "399")]),
+        Some(sheets.clone()),
+        45,
+    )?;
+    let destination = point(&[("x", "600"), ("y", "400 - 1/10000")]);
+    let run = |digits: u32, guard: u32| {
+        flow.transport_from(
+            &source,
+            &destination,
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        )
+    };
+    let ratio = p.div(&p.i(1), &p.i(10_000));
+    // At 16 + 8 digits rounding exceeds the 10^-24 budget, but 16 digits
+    // stay reachable: the run is repeated in double-double arithmetic with a
+    // budget one digit above the rounding estimate.
+    let relaxed = run(16, 8)?;
+    let diagnostics = relaxed.diagnostics.as_ref().unwrap();
+    assert_eq!(diagnostics.working_bits, 106, "{diagnostics:?}");
+    assert_eq!(diagnostics.precision_escalations, 0, "{diagnostics:?}");
+    assert!(diagnostics.budget_relaxations >= 1, "{diagnostics:?}");
+    assert!(diagnostics.budget_digits < 24 && diagnostics.budget_digits >= 17);
+    assert!(relaxed.boundary.accuracy.verified_digits() >= 16);
+    check_logarithm_series(p, &relaxed, &ratio);
+    // At 24 + 3 digits no relaxed double-double budget keeps 24 digits
+    // reachable, so the arithmetic is escalated to MPFR as before.
+    let escalated = run(24, 3)?;
+    let diagnostics = escalated.diagnostics.as_ref().unwrap();
+    assert!(diagnostics.working_bits > 106, "{diagnostics:?}");
+    assert_eq!(diagnostics.precision_escalations, 1, "{diagnostics:?}");
+    assert_eq!(diagnostics.budget_digits, 27);
+    assert!(escalated.boundary.accuracy.verified_digits() >= 24);
+    check_logarithm_series(p, &escalated, &ratio);
+    Ok(())
+}
+
+#[test]
+fn destinations_very_close_to_a_branch_point_keep_finite_error_accounts() -> Result<()> {
+    // L = s + r + 1 with r^2 = s, transported from s = 1 to s = 10^-10: every
+    // chart is a disk around a center at distance R from the branch point
+    // s = 0, and R falls to 10^-10. Expanded in the segment parameter the
+    // Taylor coefficients of a chart grow like R^-k and leave the binary64
+    // range at about order 36; each chart is therefore expanded in its own
+    // step, and the transport stays in double-double arithmetic.
+    let flow = logarithm_flow()?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let source = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 45)?;
+    for (digits, guard) in [(16, 4), (16, 8), (20, 6)] {
+        let result = flow.transport_from(
+            &source,
+            &point(&[("s", "1/10000000000")]),
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        )?;
+        let diagnostics = result.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.working_bits, 106, "{diagnostics:?}");
+        assert_eq!(diagnostics.precision_escalations, 0, "{diagnostics:?}");
+        assert!(diagnostics.series_order > 36, "{diagnostics:?}");
+        assert!(result.boundary.accuracy.verified_digits() >= digits);
+        // L(10^-10) = 1 + 10^-5 + 10^-10 and L(1) = 3.
+        let ratio = p.div(
+            &p.add(&p.i(1), &p.scale(&p.i(100_001), 1, 10_000_000_000)),
+            &p.i(3),
+        );
+        check_logarithm_series(p, &result, &ratio);
+    }
+    Ok(())
+}
+
+#[test]
+fn kernel_boundaries_are_chained_without_the_uniform_floor() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let run = |from: &CachedBoundary, to: &[(&str, &str)]| {
+        flow.transport_from(
+            from,
+            &point(to),
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    let first = run(&source, &[("x", "5/8"), ("y", "7/4")])?;
+    let digits = first.boundary.accuracy.verified_digits();
+    let worst = first
+        .boundary
+        .accuracy
+        .comparison_errors()
+        .iter()
+        .flatten()
+        .zip(first.boundary.coefficients.iter().flatten())
+        .map(|(error, value)| {
+            error.to_f64()
+                / Precision::decimal(40)
+                    .unwrap()
+                    .norm(value)
+                    .to_f64()
+                    .max(1.0)
+        })
+        .fold(0.0_f64, f64::max);
+    // A kernel result advertises two digits fewer than its estimate supports.
+    assert!(worst < 10.0_f64.powi(-(digits as i32)) / 10.0);
+    let second = run(&first.boundary, &[("x", "3/4"), ("y", "2")])?;
+    let inherited = second.diagnostics.as_ref().unwrap().inherited_error;
+    // Its own per-coefficient estimates are inherited as they are ...
+    assert!(
+        (inherited - worst).abs() <= 1e-6 * worst,
+        "{inherited:e} {worst:e}"
+    );
+    // ... while the same numbers with any other provenance keep the floor
+    // 10^-verified_digits of the checked interface.
+    let mut supplied = first.boundary.clone();
+    supplied.accuracy = BoundaryAccuracy::supplied(
+        digits,
+        first.boundary.accuracy.working_bits(),
+        first.boundary.accuracy.comparison_errors().to_vec(),
+        "the same values with supplied evidence",
+    )?;
+    let floored = run(&supplied, &[("x", "3/4"), ("y", "2")])?;
+    let inherited = floored.diagnostics.as_ref().unwrap().inherited_error;
+    assert!(inherited >= 10.0_f64.powi(-(digits as i32)));
+    assert_eq!(second.boundary.coefficients, floored.boundary.coefficients);
     Ok(())
 }

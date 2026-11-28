@@ -95,6 +95,7 @@ pub struct BoundaryAttempt {
 /// whether to keep the boundary, for example in a thread-local bank that is
 /// merged later.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct KernelTransport {
     /// Coefficients, error estimates and evidence at the destination.
     pub boundary: CachedBoundary,
@@ -683,9 +684,22 @@ impl RustFlow<CanonicalAlgebraicSystem> {
         germ: Option<&RootGerm>,
     ) -> Result<CachedPoint> {
         let point = CachedPoint::Exact(destination.clone());
-        let point = match (self.system.roots().is_empty(), germ) {
+        let roots = self.system.roots();
+        let point = match (roots.is_empty(), germ) {
             (true, None) => point,
-            (false, Some(germ)) => point.with_root_germ(germ.clone())?,
+            (false, Some(germ))
+                if germ.sheets.len() == roots.len()
+                    && roots
+                        .iter()
+                        .all(|root| germ.sheets.contains_key(&root.symbol)) =>
+            {
+                point.with_root_germ(germ.clone())?
+            }
+            (false, Some(_)) => {
+                return Err(Error::InvalidInput(
+                    "canonical root germ must name exactly the registered roots".into(),
+                ));
+            }
             _ => {
                 return Err(Error::InvalidInput(
                     "canonical root germ must be supplied exactly when roots are registered".into(),
@@ -778,6 +792,12 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 coefficients: &source.coefficients[..count],
                 errors: &source.accuracy.comparison_errors()[..count],
                 verified_digits: source.accuracy.verified_digits(),
+                // The kernel's own per-coefficient estimates need no uniform
+                // floor; every other evidence keeps it.
+                errors_are_complete: source
+                    .accuracy
+                    .provenance()
+                    .starts_with(crate::algebraic::KERNEL_PROVENANCE),
             },
             options,
             context,
@@ -798,7 +818,8 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 source.accuracy.verified_digits(),
                 solution.errors,
                 &format!(
-                    "single numerical pass of the canonical kernel; error estimated from differential defect, Taylor tail and rounding, including propagated cached input uncertainty; source: {}",
+                    "{}; error estimated from differential defect, Taylor tail and rounding, including propagated cached input uncertainty; source: {}",
+                    crate::algebraic::KERNEL_PROVENANCE,
                     source.accuracy.provenance(),
                 ),
             )?,

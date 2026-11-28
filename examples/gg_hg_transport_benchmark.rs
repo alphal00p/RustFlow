@@ -524,6 +524,8 @@ fn kernel(
             "truncation_error": diagnostics.truncation_error,
             "rounding_error": diagnostics.rounding_error,
             "precision_escalations": diagnostics.precision_escalations,
+            "budget_digits": diagnostics.budget_digits,
+            "budget_relaxations": diagnostics.budget_relaxations,
         })),
     })
 }

@@ -8,6 +8,14 @@
   exact chart centers and singular-point tests; error estimate from the differential defect, the Taylor tail and rounding, with
   weighted and componentwise propagation of local and inherited errors; shared-reference calls for concurrent use. The checked
   `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
+- Canonical kernel robustness: root-free radicands and letter parts are restricted exactly to the segment and Taylor-shifted
+  exactly to each chart center before rounding (no cancellation of `b - s - t` near collinear or soft points); each chart is
+  expanded in its own step, so no error account overflows near a singular surface, and non-finite accounts are `Error::Numerical`;
+  a double-double run whose rounding exceeds the local budget is repeated with a relaxed budget while the requested digits stay
+  reachable, before MPFR; boundaries returned by the kernel are inherited without the uniform `10^-verified_digits` floor
+  (`KernelRequest::errors_are_complete`); `KernelDiagnostics::{budget_digits, budget_relaxations}`; `KernelDiagnostics`,
+  `KernelSolution` and `KernelTransport` are `#[non_exhaustive]`; a root germ that does not name exactly the registered roots
+  is reported as such.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one

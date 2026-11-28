@@ -81,8 +81,13 @@ fn canonical_kernel_matches_all_original_endpoints_and_partner_records() -> Resu
         gg_hg::kernel_case(&fixture, index, Some(partner), 16, 8)?;
     }
     // A local budget of 10^-27 is below the rounding of double-double
-    // arithmetic on the long nonplanar path: the kernel restarts in MPFR.
-    let escalated = gg_hg::kernel_case(&fixture, 9, Some(13), 18, 9)?;
-    assert!(escalated.accuracy.working_bits() > 107);
+    // arithmetic on the long nonplanar path, but 18 digits stay reachable:
+    // the kernel repeats the transport in double-double arithmetic with a
+    // relaxed budget instead of restarting in MPFR.
+    let relaxed = gg_hg::kernel_case(&fixture, 9, Some(13), 18, 9)?;
+    assert_eq!(relaxed.accuracy.working_bits(), 107);
+    // One more guard digit selects MPFR arithmetic from the start.
+    let multiprecision = gg_hg::kernel_case(&fixture, 9, Some(13), 18, 10)?;
+    assert!(multiprecision.accuracy.working_bits() > 107);
     Ok(())
 }
