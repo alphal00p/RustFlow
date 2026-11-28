@@ -351,15 +351,31 @@ impl PluginFamilyKind {
 
     /// The registered square roots of this family's canonical system, in the
     /// order of its root generators, read from the authenticated data without
-    /// loading the system.
+    /// loading the system. The data file `integral-systems.json` is read
+    /// through [`crate::gg_hg::data::get`] and must be installed (or found in
+    /// the data directory) before the first call.
     pub fn registered_roots(self) -> Result<Vec<RegisteredRoot>> {
         Ok(rules(self)?.roots.clone())
     }
 
     /// The physical root sheets of this family at the exact point `(s, t, b)`,
-    /// in the order of [`Self::registered_roots`]; see the module
-    /// documentation for the rule. Fails with [`Error::Unsupported`] when a
-    /// radicand vanishes at the point, where no sheet is defined.
+    /// in the order of [`Self::registered_roots`], with `u = b - s - t` and
+    /// coordinates in units `mV^2 = 1`.
+    ///
+    /// A root is on the sheet opposite to the principal square root exactly
+    /// when its radicand is `threshold - x` for an invariant `x` that exceeds
+    /// the threshold, with thresholds `0` and `1` for `s` and `t` and `0`, `1`
+    /// and `4` for `b` and `u`; every other root is principal (for a negative
+    /// radicand the principal root is `+i sqrt(|R|)`). This is the `+i0`
+    /// convention of the original solver's threshold replacement, which
+    /// [`crate::gg_hg::HiggsJetFormFactors`] enforces on every boundary it
+    /// projects.
+    ///
+    /// The rule is derived from `integral-systems.json`, read through
+    /// [`crate::gg_hg::data::get`], which must be installed (or found in the
+    /// data directory) before the first call. Fails with
+    /// [`Error::Unsupported`] when a radicand vanishes at the point, where no
+    /// sheet is defined.
     pub fn physical_root_sheets(
         self,
         s: &Rational,
@@ -543,14 +559,19 @@ mod tests {
                             .max()
                             .unwrap_or(0);
                         if degree == 1 && !in_roots {
-                            linear.insert(factor.to_expression().to_string());
+                            // Canonical strings: Display may add terminal colours.
+                            linear.insert(factor.to_expression().to_canonical_string());
                         }
                     }
                 }
             }
             let expected = expected
                 .iter()
-                .map(|s| s.to_string())
+                .map(|s| {
+                    Atom::parse(s, "gg_hg_physical_letters".to_owned(), Default::default())
+                        .unwrap()
+                        .to_canonical_string()
+                })
                 .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(linear, expected, "{kind:?}");
         }
