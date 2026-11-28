@@ -1508,6 +1508,35 @@ fn malformed_boundaries_and_errors_are_rejected_before_any_transport() -> Result
         &RunContext::default(),
     );
     assert!(matches!(hit, Err(Error::InvalidInput(_))));
+    // Second review follow-up: an exact hit runs no kernel, so the evidence
+    // of the boundary it returns is validated per coefficient. A NaN
+    // coefficient, errors far beyond the claimed digits and a coefficient
+    // stored below the declared working precision are rejected there too.
+    let exact_hit = |source: &CachedBoundary| {
+        flow.transport_from(
+            source,
+            &point(&[("s", "1")]),
+            Some(&sheets),
+            range,
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    let returned = exact_hit(&good)?;
+    assert!(returned.diagnostics.is_none());
+    returned.boundary.validate()?;
+    assert!(matches!(exact_hit(&nan), Err(Error::InvalidInput(_))));
+    let mut loose = good.clone();
+    loose.accuracy = BoundaryAccuracy::supplied(
+        40,
+        p.bits,
+        vec![vec![Float::with_val(p.bits, 1e-5)]; 4],
+        "errors far beyond the claimed digits",
+    )?;
+    assert!(matches!(exact_hit(&loose), Err(Error::Accuracy(_))));
+    let mut coarse = good.clone();
+    coarse.coefficients[1][0] = ComplexFloat::new(Float::with_val(53, 0.5), Float::with_val(53, 0));
+    assert!(matches!(exact_hit(&coarse), Err(Error::InvalidInput(_))));
     // The kernel itself: negative and NaN errors, NaN coefficients.
     let kernel = flow.system().kernel()?;
     let values = vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]];

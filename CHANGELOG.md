@@ -24,7 +24,9 @@
   `evaluate_single_pass` returned wrong values with small error estimates for radicands with a non-integer constant
   denominator (rational, negative or Gaussian); it now divides the numerator's coefficients exactly. Radicands with integer
   coefficients, among them every Higgs+jet radicand, were not affected. Regression tests against `evaluate_to` and exact
-  logarithms, and a randomized test over rational and Gaussian rational radicands.
+  logarithms, and a randomized test over rational and Gaussian rational radicands. An exact-coordinate hit of `transport_from`,
+  which runs no kernel, validates the returned boundary's stored precision and claimed accuracy per coefficient: a NaN
+  coefficient, errors beyond the claimed digits or coefficients below the declared precision are rejected there too.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not

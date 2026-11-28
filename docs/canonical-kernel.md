@@ -121,7 +121,10 @@ both ends are tested exactly against every singular polynomial, the exact
 domain test of the destination is not repeated when the identity carries no
 caller-supplied conditions. Caller-supplied conditions are unknown to the
 kernel: `transport_from` tests them along the whole straight path, and the full
-`CachedBoundary::validate` runs on the result.
+`CachedBoundary::validate` runs on the result. An exact-coordinate hit returns
+the source without a kernel run; it validates the returned boundary's stored
+precision and claimed accuracy per coefficient (`CachedBoundary::validate`
+without the domain test, which the source passed when it entered its bank).
 
 Also exact, once per transport, is the restriction to the segment of every
 polynomial without root generators: each radicand, and the numerator and
@@ -391,7 +394,7 @@ reported error:
 - version 9 persistence of the evidence kind, hop count and origin through
   `RustFlowCache::save` and `load`, and JSON without the evidence field read as
   supplied evidence with the floor;
-- second review follow-up, failing on the kernel before it: radicands
+- second review follow-up, each failing on the kernel before it: radicands
   with a constant denominator (`x + 1/4`, `(4x + 1)/4`, `x/9 + 1`, `1 - x/2`,
   `(2 - x)/(-2)` with an imaginary root, `(x + i)/4`, and `x + 2^-7` with the
   letter `2r - x - 3`) on both sheets, through `transport_from` at 16 + 4 and
@@ -406,7 +409,10 @@ reported error:
   with the root along the path, and every path through a zero of the radicand
   or the letter is refused (more cases with
   `RUSTFLOW_RANDOM_RADICAND_CASES`; 3,000 cases: 2,464 completed, largest
-  ratio of the true to the reported error 0.10).
+  ratio of the true to the reported error 0.10); exact-coordinate hits of a
+  boundary with a NaN coefficient, errors far beyond its claimed digits or a
+  coefficient below its declared precision are rejected (before: returned
+  unchanged with the source's verified digits).
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent

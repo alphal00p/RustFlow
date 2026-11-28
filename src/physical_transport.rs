@@ -755,7 +755,8 @@ impl RustFlow<CanonicalAlgebraicSystem> {
         // for an identity with the system's own conditions the kernel rejects
         // a start or destination on any singular surface of the connection,
         // and caller conditions are tested along the path below. The returned
-        // boundary is validated in full.
+        // boundary is validated in full, its evidence per coefficient also on
+        // an exact-coordinate hit, where no kernel runs.
         source.point.validate()?;
         source.validate_dimensions()?;
         let count = range.count()?;
@@ -784,6 +785,11 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 source.accuracy.comparison_errors()[..count].to_vec(),
                 "compatible exact-coordinate cache hit",
             )?;
+            // The source is returned without a kernel run, which would reject
+            // a nonfinite coefficient and cap the advertised digits: its
+            // stored precision and claimed accuracy are checked here, per
+            // coefficient, as for every boundary the kernel returns.
+            boundary.validate_evidence()?;
             return Ok(KernelTransport {
                 boundary,
                 starting_point: source.point.clone(),
