@@ -36,6 +36,13 @@ Root-power grouping uses native exact rational polynomials and native
 Signed powers and exact complex coefficients retain their algebraic values;
 numerical evaluation still uses Symbolica `Complex<Float>` at explicit precision.
 
+Because letters and matrices stay separate, the connection can also be
+evaluated numerically on a segment without any pullback.
+[`CanonicalKernel`](canonical-kernel.md) does that in one pass with its own
+error estimate; `RustFlow::transport_from` and `RustFlow::evaluate_single_pass`
+are its entry points. The remainder of this page describes the exact pullback
+and the checked interface.
+
 The cache adapter is `RustFlow::new_canonical` or
 `RustFlow::with_canonical_conditions`. It uses the same progressive
 `RustFlowCache`, source selection, independent refinement, inherited-error

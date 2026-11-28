@@ -52,11 +52,11 @@ impl EpsilonRange {
         }
         Ok(Self { leading, last })
     }
-    fn count(self) -> Result<usize> {
+    pub(crate) fn count(self) -> Result<usize> {
         Self::new(self.leading, self.last)?;
         Ok((i64::from(self.last) - i64::from(self.leading) + 1) as usize)
     }
-    fn covers(self, requested: Self) -> bool {
+    pub(crate) fn covers(self, requested: Self) -> bool {
         self.leading == requested.leading && self.last >= requested.last
     }
 }
@@ -522,6 +522,9 @@ struct IdentityData {
     domain: String,
     conditions: Vec<Atom>,
     continuation: Option<PhysicalContinuation>,
+    /// True when `conditions` were derived from the canonical system's own
+    /// nonzero conditions alone, without caller-supplied additions.
+    system_domain_only: bool,
 }
 
 /// Content identity for the ordered basis and its physical branch. `domain`
@@ -665,7 +668,7 @@ impl BoundaryIdentity {
     ) -> Result<Self> {
         let mut candidates = conditions.to_vec();
         candidates.extend_from_slice(system.nonzero_conditions());
-        Self::from_parts(
+        let mut identity = Self::from_parts(
             IdentitySystem::Canonical(system.clone()),
             system.roots(),
             basis,
@@ -673,7 +676,20 @@ impl BoundaryIdentity {
             prescription,
             domain,
             &candidates,
-        )
+        )?;
+        if conditions.is_empty()
+            && let Some(data) = Arc::get_mut(&mut identity.0)
+        {
+            data.system_domain_only = true;
+        }
+        Ok(identity)
+    }
+
+    /// Whether every nonzero condition of this identity follows from the
+    /// canonical system's own letters and radicands. The canonical kernel
+    /// tests exactly those surfaces at both ends of a path.
+    pub(crate) fn conditions_are_system_domain(&self) -> bool {
+        self.0.system_domain_only
     }
 
     #[allow(clippy::too_many_arguments)] // Existing identity metadata plus its optional exact root registry.
@@ -786,6 +802,7 @@ impl BoundaryIdentity {
             domain: domain.into(),
             conditions,
             continuation: None,
+            system_domain_only: false,
         })))
     }
     /// Add an explicit routed representation; an ordinary identity cannot
@@ -1091,6 +1108,27 @@ impl BoundaryAccuracy {
         result.validate()?;
         Ok(result)
     }
+    /// Evidence of one numerical pass whose error is estimated from its own
+    /// differential defect, truncation and rounding instead of an independent
+    /// profile. The advertised accuracy never exceeds the boundary it started
+    /// from, and the provenance must state how the estimate was obtained.
+    pub(crate) fn estimated(
+        verified_digits: u32,
+        working_bits: u32,
+        input_verified_digits: u32,
+        comparison_errors: Vec<Vec<Float>>,
+        provenance: &str,
+    ) -> Result<Self> {
+        let result = Self {
+            verified_digits: verified_digits.min(input_verified_digits),
+            working_bits,
+            input_verified_digits,
+            comparison_errors,
+            provenance: provenance.into(),
+        };
+        result.validate()?;
+        Ok(result)
+    }
     /// Retain the weaker of the transport check and its initial boundary evidence.
     /// Repeating transport from the same low-accuracy boundary cannot improve this cap.
     pub fn from_solution(
@@ -1159,6 +1197,12 @@ pub struct CachedBoundary {
 impl CachedBoundary {
     pub fn validate(&self) -> Result<()> {
         self.identity.validate_point(&self.point)?;
+        self.validate_evidence()
+    }
+
+    /// Dimensions, stored precision and claimed accuracy, without the exact
+    /// domain test of the point.
+    pub(crate) fn validate_evidence(&self) -> Result<()> {
         self.accuracy.validate()?;
         let n = self.identity.dimension();
         let count = self.range.count()?;
@@ -1174,6 +1218,8 @@ impl CachedBoundary {
         let p = Precision {
             bits: self.accuracy.working_bits,
         };
+        let tolerance = p.tolerance(self.accuracy.verified_digits);
+        let one = p.real(1);
         for (value, error) in self
             .coefficients
             .iter()
@@ -1189,8 +1235,8 @@ impl CachedBoundary {
                 ));
             }
             let norm = p.norm(value);
-            let scale = if norm > p.real(1) { norm } else { p.real(1) };
-            if *error > p.tolerance(self.accuracy.verified_digits) * scale {
+            let scale = if norm > one { norm } else { one.clone() };
+            if *error > tolerance.clone() * scale {
                 return Err(Error::Accuracy(
                     "cached comparison error exceeds claimed accuracy".into(),
                 ));

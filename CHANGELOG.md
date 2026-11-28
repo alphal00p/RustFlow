@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
+  transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR;
+  exact chart centers and singular-point tests; error estimate from the differential defect, the Taylor tail and rounding, with
+  weighted and componentwise propagation of local and inherited errors; shared-reference calls for concurrent use. The checked
+  `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - Dispersive mode (`src/dispersive`, `examples/dispersive.rs`): values at fixed `D` from the discontinuity of one line's

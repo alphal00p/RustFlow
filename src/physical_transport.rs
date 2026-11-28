@@ -88,6 +88,30 @@ pub struct BoundaryAttempt {
     pub outcome: BoundaryAttemptOutcome,
 }
 
+/// Result of a single-pass kernel transport of a canonical system.
+///
+/// The boundary carries estimated, not independently recomputed, evidence;
+/// its provenance says so. Nothing is inserted into a bank: the caller decides
+/// whether to keep the boundary, for example in a thread-local bank that is
+/// merged later.
+#[derive(Clone, Debug)]
+pub struct KernelTransport {
+    /// Coefficients, error estimates and evidence at the destination.
+    pub boundary: CachedBoundary,
+    /// The boundary point the transport started from.
+    pub starting_point: CachedPoint,
+    /// Error estimates without the inherited boundary uncertainty; empty for
+    /// an exact-coordinate hit. Two transports of the same boundary values
+    /// should differ by no more than the sum of these estimates.
+    pub transport_errors: Vec<Vec<Float>>,
+    /// Steps, orders, precision and the composition of the error estimate;
+    /// `None` for an exact-coordinate hit.
+    pub diagnostics: Option<crate::algebraic::KernelDiagnostics>,
+    /// Compatible sources tried in selection order. Empty when the source was
+    /// supplied by the caller.
+    pub boundary_attempts: Vec<BoundaryAttempt>,
+}
+
 pub struct PhysicalResult {
     pub boundary: CachedBoundary,
     pub starting_point: CachedPoint,
@@ -652,6 +676,246 @@ impl RustFlow<CanonicalAlgebraicSystem> {
     }
 }
 
+impl RustFlow<CanonicalAlgebraicSystem> {
+    fn kernel_target(
+        &self,
+        destination: &BTreeMap<Symbol, Atom>,
+        germ: Option<&RootGerm>,
+    ) -> Result<CachedPoint> {
+        let point = CachedPoint::Exact(destination.clone());
+        let point = match (self.system.roots().is_empty(), germ) {
+            (true, None) => point,
+            (false, Some(germ)) => point.with_root_germ(germ.clone())?,
+            _ => {
+                return Err(Error::InvalidInput(
+                    "canonical root germ must be supplied exactly when roots are registered".into(),
+                ));
+            }
+        };
+        Ok(point)
+    }
+
+    /// Transport one supplied boundary to `destination` in a single numerical
+    /// pass of the [path-independent kernel](crate::algebraic::CanonicalKernel).
+    ///
+    /// No exact path algebra and no second precision/order profile is
+    /// performed, and no bank is read or written: the call needs only shared
+    /// references, so any number of threads can use one flow at once. The
+    /// returned evidence is an estimate from the differential defect, the
+    /// Taylor tail and the rounding of that one pass, propagated together
+    /// with the uncertainty of `source` by the weighted Dyson bound that the
+    /// checked interface uses for inherited errors or, where it is smaller, a
+    /// componentwise bound. `options.digits` must be reached by that
+    /// estimate, otherwise [`Error::Accuracy`] is returned.
+    /// The straight segment must be real and free of singular points.
+    ///
+    /// Use [`Self::evaluate_to`] when an independently recomputed result is
+    /// required, for example to grow a bank that later transports start from.
+    pub fn transport_from(
+        &self,
+        source: &CachedBoundary,
+        destination: &BTreeMap<Symbol, Atom>,
+        germ: Option<&RootGerm>,
+        range: EpsilonRange,
+        options: &FlowOptions,
+        context: &RunContext,
+    ) -> Result<KernelTransport> {
+        options.validate()?;
+        context.cancellation.check()?;
+        if self.identity.physical_continuation().is_some() {
+            return Err(Error::Unsupported(
+                "the canonical kernel follows regular straight paths; prescribed identities require evaluate_prescribed_to".into(),
+            ));
+        }
+        if source.identity.key() != self.identity.key() {
+            return Err(Error::InvalidInput(
+                "boundary belongs to a different system or basis identity".into(),
+            ));
+        }
+        // A boundary is validated when it enters a bank or is constructed by
+        // CachedBoundary::validate; that exact point check is not repeated
+        // per transport. The kernel itself rejects a start or destination on
+        // any singular surface of the connection, and the returned boundary
+        // is validated in full below.
+        source.point.validate()?;
+        let count = range.count()?;
+        if !source.range.covers(range) {
+            return Err(Error::InvalidInput(
+                "boundary epsilon range does not cover the requested leading power and order"
+                    .into(),
+            ));
+        }
+        if source.accuracy.verified_digits() < options.digits {
+            return Err(Error::Accuracy(
+                "boundary accuracy is below the requested digits".into(),
+            ));
+        }
+        let target = self.kernel_target(destination, germ)?;
+        if source.point.root_germ() == target.root_germ()
+            && source.point.same_coordinates(&target)?
+        {
+            let mut boundary = source.clone();
+            boundary.range = range;
+            boundary.coefficients.truncate(count);
+            boundary.accuracy = source.accuracy.reindexed(
+                source.accuracy.comparison_errors()[..count].to_vec(),
+                "compatible exact-coordinate cache hit",
+            )?;
+            return Ok(KernelTransport {
+                boundary,
+                starting_point: source.point.clone(),
+                transport_errors: Vec::new(),
+                diagnostics: None,
+                boundary_attempts: Vec::new(),
+            });
+        }
+        let kernel = self.system.kernel()?;
+        let solution = kernel.transport(
+            &crate::algebraic::KernelRequest {
+                source: &source.point.restart_coordinates()?,
+                destination,
+                germ: source.point.root_germ(),
+                coefficients: &source.coefficients[..count],
+                errors: &source.accuracy.comparison_errors()[..count],
+                verified_digits: source.accuracy.verified_digits(),
+            },
+            options,
+            context,
+        )?;
+        if solution.germ.as_ref() != target.root_germ() {
+            return Err(Error::InvalidInput("straight continuation reaches a different root germ than requested; the route is not admitted to that destination sheet".into()));
+        }
+        let _stage = stage(Stage::CacheAdmission);
+        let boundary = CachedBoundary {
+            identity: self.identity.clone(),
+            point: target,
+            kind: PointKind::Physical,
+            range,
+            coefficients: solution.coefficients,
+            accuracy: BoundaryAccuracy::estimated(
+                solution.verified_digits,
+                solution.working_bits,
+                source.accuracy.verified_digits(),
+                solution.errors,
+                &format!(
+                    "single numerical pass of the canonical kernel; error estimated from differential defect, Taylor tail and rounding, including propagated cached input uncertainty; source: {}",
+                    source.accuracy.provenance(),
+                ),
+            )?,
+        };
+        if self.identity.conditions_are_system_domain() {
+            // The kernel has tested the destination exactly against every
+            // singular polynomial of the system and matched its root germ.
+            boundary.point.validate()?;
+            boundary.validate_evidence()?;
+        } else {
+            boundary.validate()?;
+        }
+        Ok(KernelTransport {
+            boundary,
+            starting_point: source.point.clone(),
+            transport_errors: solution.transport_errors,
+            diagnostics: Some(solution.diagnostics),
+            boundary_attempts: Vec::new(),
+        })
+    }
+
+    /// Select the cheapest compatible boundary of a shared bank and transport
+    /// it with [`Self::transport_from`].
+    ///
+    /// Selection, exact path admission and the fallback to the next source
+    /// after an accuracy failure follow [`Self::evaluate_to`]. The bank is only
+    /// read. The result is returned to the caller and not inserted.
+    #[allow(clippy::too_many_arguments)] // Mirrors evaluate_to with a shared bank.
+    pub fn evaluate_single_pass(
+        &self,
+        cache: &RustFlowCache,
+        destination: &BTreeMap<Symbol, Atom>,
+        germ: Option<&RootGerm>,
+        range: EpsilonRange,
+        options: &FlowOptions,
+        context: &RunContext,
+        policy: &dyn TransportCost,
+    ) -> Result<KernelTransport> {
+        options.validate()?;
+        if self.identity.physical_continuation().is_some() {
+            return Err(Error::Unsupported(
+                "the canonical kernel follows regular straight paths; prescribed identities require evaluate_prescribed_to".into(),
+            ));
+        }
+        let target = self.kernel_target(destination, germ)?;
+        let p = Precision::decimal(options.digits + options.guard_digits)?;
+        let query = BoundaryQuery::new(&self.identity, &target, range, options.digits)?;
+        let guarded_policy = GuardedCost {
+            identity: &self.identity,
+            policy,
+            digits: options.digits,
+            context,
+            mode: RouteMode::Straight,
+            system: Connection::Canonical(&self.system),
+            range,
+            planned: RefCell::new(BTreeMap::new()),
+        };
+        let mut excluded = std::collections::BTreeSet::new();
+        let mut attempts = Vec::new();
+        let mut last_accuracy = None;
+        for _ in 0..options.max_boundary_attempts {
+            context.cancellation.check()?;
+            let selection = stage(Stage::SourceSelection);
+            let selected = cache.best_excluding_with_germ_policy(
+                &query,
+                &guarded_policy,
+                p,
+                &excluded,
+                !self.identity.roots().is_empty(),
+            )?;
+            drop(selection);
+            let Some((index, matched)) = selected else {
+                return Err(if let Some(message) = last_accuracy {
+                    Error::Accuracy(format!(
+                        "none of {} compatible cached boundaries reached the target accuracy; last attempt: {message}",
+                        attempts.len()
+                    ))
+                } else {
+                    Error::IncompleteReduction("no compatible cached physical boundary with the requested epsilon range, verified accuracy and regular reduction domain".into())
+                });
+            };
+            excluded.insert(index);
+            let mut diagnostic = BoundaryAttempt {
+                starting_point: matched.boundary.point.clone(),
+                cost: matched.cost,
+                source_verified_digits: matched.boundary.accuracy.verified_digits(),
+                outcome: BoundaryAttemptOutcome::Accepted,
+            };
+            match self.transport_from(matched.boundary, destination, germ, range, options, context)
+            {
+                Ok(mut result) => {
+                    attempts.push(diagnostic);
+                    result.boundary_attempts = attempts;
+                    return Ok(result);
+                }
+                Err(error @ (Error::Accuracy(_) | Error::InsufficientPrecision { .. })) => {
+                    let message = match error {
+                        Error::Accuracy(message) => message,
+                        error => error.to_string(),
+                    };
+                    diagnostic.outcome = BoundaryAttemptOutcome::AccuracyRejected {
+                        message: message.clone(),
+                    };
+                    attempts.push(diagnostic);
+                    last_accuracy = Some(message);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Limit(format!(
+            "physical boundary attempt budget {} exhausted after accuracy failures; last attempt: {}",
+            options.max_boundary_attempts,
+            last_accuracy.unwrap_or_default()
+        )))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Connection<'a> {
     Rational(&'a KinematicSystem),
@@ -1115,14 +1379,17 @@ pub(crate) fn errors_meet(
     errors: &[Vec<Float>],
     digits: u32,
 ) -> bool {
+    // The tolerance is the same for every coefficient of one call.
+    let tolerance = p.tolerance(digits);
+    let one = p.real(1);
     values
         .iter()
         .flatten()
         .zip(errors.iter().flatten())
         .all(|(v, e)| {
             let norm = p.norm(v);
-            let scale = if norm > p.real(1) { norm } else { p.real(1) };
-            e.is_finite() && *e <= p.tolerance(digits) * scale
+            let scale = if norm > one { norm } else { one.clone() };
+            e.is_finite() && *e <= tolerance.clone() * scale
         })
 }
 

@@ -221,6 +221,163 @@ pub fn evaluate_case(
     Ok(result.boundary)
 }
 
+/// Transport the supplied boundary of case `index` in one pass of the
+/// canonical kernel, to its recorded destination or, with `partner`, to the
+/// start of another record of the same family, crossing and root germ.
+///
+/// The recorded destination was computed by the original solver from the same
+/// boundary values, so only the kernel's transport error may separate the two.
+/// A partner record is an independent boundary with its own recorded error.
+pub fn kernel_case(
+    fixture: &Value,
+    index: usize,
+    partner: Option<usize>,
+    digits: u32,
+    guard: u32,
+) -> Result<CachedBoundary> {
+    let case = &fixture["cases"][index];
+    let f = fixture["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["family"] == case["family"])
+        .unwrap();
+    let n = f["dimension"].as_u64().unwrap() as usize;
+    let name = case["label"].as_str().unwrap().replace('-', "_");
+    let basis = (1..=n)
+        .map(|j| atom(&format!("{name}_kernel_I{j}")))
+        .collect::<Result<Vec<_>>>()?;
+    let flow = RustFlow::new_canonical(
+        system(f)?,
+        &basis,
+        &Atom::one(),
+        Prescription::PlusI0,
+        "Supplied mixed QCD-EW gg-to-Hg grid, exact regular chart, explicit original root germ",
+    )?;
+    let germ = RootGerm {
+        sheets: f["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(case["source_root_germs"].as_array().unwrap())
+            .map(|(r, g)| {
+                (
+                    symbol(r["name"].as_str().unwrap()),
+                    match g.as_str().unwrap() {
+                        "principal" => RootSheet::Principal,
+                        "opposite_principal" => RootSheet::Opposite,
+                        _ => panic!("unknown root germ"),
+                    },
+                )
+            })
+            .collect(),
+    };
+    let p = Precision::decimal(140)?;
+    let range = EpsilonRange::new(0, 4)?;
+    let errors = |case: &Value| -> Result<Vec<Vec<Float>>> {
+        case["source_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| p.parse(x.as_str().unwrap(), "0").map(|z| z.re))
+                    .collect()
+            })
+            .collect()
+    };
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(coordinates(case, "start")?).with_root_germ(germ.clone())?,
+        kind: PointKind::Physical,
+        range,
+        coefficients: numbers(p, &case["source_values"])?,
+        accuracy: BoundaryAccuracy::supplied(
+            24,
+            p.bits,
+            errors(case)?,
+            "Inherited original delta rounded upward plus decimal serialization reserve; cap24",
+        )?,
+    };
+    // Reference values and the error they carry independently of this run.
+    let (destination, reference, reference_errors) = match partner {
+        None => (
+            coordinates(case, "destination")?,
+            numbers(p, &case["reference_values"])?,
+            None,
+        ),
+        Some(partner) => {
+            let other = &fixture["cases"][partner];
+            assert_eq!(other["family"], case["family"]);
+            assert_eq!(other["permutation"], case["permutation"]);
+            assert_eq!(other["source_root_germs"], case["source_root_germs"]);
+            (
+                coordinates(other, "start")?,
+                numbers(p, &other["source_values"])?,
+                Some(errors(other)?),
+            )
+        }
+    };
+    let options = FlowOptions {
+        digits,
+        guard_digits: guard,
+        ..Default::default()
+    };
+    let result = flow.transport_from(
+        &source,
+        &destination,
+        Some(&germ),
+        range,
+        &options,
+        &RunContext::default(),
+    )?;
+    assert!(result.boundary.accuracy.verified_digits() >= digits);
+    assert!(result.boundary.accuracy.verified_digits() <= 24);
+    assert_eq!(result.boundary.point.root_germ(), Some(&germ));
+    let diagnostics = result.diagnostics.as_ref().unwrap();
+    let mut worst = p.real(0);
+    for (order, row) in result.boundary.coefficients.iter().enumerate() {
+        for (component, value) in row.iter().enumerate() {
+            let difference = p.norm(&p.sub(value, &reference[order][component]));
+            let allowed = match &reference_errors {
+                // Same boundary values on both sides: the transport estimate
+                // alone must cover the difference to the original end point,
+                // which the original solver computed far below 10^-40.
+                None => result.transport_errors[order][component].clone() + p.tolerance(40),
+                // An independent record: its own error and this result's
+                // complete estimate, including the inherited boundary error.
+                Some(errors) => {
+                    result.boundary.accuracy.comparison_errors()[order][component].clone()
+                        + &errors[order][component]
+                }
+            };
+            assert!(
+                difference <= allowed,
+                "{} order {order} component {component}: difference {difference} exceeds {allowed}; {diagnostics:?}",
+                case["label"]
+            );
+            if difference > worst {
+                worst = difference;
+            }
+        }
+    }
+    eprintln!(
+        "{} {}: {} steps, order {}, {} bits, largest difference {worst:.3e}, verified {} digits",
+        case["label"],
+        partner.map_or("recorded destination".to_owned(), |i| format!(
+            "to {}",
+            fixture["cases"][i]["label"]
+        )),
+        diagnostics.steps,
+        diagnostics.series_order,
+        diagnostics.working_bits,
+        result.boundary.accuracy.verified_digits(),
+    );
+    Ok(result.boundary)
+}
+
 fn scalar(p: Precision, z: &Value) -> Result<ComplexFloat> {
     p.parse(
         z["real"].as_str().unwrap(),

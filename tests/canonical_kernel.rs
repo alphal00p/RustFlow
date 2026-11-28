@@ -1,0 +1,750 @@
+//! Single-pass transport through the path-independent canonical kernel.
+//!
+//! Every kernel result is compared with an analytic solution or with the
+//! checked interface, and the difference must lie within the error the kernel
+//! itself reports.
+use std::collections::BTreeMap;
+use symbolica::domains::float::RealLike;
+use symbolica::prelude::*;
+use symbolica_amflow::algebraic::{CanonicalAlgebraicSystem, SquareRoot};
+use symbolica_amflow::transport_cache::*;
+use symbolica_amflow::{
+    ComplexFloat, Error, FlowOptions, Precision, Prescription, Result, RunContext, RustFlow,
+};
+
+const NAMESPACE: &str = "canonical_kernel";
+
+fn atom(text: &str) -> Atom {
+    Atom::parse(text, NAMESPACE, Default::default()).unwrap()
+}
+fn symbol(text: &str) -> Symbol {
+    match atom(text).as_view() {
+        AtomView::Var(v) => v.get_symbol(),
+        _ => unreachable!(),
+    }
+}
+fn point(values: &[(&str, &str)]) -> BTreeMap<Symbol, Atom> {
+    values
+        .iter()
+        .map(|(name, value)| (symbol(name), atom(value)))
+        .collect()
+}
+fn germ(sheets: &[(&str, RootSheet)]) -> RootGerm {
+    RootGerm {
+        sheets: sheets.iter().map(|(name, s)| (symbol(name), *s)).collect(),
+    }
+}
+fn policy() -> impl TransportCost {
+    ScaledDistance {
+        scales: BTreeMap::new(),
+        admissible: |_: &CachedBoundary, _: &CachedPoint| Ok(true),
+    }
+}
+fn options(digits: u32, guard: u32) -> FlowOptions {
+    FlowOptions {
+        digits,
+        guard_digits: guard,
+        series_order: 64,
+        ..Default::default()
+    }
+}
+
+/// `dY = eps dlog(s + r + 1) Y` with `r^2 = s`: `Y = (L(s)/L(s0))^eps`.
+fn logarithm_flow() -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("s + r + 1")],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom("s"),
+            }],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "positive real s; no additional monodromy",
+    )
+}
+
+fn unit_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    coordinates: BTreeMap<Symbol, Atom>,
+    sheets: Option<RootGerm>,
+    digits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision::decimal(80)?;
+    let point = CachedPoint::Exact(coordinates);
+    let point = match sheets {
+        Some(sheets) => point.with_root_germ(sheets)?,
+        None => point,
+    };
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0)]; 4],
+            "exact independent normalization Y(source)=1",
+        )?,
+    })
+}
+
+/// `|a - b| <= allowed`, with both sides evaluated at high precision.
+fn within(p: Precision, a: &ComplexFloat, b: &ComplexFloat, allowed: &Float) -> bool {
+    p.norm(&p.sub(a, b)) <= *allowed
+}
+
+#[test]
+fn kernel_reproduces_the_analytic_logarithm_series_in_both_arithmetics() -> Result<()> {
+    let flow = logarithm_flow()?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    for (sheet, ratio) in [
+        // L(9)/L(1) on the principal sheet is 13/3; with r -> -r it is 7/1.
+        (RootSheet::Principal, (13, 3)),
+        (RootSheet::Opposite, (7, 1)),
+    ] {
+        let sheets = germ(&[("r", sheet)]);
+        let source = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 45)?;
+        let logarithm = p.log(&p.div(&p.i(ratio.0), &p.i(ratio.1)));
+        let expected = [
+            p.i(1),
+            logarithm.clone(),
+            p.div(&p.powi(&logarithm, 2), &p.i(2)),
+            p.div(&p.powi(&logarithm, 3), &p.i(6)),
+        ];
+        // 20 + 5 digits fit double-double arithmetic; 30 + 15 need MPFR.
+        for (digits, guard, bits) in [(20, 5, 106), (30, 15, 0)] {
+            let result = flow.transport_from(
+                &source,
+                &point(&[("s", "9")]),
+                Some(&sheets),
+                range,
+                &options(digits, guard),
+                &RunContext::default(),
+            )?;
+            let diagnostics = result.diagnostics.as_ref().unwrap();
+            // The radicand vanishes at s = 0, one unit from the start, so
+            // eight units of path cannot be one chart.
+            assert!(diagnostics.steps > 1, "{diagnostics:?}");
+            assert_eq!(diagnostics.precision_escalations, 0);
+            if bits != 0 {
+                assert_eq!(diagnostics.working_bits, bits);
+            } else {
+                assert!(diagnostics.working_bits > 106);
+            }
+            assert!(result.boundary.accuracy.verified_digits() >= digits);
+            assert!(
+                result
+                    .boundary
+                    .accuracy
+                    .provenance()
+                    .contains("single numerical pass")
+            );
+            for (order, expected) in expected.iter().enumerate() {
+                let value = &result.boundary.coefficients[order][0];
+                let reported = &result.transport_errors[order][0];
+                assert!(
+                    within(p, value, expected, reported),
+                    "{sheet:?} digits {digits} order {order}: {value} vs {expected}, reported {reported}"
+                );
+                // The estimate is useful, not merely safe.
+                assert!(reported.to_f64() < 10.0_f64.powi(-(digits as i32)));
+                assert!(
+                    result.boundary.accuracy.comparison_errors()[order][0] >= *reported,
+                    "total error must include the transport error"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two variables, an imaginary and a real root, a phase letter, a quadratic
+/// letter and noncommuting constant matrices.
+fn mixed_flow() -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    let matrix = |rows: [[&str; 3]; 3]| {
+        rows.iter()
+            .map(|row| row.iter().map(|a| atom(a)).collect())
+            .collect::<Vec<Vec<Atom>>>()
+    };
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x"), symbol("y")],
+            &[
+                atom("x"),
+                atom("y - x"),
+                atom("(1 + u)/(1 - u)"),
+                atom("v + 1"),
+                atom("x^2 + y^2 + 1"),
+            ],
+            &[
+                matrix([["1", "0", "0"], ["2", "-1", "0"], ["0", "0", "1/2"]]),
+                matrix([["0", "1", "0"], ["0", "2", "0"], ["1", "0", "-1"]]),
+                matrix([["0", "0", "1"], ["0", "0", "0"], ["3", "0", "0"]]),
+                matrix([["1", "0", "0"], ["0", "1", "1"], ["0", "0", "0"]]),
+                matrix([["0", "0", "0"], ["1/3", "0", "0"], ["0", "2", "0"]]),
+            ],
+            vec![
+                SquareRoot {
+                    symbol: symbol("u"),
+                    radicand: atom("-x"),
+                },
+                SquareRoot {
+                    symbol: symbol("v"),
+                    radicand: atom("1 + x*y"),
+                },
+            ],
+        )?,
+        &[atom("J1"), atom("J2"), atom("J3")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "x, y > 0 with y > x; explicit root germ",
+    )
+}
+
+fn mixed_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    sheets: &RootGerm,
+    digits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision::decimal(80)?;
+    let value = |re: (i64, i64), im: (i64, i64)| {
+        p.add(
+            &p.scale(&p.i(re.0), 1, re.1),
+            &p.scale(&p.complex(0, im.0), 1, im.1),
+        )
+    };
+    let coefficients = vec![
+        vec![
+            value((1, 1), (0, 1)),
+            value((1, 2), (1, 3)),
+            value((-2, 1), (0, 1)),
+        ],
+        vec![
+            value((1, 4), (0, 1)),
+            value((0, 1), (-1, 1)),
+            value((3, 1), (1, 7)),
+        ],
+        vec![
+            value((2, 3), (5, 1)),
+            value((-1, 9), (0, 1)),
+            value((0, 1), (2, 1)),
+        ],
+        vec![
+            value((7, 1), (-3, 2)),
+            value((1, 1), (1, 1)),
+            value((-5, 4), (1, 8)),
+        ],
+    ];
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "1/2"), ("y", "3/2")]))
+            .with_root_germ(sheets.clone())?,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients,
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0); 3]; 4],
+            "exact synthetic boundary of the mixed test system",
+        )?,
+    })
+}
+
+#[test]
+fn kernel_matches_checked_transport_within_reported_errors() -> Result<()> {
+    let flow = mixed_flow()?;
+    let p = Precision::decimal(120)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let destination = point(&[("x", "3/4"), ("y", "2")]);
+    for sheets in [
+        germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]),
+        germ(&[("u", RootSheet::Opposite), ("v", RootSheet::Principal)]),
+        germ(&[("u", RootSheet::Principal), ("v", RootSheet::Opposite)]),
+    ] {
+        let source = mixed_seed(&flow, &sheets, 50)?;
+        let mut bank = RustFlowCache::default();
+        bank.insert(source.clone())?;
+        let checked = flow.evaluate_to(
+            &mut bank,
+            &destination,
+            Some(&sheets),
+            range,
+            &FlowOptions {
+                digits: 32,
+                guard_digits: 30,
+                series_order: 64,
+                ..Default::default()
+            },
+            &RunContext::default(),
+            &policy(),
+        )?;
+        for (digits, guard) in [(16, 8), (20, 5), (30, 12)] {
+            let result = flow.transport_from(
+                &source,
+                &destination,
+                Some(&sheets),
+                range,
+                &options(digits, guard),
+                &RunContext::default(),
+            )?;
+            let diagnostics = result.diagnostics.as_ref().unwrap();
+            assert_eq!(
+                diagnostics.working_bits == 106,
+                digits + guard <= 27,
+                "{diagnostics:?}"
+            );
+            assert!(result.boundary.accuracy.verified_digits() >= digits);
+            assert_eq!(result.boundary.point.root_germ(), Some(&sheets));
+            for order in 0..4 {
+                for component in 0..3 {
+                    // Both routes start from the same exact boundary, so only
+                    // the two transport errors separate them.
+                    let allowed = result.transport_errors[order][component].clone()
+                        + &checked.boundary.accuracy.comparison_errors()[order][component];
+                    assert!(
+                        within(
+                            p,
+                            &result.boundary.coefficients[order][component],
+                            &checked.boundary.coefficients[order][component],
+                            &allowed
+                        ),
+                        "{sheets:?} digits {digits} order {order} component {component}"
+                    );
+                    assert!(
+                        result.transport_errors[order][component].to_f64()
+                            < 10.0_f64.powi(-(digits as i32)) * 100.0
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inherited_boundary_uncertainty_is_propagated_and_can_fail_the_request() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let destination = point(&[("x", "3/4"), ("y", "2")]);
+    let run = |digits: u32, source: &CachedBoundary| {
+        flow.transport_from(
+            source,
+            &destination,
+            Some(&sheets),
+            range,
+            &options(digits, 6),
+            &RunContext::default(),
+        )
+    };
+    let precise = run(16, &mixed_seed(&flow, &sheets, 50)?)?;
+    let coarse = run(16, &mixed_seed(&flow, &sheets, 22)?)?;
+    // Identical values, hence identical transports; only the evidence differs.
+    assert_eq!(precise.boundary.coefficients, coarse.boundary.coefficients);
+    assert_eq!(precise.transport_errors, coarse.transport_errors);
+    let diagnostics = coarse.diagnostics.as_ref().unwrap();
+    assert!(diagnostics.amplification >= 1.0);
+    assert!((diagnostics.inherited_error - 1e-22).abs() < 1e-30);
+    for (order, row) in coarse
+        .boundary
+        .accuracy
+        .comparison_errors()
+        .iter()
+        .enumerate()
+    {
+        for (component, error) in row.iter().enumerate() {
+            assert!(*error > precise.boundary.accuracy.comparison_errors()[order][component]);
+            // Never below the boundary's own floor of 10^-22, and at least
+            // the transport error alone.
+            assert!(error.to_f64() >= 0.99e-22);
+            assert!(*error >= coarse.transport_errors[order][component]);
+        }
+    }
+    assert!(coarse.boundary.accuracy.verified_digits() <= 22);
+    assert!(coarse.boundary.accuracy.verified_digits() >= 16);
+    assert_eq!(coarse.boundary.accuracy.input_verified_digits(), 22);
+    // A boundary that does not support the request is refused before any
+    // work, and one that loses it to error growth after the transport.
+    assert!(matches!(
+        run(20, &mixed_seed(&flow, &sheets, 18)?),
+        Err(Error::Accuracy(_))
+    ));
+    assert!(matches!(
+        run(22, &mixed_seed(&flow, &sheets, 22)?),
+        Err(Error::Accuracy(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn kernel_rejects_singular_paths_wrong_sheets_and_foreign_boundaries() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let run = |destination: &[(&str, &str)], sheets: Option<&RootGerm>| {
+        flow.transport_from(
+            &source,
+            &point(destination),
+            sheets,
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    // The segment crosses x = 0, the zero of a letter and of a radicand.
+    assert!(matches!(
+        run(&[("x", "-1/2"), ("y", "3/2")], Some(&sheets)),
+        Err(Error::Unsupported(_))
+    ));
+    // The destination lies exactly on the letter y - x.
+    assert!(matches!(
+        run(&[("x", "1"), ("y", "1")], Some(&sheets)),
+        Err(Error::Unsupported(_))
+    ));
+    // The segment crosses y = 0, where the norm x y of the letter v + 1
+    // vanishes although the letter itself does not on this sheet.
+    assert!(matches!(
+        run(&[("x", "1/2"), ("y", "-7/2")], Some(&sheets)),
+        Err(Error::Unsupported(_))
+    ));
+    // A real straight path cannot change a sheet.
+    assert!(matches!(
+        run(
+            &[("x", "3/4"), ("y", "2")],
+            Some(&germ(&[
+                ("u", RootSheet::Opposite),
+                ("v", RootSheet::Principal)
+            ]))
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        run(&[("x", "3/4"), ("y", "2")], None),
+        Err(Error::InvalidInput(_))
+    ));
+    // A boundary of another identity is refused.
+    let other = logarithm_flow()?;
+    assert!(matches!(
+        other.transport_from(
+            &source,
+            &point(&[("s", "2")]),
+            Some(&germ(&[("r", RootSheet::Principal)])),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    // An exact-coordinate request returns the boundary itself.
+    let hit = run(&[("x", "1/2"), ("y", "3/2")], Some(&sheets))?;
+    assert!(hit.diagnostics.is_none());
+    assert_eq!(hit.boundary.coefficients, source.coefficients);
+    // Cancellation is honoured.
+    let context = RunContext::default();
+    context.cancellation.cancel();
+    assert!(matches!(
+        flow.transport_from(
+            &source,
+            &point(&[("x", "3/4"), ("y", "2")]),
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &context,
+        ),
+        Err(Error::Cancelled)
+    ));
+    Ok(())
+}
+
+#[test]
+fn shared_flow_transports_concurrently_and_deterministically() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let destinations = [
+        point(&[("x", "3/4"), ("y", "2")]),
+        point(&[("x", "5/8"), ("y", "7/4")]),
+        point(&[("x", "1/3"), ("y", "5/3")]),
+        point(&[("x", "9/16"), ("y", "25/16")]),
+    ];
+    let run = |destination: &BTreeMap<Symbol, Atom>| {
+        flow.transport_from(
+            &source,
+            destination,
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    let sequential = destinations.iter().map(run).collect::<Result<Vec<_>>>()?;
+    // One flow and one boundary by shared reference; no bank and no lock.
+    let concurrent = std::thread::scope(|scope| {
+        let handles = destinations
+            .iter()
+            .map(|destination| scope.spawn(move || run(destination)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
+    for (a, b) in sequential.iter().zip(&concurrent) {
+        assert_eq!(a.boundary.coefficients, b.boundary.coefficients);
+        assert_eq!(
+            a.boundary.accuracy.comparison_errors(),
+            b.boundary.accuracy.comparison_errors()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn single_pass_evaluation_selects_from_a_shared_bank_and_falls_back() -> Result<()> {
+    let flow = logarithm_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let p = Precision::decimal(80)?;
+    // An exact but poorly attested boundary next to the destination, and a
+    // well attested one farther away. Both are Y = (L(s)/3)^eps.
+    let boundary = |s: &str, ratio: (i64, i64), digits: u32| -> Result<CachedBoundary> {
+        let logarithm = p.log(&p.div(&p.i(ratio.0), &p.i(ratio.1)));
+        let mut seed = unit_seed(&flow, point(&[("s", s)]), Some(sheets.clone()), digits)?;
+        seed.coefficients = vec![
+            vec![p.i(1)],
+            vec![logarithm.clone()],
+            vec![p.div(&p.powi(&logarithm, 2), &p.i(2))],
+            vec![p.div(&p.powi(&logarithm, 3), &p.i(6))],
+        ];
+        Ok(seed)
+    };
+    let mut bank = RustFlowCache::default();
+    bank.insert(boundary("4", (7, 3), 20)?)?;
+    bank.insert(boundary("1", (3, 3), 45)?)?;
+    let entries = bank.len();
+    let evaluate = |digits: u32| {
+        flow.evaluate_single_pass(
+            &bank,
+            &point(&[("s", "25/4")]),
+            Some(&sheets),
+            range,
+            &options(digits, 5),
+            &RunContext::default(),
+            &policy(),
+        )
+    };
+    // L(25/4) = 25/4 + 5/2 + 1 = 39/4, so the ratio to L(1) = 3 is 13/4.
+    let logarithm = p.log(&p.div(&p.i(13), &p.i(4)));
+    let near = evaluate(16)?;
+    assert_eq!(near.boundary_attempts.len(), 1);
+    assert_eq!(
+        near.starting_point.restart_coordinates()?,
+        point(&[("s", "4")])
+    );
+    // At 20 digits the near boundary's own 20 digits do not survive the
+    // growth of its uncertainty; the far boundary is tried next and accepted.
+    let far = evaluate(20)?;
+    assert_eq!(far.boundary_attempts.len(), 2);
+    assert!(matches!(
+        far.boundary_attempts[0].outcome,
+        symbolica_amflow::physical_transport::BoundaryAttemptOutcome::AccuracyRejected { .. }
+    ));
+    assert_eq!(
+        far.starting_point.restart_coordinates()?,
+        point(&[("s", "1")])
+    );
+    for result in [&near, &far] {
+        assert!(within(
+            p,
+            &result.boundary.coefficients[1][0],
+            &logarithm,
+            &result.boundary.accuracy.comparison_errors()[1][0]
+        ));
+    }
+    // The shared bank is only read.
+    assert_eq!(bank.len(), entries);
+    // No compatible boundary at all is the usual typed error.
+    assert!(matches!(
+        flow.evaluate_single_pass(
+            &RustFlowCache::default(),
+            &point(&[("s", "25/4")]),
+            Some(&sheets),
+            range,
+            &options(16, 5),
+            &RunContext::default(),
+            &policy(),
+        ),
+        Err(Error::IncompleteReduction(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejected_steps_are_halved_inside_their_chart() -> Result<()> {
+    // dY = 4 eps dlog(s) Y: at epsilon order 8 the solution is
+    // (4 log(s/s0))^8 / 8!. One step from the start its value is far below
+    // one, while its Taylor coefficients, measured on the distance to the
+    // logarithmic point s = 0, are of order 10^3. The order chosen from the
+    // step ratio alone is then too small: the first proposal fails the local
+    // budget and is halved inside the same chart. The system has no roots.
+    let flow = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("s")],
+            &[vec![vec![atom("4")]]],
+            vec![],
+        )?,
+        &[atom("K")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "positive real s",
+    )?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 8)?;
+    let mut coefficients = vec![vec![p.zero()]; 9];
+    coefficients[0][0] = p.i(1);
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("s", "1")])),
+        kind: PointKind::Physical,
+        range,
+        coefficients,
+        accuracy: BoundaryAccuracy::supplied(
+            45,
+            p.bits,
+            vec![vec![p.real(0)]; 9],
+            "exact independent normalization Y(source)=1",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("s", "9")]),
+        None,
+        range,
+        &options(16, 8),
+        &RunContext::default(),
+    )?;
+    let diagnostics = result.diagnostics.as_ref().unwrap();
+    assert!(diagnostics.rejected_steps > 0, "{diagnostics:?}");
+    assert!(result.boundary.point.root_germ().is_none());
+    let logarithm = p.mul(&p.i(4), &p.log(&p.i(9)));
+    let mut expected = p.i(1);
+    for order in 0..9 {
+        if order > 0 {
+            expected = p.div(&p.mul(&expected, &logarithm), &p.i(order as i64));
+        }
+        assert!(
+            within(
+                p,
+                &result.boundary.coefficients[order][0],
+                &expected,
+                &result.transport_errors[order][0]
+            ),
+            "order {order}: {} vs {expected}, reported {}",
+            result.boundary.coefficients[order][0],
+            result.transport_errors[order][0]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn kernel_boundaries_chain_and_enter_a_checked_bank() -> Result<()> {
+    let flow = mixed_flow()?;
+    let p = Precision::decimal(120)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let middle = point(&[("x", "5/8"), ("y", "7/4")]);
+    let destination = point(&[("x", "3/4"), ("y", "2")]);
+    let run = |from: &CachedBoundary, to: &BTreeMap<Symbol, Atom>| {
+        flow.transport_from(
+            from,
+            to,
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    let direct = run(&source, &destination)?;
+    let first = run(&source, &middle)?;
+    let second = run(&first.boundary, &destination)?;
+    // The second hop inherits the first hop's estimate and its accuracy cap.
+    assert!(
+        second.boundary.accuracy.verified_digits() <= first.boundary.accuracy.verified_digits()
+    );
+    assert_eq!(
+        second.boundary.accuracy.input_verified_digits(),
+        first.boundary.accuracy.verified_digits()
+    );
+    for order in 0..4 {
+        for component in 0..3 {
+            // The middle point lies on the direct segment, so both routes
+            // integrate the same equation.
+            let allowed = second.boundary.accuracy.comparison_errors()[order][component].clone()
+                + &direct.boundary.accuracy.comparison_errors()[order][component];
+            assert!(within(
+                p,
+                &second.boundary.coefficients[order][component],
+                &direct.boundary.coefficients[order][component],
+                &allowed
+            ));
+        }
+    }
+    // A bank accepts the estimated boundary, and the checked interface can
+    // start from it; the estimate's provenance stays visible downstream.
+    let mut bank = RustFlowCache::default();
+    bank.insert(first.boundary.clone())?;
+    let checked = flow.evaluate_to(
+        &mut bank,
+        &destination,
+        Some(&sheets),
+        range,
+        &FlowOptions {
+            digits: 16,
+            guard_digits: 20,
+            series_order: 48,
+            ..Default::default()
+        },
+        &RunContext::default(),
+        &policy(),
+    )?;
+    assert!(
+        checked
+            .boundary
+            .accuracy
+            .provenance()
+            .contains("single numerical pass of the canonical kernel")
+    );
+    assert!(
+        checked.boundary.accuracy.verified_digits() <= first.boundary.accuracy.verified_digits()
+    );
+    for order in 0..4 {
+        for component in 0..3 {
+            let allowed = checked.boundary.accuracy.comparison_errors()[order][component].clone()
+                + &direct.boundary.accuracy.comparison_errors()[order][component];
+            assert!(within(
+                p,
+                &checked.boundary.coefficients[order][component],
+                &direct.boundary.coefficients[order][component],
+                &allowed
+            ));
+        }
+    }
+    Ok(())
+}
