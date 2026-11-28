@@ -28,9 +28,11 @@ For the planar family this concerns `root1^2 = 4 - b` and `root2^2 = -b`, for
 the nonplanar family also `root3^2 = -u` and `root7^2 = -t`. The rule is the
 one `HiggsJetFormFactors::evaluate` enforces on every boundary it projects,
 which now calls the same function. The table is derived once from the
-authenticated `integral-systems.json`. `HiggsJetIntegralSystem::physical_root_germ`
-returns the same sheets as the `RootGerm` of a loaded system, ready for
-`CachedPoint::with_root_germ` and the transport calls.
+authenticated `integral-systems.json`, read through `gg_hg::data::get`, so that
+file must be installed (or found in the data directory) before the first call.
+`HiggsJetIntegralSystem::physical_root_germ` returns the same sheets as the
+`RootGerm` of a loaded system, ready for `CachedPoint::with_root_germ` and the
+transport calls.
 
 ## Chambers
 
@@ -42,25 +44,38 @@ of `root6`). `PluginFamilyKind::chamber`, `HiggsJetChamber::of` and
 `HiggsJetIntegralSystem::chamber` classify a point; a point on one of these
 surfaces has no chamber (`Error::Unsupported`).
 
-Equal chambers are necessary for a straight transport, not sufficient: the
-transport still tests every singular surface exactly, including the nonlinear
-radicands `root4^2` and `root8^2` and the nonlinear letters. In the crossings
-`(u, t, b)` and `(t, s, b)` of physical points the sign of `4 - b + s` changes
-where `|u|` or `|t|` equals `4 mV^2 - mH^2`; two points on different sides
-cannot be joined, so a bank needs sources on both sides.
+The chamber does not record the other linear letters: `1 - s`, `1 - t`,
+`1 - b`, `t - b`, `s + t` and `1 - b + s` of both families, `s - b` and
+`1 - b + t` of the planar family and `1 - u` of the nonplanar one (a unit test
+pins this list to the data). Nor does it record the nonlinear radicands
+`root4^2` and `root8^2` or the nonlinear letters. Two points of one chamber can
+therefore lie on opposite sides of a letter, and equal chambers are necessary
+for a straight transport, not sufficient: the transport still tests every
+singular surface exactly. For physical points below the threshold, `b < 4`, the
+sign of `4 - b + s` changes in the crossings `(u, t, b)` and `(t, s, b)` where
+`|u|` or `|t|` equals `4 mV^2 - mH^2`; two points on different sides cannot be
+joined, so a bank needs sources on both sides.
 
-`HiggsJetIntegralSystem::evaluate` admits only sources in the chamber of the
-destination. Before this change its policy compared the signs of `s`, `t`, `u`,
-`b` and `4 - b` only. Its results are unchanged: the checked straight-path
-admission of `evaluate_to` already rejected a nonplanar source across
-`4 - b + s = 0` or `s = b` before ranking, and the chamber now rejects such a
-source before the MPFR distance scan and the exact path admission, at the cost
-of a few exact sign tests. Measured in the crossing `(u, t, b)` with the W mass
-ratio: target `(-1, -152)`, source A at distance 0.7 across `4 - b + s = 0`,
-source B at distance 0.854 in the target's chamber (A and B agree with the
-target in every sign of the old policy). `evaluate_to` with a policy that
-admits every source and the new `evaluate` both started from B after one
-attempt (36.2 s and 36.4 s, the checked transport itself).
+The chamber is meant for callers that keep their own bank: comparing chambers
+before calling `transport_from` discards sources that cannot reach the target,
+with a few exact sign tests.
+
+`HiggsJetIntegralSystem::evaluate` now also admits only sources in the chamber
+of the destination; before, its policy compared the signs of `s`, `t`, `u`, `b`
+and `4 - b` only. This keeps one definition of the chamber in the library. It
+changes neither the results nor the cost of `evaluate`: its source selection
+(`evaluate_to`) first computes the MPFR distance bound of every compatible
+entry, then, for a candidate, tests the exact straight-path admission, and asks
+the policy only after that. The chamber comparison therefore runs last and
+cannot reject a source that the exact admission accepted, because that
+admission keeps every chamber surface (all of them are letters or radicands)
+nonzero along the path; a nonplanar source across `4 - b + s = 0` or `s = b` was
+and is rejected by the exact admission. Measured in the crossing `(u, t, b)`
+with the W mass ratio: target `(-1, -152)`, source A at distance 0.7 across
+`4 - b + s = 0`, source B at distance 0.854 in the target's chamber (A and B
+agree with the target in every sign of the old policy). `evaluate_to` with a
+policy that admits every source and the new `evaluate` both started from B
+after one attempt (36.2 s and 36.4 s, the checked transport itself).
 
 ## Fingerprints and registered roots
 
@@ -79,10 +94,14 @@ authenticated text of any data file.
 ## Validating a target
 
 `BoundaryIdentity::validate_point` is public. It performs the point check of
-`CachedBoundary::validate` on a target before any transport: exact coordinates
-of exactly the system variables, a root germ that names exactly the registered
-roots and no branch point of them, and the identity's nonzero conditions.
-Whether a path reaches the target is decided by the transport.
+`CachedBoundary::validate` on a target before any transport, in this order: a
+well-formed point; coordinates that name exactly the system variables
+(`Error::InvalidInput` otherwise, also for the symbols of another namespace;
+exact and derived coordinates are used as they are, finite numerical ones as
+the exact values of their rounded components); with registered roots, a germ
+that names exactly those roots and no branch point of them; the identity's
+nonzero conditions; and for a dense system no pole or algebraic branch point of
+its matrix. Whether a path reaches the target is decided by the transport.
 
 ## Form factors
 
@@ -104,8 +123,12 @@ before and give identical results.
 `fixtures/gg-hg/full-systems.json` from the rule, checks the branch-point
 errors, the fingerprints and registered roots against loaded systems, the
 chambers of points on both sides of `4 - b + s = 0` and `s = b` together with
-the kernel's refusal of straight paths between them, the target validation,
-and the projector at the W point of the fixture with three and four nonplanar
-boundaries against the exact projections of `projections.json`. A unit test in
-`src/gg_hg/physical.rs` checks that every linear radicand of the data is a
-chamber surface and every chamber surface beyond `s`, `t` and `u` a radicand.
+the kernel's refusal of straight paths between them, the target validation
+(missing and foreign-namespace coordinates with their error, branch points of a
+linear and of a nonlinear radicand, a zero of a letter), and the projector at
+the W point of the fixture with three and four nonplanar boundaries against the
+exact projections of `projections.json`, including identical verified digits
+and the refusal of the first three nonplanar crossings. Unit tests in
+`src/gg_hg/physical.rs` check that every linear radicand of the data is a
+chamber surface and every chamber surface beyond `s`, `t` and `u` a radicand,
+and pin the list of linear letters that a chamber does not record.

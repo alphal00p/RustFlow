@@ -38,9 +38,10 @@
 - Higgs+jet physical helpers (`docs/gg-hg-physical-helpers.md`): `PluginFamilyKind::physical_root_sheets` and
   `HiggsJetIntegralSystem::physical_root_germ` (the `+i0` root-sheet rule of the form-factor projector, which now uses them);
   `HiggsJetChamber`, `PluginFamilyKind::chamber` and `HiggsJetIntegralSystem::chamber` (signs of `s`, `t`, `u` and of every
-  linear radicand, including `s - b` and `4 - b + s` for the nonplanar family; `HiggsJetIntegralSystem::evaluate` now admits only
-  sources of the destination's chamber, a cheaper pre-filter with unchanged results, since the checked straight-path admission
-  already rejected sources across those surfaces); `PLANAR_MATHEMATICAL_FINGERPRINT`, `NONPLANAR_MATHEMATICAL_FINGERPRINT` and
+  linear radicand, including `s - b` and `4 - b + s` for the nonplanar family; a necessary, not sufficient, test for straight paths,
+  meant for callers' own banks; `HiggsJetIntegralSystem::evaluate` now admits only sources of the destination's chamber, with
+  unchanged results and cost, since its exact straight-path admission runs first and already rejects sources across those
+  surfaces); `PLANAR_MATHEMATICAL_FINGERPRINT`, `NONPLANAR_MATHEMATICAL_FINGERPRINT` and
   `PluginFamilyKind::mathematical_fingerprint`; `PluginFamilyKind::registered_roots`, `HiggsJetIntegralSystem::roots` and a public
   `gg_hg::data::get`; a public `BoundaryIdentity::validate_point`; `HiggsJetFormFactors::from_systems` (no second load of both
   systems) and `evaluate` with the three nonplanar boundaries that carry weight (`uses_first_nonplanar_crossing`).

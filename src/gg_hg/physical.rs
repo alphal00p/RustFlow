@@ -16,9 +16,17 @@
 //! letter cannot be transported. [`HiggsJetChamber`] records the signs of `s`,
 //! `t`, `u` and of every radicand that is linear in the coordinates: `b` and
 //! `4 - b` for both families, and for the nonplanar family also `s - b` and
-//! `4 - b + s`, the radicands of its fifth and sixth root. Equal chambers are
-//! necessary for a straight transport between two points; the transport itself
-//! still tests every singular surface exactly, including the nonlinear ones.
+//! `4 - b + s`, the radicands of its fifth and sixth root. It does not record
+//! the other linear letters, `1 - s`, `1 - t`, `1 - b`, `t - b`, `s + t` and
+//! `1 - b + s` of both families, `s - b` and `1 - b + t` of the planar family
+//! and `1 - u` of the nonplanar one, nor any nonlinear surface, so two points
+//! of one chamber can still lie on opposite sides of a letter. Equal chambers are
+//! therefore necessary for a straight transport between two points, not
+//! sufficient; the transport itself tests every singular surface exactly.
+//!
+//! The rules are derived from the authenticated `integral-systems.json`, read
+//! through [`super::data::get`]: that file must be installed (or found in the
+//! data directory) before the first call.
 use super::PluginFamilyKind;
 use crate::transport_cache::RootSheet;
 use crate::{Error, Result};
@@ -50,10 +58,15 @@ pub struct RegisteredRoot {
     pub radicand: String,
 }
 
-/// Signs that label the real kinematic cell of a point of one family.
+/// Signs that label the real kinematic cell of a point of one family. The
+/// other linear letters (`1 - s`, `1 - t`, `1 - b`, `t - b`, `s + t`,
+/// `1 - b + s`; planar `s - b`, `1 - b + t`; nonplanar `1 - u`) and the
+/// nonlinear surfaces are not recorded, so equal chambers are necessary for a
+/// straight transport, not sufficient.
 ///
-/// Every field is [`Ordering::Less`] or [`Ordering::Greater`]: a point on one
-/// of these surfaces has no chamber.
+/// Every recorded sign is [`Ordering::Less`] or [`Ordering::Greater`]: a point
+/// on one of these surfaces has no chamber. The two nonplanar signs are
+/// `None` for the planar family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct HiggsJetChamber {
@@ -72,9 +85,9 @@ pub struct HiggsJetChamber {
     /// Nonplanar family only: sign of `s - b`, the radicand of `root5`.
     pub s_minus_b: Option<Ordering>,
     /// Nonplanar family only: sign of `4 - b + s`, the radicand of `root6`.
-    /// For the second crossing `(s, t, b)` of a physical point it is always
-    /// positive; in the crossings `(u, t, b)` and `(t, s, b)` it changes where
-    /// `|u|` or `|t|` equals `4 mV^2 - mH^2`.
+    /// For a physical point below the threshold `b < 4` it is positive in the
+    /// second crossing `(s, t, b)`, and in the crossings `(u, t, b)` and
+    /// `(t, s, b)` it changes where `|u|` or `|t|` equals `4 mV^2 - mH^2`.
     pub four_minus_b_plus_s: Option<Ordering>,
 }
 
@@ -486,5 +499,60 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn linear_letters_beyond_the_chamber_are_the_documented_ones() {
+        // The module documentation lists the linear letters that a chamber
+        // does not record; this pins that list to the data.
+        use crate::gg_hg::HiggsJetIntegralSystem;
+        for (kind, expected) in [
+            (
+                PluginFamilyKind::Planar,
+                &[
+                    "-1+b", "-1+s", "-1+t", "-4+b", "1+s-b", "1+t-b", "b", "s", "s+t", "s+t-b",
+                    "s-b", "t", "t-b",
+                ][..],
+            ),
+            (
+                PluginFamilyKind::Nonplanar,
+                &[
+                    "-1+b", "-1+s", "-1+t", "-4+b", "1+s+t-b", "1+s-b", "4+s-b", "b", "s", "s+t",
+                    "s+t-b", "s-b", "t", "t-b",
+                ][..],
+            ),
+        ] {
+            let system = HiggsJetIntegralSystem::load(kind, "gg_hg_physical_letters").unwrap();
+            let roots = system
+                .roots()
+                .iter()
+                .map(|root| root.symbol)
+                .collect::<Vec<_>>();
+            let mut linear = std::collections::BTreeSet::new();
+            for letter in system.canonical_system().letters() {
+                let fraction = letter.to_rational_polynomial::<_, _, u16>(&Q, &Z, None);
+                for part in [&fraction.numerator, &fraction.denominator] {
+                    for (factor, _) in part.factor() {
+                        let in_roots = factor.get_vars_ref().iter().zip(0..).any(|(v, i)| {
+                            matches!(v, PolyVariable::Symbol(s) if roots.contains(s))
+                                && factor.into_iter().any(|m| m.exponents[i] > 0)
+                        });
+                        let degree = factor
+                            .into_iter()
+                            .map(|m| m.exponents.iter().map(|&e| u32::from(e)).sum::<u32>())
+                            .max()
+                            .unwrap_or(0);
+                        if degree == 1 && !in_roots {
+                            linear.insert(factor.to_expression().to_string());
+                        }
+                    }
+                }
+            }
+            let expected = expected
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(linear, expected, "{kind:?}");
+        }
     }
 }
