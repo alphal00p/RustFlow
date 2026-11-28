@@ -122,9 +122,11 @@ domain test of the destination is not repeated when the identity carries no
 caller-supplied conditions. Caller-supplied conditions are unknown to the
 kernel: `transport_from` tests them along the whole straight path, and the full
 `CachedBoundary::validate` runs on the result. An exact-coordinate hit returns
-the source without a kernel run; it validates the returned boundary's stored
-precision and claimed accuracy per coefficient (`CachedBoundary::validate`
-without the domain test, which the source passed when it entered its bank).
+the source without a kernel run, after the full `CachedBoundary::validate`
+of what it returns: the exact domain test of the point (a source on a singular
+point or a branch point is refused, as the kernel path refuses it; the source
+need not come from a bank) and the stored precision and claimed accuracy per
+coefficient.
 
 Also exact, once per transport, is the restriction to the segment of every
 polynomial without root generators: each radicand, and the numerator and

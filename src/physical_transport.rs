@@ -103,7 +103,11 @@ pub struct KernelTransport {
     pub starting_point: CachedPoint,
     /// Error estimates without the inherited boundary uncertainty; empty for
     /// an exact-coordinate hit. Two transports of the same boundary values
-    /// should differ by no more than the sum of these estimates.
+    /// should differ by no more than the sum of these estimates. They leave
+    /// out the final rounding of the exported coefficients to the working
+    /// precision (half a unit in the last place), which the complete errors
+    /// of `boundary` include; it matters only where the connection vanishes
+    /// identically and the transport errors are exactly zero.
     pub transport_errors: Vec<Vec<Float>>,
     /// Steps, orders, precision and the composition of the error estimate;
     /// `None` for an exact-coordinate hit.
@@ -751,12 +755,13 @@ impl RustFlow<CanonicalAlgebraicSystem> {
         // advertised digits at the source's, so the per-coefficient
         // comparison of CachedBoundary::validate is not needed for the
         // estimate and is not repeated per transport. Neither is the exact
-        // domain test of the point, which runs when a boundary enters a bank:
-        // for an identity with the system's own conditions the kernel rejects
-        // a start or destination on any singular surface of the connection,
-        // and caller conditions are tested along the path below. The returned
-        // boundary is validated in full, its evidence per coefficient also on
-        // an exact-coordinate hit, where no kernel runs.
+        // domain test of the point when a kernel runs: for an identity with
+        // the system's own conditions the kernel rejects a start or
+        // destination on any singular surface of the connection, and caller
+        // conditions are tested along the path below. An exact-coordinate
+        // hit runs no kernel, so there the point's domain test and the
+        // evidence per coefficient are checked before the source is returned:
+        // the source need not come from a bank.
         source.point.validate()?;
         source.validate_dimensions()?;
         let count = range.count()?;
@@ -775,9 +780,7 @@ impl RustFlow<CanonicalAlgebraicSystem> {
         if source.point.root_germ() == target.root_germ()
             && source.point.same_coordinates(&target)?
         {
-            if !self.identity.conditions_are_system_domain() {
-                self.identity.validate_point(&target)?;
-            }
+            self.identity.validate_point(&target)?;
             let mut boundary = source.clone();
             boundary.range = range;
             boundary.coefficients.truncate(count);

@@ -566,8 +566,8 @@ after / before of the same transport:
 
 The medians of the two distributions of a group are not paired. At this load
 the hard-group medians of single repetitions of the same kernel differ by up
-to 36 percent at 16/4 (38.1 to 51.9 ms nonplanar and 21.4 to 28.7 ms planar,
-before the fixes), so the +24 and +20 percent of the hard rows lie within that
+to 27 percent nonplanar (37.75 to 47.97 ms) and 34 percent planar (21.30 to
+28.57 ms) at 16/4, before the fixes (ordinary medians of 60 values), so the +24 and +20 percent of the hard rows lie within that
 spread; paired per transport, their ratios are 1.08 and 1.07. The paired
 ratios are the measure of the change.
 
@@ -620,10 +620,12 @@ after in each repetition (outcome, charts, rejected steps, orders, working
 bits, verified digits, largest reported error, difference to the record and
 every diagnostic of the estimate), and so are the 800 transports of the bank
 scenario (`--bank 200 --bank-check`, both kernels at the same time) with their
-path checks. Paired per transport, fastest of three, the median ratio after /
-before lies between 0.994 and 1.019 in every group of both families and
-settings (nearest neighbour at 16/4: 1.019 planar, 0.994 nonplanar; hard: 1.009
-and 0.999) and between 0.987 and 1.001 in the bank scenario; a fourteen-transport
+path checks. Paired per transport, fastest of three repetitions, the median
+ratio after / before lies between 0.994 and 1.019 in every group of both
+families and settings (nearest neighbour at 16/4: 1.019 planar, 0.994
+nonplanar; hard: 1.009 and 0.999). In the bank scenario, one run per kernel,
+the paired ratio of the in-process medians of three repeats lies between 0.987
+and 1.001; a fourteen-transport
 point from nearest neighbours costs 0.143 / 0.160 s before and
 0.144 / 0.161 s after at 16/4 (median / mean). The fixes change neither the
 results nor, beyond noise of about two percent, the cost of these transports.

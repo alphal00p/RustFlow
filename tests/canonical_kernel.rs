@@ -1572,6 +1572,76 @@ fn malformed_boundaries_and_errors_are_rejected_before_any_transport() -> Result
 }
 
 #[test]
+fn exact_hits_on_singular_points_are_refused() -> Result<()> {
+    // Third review follow-up: an exact-coordinate hit runs no kernel, so the
+    // domain test of the point runs there. A source on a letter zero, on a
+    // zero of the norm of a root letter or on a branch point is refused, as
+    // the kernel path refuses it.
+    let range = EpsilonRange::new(0, 3)?;
+    let hit = |flow: &RustFlow<CanonicalAlgebraicSystem>,
+               at: &str,
+               sheets: Option<RootGerm>|
+     -> Result<Result<symbolica_amflow::physical_transport::KernelTransport>> {
+        let source = unit_seed(flow, point(&[("s", at)]), sheets.clone(), 40)?;
+        Ok(flow.transport_from(
+            &source,
+            &point(&[("s", at)]),
+            sheets.as_ref(),
+            range,
+            &options(16, 4),
+            &RunContext::default(),
+        ))
+    };
+    let linear = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("s - 1"), atom("s + 3")],
+            &[vec![vec![Atom::one()]], vec![vec![Atom::one()]]],
+            vec![],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real s",
+    )?;
+    hit(&linear, "2", None)??.boundary.validate()?;
+    assert!(matches!(
+        hit(&linear, "1", None)?,
+        Err(Error::InvalidInput(_))
+    ));
+    let root = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("2 + r")],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom("s - 4"),
+            }],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real s above the branch point",
+    )?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    hit(&root, "5", Some(sheets.clone()))??
+        .boundary
+        .validate()?;
+    // s = 8 is a zero of the norm 8 - s of the letter 2 + r; s = 4 is the
+    // branch point.
+    for at in ["8", "4"] {
+        assert!(matches!(
+            hit(&root, at, Some(sheets.clone()))?,
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn caller_conditions_are_tested_along_the_whole_segment() -> Result<()> {
     // Review finding 8: x - 1/2 is a condition of the identity only, not a
     // letter, so the kernel itself does not know it.
