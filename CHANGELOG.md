@@ -26,7 +26,19 @@
   coefficients, among them every Higgs+jet radicand, were not affected. Regression tests against `evaluate_to` and exact
   logarithms, and a randomized test over rational and Gaussian rational radicands. An exact-coordinate hit of `transport_from`,
   which runs no kernel, validates the returned boundary's stored precision and claimed accuracy per coefficient: a NaN
-  coefficient, errors beyond the claimed digits or coefficients below the declared precision are rejected there too.
+  coefficient, errors beyond the claimed digits or coefficients below the declared precision are rejected there too. It also
+  runs the exact domain test of the point (`BoundaryIdentity::validate_point`) unconditionally, so a source on a letter zero,
+  on a zero of a root letter's norm or on a branch point is refused, as on the kernel path.
+- Canonical kernel fixes of the third review follow-up: the kernel path of `transport_from` validates the stored precision and
+  claimed accuracy of every coefficient it reads, as the exact-coordinate hit does (a coefficient below the declared precision
+  or errors beyond the claimed digits used to be transported and exported with the source's digits); the accuracy comparison
+  is decided in binary64 away from its threshold and in multiprecision near it, with the same decisions as before. A step or a
+  distance to the nearest singular point below the binary64 normal range is `Error::Numerical` (a first step that rounded to
+  zero used to panic), and steps between that range and `2^-1000` are rounded exactly (they used to become NaN). The zeros of
+  a real quadratic singular polynomial come from its exact discriminant (complex zeros within about `1e-39` of the segment
+  used to cancel to a double real zero on it). The documentation of `KernelTransport::transport_errors` states how they differ
+  from the complete errors. Tests for radicands with polynomial denominators and for a complex radicand whose root changes
+  sheet along the segment.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not

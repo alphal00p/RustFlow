@@ -113,7 +113,9 @@ with Sturm's theorem on the square-free common divisor of the real and
 imaginary parts when that rule leaves two or more candidates. A zero on the
 segment, a singular end point or a segment inside a singular surface is
 rejected. The zeros themselves only choose the steps: linear ones are exact,
-quadratic ones come from a multiprecision formula without cancellation, and
+quadratic ones come from the exact discriminant, rounded once, and a
+multiprecision formula without cancellation (a discriminant recomputed from
+rounded coefficients cancels for complex zeros next to the segment), and
 higher degrees from the checked MPFR root finder that compiled systems use,
 applied to the exact square-free part when the restriction has repeated zeros
 that the root finder refuses (a line tangent to a singular surface). Because
@@ -121,12 +123,24 @@ both ends are tested exactly against every singular polynomial, the exact
 domain test of the destination is not repeated when the identity carries no
 caller-supplied conditions. Caller-supplied conditions are unknown to the
 kernel: `transport_from` tests them along the whole straight path, and the full
-`CachedBoundary::validate` runs on the result. An exact-coordinate hit returns
-the source without a kernel run, after the full `CachedBoundary::validate`
-of what it returns: the exact domain test of the point (a source on a singular
-point or a branch point is refused, as the kernel path refuses it; the source
-need not come from a bank) and the stored precision and claimed accuracy per
-coefficient.
+`CachedBoundary::validate` runs on the result.
+
+The source need not come from a bank, so `transport_from` checks it as a bank
+would before either path reads it: its accuracy record and dimensions, and for
+every coefficient of the requested orders the stored precision (at least the
+declared working bits) and the claimed accuracy (error at most
+`10^-verified_digits max(1, |c|)`). The accuracy comparison is decided in
+binary64 where both sides differ by more than `2^-40` relative and in
+multiprecision otherwise, which gives the multiprecision decision every time.
+For a Higgs+jet source of five epsilon orders (240 or 305 coefficients) the
+check takes 12 to 15 microseconds, against 68 to 133 microseconds for the
+multiprecision comparison alone, at 107 to 282 bits; that is 0.2 to 0.3 percent
+of a median transport of the bank scenario, below what a paired measurement of
+the transports resolves
+([benchmark](gg-hg-transport-benchmark.md#third-follow-up-source-validation-on-the-kernel-path)).
+An exact-coordinate hit returns the source without a kernel run, after the
+exact domain test of the point (a source on a singular point or a branch point
+is refused, as the kernel path refuses it).
 
 Also exact, once per transport, is the restriction to the segment of every
 polynomial without root generators: each radicand, and the numerator and
@@ -199,7 +213,10 @@ segment or next to the real line, again from the exact center and the zeros
 kept at 256 bits. A step covers at most `R / 4`. Its Taylor order is the
 smallest that reaches the local budget for the ratio `step / R`, at least 8 and
 at most `series_order`; a small `series_order` shortens the step instead. A
-rejected step is halved inside the same chart, up to eight times.
+rejected step is halved inside the same chart, up to eight times. A distance
+`R` or a step below the binary64 normal range (`2.2e-308`) is
+`Error::Numerical`: the step control cannot resolve it. Steps are rounded to
+24 significant bits with an exact power of two as unit, down to that range.
 
 Every series of a chart is expanded in `m = (l - center) / h`, where `h` is the
 first proposed step of that chart, so the step ends at `m = 1` (or `1/2`,
@@ -304,9 +321,13 @@ verified digits: it came from the componentwise bound
 ([benchmark](gg-hg-transport-benchmark.md#review-fixes-of-the-third-round)).
 
 `KernelTransport::transport_errors` is the same estimate without the inherited
-boundary error. The advertised verified digits keep two digits beyond the
-estimate and never exceed the boundary's digits or what the arithmetic can
-hold.
+boundary error: the same two bounds, propagated from zero instead of from the
+source's errors and the floor, so they never exceed the complete errors and
+differ from them only by the propagated inherited error. Both contain the
+rounding of the final polynomial evaluation, which exceeds the rounding of the
+exported coefficients; neither has a separate term for the latter. The
+advertised verified digits keep two digits beyond the estimate and never exceed
+the boundary's digits or what the arithmetic can hold.
 
 These are estimates in finite arithmetic, not interval proofs, as are the
 comparison errors of the checked interface.
@@ -416,7 +437,25 @@ reported error:
   ratio of the true to the reported error 0.10); exact-coordinate hits of a
   boundary with a NaN coefficient, errors far beyond its claimed digits or a
   coefficient below its declared precision are rejected (before: returned
-  unchanged with the source's verified digits).
+  unchanged with the source's verified digits);
+- third review follow-up, each failing on the kernel before it: the same
+  coarse coefficients (53 bits, and a 10-bit approximation of `1/3`) and loose
+  errors (`1e-5` against 40 claimed digits, at a request of 3 digits) on the
+  kernel path (before: transported, and the exported boundaries passed
+  validation with the source's digits); a singular point `10^-323` and
+  `10^-310` from the start at 16 + 4 digits and a step limit of `10^-327` at
+  200 + 80 digits and series order 8 (before: a panic, a division by a zero
+  chart unit, for `10^-323` and `10^-327`, and a conversion error of a
+  non-finite step for `10^-310`), and a singular point `10^-303` from the
+  start, transported in about 3,100 charts from steps of `2.5 10^-304`
+  (before: the step rounding returned NaN below `2^-1000`); the quadratic
+  letters `(2x - 1)^2 + 4 10^-80` and `(3x - 1)^2 + 10^-78`, whose complex
+  zeros lie `10^-40` and `3.3 10^-40` from the segment, transported past them
+  (before: `chart center reached a singular point`); and, passing before, radicands
+  with polynomial denominators, `(x + 1/4)/(4x + 4)` and the Gaussian
+  `(x + i/2)/(3x + 2 + i)`, on both sheets, and the complex radicand
+  `-1/4 + (1/2 - x) i`, whose continued root changes sheet where it crosses
+  the negative real axis, against exact logarithms.
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent
@@ -428,8 +467,9 @@ arithmetic. Unit tests in `src/algebraic/kernel/tests.rs` cover the series
 arithmetic, the double-double accumulation against MPFR, double-double division
 and square roots at magnitudes `1e±200` and `1e±250`, the exact segment tests
 (tangent lines, near-real complex zeros, zeros within rounding of an end,
-quadratics whose discriminant exceeds binary64), the bound of the weighted
-norm against the integral of the row maximum, tails of even series, the
+quadratics whose discriminant exceeds binary64, quadratic zeros `10^-40` from
+the real line), step rounding at the bottom of the binary64 range, the bound of
+the weighted norm against the integral of the row maximum, tails of even series, the
 letter rounding at a stationary point, the multiprecision acceptance test of
 the widened estimates, the exact Taylor shift of root-free polynomials, and
 the exact norms and shape detection of letter parts `P + Q m`, including the

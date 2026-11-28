@@ -630,6 +630,32 @@ point from nearest neighbours costs 0.143 / 0.160 s before and
 0.144 / 0.161 s after at 16/4 (median / mean). The fixes change neither the
 results nor, beyond noise of about two percent, the cost of these transports.
 
+### Third follow-up: source validation on the kernel path
+
+The kernel path of `transport_from` now validates the stored precision and the
+claimed accuracy of every coefficient of its source, as an exact-coordinate hit
+did ([canonical kernel](canonical-kernel.md)), with a binary64 comparison away
+from the threshold and the multiprecision one near it. Measured on the bank
+scenario (`--bank 200 --bank-check`, 16 digits, guards 4 and 8, order 80, three
+in-process repeats), one process at a time: the kernel before the change and
+with the change alone, five process runs each in alternating order, in one
+session at a load of 164 to 242 (one-minute load average), and, for the
+comparison of results only, one run with all code changes of this round (also
+the step guards and rounding and the exact discriminants of quadratic singular
+polynomials) at a load of 152. All 800 transports of every run complete, and
+every field of every record except the time is identical in all eleven runs,
+path checks included. Paired per transport, fastest of the
+five in-process medians, the median ratio after / before is 0.993 (16/4) and
+0.986 (16/8) planar, 0.974 and 0.990 nonplanar, 0.986 over all 800 (quartiles
+0.967 and 1.001); the pooled medians are 3.87 -> 3.81 ms and 4.21 -> 4.10 ms
+planar, 6.64 -> 6.52 ms and 7.26 -> 7.01 ms nonplanar. A ratio below one cannot
+come from added work: the cost of the check is below the resolution of this
+measurement, about two percent at this load. Timed directly (fastest of five
+times 3,000 calls on sources of the same shape), the check takes 12 us for 48
+masters and 15 us for 61 masters at five epsilon orders, from 107 to 282 bits,
+0.3 and 0.2 percent of the median transports above; the multiprecision
+comparison alone would take 68 to 133 us.
+
 ## Reading the numbers
 
 **Checked call.** For a single chart the Taylor recurrence in MPFR arithmetic
