@@ -323,12 +323,12 @@ pub(super) fn logarithm<A: Arithmetic>(
     let slope = series
         .iter()
         .skip(1)
-        .map(|next| ar.magnitude(next))
+        .map(|next| ar.magnitude_bound(next))
         .fold(0.0, nan_max)
         / leading;
     let size = derivative
         .iter()
-        .map(|value| ar.magnitude(value))
+        .map(|value| ar.magnitude_bound(value))
         .fold(0.0, nan_max);
     let error = 4.0 * ar.epsilon() * (scale / leading) * nan_max(slope, size);
     Ok((derivative, error))

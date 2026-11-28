@@ -744,16 +744,20 @@ impl RustFlow<CanonicalAlgebraicSystem> {
                 "boundary belongs to a different system or basis identity".into(),
             ));
         }
-        // The fields of a boundary are public, so its dimensions, precision
-        // and claimed accuracy are checked here, before any coefficient is
-        // read. The exact domain test of its point runs when it enters a bank
-        // or is checked with CachedBoundary::validate and is not repeated per
-        // transport: for an identity with the system's own conditions the
-        // kernel rejects a start or destination on any singular surface of
-        // the connection, and caller conditions are tested along the path
-        // below. The returned boundary is validated in full.
+        // The fields of a boundary are public, so its accuracy record and its
+        // dimensions are checked here, before any coefficient is read. The
+        // kernel itself rejects nonfinite coefficients and nonfinite or
+        // negative errors, propagates the errors it is given and caps the
+        // advertised digits at the source's, so the per-coefficient
+        // comparison of CachedBoundary::validate is not needed for the
+        // estimate and is not repeated per transport. Neither is the exact
+        // domain test of the point, which runs when a boundary enters a bank:
+        // for an identity with the system's own conditions the kernel rejects
+        // a start or destination on any singular surface of the connection,
+        // and caller conditions are tested along the path below. The returned
+        // boundary is validated in full.
         source.point.validate()?;
-        source.validate_evidence()?;
+        source.validate_dimensions()?;
         let count = range.count()?;
         if !source.range.covers(range) {
             return Err(Error::InvalidInput(

@@ -205,9 +205,33 @@ fn sturm_zeros_inside(a: &[Gaussian]) -> usize {
     changes(&Rational::zero()).saturating_sub(changes(&Rational::one()))
 }
 
-/// Whether the restriction `line` has a real zero in `(0, 1)`. A real zero of
-/// a Gaussian polynomial is a common real zero of its real and imaginary
-/// parts, so Sturm's theorem is applied to their square-free common divisor.
+/// Sign variations of the coefficients of `(1 + x)^n a(1 / (1 + x))`, whose
+/// positive zeros are the images of the zeros of `a` in `(0, 1)`: by
+/// Descartes' rule of signs `a` has no zero there when the count is zero and
+/// exactly one when it is one.
+fn interval_sign_variations(a: &[Gaussian]) -> usize {
+    let reversed = a.iter().rev().cloned().collect::<Vec<_>>();
+    let transformed = LinePolynomial(reversed).shifted(&Rational::one(), &Rational::one(), a.len());
+    let mut variations = 0;
+    let mut previous: Option<bool> = None;
+    for (coefficient, _) in &transformed {
+        if coefficient.is_zero() {
+            continue;
+        }
+        let negative = coefficient.is_negative();
+        if previous.is_some_and(|p| p != negative) {
+            variations += 1;
+        }
+        previous = Some(negative);
+    }
+    variations
+}
+
+/// Whether the restriction `line` has a real zero in `(0, 1)`, exactly. A real
+/// zero of a Gaussian polynomial is a common real zero of its real and
+/// imaginary parts. Descartes' rule on `(0, 1)` decides most cases from one
+/// exact Taylor shift; otherwise Sturm's theorem is applied to the
+/// square-free part of the common divisor.
 fn vanishes_inside(line: &[Gaussian]) -> bool {
     let real = line
         .iter()
@@ -222,7 +246,14 @@ fn vanishes_inside(line: &[Gaussian]) -> bool {
     } else {
         gcd(&real, &imaginary)
     };
-    common.len() > 1 && sturm_zeros_inside(&square_free(&common)) > 0
+    if common.len() <= 1 {
+        return false;
+    }
+    match interval_sign_variations(&common) {
+        0 => false,
+        1 => true,
+        _ => sturm_zeros_inside(&square_free(&common)) > 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +325,56 @@ fn polished(p: Precision, a: &[C], z: C) -> C {
     z
 }
 
+/// Zeros of a restriction of degree three or more, or with complex
+/// coefficients, from the checked numerical root finder. A line tangent to a
+/// singular surface has repeated zeros, which the root finder may refuse; the
+/// exact square-free part is then used instead. Zeros within `2^-20` of the
+/// segment, whose distance to a chart center may need more than binary64, are
+/// polished at `ZERO_BITS` or more.
+fn numerical_zeros(line: &[Gaussian], variable: Symbol) -> Result<Vec<C>> {
+    let attempt = |polynomial: &[Gaussian]| {
+        let mut last = None;
+        for bits in [128, 256, 512] {
+            let q = Precision { bits };
+            match crate::ode::polynomial_roots(q, &to_complex(q, polynomial), variable) {
+                Ok(zeros) => return Ok((q, zeros)),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            Error::Numerical("singular points of the path are unresolved".into())
+        }))
+    };
+    let (polynomial, (q, found)) = match attempt(line) {
+        Ok(found) => (line.to_vec(), found),
+        Err(error) => {
+            let simple = square_free(line);
+            if simple.len() == line.len() {
+                return Err(error);
+            }
+            let found = attempt(&simple)?;
+            (simple, found)
+        }
+    };
+    let p = Precision {
+        bits: q.bits.max(ZERO_BITS),
+    };
+    let near = 2.0_f64.powi(-20);
+    let mut numeric = None;
+    Ok(found
+        .into_iter()
+        .map(|zero| {
+            let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
+            if im.abs() <= near && re >= -near && re <= 1.0 + near {
+                let numeric = numeric.get_or_insert_with(|| to_complex(p, &polynomial));
+                polished(p, numeric, p.round(&zero))
+            } else {
+                zero
+            }
+        })
+        .collect())
+}
+
 impl CanonicalKernel {
     /// Zeros in the line parameter of every singular polynomial. A zero on the
     /// closed segment rejects the path; that decision is exact.
@@ -363,48 +444,44 @@ impl CanonicalKernel {
             if line.len() == 1 {
                 continue;
             }
-            if vanishes_inside(&line) {
-                return Err(on_path());
-            }
-            // Each zero once: repeated zeros of a line tangent to a singular
-            // surface would defeat the numerical root finder.
-            let simple = square_free(&line);
+            let real = line.iter().all(|c| c.1.is_zero());
             let p = Precision { bits: ZERO_BITS };
-            match simple.len() {
-                1 => {}
-                2 => {
-                    let zero = quotient_of(&simple[0], &simple[1]);
-                    zeros.push(Ring::rational(p, &-zero.0, &-zero.1))?;
+            match (real, line.len()) {
+                (true, 2) => {
+                    // Exact rational zero: decide the segment test exactly.
+                    let zero = -(&line[0].0 / &line[1].0);
+                    if !zero.is_negative() && zero <= Rational::one() {
+                        return Err(on_path());
+                    }
+                    zeros.push(Ring::rational(p, &zero, &Rational::zero()))?;
                 }
-                3 => {
-                    for zero in quadratic_zeros(p, &simple)? {
+                (true, 3) => {
+                    // Real quadratic: its discriminant and its values at both
+                    // ends decide the segment test exactly.
+                    let (c, b, a) = (&line[0].0, &line[1].0, &line[2].0);
+                    let discriminant = &(b * b) - &(&Rational::from(4) * &(a * c));
+                    if !discriminant.is_negative() {
+                        // The ends are nonzero. A sign change brackets one
+                        // zero; otherwise both zeros lie inside exactly when
+                        // the vertex does and the ends have the sign of `a`.
+                        let vertex = -(b / &(&Rational::from(2) * a));
+                        let vertex_inside = !vertex.is_negative() && vertex <= Rational::one();
+                        if c.is_negative() != at_destination.0.is_negative()
+                            || (vertex_inside && c.is_negative() == a.is_negative())
+                        {
+                            return Err(on_path());
+                        }
+                    }
+                    for zero in quadratic_zeros(p, &line)? {
                         zeros.push(zero)?;
                     }
                 }
                 _ => {
-                    let mut found = None;
-                    let mut last = None;
-                    for bits in [128, 256, 512] {
-                        let q = Precision { bits };
-                        match crate::ode::polynomial_roots(q, &to_complex(q, &simple), variable) {
-                            Ok(zeros) => {
-                                found = Some((q, zeros));
-                                break;
-                            }
-                            Err(error) => last = Some(error),
-                        }
+                    if vanishes_inside(&line) {
+                        return Err(on_path());
                     }
-                    let Some((q, found)) = found else {
-                        return Err(last.unwrap_or_else(|| {
-                            Error::Numerical("singular points of the path are unresolved".into())
-                        }));
-                    };
-                    let p = Precision {
-                        bits: q.bits.max(ZERO_BITS),
-                    };
-                    let numeric = to_complex(p, &simple);
-                    for zero in found {
-                        zeros.push(polished(p, &numeric, p.round(&zero)))?;
+                    for zero in numerical_zeros(&line, variable)? {
+                        zeros.push(zero)?;
                     }
                 }
             }

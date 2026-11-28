@@ -35,6 +35,11 @@ pub(super) trait Arithmetic: Ring {
     /// Principal square root with a negative real axis mapped to `+i sqrt|a|`.
     fn principal_sqrt(self, a: &Self::Number) -> Result<Self::Number>;
     fn magnitude(self, a: &Self::Number) -> f64;
+    /// An upper bound of the modulus within a few rounding units, cheaper
+    /// than [`Arithmetic::magnitude`] where it is only a scale.
+    fn magnitude_bound(self, a: &Self::Number) -> f64 {
+        self.magnitude(a)
+    }
     /// Whether every coefficient of a series is real or imaginary.
     fn shape(self, _series: &[Self::Number]) -> Shape {
         Shape::Complex
@@ -352,6 +357,9 @@ impl Arithmetic for DoubleDouble {
     }
     fn magnitude(self, a: &DoubleComplex) -> f64 {
         a.re.to_f64().hypot(a.im.to_f64())
+    }
+    fn magnitude_bound(self, a: &DoubleComplex) -> f64 {
+        a.re.to_f64().abs() + a.im.to_f64().abs()
     }
     fn shape(self, series: &[DoubleComplex]) -> Shape {
         if series.iter().all(DoubleComplex::real_only) {

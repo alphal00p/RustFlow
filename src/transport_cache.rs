@@ -1288,9 +1288,10 @@ impl CachedBoundary {
         self.validate_evidence()
     }
 
-    /// Dimensions, stored precision and claimed accuracy, without the exact
-    /// domain test of the point.
-    pub(crate) fn validate_evidence(&self) -> Result<()> {
+    /// The accuracy record (finite, nonnegative errors and consistent caps)
+    /// and the dimensions of the coefficients and errors against the
+    /// identity and the epsilon range. Cheap: no coefficient is evaluated.
+    pub(crate) fn validate_dimensions(&self) -> Result<()> {
         self.accuracy.validate()?;
         let n = self.identity.dimension();
         let count = self.range.count()?;
@@ -1303,6 +1304,13 @@ impl CachedBoundary {
                 "cached epsilon coefficients/evidence dimensions".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Dimensions, stored precision and claimed accuracy, without the exact
+    /// domain test of the point.
+    pub(crate) fn validate_evidence(&self) -> Result<()> {
+        self.validate_dimensions()?;
         let p = Precision {
             bits: self.accuracy.working_bits,
         };

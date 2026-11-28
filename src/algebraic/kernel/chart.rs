@@ -36,12 +36,19 @@ pub(super) const NORM_INTERVALS: usize = 4;
 /// coefficients carry at most slowly varying factors on top of
 /// `radius^-l`; the factor two covers those factors, not arbitrary growth.
 pub(super) fn geometric_tail(terms: &[f64], ratio: f64) -> f64 {
-    let n = terms.len();
-    let mut tail = 0.0_f64;
-    for (l, &term) in terms.iter().enumerate().skip(n.saturating_sub(6)) {
-        tail = nan_max(tail, term * ratio.powi((n - 1 - l) as i32));
+    2.0 * carried_term(terms, ratio) * ratio / (1.0 - ratio)
+}
+
+/// The largest of the last six terms, each carried to the last index as if
+/// the terms fell like `ratio^l`.
+fn carried_term(terms: &[f64], ratio: f64) -> f64 {
+    let mut carried = 0.0_f64;
+    let mut power = 1.0;
+    for &term in terms.iter().rev().take(6) {
+        carried = nan_max(carried, term * power);
+        power *= ratio;
     }
-    2.0 * tail * ratio / (1.0 - ratio)
+    carried
 }
 
 /// Upper bounds over one step of length `span` (in the chart variable) for a
@@ -68,46 +75,65 @@ pub(super) fn connection_bounds(
     ratio: f64,
 ) -> (Vec<f64>, f64) {
     let n = kernel.dimension;
-    let mut terms = Vec::new();
-    let entry_integrals = matrix_moduli
-        .iter()
-        .map(|moduli| {
-            terms.clear();
-            let mut power = span;
-            for (l, modulus) in moduli.iter().enumerate() {
-                terms.push(modulus * power / (l + 1) as f64);
-                power *= span;
-            }
-            terms.iter().sum::<f64>() + geometric_tail(&terms, ratio)
-        })
+    // Per entry: the integral bound, and its suprema at the right ends of the
+    // sub-intervals. With `t_l = |a_l| span^l`, the supremum at the fraction
+    // `f` of the step is `sum_l t_l f^l` plus the tail of those terms, whose
+    // largest carried term `max_l t_l f^l (ratio f)^(n-1-l)` over the last six
+    // is `f^(n-1)` times the one at `f = 1`. All series have the same length.
+    let length = matrix_moduli.first().map_or(0, Vec::len);
+    let last = length.saturating_sub(1) as i32;
+    let interval_length = span / NORM_INTERVALS as f64;
+    let integral_factors = (0..length)
+        .map(|l| span / (l + 1) as f64)
         .collect::<Vec<_>>();
-    let mut integrated_norm = 0.0_f64;
-    let mut suprema = vec![0.0; matrix_moduli.len()];
-    for interval in 1..=NORM_INTERVALS {
-        let fraction = interval as f64 / NORM_INTERVALS as f64;
-        let end = span * fraction;
-        for (supremum, moduli) in suprema.iter_mut().zip(matrix_moduli) {
-            terms.clear();
-            let mut power = 1.0;
-            for modulus in moduli {
-                terms.push(modulus * power);
-                power *= end;
-            }
-            *supremum = terms.iter().sum::<f64>() + geometric_tail(&terms, ratio * fraction);
+    let mut fractions = [0.0_f64; NORM_INTERVALS];
+    let mut tail_factors = [0.0_f64; NORM_INTERVALS];
+    for (k, (fraction, factor)) in fractions.iter_mut().zip(&mut tail_factors).enumerate() {
+        *fraction = (k + 1) as f64 / NORM_INTERVALS as f64;
+        let scaled = ratio * *fraction;
+        *factor = 2.0 * fraction.powi(last) * scaled / (1.0 - scaled);
+    }
+    let mut integrals = Vec::with_capacity(matrix_moduli.len());
+    let mut suprema = vec![[0.0_f64; NORM_INTERVALS]; matrix_moduli.len()];
+    let mut terms = Vec::with_capacity(length);
+    let mut integral_terms = Vec::with_capacity(length);
+    for (moduli, supremum) in matrix_moduli.iter().zip(&mut suprema) {
+        terms.clear();
+        integral_terms.clear();
+        let mut power = 1.0;
+        for (modulus, factor) in moduli.iter().zip(&integral_factors) {
+            let term = modulus * power;
+            terms.push(term);
+            integral_terms.push(term * factor);
+            power *= span;
         }
+        integrals.push(integral_terms.iter().sum::<f64>() + geometric_tail(&integral_terms, ratio));
+        let carried = carried_term(&terms, ratio);
+        for ((value, &fraction), &factor) in supremum.iter_mut().zip(&fractions).zip(&tail_factors)
+        {
+            let sum = terms
+                .iter()
+                .rev()
+                .fold(0.0, |sum, term| sum * fraction + term);
+            *value = sum + carried * factor;
+        }
+    }
+    let mut integrated_norm = 0.0_f64;
+    for interval in 0..NORM_INTERVALS {
         let mut norm = 0.0_f64;
         for e in 1..count {
             for row in 0..n {
                 let mut sum = 0.0;
                 for index in kernel.rows[row].clone() {
-                    sum += suprema[index] * weights[(e - 1) * n + kernel.entries[index].column];
+                    sum += suprema[index][interval]
+                        * weights[(e - 1) * n + kernel.entries[index].column];
                 }
                 norm = nan_max(norm, sum / weights[e * n + row]);
             }
         }
-        integrated_norm += norm * span / NORM_INTERVALS as f64;
+        integrated_norm += norm * interval_length;
     }
-    (entry_integrals, integrated_norm)
+    (integrals, integrated_norm)
 }
 
 pub(super) struct Run<'a, A: Arithmetic> {
