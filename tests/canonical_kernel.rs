@@ -767,16 +767,24 @@ fn kernel_boundaries_chain_and_enter_a_checked_bank() -> Result<()> {
 /// One letter `1000 - x - y` with `x` fixed: `Y = (u / u0)^eps` for
 /// `u = 1000 - x - y`, so the coefficients are `log(u / u0)^k / k!`.
 fn cancelling_flow(root: bool) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
-    // With `root`, the letter is multiplied by `1 + r`, `r^2 = x`, which is
-    // constant along the paths below; its value is then evaluated in the
-    // working arithmetic, with the cancellation of `1000 - x - y` estimated.
+    // With `root`, the letter is multiplied by `1 + r + w`, `r^2 = x`,
+    // `w^2 = x + 1`, which is constant along the paths below. That letter is
+    // not of the shape `P + Q m` with one root monomial `m`, so its value is
+    // evaluated in the working arithmetic, with the cancellation of
+    // `1000 - x - y` estimated.
     let (letter, roots) = if root {
         (
-            "(1000 - x - y)*(1 + r)",
-            vec![SquareRoot {
-                symbol: symbol("r"),
-                radicand: atom("x"),
-            }],
+            "(1000 - x - y)*(1 + r + w)",
+            vec![
+                SquareRoot {
+                    symbol: symbol("r"),
+                    radicand: atom("x"),
+                },
+                SquareRoot {
+                    symbol: symbol("w"),
+                    radicand: atom("x + 1"),
+                },
+            ],
         )
     } else {
         ("1000 - x - y", vec![])
@@ -852,13 +860,13 @@ fn exact_letter_values_keep_near_singular_destinations_in_double_double() -> Res
 #[test]
 fn rounding_beyond_the_budget_relaxes_it_in_double_double_or_escalates() -> Result<()> {
     // The same approach, u from 1 to 10^-4, with the letter multiplied by
-    // 1 + r: its value contains a registered root and is evaluated in the
+    // 1 + r + w: its value contains registered roots and is evaluated in the
     // working arithmetic, where the cancellation of 1000 - x - y costs up to
     // seven digits of the 30 that double-double arithmetic holds.
     let flow = cancelling_flow(true)?;
     let p = Precision::decimal(80)?;
     let range = EpsilonRange::new(0, 3)?;
-    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
     let source = unit_seed(
         &flow,
         point(&[("x", "600"), ("y", "399")]),
@@ -897,6 +905,70 @@ fn rounding_beyond_the_budget_relaxes_it_in_double_double_or_escalates() -> Resu
     assert_eq!(diagnostics.budget_digits, 27);
     assert!(escalated.boundary.accuracy.verified_digits() >= 24);
     check_logarithm_series(p, &escalated, &ratio);
+    Ok(())
+}
+
+/// `dY = eps dlog(letter) Y` with `r^2 = x` on the principal sheet.
+fn conjugate_flow(letter: &str) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom(letter)],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom("x"),
+            }],
+        )?,
+        &[atom("C")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "0 < x < 1 on the principal sheet; explicit root germ",
+    )
+}
+
+#[test]
+fn cancelling_root_letters_are_evaluated_through_their_exact_norm() -> Result<()> {
+    // 1 - r falls from 1/2 at x = 1/4 to 10^-12 at x = (1 - 10^-12)^2: its
+    // value is a difference of numbers of order one that is twelve orders of
+    // magnitude smaller. Evaluated in the working arithmetic, its rounding
+    // would exceed the budget of a 16-digit request near the destination. The
+    // kernel uses dlog(1 - r) = dlog(1 - x) - dlog(1 + r) there, with 1 - x
+    // restricted exactly to the segment, in the numerator and in the
+    // denominator of a letter alike.
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let destination = point(&[("x", "(1 - 1/1000000000000)^2")]);
+    // L(x1) / L(x0) = 10^-12 / (1/2).
+    let ratio = p.div(&p.i(2), &p.i(1_000_000_000_000));
+    for (letter, ratio) in [
+        ("1 - r", ratio.clone()),
+        ("1/(1 - r)", p.div(&p.i(1), &ratio)),
+    ] {
+        let flow = conjugate_flow(letter)?;
+        let source = unit_seed(&flow, point(&[("x", "1/4")]), Some(sheets.clone()), 45)?;
+        for (digits, guard) in [(16, 4), (16, 8)] {
+            let result = flow.transport_from(
+                &source,
+                &destination,
+                Some(&sheets),
+                range,
+                &options(digits, guard),
+                &RunContext::default(),
+            )?;
+            let diagnostics = result.diagnostics.as_ref().unwrap();
+            assert_eq!(diagnostics.working_bits, 106, "{letter}: {diagnostics:?}");
+            assert_eq!(diagnostics.precision_escalations, 0, "{diagnostics:?}");
+            assert_eq!(diagnostics.budget_relaxations, 0, "{diagnostics:?}");
+            assert_eq!(diagnostics.budget_digits, digits + guard);
+            // About eight charts per decade of approach.
+            assert!(diagnostics.steps > 80, "{diagnostics:?}");
+            assert!(result.boundary.accuracy.verified_digits() >= digits);
+            check_logarithm_series(p, &result, &ratio);
+        }
+    }
     Ok(())
 }
 
@@ -1115,7 +1187,7 @@ fn hopeless_inherited_errors_fail_without_multiprecision_after_a_relaxed_run() -
     // of repeating the whole path in MPFR.
     let flow = cancelling_flow(true)?;
     let range = EpsilonRange::new(0, 3)?;
-    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
     let destination = point(&[("x", "600"), ("y", "400 - 1/10000")]);
     let seed = |digits: u32| {
         unit_seed(

@@ -58,6 +58,10 @@ const MAX_LOCAL_DIGITS: u32 = 280;
 /// Double-double runs repeated with a relaxed local budget, after rounding
 /// exceeded the requested one, before the arithmetic is escalated.
 const MAX_BUDGET_RELAXATIONS: usize = 3;
+/// Share of a chart's local budget that the rounding estimate of one letter
+/// part of the shape `P + Q m` may take in the working arithmetic. Beyond it,
+/// the part is evaluated from exact restrictions instead.
+const CONJUGATE_SHARE: f64 = 1e-3;
 /// Beginning of the provenance of every boundary the kernel returns through
 /// [`crate::RustFlow::transport_from`]. Text for people only: the evidence
 /// kind is the typed [`crate::transport_cache::EvidenceKind`].
@@ -1245,71 +1249,182 @@ impl LinePolynomial {
         }
         b
     }
+
+    /// Exact product.
+    fn product(&self, other: &Self) -> Self {
+        let zero = || (Rational::zero(), Rational::zero());
+        let mut result = vec![zero(); self.0.len() + other.0.len() - 1];
+        for (i, (a_re, a_im)) in self.0.iter().enumerate() {
+            for (j, (b_re, b_im)) in other.0.iter().enumerate() {
+                let target = &mut result[i + j];
+                target.0 = &target.0 + &(&(a_re * b_re) - &(a_im * b_im));
+                target.1 = &target.1 + &(&(a_re * b_im) + &(a_im * b_re));
+            }
+        }
+        Self(result).trimmed()
+    }
+
+    /// Exact difference.
+    fn difference(&self, other: &Self) -> Self {
+        let zero = (Rational::zero(), Rational::zero());
+        Self(
+            (0..self.0.len().max(other.0.len()))
+                .map(|k| {
+                    let a = self.0.get(k).unwrap_or(&zero);
+                    let b = other.0.get(k).unwrap_or(&zero);
+                    (&a.0 - &b.0, &a.1 - &b.1)
+                })
+                .collect(),
+        )
+        .trimmed()
+    }
+
+    /// Without vanishing coefficients beyond the degree.
+    fn trimmed(mut self) -> Self {
+        while self.0.len() > 1 && Exact.is_zero(self.0.last().unwrap()) {
+            self.0.pop();
+        }
+        self
+    }
+}
+
+/// Exact restriction of `sum_terms coefficient * monomial` to a segment.
+fn restrict_terms<'a>(
+    terms: impl Iterator<Item = &'a Term>,
+    powers: &[Vec<Vec<(Rational, Rational)>>],
+) -> LinePolynomial {
+    let terms = terms
+        .map(|term| {
+            (
+                (term.re.clone(), term.im.clone()),
+                term.exponents.as_slice(),
+            )
+        })
+        .collect::<Vec<_>>();
+    LinePolynomial(line_polynomial(
+        Exact,
+        terms.iter().map(|(c, e)| (c, *e)),
+        powers,
+        usize::MAX - 1,
+    ))
+    .trimmed()
+}
+
+/// Exact restrictions of the parts of a conjugate-shaped letter part.
+#[derive(Debug)]
+struct ConjugateLines {
+    p: LinePolynomial,
+    q: LinePolynomial,
+    /// `P^2 - Q^2 m^2`.
+    norm: LinePolynomial,
+}
+
+/// One numerator or denominator of a letter on one segment.
+#[derive(Debug)]
+enum LinePart<'a> {
+    /// Without registered roots: its exact restriction.
+    Exact(LinePolynomial),
+    /// `P + Q m` with `P` and `Q` free of roots and `m` a product of distinct
+    /// registered roots whose radicands are polynomials, so that the norm
+    /// `N = (P + Q m)(P - Q m) = P^2 - Q^2 m^2` is free of roots. Evaluated
+    /// numerically unless `P` and `Q m` cancel; then from the exact
+    /// restrictions of `P`, `Q` and `N`, built on first use.
+    Conjugate {
+        p: &'a [Term],
+        q: &'a [Term],
+        /// Index of `m` in the kernel's root monomials.
+        pattern: usize,
+        lines: std::cell::OnceCell<ConjugateLines>,
+    },
+    /// Any other polynomial with registered roots: evaluated numerically.
+    Numerical,
 }
 
 /// Exact restrictions to one segment of every polynomial without root
 /// generators: all radicands, and the numerators and denominators of the
-/// root-free letters. `None` marks a part that contains a registered root and
-/// is therefore evaluated numerically.
+/// root-free letters; and, on first use, of the parts of conjugate-shaped
+/// letter parts.
 #[derive(Debug)]
-struct ExactLine {
+struct ExactLine<'a> {
+    powers: Vec<Vec<Vec<(Rational, Rational)>>>,
     radicands: Vec<(LinePolynomial, Option<LinePolynomial>)>,
-    letters: Vec<(Option<LinePolynomial>, Option<LinePolynomial>)>,
+    letters: Vec<(LinePart<'a>, Option<LinePart<'a>>)>,
 }
 
-impl ExactLine {
-    fn new(kernel: &CanonicalKernel, powers: &[Vec<Vec<(Rational, Rational)>>]) -> Self {
-        let restrict = |polynomial: &Polynomial| -> Option<LinePolynomial> {
-            if polynomial.groups.iter().any(|group| group.pattern != 0) {
-                return None;
-            }
-            let terms = polynomial
-                .groups
-                .iter()
-                .flat_map(|group| &group.terms)
-                .map(|term| {
-                    (
-                        (term.re.clone(), term.im.clone()),
-                        term.exponents.as_slice(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let mut line = line_polynomial(
-                Exact,
-                terms.iter().map(|(c, e)| (c, *e)),
-                powers,
-                usize::MAX - 1,
-            );
-            while line.len() > 1 && Exact.is_zero(line.last().unwrap()) {
-                line.pop();
-            }
-            Some(LinePolynomial(line))
+impl<'a> ExactLine<'a> {
+    fn new(kernel: &'a CanonicalKernel, powers: Vec<Vec<Vec<(Rational, Rational)>>>) -> Self {
+        let restrict = |polynomial: &Polynomial| {
+            restrict_terms(
+                polynomial.groups.iter().flat_map(|group| &group.terms),
+                &powers,
+            )
         };
+        let part = |polynomial: &'a Polynomial| -> LinePart<'a> {
+            if polynomial.groups.iter().all(|group| group.pattern == 0) {
+                return LinePart::Exact(restrict(polynomial));
+            }
+            if let [p, q] = &polynomial.groups[..]
+                && p.pattern == 0
+                && kernel.patterns[q.pattern].iter().all(|&(root, power)| {
+                    power == 1 && kernel.radicands[root].denominator.is_none()
+                })
+            {
+                return LinePart::Conjugate {
+                    p: &p.terms,
+                    q: &q.terms,
+                    pattern: q.pattern,
+                    lines: std::cell::OnceCell::new(),
+                };
+            }
+            LinePart::Numerical
+        };
+        let radicands = kernel
+            .radicands
+            .iter()
+            .map(|radicand| {
+                (
+                    restrict(&radicand.numerator),
+                    radicand.denominator.as_ref().map(restrict),
+                )
+            })
+            .collect();
+        let letters = kernel
+            .letters
+            .iter()
+            .map(|letter| {
+                (
+                    part(&letter.numerator),
+                    letter.denominator.as_ref().map(part),
+                )
+            })
+            .collect();
         Self {
-            radicands: kernel
-                .radicands
-                .iter()
-                .map(|radicand| {
-                    (
-                        restrict(&radicand.numerator).expect("radicands are root-free"),
-                        radicand
-                            .denominator
-                            .as_ref()
-                            .map(|d| restrict(d).expect("radicands are root-free")),
-                    )
-                })
-                .collect(),
-            letters: kernel
-                .letters
-                .iter()
-                .map(|letter| {
-                    (
-                        restrict(&letter.numerator),
-                        letter.denominator.as_ref().and_then(restrict),
-                    )
-                })
-                .collect(),
+            powers,
+            radicands,
+            letters,
         }
+    }
+
+    /// The exact restrictions of `P`, `Q` and `P^2 - Q^2 m^2` of a
+    /// conjugate-shaped part.
+    fn conjugate<'s>(
+        &'s self,
+        kernel: &CanonicalKernel,
+        p: &[Term],
+        q: &[Term],
+        pattern: usize,
+        lines: &'s std::cell::OnceCell<ConjugateLines>,
+    ) -> &'s ConjugateLines {
+        lines.get_or_init(|| {
+            let p = restrict_terms(p.iter(), &self.powers);
+            let q = restrict_terms(q.iter(), &self.powers);
+            let mut square = q.product(&q);
+            for &(root, _) in &kernel.patterns[pattern] {
+                square = square.product(&self.radicands[root].0);
+            }
+            let norm = p.product(&p).difference(&square);
+            ConjugateLines { p, q, norm }
+        })
     }
 }
 
@@ -1383,7 +1498,7 @@ impl CanonicalKernel {
     fn radicand_series<A: Arithmetic>(
         &self,
         ar: A,
-        exact: &ExactLine,
+        exact: &ExactLine<'_>,
         parameter: &Rational,
         unit: &Rational,
         order: usize,
@@ -1426,27 +1541,30 @@ impl CanonicalKernel {
     /// Root-free letter parts come from their exact restriction to the
     /// segment, so their value and every derivative at the center are rounded
     /// once from exact numbers. Parts with registered roots are evaluated in
-    /// the working arithmetic, and their cancellation is estimated.
+    /// the working arithmetic, and their cancellation is estimated. A part of
+    /// the shape `P + Q m` whose rounding estimate exceeds `rounding_limit` is
+    /// evaluated from the exact restrictions of `P` and `Q` instead, and if
+    /// `P` and `Q m` cancel, as `dlog(P^2 - Q^2 m^2) - dlog(P - Q m)` with the
+    /// norm `P^2 - Q^2 m^2` restricted exactly.
     #[allow(clippy::too_many_arguments)]
     fn connection<A: Arithmetic>(
         &self,
         ar: A,
         tables: &Tables<A>,
-        exact: &ExactLine,
+        exact: &ExactLine<'_>,
         parameter: &Rational,
         unit: &Rational,
         center: &[A::Number],
         direction: &[A::Number],
         signs: &[A::Number],
         order: usize,
+        rounding_limit: f64,
     ) -> Result<Connection<A>> {
         let numerical = exact
             .letters
             .iter()
-            .zip(&tables.letters)
-            .any(|(parts, letter)| {
-                parts.0.is_none() || (letter.denominator.is_some() && parts.1.is_none())
-            });
+            .flat_map(|(numerator, denominator)| std::iter::once(numerator).chain(denominator))
+            .any(|part| !matches!(part, LinePart::Exact(_)));
         let (powers, center_moduli) = if numerical {
             (
                 linear_powers(ar, center, direction, &self.max_exponents, order),
@@ -1492,54 +1610,107 @@ impl CanonicalKernel {
             patterns.push(product.expect("nonempty root monomial"));
         }
         let epsilon = ar.epsilon();
-        let mut letters = Vec::with_capacity(tables.letters.len());
-        let mut letter_errors = Vec::with_capacity(tables.letters.len());
-        for (letter, parts) in tables.letters.iter().zip(&exact.letters) {
-            let mut error = 0.0_f64;
-            let mut part = |polynomial: &NumericPolynomial<A::Number>,
-                            exact: Option<&LinePolynomial>|
-             -> Result<Vec<A::Number>> {
-                let (series, scale) = match exact {
-                    Some(exact) => {
-                        let mut series = exact
-                            .shifted(parameter, unit, order + 1)
-                            .iter()
-                            .map(|(re, im)| ar.rational(re, im))
-                            .collect::<Vec<_>>();
-                        series.resize(order + 1, ar.zero());
-                        // Correctly rounded: no cancellation to account for.
-                        let scale = ar.magnitude(&series[0]);
-                        (series, scale)
-                    }
-                    None => self.polynomial_series(
+        let round = |polynomial: &LinePolynomial| -> Vec<A::Number> {
+            let mut series = polynomial
+                .shifted(parameter, unit, order + 1)
+                .iter()
+                .map(|(re, im)| ar.rational(re, im))
+                .collect::<Vec<_>>();
+            series.resize(order + 1, ar.zero());
+            series
+        };
+        // `dlog` of one letter part and its rounding estimate, from its series
+        // and the sum `scale` of the moduli of the terms of its value.
+        let logarithm = |series: Vec<A::Number>, scale: f64| -> Result<(Vec<A::Number>, f64)> {
+            let leading = ar.magnitude(&series[0]);
+            if !(leading > 0.0) || !leading.is_finite() {
+                return Err(Error::Numerical(
+                    "chart center lies on a singular point of a canonical letter".into(),
+                ));
+            }
+            let derivative = logarithmic_derivative(ar, &series, order);
+            // Cancellation in the letter value limits both it and its
+            // derivative to `scale / leading` rounding units.
+            let slope = series.get(1).map_or(0.0, |next| ar.magnitude(next)) / leading;
+            let error = 4.0 * epsilon * (scale / leading) * slope.max(ar.magnitude(&derivative[0]));
+            Ok((derivative, error))
+        };
+        let part = |polynomial: &NumericPolynomial<A::Number>,
+                    line: &LinePart<'_>|
+         -> Result<(Vec<A::Number>, f64)> {
+            let (p, q, pattern, lines) = match line {
+                LinePart::Exact(line) => {
+                    // Correctly rounded: no cancellation to account for.
+                    let series = round(line);
+                    let scale = ar.magnitude(&series[0]);
+                    return logarithm(series, scale);
+                }
+                LinePart::Numerical => {
+                    let (series, scale) = self.polynomial_series(
                         ar,
                         polynomial,
                         &powers,
                         &center_moduli,
                         &patterns,
                         order,
-                    ),
-                };
-                let leading = ar.magnitude(&series[0]);
-                if !(leading > 0.0) || !leading.is_finite() {
-                    return Err(Error::Numerical(
-                        "chart center lies on a singular point of a canonical letter".into(),
-                    ));
+                    );
+                    return logarithm(series, scale);
                 }
-                let derivative = logarithmic_derivative(ar, &series, order);
-                // Cancellation in the letter value limits both it and its
-                // derivative to `scale / leading` rounding units.
-                let slope = series.get(1).map_or(0.0, |next| ar.magnitude(next)) / leading;
-                error +=
-                    4.0 * epsilon * (scale / leading) * slope.max(ar.magnitude(&derivative[0]));
-                Ok(derivative)
+                LinePart::Conjugate {
+                    p,
+                    q,
+                    pattern,
+                    lines,
+                } => (p, q, *pattern, lines),
             };
-            let mut series = part(&letter.numerator, parts.0.as_ref())?;
-            if let Some(denominator) = &letter.denominator {
-                let other = part(denominator, parts.1.as_ref())?;
+            let (series, scale) =
+                self.polynomial_series(ar, polynomial, &powers, &center_moduli, &patterns, order);
+            if let Ok((derivative, error)) = logarithm(series, scale)
+                && error <= rounding_limit
+            {
+                return Ok((derivative, error));
+            }
+            // The terms cancel beyond what the budget allows, or the value
+            // rounds to zero. Round P and Q from their exact restrictions,
+            // and if P and Q m still cancel, use
+            // dlog(P + Q m) = dlog(P^2 - Q^2 m^2) - dlog(P - Q m)
+            // with the norm exact and P - Q m free of cancellation.
+            let lines = exact.conjugate(self, p, q, pattern, lines);
+            let p = round(&lines.p);
+            let q_m = series_product(ar, &round(&lines.q), &patterns[pattern], order + 1);
+            let scale = ar.magnitude(&p[0]) + ar.magnitude(&q_m[0]);
+            let sum = p
+                .iter()
+                .zip(&q_m)
+                .map(|(a, b)| ar.add(a, b))
+                .collect::<Vec<_>>();
+            let difference = p
+                .iter()
+                .zip(&q_m)
+                .map(|(a, b)| ar.sub(a, b))
+                .collect::<Vec<_>>();
+            if ar.magnitude(&sum[0]) >= ar.magnitude(&difference[0]) {
+                return logarithm(sum, scale);
+            }
+            let norm = round(&lines.norm);
+            let norm_scale = ar.magnitude(&norm[0]);
+            let (mut derivative, norm_error) = logarithm(norm, norm_scale)?;
+            let (conjugate, conjugate_error) = logarithm(difference, scale)?;
+            for (value, subtrahend) in derivative.iter_mut().zip(&conjugate) {
+                *value = ar.sub(value, subtrahend);
+            }
+            Ok((derivative, norm_error + conjugate_error))
+        };
+        let mut letters = Vec::with_capacity(tables.letters.len());
+        let mut letter_errors = Vec::with_capacity(tables.letters.len());
+        for (letter, parts) in tables.letters.iter().zip(&exact.letters) {
+            let (mut series, mut error) = part(&letter.numerator, &parts.0)?;
+            if let (Some(denominator), Some(line)) = (&letter.denominator, &parts.1) {
+                let (other, other_error) = part(denominator, line)?;
                 for (value, subtrahend) in series.iter_mut().zip(&other) {
                     *value = ar.sub(value, subtrahend);
                 }
+                error += other_error;
             }
             letters.push(series);
             letter_errors.push(error);
@@ -1919,7 +2090,7 @@ struct Run<'a, A: Arithmetic> {
     kernel: &'a CanonicalKernel,
     ar: A,
     tables: &'a Tables<A>,
-    exact: &'a ExactLine,
+    exact: &'a ExactLine<'a>,
     count: usize,
     start: &'a [Rational],
     direction: &'a [Rational],
@@ -1981,6 +2152,7 @@ impl<A: Arithmetic> Run<'_, A> {
             direction,
             signs,
             1,
+            self.budget * CONJUGATE_SHARE,
         )?;
         Ok(self
             .tables
@@ -2050,6 +2222,7 @@ impl<A: Arithmetic> Run<'_, A> {
             &direction,
             signs,
             order,
+            self.budget * CONJUGATE_SHARE,
         )?;
         // Connection series position by position, with binary64 moduli for
         // the error bounds.
@@ -2476,7 +2649,7 @@ impl CanonicalKernel {
                 &self.max_exponents,
                 usize::MAX - 1,
             );
-            ExactLine::new(self, &powers)
+            ExactLine::new(self, powers)
         };
         let mut attempts = Attempts::default();
         let mut last = None;
@@ -2606,7 +2779,7 @@ impl CanonicalKernel {
         &self,
         ar: A,
         tables: &Tables<A>,
-        exact: &ExactLine,
+        exact: &ExactLine<'_>,
         request: &KernelRequest<'_>,
         start: &[Rational],
         direction: &[Rational],
@@ -3148,6 +3321,93 @@ mod tests {
         let tiny = r(1, 1_000_000_000_000);
         let near = u.shifted(&(&Rational::one() - &tiny), &r(1, 1), 1);
         assert_eq!(near[0], (tiny, r(0, 1)));
+    }
+
+    #[test]
+    fn conjugate_letter_parts_get_exact_norms_on_a_segment() {
+        let r = |n: i64, d: i64| (Rational::from((n, d)), Rational::zero());
+        let system = CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x"), symbol("y")],
+            &[
+                atom("x - y*v"),
+                atom("x + v + w"),
+                atom("(1 + v*w)/(2 + v^3)"),
+            ],
+            &[
+                vec![vec![atom("1")]],
+                vec![vec![atom("1")]],
+                vec![vec![atom("1")]],
+            ],
+            vec![
+                SquareRoot {
+                    symbol: symbol("v"),
+                    radicand: atom("x"),
+                },
+                SquareRoot {
+                    symbol: symbol("w"),
+                    radicand: atom("x + y"),
+                },
+            ],
+        )
+        .unwrap();
+        let kernel = CanonicalKernel::new(&system).unwrap();
+        // The segment (x, y) = (1, 2) + l (1, -1).
+        let gaussian =
+            |values: &[(i64, i64)]| values.iter().map(|&(n, d)| r(n, d)).collect::<Vec<_>>();
+        let powers = linear_powers(
+            Exact,
+            &gaussian(&[(1, 1), (2, 1)]),
+            &gaussian(&[(1, 1), (-1, 1)]),
+            &kernel.max_exponents,
+            usize::MAX - 1,
+        );
+        let line = ExactLine::new(&kernel, powers);
+        // x - y v: P = x, Q = -y, m = v, so N = x^2 - y^2 x on the segment:
+        // (1 + l)^2 - (2 - l)^2 (1 + l) = -3 + 2 l + 4 l^2 - l^3.
+        let LinePart::Conjugate {
+            p,
+            q,
+            pattern,
+            lines,
+        } = &line.letters[0].0
+        else {
+            panic!("x - y v has the shape P + Q m");
+        };
+        let conjugate = line.conjugate(&kernel, p, q, *pattern, lines);
+        assert_eq!(conjugate.p.0, [r(1, 1), r(1, 1)]);
+        assert_eq!(conjugate.q.0, [r(-2, 1), r(1, 1)]);
+        assert_eq!(conjugate.norm.0, [r(-3, 1), r(2, 1), r(4, 1), r(-1, 1)]);
+        // Two root monomials, and a monomial with a repeated root, are
+        // evaluated numerically; a product of distinct roots is conjugate.
+        assert!(matches!(line.letters[1].0, LinePart::Numerical));
+        assert!(matches!(line.letters[2].0, LinePart::Conjugate { .. }));
+        assert!(matches!(line.letters[2].1, Some(LinePart::Numerical)));
+        let LinePart::Conjugate {
+            p,
+            q,
+            pattern,
+            lines,
+        } = &line.letters[2].0
+        else {
+            unreachable!()
+        };
+        // 1 + v w: N = 1 - x (x + y) = 1 - (1 + l) 3 = -2 - 3 l.
+        let conjugate = line.conjugate(&kernel, p, q, *pattern, lines);
+        assert_eq!(conjugate.norm.0, [r(-2, 1), r(-3, 1)]);
+        // Exact arithmetic on restrictions, with trailing zeros removed.
+        let a = LinePolynomial(vec![r(1, 2), r(0, 1), (Rational::zero(), Rational::one())]);
+        let b = LinePolynomial(vec![r(2, 1), r(-1, 1)]);
+        assert_eq!(
+            a.product(&b).0,
+            [
+                r(1, 1),
+                r(-1, 2),
+                (Rational::zero(), Rational::from(2)),
+                (Rational::zero(), Rational::from(-1))
+            ]
+        );
+        assert_eq!(a.difference(&a).0, [r(0, 1)]);
     }
 
     #[test]
