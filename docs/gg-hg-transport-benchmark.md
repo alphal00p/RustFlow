@@ -659,6 +659,30 @@ up to 133 us at higher precision). The expected net saving, about 45 to 55 us
 per transport or 0.8 to 1.1 percent, matches the measured 0.986: the change is
 cost-neutral or slightly faster.
 
+### Fourth follow-up: binary64 accounts
+
+The kernel's error accounts no longer underflow at extreme working precision
+or coefficient magnitude ([canonical kernel](canonical-kernel.md#binary64-accounts));
+inside the binary64 normal range they are computed by the same operations in
+the same order as before. Measured in one session at a load of 185 to 257
+(one-minute load average), the kernel before and after the change: three
+repetitions of the 1,236 grid transports per setting in alternating order,
+then five process runs of the bank scenario (`--bank 200 --bank-check`, 16
+digits, guards 4 and 8, order 80, three in-process repeats) per kernel in
+alternating order, one process at a time. Every field of all 2,472 grid
+records except the times is identical before and after in each repetition,
+and every field of all 800 bank records in all ten runs, path checks
+included. The retired user-space instructions of one bank run per family
+(`perf stat`, guards 4 and 8, one in-process repeat) rise by 0.29 percent
+(planar, 38.63 to 38.74 billion) and 0.28 percent (nonplanar, 68.84 to
+69.03 billion), about 0.28 and 0.48 million instructions per transport. The
+wall-clock times at this load do not resolve that: paired per transport,
+fastest of the five in-process medians, the median ratio after / before of
+the bank scenario is 1.018 (planar) and 0.983 (nonplanar), 1.002 over all 800
+(quartiles 0.976 and 1.024), and the grid groups, fastest of three, lie
+between 0.943 and 1.070, with opposite signs for the two settings of one
+family (planar 1.031 at 16/4 and 0.957 at 16/8).
+
 ## Reading the numbers
 
 **Checked call.** For a single chart the Taylor recurrence in MPFR arithmetic

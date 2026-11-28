@@ -133,10 +133,13 @@ declared working bits) and the claimed accuracy (error at most
 binary64 where both sides differ by more than `2^-40` relative and in
 multiprecision otherwise, which gives the multiprecision decision every time.
 For a Higgs+jet source of five epsilon orders (240 or 305 coefficients) the
-check takes 12 to 15 microseconds, against 68 to 133 microseconds for the
-multiprecision comparison alone, at 107 to 282 bits; that is 0.2 to 0.3 percent
-of a median transport of the bank scenario, below what a paired measurement of
-the transports resolves
+check takes 12 to 15 microseconds at 107 to 282 bits, 0.2 to 0.3 percent of a
+median transport of the bank scenario. The check of every exported boundary,
+which `transport_from` already ran, now takes the same binary64 decision
+instead of the multiprecision comparison alone (68 to 133 microseconds), so
+the net effect is a saving of about 45 to 55 microseconds per transport: paired
+per transport, the bank scenario ran at a median ratio of 0.986 after / before
+(quartiles 0.967 and 1.001), cost-neutral or slightly faster
 ([benchmark](gg-hg-transport-benchmark.md#third-follow-up-source-validation-on-the-kernel-path)).
 An exact-coordinate hit returns the source without a kernel run, after the
 exact domain test of the point (a source on a singular point or a branch point
@@ -227,8 +230,9 @@ chart center (for example `(x + 10^-103)^3`, stored as `(10^103 x + 1)^3`, near
 `1e300` already, where MPFR may still transport.
 
 Every series of a chart is expanded in `m = (l - center) / h`, where `h` is the
-first proposed step of that chart, so the step ends at `m = 1` (or `1/2`,
-`1/4`, ... after halvings). The Taylor coefficients then decrease like
+first proposed step of that chart, so the step ends at `m = 1`, or after
+halvings at `m` at most `1/2`, `1/4`, ... (a halved step is rounded down to
+24 significant bits). The Taylor coefficients then decrease like
 `(h / R)^k <= 4^-k` instead of growing like `R^-k`, and no error account
 overflows binary64 however close the destination lies to a singular surface.
 A non-finite value or error account is a hard `Error::Numerical`; it is never
@@ -258,7 +262,9 @@ For each step the kernel forms, per coefficient:
    estimate for even or odd series, whose every other term vanishes.
 3. **Rounding.** The rounding unit times the magnitude of the terms of the
    defect evaluation and of the polynomial evaluation, plus the cancellation of
-   each letter value at the chart center propagated through the connection.
+   each letter value at the chart center propagated through the connection
+   (see [binary64 accounts](#binary64-accounts) for how these products are
+   formed).
 
 The larger of 1 and 2 plus 3 must not exceed the local budget times
 `max(1, |value|)`. A step that fails is halved; if rounding alone exceeds the
@@ -340,6 +346,52 @@ the boundary's digits or what the arithmetic can hold.
 These are estimates in finite arithmetic, not interval proofs, as are the
 comparison errors of the checked interface.
 
+### Binary64 accounts
+
+The estimates are binary64 numbers, while the coefficients are double-double
+or MPFR numbers of any precision and magnitude. Three rules keep every account
+an upper bound of what it estimates, at every working precision and for
+coefficients from `10^-300` to `10^300`:
+
+- **Rounding units by exponent arithmetic.** A rounding estimate is a magnitude
+  times the unit `2^(1 - bits)` (`2^-100` in double-double arithmetic, whose
+  dot products accumulate their low parts in binary64), formed by scaling the
+  magnitude's binary exponent, never as a product with the unit, which leaves
+  the binary64 range above 1075 bits. The rounding estimates of the letters
+  keep a wide exponent through the constants and coefficients that multiply
+  them, so that a unit far below `2^-1074` times a coefficient of `10^300` is
+  still the right error.
+- **Positive floors.** A positive error, modulus, constant, product or
+  quotient whose binary64 value would fall below the normal range is raised to
+  `f64::MIN_POSITIVE = 2.2e-308`, an upper bound of it: an inherited error of
+  `10^-330`, the quotient of an error of `10^-35` by a weight of `10^290`, or
+  the relative floor `10^-verified_digits` beyond 307 digits. The absolute
+  floor `10^-verified_digits max(1, |c|)` of the componentwise bound is formed
+  from the weight by decimal steps, so `10^290 10^-325 = 10^-35` is kept; a
+  claim beyond `i32::MAX` digits is no longer negated into an `i32`. The
+  plain products of the hot loops (series terms times powers of the step,
+  their integrals, tails and the Horner sums of the weighted norm), whose
+  factors after the first are at most one, keep their binary64 form: each
+  loses at most half a subnormal unit below the normal range, and every bound
+  of a nonzero series carries a slack of three such units per term, which
+  vanishes in the rounding of every bound above `2^-1012`.
+- **A bound that overflows loses the minimum.** When the weights of two epsilon
+  orders differ by hundreds of decimal orders (for example `10^250` and one),
+  the weighted bound overflows; it is then no bound, and the componentwise one
+  is reported instead of a nonfinite account.
+
+Inside the binary64 normal range every account is computed by the same
+operations in the same order as without these rules: the Higgs+jet records are
+identical bit for bit, and their transports retire 0.3 percent more
+instructions
+([benchmark](gg-hg-transport-benchmark.md#fourth-follow-up-binary64-accounts)).
+Two consequences: a coefficient of modulus at most one whose error is not
+exactly zero is advertised with at most about 305 digits, whatever the working
+precision, since its error is at least `2.2e-308`; and in double-double
+arithmetic a letter value below `2^-969`, whose low part would be subnormal,
+restarts the call in MPFR arithmetic. The divisor of a letter's rounding
+estimate is a lower bound of the modulus of its value.
+
 The returned `CachedBoundary` carries the provenance `single numerical pass of
 the canonical kernel (kernel hop N from the origin); error estimated from
 differential defect, Taylor tail and rounding, ...; origin: ...`, where the
@@ -365,6 +417,10 @@ the accuracy cap on to whatever is transported from them.
   start's.
 - One source per call. Destinations in different directions do not share a
   chart, because the expansion is in the segment parameter.
+- The error accounts are binary64 numbers (see
+  [binary64 accounts](#binary64-accounts)): a coefficient of modulus at most one
+  with a nonzero error is advertised with at most about 305 digits, whatever
+  the working precision.
 - No trajectory checkpoints are returned; only the destination.
 
 ## Tests
@@ -463,7 +519,30 @@ reported error:
   with polynomial denominators, `(x + 1/4)/(4x + 4)` and the Gaussian
   `(x + i/2)/(3x + 2 + i)`, on both sheets, and the complex radicand
   `-1/4 + (1/2 - x) i`, whose continued root changes sheet where it crosses
-  the negative real axis, against exact logarithms.
+  the negative real axis, against exact logarithms;
+- fourth review follow-up, each failing on the kernel before it (reported
+  errors of zero, the rounding unit having vanished from 1024 bits on and the
+  supplied floor from 309 digits on): `x + 10^50` from a supplied 600-digit
+  source with `Y_1 = 10^305 + 1/3` at 50 + 10 digits and 250 arithmetic guard
+  digits (1073 bits; true error `5.8e-19`); `Y_0 = 1/3` at 1040 bits (true
+  error `1.4e-314`); a cancelling root letter `10^-20 + r - w` whose rounding
+  escalates the arithmetic from 575 to 1173 bits (true error `3.7e-104` of
+  `U_0 = 10^250 + 1/3`; with `U_1 = 0` a nonfinite account before, the
+  componentwise bound now); the exact norm of `1 - r` from `1 - 10^-250` to
+  `1 - 10^-251` at 200 + 80 digits and 1040 bits (`Error::Accuracy` before); a
+  309-digit source whose floor is the only error at the destination (true
+  error `5e-70`; now `Error::Accuracy` at 100 digits and covered at 60); a
+  325-digit source with an error of `10^-35` on a coefficient of `10^290`
+  (true errors `1e-35` and `1e-85`; with `Y_1 = 0` a nonfinite account
+  before); an error of `10^-330` on a zero coefficient in double-double and
+  MPFR arithmetic; claims of 309, `2^31` and `u32::MAX` digits (the last
+  failed with a floor of ten, its negation having wrapped); and a tabulated
+  test from double-double to 2,300 bits (digits plus guard digits up to 280,
+  arithmetic guard digits up to 400) with coefficients from `10^-300` to
+  `10^300` and three kinds of evidence, in which every transport completes and
+  lies within its reported errors of the exact transport of the boundary moved
+  by its full error or floor (84 cases, all 756 with
+  `RUSTFLOW_PRECISION_SWEEP=full`).
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent
@@ -484,6 +563,9 @@ the exact norms and shape detection of letter parts `P + Q m`, including the
 counts 48 of 48 (nonplanar) and 8 of 11 (planar) for the Higgs+jet kernels,
 and the exact constant content of radicands (rational, negative and Gaussian
 constant denominators, a polynomial denominator) in their restrictions and in
-the norms of root letters.
+the norms of root letters; the rounding estimates from 53 to 100,000 bits
+against the exact products, the decimal floors, conversions, quotients and
+moduli below the binary64 range, the wide letter accounts against binary64,
+and the double-double escalation of a letter value below `2^-969`.
 
 Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).

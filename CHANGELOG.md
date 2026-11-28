@@ -39,6 +39,18 @@
   used to cancel to a double real zero on it). The documentation of `KernelTransport::transport_errors` states how they differ
   from the complete errors. Tests for radicands with polynomial denominators and for a complex radicand whose root changes
   sheet along the segment.
+- Canonical kernel fixes of the fourth review follow-up: no error account vanishes below the binary64 range. The rounding unit
+  `2^(1 - bits)` was zero from 1024 bits on (`powi`) and is below binary64 above 1075 bits, so every rounding estimate was zero
+  there and the exact norm of a root letter was never used; rounding estimates are now formed by exponent arithmetic, and the
+  letter estimates keep a wide exponent through the constants and coefficients that multiply them. The floor
+  `10^-verified_digits` of supplied evidence was zero from 309 digits on (and the negation of the digits overflowed beyond
+  `i32::MAX`), positive errors below binary64 converted to zero, and quotients by large weights underflowed, so the weighted
+  bound won the minimum with an erased error: these accounts are now raised to `f64::MIN_POSITIVE` (absolute floors from the
+  weight by decimal steps), and a weighted bound that overflows loses the minimum to the componentwise bound instead of failing.
+  All of these returned `Ok` with reported errors of zero. Inside the binary64 normal range the accounts are computed as before
+  (Higgs+jet records identical bit for bit); advertised digits of a coefficient of modulus at most one with a nonzero error are
+  at most about 305. A letter value below `2^-969` restarts a double-double call in MPFR. Regression tests for the review's
+  reproducers and a tabulated test from double-double to 2,300 bits and coefficients from `10^-300` to `10^300`.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not
