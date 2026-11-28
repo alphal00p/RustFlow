@@ -1981,10 +1981,10 @@ struct ContinuedLogarithm {
 /// (the root changes by more than a quarter of its size, or the letter's
 /// argument by more than 1/2) is bisected, up to 2^-40 of the segment.
 /// Returns `None` when that does not resolve it: a zero of `R` or `L` on the
-/// path.
+/// path. `radicand` evaluates `R`, a polynomial or a rational function.
 fn continued_logarithm(
     p: Precision,
-    radicand: &[ComplexFloat],
+    radicand: &dyn Fn(&ComplexFloat) -> ComplexFloat,
     a: &[ComplexFloat],
     b: &[ComplexFloat],
     (x0, x1): (&ComplexFloat, &ComplexFloat),
@@ -2003,11 +2003,7 @@ fn continued_logarithm(
         let (av, bv) = (polynomial_value(p, a, x), polynomial_value(p, b, x));
         let letter = p.add(&av, &p.mul(&bv, r));
         let other = p.sub(&av, &p.mul(&bv, r));
-        for (modulus, value) in
-            moduli
-                .iter_mut()
-                .zip([&polynomial_value(p, radicand, x), &letter, &other])
-        {
+        for (modulus, value) in moduli.iter_mut().zip([&radicand(x), &letter, &other]) {
             let size = p.norm(value).to_f64();
             *modulus = (modulus.0.min(size), modulus.1.max(size));
         }
@@ -2016,7 +2012,7 @@ fn continued_logarithm(
     // Continue from `from` to `x`, bisecting while the step is unclear.
     fn advance(
         p: Precision,
-        radicand: &[ComplexFloat],
+        radicand: &dyn Fn(&ComplexFloat) -> ComplexFloat,
         sqrt: &dyn Fn(&ComplexFloat) -> ComplexFloat,
         visit: &mut dyn FnMut(&ComplexFloat, &ComplexFloat) -> ComplexFloat,
         from: State,
@@ -2024,7 +2020,7 @@ fn continued_logarithm(
         depth: u32,
         logarithm: &mut ComplexFloat,
     ) -> Option<State> {
-        let principal = sqrt(&polynomial_value(p, radicand, &x));
+        let principal = sqrt(&radicand(&x));
         let near = p.norm(&p.sub(&principal, &from.r)).to_f64();
         let far = p.norm(&p.add(&principal, &from.r)).to_f64();
         let clear_root = near.min(far) * 4.0 < near.max(far);
@@ -2048,7 +2044,7 @@ fn continued_logarithm(
         let middle = advance(p, radicand, sqrt, visit, from, middle, depth - 1, logarithm)?;
         advance(p, radicand, sqrt, visit, middle, x, depth - 1, logarithm)
     }
-    let mut r = sqrt(&polynomial_value(p, radicand, x0));
+    let mut r = sqrt(&radicand(x0));
     if sheet == RootSheet::Opposite {
         r = p.neg(&r);
     }
@@ -2064,7 +2060,7 @@ fn continued_logarithm(
         let x = p.add(x0, &p.scale(&p.sub(x1, x0), k, PIECES));
         state = advance(p, radicand, &sqrt, &mut visit, state, x, 40, &mut logarithm)?;
     }
-    let principal = sqrt(&polynomial_value(p, radicand, x1));
+    let principal = sqrt(&radicand(x1));
     let sheet = if p.norm(&p.sub(&principal, &state.r)) < p.norm(&p.add(&principal, &state.r)) {
         RootSheet::Principal
     } else {
@@ -2202,8 +2198,15 @@ fn radicands_with_constant_denominators_keep_their_constant_factor() -> Result<(
                 logarithm,
                 sheet: destination_sheet,
                 ..
-            } = continued_logarithm(p, &coefficients, &a, &b, (&p.i(0), &p.i(1)), sheet)
-                .expect("a path without zeros");
+            } = continued_logarithm(
+                p,
+                &|x| polynomial_value(p, &coefficients, x),
+                &a,
+                &b,
+                (&p.i(0), &p.i(1)),
+                sheet,
+            )
+            .expect("a path without zeros");
             let source_germ = germ(&[("r", sheet)]);
             let target_germ = germ(&[("r", destination_sheet)]);
             let source = unit_seed(&flow, point(&[("x", "0")]), Some(source_germ), 45)?;
@@ -2434,7 +2437,7 @@ fn random_root_letters_stay_within_their_reported_errors() -> Result<()> {
         }
         let reference = continued_logarithm(
             p,
-            &coefficients,
+            &|x| polynomial_value(p, &coefficients, x),
             &a_values,
             &b_values,
             (&x0_value, &p.scale(&p.i(x1), 1, 8)),
@@ -2650,5 +2653,144 @@ fn complex_zeros_within_the_quadratic_rounding_of_the_segment_do_not_obstruct_it
         // The path passes within 10^-39 of the zeros, in many short charts.
         assert!(result.diagnostics.unwrap().steps > 200, "{letter}");
     }
+    Ok(())
+}
+
+/// Transports `Y = 1` at `x0` along `x0 -> x1` for the letter `a + b r` with
+/// `r^2 = radicand`, from `sheet`, at 16/4 and 30/10, and compares every
+/// order with the exact continued logarithm. Returns the destination sheet.
+#[allow(clippy::too_many_arguments)]
+fn check_root_letter(
+    p: Precision,
+    letter: &str,
+    radicand: &str,
+    value: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+    a: &[ComplexFloat],
+    b: &[ComplexFloat],
+    (x0, x1): (&str, &str),
+    sheet: RootSheet,
+) -> Result<RootSheet> {
+    let flow = root_letter_flow(letter, radicand)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let at = |text: &str| -> ComplexFloat {
+        let (n, d) = text.split_once('/').unwrap_or((text, "1"));
+        p.scale(&p.i(n.parse().unwrap()), 1, d.parse().unwrap())
+    };
+    let case = format!("{letter}, r^2 = {radicand}, {x0} -> {x1}, {sheet:?}");
+    let reference = continued_logarithm(p, value, a, b, (&at(x0), &at(x1)), sheet)
+        .unwrap_or_else(|| panic!("{case}: a path without zeros"));
+    let source = unit_seed(&flow, point(&[("x", x0)]), Some(germ(&[("r", sheet)])), 45)?;
+    for (digits, guard) in [(16, 4), (30, 10)] {
+        let result = flow.transport_from(
+            &source,
+            &point(&[("x", x1)]),
+            Some(&germ(&[("r", reference.sheet)])),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        )?;
+        assert!(result.boundary.accuracy.verified_digits() >= digits);
+        let worst = logarithm_series_error(
+            p,
+            &result.boundary.coefficients,
+            &result.transport_errors,
+            &reference.logarithm,
+        )
+        .unwrap_or_else(|message| panic!("{case}, {digits}/{guard}: {message}"));
+        eprintln!("{case}, {digits}/{guard}: largest true/reported error {worst:.3e}");
+    }
+    Ok(reference.sheet)
+}
+
+#[test]
+fn radicands_with_polynomial_denominators_follow_the_exact_logarithm() -> Result<()> {
+    // Finding 5: radicands that are rational functions, real and Gaussian,
+    // on both sheets, against the exact logarithm of the continued letter.
+    let p = Precision::decimal(80)?;
+    let i = p.complex(0, 1);
+    let quarter = p.scale(&p.i(1), 1, 4);
+    let real = |x: &ComplexFloat| p.div(&p.add(x, &quarter), &p.add(&p.mul(&p.i(4), x), &p.i(4)));
+    let gaussian = |x: &ComplexFloat| {
+        p.div(
+            &p.add(x, &p.scale(&i, 1, 2)),
+            &p.add(&p.add(&p.mul(&p.i(3), x), &p.i(2)), &i),
+        )
+    };
+    for sheet in [RootSheet::Principal, RootSheet::Opposite] {
+        for (letter, a, b) in [
+            ("3 + r", vec![p.i(3)], vec![p.i(1)]),
+            ("2*r - x - 3", vec![p.i(-3), p.i(-1)], vec![p.i(2)]),
+        ] {
+            check_root_letter(
+                p,
+                letter,
+                "(x + 1/4)/(4*x + 4)",
+                &real,
+                &a,
+                &b,
+                ("0", "1"),
+                sheet,
+            )?;
+            check_root_letter(
+                p,
+                letter,
+                "(x + 𝑖/2)/(3*x + 2 + 𝑖)",
+                &gaussian,
+                &a,
+                &b,
+                ("0", "1"),
+                sheet,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn complex_radicand_germs_flip_across_the_negative_real_axis() -> Result<()> {
+    // Finding 5: r^2 = -1/4 + (1/2 - x) i crosses the negative real axis at
+    // x = 1/2, where the principal root jumps; the continued root ends on
+    // the opposite sheet, and the destination germ must say so.
+    let p = Precision::decimal(80)?;
+    let i = p.complex(0, 1);
+    let value = |x: &ComplexFloat| {
+        p.add(
+            &p.scale(&p.i(-1), 1, 4),
+            &p.mul(&i, &p.sub(&p.scale(&p.i(1), 1, 2), x)),
+        )
+    };
+    for (sheet, flipped) in [
+        (RootSheet::Principal, RootSheet::Opposite),
+        (RootSheet::Opposite, RootSheet::Principal),
+    ] {
+        let reached = check_root_letter(
+            p,
+            "3 + r",
+            "-1/4 + (1/2 - x)*𝑖",
+            &value,
+            &[p.i(3)],
+            &[p.i(1)],
+            ("0", "1"),
+            sheet,
+        )?;
+        assert_eq!(reached, flipped);
+    }
+    // Requesting the unflipped germ is refused.
+    let flow = root_letter_flow("3 + r", "-1/4 + (1/2 - x)*𝑖")?;
+    let source = unit_seed(
+        &flow,
+        point(&[("x", "0")]),
+        Some(germ(&[("r", RootSheet::Principal)])),
+        45,
+    )?;
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "1")]),
+        Some(&germ(&[("r", RootSheet::Principal)])),
+        EpsilonRange::new(0, 3)?,
+        &options(16, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
     Ok(())
 }
