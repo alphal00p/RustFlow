@@ -49,13 +49,16 @@ time. Timings are indicative; before and after alternated in one session.
   driver (`measure_final.sh`) and the analysis scripts (`compare.py`,
   `stages.py`, `pool.py`).
 
-Summary: no transport of these scenarios changed its outcome, its largest
-reported error or its verified digits; those errors come from the componentwise
-bound, while the corrected weighted growth factor is 11 percent larger in the
+Summary: no transport of these scenarios changed its outcome or its verified
+digits, and none its largest reported error by more than `1e-4` relative (at
+most `6.2e-5`, through the letter rounding over the whole series); those errors
+come from the componentwise bound, while the corrected weighted growth factor is 11 percent larger in the
 median (24 at most) on the grid records and 7.8 percent (20 at most) on the
 near-singular and random destinations. Transport-only estimates grew by up to
 13 percent, the honesty ratios (at most 0.070 at 16/4 and 0.025 at 16/8) are
 unchanged. A fourteen-transport point from nearest neighbours cost 0.168 /
 0.187 s before and 0.179 / 0.201 s after at 16/4 (median / mean), 0.199 /
 0.224 s and 0.203 / 0.227 s at 16/8; the preparation of a transport grew by
-0.05 to 0.26 ms (up to 0.49 ms on cross-boson paths).
+0.05 to 0.26 ms (up to 0.49 ms on cross-boson paths). Paired per transport
+(fastest of three each), the median ratio after / before is 1.05 to 1.08 for
+nearest-neighbour and hard destinations at 16/4 and 1.02 to 1.04 at 16/8.

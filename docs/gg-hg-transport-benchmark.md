@@ -512,15 +512,19 @@ exact, recomputed distances to zeros that binary64 cannot resolve, validated
 the inputs and took the letter rounding over the whole series
 ([canonical kernel](canonical-kernel.md)). The scenarios above were measured
 again with the kernel before and after these fixes in one session at a load of
-280 to 450; raw records in `reports/performance/2026-11-28-gg-hg-kernel-review`.
+210 to 450 (one-minute load average); raw records in
+`reports/performance/2026-11-28-gg-hg-kernel-review`.
 
 **Acceptance and estimates.** On the 1,236 neighbouring grid records at 16/4
 and 16/8 no transport changed its outcome (1,214 succeed and the same 22
 crossing pairs are refused, before and after), none left double-double
 arithmetic or relaxed its budget or changed its number of charts, and every
-result has the same largest reported error and verified digits: those errors
-come from the componentwise bound. The differences to the records moved
-within the rounding (largest `7.2e-23` at 16/4 and `3.9e-27` at 16/8, as
+result has the same verified digits and the same largest reported error to
+within `1e-4` relative (in each repetition 2,092 of the 2,428 completed
+transports moved by more than `1e-12`, none by more than `6.2e-5`, through the
+letter rounding, which is now taken over the whole series): those errors come
+from the componentwise bound. The differences to the records moved within the
+rounding (largest `7.2e-23` at 16/4 and `3.9e-27` at 16/8, as
 before), and none exceeds the advertised accuracy plus ten times the record's
 error. The corrected weighted bound is
 larger: its integrated norm by 2.8 percent in the median (at most 5.9), its
@@ -531,7 +535,7 @@ and to random binary64 destinations, each compared with a 16/20 transport
 (MPFR) from the same source, the same four nonplanar soft destinations at
 `10^-8` fail before and after at both settings and no other outcome changed;
 the same three transports relax their budget at 16/8, none at 16/4. Verified
-digits and the largest complete errors are unchanged, the transport-only
+digits are unchanged and the largest complete errors to four digits, the transport-only
 estimates are up to 13 percent larger (the letter rounding is now taken over
 the whole series), and the difference to the 16/20 transport is at most 0.070
 (16/4) and 0.025 (16/8) of the sum of both transport-only estimates, as before,
@@ -539,24 +543,33 @@ with no verified-digit claim violated. The weighted growth factor rose by 7.8
 percent in the median and 20 percent at most.
 
 **Cost.** Before and after alternated three times per kernel; per transport
-the fastest of the three repetitions, median / mean in ms:
+the fastest of the three repetitions, median / mean in ms of each kernel's
+distribution, and the median over the transports of the paired ratio
+after / before of the same transport:
 
-| System | Destinations | Setting | Before | After |
-| --- | --- | --- | ---: | ---: |
-| planar | nearest neighbour | 16/4 | 5.89 / 10.50 | 6.45 / 11.30 |
-| planar | nearest neighbour | 16/8 | 7.15 / 12.62 | 6.95 / 12.72 |
-| planar | hard | 16/4 | 18.2 / 27.1 | 22.5 / 30.1 |
-| planar | near-collinear | 16/4 | 98.8 / 110.9 | 81.6 / 99.9 |
-| planar | soft | 16/4 | 67.7 / 91.1 | 59.8 / 83.2 |
-| planar | all | 16/4 | 25.2 / 61.5 | 25.4 / 60.3 |
-| planar | all | 16/8 | 30.4 / 74.3 | 29.3 / 72.7 |
-| nonplanar | nearest neighbour | 16/4 | 9.77 / 17.20 | 10.25 / 18.48 |
-| nonplanar | nearest neighbour | 16/8 | 11.18 / 20.53 | 11.43 / 20.93 |
-| nonplanar | hard | 16/4 | 32.9 / 46.0 | 39.5 / 51.2 |
-| nonplanar | near-collinear | 16/4 | 137.1 / 178.0 | 149.5 / 172.3 |
-| nonplanar | soft | 16/4 | 119.1 / 152.8 | 113.5 / 145.0 |
-| nonplanar | all | 16/4 | 38.9 / 95.3 | 40.6 / 96.9 |
-| nonplanar | all | 16/8 | 50.7 / 123.7 | 50.0 / 119.7 |
+| System | Destinations | Setting | Before | After | Paired ratio |
+| --- | --- | --- | ---: | ---: | ---: |
+| planar | nearest neighbour | 16/4 | 5.89 / 10.50 | 6.45 / 11.30 | 1.062 |
+| planar | nearest neighbour | 16/8 | 7.15 / 12.62 | 6.95 / 12.72 | 1.021 |
+| planar | hard | 16/4 | 18.2 / 27.1 | 22.5 / 30.1 | 1.079 |
+| planar | near-collinear | 16/4 | 98.8 / 110.9 | 81.6 / 99.9 | 0.931 |
+| planar | soft | 16/4 | 67.7 / 91.1 | 59.8 / 83.2 | 0.948 |
+| planar | all | 16/4 | 25.2 / 61.5 | 25.4 / 60.3 | 1.023 |
+| planar | all | 16/8 | 30.4 / 74.3 | 29.3 / 72.7 | 0.995 |
+| nonplanar | nearest neighbour | 16/4 | 9.77 / 17.20 | 10.25 / 18.48 | 1.054 |
+| nonplanar | nearest neighbour | 16/8 | 11.18 / 20.53 | 11.43 / 20.93 | 1.025 |
+| nonplanar | hard | 16/4 | 32.9 / 46.0 | 39.5 / 51.2 | 1.069 |
+| nonplanar | near-collinear | 16/4 | 137.1 / 178.0 | 149.5 / 172.3 | 1.003 |
+| nonplanar | soft | 16/4 | 119.1 / 152.8 | 113.5 / 145.0 | 1.008 |
+| nonplanar | all | 16/4 | 38.9 / 95.3 | 40.6 / 96.9 | 1.047 |
+| nonplanar | all | 16/8 | 50.7 / 123.7 | 50.0 / 119.7 | 1.004 |
+
+The medians of the two distributions of a group are not paired. At this load
+the hard-group medians of single repetitions of the same kernel differ by up
+to 36 percent at 16/4 (38.1 to 51.9 ms nonplanar and 21.4 to 28.7 ms planar,
+before the fixes), so the +24 and +20 percent of the hard rows lie within that
+spread; paired per transport, their ratios are 1.08 and 1.07. The paired
+ratios are the measure of the change.
 
 A fourteen-transport point from nearest neighbours costs 0.168 / 0.187 s
 before and 0.179 / 0.201 s after at 16/4 (median / mean), 0.199 / 0.224 s and
@@ -590,6 +603,30 @@ still fails without an MPFR run, with the same estimate `1.408e-16` and
 inherited share `1.407e-16` (the weighted growth in the message rose from
 `1.13e13` to `1.28e13`), in 2.99 and 3.06 s as a whole process (2.87 and 3.08 s
 before).
+
+### Second follow-up: constant content of radicands
+
+The verification of these fixes found that the kernel dropped the constant
+denominator of a radicand, so that `r^2 = x + 1/4` was continued as
+`sqrt(4x + 1)`, and that an exact-coordinate hit of `transport_from` returned
+malformed boundaries; both are fixed ([canonical kernel](canonical-kernel.md)).
+Every Higgs+jet radicand is a polynomial with integer coefficients, which the
+corrected conversion stores as before (a unit test asserts it), and these
+scenarios contain no exact hits. Measured in one session at a load of 98 to
+127 (one-minute load average), the kernel before and after the two fixes, three
+repetitions of the 1,236 grid transports per setting in alternating order:
+every field of all 2,472 records except the times is identical before and
+after in each repetition (outcome, charts, rejected steps, orders, working
+bits, verified digits, largest reported error, difference to the record and
+every diagnostic of the estimate), and so are the 800 transports of the bank
+scenario (`--bank 200 --bank-check`, both kernels at the same time) with their
+path checks. Paired per transport, fastest of three, the median ratio after /
+before lies between 0.994 and 1.019 in every group of both families and
+settings (nearest neighbour at 16/4: 1.019 planar, 0.994 nonplanar; hard: 1.009
+and 0.999) and between 0.987 and 1.001 in the bank scenario; a fourteen-transport
+point from nearest neighbours costs 0.143 / 0.160 s before and
+0.144 / 0.161 s after at 16/4 (median / mean). The fixes change neither the
+results nor, beyond noise of about two percent, the cost of these transports.
 
 ## Reading the numbers
 

@@ -295,8 +295,10 @@ every epsilon order by the worst growth; on long paths it exceeds the
 componentwise bound by many orders of magnitude. When the weighted bound was
 corrected (see above), its growth factor rose by 11 percent in the median and
 24 percent at most on 2,428 transports between neighbouring Higgs+jet grid
-records, and the largest reported error of every one of them stayed the same:
-it came from the componentwise bound
+records, and the largest reported error of every one of them stayed the same
+to within `1e-4` relative (it moved by at most `6.2e-5`, through the letter
+rounding that the same round took over the whole series) with identical
+verified digits: it came from the componentwise bound
 ([benchmark](gg-hg-transport-benchmark.md#review-fixes-of-the-third-round)).
 
 `KernelTransport::transport_errors` is the same estimate without the inherited
