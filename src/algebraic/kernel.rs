@@ -1836,6 +1836,18 @@ struct Attempts {
     relaxations: usize,
 }
 
+/// What one run tells [`CanonicalKernel::transport`] about a retry.
+#[derive(Debug, Default)]
+struct Feedback {
+    /// Largest local rounding estimate, relative to the budget's scale, of a
+    /// chart that rounding alone kept from its budget.
+    rounding_floor: std::cell::Cell<f64>,
+    /// Largest error estimate of a coefficient, on the scale
+    /// `max(1, |coefficient|)`, from the inherited boundary error alone,
+    /// propagated along the whole path. Set by a run that reached the end.
+    inherited: std::cell::Cell<f64>,
+}
+
 fn nonfinite_account() -> Error {
     Error::Numerical("nonfinite error account in a canonical kernel chart".into())
 }
@@ -2377,7 +2389,11 @@ impl CanonicalKernel {
     /// budget of a chart, the run is first repeated in double-double
     /// arithmetic with a budget one digit above the rounding estimate, as
     /// long as that budget keeps at least one guard digit beyond `digits`, and
-    /// only then escalated to MPFR. The call fails with [`Error::Accuracy`] if
+    /// only then escalated to MPFR. A relaxed run whose estimate misses
+    /// `digits` is escalated too, unless the inherited boundary error alone,
+    /// propagated along the path, already misses them: no working precision
+    /// changes that share, so the call fails at once. The call fails with
+    /// [`Error::Accuracy`] if
     /// the error estimate including the inherited boundary error misses the
     /// requested digits, with [`Error::Unsupported`] if the segment meets a
     /// singular point, and with [`Error::Numerical`] if a value or an error
@@ -2469,7 +2485,7 @@ impl CanonicalKernel {
             let tables = self.tables(DoubleDouble, Some(&self.double_tables), &mut owned);
             let mut budget_digits = local_digits;
             loop {
-                let floor = std::cell::Cell::new(0.0);
+                let feedback = Feedback::default();
                 match self.run(
                     DoubleDouble,
                     tables,
@@ -2481,7 +2497,7 @@ impl CanonicalKernel {
                     options,
                     context,
                     budget_digits,
-                    &floor,
+                    &feedback,
                     attempts,
                 ) {
                     Err(Error::InsufficientPrecision {
@@ -2493,7 +2509,7 @@ impl CanonicalKernel {
                         // guard digit, repeat in double-double arithmetic with
                         // a budget one digit above the largest rounding
                         // estimate before paying for multiprecision.
-                        let floor = floor.get();
+                        let floor = feedback.rounding_floor.get();
                         let relaxed = (-(10.0 * floor).log10()).floor();
                         if attempts.relaxations < MAX_BUDGET_RELAXATIONS
                             && floor > 0.0
@@ -2508,8 +2524,21 @@ impl CanonicalKernel {
                         attempts.escalations += 1;
                         last = Some((minimum_bits, context));
                     }
-                    // A relaxed budget that misses the requested digits does
-                    // not decide the request: the full budget in
+                    // The inherited boundary error alone, amplified along the
+                    // path, already misses the requested digits: no working
+                    // precision can meet them, so none is tried.
+                    Err(Error::Accuracy(message))
+                        if attempts.relaxations > 0
+                            && feedback.inherited.get()
+                                > 10.0_f64.powi(-(options.digits as i32)) =>
+                    {
+                        return Err(Error::Accuracy(format!(
+                            "{message}; the inherited boundary error alone gives {:.3e}, so multiprecision arithmetic was not tried",
+                            feedback.inherited.get()
+                        )));
+                    }
+                    // Otherwise a relaxed budget that misses the requested
+                    // digits does not decide the request: the full budget in
                     // multiprecision arithmetic may still meet it.
                     Err(Error::Accuracy(message)) if attempts.relaxations > 0 => {
                         attempts.escalations += 1;
@@ -2545,7 +2574,7 @@ impl CanonicalKernel {
                 options,
                 context,
                 local_digits,
-                &std::cell::Cell::new(0.0),
+                &Feedback::default(),
                 attempts,
             ) {
                 Err(Error::InsufficientPrecision {
@@ -2568,8 +2597,10 @@ impl CanonicalKernel {
 
     /// One integration in arithmetic `ar` with the local budget
     /// `10^-budget_digits`. A chart whose rounding alone exceeds the budget
-    /// raises `rounding_floor` to its relative rounding estimate and ends the
-    /// run with [`Error::InsufficientPrecision`].
+    /// raises `feedback.rounding_floor` to its relative rounding estimate and
+    /// ends the run with [`Error::InsufficientPrecision`]. A completed run
+    /// records the share of its error estimate that the inherited boundary
+    /// error alone accounts for in `feedback.inherited`.
     #[allow(clippy::too_many_arguments)]
     fn run<A: Arithmetic>(
         &self,
@@ -2583,7 +2614,7 @@ impl CanonicalKernel {
         options: &FlowOptions,
         context: &RunContext,
         budget_digits: u32,
-        rounding_floor: &std::cell::Cell<f64>,
+        feedback: &Feedback,
         attempts: Attempts,
     ) -> Result<KernelSolution> {
         let n = self.dimension;
@@ -2658,7 +2689,7 @@ impl CanonicalKernel {
             singularities,
             budget: 10.0_f64.powi(-(budget_digits as i32)),
             max_order: options.series_order,
-            rounding_floor,
+            rounding_floor: &feedback.rounding_floor,
         };
         let one = Rational::one();
         // Roots on the requested sheets at the boundary point.
@@ -2751,6 +2782,7 @@ impl CanonicalKernel {
         let mut errors = Vec::with_capacity(count);
         let mut transport_errors = Vec::with_capacity(count);
         let mut worst = 0.0_f64;
+        let mut worst_inherited = 0.0_f64;
         for e in 0..count {
             let mut row = Vec::with_capacity(n);
             let mut error_row = Vec::with_capacity(n);
@@ -2765,7 +2797,14 @@ impl CanonicalKernel {
                 if !total.is_finite() {
                     return Err(nonfinite_account());
                 }
-                worst = worst.max(total / ar.magnitude(value).max(1.0));
+                let scale = ar.magnitude(value).max(1.0);
+                worst = worst.max(total / scale);
+                // The part of `total` that the inherited error alone accounts
+                // for: the componentwise propagation is linear, so its share
+                // is the difference of the bounds with and without it.
+                let inherited_part = (weights[index] * amplification * inherited)
+                    .min(componentwise[index] - componentwise_transport[index]);
+                worst_inherited = worst_inherited.max(inherited_part / scale);
                 row.push(ar.export(value, bits));
                 // Round the binary64 estimates upward when widening them.
                 error_row.push(Float::with_val(bits, total * (1.0 + 4.0 * f64::EPSILON)));
@@ -2778,6 +2817,7 @@ impl CanonicalKernel {
             errors.push(error_row);
             transport_errors.push(transport_row);
         }
+        feedback.inherited.set(worst_inherited);
         if !(worst <= 10.0_f64.powi(-(options.digits as i32))) {
             return Err(Error::Accuracy(format!(
                 "canonical kernel error estimate {worst:.3e} misses the requested {} digits (inherited {:.3e}, truncation {:.3e}, rounding {:.3e}, amplification {:.3e}); provide a more accurate or closer boundary, or more guard digits",

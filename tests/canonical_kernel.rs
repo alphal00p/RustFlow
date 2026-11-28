@@ -1105,3 +1105,77 @@ fn kernel_chains_record_their_length_and_origin_with_bounded_provenance() -> Res
     )));
     Ok(())
 }
+
+#[test]
+fn hopeless_inherited_errors_fail_without_multiprecision_after_a_relaxed_run() -> Result<()> {
+    // The relaxed double-double approach of the rounding test above, from a
+    // boundary whose own 16 digits, amplified along the path, cannot give 16
+    // digits at the destination. Multiprecision arithmetic changes nothing in
+    // that share, so the request fails after the double-double runs instead
+    // of repeating the whole path in MPFR.
+    let flow = cancelling_flow(true)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let destination = point(&[("x", "600"), ("y", "400 - 1/10000")]);
+    let seed = |digits: u32| {
+        unit_seed(
+            &flow,
+            point(&[("x", "600"), ("y", "399")]),
+            Some(sheets.clone()),
+            digits,
+        )
+    };
+    let run = |source: &CachedBoundary, digits: u32, guard: u32| {
+        let started = std::time::Instant::now();
+        let result = flow.transport_from(
+            source,
+            &destination,
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        );
+        (result, started.elapsed().as_secs_f64())
+    };
+    // Errors of 10^-16 plus the floor of 16 claimed digits: the inherited
+    // error alone is 2 10^-16 at the start.
+    let mut coarse = seed(16)?;
+    coarse.accuracy = BoundaryAccuracy::supplied(
+        16,
+        coarse.accuracy.working_bits(),
+        vec![vec![Float::with_val(coarse.accuracy.working_bits(), 1e-16)]; 4],
+        "unit boundary known to 16 digits",
+    )?;
+    // Fastest of three calls each, against noise on a loaded host.
+    let mut hopeless_seconds = f64::INFINITY;
+    for _ in 0..3 {
+        let (hopeless, seconds) = run(&coarse, 16, 8);
+        hopeless_seconds = hopeless_seconds.min(seconds);
+        let Err(Error::Accuracy(message)) = hopeless else {
+            panic!("expected an accuracy failure, got {hopeless:?}");
+        };
+        assert!(
+            message.contains("multiprecision arithmetic was not tried"),
+            "{message}"
+        );
+    }
+    // The same path in MPFR, as the hopeless request ran before this check.
+    let mut mpfr_seconds = f64::INFINITY;
+    let precise = seed(45)?;
+    for _ in 0..3 {
+        let (escalated, seconds) = run(&precise, 24, 3);
+        mpfr_seconds = mpfr_seconds.min(seconds);
+        let diagnostics = escalated?.diagnostics.unwrap();
+        assert!(diagnostics.working_bits > 106, "{diagnostics:?}");
+    }
+    // The relaxed double-double runs cost a fraction of one MPFR run.
+    println!("hopeless request {hopeless_seconds:.4} s, MPFR transport {mpfr_seconds:.4} s");
+    assert!(
+        hopeless_seconds < mpfr_seconds,
+        "hopeless request {hopeless_seconds:.3} s, MPFR transport {mpfr_seconds:.3} s"
+    );
+    // A boundary that supports the request still succeeds on the relaxed run.
+    let (relaxed, _) = run(&precise, 16, 8);
+    assert!(relaxed?.diagnostics.unwrap().budget_relaxations >= 1);
+    Ok(())
+}
