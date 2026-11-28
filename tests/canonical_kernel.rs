@@ -1765,3 +1765,597 @@ fn complex_zeros_next_to_the_segment_do_not_obstruct_it() -> Result<()> {
     assert!(result.diagnostics.unwrap().steps > 200);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Second review follow-up (PR #34): the constant content of radicands
+// ---------------------------------------------------------------------------
+
+/// `dY = eps dlog(letter) Y` on one variable `x` with one registered root
+/// `r^2 = radicand`.
+fn root_letter_flow(letter: &str, radicand: &str) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom(letter)],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom(radicand),
+            }],
+        )?,
+        &[atom("R")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real x on the segment; explicit root germ",
+    )
+}
+
+/// A Gaussian rational `n_re / d_re + i n_im / d_im`.
+type Gaussian = ((i64, i64), (i64, i64));
+
+fn real(n: i64, d: i64) -> Gaussian {
+    ((n, d), (0, 1))
+}
+
+fn gaussian_value(p: Precision, ((n, d), (m, e)): Gaussian) -> ComplexFloat {
+    p.add(
+        &p.scale(&p.i(n), 1, d),
+        &p.mul(&p.complex(0, 1), &p.scale(&p.i(m), 1, e)),
+    )
+}
+
+/// `sum_k coefficients[k] x^k`.
+fn polynomial_value(p: Precision, coefficients: &[ComplexFloat], x: &ComplexFloat) -> ComplexFloat {
+    coefficients
+        .iter()
+        .rev()
+        .fold(p.zero(), |sum, c| p.add(&p.mul(&sum, x), c))
+}
+
+/// Exact solution of `dY = eps dlog(L) Y`, `Y(x0) = 1`, with `r^2 = R(x)`
+/// and `L = a(x) + b(x) r`, along the real segment from `x0` to `x1`:
+/// `Y_1(x1) = log(L(x1) / L(x0))` on the branch that follows the path, and
+/// `Y_k = Y_1^k / k!`.
+struct ContinuedLogarithm {
+    /// `Y_1(x1)`.
+    logarithm: ComplexFloat,
+    /// Sheet of the continued root at `x1`.
+    sheet: RootSheet,
+    /// Smallest of `|R|`, `|L|` and `|a - b r|` at the visited points, each
+    /// relative to its largest value there: small when the path passes
+    /// close to a zero of the radicand or of the letter on either sheet.
+    nearness: f64,
+}
+
+/// The reference of `ContinuedLogarithm` in 80-digit arithmetic. The root
+/// starts on `sheet` and is continued over 256 pieces of the segment, each
+/// time on the sign of the principal root nearest to the previous value; the
+/// logarithm is the sum of the principal logarithms of the ratios of
+/// consecutive letter values. A piece on which either choice is not clear
+/// (the root changes by more than a quarter of its size, or the letter's
+/// argument by more than 1/2) is bisected, up to 2^-40 of the segment.
+/// Returns `None` when that does not resolve it: a zero of `R` or `L` on the
+/// path.
+fn continued_logarithm(
+    p: Precision,
+    radicand: &[ComplexFloat],
+    a: &[ComplexFloat],
+    b: &[ComplexFloat],
+    (x0, x1): (&ComplexFloat, &ComplexFloat),
+    sheet: RootSheet,
+) -> Option<ContinuedLogarithm> {
+    struct State {
+        x: ComplexFloat,
+        r: ComplexFloat,
+        letter: ComplexFloat,
+    }
+    let half = p.scale(&p.i(1), 1, 2);
+    let sqrt = |value: &ComplexFloat| p.pow(value, &half);
+    let mut moduli = [(f64::INFINITY, 0.0_f64); 3];
+    // Values at `x` on the sheet of `r`, recorded for the nearness measure.
+    let mut visit = |x: &ComplexFloat, r: &ComplexFloat| -> ComplexFloat {
+        let (av, bv) = (polynomial_value(p, a, x), polynomial_value(p, b, x));
+        let letter = p.add(&av, &p.mul(&bv, r));
+        let other = p.sub(&av, &p.mul(&bv, r));
+        for (modulus, value) in
+            moduli
+                .iter_mut()
+                .zip([&polynomial_value(p, radicand, x), &letter, &other])
+        {
+            let size = p.norm(value).to_f64();
+            *modulus = (modulus.0.min(size), modulus.1.max(size));
+        }
+        letter
+    };
+    // Continue from `from` to `x`, bisecting while the step is unclear.
+    fn advance(
+        p: Precision,
+        radicand: &[ComplexFloat],
+        sqrt: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+        visit: &mut dyn FnMut(&ComplexFloat, &ComplexFloat) -> ComplexFloat,
+        from: State,
+        x: ComplexFloat,
+        depth: u32,
+        logarithm: &mut ComplexFloat,
+    ) -> Option<State> {
+        let principal = sqrt(&polynomial_value(p, radicand, &x));
+        let near = p.norm(&p.sub(&principal, &from.r)).to_f64();
+        let far = p.norm(&p.add(&principal, &from.r)).to_f64();
+        let clear_root = near.min(far) * 4.0 < near.max(far);
+        let r = if near < far {
+            principal
+        } else {
+            p.neg(&principal)
+        };
+        if clear_root {
+            let letter = visit(&x, &r);
+            let step = p.log(&p.div(&letter, &from.letter));
+            if p.finite(&step) && step.im.to_f64().abs() <= 0.5 {
+                *logarithm = p.add(logarithm, &step);
+                return Some(State { x, r, letter });
+            }
+        }
+        if depth == 0 {
+            return None;
+        }
+        let middle = p.scale(&p.add(&from.x, &x), 1, 2);
+        let middle = advance(p, radicand, sqrt, visit, from, middle, depth - 1, logarithm)?;
+        advance(p, radicand, sqrt, visit, middle, x, depth - 1, logarithm)
+    }
+    let mut r = sqrt(&polynomial_value(p, radicand, x0));
+    if sheet == RootSheet::Opposite {
+        r = p.neg(&r);
+    }
+    let letter = visit(x0, &r);
+    let mut state = State {
+        x: x0.clone(),
+        r,
+        letter,
+    };
+    let mut logarithm = p.zero();
+    const PIECES: i64 = 256;
+    for k in 1..=PIECES {
+        let x = p.add(x0, &p.scale(&p.sub(x1, x0), k, PIECES));
+        state = advance(p, radicand, &sqrt, &mut visit, state, x, 40, &mut logarithm)?;
+    }
+    let principal = sqrt(&polynomial_value(p, radicand, x1));
+    let sheet = if p.norm(&p.sub(&principal, &state.r)) < p.norm(&p.add(&principal, &state.r)) {
+        RootSheet::Principal
+    } else {
+        RootSheet::Opposite
+    };
+    let nearness = moduli
+        .iter()
+        .map(|(smallest, largest)| smallest / largest)
+        .fold(f64::INFINITY, f64::min);
+    Some(ContinuedLogarithm {
+        logarithm,
+        sheet,
+        nearness,
+    })
+}
+
+/// `|value - Y_1^order / order!| <= allowed` for every order of a scalar
+/// result, with the largest ratio of the actual to the allowed error.
+fn logarithm_series_error(
+    p: Precision,
+    coefficients: &[Vec<ComplexFloat>],
+    allowed: &[Vec<Float>],
+    logarithm: &ComplexFloat,
+) -> std::result::Result<f64, String> {
+    let mut expected = p.i(1);
+    let mut worst = 0.0_f64;
+    for (order, (row, allowed)) in coefficients.iter().zip(allowed).enumerate() {
+        if order > 0 {
+            expected = p.div(&p.mul(&expected, logarithm), &p.i(order as i64));
+        }
+        let error = p.norm(&p.sub(&row[0], &expected));
+        if error > allowed[0] {
+            return Err(format!(
+                "order {order}: {} vs exact {expected}, error {error:.3e} above the reported {:.3e}",
+                row[0], allowed[0]
+            ));
+        }
+        worst = worst.max(error.to_f64() / allowed[0].to_f64());
+    }
+    Ok(worst)
+}
+
+#[test]
+fn radicands_with_constant_denominators_keep_their_constant_factor() -> Result<()> {
+    // Second review follow-up, found by the verifier's randomized search
+    // against exact references: the kernel stored every radicand without
+    // its constant denominator and continued r = sqrt(4 x + 1) for
+    // r^2 = x + 1/4. For 3 + r from x = 0 to 1 it returned 0.26928 with an
+    // error estimate of 4e-25, against the exact log((3 + sqrt(5)/2) / (7/2))
+    // = 0.16261. With 2 r - x - 3 and r^2 = x + 2^-7 the rescaled letter had
+    // a zero on the segment that the singular polynomials, built from the
+    // registered radicand, did not contain, and the transport failed.
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let cases: [(&str, &str, Vec<Gaussian>, [Gaussian; 2], [Gaussian; 1]); 8] = [
+        (
+            "3 + r",
+            "x + 1/4",
+            vec![real(1, 4), real(1, 1)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "3 + r",
+            "(4*x + 1)/4",
+            vec![real(1, 4), real(1, 1)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "3 + r",
+            "x/9 + 1",
+            vec![real(1, 1), real(1, 9)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "3 + r",
+            "1 - x/2",
+            vec![real(1, 1), real(-1, 2)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        // A negative radicand: r = i sqrt(1 - x/2) on the principal sheet.
+        (
+            "3 + r",
+            "(2 - x)/(-2)",
+            vec![real(-1, 1), real(1, 2)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "2*r - x - 3",
+            "x + 2^-7",
+            vec![real(1, 128), real(1, 1)],
+            [real(-3, 1), real(-1, 1)],
+            [real(2, 1)],
+        ),
+        // A Gaussian constant content.
+        (
+            "3 + r",
+            "(x + 𝑖)/4",
+            vec![((0, 1), (1, 4)), real(1, 4)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        // An integer radicand, as in the Higgs+jet systems, was never
+        // affected.
+        (
+            "3 + r",
+            "4*x + 1",
+            vec![real(1, 1), real(4, 1)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+    ];
+    let checked_options = FlowOptions {
+        digits: 16,
+        guard_digits: 14,
+        series_order: 64,
+        ..Default::default()
+    };
+    for (letter, radicand, coefficients, a, b) in cases {
+        let flow = root_letter_flow(letter, radicand)?;
+        let coefficients = coefficients
+            .into_iter()
+            .map(|c| gaussian_value(p, c))
+            .collect::<Vec<_>>();
+        let a = a.map(|c| gaussian_value(p, c));
+        let b = b.map(|c| gaussian_value(p, c));
+        let destination = point(&[("x", "1")]);
+        for sheet in [RootSheet::Principal, RootSheet::Opposite] {
+            let case = format!("{letter}, r^2 = {radicand}, {sheet:?}");
+            let ContinuedLogarithm {
+                logarithm,
+                sheet: destination_sheet,
+                ..
+            } = continued_logarithm(p, &coefficients, &a, &b, (&p.i(0), &p.i(1)), sheet)
+                .expect("a path without zeros");
+            let source_germ = germ(&[("r", sheet)]);
+            let target_germ = germ(&[("r", destination_sheet)]);
+            let source = unit_seed(&flow, point(&[("x", "0")]), Some(source_germ), 45)?;
+            for (digits, guard) in [(16, 4), (30, 10)] {
+                let result = flow.transport_from(
+                    &source,
+                    &destination,
+                    Some(&target_germ),
+                    range,
+                    &options(digits, guard),
+                    &RunContext::default(),
+                )?;
+                assert!(result.boundary.accuracy.verified_digits() >= digits);
+                logarithm_series_error(
+                    p,
+                    &result.boundary.coefficients,
+                    &result.transport_errors,
+                    &logarithm,
+                )
+                .unwrap_or_else(|message| panic!("{case}, {digits}/{guard}: {message}"));
+            }
+            // The bank route of the kernel and the checked interface agree.
+            let mut bank = RustFlowCache::default();
+            bank.insert(source.clone())?;
+            let single = flow.evaluate_single_pass(
+                &bank,
+                &destination,
+                Some(&target_germ),
+                range,
+                &options(16, 4),
+                &RunContext::default(),
+                &policy(),
+            )?;
+            logarithm_series_error(
+                p,
+                &single.boundary.coefficients,
+                &single.transport_errors,
+                &logarithm,
+            )
+            .unwrap_or_else(|message| panic!("{case}, single pass: {message}"));
+            let checked = flow.evaluate_to(
+                &mut bank,
+                &destination,
+                Some(&target_germ),
+                range,
+                &checked_options,
+                &RunContext::default(),
+                &policy(),
+            )?;
+            logarithm_series_error(
+                p,
+                &checked.boundary.coefficients,
+                checked.boundary.accuracy.comparison_errors(),
+                &logarithm,
+            )
+            .unwrap_or_else(|message| panic!("{case}, checked: {message}"));
+            for order in 0..4 {
+                let allowed = single.transport_errors[order][0].clone()
+                    + &checked.boundary.accuracy.comparison_errors()[order][0];
+                assert!(
+                    within(
+                        p,
+                        &single.boundary.coefficients[order][0],
+                        &checked.boundary.coefficients[order][0],
+                        &allowed
+                    ),
+                    "{case}: kernel and checked transport differ at order {order}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic SplitMix64 generator for the randomized test.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    /// Uniform in `low..=high`.
+    fn range(&mut self, low: i64, high: i64) -> i64 {
+        low + (self.next() % (high - low + 1) as u64) as i64
+    }
+    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        self.next() % denominator < numerator
+    }
+    /// A rational with a small numerator and a denominator that is often
+    /// not one.
+    fn fraction(&mut self, nonzero: bool) -> (i64, i64) {
+        const DENOMINATORS: [i64; 11] = [1, 1, 2, 3, 4, 5, 7, 9, 16, 27, 128];
+        let numerator = loop {
+            let n = self.range(-9, 9);
+            if n != 0 || !nonzero {
+                break n;
+            }
+        };
+        let d = DENOMINATORS[self.range(0, DENOMINATORS.len() as i64 - 1) as usize];
+        (numerator, d)
+    }
+}
+
+fn fraction_text((n, d): (i64, i64)) -> String {
+    format!("({n}/{d})")
+}
+
+fn gaussian_text(((n, d), (m, e)): Gaussian) -> String {
+    format!("({} + {}*𝑖)", fraction_text((n, d)), fraction_text((m, e)))
+}
+
+/// Number of cases of `random_root_letters_stay_within_their_reported_errors`,
+/// 300 unless `RUSTFLOW_RANDOM_RADICAND_CASES` is set.
+fn random_cases() -> usize {
+    std::env::var("RUSTFLOW_RANDOM_RADICAND_CASES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(300)
+}
+
+#[test]
+fn random_root_letters_stay_within_their_reported_errors() -> Result<()> {
+    // Second review follow-up: a property test over rational and Gaussian
+    // rational radicands of degree one and two with small denominators,
+    // letters a(x) + b(x) r linear in the root, random real segments and
+    // both start sheets, at 16/4 and 16/8 (double-double) and 30/10 (MPFR).
+    // Every completed transport must lie within its reported transport
+    // error of the exact continued logarithm (the boundary is exact). More
+    // cases: RUSTFLOW_RANDOM_RADICAND_CASES=2000 cargo test --release
+    // --test canonical_kernel random_root_letters -- --nocapture.
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 2)?;
+    let mut random = SplitMix(0x5eed_0f_ad1c_a2d5);
+    let cases = random_cases();
+    let (mut completed, mut crossing, mut near, mut accuracy, mut starts_on_zero) = (0, 0, 0, 0, 0);
+    let logarithm_of = |reference: &ContinuedLogarithm| reference.logarithm.clone();
+    let mut worst = 0.0_f64;
+    for case in 0..cases {
+        let gaussian = random.chance(1, 2);
+        let degree = random.range(1, 2) as usize;
+        let mut radicand = (0..=degree)
+            .map(|k| {
+                let re = random.fraction(k == degree && !gaussian);
+                let im = if gaussian && random.chance(1, 2) {
+                    random.fraction(false)
+                } else {
+                    (0, 1)
+                };
+                (re, im)
+            })
+            .collect::<Vec<Gaussian>>();
+        if gaussian && radicand.iter().all(|(_, (m, _))| *m == 0) {
+            radicand[0].1 = random.fraction(true);
+        }
+        let ((n, _), (m, _)) = radicand[degree];
+        if n == 0 && m == 0 {
+            radicand[degree].0 = random.fraction(true);
+        }
+        let optional = |random: &mut SplitMix, chance: u64| {
+            if random.chance(1, chance) {
+                random.fraction(false)
+            } else {
+                (0, 1)
+            }
+        };
+        let a = [random.fraction(false), optional(&mut random, 2)];
+        let b = [random.fraction(true), optional(&mut random, 3)];
+        let x0 = random.range(-8, 16);
+        let x1 = loop {
+            let x1 = random.range(-8, 16);
+            if (x1 - x0).abs() >= 2 {
+                break x1;
+            }
+        };
+        let sheet = if random.chance(1, 2) {
+            RootSheet::Principal
+        } else {
+            RootSheet::Opposite
+        };
+        let (digits, guard) = [(16, 4), (16, 8), (30, 10)][random.range(0, 2) as usize];
+        let radicand_text = radicand
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| format!("{} * x^{k}", gaussian_text(c)))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let letter_text = format!(
+            "{} + {} * x + ({} + {} * x) * r",
+            fraction_text(a[0]),
+            fraction_text(a[1]),
+            fraction_text(b[0]),
+            fraction_text(b[1])
+        );
+        let label = format!(
+            "case {case}: L = {letter_text}, r^2 = {radicand_text}, x {}/8 -> {}/8, {sheet:?}, {digits}/{guard}",
+            x0, x1
+        );
+        let coefficients = radicand
+            .iter()
+            .map(|&c| gaussian_value(p, c))
+            .collect::<Vec<_>>();
+        let a_values = a.map(|(n, d)| p.scale(&p.i(n), 1, d));
+        let b_values = b.map(|(n, d)| p.scale(&p.i(n), 1, d));
+        let x0_value = p.scale(&p.i(x0), 1, 8);
+        // A start on a zero of the radicand or of the letter on either sheet
+        // is not a valid boundary point.
+        let norm_at_start = {
+            let (av, bv) = (
+                polynomial_value(p, &a_values, &x0_value),
+                polynomial_value(p, &b_values, &x0_value),
+            );
+            let rv = polynomial_value(p, &coefficients, &x0_value);
+            [
+                rv.clone(),
+                p.sub(&p.mul(&av, &av), &p.mul(&p.mul(&bv, &bv), &rv)),
+            ]
+        };
+        if norm_at_start
+            .iter()
+            .any(|value| p.norm(value).to_f64() < 1e-60)
+        {
+            starts_on_zero += 1;
+            continue;
+        }
+        let reference = continued_logarithm(
+            p,
+            &coefficients,
+            &a_values,
+            &b_values,
+            (&x0_value, &p.scale(&p.i(x1), 1, 8)),
+            sheet,
+        );
+        let flow = root_letter_flow(&letter_text, &radicand_text)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let source = CachedBoundary {
+            identity: flow.identity().clone(),
+            point: CachedPoint::Exact(point(&[("x", &format!("{x0}/8"))]))
+                .with_root_germ(germ(&[("r", sheet)]))?,
+            kind: PointKind::Physical,
+            range,
+            coefficients: vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()]],
+            accuracy: BoundaryAccuracy::supplied(
+                45,
+                p.bits,
+                vec![vec![p.real(0)]; 3],
+                "exact normalization",
+            )?,
+        };
+        let destination_sheet = reference.as_ref().map_or(sheet, |r| r.sheet);
+        let result = flow.transport_from(
+            &source,
+            &point(&[("x", &format!("{x1}/8"))]),
+            Some(&germ(&[("r", destination_sheet)])),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        );
+        let Some(reference) = reference else {
+            // The reference meets a zero of the radicand or of the letter on
+            // the path, which the kernel must refuse.
+            match result {
+                Err(Error::Unsupported(_) | Error::Accuracy(_)) => crossing += 1,
+                Ok(_) => panic!("{label}: transported through a zero of the radicand or letter"),
+                Err(error) => panic!("{label}: {error}"),
+            }
+            continue;
+        };
+        match result {
+            Ok(result) => {
+                completed += 1;
+                let ratio = logarithm_series_error(
+                    p,
+                    &result.boundary.coefficients,
+                    &result.transport_errors,
+                    &logarithm_of(&reference),
+                )
+                .unwrap_or_else(|message| panic!("{label}: {message}"));
+                worst = worst.max(ratio);
+            }
+            // The segment meets a zero on the other sheet: the letter's
+            // conjugate a - b r, or its norm, vanishes there.
+            Err(Error::Unsupported(_)) if reference.nearness < 1e-2 => near += 1,
+            Err(Error::Accuracy(_)) => accuracy += 1,
+            // A wrong sheet, a refused regular path or any other error.
+            Err(error) => panic!(
+                "{label}: {error} (nearness of a zero {:.2e})",
+                reference.nearness
+            ),
+        }
+    }
+    eprintln!(
+        "{cases} cases: {completed} completed within their reported errors (largest true/reported error {worst:.3e}); refused: {crossing} crossing a zero of R or L, {near} meeting a zero of a - b r, {accuracy} accuracy; {starts_on_zero} starting on a zero"
+    );
+    assert!(completed * 10 >= cases * 6, "too few completed cases");
+    Ok(())
+}

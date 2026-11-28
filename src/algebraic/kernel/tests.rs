@@ -373,6 +373,110 @@ fn conjugate_letter_parts_get_exact_norms_on_a_segment() {
 }
 
 #[test]
+fn radicands_keep_their_constant_content() {
+    // Second review follow-up: a letter may lose a constant factor, which
+    // its logarithmic derivative does not see; a radicand may not, since
+    // the root of `c R` is `sqrt(c)` times the root of `R`.
+    let r = |n: i64, d: i64| (Rational::from((n, d)), Rational::zero());
+    let roots = [
+        ("a", "x + 1/4"),
+        ("b", "(2 - x)/(-2)"),
+        ("c", "(x + 𝑖)/4"),
+        ("d", "x/(1 + 𝑖)"),
+        ("e", "x/(4*x + 4)"),
+        ("f", "4*x + 1"),
+    ];
+    let system = CanonicalAlgebraicSystem::new(
+        symbol("eps"),
+        &[symbol("x")],
+        &[
+            atom("(1 + a)/9"),
+            atom("1 + b"),
+            atom("2 + d"),
+            atom("2 + e"),
+        ],
+        &[
+            vec![vec![atom("1")]],
+            vec![vec![atom("1")]],
+            vec![vec![atom("1")]],
+            vec![vec![atom("1")]],
+        ],
+        roots
+            .iter()
+            .map(|(root, radicand)| SquareRoot {
+                symbol: symbol(root),
+                radicand: atom(radicand),
+            })
+            .collect(),
+    )
+    .unwrap();
+    let kernel = CanonicalKernel::new(&system).unwrap();
+    // A letter's integer constant denominator is not stored.
+    assert!(kernel.letters[0].denominator.is_none());
+    // The segment x = 1/2 + l.
+    let powers = linear_powers(
+        Exact,
+        &[r(1, 2)],
+        &[r(1, 1)],
+        &kernel.max_exponents,
+        usize::MAX - 1,
+    );
+    let line = ExactLine::new(&kernel, powers);
+    let (zero, quarter) = (Rational::zero(), Rational::from((1, 4)));
+    // x + 1/4 = 3/4 + l, not 4 x + 1.
+    assert_eq!(line.radicands[0].0.0, [r(3, 4), r(1, 1)]);
+    // (2 - x)/(-2) = -3/4 + l/2.
+    assert_eq!(line.radicands[1].0.0, [r(-3, 4), r(1, 2)]);
+    // (x + i)/4 = 1/8 + i/4 + l/4.
+    assert_eq!(
+        line.radicands[2].0.0,
+        [(Rational::from((1, 8)), quarter.clone()), r(1, 4)]
+    );
+    // x/(1 + i) = (1 - i) x / 2 = (1 - i)/4 + (1 - i) l/2.
+    assert_eq!(
+        line.radicands[3].0.0,
+        [
+            (quarter.clone(), -quarter.clone()),
+            (Rational::from((1, 2)), Rational::from((-1, 2)))
+        ]
+    );
+    // A radicand with a constant content keeps no denominator; a polynomial
+    // denominator is kept: x/(4 x + 4) is 1/12 at the start x = 1/2.
+    for (index, (_, denominator)) in line.radicands.iter().enumerate() {
+        assert_eq!(denominator.is_some(), index == 4, "radicand {index}");
+    }
+    let value = |line: &LinePolynomial| line.0[0].clone();
+    let (numerator, denominator) = &line.radicands[4];
+    let denominator = value(denominator.as_ref().unwrap());
+    assert_eq!(denominator.1, zero);
+    assert_eq!(
+        &value(numerator).0 / &denominator.0,
+        Rational::from((1, 12))
+    );
+    assert_eq!(line.radicands[5].0.0, [r(3, 1), r(4, 1)]);
+    // The exact norm of 1 + a uses the radicand with its constant:
+    // 1 - (x + 1/4) = 1/4 - l on this segment.
+    let LinePart::Conjugate {
+        p,
+        q,
+        pattern,
+        lines,
+    } = &line.letters[0].0
+    else {
+        panic!("1 + a has the shape P + Q m");
+    };
+    assert_eq!(
+        line.conjugate(&kernel, p, q, *pattern, lines).norm.0,
+        [r(1, 4), r(-1, 1)]
+    );
+    // So do the norms of roots with a Gaussian constant content; a root
+    // whose radicand has a polynomial denominator is evaluated numerically.
+    assert!(matches!(line.letters[1].0, LinePart::Conjugate { .. }));
+    assert!(matches!(line.letters[2].0, LinePart::Conjugate { .. }));
+    assert!(matches!(line.letters[3].0, LinePart::Numerical));
+}
+
+#[test]
 fn error_account_maxima_keep_nan() {
     assert!(nan_max(f64::NAN, 1.0).is_nan());
     assert!(nan_max(1.0, f64::NAN).is_nan());
@@ -743,6 +847,25 @@ fn every_higgs_jet_root_letter_part_of_shape_p_plus_q_m_is_recognised() {
     ] {
         let system = HiggsJetIntegralSystem::load(kind, "kernel_letter_shapes").unwrap();
         let kernel = CanonicalKernel::new(system.canonical_system()).unwrap();
+        // Every Higgs+jet radicand is a polynomial with integer coefficients,
+        // which the exact radicand conversion of the second review follow-up
+        // stores as before.
+        assert_eq!(
+            kernel.radicands.len(),
+            system.canonical_system().roots().len()
+        );
+        for radicand in &kernel.radicands {
+            assert!(radicand.denominator.is_none(), "{kind:?}");
+            assert!(
+                radicand
+                    .numerator
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.terms)
+                    .all(|term| term.re.is_integer() && term.im.is_zero()),
+                "{kind:?}"
+            );
+        }
         let start = vec![Rational::from((1, 3)); kernel.variables.len()];
         let direction = vec![Rational::from((1, 7)); kernel.variables.len()];
         let gaussian = |values: &[Rational]| {

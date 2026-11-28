@@ -19,6 +19,12 @@
   misses them; `KernelDiagnostics::{budget_digits, budget_relaxations}`; `KernelDiagnostics`, `KernelSolution`,
   `KernelTransport` and `KernelRequest` are `#[non_exhaustive]` (`KernelRequest::new`, `with_complete_errors`); a root germ that
   does not name exactly the registered roots is reported as such.
+- Canonical kernel fixes of the second review follow-up: a radicand keeps its constant content. A denominator constant in the
+  variables used to be dropped, so `r^2 = x + 1/4` was continued as `sqrt(4x + 1)` and `transport_from` and
+  `evaluate_single_pass` returned wrong values with small error estimates for radicands with a non-integer constant
+  denominator (rational, negative or Gaussian); it now divides the numerator's coefficients exactly. Radicands with integer
+  coefficients, among them every Higgs+jet radicand, were not affected. Regression tests against `evaluate_to` and exact
+  logarithms, and a randomized test over rational and Gaussian rational radicands.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not

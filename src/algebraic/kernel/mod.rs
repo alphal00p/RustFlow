@@ -109,8 +109,14 @@ struct Polynomial {
     groups: Vec<Group>,
 }
 
-/// A quotient of polynomials. A constant denominator is folded into the
-/// numerator's logarithmic derivative and therefore not stored.
+/// A quotient of polynomials.
+///
+/// A letter enters the connection only through its logarithmic derivative,
+/// which a constant factor does not change, so a letter's integer constant
+/// denominator is not stored. A radicand's constant factor changes its root,
+/// so a radicand keeps it: a denominator constant in the variables divides
+/// the numerator's coefficients exactly, and a radicand stored without a
+/// denominator equals the registered one (see [`Converter::radicand`]).
 #[derive(Clone, Debug)]
 struct Fraction {
     numerator: Polynomial,
@@ -267,12 +273,15 @@ impl Converter<'_> {
         })
     }
 
-    fn fraction(&mut self, value: &Atom, allowed: &BTreeSet<Atom>) -> Result<Fraction> {
+    /// A letter, up to a constant factor: an integer constant denominator is
+    /// dropped, since the letter enters only through its logarithmic
+    /// derivative.
+    fn letter(&mut self, value: &Atom, allowed: &BTreeSet<Atom>) -> Result<Fraction> {
         let fraction = rational(value, allowed)?;
         let numerator = self.polynomial(&fraction.numerator)?;
         if numerator.groups.is_empty() {
             return Err(Error::InvalidInput(
-                "a canonical letter or radicand vanishes identically".into(),
+                "a canonical letter vanishes identically".into(),
             ));
         }
         let denominator = if fraction.denominator.is_constant() {
@@ -285,6 +294,72 @@ impl Converter<'_> {
             denominator,
         })
     }
+
+    /// A radicand, exactly. Its root depends on its constant factor: for
+    /// `r^2 = x + 1/4` the exact conversion is the integer quotient
+    /// `(4 x + 1) / 4`, and dropping the constant denominator would give
+    /// `r = sqrt(4 x + 1) = 2 sqrt(x + 1/4)`. A denominator that is constant
+    /// in the variables (an integer, or a Gaussian constant because the
+    /// imaginary unit is a variable of the conversion) therefore divides
+    /// the numerator's Gaussian rational coefficients exactly. Every other
+    /// denominator is kept.
+    fn radicand(&mut self, value: &Atom, allowed: &BTreeSet<Atom>) -> Result<Fraction> {
+        let fraction = rational(value, allowed)?;
+        let mut numerator = self.polynomial(&fraction.numerator)?;
+        if numerator.groups.is_empty() {
+            return Err(Error::InvalidInput(
+                "a canonical radicand vanishes identically".into(),
+            ));
+        }
+        let denominator = self.polynomial(&fraction.denominator)?;
+        let Some((c, d)) = constant_value(&denominator) else {
+            return Ok(Fraction {
+                numerator,
+                denominator: Some(denominator),
+            });
+        };
+        let norm = &(&c * &c) + &(&d * &d);
+        if norm.is_zero() {
+            return Err(Error::InvalidInput(
+                "a canonical radicand has a vanishing denominator".into(),
+            ));
+        }
+        if !(c.is_one() && d.is_zero()) {
+            // (a + i b) / (c + i d) = ((a c + b d) + i (b c - a d)) / (c^2 + d^2)
+            for term in numerator
+                .groups
+                .iter_mut()
+                .flat_map(|group| &mut group.terms)
+            {
+                let (a, b) = (&term.re, &term.im);
+                let re = &(&(a * &c) + &(b * &d)) / &norm;
+                let im = &(&(b * &c) - &(a * &d)) / &norm;
+                term.re = re;
+                term.im = im;
+            }
+        }
+        Ok(Fraction {
+            numerator,
+            denominator: None,
+        })
+    }
+}
+
+/// The value of a polynomial that is constant in the variables and the roots.
+fn constant_value(polynomial: &Polynomial) -> Option<(Rational, Rational)> {
+    let mut value = (Rational::zero(), Rational::zero());
+    for group in &polynomial.groups {
+        if group.pattern != 0 {
+            return None;
+        }
+        for term in &group.terms {
+            if term.exponents.iter().any(|&e| e != 0) {
+                return None;
+            }
+            value = (&value.0 + &term.re, &value.1 + &term.im);
+        }
+    }
+    Some(value)
 }
 
 impl CanonicalKernel {
@@ -312,10 +387,7 @@ impl CanonicalKernel {
         let radicands = system
             .roots()
             .iter()
-            .map(|root| {
-                let fraction = converter.fraction(&root.radicand, &physical)?;
-                Ok(fraction)
-            })
+            .map(|root| converter.radicand(&root.radicand, &physical))
             .collect::<Result<Vec<_>>>()?;
         // Sum the constant matrices position by position, keeping only letters
         // that occur with a nonzero coefficient.
@@ -340,7 +412,7 @@ impl CanonicalKernel {
                     let kept = match letter_index.get(&index) {
                         Some(&kept) => kept,
                         None => {
-                            letters.push(converter.fraction(letter, &allowed)?);
+                            letters.push(converter.letter(letter, &allowed)?);
                             letter_index.insert(index, letters.len() - 1);
                             letters.len() - 1
                         }

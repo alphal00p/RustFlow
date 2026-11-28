@@ -91,8 +91,13 @@ are checked either way.
 `CanonicalKernel::new` extracts once per system, as exact Gaussian rationals:
 
 - every letter with a nonzero matrix, as numerator and denominator polynomials
-  in the variables and the root generators;
-- every radicand, as numerator and denominator polynomials in the variables;
+  in the variables and the root generators, up to a constant factor, which
+  `dlog` does not see (an integer constant denominator is not stored);
+- every radicand exactly, as numerator and denominator polynomials in the
+  variables. A radicand's constant factor changes its root, so a denominator
+  that is constant in the variables, such as the 4 of `x + 1/4 = (4x + 1)/4`
+  or a Gaussian constant, divides the numerator's coefficients instead of
+  being dropped;
 - the nonzero positions of `sum_a M_a` with their letters and constants;
 - the distinct irreducible factors of the system's retained nonzero conditions.
   Their zeros contain every singular point of the connection on any sheet.
@@ -385,7 +390,23 @@ reported error:
   zeros lie `10^-30` from the segment, transported in more than 200 charts;
 - version 9 persistence of the evidence kind, hop count and origin through
   `RustFlowCache::save` and `load`, and JSON without the evidence field read as
-  supplied evidence with the floor.
+  supplied evidence with the floor;
+- second review follow-up, failing on the kernel before it: radicands
+  with a constant denominator (`x + 1/4`, `(4x + 1)/4`, `x/9 + 1`, `1 - x/2`,
+  `(2 - x)/(-2)` with an imaginary root, `(x + i)/4`, and `x + 2^-7` with the
+  letter `2r - x - 3`) on both sheets, through `transport_from` at 16 + 4 and
+  30 + 10 digits and `evaluate_single_pass`, against `evaluate_to` and the
+  exact logarithm (before: `0.26928` with an error estimate of `4e-25` for
+  `3 + r`, `r^2 = x + 1/4`, against `0.16261`, and a failure after eight
+  halvings for `2r - x - 3`); a randomized test (fixed seed, 300 cases, about
+  7 s) over rational and Gaussian rational radicands of degree one and two
+  with small denominators, letters `a(x) + b(x) r` and random real segments on
+  both sheets at 16 + 4, 16 + 8 and 30 + 10 digits, in which every completed
+  transport lies within its reported error of the exact logarithm, continued
+  with the root along the path, and every path through a zero of the radicand
+  or the letter is refused (more cases with
+  `RUSTFLOW_RANDOM_RADICAND_CASES`; 3,000 cases: 2,464 completed, largest
+  ratio of the true to the reported error 0.10).
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent
@@ -402,6 +423,9 @@ norm against the integral of the row maximum, tails of even series, the
 letter rounding at a stationary point, the multiprecision acceptance test of
 the widened estimates, the exact Taylor shift of root-free polynomials, and
 the exact norms and shape detection of letter parts `P + Q m`, including the
-counts 48 of 48 (nonplanar) and 8 of 11 (planar) for the Higgs+jet kernels.
+counts 48 of 48 (nonplanar) and 8 of 11 (planar) for the Higgs+jet kernels,
+and the exact constant content of radicands (rational, negative and Gaussian
+constant denominators, a polynomial denominator) in their restrictions and in
+the norms of root letters.
 
 Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).
