@@ -136,7 +136,9 @@ Changed declarations require preparation of a new system. The specialized
 read-only `basis_map()`, `canonical_system()`, and `transport()` accessors so its
 boundary identity cannot be detached from those inputs. Its verified boundary
 identity also includes the extracted map contents, independently of upstream
-file provenance.
+file provenance. The physical root germ and the chamber of a point, the pinned
+fingerprints, the registered roots and target validation are public as well;
+see [the Higgs+jet physical helpers](gg-hg-physical-helpers.md).
 
 ## Long acceptance runs
 

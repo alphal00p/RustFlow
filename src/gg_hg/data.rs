@@ -42,9 +42,13 @@ pub fn is_loaded(name: &str) -> bool {
     LOADED.read().unwrap().contains_key(name)
 }
 
-/// Rust callers may supply authenticated documents directly or explicitly name
-/// a local data directory. Python/browser callers use the asynchronous loader.
-pub(crate) fn get(name: &str) -> Result<Arc<str>> {
+/// The authenticated text of the data file `name`, one of [`FILES`].
+///
+/// Rust callers may supply authenticated documents directly with [`install`]
+/// or explicitly name a local data directory in the environment variable
+/// `RUSTFLOW_HIGGS_JET_DATA_DIR`, whose files are authenticated on first use.
+/// Python/browser callers use the asynchronous loader.
+pub fn get(name: &str) -> Result<Arc<str>> {
     digest(name)?;
     if let Some(text) = LOADED.read().unwrap().get(name) {
         return Ok(text.clone());
