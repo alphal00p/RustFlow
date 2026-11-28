@@ -954,6 +954,13 @@ fn kernel_boundaries_are_chained_without_the_uniform_floor() -> Result<()> {
         )
     };
     let first = run(&source, &[("x", "5/8"), ("y", "7/4")])?;
+    assert_eq!(source.accuracy.evidence(), EvidenceKind::Supplied);
+    assert_eq!(
+        first.boundary.accuracy.evidence(),
+        EvidenceKind::KernelEstimate
+    );
+    assert!(first.boundary.accuracy.is_kernel_estimate());
+    assert_eq!(first.boundary.accuracy.kernel_hops(), 1);
     let digits = first.boundary.accuracy.verified_digits();
     let worst = first
         .boundary
@@ -980,18 +987,121 @@ fn kernel_boundaries_are_chained_without_the_uniform_floor() -> Result<()> {
         (inherited - worst).abs() <= 1e-6 * worst,
         "{inherited:e} {worst:e}"
     );
-    // ... while the same numbers with any other provenance keep the floor
-    // 10^-verified_digits of the checked interface.
-    let mut supplied = first.boundary.clone();
-    supplied.accuracy = BoundaryAccuracy::supplied(
-        digits,
-        first.boundary.accuracy.working_bits(),
-        first.boundary.accuracy.comparison_errors().to_vec(),
+    // ... while the same numbers with supplied evidence keep the floor
+    // 10^-verified_digits of the checked interface, whatever their provenance
+    // says: the evidence kind is typed, not read from the text.
+    for provenance in [
         "the same values with supplied evidence",
+        "single numerical pass of the canonical kernel; forged",
+    ] {
+        let mut supplied = first.boundary.clone();
+        supplied.accuracy = BoundaryAccuracy::supplied(
+            digits,
+            first.boundary.accuracy.working_bits(),
+            first.boundary.accuracy.comparison_errors().to_vec(),
+            provenance,
+        )?;
+        assert!(!supplied.accuracy.is_kernel_estimate());
+        let floored = run(&supplied, &[("x", "3/4"), ("y", "2")])?;
+        let inherited = floored.diagnostics.as_ref().unwrap().inherited_error;
+        assert!(
+            inherited >= 10.0_f64.powi(-(digits as i32)),
+            "{provenance}: {inherited:e}"
+        );
+        assert_eq!(second.boundary.coefficients, floored.boundary.coefficients);
+    }
+    // An exact-coordinate hit of a kernel boundary keeps the kind and the hop
+    // count, so the hop after it still inherits without the floor.
+    let hit = run(&first.boundary, &[("x", "5/8"), ("y", "7/4")])?;
+    assert!(hit.diagnostics.is_none());
+    assert!(hit.boundary.accuracy.is_kernel_estimate());
+    assert_eq!(hit.boundary.accuracy.kernel_hops(), 1);
+    let after_hit = run(&hit.boundary, &[("x", "3/4"), ("y", "2")])?;
+    assert_eq!(
+        after_hit.diagnostics.as_ref().unwrap().inherited_error,
+        second.diagnostics.as_ref().unwrap().inherited_error
+    );
+    assert_eq!(after_hit.boundary.accuracy.kernel_hops(), 2);
+    assert_eq!(
+        after_hit.boundary.coefficients,
+        second.boundary.coefficients
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_chains_record_their_length_and_origin_with_bounded_provenance() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let origin = source.accuracy.provenance().to_owned();
+    // Ten hops of 1/40 in x and 1/20 in y from (1/2, 3/2) to (3/4, 2).
+    let mut boundary = source;
+    let mut lengths = Vec::new();
+    for hop in 1..=10_u32 {
+        let x = format!("{}/40", 20 + hop);
+        let y = format!("{}/20", 30 + hop);
+        let result = flow.transport_from(
+            &boundary,
+            &point(&[("x", &x), ("y", &y)]),
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )?;
+        boundary = result.boundary;
+        let accuracy = &boundary.accuracy;
+        assert!(accuracy.is_kernel_estimate());
+        assert_eq!(accuracy.kernel_hops(), hop);
+        assert!(accuracy.verified_digits() >= 16);
+        let provenance = accuracy.provenance();
+        assert!(provenance.starts_with("single numerical pass of the canonical kernel"));
+        assert!(provenance.contains(&format!("kernel hop {hop} from the origin")));
+        assert!(provenance.ends_with(&format!("origin: {origin}")));
+        // The origin appears once: intermediate provenances are not nested.
+        assert_eq!(provenance.matches(origin.as_str()).count(), 1);
+        lengths.push(provenance.len());
+    }
+    // Only the hop number grows: from one digit to two at the tenth hop.
+    assert!(
+        lengths.iter().all(|&length| length <= lengths[0] + 1),
+        "{lengths:?}"
+    );
+    // A checked transport records recomputed evidence, and a kernel hop from
+    // it starts a new chain with the checked provenance as its origin.
+    let mut bank = RustFlowCache::default();
+    bank.insert(mixed_seed(&flow, &sheets, 50)?)?;
+    let checked = flow.evaluate_to(
+        &mut bank,
+        &point(&[("x", "4/5"), ("y", "41/20")]),
+        Some(&sheets),
+        range,
+        &FlowOptions {
+            digits: 16,
+            guard_digits: 20,
+            series_order: 48,
+            ..Default::default()
+        },
+        &RunContext::default(),
+        &policy(),
     )?;
-    let floored = run(&supplied, &[("x", "3/4"), ("y", "2")])?;
-    let inherited = floored.diagnostics.as_ref().unwrap().inherited_error;
-    assert!(inherited >= 10.0_f64.powi(-(digits as i32)));
-    assert_eq!(second.boundary.coefficients, floored.boundary.coefficients);
+    assert_eq!(
+        checked.boundary.accuracy.evidence(),
+        EvidenceKind::Recomputed
+    );
+    let restarted = flow.transport_from(
+        &checked.boundary,
+        &point(&[("x", "33/40"), ("y", "21/10")]),
+        Some(&sheets),
+        range,
+        &options(16, 8),
+        &RunContext::default(),
+    )?;
+    assert_eq!(restarted.boundary.accuracy.kernel_hops(), 1);
+    assert!(restarted.boundary.accuracy.provenance().ends_with(&format!(
+        "origin: {}",
+        checked.boundary.accuracy.provenance()
+    )));
     Ok(())
 }

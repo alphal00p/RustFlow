@@ -59,7 +59,8 @@ const MAX_LOCAL_DIGITS: u32 = 280;
 /// exceeded the requested one, before the arithmetic is escalated.
 const MAX_BUDGET_RELAXATIONS: usize = 3;
 /// Beginning of the provenance of every boundary the kernel returns through
-/// [`crate::RustFlow::transport_from`].
+/// [`crate::RustFlow::transport_from`]. Text for people only: the evidence
+/// kind is the typed [`crate::transport_cache::EvidenceKind`].
 pub(crate) const KERNEL_PROVENANCE: &str = "single numerical pass of the canonical kernel";
 
 // ---------------------------------------------------------------------------
@@ -1734,7 +1735,10 @@ impl CanonicalKernel {
 // ---------------------------------------------------------------------------
 
 /// One transport request of the numerical kernel.
+///
+/// Build it with [`KernelRequest::new`]; more fields may be added.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct KernelRequest<'a> {
     /// Exact real rational coordinates of the boundary point.
     pub source: &'a BTreeMap<Symbol, Atom>,
@@ -1756,6 +1760,36 @@ pub struct KernelRequest<'a> {
     /// the claimed digits, not the per-coefficient errors, as the measure of
     /// the boundary.
     pub errors_are_complete: bool,
+}
+
+impl<'a> KernelRequest<'a> {
+    /// A request whose `errors` receive the uniform floor of the checked
+    /// interface (`errors_are_complete` is `false`).
+    pub fn new(
+        source: &'a BTreeMap<Symbol, Atom>,
+        destination: &'a BTreeMap<Symbol, Atom>,
+        germ: Option<&'a RootGerm>,
+        coefficients: &'a [Vec<C>],
+        errors: &'a [Vec<Float>],
+        verified_digits: u32,
+    ) -> Self {
+        Self {
+            source,
+            destination,
+            germ,
+            coefficients,
+            errors,
+            verified_digits,
+            errors_are_complete: false,
+        }
+    }
+
+    /// Declare whether `errors` bound every coefficient's error on their own,
+    /// as the estimates of a previous kernel transport do.
+    pub fn with_complete_errors(mut self, complete: bool) -> Self {
+        self.errors_are_complete = complete;
+        self
+    }
 }
 
 /// What one kernel transport did and how its error estimate is composed.

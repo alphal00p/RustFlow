@@ -20,8 +20,8 @@ use std::sync::{
 use symbolica::coefficient::Coefficient;
 use symbolica::prelude::*;
 
-const VERSION: u32 = 8;
-const MAGIC: &[u8] = b"AMFLOW-BOUNDARIES\0\x08";
+const VERSION: u32 = 9;
+const MAGIC: &[u8] = b"AMFLOW-BOUNDARIES\0\x09";
 const FILE: &str = "physical-boundaries.bin";
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
@@ -1046,6 +1046,46 @@ impl BoundaryIdentity {
     }
 }
 
+/// How the evidence of a [`BoundaryAccuracy`] was obtained.
+///
+/// Only [`EvidenceKind::KernelEstimate`] changes how a boundary is used: its
+/// per-coefficient errors are complete on their own, so a further kernel
+/// transport inherits them without the uniform `10^-verified_digits` floor.
+/// The kind is a typed field, set by the constructors; it is never inferred
+/// from the free-text provenance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EvidenceKind {
+    /// Comparison of independent precision/order profiles of a checked
+    /// transport, or a checked singular endpoint.
+    Recomputed,
+    /// Accuracy recorded by the caller, for example an analytic value or an
+    /// upstream reference. Also the kind of evidence deserialized without one.
+    #[default]
+    Supplied,
+    /// The single-pass estimate of
+    /// [`RustFlow::transport_from`](crate::RustFlow::transport_from): the
+    /// differential defect, Taylor tail and rounding of one integration,
+    /// propagated together with the inherited errors per coefficient.
+    KernelEstimate,
+}
+
+/// Stored form of [`EvidenceKind`]. A kernel estimate also records how many
+/// kernel transports separate it from the last evidence of another kind and
+/// that evidence's provenance, so that chains keep a bounded provenance.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode,
+)]
+enum Evidence {
+    Recomputed,
+    #[default]
+    Supplied,
+    KernelEstimate {
+        hops: u32,
+        origin: String,
+    },
+}
+
 /// Caller-recorded accuracy evidence. Comparison errors are consistency estimates,
 /// not rigorous error bounds. The provenance must explain how accuracy was obtained.
 /// A verified digit count d uses the mixed coefficient scale
@@ -1057,6 +1097,10 @@ pub struct BoundaryAccuracy {
     input_verified_digits: u32,
     comparison_errors: Vec<Vec<Float>>,
     provenance: String,
+    /// Absent in evidence serialized before the field existed, which is then
+    /// read as supplied evidence and keeps the uniform floor.
+    #[serde(default)]
+    evidence: Evidence,
 }
 impl BoundaryAccuracy {
     pub(crate) fn endpoint(
@@ -1072,12 +1116,14 @@ impl BoundaryAccuracy {
             input_verified_digits: source.input_verified_digits,
             comparison_errors,
             provenance: format!("{provenance}; regular input: {}", source.provenance),
+            evidence: Evidence::Recomputed,
         };
         result.validate()?;
         Ok(result)
     }
-    /// Exact coefficient reindexing preserves both evidence caps and the
-    /// complete prior provenance. Only the matching error array is replaced.
+    /// Exact coefficient reindexing preserves both evidence caps, the evidence
+    /// kind and the complete prior provenance. Only the matching error array
+    /// is replaced.
     pub(crate) fn reindexed(
         &self,
         comparison_errors: Vec<Vec<Float>>,
@@ -1104,6 +1150,7 @@ impl BoundaryAccuracy {
             input_verified_digits: verified_digits,
             comparison_errors,
             provenance: provenance.into(),
+            evidence: Evidence::Supplied,
         };
         result.validate()?;
         Ok(result)
@@ -1112,19 +1159,24 @@ impl BoundaryAccuracy {
     /// differential defect, truncation and rounding instead of an independent
     /// profile. The advertised accuracy never exceeds the boundary it started
     /// from, and the provenance must state how the estimate was obtained.
-    pub(crate) fn estimated(
+    /// `hops` counts the kernel transports since the last evidence of another
+    /// kind, whose provenance is `origin`.
+    pub(crate) fn kernel_estimate(
         verified_digits: u32,
         working_bits: u32,
         input_verified_digits: u32,
         comparison_errors: Vec<Vec<Float>>,
-        provenance: &str,
+        provenance: String,
+        hops: u32,
+        origin: String,
     ) -> Result<Self> {
         let result = Self {
             verified_digits: verified_digits.min(input_verified_digits),
             working_bits,
             input_verified_digits,
             comparison_errors,
-            provenance: provenance.into(),
+            provenance,
+            evidence: Evidence::KernelEstimate { hops, origin },
         };
         result.validate()?;
         Ok(result)
@@ -1145,12 +1197,43 @@ impl BoundaryAccuracy {
             input_verified_digits,
             comparison_errors: solution.comparison_errors.clone(),
             provenance: provenance.into(),
+            evidence: Evidence::Recomputed,
         };
         result.validate()?;
         Ok(result)
     }
     pub fn verified_digits(&self) -> u32 {
         self.verified_digits
+    }
+    /// How this evidence was obtained.
+    pub fn evidence(&self) -> EvidenceKind {
+        match self.evidence {
+            Evidence::Recomputed => EvidenceKind::Recomputed,
+            Evidence::Supplied => EvidenceKind::Supplied,
+            Evidence::KernelEstimate { .. } => EvidenceKind::KernelEstimate,
+        }
+    }
+    /// Whether this is the single-pass estimate of the canonical kernel, whose
+    /// per-coefficient errors are complete on their own.
+    pub fn is_kernel_estimate(&self) -> bool {
+        matches!(self.evidence, Evidence::KernelEstimate { .. })
+    }
+    /// Kernel transports since the last evidence of another kind; zero unless
+    /// [`Self::is_kernel_estimate`].
+    pub fn kernel_hops(&self) -> u32 {
+        match self.evidence {
+            Evidence::KernelEstimate { hops, .. } => hops,
+            _ => 0,
+        }
+    }
+    /// The hop count and origin that a kernel transport from this evidence
+    /// records: one more hop from the same origin after a kernel estimate,
+    /// otherwise the first hop from this evidence's provenance.
+    pub(crate) fn next_kernel_hop(&self) -> (u32, String) {
+        match &self.evidence {
+            Evidence::KernelEstimate { hops, origin } => (hops.saturating_add(1), origin.clone()),
+            _ => (1, self.provenance.clone()),
+        }
     }
     pub fn working_bits(&self) -> u32 {
         self.working_bits
@@ -1167,10 +1250,15 @@ impl BoundaryAccuracy {
         &self.comparison_errors
     }
     fn validate(&self) -> Result<()> {
+        let chain_is_valid = match &self.evidence {
+            Evidence::KernelEstimate { hops, origin } => *hops > 0 && !origin.trim().is_empty(),
+            _ => true,
+        };
         if self.verified_digits == 0
             || self.verified_digits > self.input_verified_digits
             || Precision::decimal(self.verified_digits)?.bits > self.working_bits
             || self.provenance.trim().is_empty()
+            || !chain_is_valid
             || self
                 .comparison_errors
                 .iter()

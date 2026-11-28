@@ -784,21 +784,19 @@ impl RustFlow<CanonicalAlgebraicSystem> {
             });
         }
         let kernel = self.system.kernel()?;
+        let start = source.point.restart_coordinates()?;
         let solution = kernel.transport(
-            &crate::algebraic::KernelRequest {
-                source: &source.point.restart_coordinates()?,
+            &crate::algebraic::KernelRequest::new(
+                &start,
                 destination,
-                germ: source.point.root_germ(),
-                coefficients: &source.coefficients[..count],
-                errors: &source.accuracy.comparison_errors()[..count],
-                verified_digits: source.accuracy.verified_digits(),
-                // The kernel's own per-coefficient estimates need no uniform
-                // floor; every other evidence keeps it.
-                errors_are_complete: source
-                    .accuracy
-                    .provenance()
-                    .starts_with(crate::algebraic::KERNEL_PROVENANCE),
-            },
+                source.point.root_germ(),
+                &source.coefficients[..count],
+                &source.accuracy.comparison_errors()[..count],
+                source.accuracy.verified_digits(),
+            )
+            // The kernel's own per-coefficient estimates need no uniform
+            // floor; every other kind of evidence keeps it.
+            .with_complete_errors(source.accuracy.is_kernel_estimate()),
             options,
             context,
         )?;
@@ -806,22 +804,27 @@ impl RustFlow<CanonicalAlgebraicSystem> {
             return Err(Error::InvalidInput("straight continuation reaches a different root germ than requested; the route is not admitted to that destination sheet".into()));
         }
         let _stage = stage(Stage::CacheAdmission);
+        // A chain of kernel transports records its length and the provenance
+        // of the evidence it started from, not every intermediate provenance.
+        let (hops, origin) = source.accuracy.next_kernel_hop();
+        let provenance = format!(
+            "{} (kernel hop {hops} from the origin); error estimated from differential defect, Taylor tail and rounding, including propagated cached input uncertainty; origin: {origin}",
+            crate::algebraic::KERNEL_PROVENANCE,
+        );
         let boundary = CachedBoundary {
             identity: self.identity.clone(),
             point: target,
             kind: PointKind::Physical,
             range,
             coefficients: solution.coefficients,
-            accuracy: BoundaryAccuracy::estimated(
+            accuracy: BoundaryAccuracy::kernel_estimate(
                 solution.verified_digits,
                 solution.working_bits,
                 source.accuracy.verified_digits(),
                 solution.errors,
-                &format!(
-                    "{}; error estimated from differential defect, Taylor tail and rounding, including propagated cached input uncertainty; source: {}",
-                    crate::algebraic::KERNEL_PROVENANCE,
-                    source.accuracy.provenance(),
-                ),
+                provenance,
+                hops,
+                origin,
             )?,
         };
         if self.identity.conditions_are_system_domain() {
