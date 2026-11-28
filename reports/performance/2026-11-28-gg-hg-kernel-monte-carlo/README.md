@@ -60,7 +60,9 @@ nearest-neighbour phase-space point fell from 0.74 s to 0.20 s (median 0.17 s)
 and that of a near-collinear or soft point from 47 s to 2.0 s. At 16/4 nothing
 left double-double in any round, and the final kernel costs 2 to 6 percent more
 per transport than round 1 (exact root-free letters). From a kernel boundary at
-`10^-4` of a collinear surface, nonplanar destinations at `10^-12` and `10^-14`
-took 21 to 26 s in MPFR without the exact norms and take 0.9 to 1.1 s in double-double
-arithmetic with the final kernel. No result differed from its destination
+`10^-4` of a collinear surface, the nonplanar destinations `u` at `10^-12` and
+`t`, `u` at `10^-14` took 21 to 26 s in MPFR without the exact norms, and `t` at
+`10^-12` and `u` at `10^-10` needed a relaxed budget; with the final kernel
+every one of them takes 0.6 to 1.1 s in double-double arithmetic with the full
+budget. No result differed from its destination
 record by more than its advertised accuracy plus ten times the record's error.

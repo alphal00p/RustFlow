@@ -1720,8 +1720,8 @@ fn complex_zeros_next_to_the_segment_do_not_obstruct_it() -> Result<()> {
     // Review finding 3: the irreducible cubic
     // 10^61 ((2x - 1)^2 + 4 10^-60)(x + 5) + 1 has its complex zeros at
     // 1/2 +- 1.002e-30 i. No real zero lies on the segment from 0 to 1, which
-    // Sturm's theorem decides exactly; an imaginary-part tolerance of 10^-28
-    // refused the path.
+    // Sturm's theorem decides exactly; the former numerical test, an imaginary
+    // part below 10^-(digits + 8) = 10^-24, refused the path.
     let letter = "4*10^61 x^3 + 16*10^61 x^2 + (40 - 19*10^61) x + 5*10^61 + 201";
     let flow = plain_flow(&[letter], &[vec![vec!["1"]]], &[])?;
     let p = Precision::decimal(80)?;

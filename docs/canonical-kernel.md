@@ -36,7 +36,10 @@ admission and the accuracy fallback of `evaluate_to`.
 That selection is not cheap next to the kernel: on a bank of 40 Higgs+jet
 boundaries it added a median of 6.3 ms (planar) and 45 ms (nonplanar) per call
 to transports of 5 ms and 8 ms, almost all of it the linear MPFR scan and the
-exact path admission ([benchmark](gg-hg-transport-benchmark.md#source-selection-of-evaluate_single_pass)).
+exact path admission (measured in the second review round; the selection code
+is unchanged since, see the
+[benchmark](gg-hg-transport-benchmark.md#source-selection-of-evaluate_single_pass)).
+Sources whose coordinates are not real are skipped, not attempted.
 In a Monte Carlo inner loop, select the source with an index of your own (for
 example a binary64 nearest-neighbour search within the destination's chamber)
 and call `transport_from`.
@@ -70,11 +73,14 @@ destinations down to `|t|/mV^2 = 1.8e-6` of a collinear surface, every
 transport stayed in double-double arithmetic with the full `10^-20` budget,
 verified at least 16 digits and agreed with the destination record within its
 advertised accuracy. So did approaches from 68 to 176 units away down to
-relative distance `10^-8` of a collinear or soft surface, and from a kernel
-boundary at `10^-4` down to `10^-14` of a collinear surface. This is the tested
-range of that statement; nearer destinations were not measured. Destinations in
-the soft region that a far source cannot support fail with `Error::Accuracy` in
-double-double time. Guard 8 gives about 15 percent slower transports and
+relative distance `10^-8` of a collinear surface (both families) and of the
+soft point (planar family), down to `10^-6` of the soft point for the nonplanar
+family, and from a kernel boundary at `10^-4` down to `10^-14` of a collinear
+surface. This is the tested range of that statement; nearer destinations were
+not measured. The nonplanar soft destination at `10^-8`, 176 units from its
+source, fails with `Error::Accuracy` in double-double time: the inherited error
+of the 24-digit source no longer supports 16 digits there, and in general
+destinations in the soft region that a far source cannot support fail that way. Guard 8 gives about 15 percent slower transports and
 smaller estimates (see
 [the benchmark](gg-hg-transport-benchmark.md#monte-carlo-scenarios)). More
 guard digits buy margin for long paths, not accuracy: the requested `digits`
@@ -93,14 +99,24 @@ are checked either way.
 
 Per transport, exactly computed are the two end points, every chart center
 (a rational value of the segment parameter with a short binary expansion), the
-restriction of each singular polynomial to the segment, and for restrictions of
-degree one and two the decision whether a zero lies on the closed segment. Zeros
-of restrictions of higher degree come from the checked MPFR root finder that
-compiled systems use. A zero on the segment, a singular end point or a segment
-inside a singular surface is rejected. Because both ends are tested exactly
-against every singular polynomial, the exact domain test of the destination is
-not repeated when the identity carries no caller-supplied conditions; with such
-conditions the full `CachedBoundary::validate` runs as usual.
+restriction of each singular polynomial to the segment, and the decision
+whether a zero lies on the closed segment. The ends are tested by evaluation.
+The interior is decided in closed form for real restrictions of degree one and
+two (the rational zero; the discriminant, the end values and the vertex), and
+otherwise by Descartes' rule of signs on `(0, 1)` after one exact Taylor shift,
+with Sturm's theorem on the square-free common divisor of the real and
+imaginary parts when that rule leaves two or more candidates. A zero on the
+segment, a singular end point or a segment inside a singular surface is
+rejected. The zeros themselves only choose the steps: linear ones are exact,
+quadratic ones come from a multiprecision formula without cancellation, and
+higher degrees from the checked MPFR root finder that compiled systems use,
+applied to the exact square-free part when the restriction has repeated zeros
+that the root finder refuses (a line tangent to a singular surface). Because
+both ends are tested exactly against every singular polynomial, the exact
+domain test of the destination is not repeated when the identity carries no
+caller-supplied conditions. Caller-supplied conditions are unknown to the
+kernel: `transport_from` tests them along the whole straight path, and the full
+`CachedBoundary::validate` runs on the result.
 
 Also exact, once per transport, is the restriction to the segment of every
 polynomial without root generators: each radicand, and the numerator and
@@ -149,8 +165,9 @@ estimate, so a relaxation can only cost speed, never the accuracy contract.
 
 A relaxed run that misses the requested digits is not escalated when the
 inherited boundary error alone, propagated along the path, already misses
-them: no working precision changes that share, so its `Error::Accuracy` is
-returned at once and says so. That share is the smaller of the weighted and the
+them: a multiprecision run propagates the same inherited error and differs only
+through its partition into charts, so its `Error::Accuracy` is returned at once
+and says so. That share is the smaller of the weighted and the
 componentwise bound of the inherited error alone (the componentwise
 propagation is linear, so its share is the difference of the bounds with and
 without the inherited error). For the nonplanar W record of the second
@@ -166,7 +183,10 @@ raised up to `max_precision_attempts` times on further rounding failures.
 ## Steps and orders
 
 Let `R` be the distance from the chart center to the nearest singular point in
-the segment parameter. A step covers at most `R / 4`. Its Taylor order is the
+the segment parameter. It is computed in binary64 from the zeros, and where it
+falls below `2^-30` (relative), as for a zero within rounding of an end of the
+segment or next to the real line, again from the exact center and the zeros
+kept at 256 bits. A step covers at most `R / 4`. Its Taylor order is the
 smallest that reaches the local budget for the ratio `step / R`, at least 8 and
 at most `series_order`; a small `series_order` shortens the step instead. A
 rejected step is halved inside the same chart, up to eight times.
@@ -191,9 +211,16 @@ For each step the kernel forms, per coefficient:
    points, independently of the chart's series. For a polynomial whose stored
    coefficients satisfy the recurrence this overestimates the integrated defect
    by about the Taylor order.
-2. **Tail.** A geometric bound on the neglected terms, `2 max_k(|c_k| R^k)
-   (step / R)^(K+1) / (1 - step / R)` over the last six coefficients, using
-   that the solution is regular inside the disk of radius `R`.
+2. **Tail.** A geometric estimate of the neglected terms: the largest of the
+   last six terms `|c_k| step^k`, carried to the truncation order `K` with the
+   ratio `step / R`, continued as a geometric series in `step / R` and doubled.
+   The solution is analytic inside the disk of radius `R`, so its coefficients
+   fall like `R^-k` up to slowly varying factors. The estimate assumes that
+   the singularities on the circle `|z| = R` are poles, logarithms or algebraic
+   branch points, as they are for a canonical d-log system, and that order `K`
+   is high enough for that asymptotic behaviour; the factor two covers the
+   slowly varying factors, not arbitrary growth. Taking six terms keeps the
+   estimate for even or odd series, whose every other term vanishes.
 3. **Rounding.** The rounding unit times the magnitude of the terms of the
    defect evaluation and of the polynomial evaluation, plus the cancellation of
    each letter value at the chart center propagated through the connection.
@@ -207,13 +234,21 @@ destination in two ways, and the smaller result is reported for each
 coefficient.
 
 - **Weighted.** The bound the checked interface uses for inherited errors: with
-  weights `w_i = max(1, |boundary_i|)` and `I` the integral along the path of
-  the weighted row-sum norm of `A`, every error grows by at most
-  `sum_{n < orders} I^n / n!`, so a coefficient's error is at most
-  `w_i * growth * (inherited + sum of local estimates)` plus the rounding of
-  the last evaluation, with
-  `inherited = max_i(boundary_error_i / w_i) + floor` and
-  `floor = 10^-verified_digits`, as in the checked interface.
+  weights `w_i = max(1, |boundary_i|)` and `I` an upper bound of the integral
+  along the path of the weighted operator norm
+  `||A||_W = max_{e,i} sum_j |A_ij| w_{e-1,j} / w_{e,i}`, every propagator
+  between two points of the path has `||U||_W <= sum_{n < orders} I^n / n!`,
+  because products of `orders` connection factors vanish. A coefficient's error
+  is therefore at most `w_i * growth * (inherited + sum of local estimates)`,
+  with `inherited = max_i(boundary_error_i / w_i) + floor` and
+  `floor = 10^-verified_digits`, as in the checked interface; the evaluation
+  rounding of the last chart is part of its local estimate and is added once
+  more, which is conservative. `I` must bound the integral of the maximum over
+  rows, not the maximum over rows of their integrals: rows that peak in
+  different parts of a step make the first larger. Each chart therefore bounds
+  every connection entry by its supremum `sum_l |a_l| b^l` (plus tail) at the
+  right end `b` of each quarter of the step, and adds the quarter's length
+  times the largest weighted row sum of those suprema.
 - **Componentwise.** An error of epsilon order `e` obeys
   `err_e' = A err_{e-1} + D_e`. With the lower order bounded at the end of a
   step, where its bound is largest,
@@ -243,14 +278,18 @@ storing the `BoundaryAccuracy` itself, which implements serde's traits;
 rebuilding it with `BoundaryAccuracy::supplied` gives supplied evidence, which
 is always safe.
 
-Both use the moduli of the connection series of each chart, with a geometric
-remainder, as the integral of `|A|`. The weighted bound multiplies the worst
-row of every epsilon order by the worst growth; on long paths it exceeds the
-componentwise bound by many orders of magnitude. On the sixteen Higgs+jet
-transports between the W and Z boundary records the weighted bound alone
-supports 12 to 16 digits from 24-digit boundaries and the componentwise bound
-19 to 20, while the results agree with the independent records to about
-`10^-26`.
+The componentwise bound uses `sum_l |a_l| step^(l+1) / (l + 1)` plus tail as
+the integral of `|A_ij|` over a step, and the bound of the lower epsilon order
+at the end of the step, which dominates its bound inside the step because every
+term added along the step is nonnegative; it is valid for the same local
+estimates as the weighted one. The weighted bound multiplies the worst row of
+every epsilon order by the worst growth; on long paths it exceeds the
+componentwise bound by many orders of magnitude. When the weighted bound was
+corrected (see above), its growth factor rose by 11 percent in the median and
+24 percent at most on 2,428 transports between neighbouring Higgs+jet grid
+records, and the largest reported error of every one of them stayed the same:
+it came from the componentwise bound
+([benchmark](gg-hg-transport-benchmark.md#review-fixes-of-the-third-round)).
 
 `KernelTransport::transport_errors` is the same estimate without the inherited
 boundary error. The advertised verified digits keep two digits beyond the
@@ -277,8 +316,12 @@ the accuracy cap on to whatever is transported from them.
 - Straight real segments between exact real rational points. Prescribed
   contours, complex segments and singular end points are not supported; a
   prescribed identity is refused.
-- The root germ cannot change on such a segment. A request for a different
-  destination germ is refused.
+- Root germs are continued along the segment, and a request for another
+  destination germ than the continuation reaches is refused. With real
+  radicands the germ cannot change on a segment free of branch points; a
+  complex (Gaussian rational) radicand can cross the negative real axis, where
+  the principal root jumps, and the continued germ then differs from the
+  start's.
 - One source per call. Destinations in different directions do not share a
   chart, because the expansion is in the segment parameter.
 - No trajectory checkpoints are returned; only the destination.
@@ -326,17 +369,39 @@ reported error:
 - rejection of singular segments and destinations, wrong germs, foreign
   boundaries and cancelled calls;
 - bitwise equal results from concurrent and sequential calls on one flow;
-- source selection in a shared bank with accuracy fallback.
+- source selection in a shared bank with accuracy fallback;
+- review fixes, each failing on the kernel before them: two rows of
+  `dlog(1 - x)` and `dlog(1 - x^2)` that peak at opposite ends of `[0, 1/4]`,
+  whose error grows by 76.1 at the second epsilon order (a Dyson bound from the
+  larger row integral gave 61.8; now the reported errors cover the propagated
+  perturbation of a shifted boundary, through `CanonicalKernel::transport` and
+  `KernelRequest::new`); a destination `2^-60` before the zero of its letter
+  (before: `chart center reached a singular point`); a boundary with a short
+  coefficient vector (before: a panic) or NaN entries, and NaN or negative
+  errors given to the kernel; an identity condition crossed inside the segment
+  (before: transported); a complex source in a bank (before: the whole call
+  failed);
+- a segment tangent to the cubic surface `y = x^3` and a cubic whose complex
+  zeros lie `10^-30` from the segment, transported in more than 200 charts;
+- version 9 persistence of the evidence kind, hop count and origin through
+  `RustFlowCache::save` and `load`, and JSON without the evidence field read as
+  supplied evidence with the floor.
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent
 boundary record. Its ignored test covers all sixteen records, their sixteen
 partner paths, the checked interface on each record, a long nonplanar path
 whose rounding exceeds a `10^-27` budget and is repeated in double-double
-arithmetic with a relaxed budget, and the same path in MPFR arithmetic. Unit
-tests in `src/algebraic/kernel.rs` cover the series arithmetic, the
-double-double accumulation against MPFR, the exact segment tests, the exact
-Taylor shift of root-free polynomials, and the exact norms and shape detection
-of letter parts `P + Q m`.
+arithmetic with a relaxed budget (asserted), and the same path in MPFR
+arithmetic. Unit tests in `src/algebraic/kernel/tests.rs` cover the series
+arithmetic, the double-double accumulation against MPFR, double-double division
+and square roots at magnitudes `1e±200` and `1e±250`, the exact segment tests
+(tangent lines, near-real complex zeros, zeros within rounding of an end,
+quadratics whose discriminant exceeds binary64), the bound of the weighted
+norm against the integral of the row maximum, tails of even series, the
+letter rounding at a stationary point, the multiprecision acceptance test of
+the widened estimates, the exact Taylor shift of root-free polynomials, and
+the exact norms and shape detection of letter parts `P + Q m`, including the
+counts 48 of 48 (nonplanar) and 8 of 11 (planar) for the Higgs+jet kernels.
 
 Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).

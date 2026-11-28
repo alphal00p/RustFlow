@@ -5,9 +5,11 @@
 ### Added
 - Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
   transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR;
-  exact chart centers and singular-point tests; error estimate from the differential defect, the Taylor tail and rounding, with
-  weighted and componentwise propagation of local and inherited errors; shared-reference calls for concurrent use. The checked
-  `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
+  exact chart centers and exact decisions whether a singular polynomial vanishes on the segment (closed forms up to degree two,
+  Descartes' rule and Sturm's theorem beyond); error estimate from the differential defect, the Taylor tail and rounding, with
+  a weighted Dyson bound (from suprema of the connection on quarters of every chart) and a componentwise propagation of local
+  and inherited errors; shared-reference calls for concurrent use. The checked `evaluate_to` is unchanged. See
+  `docs/canonical-kernel.md`.
 - Canonical kernel robustness: root-free radicands and letter parts are restricted exactly to the segment and Taylor-shifted
   exactly to each chart center before rounding (no cancellation of `b - s - t` near collinear or soft points); letter parts
   `P + Q m` whose terms cancel are evaluated from exact restrictions of `P`, `Q` and the norm `P^2 - Q^2 m^2`; each chart is
@@ -31,7 +33,8 @@
   Monte Carlo scenarios: near-singular destinations (`--distances collinear1:K,collinear2:K,soft:K`), random binary64
   destinations transported from their nearest bank entry (`--bank`, `--bank-check`), and `evaluate_single_pass` on a bank
   (`--modes single-pass`); measurements on neighbouring old-grid records in
-  `reports/performance/2026-11-28-gg-hg-kernel-monte-carlo`.
+  `reports/performance/2026-11-28-gg-hg-kernel-monte-carlo` and, after the review fixes, in
+  `reports/performance/2026-11-28-gg-hg-kernel-review`.
 - Dispersive mode (`src/dispersive`, `examples/dispersive.rs`): values at fixed `D` from the discontinuity of one line's
   auxiliary-mass equation (exact e-block from a RustRed DE; mod-p structure and MPFR Frobenius families at zero and infinity; soft
   boundary from lower-loop samples with a full-rank and consistency gate; optional native four-loop prism-lane stage; matching at `S`

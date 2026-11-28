@@ -283,8 +283,8 @@ fn quadratic_zeros(p: Precision, a: &[Gaussian]) -> Result<Vec<C>> {
     }
     let q = p.div(&p.add(&c[1], &root), &p.i(-2));
     if q == p.zero() {
-        // c1 = 0 and a zero discriminant: a double zero at 0, excluded by the
-        // square-free reduction and the nonzero end values.
+        // c1 = 0 and a zero discriminant: a double zero at 0, which the
+        // nonzero value at the start excludes.
         return Err(Error::Numerical(
             "degenerate quadratic singular polynomial".into(),
         ));

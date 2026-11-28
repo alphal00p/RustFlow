@@ -620,8 +620,9 @@ fn cubic_surfaces_are_decided_exactly_on_tangent_and_near_real_lines() {
         Err(Error::Unsupported(_))
     ));
     // An irreducible cubic with complex zeros 1/2 +- 1.002e-30 i: no real
-    // zero obstructs the segment, however close to it the zeros are. A
-    // numerical test with a tolerance of 10^-28 refused it.
+    // zero obstructs the segment, however close to it the zeros are. The
+    // former numerical test, an imaginary part below 10^-(digits + 8),
+    // refused it.
     let near = kernel_of("4*10^61 x^3 + 16*10^61 x^2 + (40 - 19*10^61) x + 5*10^61 + 201 + 0*y");
     assert_eq!(near.singular_degrees(), [3]);
     let admitted = line(&near, [(0, 1), (0, 1)], [(1, 1), (0, 1)]).unwrap();

@@ -297,7 +297,10 @@ W and Z grids. The destination record's own values are the reference: *largest
 difference* is the largest difference on the scale `max(1, |value|)`; no
 result differed by more than its advertised accuracy plus ten times the
 record's error. The 22 refused nonplanar pairs cross a singular surface
-(`Error::Unsupported`), before and after. One repetition per transport.
+(`Error::Unsupported`), before and after. One repetition per transport, so the
+per-group medians of a loaded host fluctuate by up to about 30 percent between
+sessions: the row *planar hard 16/4* (15.9 against 21.7 ms) gave 16.7 against
+16.4 ms in a later same-session rerun by the independent verification.
 
 | System | Destinations | Transports | Setting | Before: median / mean / max ms | Before: left double-double | After: median / mean / max ms | After: relaxed budget | After: largest difference | After: smallest verified digits |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -346,10 +349,16 @@ five repetitions, with identical charts in every case:
   the kernel with exact root-free letters only: at 16/4, median ratios 0.996
   to 1.007 in every group; at 16/8 the 41 nonplanar transports that needed a
   relaxed budget no longer do, the nonplanar near-collinear and soft median
-  ratios are 0.87 and 0.85 (single cases from 0.54 to 1.29, where a relaxed
-  rerun had been cheap), the planar and nearest-neighbour ones 0.99 to 1.00,
-  and the largest difference to the destination records falls from `1.1e-23`
-  to `1.7e-27`.
+  ratios are 0.87 and 0.85 (single cases from 0.54 to 1.29), the planar and
+  nearest-neighbour ones 0.99 to 1.00, and the largest difference to the
+  destination records falls from `1.1e-23` to `1.7e-27`. The exact norms are
+  also used where no relaxation would have been needed: the seven nonplanar
+  near-collinear and soft transports at 16/8 that had not relaxed became 4.5 to
+  12 percent slower (ratios 1.045 to 1.121), some relaxed ones became slower in
+  spite of losing their rerun (up to 1.29), and the median absolute times of
+  the two groups rose from 199 to 217 ms (near-collinear) and from 117 to
+  131 ms (soft) although their median ratios are below one. 16/4 is not
+  affected.
 
 **One phase-space point.** Fourteen transports drawn at random from these
 distributions (eight planar, six nonplanar; 20,000 draws), in seconds:
@@ -478,16 +487,109 @@ pick the source with an index of your own and call `transport_from`.
 
 Use 16 digits and 4 guard digits. Every successful transport above stayed in
 double-double arithmetic with the full `10^-20` budget at that setting:
-neighbouring grid records down to `|t|/mV^2 = 1.8e-6`, approaches from 68 to
-176 units away down to `10^-8` of a collinear or soft surface, and approaches
-from a boundary at `10^-4` down to `10^-14` of a collinear surface. That is the
-tested range; nearer destinations were not measured. Transports are about
+neighbouring grid records down to `|t|/mV^2 = 1.8e-6`; approaches from 68 to
+176 units away down to `10^-8` of a collinear surface (both families) and of
+the soft point (planar family), and down to `10^-6` of the soft point for the
+nonplanar family, whose destination at `10^-8` fails with `Error::Accuracy` in
+double-double time; and approaches from a boundary at `10^-4` down to `10^-14`
+of a collinear surface. That is the tested range; nearer destinations were not
+measured. Transports are about
 15 percent faster than with guard 8, and the requested 16 digits are checked
 against the final estimate either way. Guard 8 buys margin for long paths and
 smaller estimates (agreement with the grid records to `2e-27` instead of
 `3e-23`). Destinations in the soft region need a source in that region: from
 176 units, or from a boundary at `10^-4` of the soft point, the inherited
 error no longer supports 16 digits, and the call fails in double-double time.
+
+### Review fixes of the third round
+
+The third review round corrected the weighted Dyson bound, which used the
+largest row integral of the connection over a step where a bound of the
+integral of the row maximum is needed (the former underestimates the growth
+when rows peak in different parts of a step), took the Taylor and connection
+tails from the largest of the last six terms, made every segment decision
+exact, recomputed distances to zeros that binary64 cannot resolve, validated
+the inputs and took the letter rounding over the whole series
+([canonical kernel](canonical-kernel.md)). The scenarios above were measured
+again with the kernel before and after these fixes in one session at a load of
+280 to 450; raw records in `reports/performance/2026-11-28-gg-hg-kernel-review`.
+
+**Acceptance and estimates.** On the 1,236 neighbouring grid records at 16/4
+and 16/8 no transport changed its outcome (1,214 succeed and the same 22
+crossing pairs are refused, before and after), none left double-double
+arithmetic or relaxed its budget or changed its number of charts, and every
+result has the same largest reported error and verified digits: those errors
+come from the componentwise bound. The differences to the records moved
+within the rounding (largest `7.2e-23` at 16/4 and `3.9e-27` at 16/8, as
+before), and none exceeds the advertised accuracy plus ten times the record's
+error. The corrected weighted bound is
+larger: its integrated norm by 2.8 percent in the median (at most 5.9), its
+growth factor by 11 percent in the median (at most 24).
+On 224 transports from the sixteen records of `full-systems.json` to
+near-collinear and soft destinations (relative distance `10^-2` to `10^-8`)
+and to random binary64 destinations, each compared with a 16/20 transport
+(MPFR) from the same source, the same four nonplanar soft destinations at
+`10^-8` fail before and after at both settings and no other outcome changed;
+the same three transports relax their budget at 16/8, none at 16/4. Verified
+digits and the largest complete errors are unchanged, the transport-only
+estimates are up to 13 percent larger (the letter rounding is now taken over
+the whole series), and the difference to the 16/20 transport is at most 0.070
+(16/4) and 0.025 (16/8) of the sum of both transport-only estimates, as before,
+with no verified-digit claim violated. The weighted growth factor rose by 7.8
+percent in the median and 20 percent at most.
+
+**Cost.** Before and after alternated three times per kernel; per transport
+the fastest of the three repetitions, median / mean in ms:
+
+| System | Destinations | Setting | Before | After |
+| --- | --- | --- | ---: | ---: |
+| planar | nearest neighbour | 16/4 | 5.89 / 10.50 | 6.45 / 11.30 |
+| planar | nearest neighbour | 16/8 | 7.15 / 12.62 | 6.95 / 12.72 |
+| planar | hard | 16/4 | 18.2 / 27.1 | 22.5 / 30.1 |
+| planar | near-collinear | 16/4 | 98.8 / 110.9 | 81.6 / 99.9 |
+| planar | soft | 16/4 | 67.7 / 91.1 | 59.8 / 83.2 |
+| planar | all | 16/4 | 25.2 / 61.5 | 25.4 / 60.3 |
+| planar | all | 16/8 | 30.4 / 74.3 | 29.3 / 72.7 |
+| nonplanar | nearest neighbour | 16/4 | 9.77 / 17.20 | 10.25 / 18.48 |
+| nonplanar | nearest neighbour | 16/8 | 11.18 / 20.53 | 11.43 / 20.93 |
+| nonplanar | hard | 16/4 | 32.9 / 46.0 | 39.5 / 51.2 |
+| nonplanar | near-collinear | 16/4 | 137.1 / 178.0 | 149.5 / 172.3 |
+| nonplanar | soft | 16/4 | 119.1 / 152.8 | 113.5 / 145.0 |
+| nonplanar | all | 16/4 | 38.9 / 95.3 | 40.6 / 96.9 |
+| nonplanar | all | 16/8 | 50.7 / 123.7 | 50.0 / 119.7 |
+
+A fourteen-transport point from nearest neighbours costs 0.168 / 0.187 s
+before and 0.179 / 0.201 s after at 16/4 (median / mean), 0.199 / 0.224 s and
+0.203 / 0.227 s at 16/8; over all destinations 1.032 / 1.064 s and
+1.031 / 1.064 s at 16/4. At this load the stage times of the unchanged Taylor
+recurrence differed by up to 10 percent between the two kernels, which is the
+resolution of these numbers. The stage that grew systematically is the
+preparation of a transport (`Stage::Compilation`, which includes the exact
+segment decisions and the multiprecision zeros): by 0.05 to 0.26 ms (median)
+for nearest-neighbour and hard destinations, by up to 0.49 ms for the
+cross-boson pairs, whose paths also change `b` and so restrict more singular
+polynomials to higher degree.
+
+In the bank scenario (both kernels run at the same time), median / mean per
+transport went from 4.86 / 7.73 to 4.28 / 7.05 ms (planar, 16/4), 5.19 / 8.61
+to 4.89 / 8.33 ms (planar, 16/8), 8.86 / 15.52 to 9.20 / 15.35 ms (nonplanar,
+16/4) and 10.48 / 18.22 to 9.62 / 17.91 ms (nonplanar, 16/8), with no failure,
+relaxed budget or MPFR run and the same path checks (0.027 and `4.3e-5`
+planar, 0.031 and `3.0e-5` nonplanar) and smallest verified digits as before.
+
+**Close approaches and chains.** From the boundary at `10^-4`, every
+collinear destination of both families and every planar soft destination at
+`10^-8` ... `10^-14` again stays in double-double arithmetic with the full
+`10^-20` budget and verifies 16 digits (0.26 to 0.92 s planar, 0.43 to 1.20 s
+nonplanar); the difference to the 16/20 transport is at most 0.025 of the
+summed estimates; the nonplanar soft destinations fail with the same estimates
+as before. The four-hop chains are unchanged: advertised 16 digits at the end,
+the same complete estimates, differences to a direct 16/20 transport at most
+`4.7e-3` of them, provenance 229 bytes. The hopeless soft request at 16/8
+still fails without an MPFR run, with the same estimate `1.408e-16` and
+inherited share `1.407e-16` (the weighted growth in the message rose from
+`1.13e13` to `1.28e13`), in 2.99 and 3.06 s as a whole process (2.87 and 3.08 s
+before).
 
 ## Reading the numbers
 
@@ -534,7 +636,7 @@ destinations 0.001 away take 0.049 s with the kernel on one core, against
 104 s for the checked call at its 20/40/64 setting and an estimated 39 s at its
 cheapest setting shown. The 0.049 s are for these 1e-3-long transports only;
 from the nearest neighbour in a bank a point costs 0.11 to 0.16 s at 16/4, see
-below.
+above.
 
 **Threads and memory.** Calls on one shared flow scale with 0.6 to 0.97 of
 ideal per thread up to eight threads on this busy host and 0.34 to 0.75 at
@@ -575,8 +677,11 @@ bound. On the partner paths its values agree with the independent records to
   need an expansion in several variables.
 - A double-double run whose rounding exceeds its budget is repeated from the
   start with the relaxed budget; continuing from the failing chart would save
-  the repeated charts. With the exact norms of root letters this happened once
-  in the scenarios above (a nonplanar near-collinear destination at 16/8).
+  the repeated charts. With the exact norms of root letters, relaxations at
+  16/8 remain rare near collinear surfaces at `10^-8`: once in the scenarios
+  above (a nonplanar near-collinear destination), 3 of 224 transports in an
+  independent set of near-singular and random destinations, and the 18/9
+  partner path of `tests/gg_hg.rs`; none at 16/4 in any measured set.
 - Root letters that are not of the shape `P + Q m` (three planar letters in
   `b` alone, constant on the paths measured) are still evaluated in the
   working arithmetic only.
