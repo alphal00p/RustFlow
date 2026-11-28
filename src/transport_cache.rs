@@ -991,7 +991,15 @@ impl BoundaryIdentity {
         Ok(())
     }
 
-    pub(crate) fn validate_point(&self, point: &CachedPoint) -> Result<()> {
+    /// Check that `point` can carry a boundary of this identity before any
+    /// work is spent on it: its coordinates are exactly the system variables
+    /// with exact values, an algebraic point names exactly the registered
+    /// roots and lies on no branch point of them, and the identity's nonzero
+    /// conditions hold. This is the point check of
+    /// [`CachedBoundary::validate`], so a target that passes it is accepted
+    /// as the point of a transported boundary; whether a path reaches it is
+    /// decided by the transport.
+    pub fn validate_point(&self, point: &CachedPoint) -> Result<()> {
         point.validate()?;
         self.validate_root_point(point)?;
         let coordinates = point.rounded_coordinates_as_exact()?;

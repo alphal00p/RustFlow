@@ -1,7 +1,7 @@
 //! Generic finite form factors from exact primary expressions and certified masters.
 use super::{HiggsJetIntegralSystem, PluginFamilyKind, SourceEvidence};
 use crate::algebraic::SquareRoot;
-use crate::transport_cache::{BoundaryIdentity, CachedBoundary, RootSheet};
+use crate::transport_cache::{BoundaryIdentity, CachedBoundary};
 use crate::{ComplexFloat, Error, KinematicPoint, Precision, Result};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,8 @@ pub struct HiggsJetFormFactors {
     roots: Vec<CoefficientRoot>,
     identities: [BoundaryIdentity; 2],
     canonical_roots: [Vec<SquareRoot>; 2],
+    /// Whether some weight refers to the first nonplanar crossing `(s, u, b)`.
+    first_nonplanar_crossing: bool,
 }
 
 struct Weight {
@@ -108,7 +110,41 @@ fn exact_scalar(value: &Atom, allowed: &BTreeSet<Atom>) -> Result<()> {
 }
 
 impl HiggsJetFormFactors {
+    /// Load the certified form-factor data and both canonical systems in
+    /// `namespace`. A caller that already holds the two systems should use
+    /// [`Self::from_systems`], which does not load them again.
     pub fn load(namespace: &str) -> Result<Self> {
+        let planar = HiggsJetIntegralSystem::load(PluginFamilyKind::Planar, namespace)?;
+        let nonplanar = HiggsJetIntegralSystem::load(PluginFamilyKind::Nonplanar, namespace)?;
+        Self::from_systems(&planar, &nonplanar, namespace)
+    }
+
+    /// Build the projector for two systems that are already loaded, the
+    /// planar and the nonplanar one, both in `namespace`; only the form-factor
+    /// data are read. Boundaries of these systems' identities are accepted by
+    /// [`Self::evaluate`].
+    pub fn from_systems(
+        planar: &HiggsJetIntegralSystem,
+        nonplanar: &HiggsJetIntegralSystem,
+        namespace: &str,
+    ) -> Result<Self> {
+        if planar.map.kind != PluginFamilyKind::Planar
+            || nonplanar.map.kind != PluginFamilyKind::Nonplanar
+        {
+            return Err(Error::InvalidInput(
+                "form factors need the planar and then the nonplanar Higgs-jet system".into(),
+            ));
+        }
+        let expected = [
+            symbol("s", namespace)?,
+            symbol("t", namespace)?,
+            symbol("b", namespace)?,
+        ];
+        if planar.map.coordinates != expected || nonplanar.map.coordinates != expected {
+            return Err(Error::InvalidInput(
+                "both Higgs-jet systems must be loaded in the form-factor namespace".into(),
+            ));
+        }
         let data: Document = serde_json::from_str(&super::data::get("generic-form-factors.json")?)
             .map_err(|e| Error::InvalidInput(format!("form-factor data: {e}")))?;
         if data.schema != "rustflow-gg-hg-generic-form-factors-v1"
@@ -123,8 +159,6 @@ impl HiggsJetFormFactors {
                 "uncertified generic form-factor data".into(),
             ));
         }
-        let planar = HiggsJetIntegralSystem::load(PluginFamilyKind::Planar, namespace)?;
-        let nonplanar = HiggsJetIntegralSystem::load(PluginFamilyKind::Nonplanar, namespace)?;
         let coordinates = planar.map.coordinates;
         let mut allowed = coordinates
             .into_iter()
@@ -200,6 +234,12 @@ impl HiggsJetFormFactors {
                 }
             }
         }
+        // Structural check of the data: the weights decide whether the first
+        // nonplanar crossing enters the form factors at all.
+        let first_nonplanar_crossing = rows
+            .iter()
+            .flatten()
+            .any(|w| w.family == 1 && w.permutation == 0);
         Ok(Self {
             coordinates,
             source: data.source,
@@ -209,8 +249,16 @@ impl HiggsJetFormFactors {
                 planar.transport.identity().clone(),
                 nonplanar.transport.identity().clone(),
             ],
-            canonical_roots: [planar.map.roots, nonplanar.map.roots],
+            canonical_roots: [planar.map.roots.clone(), nonplanar.map.roots.clone()],
+            first_nonplanar_crossing,
         })
+    }
+
+    /// Whether a weight of the certified data refers to the first nonplanar
+    /// crossing `(s, u, b)`. When it does not, [`Self::evaluate`] accepts the
+    /// nonplanar boundaries of the last three crossings alone.
+    pub fn uses_first_nonplanar_crossing(&self) -> bool {
+        self.first_nonplanar_crossing
     }
 
     /// Crossings, in the source's order: (s,u,b), (s,t,b), (u,t,b), (t,s,b).
@@ -225,7 +273,10 @@ impl HiggsJetFormFactors {
     }
 
     /// All physical inputs remain exact until numerical coefficient evaluation.
-    /// Each topology slice has exactly four boundaries in `crossings` order.
+    /// Each topology slice has four boundaries in `crossings` order. The
+    /// nonplanar slice may instead hold only the boundaries of the last three
+    /// crossings when [`Self::uses_first_nonplanar_crossing`] is false, as it
+    /// is for the certified data: the first crossing has no weight.
     /// Boundary identities, coordinates, epsilon ranges and root germs are checked
     /// before contraction; the returned errors propagate every input component.
     #[allow(clippy::too_many_arguments)]
@@ -256,15 +307,33 @@ impl HiggsJetFormFactors {
             Atom::num(&h / &mv),
         ];
         let crossing_points = Self::crossings(dimensionless.clone());
+        let exact_crossings = {
+            let (s, t, b) = (&s / &mv, &t / &mv, &h / &mv);
+            let u = &(&b - &s) - &t;
+            [
+                [s.clone(), u.clone(), b.clone()],
+                [s.clone(), t.clone(), b.clone()],
+                [u, t.clone(), b.clone()],
+                [t, s, b],
+            ]
+        };
         let boundaries = [planar, nonplanar];
+        // Crossing of the first boundary of each slice.
+        let mut offsets = [0_usize; 2];
         let mut input_cap = u32::MAX;
         for (kind, boundaries) in boundaries.iter().enumerate() {
-            if boundaries.len() != 4 {
-                return Err(Error::InvalidInput(
-                    "four crossed boundaries are required per topology".into(),
-                ));
-            }
-            for (permutation, boundary) in boundaries.iter().enumerate() {
+            offsets[kind] = match boundaries.len() {
+                4 => 0,
+                3 if kind == 1 && !self.first_nonplanar_crossing => 1,
+                _ => {
+                    return Err(Error::InvalidInput(
+                        "four crossed boundaries are required per topology, or the last three for the nonplanar one"
+                            .into(),
+                    ));
+                }
+            };
+            for (index, boundary) in boundaries.iter().enumerate() {
+                let permutation = index + offsets[kind];
                 boundary.validate()?;
                 if boundary.identity.key() != self.identities[kind].key()
                     || boundary.range.leading > 0
@@ -291,7 +360,7 @@ impl HiggsJetFormFactors {
                         "form-factor boundary has different physical kinematics or crossing".into(),
                     ));
                 }
-                self.check_germ(kind, boundary, &expected)?;
+                self.check_germ(kind, boundary, &exact_crossings[permutation])?;
                 input_cap = input_cap.min(boundary.accuracy.verified_digits());
             }
         }
@@ -321,7 +390,7 @@ impl HiggsJetFormFactors {
             let mut error = p.real(0);
             let mut magnitude = p.real(0);
             for w in row {
-                let boundary = &boundaries[w.family][w.permutation];
+                let boundary = &boundaries[w.family][w.permutation - offsets[w.family]];
                 let order = (w.epsilon - boundary.range.leading) as usize;
                 let coefficient = p.eval(&w.coefficient, &parameters)?;
                 let value = p.mul(&coefficient, &boundary.coefficients[order][w.index]);
@@ -383,42 +452,27 @@ impl HiggsJetFormFactors {
         Ok(parameters)
     }
 
+    /// The boundary's root germ must be the physical one at its crossing.
     fn check_germ(
         &self,
         kind: usize,
         boundary: &CachedBoundary,
-        point: &BTreeMap<Symbol, Atom>,
+        [s, t, b]: &[Rational; 3],
     ) -> Result<()> {
         let germ = boundary.point.root_germ().ok_or_else(|| {
             Error::InvalidInput("canonical form-factor boundary needs an explicit root germ".into())
         })?;
-        let [s, t, b] = self.coordinates.map(Atom::var);
-        let variables = [s.clone(), t.clone(), b.clone(), &b - &s - &t];
-        let thresholds = [vec![0, 1], vec![0, 1], vec![0, 1, 4], vec![0, 1, 4]];
-        let kinematics = KinematicPoint(
-            point
+        let family = [PluginFamilyKind::Planar, PluginFamilyKind::Nonplanar][kind];
+        let sheets = family.physical_root_sheets(s, t, b)?;
+        if sheets.len() != self.canonical_roots[kind].len()
+            || self.canonical_roots[kind]
                 .iter()
-                .map(|(&s, a)| (Atom::var(s), a.clone()))
-                .collect(),
-        );
-        for root in &self.canonical_roots[kind] {
-            let mut expected = RootSheet::Principal;
-            for (variable, thresholds) in variables.iter().zip(&thresholds) {
-                for &threshold in thresholds {
-                    if (&root.radicand - (Atom::num(threshold) - variable))
-                        .expand()
-                        .is_zero()
-                        && rational(&kinematics.apply(variable))? > threshold
-                    {
-                        expected = RootSheet::Opposite;
-                    }
-                }
-            }
-            if germ.sheets.get(&root.symbol) != Some(&expected) {
-                return Err(Error::InvalidInput(
-                    "canonical root germ disagrees with the physical form-factor convention".into(),
-                ));
-            }
+                .zip(sheets)
+                .any(|(root, expected)| germ.sheets.get(&root.symbol) != Some(&expected))
+        {
+            return Err(Error::InvalidInput(
+                "canonical root germ disagrees with the physical form-factor convention".into(),
+            ));
         }
         Ok(())
     }
