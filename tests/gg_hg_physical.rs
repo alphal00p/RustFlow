@@ -303,13 +303,57 @@ fn targets_are_validated_before_transport() -> Result<()> {
             .validate_point(&CachedPoint::Exact(branch).with_root_germ(principal.clone())?)
             .is_err()
     );
-    // Neither are coordinates of another system.
+    // Neither are coordinates of another system: a missing coordinate that a
+    // radicand depends on is reported as such, not as a radicand that is not
+    // a constant.
     let mut foreign = good.clone();
     let b = planar.basis_map().coordinates[2];
     foreign.remove(&b);
+    assert!(matches!(
+        identity.validate_point(&CachedPoint::Exact(foreign).with_root_germ(principal.clone())?),
+        Err(Error::InvalidInput(message)) if message.contains("coordinates do not match")
+    ));
+    // The same values in the symbols of another namespace.
+    let other = HiggsJetIntegralSystem::load(PluginFamilyKind::Planar, "gg_hg_physical_other")?;
+    let elsewhere = point(&other, ["156", "-86", "13074/5399"]);
+    assert!(matches!(
+        identity.validate_point(&CachedPoint::Exact(elsewhere).with_root_germ(principal.clone())?),
+        Err(Error::InvalidInput(message)) if message.contains("coordinates do not match")
+    ));
+    // A zero of a nonzero condition that is no branch point: s = 0 is a
+    // letter, not a radicand, of the planar family.
+    let letter = point(&planar, ["0", "-86", "13074/5399"]);
+    let letter_germ = planar.physical_root_germ(&letter)?;
     assert!(
         identity
-            .validate_point(&CachedPoint::Exact(foreign).with_root_germ(principal)?)
+            .validate_point(&CachedPoint::Exact(letter).with_root_germ(letter_germ)?)
+            .is_err()
+    );
+    // A branch point of a nonlinear radicand: root8 vanishes at
+    // (s, t, b) = (1, 8, 3).
+    let [_, nonplanar] = systems()?;
+    let r = |n: i64| Rational::from(n);
+    assert!(matches!(
+        PluginFamilyKind::Nonplanar.physical_root_sheets(&r(1), &r(8), &r(3)),
+        Err(Error::Unsupported(message)) if message.contains("root8")
+    ));
+    let nonlinear = point(&nonplanar, ["1", "8", "3"]);
+    assert!(matches!(
+        nonplanar.physical_root_germ(&nonlinear),
+        Err(Error::Unsupported(_))
+    ));
+    let principal_nonplanar = RootGerm {
+        sheets: nonplanar
+            .roots()
+            .iter()
+            .map(|root| (root.symbol, RootSheet::Principal))
+            .collect(),
+    };
+    assert!(
+        nonplanar
+            .transport()
+            .identity()
+            .validate_point(&CachedPoint::Exact(nonlinear).with_root_germ(principal_nonplanar)?)
             .is_err()
     );
     Ok(())
@@ -415,6 +459,7 @@ fn form_factors_accept_three_nonplanar_boundaries_and_reuse_loaded_systems() -> 
     // The first nonplanar crossing has no weight: identical results.
     assert_eq!(all.values, three.values);
     assert_eq!(all.absolute_errors, three.absolute_errors);
+    assert_eq!(all.verified_relative_digits, three.verified_relative_digits);
     // Against the exact projections of the same end points, normalized by
     // -1/(4 pi)^4 in units mV^2 = 1.
     let q = Precision::decimal(60)?;
@@ -454,6 +499,12 @@ fn form_factors_accept_three_nonplanar_boundaries_and_reuse_loaded_systems() -> 
     ));
     assert!(matches!(
         evaluate(&nonplanar_boundaries[2..]),
+        Err(Error::InvalidInput(_))
+    ));
+    // The first three nonplanar crossings are not the three that carry
+    // weight.
+    assert!(matches!(
+        evaluate(&nonplanar_boundaries[..3]),
         Err(Error::InvalidInput(_))
     ));
     // Boundaries in the wrong crossing order are refused as well.

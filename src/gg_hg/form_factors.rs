@@ -326,10 +326,12 @@ impl HiggsJetFormFactors {
                 4 => 0,
                 3 if kind == 1 && !self.first_nonplanar_crossing => 1,
                 _ => {
-                    return Err(Error::InvalidInput(
+                    return Err(Error::InvalidInput(if self.first_nonplanar_crossing {
+                        "four crossed boundaries are required per topology".into()
+                    } else {
                         "four crossed boundaries are required per topology, or the last three for the nonplanar one"
-                            .into(),
-                    ));
+                            .into()
+                    }));
                 }
             };
             for (index, boundary) in boundaries.iter().enumerate() {
