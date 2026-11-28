@@ -692,13 +692,25 @@ pub struct KernelSolution {
 }
 
 /// Round a step down to 24 significant bits so that exact chart centers keep
-/// short binary expansions.
+/// short binary expansions. A step below the binary64 normal range is
+/// returned unchanged, and so is a nonfinite one; the callers refuse both.
 fn round_step(step: f64) -> f64 {
-    if !(step > 0.0) || !step.is_finite() {
+    if !(step >= f64::MIN_POSITIVE) || !step.is_finite() {
         return step;
     }
-    let unit = 2.0_f64.powi(step.log2().floor() as i32 - 23);
+    let unit = power_of_two(step.log2().floor() as i32 - 23);
     (step / unit).floor() * unit
+}
+
+/// `2^k` exactly, also below the normal range, where `powi` returns zero
+/// (it divides one by `2^-k`, which overflows); zero below `2^-1074`.
+fn power_of_two(k: i32) -> f64 {
+    match k {
+        1024.. => f64::INFINITY,
+        -1022..=1023 => f64::from_bits(((k + 1023) as u64) << 52),
+        -1074..=-1023 => f64::from_bits(1 << (k + 1074)),
+        _ => 0.0,
+    }
 }
 
 /// Factor by which the binary64 error estimates are widened when exported, to

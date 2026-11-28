@@ -493,6 +493,37 @@ fn step_rounding_keeps_short_exact_centers() {
     let exact = exact_f64(step).unwrap();
     assert!(exact.denominator() <= Integer::from(1_u64 << 27));
     assert_eq!(dyson(2.0, 3), 5.0);
+    // Third review of PR #34, finding 2: the rounding unit was computed with
+    // powi, which gives zero below 2^-1023, so every step below about 2^-1000
+    // became NaN at run time. Every normal step keeps 24 significant bits
+    // and stays normal; subnormal ones are returned unchanged, for the
+    // callers to refuse. black_box keeps the compiler from evaluating the
+    // calls exactly at compile time.
+    use std::hint::black_box;
+    for step in [
+        f64::MIN_POSITIVE,
+        1.5 * f64::MIN_POSITIVE,
+        0.123456789123456789 * 2.0_f64.powi(-1010),
+        1e-305,
+        2.5e-304,
+        0.999 * 2.0_f64.powi(-1000),
+        2.0_f64.powi(-1000),
+        0.123456789123456789,
+    ] {
+        let rounded = round_step(black_box(step));
+        assert!(
+            rounded.is_normal() && rounded <= step && rounded >= step * (1.0 - 2.0_f64.powi(-23)),
+            "{step:e} -> {rounded:e}"
+        );
+        assert_eq!(
+            rounded.to_bits() & ((1 << 29) - 1),
+            0,
+            "{step:e} -> {rounded:e}"
+        );
+    }
+    for subnormal in [1e-310, 5e-324, 0.0] {
+        assert_eq!(round_step(black_box(subnormal)), subnormal);
+    }
 }
 
 /// `int_0^L max(f, g)` and the true second-order growth of the error of

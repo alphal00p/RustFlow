@@ -2504,3 +2504,91 @@ fn random_root_letters_stay_within_their_reported_errors() -> Result<()> {
     assert!(completed * 10 >= cases * 6, "too few completed cases");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Third review follow-up (PR #34)
+// ---------------------------------------------------------------------------
+
+/// The unit boundary `Y = (1, 0)` at `x = 0` of a scalar `plain_flow`.
+fn plain_seed(flow: &RustFlow<CanonicalAlgebraicSystem>, digits: u32) -> Result<CachedBoundary> {
+    let p = Precision::decimal(digits + 20)?;
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    })
+}
+
+#[test]
+fn steps_below_the_binary64_normal_range_are_errors_not_panics() -> Result<()> {
+    // Finding 2: a singular point at a subnormal distance from the start
+    // (x + 10^-323 at 16/4), or a step limit below the binary64 range (x +
+    // 10^-280 at 200/80 with series order 8, where the step is 10^-327),
+    // made the first proposed step round to zero, and the chart divided by
+    // it. A distance of 10^-310 is subnormal too.
+    for (letter, digits, guard, order) in [
+        ("x + 1/10^323", 16, 4, 64),
+        ("x + 1/10^280", 200, 80, 8),
+        ("x + 1/10^310", 16, 4, 64),
+    ] {
+        let flow = plain_flow(&[letter], &[vec![vec!["1"]]], &[])?;
+        let source = plain_seed(&flow, digits + guard)?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flow.transport_from(
+                &source,
+                &point(&[("x", "1")]),
+                None,
+                EpsilonRange::new(0, 1)?,
+                &FlowOptions {
+                    series_order: order,
+                    ..options(digits, guard)
+                },
+                &RunContext::default(),
+            )
+        }));
+        assert!(
+            matches!(result, Ok(Err(Error::Numerical(_)))),
+            "{letter} at {digits}/{guard}: {result:?}"
+        );
+    }
+    // A singular point 10^-303 before the start: the first steps, about
+    // 2.5 10^-304, are normal but lie below 2^-1000, where the step rounding
+    // used to return NaN (a conversion error). They grow by a quarter per
+    // chart, about 3,100 charts to x = 1.
+    let flow = plain_flow(&["x + 1/10^303"], &[vec![vec!["1"]]], &[])?;
+    let result = flow.transport_from(
+        &plain_seed(&flow, 30)?,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &FlowOptions {
+            max_steps: 5000,
+            ..options(16, 4)
+        },
+        &RunContext::default(),
+    )?;
+    // Y_1 = log((1 + 10^-303) / 10^-303).
+    let p = Precision::decimal(320)?;
+    let tiny = p.powi(&p.i(10), -303);
+    let expected = p.log(&p.div(&p.add(&p.i(1), &tiny), &tiny));
+    assert!(
+        within(
+            p,
+            &result.boundary.coefficients[1][0],
+            &expected,
+            &result.boundary.accuracy.comparison_errors()[1][0]
+        ),
+        "{} vs {expected}",
+        result.boundary.coefficients[1][0]
+    );
+    assert!(result.diagnostics.unwrap().steps > 3000);
+    Ok(())
+}

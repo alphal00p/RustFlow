@@ -154,6 +154,11 @@ pub(super) struct Run<'a, A: Arithmetic> {
     pub(super) rounding_floor: &'a std::cell::Cell<f64>,
 }
 
+/// A step below the binary64 normal range: no chart can be built from it.
+fn step_underflow() -> Error {
+    Error::Numerical("canonical kernel step underflowed below the binary64 normal range".into())
+}
+
 /// Maximum of two error accounts that keeps a NaN instead of dropping it.
 pub(super) fn nan_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
@@ -238,6 +243,14 @@ impl<A: Arithmetic> Run<'_, A> {
                 "chart center reached a singular point of the canonical connection".into(),
             ));
         }
+        // Steps, ratios and tails are binary64 quantities: a distance below
+        // its normal range has lost its relative accuracy, and every step
+        // drawn from it would underflow.
+        if radius < f64::MIN_POSITIVE {
+            return Err(Error::Numerical(format!(
+                "a singular point of the canonical connection lies {radius:e} from the chart center, below the binary64 range of the step control"
+            )));
+        }
         // Choose the step first and the order from it: a short step inside a
         // large disk needs few orders.
         let digits = -self.budget.log10();
@@ -249,6 +262,12 @@ impl<A: Arithmetic> Run<'_, A> {
             let rounded = round_step(limit);
             (exact_f64(rounded)?, rounded)
         };
+        // The step becomes the chart unit, which every series of the chart
+        // is divided by, so it must not round to zero; a subnormal step has
+        // lost its relative accuracy.
+        if !(step >= f64::MIN_POSITIVE) {
+            return Err(step_underflow());
+        }
         let ratio = step / radius;
         let order =
             (((digits + 1.5) / -ratio.log10()).ceil() as usize + 2).clamp(8, self.max_order.max(8));
@@ -346,10 +365,8 @@ impl<A: Arithmetic> Run<'_, A> {
             if attempt > 0 {
                 diagnostics.rejected_steps += 1;
                 step = round_step(step / 2.0);
-                if !(step > 0.0) {
-                    return Err(Error::Numerical(
-                        "canonical kernel step underflowed to zero".into(),
-                    ));
+                if !(step >= f64::MIN_POSITIVE) {
+                    return Err(step_underflow());
                 }
                 step_exact = exact_f64(step)?;
             }
