@@ -72,13 +72,18 @@ fn carried_term(terms: &[f64], ratio: f64) -> f64 {
 /// rows of those suprema, times the sub-interval length, bounds the integral
 /// of the norm there.
 ///
-/// `powers` are the powers of `span` from [`span_powers`], at least as many
-/// as the series have coefficients.
+/// `matrix_errors` are the rounding estimates of the entries: both bounds
+/// include them, so that errors are also propagated by the part of an entry
+/// that its computed series lacks, as where its letters cancel to zero in the
+/// working arithmetic. `powers` are the powers of `span` from
+/// [`span_powers`], at least as many as the series have coefficients.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn connection_bounds(
     kernel: &CanonicalKernel,
     count: usize,
     weights: &[f64],
     matrix_moduli: &[Vec<f64>],
+    matrix_errors: &EntryRounding,
     span: f64,
     powers: &[f64],
     ratio: f64,
@@ -110,7 +115,8 @@ pub(super) fn connection_bounds(
     let mut suprema = vec![[0.0_f64; NORM_INTERVALS]; matrix_moduli.len()];
     let mut terms = Vec::with_capacity(length);
     let mut integral_terms = Vec::with_capacity(length);
-    for (moduli, supremum) in matrix_moduli.iter().zip(&mut suprema) {
+    for (index, (moduli, supremum)) in matrix_moduli.iter().zip(&mut suprema).enumerate() {
+        let error = matrix_errors.value(index);
         terms.clear();
         integral_terms.clear();
         // Every factor below is at most one (the tail factors at most
@@ -124,7 +130,10 @@ pub(super) fn connection_bounds(
             integral_terms.push(term * factor);
         }
         integrals.push(
-            integral_terms.iter().sum::<f64>() + geometric_tail(&integral_terms, ratio) + slack,
+            integral_terms.iter().sum::<f64>()
+                + geometric_tail(&integral_terms, ratio)
+                + slack
+                + mul_up(error, span),
         );
         let carried = carried_term(&terms, ratio);
         // The Horner sums at the four fractions, as independent chains in one
@@ -136,7 +145,7 @@ pub(super) fn connection_bounds(
             }
         }
         for ((value, sum), &factor) in supremum.iter_mut().zip(sums).zip(&tail_factors) {
-            *value = sum + carried * factor + slack;
+            *value = sum + carried * factor + slack + error;
         }
     }
     let mut integrated_norm = 0.0_f64;
@@ -190,6 +199,16 @@ pub(super) enum EntryRounding {
     /// constants below the binary64 range, so that a coefficient of 10^300
     /// does not multiply an estimate raised to the binary64 floor.
     Wide(Vec<Wide>),
+}
+
+impl EntryRounding {
+    /// The estimate of one entry in binary64.
+    pub(super) fn value(&self, index: usize) -> f64 {
+        match self {
+            Self::Plain(errors) => errors[index],
+            Self::Wide(errors) => errors[index].value(),
+        }
+    }
 }
 
 /// `sum modulus * letter estimate` for every entry.
@@ -590,6 +609,7 @@ impl<A: Arithmetic> Run<'_, A> {
                 self.count,
                 self.weights,
                 &matrix_moduli,
+                &matrix_errors,
                 span,
                 &powers,
                 ratio,

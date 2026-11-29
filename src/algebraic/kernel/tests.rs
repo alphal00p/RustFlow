@@ -588,8 +588,10 @@ fn the_weighted_norm_bounds_the_integral_of_the_row_maximum() {
     let count = 3;
     let weights = vec![1.0; 2 * count];
     let powers = span_powers(0.25, order);
-    let (integrals, norm) =
-        connection_bounds(&kernel, count, &weights, &moduli, 0.25, &powers, 0.25);
+    let exact = EntryRounding::Plain(vec![0.0; 2]);
+    let (integrals, norm) = connection_bounds(
+        &kernel, count, &weights, &moduli, &exact, 0.25, &powers, 0.25,
+    );
     let (integral_of_maximum, growth) =
         growth_of_two_rows(|x| 310.0 * x / (1.0 - x * x), |x| 35.0 / (1.0 - x), 0.25);
     // Each entry integral bounds its own exact value.
@@ -606,6 +608,15 @@ fn the_weighted_norm_bounds_the_integral_of_the_row_maximum() {
         "{} {growth}",
         dyson(norm, count)
     );
+    // Entries whose computed series are zero but whose rounding estimates
+    // are not: both bounds consist of the estimates.
+    let zeros = vec![vec![0.0; order]; 2];
+    let errors = EntryRounding::Plain(vec![0.5, 2.0]);
+    let (errors_only, norm_only) = connection_bounds(
+        &kernel, count, &weights, &zeros, &errors, 0.25, &powers, 0.25,
+    );
+    assert_eq!(errors_only, [0.125, 0.5]);
+    assert_eq!(norm_only, 0.5);
     // Four sub-intervals stay within 15 % of the integral of the maximum.
     assert!(
         norm <= 1.15 * integral_of_maximum,

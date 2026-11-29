@@ -4741,3 +4741,72 @@ fn products_that_vanish_by_truncation_stay_in_double_double() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn errors_are_propagated_by_the_rounding_of_cancelling_entries() -> Result<()> {
+    // Sixth follow-up: an entry of the connection whose letters cancel below
+    // the working precision, dlog(x + 1 + 2^-b) - dlog(x + 1) from 1/3 to
+    // 4/3, is zero in the working arithmetic. Its rounding estimate entered
+    // the first order, but not the propagation of errors to the next ones,
+    // which used the computed connection alone: a second order of 10^-74 and
+    // the first order of an inherited error of 10^-22 (10^-59) returned with
+    // reported errors of exactly zero.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    for b in [100_i64, 120, 200, 260, 390] {
+        let flow = plain_flow(
+            &[&format!("2^{b}*x + 2^{b} + 1"), "x + 1"],
+            &[vec![vec!["1"]], vec![vec!["-1"]]],
+            &[],
+        )?;
+        let shift = reference.powi(&reference.i(2), -b);
+        let ratio = |x: &ComplexFloat| {
+            let x = reference.add(x, &reference.i(1));
+            reference.div(&reference.add(&x, &shift), &x)
+        };
+        let lambda =
+            reference.log(&reference.div(&ratio(&rational(4, 3)), &ratio(&rational(1, 3))));
+        for settings in [options(16, 4), options(24, 3), options(40, 10)] {
+            // (Y_0, its error)
+            for (value, error) in [
+                (rational(1, 3), reference.zero()),
+                (reference.zero(), ten(-i64::from(settings.digits) - 6)),
+            ] {
+                let mut rows = vec![vec![stored.zero()]; 4];
+                rows[0][0] = stored.round(&value);
+                let mut errors = vec![vec![Float::with_val(stored.bits, 0)]; 4];
+                errors[0][0] = Float::with_val(stored.bits, error.re.as_raw());
+                let mut truth = vec![reference.zero(); 4];
+                truth[0] = reference.add(&stored.round(&value), &error);
+                let solution = flow.system().kernel()?.transport(
+                    &KernelRequest::new(
+                        &point(&[("x", "1/3")]),
+                        &point(&[("x", "4/3")]),
+                        None,
+                        &rows,
+                        &errors,
+                        600,
+                    )
+                    .with_complete_errors(true),
+                    &settings,
+                    &RunContext::default(),
+                )?;
+                covered(
+                    reference,
+                    &format!(
+                        "shift 2^-{b}, {}/{}, error {:e}",
+                        settings.digits,
+                        settings.guard_digits,
+                        error.re.to_f64()
+                    ),
+                    &solution.coefficients,
+                    &solution.errors,
+                    &scalar_logarithm(reference, &lambda, &truth),
+                );
+            }
+        }
+    }
+    Ok(())
+}
