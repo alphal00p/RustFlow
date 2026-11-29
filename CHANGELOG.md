@@ -51,6 +51,18 @@
   (Higgs+jet records identical bit for bit); advertised digits of a coefficient of modulus at most one with a nonzero error are
   at most about 305. A letter value below `2^-969` restarts a double-double call in MPFR. Regression tests for the review's
   reproducers and a tabulated test from double-double to 2,300 bits and coefficients from `10^-300` to `10^300`.
+- Canonical kernel fixes of the fifth review follow-up: double-double arithmetic is used only for numbers it holds with their
+  106 bits (moduli above `2^-969`). A constant below that range was held with a subnormal low part, or as zero below `2^-1075`,
+  unseen by the error estimate and by the defect check, and a large boundary coefficient turned it into an `Ok` with errors far
+  below the true ones (`10^-324 dlog(x + 1/1000)` with `Y_0 = 10^308` at 16 + 4 digits: reported `5.4e-29`, true `6.9e-16`):
+  kernels with a constant outside `[2^-969, f64::MAX]` now start in MPFR. The audit of the other values found the same loss in
+  imported letter and radicand restrictions (a segment of length `10^-300`), in coordinates of letters with roots, in a letter's
+  logarithmic derivative (`x + 10^299`) and in a constant times it (`10^-200 dlog(x + 10^100)`): a double-double run that meets
+  one is repeated in MPFR. A letter value that cancels to exactly zero is resolved with more precision instead of being refused
+  as a singular point. Beyond 307 digits the absolute floor of supplied evidence is rounded upward (it fell up to `6.5e-16`
+  relative below the exact floor), and up to 307 digits the relative floor is within one unit of `10^-digits` (unchanged up
+  to 64 digits). Higgs+jet records are identical bit for bit. Regression tests for every case, and the tabulated test
+  extended to constants from `10^-330` to `10^300`.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not

@@ -683,6 +683,37 @@ the bank scenario is 1.018 (planar) and 0.983 (nonplanar), 1.002 over all 800
 between 0.943 and 1.070, with opposite signs for the two settings of one
 family (planar 1.031 at 16/4 and 0.957 at 16/8).
 
+### Fifth follow-up: double-double range
+
+Double-double arithmetic is now used only for numbers it holds with their 106
+bits: kernels with a constant below `2^-969` start in MPFR, and a double-double
+run that meets a letter, radicand, coordinate or derivative value below that
+range is repeated in MPFR; the supplied floors are rounded upward beyond 307
+digits ([canonical kernel](canonical-kernel.md#double-double-range)). The
+Higgs+jet constants are small rationals, no Higgs+jet transport meets any of
+these conditions, and the floors of their claims (16 to 24 digits) are
+unchanged. Measured in one session at a load of 162 to 230 (one-minute load
+average), the kernel before (`c752d4a8`) and after (`4f306a6b`), as in the
+fourth follow-up: three repetitions of the 1,236 grid transports per setting in
+alternating order, then five process runs of the bank scenario per kernel in
+alternating order, one process at a time. Every field of all 2,472 grid
+records except the times is identical before and after in each repetition, and
+every field of all 800 bank records in all ten runs, path checks included.
+Retired user-space instructions (`perf stat`, one process per family and
+kernel): the bank scenario (guards 4 and 8, one in-process repeat, two runs per
+kernel) rises by 0.02 percent (planar, 38.742 to 38.750 billion; nonplanar,
+69.030 to 69.046 billion, about 20,000 and 40,000 instructions per transport),
+and the grid's near-singular scenarios (all 376 transports of each family at
+16/4 and 16/8) by 0.04 percent (planar, 399.96 to 400.14 billion) and 0.09
+percent (nonplanar, 660.53 to 661.15 billion), the cost of the range tests at
+each chart center. A first version that tested every constant of every entry
+instead of the smallest constant of each letter cost 0.13 percent on the bank
+scenario. The wall clock at this load does not resolve these: paired per
+transport, fastest of the five in-process medians, the median ratio after /
+before of the bank scenario is 0.993 (planar), 0.998 (nonplanar) and 0.995
+over all 800 (quartiles 0.977 and 1.013); the grid groups, fastest of three,
+lie between 1.007 and 1.033.
+
 ## Reading the numbers
 
 **Checked call.** For a single chart the Taylor recurrence in MPFR arithmetic

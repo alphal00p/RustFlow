@@ -177,7 +177,9 @@ arithmetic, and `dlog(L_a)` follows by series division. The solution coefficient
 ## Arithmetic
 
 Requests with `digits + guard_digits + arithmetic_guard_digits <= 27` use
-Symbolica's 106-bit `DoubleFloat`. The convolutions of the recurrence
+Symbolica's 106-bit `DoubleFloat`, unless a constant of the connection lies
+outside the range in which double-double numbers keep their precision (see
+[double-double range](#double-double-range)). The convolutions of the recurrence
 accumulate error-free products in a double-double accumulator and use the
 processor's fused multiply-add when it is detected at run time.
 
@@ -226,8 +228,12 @@ exhaust `max_steps` at their real part (for example `(7x - 3)^2 + 10^-160`);
 the transport then fails cleanly. A letter is stored with its integer constant
 denominator dropped, and a stored letter value outside the binary64 range at a
 chart center (for example `(x + 10^-103)^3`, stored as `(10^103 x + 1)^3`, near
-`x = 1`) is refused in either arithmetic; double-double refuses above about
-`1e300` already, where MPFR may still transport.
+`x = 1`) is refused in either arithmetic (`Error::Numerical`: the value lies
+outside the binary64 range of the error accounts); double-double refuses above
+about `1e300` already, where MPFR may still transport. A letter value that is
+exactly zero in the working arithmetic has cancelled, since the exact segment
+decision excludes every letter zero from the segment: the run is repeated with
+more precision.
 
 Every series of a chart is expanded in `m = (l - center) / h`, where `h` is the
 first proposed step of that chart, so the step ends at `m = 1`, or after
@@ -349,9 +355,12 @@ comparison errors of the checked interface.
 ### Binary64 accounts
 
 The estimates are binary64 numbers, while the coefficients are double-double
-or MPFR numbers of any precision and magnitude. Three rules keep every account
-an upper bound of what it estimates, at every working precision and for
-coefficients from `10^-300` to `10^300`:
+or MPFR numbers of any precision and magnitude. Three rules keep an account
+from vanishing below the binary64 range, from being dropped by a minimum and
+from overflowing into a refusal, at every working precision. With the
+double-double range of the next section, every completed case of the tabulated
+test below (coefficients from `10^-300` to `10^300`, constants from `10^-330`
+to `10^300`) lies within its reported errors:
 
 - **Rounding units by exponent arithmetic.** A rounding estimate is a magnitude
   times the unit `2^(1 - bits)` (`2^-100` in double-double arithmetic, whose
@@ -366,15 +375,25 @@ coefficients from `10^-300` to `10^300`:
   `f64::MIN_POSITIVE = 2.2e-308`, an upper bound of it: an inherited error of
   `10^-330`, the quotient of an error of `10^-35` by a weight of `10^290`, or
   the relative floor `10^-verified_digits` beyond 307 digits. The absolute
-  floor `10^-verified_digits max(1, |c|)` of the componentwise bound is formed
-  from the weight by decimal steps, so `10^290 10^-325 = 10^-35` is kept; a
-  claim beyond `i32::MAX` digits is no longer negated into an `i32`. The
+  floor `10^-verified_digits max(1, |c|)` of the componentwise bound is, beyond
+  307 digits, the exact product rounded upward, so `10^290 10^-325 = 10^-35`
+  is kept; a claim beyond `i32::MAX` digits is no longer negated into an
+  `i32`. Up to 307 digits the relative floor is within one unit (`2^-52`
+  relative) of the exact power: `powi` where it is that close, as in earlier
+  versions for every count up to 64 digits, and the exact power rounded upward
+  where `powi` falls further below it (up to 3.4 units); the export widens
+  every estimate by four units, so that after the products with the weight
+  and the growth bound an exported floor is never below the exact one (unit
+  test over 210 weights from one to `f64::MAX` and 1 to 700 digits). The
   plain products of the hot loops (series terms times powers of the step,
   their integrals, tails and the Horner sums of the weighted norm), whose
   factors after the first are at most one, keep their binary64 form: each
   loses at most half a subnormal unit below the normal range, and every bound
-  of a nonzero series carries a slack of three such units per term, which
-  vanishes in the rounding of every bound above `2^-1012`.
+  of a nonzero series carries a slack of three such units per term,
+  `(3 terms + 8) 2^-1074` in all. That slack is below half a unit in the last
+  place of every bound of at least `2^-1012` for series of up to 167 terms
+  (81 at the series order 80 of the Higgs+jet benchmark) and of at least about
+  `2^-1001` at the largest series order, and vanishes in its rounding.
 - **A bound that overflows loses the minimum.** When the weights of two epsilon
   orders differ by hundreds of decimal orders (for example `10^250` and one),
   the weighted bound overflows; it is then no bound, and the componentwise one
@@ -385,12 +404,55 @@ operations in the same order as without these rules: the Higgs+jet records are
 identical bit for bit, and their transports retire 0.3 percent more
 instructions
 ([benchmark](gg-hg-transport-benchmark.md#fourth-follow-up-binary64-accounts)).
-Two consequences: a coefficient of modulus at most one whose error is not
+A consequence: a coefficient of modulus at most one whose error is not
 exactly zero is advertised with at most about 305 digits, whatever the working
-precision, since its error is at least `2.2e-308`; and in double-double
-arithmetic a letter value below `2^-969`, whose low part would be subnormal,
-restarts the call in MPFR arithmetic. The divisor of a letter's rounding
-estimate is a lower bound of the modulus of its value.
+precision, since its error is at least `2.2e-308`. The divisor of a letter's
+rounding estimate is a lower bound of the modulus of its value.
+
+### Double-double range
+
+A double-double number keeps its 106 bits only above `2^-969`: below, its low
+part is subnormal and has an absolute error of up to `2^-1075`, and below
+`2^-1075` the number is zero. The rounding estimates are relative to the
+numbers they describe, and the differential defect, recomputed from the same
+rounded constants and letters, cannot see that loss; a large boundary
+coefficient multiplies it. Before the fifth follow-up, `dY = eps 10^-324
+dlog(x + 1/1000) Y` with `Y(0) = (10^308, 0)` returned `Ok` at 16 + 4 digits
+with a reported error of `5.4e-29` against a true one of `6.9e-16`: the
+constant had become zero. The kernel therefore keeps double-double arithmetic
+to numbers it holds with their precision where the estimates rely on it:
+
+- **Constants.** A kernel with a nonzero constant whose modulus lies below
+  `2^-969` or beyond the binary64 range starts every transport in MPFR
+  arithmetic (a constant beyond the binary64 range has no binary64 account
+  and is then refused).
+- **Imported values.** The exact restrictions of root-free letter parts and
+  radicands (and of `P`, `Q` and the norm of a part `P + Q m` on its exact
+  path) are rounded once per chart center; a run in double-double arithmetic
+  is repeated in MPFR when such a value is not zero but held below `2^-969`, or
+  when its derivative coefficients are not all zero but all held below it (a
+  segment of length `10^-300`, for example). A single small higher
+  coefficient is kept: its error is at most `2^-106` of the largest one. A
+  coordinate or a direction component of a chart point that is not zero but
+  held below the range restarts the run when some letter part with roots is
+  evaluated from them.
+- **Formed values.** A letter value below `2^-969` (as before), a letter's
+  logarithmic derivative that is not zero but lies below the range as a whole
+  (`x + 10^299`), and a constant times the largest coefficient of a letter's
+  logarithmic derivative below the range (`10^-200 dlog(x + 10^100)`) restart
+  the run in MPFR arithmetic.
+
+Boundary and solution coefficients below the range, intermediate products
+inside a letter evaluation and the binary64 weights are not tested. Each such
+number errs by at most `2^-1075` per operation, and in the probes of this
+round (constants up to `10^308` times boundary coefficients down to
+`10^-310`, a root letter `10^290 x^2 + r` whose square of the coordinate falls
+below the range) no completed transport lay outside its reported errors: the
+local estimate of a coefficient with a nonzero value is at least four times
+the binary64 floor `2.2e-308` and is propagated through the same connection
+that amplifies those errors. MPFR numbers have no such limit. No Higgs+jet
+transport meets any of these conditions: its records are identical bit for bit
+([benchmark](gg-hg-transport-benchmark.md#fifth-follow-up-double-double-range)).
 
 The returned `CachedBoundary` carries the provenance `single numerical pass of
 the canonical kernel (kernel hop N from the origin); error estimated from
@@ -421,6 +483,11 @@ the accuracy cap on to whatever is transported from them.
   [binary64 accounts](#binary64-accounts)): a coefficient of modulus at most one
   with a nonzero error is advertised with at most about 305 digits, whatever
   the working precision.
+- Double-double arithmetic is used only for numbers it holds with their
+  precision (see [double-double range](#double-double-range)): a system with
+  a constant below `2^-969` is always transported in MPFR arithmetic, and a
+  transport that meets a letter, coordinate or derivative value below that
+  range is repeated in MPFR arithmetic, at MPFR's cost.
 - No trajectory checkpoints are returned; only the destination.
 
 ## Tests
@@ -542,7 +609,27 @@ reported error:
   `10^300` and three kinds of evidence, in which every transport completes and
   lies within its reported errors of the exact transport of the boundary moved
   by its full error or floor (84 cases, all 756 with
-  `RUSTFLOW_PRECISION_SWEEP=full`).
+  `RUSTFLOW_PRECISION_SWEEP=full`);
+- fifth review follow-up, each failing on the kernel before it (`Ok` with
+  errors below the true ones): constants of `10^-324` (with `x + 1/1000` and
+  `Y_0 = 10^308` at 16 + 4 digits, true error `6.9e-16` against a reported
+  `5.4e-29`), `10^-305`, `10^-321` and `10^-330` times boundary coefficients
+  of `10^300` to `10^308` at 16 + 4, 20 + 5 and 24 + 3 digits, now in MPFR
+  arithmetic from the start, through `CanonicalKernel::transport` and
+  `transport_from`; a segment of length `10^-300`, the letter `x + 10^299`,
+  the constant `10^-200` times `dlog(x + 10^100)` and the root letter
+  `10^290 x + r` at `x = 10^-300`, now repeated in MPFR arithmetic; the
+  cancelling root letters `10^-200 + r - w` (`w^2 = x + 10^-150`, 16 + 4
+  digits) and `10^-300 + r - w` (`w^2 = x + 10^-250`, 150 + 10 digits), whose
+  values cancel to zero in the first arithmetic (before: refused as a chart
+  center on a singular point), now resolved with more precision; supplied
+  claims of 330, 400 and 500 digits with the truth moved by the full floor at
+  100 + 10 and 270 + 10 digits (350 and 400 arithmetic guard digits), now
+  covered; and the tabulated test extended to the constants `10^-330`,
+  `10^-305`, `10^-150`, `10^100` and `10^300` (by default one of them per
+  setting and magnitude; with `RUSTFLOW_PRECISION_SWEEP=full` every case,
+  4,536 in all), in which every completed transport lies within its reported
+  errors and the constants below `2^-969` run in MPFR arithmetic.
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent
@@ -566,6 +653,12 @@ constant denominators, a polynomial denominator) in their restrictions and in
 the norms of root letters; the rounding estimates from 53 to 100,000 bits
 against the exact products, the decimal floors, conversions, quotients and
 moduli below the binary64 range, the wide letter accounts against binary64,
-and the double-double escalation of a letter value below `2^-969`.
+and the double-double escalation of a letter value below `2^-969`; the
+decimal floors against the exact ones for 210 weights and 1 to 700 digits
+(beyond 307 digits rounded upward, up to 307 within one unit and covered after
+the export widening, unchanged up to 64 digits), the choice of MPFR
+arithmetic for constants outside the double-double range, and the restart of
+double-double runs at imported values, derivative coefficients, logarithmic
+derivatives and letter values below it.
 
 Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).
