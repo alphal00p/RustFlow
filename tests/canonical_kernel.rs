@@ -3670,6 +3670,15 @@ fn full_sweep() -> bool {
     std::env::var("RUSTFLOW_PRECISION_SWEEP").is_ok_and(|value| value == "full")
 }
 
+/// Whether a number is zero or lies in the double-double domain
+/// `[2^-400, 2^400]`, measured as the kernel measures a boundary coefficient:
+/// by its larger component in binary64.
+fn inside_domain(value: &ComplexFloat) -> bool {
+    let size = value.re.to_f64().abs().max(value.im.to_f64().abs());
+    (value.re.is_zero() && value.im.is_zero())
+        || (2.0_f64.powi(-400)..=2.0_f64.powi(400)).contains(&size)
+}
+
 #[test]
 fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Result<()> {
     // dY = eps c dlog(x + 7/3) Y from x = 0 to 1/8, four orders, from double-
@@ -3682,9 +3691,16 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
     // binary64 range). The constant c is one, and in the fifth follow-up also
     // 10^-330 and 10^-305 (below the double-double range: MPFR from the
     // start), 10^-150, 10^100 and 10^300 (whose higher orders mostly leave
-    // the binary64 range: refused). The true boundary is the stored one moved
-    // by its full error or floor; every completed transport must lie within
-    // its reported errors of the exact transport of that boundary.
+    // the binary64 range: refused); in the sixth follow-up also 2^-395 and
+    // 2^-401, just inside and just outside the double-double domain
+    // [2^-400, 2^400], and coefficients of 10^-121, 10^-120, 10^120 and
+    // 10^121 at its edges. The true boundary is the stored one moved by its
+    // full error or floor; every completed transport must lie within its
+    // reported errors of the exact transport of that boundary. A request
+    // that fits double-double arithmetic runs in MPFR from the start when a
+    // constant, a boundary coefficient or an error lies outside the domain,
+    // and otherwise in double-double arithmetic or, after a double-double
+    // run, in MPFR.
     let reference = Precision::decimal(1300)?;
     let stored = Precision::decimal(700)?;
     let ten = |k: i64| reference.powi(&reference.i(10), k);
@@ -3706,22 +3722,23 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
         (100, 10, 350),
         (270, 10, 400),
     ];
-    let magnitudes = [-300_i64, -150, -30, 0, 30, 150, 300];
+    let magnitudes = [-300_i64, -150, -121, -120, -30, 0, 30, 120, 121, 150, 300];
     let bases = [(1, 3), (-2, 7), (5, 11), (1, 13)];
-    // (constant, its decimal exponent, below the double-double range)
-    let constants: [(&str, i64, bool); 6] = [
-        ("1", 0, false),
-        ("1/10^330", -330, true),
-        ("1/10^305", -305, true),
-        ("1/10^150", -150, false),
-        ("10^100", 100, false),
-        ("10^300", 300, false),
+    // (constant, its value, inside the double-double domain)
+    let constants: [(&str, ComplexFloat, bool); 8] = [
+        ("1", reference.i(1), true),
+        ("1/10^330", ten(-330), false),
+        ("1/10^305", ten(-305), false),
+        ("1/10^150", ten(-150), false),
+        ("10^100", ten(100), true),
+        ("10^300", ten(300), false),
+        ("1/2^395", reference.powi(&reference.i(2), -395), true),
+        ("1/2^401", reference.powi(&reference.i(2), -401), false),
     ];
     let mut summary = Vec::new();
-    for (k, &(constant, exponent, below)) in constants.iter().enumerate() {
-        let flow = plain_flow(&["x + 7/3"], &[vec![vec![constant]]], &[])?;
+    for (k, (constant, factor, constant_inside)) in constants.iter().enumerate() {
+        let flow = plain_flow(&["x + 7/3"], &[vec![vec![*constant]]], &[])?;
         let kernel = flow.system().kernel()?;
-        let factor = ten(exponent);
         let (mut completed, mut refused, mut worst) = (0, Vec::new(), 0.0_f64);
         for (i, &(digits, guard, arithmetic)) in settings.iter().enumerate() {
             let options = FlowOptions {
@@ -3788,7 +3805,7 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
                                 )
                             })
                             .collect::<Vec<_>>();
-                        let expected = scaled_logarithm(reference, &factor, &c, &x1, &truth);
+                        let expected = scaled_logarithm(reference, factor, &c, &x1, &truth);
                         let label = format!(
                             "c = {constant}, {digits}/{guard}+{arithmetic}, 10^{magnitude}, shape {shape}, evidence {evidence}"
                         );
@@ -3848,10 +3865,26 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
                                     &errors,
                                     &expected,
                                 ));
-                                // Constants below the double-double range
-                                // start in MPFR arithmetic.
-                                if below {
-                                    assert!(bits > 106 && escalations == 0, "{label}: {bits}");
+                                // The arithmetic of a request that fits
+                                // double-double arithmetic.
+                                let inside = *constant_inside
+                                    && values.iter().all(inside_domain)
+                                    && (evidence != 0
+                                        || shifts.iter().all(|shift| {
+                                            inside_domain(&ComplexFloat::new(
+                                                shift.clone(),
+                                                reference.real(0),
+                                            ))
+                                        }));
+                                if digits + guard + arithmetic <= 27 {
+                                    assert!(
+                                        if inside {
+                                            bits == 106 || escalations > 0
+                                        } else {
+                                            bits > 106 && escalations == 0
+                                        },
+                                        "{label}: {bits} bits after {escalations} escalations"
+                                    );
                                 }
                             }
                             Err(
@@ -3876,7 +3909,7 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
     }
     // With c = 1 as before, and with the small constants, at least eight
     // completions per refusal.
-    for &(constant, completed, refused) in &summary[..4] {
+    for &(constant, completed, refused) in summary[..4].iter().chain(&summary[6..]) {
         assert!(
             completed >= 8 * refused,
             "c = {constant}: {completed} {refused}"
@@ -3909,4 +3942,609 @@ fn scaled_logarithm(
             sum
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Sixth review follow-up (PR #34): one double-double domain
+// ---------------------------------------------------------------------------
+
+/// `Y(x1)` of `dY = eps M dlog(L) Y` for a constant matrix `M` from `Y(x0)`:
+/// with `lambda = log(L(x1) / L(x0))`,
+/// `Y_k(x1) = sum_j lambda^j / j! M^j Y_{k-j}(x0)`.
+fn matrix_logarithm(
+    p: Precision,
+    m: &[Vec<ComplexFloat>],
+    lambda: &ComplexFloat,
+    start: &[Vec<ComplexFloat>],
+) -> Vec<Vec<ComplexFloat>> {
+    let n = m.len();
+    let apply = |v: &[ComplexFloat]| -> Vec<ComplexFloat> {
+        (0..n)
+            .map(|i| (0..n).fold(p.zero(), |sum, j| p.add(&sum, &p.mul(&m[i][j], &v[j]))))
+            .collect()
+    };
+    (0..start.len())
+        .map(|k| {
+            let mut total = vec![p.zero(); n];
+            for j in 0..=k {
+                let mut v = start[k - j].clone();
+                let mut factor = p.i(1);
+                for t in 0..j {
+                    v = apply(&v);
+                    factor = p.div(&p.mul(&factor, lambda), &p.i(t as i64 + 1));
+                }
+                for (total, v) in total.iter_mut().zip(&v) {
+                    *total = p.add(total, &p.mul(&factor, v));
+                }
+            }
+            total
+        })
+        .collect()
+}
+
+/// Every coefficient of a result lies within its reported error of
+/// `expected`.
+fn covered_matrix(
+    p: Precision,
+    label: &str,
+    values: &[Vec<ComplexFloat>],
+    errors: &[Vec<Float>],
+    expected: &[Vec<ComplexFloat>],
+) {
+    for (order, ((row, error_row), expected_row)) in
+        values.iter().zip(errors).zip(expected).enumerate()
+    {
+        for (i, ((value, error), expected)) in
+            row.iter().zip(error_row).zip(expected_row).enumerate()
+        {
+            let difference = p.norm(&p.sub(value, expected));
+            assert!(
+                difference <= *error,
+                "{label}, order {order}, component {i}: true error {:.4e} exceeds the reported {:.4e}",
+                difference.as_raw(),
+                error.as_raw()
+            );
+        }
+    }
+}
+
+#[test]
+fn powers_lifted_by_large_letter_coefficients_run_in_multiprecision() -> Result<()> {
+    // Verification of the fifth follow-up, first blocker: in double-double
+    // arithmetic the powers of an accurate coordinate were formed below
+    // 2^-969 (subnormal low part) or 2^-1075 (zero) and then multiplied by a
+    // large letter coefficient, so that a term which had lost its precision,
+    // or vanished, entered the letter value. L = 10^290 x^2 + r with r^2 = x
+    // on [1, 2] 10^-190 returned Ok with a reported error of 1.4e-24 against
+    // a true one of 0.347; on [1, 2] 10^-195 and 10^-200, and 10^300 x^3 + r
+    // on [1, 2] 10^-125, the true errors were 1.9e-3, 6.1e-11 and 4.9e-13
+    // against 1.3e-24. These letter coefficients lie outside the double-
+    // double domain, so the kernels run in MPFR arithmetic from the start.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    for (coefficient, power, start, magnitude) in [
+        (290_i64, 2_i64, 190_i64, 0_i64),
+        (290, 2, 195, 0),
+        (290, 2, 200, 0),
+        (300, 3, 125, 0),
+        (300, 3, 125, 200),
+    ] {
+        let flow = root_letter_flow(&format!("10^{coefficient}*x^{power} + r"), "x")?;
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(&ten(coefficient), &reference.powi(x, power)),
+                &reference.pow(x, &half),
+            )
+        };
+        let (a, b) = (ten(-start), reference.mul(&reference.i(2), &ten(-start)));
+        let lambda = reference.log(&reference.div(&letter(&b), &letter(&a)));
+        let values = [reference.scale(&ten(magnitude), 1, 3), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        for settings in [options(16, 4), options(24, 3)] {
+            let label = format!(
+                "10^{coefficient} x^{power} + r on [1, 2] 10^-{start}, Y_0 = 10^{magnitude}/3, {}/{}",
+                settings.digits, settings.guard_digits
+            );
+            let outcome = covered_both_ways(
+                reference,
+                &label,
+                &flow,
+                &point(&[("x", &format!("1/10^{start}"))]),
+                &point(&[("x", &format!("2/10^{start}"))]),
+                Some(sheets.clone()),
+                &values,
+                &expected,
+                &settings,
+            )?;
+            ran_in_multiprecision(&label, outcome, true);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn divisions_by_letter_values_beyond_the_domain_run_in_multiprecision() -> Result<()> {
+    // Verification of the fifth follow-up, second blocker: double-double
+    // division multiplies the dividend by the reciprocal of the divisor, and
+    // for a letter value above 2^969 that reciprocal has a subnormal low
+    // part. L = 10^300 x + r with r^2 = x on [1, 1 + 10^-280] at 24 + 3
+    // digits, Y = (10^300 / 3, 0), returned Ok with a reported error of
+    // 5.3e-10 against a true one of 5.7e-5, beyond the requested digits; the
+    // root-free 10^300 x + 1 on [1, 1 + 10^-291] at 16 + 4 digits gave
+    // 5.7e-16 against 5.3e-21, and likewise on [1, 1 + 10^-285] and
+    // [1, 1 + 10^-290]. Such letter values, and the root letter's
+    // coefficient and the boundary value 10^300 / 3, lie outside the
+    // double-double domain: MPFR arithmetic from the start, or after the
+    // first chart for the root-free letter with the boundary value 1/3.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    for (root, gap, magnitude, digits, guard) in [
+        (true, 280_i64, 300_i64, 24, 3),
+        (true, 280, 300, 16, 4),
+        (false, 291, 300, 16, 4),
+        (false, 285, 300, 16, 4),
+        (false, 290, 300, 16, 4),
+        (false, 291, 300, 24, 3),
+        (false, 291, 0, 16, 4),
+        (false, 285, 0, 24, 3),
+    ] {
+        let (flow, sheets) = if root {
+            (root_letter_flow("10^300*x + r", "x")?, Some(sheets.clone()))
+        } else {
+            (
+                plain_flow(&["10^300*x + 1"], &[vec![vec!["1"]]], &[])?,
+                None,
+            )
+        };
+        let letter = |x: &ComplexFloat| {
+            let tail = if root {
+                reference.pow(x, &half)
+            } else {
+                reference.i(1)
+            };
+            reference.add(&reference.mul(&ten(300), x), &tail)
+        };
+        let b = reference.add(&reference.i(1), &ten(-gap));
+        let lambda = reference.log(&reference.div(&letter(&b), &letter(&reference.i(1))));
+        let values = [reference.scale(&ten(magnitude), 1, 3), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        let label = format!(
+            "10^300 x + {} on [1, 1 + 10^-{gap}], Y_0 = 10^{magnitude}/3, {digits}/{guard}",
+            if root { "r" } else { "1" }
+        );
+        let outcome = covered_both_ways(
+            reference,
+            &label,
+            &flow,
+            &point(&[("x", "1")]),
+            &point(&[("x", &format!("1 + 1/10^{gap}"))]),
+            sheets,
+            &values,
+            &expected,
+            &options(digits, guard),
+        )?;
+        ran_in_multiprecision(&label, outcome, root || magnitude > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn boundary_coefficients_beyond_the_domain_run_in_multiprecision() -> Result<()> {
+    // Verification of the fifth follow-up, third blocker: a boundary
+    // coefficient below 2^-1075 was imported into double-double arithmetic
+    // as zero, its series and local estimate were zero, and with complete
+    // zero errors nothing carried the lost value. dY = eps 10^300 dlog(x +
+    // 1/1000) Y with Y = (10^-330, 0, 0) from 0 to 1 at 16 + 4 digits
+    // returned Y(1) = 0 with errors 0 (true values 1e-330, 6.9e-30 and
+    // 2.4e271); the 2-D M = [[1, 10^305], [0, 1]] with Y = ((1/3, 10^-325),
+    // (0, 0)) reported 2.7e-23 against a true error of 6.9e-20. Boundary
+    // values outside the double-double domain select MPFR arithmetic from
+    // the start. There, the coefficient of 10^-330 carries the binary64 floor
+    // of the error accounts, 2.2e-308, which the constant 10^300 (or 10^305)
+    // amplifies beyond the requested digits: both reproducers are refused
+    // with Error::Accuracy instead of the wrong Ok. With the constant 10^100
+    // the same boundary value is transported in MPFR and covered, and a
+    // value just inside the domain stays in double-double arithmetic.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1")]);
+    let lambda = reference.log(&reference.i(1001));
+    let run = |flow: &RustFlow<CanonicalAlgebraicSystem>, values: &[Vec<ComplexFloat>]| {
+        let rows = values
+            .iter()
+            .map(|row| row.iter().map(|v| stored.round(v)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let errors = vec![vec![Float::with_val(stored.bits, 0); rows[0].len()]; rows.len()];
+        flow.system().kernel()?.transport(
+            &KernelRequest::new(&source, &destination, None, &rows, &errors, 600)
+                .with_complete_errors(true),
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    // (constant, its exponent, Y_0 exponent, the expected arithmetic, or
+    // None for a refusal)
+    for (constant, exponent, value, double_double) in [
+        ("10^300", 300_i64, -330_i64, None),
+        ("10^100", 100, -330, Some(false)),
+        ("10^100", 100, -121, Some(false)),
+        ("10^100", 100, -120, Some(true)),
+    ] {
+        let flow = plain_flow(&["x + 1/1000"], &[vec![vec![constant]]], &[])?;
+        let values = vec![
+            vec![ten(value)],
+            vec![reference.zero()],
+            vec![reference.zero()],
+        ];
+        let expected = matrix_logarithm(reference, &[vec![ten(exponent)]], &lambda, &values);
+        let label = format!("{constant} dlog(x + 1/1000), Y_0 = 10^{value}");
+        match (run(&flow, &values), double_double) {
+            (Ok(solution), Some(double_double)) => {
+                covered_matrix(
+                    reference,
+                    &label,
+                    &solution.coefficients,
+                    &solution.errors,
+                    &expected,
+                );
+                let diagnostics = &solution.diagnostics;
+                assert!(
+                    (diagnostics.working_bits == 106) == double_double
+                        && diagnostics.precision_escalations == 0,
+                    "{label}: {diagnostics:?}"
+                );
+            }
+            (Err(Error::Accuracy(_)), None) => {}
+            (outcome, _) => panic!("{label}: {outcome:?}"),
+        }
+    }
+    let flow = plain_flow(
+        &["x + 1/1000"],
+        &[vec![vec!["1", "10^305"], vec!["0", "1"]]],
+        &[],
+    )?;
+    let values = vec![
+        vec![reference.scale(&reference.i(1), 1, 3), ten(-325)],
+        vec![reference.zero(), reference.zero()],
+    ];
+    let outcome = run(&flow, &values);
+    assert!(matches!(outcome, Err(Error::Accuracy(_))), "{outcome:?}");
+    Ok(())
+}
+
+/// `sum_j lambda^j / j! start_{k-j}` for every epsilon order `k`: the transport
+/// of a scalar `dY = eps c dlog(L) Y` with `lambda = c log(L(x1) / L(x0))`.
+fn scalar_logarithm(
+    p: Precision,
+    lambda: &ComplexFloat,
+    start: &[ComplexFloat],
+) -> Vec<ComplexFloat> {
+    matrix_logarithm(
+        p,
+        &[vec![p.i(1)]],
+        lambda,
+        &start.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .map(|mut row| row.remove(0))
+    .collect()
+}
+
+/// Where a transport of the domain test runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Run {
+    /// In double-double arithmetic throughout.
+    DoubleDouble,
+    /// In MPFR arithmetic, chosen before any double-double run.
+    FromTheStart,
+    /// In MPFR arithmetic after a double-double run met a number outside the
+    /// domain at a chart.
+    Restarted,
+}
+
+#[test]
+fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> Result<()> {
+    // Sixth follow-up: double-double arithmetic keeps every number it
+    // imports or forms in the domain [2^-400, 2^400] (or exactly zero). For
+    // every kind of number, a case just inside the domain, which runs in
+    // double-double arithmetic, and cases just outside, which run in MPFR
+    // arithmetic from the start (numbers of the system and of the request)
+    // or after the first chart that forms them; at 16 + 4 and 24 + 3 digits,
+    // through `CanonicalKernel::transport` with complete zero errors and
+    // through `transport_from` with a claim of the requested digits plus
+    // five. Every result lies within its reported errors of the exact
+    // transport.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let two = |k: i64| reference.powi(&reference.i(2), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sqrt = |x: &ComplexFloat| reference.pow(x, &half);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let log_ratio = |a: &ComplexFloat, b: &ComplexFloat| reference.log(&reference.div(b, a));
+    let third = rational(1, 3);
+    let minus_two_sevenths = rational(-2, 7);
+    // log((1/8 + 7/3) / (7/3)) of the letter x + 7/3 from 0 to 1/8.
+    let shifted = reference.log(&rational(59, 56));
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let mut cases = Vec::new();
+    let plain = |letter: &str, constant: &str| plain_flow(&[letter], &[vec![vec![constant]]], &[]);
+    // Constants: c dlog(x + 7/3) on [0, 1/8], whose logarithmic derivative
+    // has size 3/56 (2^-4.2); 2^-400 is inside, but its product with that
+    // size is not.
+    for (constant, value, run) in [
+        ("1/2^395", two(-395), Run::DoubleDouble),
+        ("1/2^400", two(-400), Run::Restarted),
+        ("1/2^401", two(-401), Run::FromTheStart),
+        ("2^398", two(398), Run::DoubleDouble),
+        ("2^401", two(401), Run::FromTheStart),
+    ] {
+        cases.push((
+            format!("constant {constant}"),
+            plain("x + 7/3", constant)?,
+            ("0".to_string(), "1/8".to_string()),
+            None,
+            vec![third.clone(), minus_two_sevenths.clone()],
+            reference.mul(&value, &shifted),
+            run,
+        ));
+    }
+    // Boundary values.
+    for (label, values, run) in [
+        (
+            "2^-400",
+            vec![two(-400), minus_two_sevenths.clone()],
+            Run::DoubleDouble,
+        ),
+        (
+            "2^-401",
+            vec![two(-401), minus_two_sevenths.clone()],
+            Run::FromTheStart,
+        ),
+        (
+            "2^400",
+            vec![two(400), minus_two_sevenths.clone()],
+            Run::DoubleDouble,
+        ),
+        (
+            "2^401",
+            vec![two(401), minus_two_sevenths.clone()],
+            Run::FromTheStart,
+        ),
+        (
+            "0",
+            vec![reference.zero(), minus_two_sevenths.clone()],
+            Run::DoubleDouble,
+        ),
+        (
+            "second order 2^-401",
+            vec![third.clone(), two(-401)],
+            Run::FromTheStart,
+        ),
+        (
+            "second order -2^401",
+            vec![third.clone(), reference.neg(&two(401))],
+            Run::FromTheStart,
+        ),
+    ] {
+        cases.push((
+            format!("boundary value {label}"),
+            plain("x + 7/3", "1")?,
+            ("0".to_string(), "1/8".to_string()),
+            None,
+            values,
+            shifted.clone(),
+            run,
+        ));
+    }
+    // Coefficients at the end of a chart: 2^-390 and 2^399 dlog-transported
+    // stay inside, 2^-399 times the chart's 0.052 falls below the domain and
+    // 2^399 times 64 times it rises above.
+    for (constant, factor, magnitude, run) in [
+        ("1", 1, -390, Run::DoubleDouble),
+        ("1", 1, -399, Run::Restarted),
+        ("8", 8, 399, Run::DoubleDouble),
+        ("64", 64, 399, Run::Restarted),
+    ] {
+        cases.push((
+            format!("chart end, constant {constant}, Y_0 = 2^{magnitude}"),
+            plain("x + 7/3", constant)?,
+            ("0".to_string(), "1/8".to_string()),
+            None,
+            vec![two(magnitude), reference.zero()],
+            reference.mul(&reference.i(factor), &shifted),
+            run,
+        ));
+    }
+    // Coordinates of a letter with a root: x + r with r^2 = x on
+    // [1, 2] 2^-k, whose chart direction is a quarter of the segment's
+    // (the branch point at zero limits the step).
+    for (k, run) in [
+        (390, Run::DoubleDouble),
+        (399, Run::Restarted),
+        (401, Run::FromTheStart),
+    ] {
+        let (a, b) = (two(-k), reference.mul(&reference.i(2), &two(-k)));
+        let letter = |x: &ComplexFloat| reference.add(x, &sqrt(x));
+        cases.push((
+            format!("coordinates of x + r, r^2 = x, on [1, 2] 2^-{k}"),
+            root_letter_flow("x + r", "x")?,
+            (format!("1/2^{k}"), format!("2/2^{k}")),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&a), &letter(&b)),
+            run,
+        ));
+    }
+    // Powers of a coordinate: x^2 + r with r^2 = x + 1 on [1, 2] 2^-k.
+    for (k, run) in [(199, Run::DoubleDouble), (201, Run::Restarted)] {
+        let (a, b) = (two(-k), reference.mul(&reference.i(2), &two(-k)));
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(x, x),
+                &sqrt(&reference.add(x, &reference.i(1))),
+            )
+        };
+        cases.push((
+            format!("powers in x^2 + r, r^2 = x + 1, on [1, 2] 2^-{k}"),
+            root_letter_flow("x^2 + r", "x + 1")?,
+            (format!("1/2^{k}"), format!("2/2^{k}")),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&a), &letter(&b)),
+            run,
+        ));
+    }
+    // Letter coefficients: a x + r with r^2 = x + 1 on [1, 2]; with
+    // a = 2^400 the letter value leaves the domain after the first chart.
+    for (k, run) in [
+        (398, Run::DoubleDouble),
+        (400, Run::Restarted),
+        (401, Run::FromTheStart),
+    ] {
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(&two(k), x),
+                &sqrt(&reference.add(x, &reference.i(1))),
+            )
+        };
+        cases.push((
+            format!("coefficient 2^{k} in 2^{k} x + r, r^2 = x + 1"),
+            root_letter_flow(&format!("2^{k}*x + r"), "x + 1")?,
+            ("1".to_string(), "2".to_string()),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
+            run,
+        ));
+    }
+    // Letter values and their reciprocals: x + K on [1, 2], and x on
+    // [1, 2] 2^-k.
+    for (k, run) in [(398, Run::DoubleDouble), (401, Run::Restarted)] {
+        let letter = |x: &ComplexFloat| reference.add(x, &two(k));
+        cases.push((
+            format!("letter value x + 2^{k}"),
+            plain(&format!("x + 2^{k}"), "1")?,
+            ("1".to_string(), "2".to_string()),
+            None,
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
+            run,
+        ));
+    }
+    for (k, run) in [(390, Run::DoubleDouble), (401, Run::Restarted)] {
+        cases.push((
+            format!("letter value x on [1, 2] 2^-{k}"),
+            plain("x", "1")?,
+            (format!("1/2^{k}"), format!("2/2^{k}")),
+            None,
+            vec![third.clone(), minus_two_sevenths.clone()],
+            reference.log(&reference.i(2)),
+            run,
+        ));
+    }
+    // Radicands: the letter r with r^2 = x + K on [1, 2].
+    for (k, run) in [(398, Run::DoubleDouble), (401, Run::Restarted)] {
+        let letter = |x: &ComplexFloat| sqrt(&reference.add(x, &two(k)));
+        cases.push((
+            format!("radicand x + 2^{k} of the letter r"),
+            root_letter_flow("r", &format!("x + 2^{k}"))?,
+            ("1".to_string(), "2".to_string()),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
+            run,
+        ));
+    }
+    let mut counts = BTreeMap::new();
+    for (label, flow, (from, to), sheets, values, lambda, run) in &cases {
+        let expected = scalar_logarithm(reference, lambda, values);
+        for settings in [options(16, 4), options(24, 3)] {
+            let label = format!("{label}, {}/{}", settings.digits, settings.guard_digits);
+            for (bits, escalations) in covered_both_ways(
+                reference,
+                &label,
+                flow,
+                &point(&[("x", from.as_str())]),
+                &point(&[("x", to.as_str())]),
+                sheets.clone(),
+                values,
+                &expected,
+                &settings,
+            )? {
+                let observed = match (bits, escalations) {
+                    (106, 0) => Run::DoubleDouble,
+                    (_, 0) => Run::FromTheStart,
+                    _ => Run::Restarted,
+                };
+                assert!(
+                    observed == *run && (bits > 106) == (*run != Run::DoubleDouble),
+                    "{label}: {bits} bits after {escalations} escalations, expected {run:?}"
+                );
+                *counts.entry(format!("{run:?}")).or_insert(0) += 1;
+            }
+        }
+    }
+    // Errors of the boundary coefficients, through the kernel with complete
+    // errors: the true boundary is moved by the full error.
+    let flow = plain("x + 7/3", "1")?;
+    let kernel = flow.system().kernel()?;
+    let rows = vec![
+        vec![stored.round(&third)],
+        vec![stored.round(&minus_two_sevenths)],
+    ];
+    for (error, run) in [
+        (two(-400), Run::DoubleDouble),
+        (two(-401), Run::FromTheStart),
+        (reference.zero(), Run::DoubleDouble),
+    ] {
+        let errors = vec![
+            vec![Float::with_val(stored.bits, error.re.as_raw())],
+            vec![Float::with_val(stored.bits, 0)],
+        ];
+        let truth = [reference.add(&third, &error), minus_two_sevenths.clone()];
+        let expected = scalar_logarithm(reference, &shifted, &truth);
+        for settings in [options(16, 4), options(24, 3)] {
+            let label = format!(
+                "error {:e}, {}/{}",
+                error.re.to_f64(),
+                settings.digits,
+                settings.guard_digits
+            );
+            let solution = kernel.transport(
+                &KernelRequest::new(
+                    &point(&[("x", "0")]),
+                    &point(&[("x", "1/8")]),
+                    None,
+                    &rows,
+                    &errors,
+                    600,
+                )
+                .with_complete_errors(true),
+                &settings,
+                &RunContext::default(),
+            )?;
+            covered(
+                reference,
+                &label,
+                &solution.coefficients,
+                &solution.errors,
+                &expected,
+            );
+            let diagnostics = &solution.diagnostics;
+            assert!(
+                (diagnostics.working_bits == 106) == (run == Run::DoubleDouble)
+                    && diagnostics.precision_escalations == 0,
+                "{label}: {diagnostics:?}"
+            );
+            *counts.entry(format!("{run:?}")).or_insert(0) += 1;
+        }
+    }
+    eprintln!("double-double domain edges: {counts:?}");
+    Ok(())
 }
