@@ -105,6 +105,15 @@ impl CanonicalKernel {
     /// In double-double arithmetic every series that is a factor of a
     /// product lies in the domain (see [`in_domain`]): each partial product
     /// of a term, and the polynomial factor of a root monomial.
+    ///
+    /// The sizes of the result's terms count every term with its number of
+    /// rounded factors, coordinates and roots (at least one, for the
+    /// coefficient alone): the rounding of each factor, and each product with
+    /// it, moves the term and its Taylor coefficients by about one unit of
+    /// their sizes. Where `x` and `y` round to the same number, `x^P - y^P`
+    /// is zero in the working arithmetic at every point, while the rounding of
+    /// the coordinates alone moves its value by up to `P` units of the terms
+    /// and its derivative coefficients by up to `P - 1` more.
     pub(super) fn polynomial_series<A: Arithmetic>(
         &self,
         ar: A,
@@ -142,30 +151,44 @@ impl CanonicalKernel {
                     "the polynomial factor of a root monomial in a letter",
                 )?;
             }
+            let root_factors = self.patterns[group.pattern]
+                .iter()
+                .map(|&(_, power)| usize::from(power))
+                .sum::<usize>();
+            let factors = |term: &NumericTerm<A::Number>| {
+                (term
+                    .exponents
+                    .iter()
+                    .map(|&e| usize::from(e))
+                    .sum::<usize>()
+                    + root_factors)
+                    .max(1) as f64
+            };
             let leading = group
                 .terms
                 .iter()
                 .map(|term| {
-                    term.exponents.iter().zip(center_moduli).fold(
-                        term.magnitude,
-                        |product, (&e, &modulus)| {
-                            let power = modulus.powi(i32::from(e));
-                            if power >= f64::MIN_POSITIVE || modulus == 0.0 || e == 0 {
-                                mul_up(product, power)
-                            } else {
-                                // Below the binary64 range: one factor at a
-                                // time from the coefficient's modulus.
-                                (0..e).fold(product, |product, _| mul_up(product, modulus))
-                            }
-                        },
-                    )
+                    factors(term)
+                        * term.exponents.iter().zip(center_moduli).fold(
+                            term.magnitude,
+                            |product, (&e, &modulus)| {
+                                let power = modulus.powi(i32::from(e));
+                                if power >= f64::MIN_POSITIVE || modulus == 0.0 || e == 0 {
+                                    mul_up(product, power)
+                                } else {
+                                    // Below the binary64 range: one factor at a
+                                    // time from the coefficient's modulus.
+                                    (0..e).fold(product, |product, _| mul_up(product, modulus))
+                                }
+                            },
+                        )
                 })
                 .sum::<f64>();
             // The same with the moduli of all coefficients: one factor of a
             // coordinate at a time, so that no power leaves the binary64
             // range before its coefficient scales it.
             let sizes = group.terms.iter().map(|term| {
-                term.exponents.iter().zip(coordinates).fold(
+                let sizes = term.exponents.iter().zip(coordinates).fold(
                     Sizes {
                         value: term.magnitude,
                         rest: 0.0,
@@ -173,14 +196,15 @@ impl CanonicalKernel {
                     |product, (&e, &coordinate)| {
                         (0..e).fold(product, |product, _| product.times(coordinate))
                     },
-                )
+                );
+                (factors(term), sizes)
             });
             if group.pattern == 0 {
                 for (total, value) in result.iter_mut().zip(&line) {
                     *total = ar.add(total, value);
                 }
                 scale += leading;
-                spread += sizes.map(|term| term.rest).sum::<f64>();
+                spread += sizes.map(|(count, term)| count * term.rest).sum::<f64>();
             } else {
                 let roots = &patterns[group.pattern];
                 for (i, a) in line.iter().enumerate() {
@@ -190,7 +214,9 @@ impl CanonicalKernel {
                 }
                 scale += mul_up(leading, ar.magnitude(&roots[0]));
                 let root = pattern_sizes[group.pattern];
-                spread += sizes.map(|term| term.times(root).rest).sum::<f64>();
+                spread += sizes
+                    .map(|(count, term)| count * term.times(root).rest)
+                    .sum::<f64>();
             }
         }
         Ok(Evaluated {
@@ -479,11 +505,15 @@ impl CanonicalKernel {
             let p = round(&lines.p)?;
             let q = round(&lines.q)?;
             let q_m = series_product(ar, &q, &numerical.patterns[pattern], order + 1);
-            let scale = ar.magnitude(&p[0]) + ar.magnitude(&q_m[0]);
+            // P and Q are rounded once from exact numbers; Q m carries the
+            // rounding of every root of m, as in `polynomial_series`.
+            let roots = self.patterns[pattern].len().max(1) as f64;
+            let scale = ar.magnitude(&p[0]) + roots * ar.magnitude(&q_m[0]);
             let spread = Sizes::of(ar, &p).rest
-                + Sizes::of(ar, &q)
-                    .times(numerical.pattern_sizes[pattern])
-                    .rest;
+                + roots
+                    * Sizes::of(ar, &q)
+                        .times(numerical.pattern_sizes[pattern])
+                        .rest;
             let sum = p
                 .iter()
                 .zip(&q_m)

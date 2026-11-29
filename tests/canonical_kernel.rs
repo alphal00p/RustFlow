@@ -5206,3 +5206,237 @@ fn root_sheets_at_the_ends_follow_the_exact_radicand_values() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn letter_rounding_counts_the_rounded_factors_of_every_term() -> Result<()> {
+    // Seventh follow-up (fourth review, finding 2): the rounding estimate of
+    // a letter part with roots scaled the moduli of its terms by a fixed
+    // number of rounding units, whatever the number of rounded factors of a
+    // term. The rounding of each coordinate moves x^P by P times that, and
+    // the derivative coefficients of x^P - y^P by up to P - 1 times more.
+    // Where x and y round to the same number, x^P - y^P is zero in the
+    // working arithmetic at every point, and the defect cannot see its true
+    // value and slope: the reported error of Y = (1, 0) transported along
+    // the review's segments fell short by (P - 1)/8 in MPFR and (P - 1)/32 in
+    // double-double arithmetic (true/reported 1.9 at P = 16 in MPFR, 1.1 at
+    // P = 36 in double-double). The terms now enter the estimate with their
+    // factor counts. Along the review's segments the exact restriction of the
+    // letter's norm has a degree up to 2P: with x and y moving together its
+    // zeros are not resolved by the root finder from P = 48 on
+    // (Error::Numerical), and with x moving alone its exact segment decision
+    // takes tens of seconds from P = 36 on. Segments along which x and y stay
+    // fixed, and the letter moves through u or w, reach P = 64 at the cost of
+    // a quadratic norm: x^P - y^P
+    // times a moving u (its derivative coefficients) and x^P - y^P plus a
+    // moving w (its value). Letter parts evaluated numerically (a radicand
+    // with a denominator) and of the shape P + Q m (a polynomial radicand).
+    let reference = Precision::decimal(1400)?;
+    let two = |k: i64| reference.powi(&reference.i(2), k);
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let half = rational(1, 2);
+    let sqrt = |x: &ComplexFloat| reference.pow(x, &half);
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let values = [reference.i(1), reference.zero()];
+    // Coordinates x0 = c + o and y0 = c - o that round to the same number:
+    // at 209 bits (MPFR at 40 + 10 digits) and at 106 bits.
+    let pair = |center: (&str, ComplexFloat), offset: (&str, ComplexFloat)| {
+        [
+            (
+                format!("{} + {}", center.0, offset.0),
+                reference.add(&center.1, &offset.1),
+            ),
+            (
+                format!("{} - {}", center.0, offset.0),
+                reference.sub(&center.1, &offset.1),
+            ),
+        ]
+    };
+    let mpfr_offset = reference.mul(&reference.i(511), &two(-218));
+    let dd_offset = reference.mul(&reference.i(511), &two(-116));
+    let mpfr_one = pair(
+        ("1 + 1/2^200", reference.add(&reference.i(1), &two(-200))),
+        ("511/2^218", mpfr_offset.clone()),
+    );
+    let dd_one = pair(
+        (
+            "1 + 9/2^56",
+            reference.add(&reference.i(1), &reference.mul(&reference.i(9), &two(-56))),
+        ),
+        ("511/2^116", dd_offset.clone()),
+    );
+    let mpfr_three_halves = pair(("3/2", rational(3, 2)), ("511/2^218", mpfr_offset));
+    let dd_three_halves = pair(("3/2", rational(3, 2)), ("511/2^116", dd_offset));
+    let z = ("1".to_owned(), reference.i(1));
+    let moved = |p: &(String, ComplexFloat), text: &str, value: &ComplexFloat| {
+        (format!("{} + {text}", p.0), reference.add(&p.1, value))
+    };
+    for (radicand, root, part) in [
+        ("(z + 10)/(z + 11)", sqrt(&rational(11, 12)), "numerical"),
+        ("z + 10", sqrt(&reference.i(11)), "P + Q m"),
+    ] {
+        for power in [16_i64, 24, 36, 48, 64] {
+            // (label, letter, its variables, start, end, settings, the
+            // letter's value at a point)
+            type Value<'a> = Box<dyn Fn(&[(String, ComplexFloat)]) -> ComplexFloat + 'a>;
+            let difference = move |point: &[(String, ComplexFloat)]| {
+                reference.sub(
+                    &reference.powi(&point[0].1, power),
+                    &reference.powi(&point[1].1, power),
+                )
+            };
+            let plus_root =
+                |term: ComplexFloat| reference.add(&reference.add(&reference.i(1), &root), &term);
+            let mut cases: Vec<(
+                String,
+                String,
+                Vec<&str>,
+                Vec<(String, ComplexFloat)>,
+                Vec<(String, ComplexFloat)>,
+                FlowOptions,
+                Value,
+            )> = Vec::new();
+            if power <= 36 {
+                let scaled: Value =
+                    Box::new(|point| plus_root(reference.mul(&ten(-10), &difference(point))));
+                let plain: Value = Box::new(|point| plus_root(difference(point)));
+                cases.push((
+                    "x and y moving, MPFR".into(),
+                    format!("1 + r + (x^{power} - y^{power})/10^10"),
+                    vec!["x", "y", "z"],
+                    vec![mpfr_one[0].clone(), mpfr_one[1].clone(), z.clone()],
+                    vec![
+                        moved(&mpfr_one[0], "1/2^40", &two(-40)),
+                        moved(&mpfr_one[1], "1/2^40", &two(-40)),
+                        z.clone(),
+                    ],
+                    options(40, 10),
+                    scaled,
+                ));
+                cases.push((
+                    "x and y moving, double-double".into(),
+                    format!("1 + r + x^{power} - y^{power}"),
+                    vec!["x", "y", "z"],
+                    vec![dd_one[0].clone(), dd_one[1].clone(), z.clone()],
+                    vec![
+                        moved(&dd_one[0], "1/10^12", &ten(-12)),
+                        moved(&dd_one[1], "1/10^12", &ten(-12)),
+                        z.clone(),
+                    ],
+                    options(16, 4),
+                    plain,
+                ));
+            }
+            if power <= 24 {
+                let scaled: Value =
+                    Box::new(|point| plus_root(reference.mul(&ten(-10), &difference(point))));
+                cases.push((
+                    "x moving, MPFR".into(),
+                    format!("1 + r + (x^{power} - y^{power})/10^10"),
+                    vec!["x", "y", "z"],
+                    vec![
+                        mpfr_three_halves[0].clone(),
+                        mpfr_three_halves[1].clone(),
+                        z.clone(),
+                    ],
+                    vec![
+                        moved(&mpfr_three_halves[0], "1/2^40", &two(-40)),
+                        mpfr_three_halves[1].clone(),
+                        z.clone(),
+                    ],
+                    options(40, 10),
+                    scaled,
+                ));
+            }
+            for (label, start, settings, letter, scale) in [
+                (
+                    "u moving, MPFR",
+                    &mpfr_one,
+                    options(40, 10),
+                    format!("1 + r + (x^{power} - y^{power})*u/10^10"),
+                    ten(-10),
+                ),
+                (
+                    "u moving, double-double",
+                    &dd_one,
+                    options(16, 4),
+                    format!("1 + r + (x^{power} - y^{power})*u"),
+                    reference.i(1),
+                ),
+            ] {
+                let value: Value = Box::new(move |point| {
+                    plus_root(
+                        reference.mul(&scale, &reference.mul(&difference(point), &point[3].1)),
+                    )
+                });
+                cases.push((
+                    label.into(),
+                    letter,
+                    vec!["x", "y", "z", "u"],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("1".into(), reference.i(1)),
+                    ],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("2".into(), reference.i(2)),
+                    ],
+                    settings,
+                    value,
+                ));
+            }
+            for (label, start, settings) in [
+                ("w moving, MPFR", &mpfr_three_halves, options(40, 10)),
+                ("w moving, double-double", &dd_three_halves, options(16, 4)),
+            ] {
+                let value: Value =
+                    Box::new(|point| plus_root(reference.add(&difference(point), &point[3].1)));
+                cases.push((
+                    label.into(),
+                    format!("1 + r + x^{power} - y^{power} + w"),
+                    vec!["x", "y", "z", "w"],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("0".into(), reference.zero()),
+                    ],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("1".into(), reference.i(1)),
+                    ],
+                    settings,
+                    value,
+                ));
+            }
+            for (label, letter, variables, start, end, settings, value) in cases {
+                let at = |point: &[(String, ComplexFloat)]| {
+                    variables
+                        .iter()
+                        .zip(point)
+                        .map(|(variable, (text, _))| (symbol(variable), atom(text)))
+                        .collect::<BTreeMap<_, _>>()
+                };
+                let lambda = reference.log(&reference.div(&value(&end), &value(&start)));
+                covered_both_ways(
+                    reference,
+                    &format!("{label}, P = {power}, {part}"),
+                    &scalar_flow(&variables, &[(&letter, "1")], &[("r", radicand)])?,
+                    &at(&start),
+                    &at(&end),
+                    Some(sheets.clone()),
+                    &values,
+                    &scalar_logarithm(reference, &lambda, &values),
+                    &settings,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
