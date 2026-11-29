@@ -1631,6 +1631,121 @@ fn numbers_outside_the_double_double_domain_restart_in_multiprecision() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn wide_zeros_and_infinities_keep_their_values() {
+    // Fourth review, finding 3: a product or quotient with a zero factor
+    // kept the exponents of its factors, and `normal` multiplied zero by
+    // 2^exponent: zero times infinity beyond 2^1023, a NaN account. A sum
+    // with an infinite account shifted it by 2^-1075: infinity times zero.
+    let huge = Wide::from(3.0).scaled(1500);
+    let tiny = Wide::from(3.0).scaled(-1500);
+    for zero in [
+        huge.times(0.0),
+        tiny.times(0.0),
+        Wide::from(0.0)
+            .times(1e300)
+            .times(1e300)
+            .times(1e300)
+            .times(1e300),
+        Wide::from(0.0)
+            .over(1e-300)
+            .over(1e-300)
+            .over(1e-300)
+            .over(1e-300),
+        Wide::from(0.0).scaled(5000),
+        huge.times(0.0).scaled(-5000).over(1e-300),
+    ] {
+        assert_eq!(zero.value(), 0.0);
+        assert_eq!(zero.normal(), Some(0.0));
+        assert_eq!(zero.plus(tiny).value(), tiny.value());
+        assert_eq!(tiny.plus(zero).normal(), None);
+        assert_eq!(zero.plus(huge).value(), f64::INFINITY);
+        assert_eq!(zero.larger(tiny).value(), tiny.value());
+    }
+    let infinite = Wide::from(f64::INFINITY);
+    let nan = Wide::from(f64::NAN);
+    for finite in [
+        Wide::ZERO,
+        Wide::from(1.0).scaled(2000),
+        Wide::from(1.0).scaled(-2000),
+        Wide::from(5.0),
+    ] {
+        assert_eq!(finite.plus(infinite).value(), f64::INFINITY);
+        assert_eq!(infinite.plus(finite).value(), f64::INFINITY);
+        assert!(finite.plus(nan).value().is_nan());
+        assert!(nan.plus(finite).value().is_nan());
+    }
+    assert!(infinite.plus(nan).value().is_nan());
+    assert!(nan.plus(infinite).value().is_nan());
+    assert_eq!(infinite.plus(infinite).value(), f64::INFINITY);
+    // An exact zero factor gives zero also for an infinite account, which
+    // stands for a finite bound beyond binary64; NaN is kept.
+    assert_eq!(infinite.over(3.0).times(0.0).value(), 0.0);
+    assert_eq!(Wide::ZERO.times(f64::INFINITY).value(), 0.0);
+    assert!(nan.times(0.0).value().is_nan());
+    assert!(Wide::ZERO.times(f64::NAN).value().is_nan());
+    // The letter estimate of a letter constant along the segment whose terms
+    // exceed binary64: its scale is infinite, its derivative exactly zero.
+    let p = Precision { bits: 300 };
+    let constant = logarithm(p, vec![p.one(), p.zero(), p.zero()], f64::INFINITY, 0.0, 2)
+        .unwrap()
+        .error;
+    assert_eq!((constant.value(), constant.normal()), (0.0, Some(0.0)));
+    // Sizes of such terms: a zero size times an infinite one is zero.
+    assert_eq!(size_product(f64::INFINITY, 0.0), 0.0);
+    assert_eq!(size_product(0.0, f64::INFINITY), 0.0);
+    assert_eq!(size_product(f64::INFINITY, 2.0), f64::INFINITY);
+    assert!(size_product(f64::NAN, 0.0).is_nan());
+    assert_eq!(size_product(1e-200, 1e-200), f64::MIN_POSITIVE);
+    let term = Sizes {
+        value: f64::INFINITY,
+        rest: 0.0,
+    };
+    let constant = Sizes {
+        value: 1.0,
+        rest: 0.0,
+    };
+    assert_eq!(term.times(constant).rest, 0.0);
+    // Entry estimates of zero letters stay plain zeros.
+    let constants = vec![vec![(0_usize, (), 1e300)], vec![(0, (), 1e-300)]];
+    match entry_rounding(&constants, &[huge.times(0.0)]) {
+        EntryRounding::Plain(errors) => assert_eq!(errors, vec![0.0, 0.0]),
+        EntryRounding::Wide(_) => panic!("zero estimates are plain"),
+    }
+}
+
+#[test]
+fn geometric_tails_carry_terms_whose_powers_leave_the_binary64_range() {
+    // Fourth review, finding 5: the carried term multiplied each of the last
+    // six terms by a power of the ratio formed first, which vanishes below
+    // 2^-1074 although its product with a large term is normal.
+    let ratio = power_of_two(-220);
+    let terms = [1e300, 0.0, 0.0, 0.0, 0.0, 0.0];
+    // 1e300 2^-1100 2 ratio / (1 - ratio), exactly up to rounding.
+    let carried = 1e300 * power_of_two(-1000) * power_of_two(-100);
+    let expected = 2.0 * carried * ratio;
+    let tail = geometric_tail(&terms, ratio);
+    assert!(
+        tail >= expected * (1.0 - 1e-15) && tail <= expected * (1.0 + 1e-15),
+        "{tail:e} {expected:e}"
+    );
+}
+
+#[test]
+fn derivative_rounding_of_huge_spreads_keeps_its_exponent() {
+    // Fourth review, finding 6: four times a spread above f64::MAX / 4
+    // overflowed before the division by the value.
+    let p = Precision { bits: 300 };
+    let error = logarithm(p, vec![p.one(), p.one()], 1.0, f64::MAX, 2)
+        .unwrap()
+        .error;
+    let expected = Wide::from(f64::MAX)
+        .times(4.0)
+        .scaled(p.operation_exponent());
+    assert!(error.value().is_finite());
+    assert_eq!(error.value(), expected.value());
+}
+
+#[test]
 fn every_component_of_a_double_double_number_lies_in_the_domain() {
     // Fourth review, blocker: a complex number was measured by the sum of
     // the moduli of its components, so a component far below the domain,

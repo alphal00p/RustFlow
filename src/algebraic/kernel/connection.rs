@@ -49,11 +49,13 @@ impl Sizes {
         }
     }
 
-    /// Sizes of a product, without cancellation between its terms.
+    /// Sizes of a product, without cancellation between its terms; a zero
+    /// size times an infinite one is zero (see [`size_product`]).
     pub(super) fn times(self, other: Self) -> Self {
         Self {
-            value: mul_up(self.value, other.value),
-            rest: mul_up(self.value, other.rest) + mul_up(self.rest, other.value + other.rest),
+            value: size_product(self.value, other.value),
+            rest: size_product(self.value, other.rest)
+                + size_product(self.rest, other.value + other.rest),
         }
     }
 }
@@ -174,11 +176,12 @@ impl CanonicalKernel {
                             |product, (&e, &modulus)| {
                                 let power = modulus.powi(i32::from(e));
                                 if power >= f64::MIN_POSITIVE || modulus == 0.0 || e == 0 {
-                                    mul_up(product, power)
+                                    size_product(product, power)
                                 } else {
                                     // Below the binary64 range: one factor at a
                                     // time from the coefficient's modulus.
-                                    (0..e).fold(product, |product, _| mul_up(product, modulus))
+                                    (0..e)
+                                        .fold(product, |product, _| size_product(product, modulus))
                                 }
                             },
                         )
@@ -678,8 +681,9 @@ pub(super) fn logarithm<A: Arithmetic>(
         error
     } else {
         error.larger(
-            Wide::from(4.0 * spread)
+            Wide::from(spread)
                 .over(leading)
+                .times(4.0)
                 .scaled(ar.operation_exponent()),
         )
     };

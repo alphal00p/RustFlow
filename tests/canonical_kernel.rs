@@ -5440,3 +5440,46 @@ fn letter_rounding_counts_the_rounded_factors_of_every_term() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn letter_estimates_that_vanish_with_wide_exponents_stay_zero() -> Result<()> {
+    // Seventh follow-up (fourth review, finding 3): the transport of
+    // dY = eps (dlog(w + 1) + dlog(10^200 x - 10^200 y + (r + s)/10^200)) Y,
+    // r^2 = z + 1, s^2 = z + 2, along w, a plain logarithm of 2, failed with a
+    // nonfinite error account. The second letter, constant along the segment,
+    // is stored as 10^400 x - 10^400 y + r + s: the sizes of its terms exceed
+    // binary64, and infinity times the zero sizes of its constant factors was
+    // a NaN; a zero rounding estimate also kept the exponents of its factors,
+    // which beyond 2^1023 made its binary64 value zero times infinity. Both
+    // are zero now.
+    let reference = Precision::decimal(1400)?;
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let flow = scalar_flow(
+        &["w", "x", "y", "z"],
+        &[
+            ("w + 1", "1"),
+            ("10^200*x - 10^200*y + (r + s)/10^200", "1"),
+        ],
+        &[("r", "z + 1"), ("s", "z + 2")],
+    )?;
+    let sheets = germ(&[("r", RootSheet::Principal), ("s", RootSheet::Principal)]);
+    let values = [rational(1, 3), rational(-2, 7)];
+    let expected = scalar_logarithm(reference, &reference.log(&reference.i(2)), &values);
+    for settings in [options(16, 4), options(30, 10)] {
+        covered_both_ways(
+            reference,
+            &format!(
+                "constant letter cancelling to 10^-200, {}/{}",
+                settings.digits, settings.guard_digits
+            ),
+            &flow,
+            &point(&[("w", "0"), ("x", "1"), ("y", "1"), ("z", "1")]),
+            &point(&[("w", "1"), ("x", "1"), ("y", "1"), ("z", "1")]),
+            Some(sheets.clone()),
+            &values,
+            &expected,
+            &settings,
+        )?;
+    }
+    Ok(())
+}

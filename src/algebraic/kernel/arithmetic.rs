@@ -200,6 +200,19 @@ pub(super) fn mul_up(a: f64, b: f64) -> f64 {
     }
 }
 
+/// `a * b` of nonnegative sizes: zero when either is exactly zero, also next
+/// to an infinite one, which stands for a finite size beyond the binary64
+/// range (a letter coefficient of `10^400`); otherwise [`mul_up`]. NaN passes
+/// through.
+#[inline(always)]
+pub(super) fn size_product(a: f64, b: f64) -> f64 {
+    if (a == 0.0 && !b.is_nan()) || (b == 0.0 && !a.is_nan()) {
+        0.0
+    } else {
+        mul_up(a, b)
+    }
+}
+
 /// `a / b` of a nonnegative account by a positive finite scale, raised to
 /// `f64::MIN_POSITIVE` if `a` is positive and the quotient is below the
 /// normal range. NaN passes through.
@@ -346,7 +359,8 @@ pub(super) fn scaled_decimal_floor(scale: f64, digits: u32) -> f64 {
 /// `10^308` before the result is an error of a coefficient. Each operation
 /// rounds the mantissas once and adds exponents exactly, so wherever the
 /// plain binary64 products stay in the normal range the result equals them
-/// bit for bit.
+/// bit for bit. A zero account is zero whatever exponents its factors bring,
+/// and NaN and infinity carry no exponent.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Wide {
     /// Zero, NaN, infinity, or in `[1, 2)`.
@@ -360,61 +374,71 @@ impl Wide {
         exponent: 0,
     };
 
+    /// `mantissa * 2^exponent` for a mantissa from `split`: zero, NaN and
+    /// infinity with the exponent zero.
+    fn new(mantissa: f64, exponent: i64) -> Self {
+        if mantissa == 0.0 {
+            Self::ZERO
+        } else if mantissa.is_finite() {
+            Self { mantissa, exponent }
+        } else {
+            Self {
+                mantissa,
+                exponent: 0,
+            }
+        }
+    }
+
     /// `value` with its binary exponent split off.
     pub(super) fn from(value: f64) -> Self {
         let (mantissa, exponent) = split(value);
         Self { mantissa, exponent }
     }
 
-    /// `self * factor`.
+    /// `self * factor`. A zero factor or account gives zero also next to an
+    /// infinite one, which stands for a finite bound beyond the binary64
+    /// range; a NaN is kept.
     pub(super) fn times(self, factor: f64) -> Self {
+        if (factor == 0.0 && !self.mantissa.is_nan()) || (self.mantissa == 0.0 && !factor.is_nan())
+        {
+            return Self::ZERO;
+        }
         let (mantissa, exponent) = split(factor);
         let (mantissa, shift) = split(self.mantissa * mantissa);
-        Self {
-            mantissa,
-            exponent: self.exponent + exponent + shift,
-        }
+        Self::new(mantissa, self.exponent + exponent + shift)
     }
 
     /// `self / divisor` for a positive divisor.
     pub(super) fn over(self, divisor: f64) -> Self {
         let (mantissa, exponent) = split(divisor);
         let (mantissa, shift) = split(self.mantissa / mantissa);
-        Self {
-            mantissa,
-            exponent: self.exponent - exponent + shift,
-        }
+        Self::new(mantissa, self.exponent - exponent + shift)
     }
 
     /// `self * 2^exponent`, exactly.
     pub(super) fn scaled(self, exponent: i64) -> Self {
-        Self {
-            mantissa: self.mantissa,
-            exponent: self.exponent + exponent,
-        }
+        Self::new(self.mantissa, self.exponent + exponent)
     }
 
     /// `self + other`; a term below `2^-1074` of the other is below the
-    /// rounding of the sum.
+    /// rounding of the sum. Accounts are nonnegative: a NaN is kept, and an
+    /// infinite account absorbs every other.
     pub(super) fn plus(self, other: Self) -> Self {
-        let (large, small) = if !(other.mantissa.is_finite() && other.mantissa != 0.0)
-            || (self.mantissa.is_finite()
-                && self.mantissa != 0.0
-                && self.exponent >= other.exponent)
-        {
-            (self, other)
-        } else {
-            (other, self)
-        };
+        if !self.mantissa.is_finite() || !other.mantissa.is_finite() {
+            return Self::new(self.mantissa + other.mantissa, 0);
+        }
+        let (large, small) =
+            if other.mantissa == 0.0 || (self.mantissa != 0.0 && self.exponent >= other.exponent) {
+                (self, other)
+            } else {
+                (other, self)
+            };
         if small.mantissa == 0.0 {
             return large;
         }
         let shift = (small.exponent - large.exponent).max(-1075) as i32;
         let (mantissa, carry) = split(large.mantissa + small.mantissa * power_of_two(shift));
-        Self {
-            mantissa,
-            exponent: large.exponent + carry,
-        }
+        Self::new(mantissa, large.exponent + carry)
     }
 
     /// The larger of two accounts; a NaN is kept.
@@ -454,9 +478,11 @@ impl Wide {
 
     /// The value, if it lies in the binary64 normal range or is zero.
     pub(super) fn normal(self) -> Option<f64> {
-        (self.mantissa == 0.0
-            || (self.mantissa.is_finite() && (-1022..=1023).contains(&self.exponent)))
-        .then(|| self.mantissa * power_of_two(self.exponent as i32))
+        if self.mantissa == 0.0 {
+            return Some(0.0);
+        }
+        (self.mantissa.is_finite() && (-1022..=1023).contains(&self.exponent))
+            .then(|| self.mantissa * power_of_two(self.exponent as i32))
     }
 }
 

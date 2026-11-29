@@ -45,12 +45,20 @@ pub(super) fn geometric_tail(terms: &[f64], ratio: f64) -> f64 {
 }
 
 /// The largest of the last six terms, each carried to the last index as if
-/// the terms fell like `ratio^l`.
+/// the terms fell like `ratio^l`. Where a power of the ratio leaves the
+/// binary64 normal range, the term is carried one factor at a time instead:
+/// the power alone loses its precision or vanishes, its product with a large
+/// term need not.
 fn carried_term(terms: &[f64], ratio: f64) -> f64 {
     let mut carried = 0.0_f64;
     let mut power = 1.0;
-    for &term in terms.iter().rev().take(6) {
-        carried = nan_max(carried, term * power);
+    for (steps, &term) in terms.iter().rev().take(6).enumerate() {
+        let term = if power >= f64::MIN_POSITIVE {
+            term * power
+        } else {
+            (0..steps).fold(term, |term, _| term * ratio)
+        };
+        carried = nan_max(carried, term);
         power *= ratio;
     }
     carried
@@ -478,13 +486,14 @@ impl<A: Arithmetic> Run<'_, A> {
             .iter()
             .map(|series| series.iter().map(|a| ar.magnitude(a)).collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        // The largest modulus of every component's series. In double-double
-        // arithmetic none lies above the domain (an overflow is infinite).
+        // The largest modulus of every component's series, NaN if one is. In
+        // double-double arithmetic none lies above the domain (an overflow
+        // is infinite) or is NaN.
         let solution_scales = solution_moduli
             .iter()
-            .map(|moduli| moduli.iter().copied().fold(0.0, f64::max))
+            .map(|moduli| moduli.iter().copied().fold(0.0, nan_max))
             .collect::<Vec<_>>();
-        if ar.bounded() && solution_scales.iter().any(|&scale| scale > DOMAIN_HIGH) {
+        if ar.bounded() && solution_scales.iter().any(|&scale| !(scale <= DOMAIN_HIGH)) {
             return Err(outside_double_double(
                 "the solution's series at a chart center",
             ));
