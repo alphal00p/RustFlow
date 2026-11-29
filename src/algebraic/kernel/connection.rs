@@ -261,6 +261,42 @@ impl CanonicalKernel {
             .collect()
     }
 
+    /// The principal root of every registered radicand at the exact segment
+    /// point `parameter`, an end of the segment, where the sheets of the
+    /// request and of the returned germ are defined: from the exact value of
+    /// the radicand there, divided exactly for a radicand with a denominator
+    /// (see [`exact_principal_sqrt`]). The value rounded, or a quotient formed,
+    /// in the working arithmetic can lie on the other side of the negative
+    /// real axis.
+    pub(super) fn principal_roots<A: Arithmetic>(
+        &self,
+        ar: A,
+        exact: &ExactLine<'_>,
+        parameter: &Rational,
+    ) -> Result<Vec<A::Number>> {
+        exact
+            .radicands
+            .iter()
+            .map(|(numerator, denominator)| {
+                let mut value = numerator.value(parameter);
+                if let Some(denominator) = denominator {
+                    let divisor = denominator.value(parameter);
+                    if Exact.is_zero(&divisor) {
+                        return Err(Error::Numerical(
+                            "an end of the segment lies on a pole of a registered radicand".into(),
+                        ));
+                    }
+                    value = quotient_of(&value, &divisor);
+                }
+                exact_principal_sqrt(
+                    ar,
+                    &value,
+                    "the value of a registered radicand at an end of the segment",
+                )
+            })
+            .collect()
+    }
+
     /// Roots on their sheets and the connection letters at the exact chart
     /// center `parameter`, as series in the chart variable
     /// `m = (l - parameter) / unit`. `center` is the rounded point and
@@ -334,6 +370,12 @@ impl CanonicalKernel {
         let mut roots = Vec::with_capacity(radicands.len());
         let mut root_sizes = Vec::with_capacity(radicands.len());
         for (radicand, sign) in radicands.iter().zip(signs) {
+            // Of the two roots of the rounded radicand, the one nearest to the
+            // continued root `sign`. The pair of roots depends continuously
+            // on the radicand, also across the negative real axis, where the
+            // principal root jumps, so this choice needs no exact decision;
+            // sheets are defined only at the ends of the segment (see
+            // `principal_roots`).
             let principal = ar.principal_sqrt(&radicand.series[0])?;
             let opposite = ar.neg(&principal);
             let near = ar.magnitude(&ar.sub(&principal, sign));

@@ -4967,3 +4967,242 @@ fn errors_are_propagated_by_the_rounding_of_cancelling_entries() -> Result<()> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Seventh review follow-up (PR #34): exact sheets at the ends of the segment,
+// factor counts in the letter rounding, wide zeros
+// ---------------------------------------------------------------------------
+
+/// The unit boundary `Y = (1, 0, 0, 0)` at `x = 0` on the root sheet `sheet`,
+/// stored at `digits + 20` digits with a claim of `digits`.
+fn deep_unit_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    sheet: RootSheet,
+    digits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision::decimal(digits + 20)?;
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])).with_root_germ(germ(&[("r", sheet)]))?,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0)]; 4],
+            "exact independent normalization Y(source)=1",
+        )?,
+    })
+}
+
+/// `dY = eps dlog(a + b r) Y` with `r^2 = radicand`, `Y(0) = 1`, from `x = 0`
+/// on `sheet` to `x = 1`, at every `(digits, guard)` of `settings`: through
+/// `transport_from` (supplied evidence of 15 more digits) and through
+/// `CanonicalKernel::transport` (complete zero errors), each reaching the
+/// sheet of the continued root and lying within its reported errors of the
+/// continued logarithm. Returns that sheet and the working bits of the
+/// kernel transports.
+#[allow(clippy::too_many_arguments)]
+fn check_root_letter_ends(
+    p: Precision,
+    letter: &str,
+    radicand: &str,
+    value: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+    a: &[ComplexFloat],
+    b: &[ComplexFloat],
+    sheet: RootSheet,
+    settings: &[(u32, u32)],
+) -> Result<(RootSheet, Vec<u32>)> {
+    let flow = root_letter_flow(letter, radicand)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let case = format!("{letter}, r^2 = {radicand}, {sheet:?}");
+    let reference = continued_logarithm(p, value, a, b, (&p.zero(), &p.i(1)), sheet)
+        .unwrap_or_else(|| panic!("{case}: a path without zeros"));
+    let reached = germ(&[("r", reference.sheet)]);
+    let (from, to) = (point(&[("x", "0")]), point(&[("x", "1")]));
+    let stored = Precision::decimal(200)?;
+    let rows = (0..4)
+        .map(|k| vec![if k == 0 { stored.i(1) } else { stored.zero() }])
+        .collect::<Vec<_>>();
+    let zeros = vec![vec![Float::with_val(stored.bits, 0)]; 4];
+    let kernel = flow.system().kernel()?;
+    let mut bits = Vec::new();
+    for &(digits, guard) in settings {
+        let settings = options(digits, guard);
+        let label = format!("{case}, {digits}/{guard}");
+        let result = flow.transport_from(
+            &deep_unit_seed(&flow, sheet, digits + 15)?,
+            &to,
+            Some(&reached),
+            range,
+            &settings,
+            &RunContext::default(),
+        )?;
+        assert!(
+            result.boundary.accuracy.verified_digits() >= digits,
+            "{label}"
+        );
+        let worst = logarithm_series_error(
+            p,
+            &result.boundary.coefficients,
+            &result.transport_errors,
+            &reference.logarithm,
+        )
+        .unwrap_or_else(|message| panic!("{label}, transport_from: {message}"));
+        let solution = kernel.transport(
+            &KernelRequest::new(&from, &to, Some(&germ(&[("r", sheet)])), &rows, &zeros, 600)
+                .with_complete_errors(true),
+            &settings,
+            &RunContext::default(),
+        )?;
+        assert_eq!(solution.germ.as_ref(), Some(&reached), "{label}, kernel");
+        let kernel_worst = logarithm_series_error(
+            p,
+            &solution.coefficients,
+            &solution.errors,
+            &reference.logarithm,
+        )
+        .unwrap_or_else(|message| panic!("{label}, kernel: {message}"));
+        eprintln!(
+            "{label}: {} bits, largest true/reported error {worst:.3e} and {kernel_worst:.3e}",
+            solution.diagnostics.working_bits
+        );
+        bits.push(solution.diagnostics.working_bits);
+    }
+    Ok((reference.sheet, bits))
+}
+
+#[test]
+fn root_sheets_at_the_ends_follow_the_exact_radicand_values() -> Result<()> {
+    // Seventh follow-up (fourth review, blocker): the sheet of every root at
+    // the source and the germ at the destination were decided by the
+    // principal square root of the radicand rounded to the working
+    // arithmetic, and for a rational radicand divided there. The principal
+    // root jumps across the negative real axis, so a radicand next to it, or
+    // on it, rounded to the other side: an imaginary part of -2^-1080 that
+    // vanishes in double-double arithmetic, the rounding noise of a complex
+    // division whose exact value is negative real, or an imaginary part of
+    // 2^-121 relative that the division at 106 or 176 bits loses. The
+    // transport then ran on the other sheet, and the differential defect,
+    // recomputed on that sheet, did not see it: `Ok` with true errors of 0.07
+    // to 0.3 against reported 1e-24 to 1e-44, or the wrong destination germ.
+    // The sheets at both ends now come from the exact Gaussian rational
+    // values of the radicands; a double-double run whose rounded value loses
+    // a component (each component must be zero or in the domain) restarts in
+    // MPFR arithmetic.
+    let p = Precision::decimal(120)?;
+    let i = p.complex(0, 1);
+    let two = |k: i64| p.powi(&p.i(2), k);
+    // n / d with a positive zero imaginary part: the references' logarithm
+    // takes the side of the negative real axis from the sign of a zero.
+    let rational = |n: i64, d: i64| p.div(&p.i(n), &p.i(d));
+    let (a, b) = ([p.i(2)], [p.i(1)]);
+    let both = [RootSheet::Principal, RootSheet::Opposite];
+    let other = |sheet: RootSheet| match sheet {
+        RootSheet::Principal => RootSheet::Opposite,
+        RootSheet::Opposite => RootSheet::Principal,
+    };
+    // r^2 = -1 - x - i/2^1080 stays just below the negative real axis.
+    let below = |x: &ComplexFloat| p.sub(&p.sub(&p.i(-1), x), &p.mul(&i, &two(-1080)));
+    for sheet in both {
+        let (reached, bits) = check_root_letter_ends(
+            p,
+            "2 + r",
+            "-1 - x - 𝑖/2^1080",
+            &below,
+            &a,
+            &b,
+            sheet,
+            &[(16, 4), (30, 10)],
+        )?;
+        assert_eq!(reached, sheet);
+        // Double-double arithmetic cannot hold the imaginary part.
+        assert!(bits.iter().all(|&bits| bits > 106), "{bits:?}");
+    }
+    // r^2 = -1 + (1 - x - x/2^1080) i crosses the negative real axis 2^-1080
+    // before the destination, so the continued root ends on the other sheet.
+    let crossing = |x: &ComplexFloat| {
+        p.add(
+            &p.i(-1),
+            &p.mul(&i, &p.sub(&p.sub(&p.i(1), x), &p.mul(x, &two(-1080)))),
+        )
+    };
+    for sheet in both {
+        let (reached, _) = check_root_letter_ends(
+            p,
+            "2 + r",
+            "-1 + (1 - x - x/2^1080)*𝑖",
+            &crossing,
+            &a,
+            &b,
+            sheet,
+            &[(16, 4), (30, 10)],
+        )?;
+        assert_eq!(reached, other(sheet));
+    }
+    // Rational radicands c (1 + x) / (d (1 + 2x) + x (x - 1)) with c / d
+    // negative real, so that both ends lie exactly on the negative real
+    // axis, where the principal root is +i sqrt|r^2|. The references divide
+    // by the real 1 + 2x at both ends, exactly as the radicands are.
+    for (radicand, ratio, d) in [
+        (
+            "((-1/7 + 𝑖/5)*(1 + x))/((1 - 7*𝑖/5)*(1 + 2*x) + x*(x - 1))",
+            rational(-1, 7),
+            p.sub(&p.i(1), &p.scale(&i, 7, 5)),
+        ),
+        (
+            "((-1/5 - 𝑖/7)*(1 + x))/((1 + 5*𝑖/7)*(1 + 2*x) + x*(x - 1))",
+            rational(-1, 5),
+            p.add(&p.i(1), &p.scale(&i, 5, 7)),
+        ),
+    ] {
+        let value = |x: &ComplexFloat| {
+            let shifted = p.add(
+                &p.add(&p.i(1), &p.scale(x, 2, 1)),
+                &p.div(&p.mul(x, &p.sub(x, &p.i(1))), &d),
+            );
+            p.div(&p.mul(&ratio, &p.add(&p.i(1), x)), &shifted)
+        };
+        for sheet in both {
+            let (reached, _) = check_root_letter_ends(
+                p,
+                "2 + r",
+                radicand,
+                &value,
+                &a,
+                &b,
+                sheet,
+                &[(16, 4), (30, 10)],
+            )?;
+            assert_eq!(reached, sheet, "{radicand}");
+        }
+    }
+    // r^2 = (-1 + i)(1 + x) / ((1 - i)(1 + 2x) - i/2^b) = -(1 + x) / (1 + 2x
+    // + 2^-(b+1) - i 2^-(b+1)) lies below the negative real axis, by 2^-(b+1)
+    // relative, on the whole segment.
+    for (power, settings) in [(120_i64, [(16, 4), (50, 10)]), (200, [(30, 10), (80, 10)])] {
+        let epsilon = two(-power - 1);
+        let value = |x: &ComplexFloat| {
+            let denominator = p.sub(
+                &p.add(&p.add(&p.i(1), &p.scale(x, 2, 1)), &epsilon),
+                &p.mul(&i, &epsilon),
+            );
+            p.div(&p.neg(&p.add(&p.i(1), x)), &denominator)
+        };
+        for sheet in both {
+            let (reached, _) = check_root_letter_ends(
+                p,
+                "2 + r",
+                &format!("((-1 + 𝑖)*(1 + x))/((1 - 𝑖)*(1 + 2*x) - 𝑖/2^{power})"),
+                &value,
+                &a,
+                &b,
+                sheet,
+                &settings,
+            )?;
+            assert_eq!(reached, sheet, "2^-{power}");
+        }
+    }
+    Ok(())
+}

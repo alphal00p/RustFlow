@@ -89,7 +89,8 @@ fn is_zero_polynomial(a: &[Gaussian]) -> bool {
     a.iter().all(|c| Exact.is_zero(c))
 }
 
-fn quotient_of(a: &Gaussian, b: &Gaussian) -> Gaussian {
+/// `a / b` exactly, for `b != 0`.
+pub(super) fn quotient_of(a: &Gaussian, b: &Gaussian) -> Gaussian {
     // a / b = a conj(b) / |b|^2
     let norm = &(&b.0 * &b.0) + &(&b.1 * &b.1);
     let product = Exact.mul(a, &(b.0.clone(), -b.1.clone()));

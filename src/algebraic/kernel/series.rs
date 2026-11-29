@@ -353,6 +353,16 @@ impl LinePolynomial {
         b
     }
 
+    /// The exact value at the segment parameter `parameter`.
+    pub(super) fn value(&self, parameter: &Rational) -> (Rational, Rational) {
+        self.0
+            .iter()
+            .rev()
+            .fold((Rational::zero(), Rational::zero()), |(re, im), (a, b)| {
+                (&(&re * parameter) + a, &(&im * parameter) + b)
+            })
+    }
+
     /// Exact product.
     pub(super) fn product(&self, other: &Self) -> Self {
         let zero = || (Rational::zero(), Rational::zero());
@@ -394,14 +404,15 @@ impl LinePolynomial {
 /// The exact coefficients of a series at one chart center, rounded once to
 /// the working arithmetic and padded with zeros to `length`.
 ///
-/// In double-double arithmetic the value, unless it is exactly zero, and the
-/// largest derivative coefficient, unless they are all exactly zero, lie in
-/// the domain (see [`in_domain`]), or the run ends with
-/// `InsufficientPrecision`, to be repeated in MPFR arithmetic: the letter
-/// rounding estimates are relative to the value and to the largest
-/// derivative coefficient. A higher coefficient below the domain is kept; its
-/// absolute error of at most `2^-1075` is at most `2^-570` rounding units of
-/// the largest one.
+/// In double-double arithmetic each component of the value that is not
+/// exactly zero (see [`rounded_in_domain`]), and the largest derivative
+/// coefficient, unless they are all exactly zero, lie in the domain (see
+/// [`in_domain`]), or the run ends with `InsufficientPrecision`, to be
+/// repeated in MPFR arithmetic: the letter rounding estimates are relative to
+/// the value and to the largest derivative coefficient, and a root follows the
+/// signs of its radicand's components. A higher coefficient below the domain
+/// is kept; its absolute error of at most `2^-1075` is at most `2^-570`
+/// rounding units of the largest one.
 pub(super) fn rounded_series<A: Arithmetic>(
     ar: A,
     exact: &[(Rational, Rational)],
@@ -415,7 +426,7 @@ pub(super) fn rounded_series<A: Arithmetic>(
     if ar.bounded() {
         let zero = |(re, im): &(Rational, Rational)| re.is_zero() && im.is_zero();
         if let (Some(value), Some(exact_value)) = (series.first(), exact.first())
-            && !value_in_domain(ar, value, zero(exact_value))
+            && !rounded_in_domain(ar, value, exact_value)
         {
             return Err(outside_double_double(&format!("the value of {what}")));
         }

@@ -46,10 +46,17 @@ pub(super) trait Arithmetic: Ring {
     fn magnitude_bound(self, a: &Self::Number) -> f64 {
         self.magnitude(a)
     }
+    /// The moduli of the real and the imaginary component, rounded to the
+    /// nearest binary64 numbers: for the tests of the
+    /// [double-double domain](in_domain), which measure each component.
+    fn component_moduli(self, a: &Self::Number) -> (f64, f64);
+    /// Whether the real and the imaginary component are negative; a zero of
+    /// either sign is not.
+    fn negative_components(self, a: &Self::Number) -> (bool, bool);
     /// Whether this arithmetic keeps to the [double-double domain](in_domain):
-    /// every number it imports or forms where the estimates rely on it is
-    /// zero or has a modulus in `[2^-400, 2^400]`. Multiprecision numbers have
-    /// no such limit.
+    /// each component of every number it imports or forms where the
+    /// estimates rely on it is zero or has a modulus in `[2^-400, 2^400]`.
+    /// Multiprecision numbers have no such limit.
     fn bounded(self) -> bool {
         false
     }
@@ -587,6 +594,12 @@ impl Arithmetic for Precision {
     fn nearest_magnitude(self, a: &C) -> f64 {
         self.norm(a).to_f64()
     }
+    fn component_moduli(self, a: &C) -> (f64, f64) {
+        (a.re.to_f64().abs(), a.im.to_f64().abs())
+    }
+    fn negative_components(self, a: &C) -> (bool, bool) {
+        (a.re.is_negative(), a.im.is_negative())
+    }
 }
 
 /// Symbolica's 106-bit `DoubleFloat` in both components.
@@ -769,6 +782,12 @@ impl Arithmetic for DoubleDouble {
     fn magnitude_bound(self, a: &DoubleComplex) -> f64 {
         normal_up(a.re.to_f64().abs() + a.im.to_f64().abs())
     }
+    fn component_moduli(self, a: &DoubleComplex) -> (f64, f64) {
+        (a.re.to_f64().abs(), a.im.to_f64().abs())
+    }
+    fn negative_components(self, a: &DoubleComplex) -> (bool, bool) {
+        (a.re.to_f64() < 0.0, a.im.to_f64() < 0.0)
+    }
     fn shape(self, series: &[DoubleComplex]) -> Shape {
         if series.iter().all(DoubleComplex::real_only) {
             Shape::Real
@@ -826,16 +845,22 @@ impl Arithmetic for DoubleDouble {
 // the numbers they describe, and the differential defect, recomputed from the
 // same rounded numbers, cannot see such an absolute loss, which a large
 // constant, coefficient or boundary value then multiplies. A run in
-// double-double arithmetic therefore keeps to one domain: every number it
-// imports or forms where the estimates rely on it is zero (exactly, as in the
-// source, or because a factor is exactly zero) or has a modulus in
-// `[2^-400, 2^400]`; a coefficient of the solution may also lie below the
-// domain when its error bound lies in it (see `below_its_error`). Wherever a
-// number leaves the domain the run ends with `InsufficientPrecision` and the
-// call is repeated in MPFR arithmetic, whose exponent range holds every such
-// number; numbers of the request are tested before the arithmetic is chosen.
-// The bounds keep every operation of the kernel on numbers in the domain far
-// inside the range where double-double numbers keep their 106 bits:
+// double-double arithmetic therefore keeps to one domain: each component of
+// every number it imports or forms where the estimates rely on it is zero
+// (exactly, as in the source, or because a factor is exactly zero) or has a
+// modulus in `[2^-400, 2^400]`; a component of a coefficient of the solution
+// may also lie below the domain when the coefficient's error bound lies in it
+// (see `below_its_error`). The components are tested one by one, not by the
+// modulus of the number: the sign of a component decides branches (the
+// principal square root jumps across the negative real axis), and a component
+// rounded from an exact one must keep it, not vanish next to a large other
+// component (`-1 - i/2^1080` would round to `-1`). A series is measured by its
+// largest coefficient. Wherever a number leaves the domain the run ends with
+// `InsufficientPrecision` and the call is repeated in MPFR arithmetic, whose
+// exponent range holds every such number; numbers of the request are tested
+// before the arithmetic is chosen. The bounds keep every operation of the
+// kernel on numbers in the domain far inside the range where double-double
+// numbers keep their 106 bits:
 //
 // - a product or quotient of two numbers of the domain lies in
 //   `[2^-800, 2^800]`, `2^169` above `2^-969` and `2^196` below `2^996`, a
@@ -882,6 +907,13 @@ pub(super) fn in_domain(modulus: f64) -> bool {
     (DOMAIN_LOW..=DOMAIN_HIGH).contains(&modulus)
 }
 
+/// Whether each component of an exact Gaussian rational is zero or has a
+/// modulus in the double-double domain.
+pub(super) fn exact_in_domain(re: &Rational, im: &Rational) -> bool {
+    let component = |x: &Rational| x.is_zero() || in_domain(x.to_f64().abs());
+    component(re) && component(im)
+}
+
 /// Whether a coefficient of the solution below the double-double domain (zero
 /// included) has an error bound in the domain, and so is smaller than that
 /// bound. The absolute losses of such a coefficient in double-double
@@ -895,17 +927,55 @@ pub(super) fn below_its_error(modulus: f64, bound: f64) -> bool {
     modulus < DOMAIN_LOW && bound >= DOMAIN_LOW && bound.is_finite()
 }
 
-/// Whether `a` lies in the domain of a bounded arithmetic, or is zero where
-/// `zero` allows it; always for multiprecision numbers. A complex number is
-/// measured by the sum of the moduli of its components: a component far
-/// below the other errs by at most `2^-1075`, negligible next to that sum.
+/// Whether `a` lies in the domain of a bounded arithmetic: each component is
+/// zero or has a modulus in the domain, and `a` is not zero unless `zero`
+/// allows it; always for multiprecision numbers.
 #[inline(always)]
 pub(super) fn value_in_domain<A: Arithmetic>(ar: A, a: &A::Number, zero: bool) -> bool {
     if !ar.bounded() {
         return true;
     }
-    let modulus = ar.magnitude_bound(a);
-    in_domain(modulus) || (zero && modulus == 0.0)
+    let (re, im) = ar.component_moduli(a);
+    if re == 0.0 && im == 0.0 {
+        return zero;
+    }
+    (re == 0.0 || in_domain(re)) && (im == 0.0 || in_domain(im))
+}
+
+/// Whether `a`, the exact Gaussian rational `exact` rounded once, lies in the
+/// domain of a bounded arithmetic: each component that is not exactly zero
+/// has a modulus in the domain, so that none has vanished or lost its
+/// relative precision in the rounding; always for multiprecision numbers.
+#[inline]
+pub(super) fn rounded_in_domain<A: Arithmetic>(
+    ar: A,
+    a: &A::Number,
+    (re, im): &(Rational, Rational),
+) -> bool {
+    if !ar.bounded() {
+        return true;
+    }
+    let (re_modulus, im_modulus) = ar.component_moduli(a);
+    (re.is_zero() || in_domain(re_modulus)) && (im.is_zero() || in_domain(im_modulus))
+}
+
+/// Whether a coefficient `a` of the solution with the error bound `bound` may
+/// be held in a bounded arithmetic: each component is zero next to a nonzero
+/// one, or lies in the domain, or below it with the bound in the domain (see
+/// [`below_its_error`]); a zero coefficient needs that bound too. Always for
+/// multiprecision numbers.
+#[inline]
+pub(super) fn coefficient_in_domain<A: Arithmetic>(ar: A, a: &A::Number, bound: f64) -> bool {
+    if !ar.bounded() {
+        return true;
+    }
+    let (re, im) = ar.component_moduli(a);
+    if re == 0.0 && im == 0.0 {
+        return below_its_error(0.0, bound);
+    }
+    let component =
+        |modulus: f64| modulus == 0.0 || in_domain(modulus) || below_its_error(modulus, bound);
+    component(re) && component(im)
 }
 
 /// Whether the largest coefficient of `series` lies in the domain of a bounded
@@ -921,6 +991,42 @@ pub(super) fn scale_in_domain<A: Arithmetic>(ar: A, series: &[A::Number], zero: 
         .map(|a| ar.magnitude_bound(a))
         .fold(0.0, nan_max);
     in_domain(scale) || (zero && scale == 0.0)
+}
+
+/// The principal square root of the nonzero exact Gaussian rational `value`
+/// in `ar`: on the negative real axis `+i sqrt|value|`, otherwise the root
+/// with a positive real part. Its magnitude comes from `value` rounded once,
+/// its sheet from the exact signs. The principal root jumps across the
+/// negative real axis, so next to it the sign of a rounded imaginary part
+/// decides nothing (in double-double arithmetic that of `-1 - i/2^1080`
+/// vanishes); with a negative real part the root's imaginary part dominates
+/// it and takes the exact sign (positive on the axis), and otherwise its real
+/// part does and is positive. In double-double arithmetic each component that
+/// is not exactly zero must lie in the domain (see [`rounded_in_domain`]), or
+/// the run restarts in MPFR arithmetic.
+pub(super) fn exact_principal_sqrt<A: Arithmetic>(
+    ar: A,
+    value: &(Rational, Rational),
+    what: &str,
+) -> Result<A::Number> {
+    let (re, im) = value;
+    if re.is_zero() && im.is_zero() {
+        return Err(Error::Numerical(format!(
+            "{what} is a square-root branch point"
+        )));
+    }
+    let rounded = ar.rational(re, im);
+    if !rounded_in_domain(ar, &rounded, value) {
+        return Err(outside_double_double(what));
+    }
+    let root = ar.principal_sqrt(&rounded)?;
+    let (root_re_negative, root_im_negative) = ar.negative_components(&root);
+    let opposite = if re.is_negative() {
+        root_im_negative != im.is_negative()
+    } else {
+        root_re_negative
+    };
+    Ok(if opposite { ar.neg(&root) } else { root })
 }
 
 /// [`value_in_domain`], or the error that repeats the call in MPFR.

@@ -1462,16 +1462,17 @@ fn numbers_outside_the_double_double_domain_restart_in_multiprecision() {
         re: DoubleFloat::from(re),
         im: DoubleFloat::from(im),
     };
-    // The bounds, with the sum of the moduli of complex components.
+    // The bounds, for each component of a complex number (since the seventh
+    // follow-up; before, for the sum of their moduli).
     assert_eq!(DOMAIN_LOW, power_of_two(-400));
     assert_eq!(DOMAIN_HIGH, power_of_two(400));
     for (re, im, inside) in [
         (DOMAIN_LOW, 0.0, true),
         (DOMAIN_LOW / 2.0, 0.0, false),
-        (DOMAIN_LOW / 2.0, DOMAIN_LOW / 2.0, true),
+        (DOMAIN_LOW / 2.0, DOMAIN_LOW / 2.0, false),
         (0.0, -DOMAIN_HIGH, true),
         (DOMAIN_HIGH * 2.0, 0.0, false),
-        (1e-300, 1.0, true),
+        (1e-300, 1.0, false),
         (f64::NAN, 1.0, false),
         (f64::INFINITY, 0.0, false),
     ] {
@@ -1623,4 +1624,116 @@ fn numbers_outside_the_double_double_domain_restart_in_multiprecision() {
     assert!(insufficient(
         logarithm(p, vec![p.zero(), p.one()], 1.0, 0.0, 2).err()
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Seventh review follow-up (PR #34)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_component_of_a_double_double_number_lies_in_the_domain() {
+    // Fourth review, blocker: a complex number was measured by the sum of
+    // the moduli of its components, so a component far below the domain,
+    // or rounded to zero, passed next to a large one. The sign of an
+    // imaginary part decides the principal square root on the negative real
+    // axis; -1 - i/2^1080 rounds to -1 in double-double arithmetic.
+    let dd = DoubleDouble;
+    let value = |re: f64, im: f64| DoubleComplex {
+        re: DoubleFloat::from(re),
+        im: DoubleFloat::from(im),
+    };
+    for (re, im, inside) in [
+        (1.0, 0.0, true),
+        (0.0, -1.0, true),
+        (1.0, DOMAIN_LOW, true),
+        (1.0, 0.5 * DOMAIN_LOW, false),
+        (1e-300, 1.0, false),
+        (-1.0, -1e-320, false),
+        (DOMAIN_HIGH, 2.0 * DOMAIN_HIGH, false),
+        (DOMAIN_LOW / 2.0, DOMAIN_LOW / 2.0, false),
+    ] {
+        assert_eq!(
+            value_in_domain(dd, &value(re, im), false),
+            inside,
+            "{re:e} {im:e}"
+        );
+    }
+    // An exact component that is not zero must not round to zero or below
+    // the domain.
+    let tiny = Rational::one() / Rational::from(Integer::from(2).pow(1080));
+    let one = Rational::one();
+    let zero = Rational::zero();
+    for (re, im, refused) in [
+        (-one.clone(), -tiny.clone(), true),
+        (tiny.clone(), one.clone(), true),
+        (-one.clone(), zero.clone(), false),
+        (zero.clone(), one.clone(), false),
+    ] {
+        let refusal = rounded_series(dd, &[(re.clone(), im.clone())], 2, "a test value").err();
+        assert_eq!(
+            matches!(refusal, Some(Error::InsufficientPrecision { .. })),
+            refused,
+            "{re} {im}"
+        );
+    }
+}
+
+#[test]
+fn principal_roots_at_the_ends_take_their_sheets_from_the_exact_values() {
+    // Fourth review, blocker: the principal square root jumps across the
+    // negative real axis, so at the ends of the segment, where the root
+    // sheets of a request and of a result are defined, it is taken from the
+    // exact radicand: the rounded value gives its magnitude, the exact signs
+    // its sheet. Each component that is not exactly zero must lie in the
+    // double-double domain.
+    let dd = DoubleDouble;
+    let p = Precision { bits: 300 };
+    let q = |n: i64, d: i64| Rational::from((n, d));
+    let export = |root: &DoubleComplex| dd.export(root, 300);
+    let close = |root: &C, (re, im): (f64, f64)| {
+        (root.re.to_f64() - re).abs() <= 1e-15 && (root.im.to_f64() - im).abs() <= 1e-15
+    };
+    let seventh = (1.0_f64 / 7.0).sqrt();
+    for (value, expected) in [
+        ((q(4, 1), q(0, 1)), (2.0, 0.0)),
+        ((q(-4, 1), q(0, 1)), (0.0, 2.0)),
+        ((q(3, 1), q(-4, 1)), (2.0, -1.0)),
+        ((q(-3, 1), q(4, 1)), (1.0, 2.0)),
+        ((q(-3, 1), q(-4, 1)), (1.0, -2.0)),
+        ((q(0, 1), q(-2, 1)), (1.0, -1.0)),
+        ((q(-1, 7), q(0, 1)), (0.0, seventh)),
+    ] {
+        let root = exact_principal_sqrt(dd, &value, "a test value").unwrap();
+        assert!(close(&export(&root), expected), "{value:?}");
+        let root = exact_principal_sqrt(p, &value, "a test value").unwrap();
+        assert!(close(&root, expected), "{value:?}");
+    }
+    // Next to the axis: -1 - i/2^b lies below it and -1 + i/2^b above it.
+    // Double-double arithmetic holds the imaginary part down to 2^-400 and
+    // restarts in MPFR below; MPFR keeps its sign at any size.
+    for power in [100_u64, 400, 401, 1080, 5000] {
+        let tiny = Rational::one() / Rational::from(Integer::from(2).pow(power));
+        for sign in [-1_i64, 1] {
+            let value = (q(-1, 1), &tiny * &q(sign, 1));
+            let expected = (0.0, sign as f64);
+            let root = exact_principal_sqrt(p, &value, "a test value").unwrap();
+            assert!(close(&root, expected), "{power} {sign}: {root}");
+            assert_eq!(root.im.is_negative(), sign < 0);
+            match exact_principal_sqrt(dd, &value, "a test value") {
+                Ok(root) => {
+                    assert!(power <= 400, "{power}");
+                    assert!(close(&export(&root), expected), "{power} {sign}");
+                }
+                Err(Error::InsufficientPrecision { .. }) => assert!(power > 400, "{power}"),
+                Err(error) => panic!("{power} {sign}: {error:?}"),
+            }
+        }
+    }
+    // A branch point is refused in both arithmetics.
+    for refusal in [
+        exact_principal_sqrt(dd, &(q(0, 1), q(0, 1)), "a test value").err(),
+        exact_principal_sqrt(p, &(q(0, 1), q(0, 1)), "a test value").err(),
+    ] {
+        assert!(matches!(refusal, Some(Error::Numerical(_))), "{refusal:?}");
+    }
 }

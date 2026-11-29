@@ -161,11 +161,11 @@ pub struct CanonicalKernel {
     /// Highest power of each variable in a letter part with registered
     /// roots: the powers that a transport evaluates numerically.
     numerical_exponents: Vec<u16>,
-    /// Whether every constant of the connection and every coefficient of a
-    /// letter part with registered roots (the numbers of the system that
-    /// double-double arithmetic imports) lies in the double-double domain
-    /// `[2^-400, 2^400]`. Otherwise every transport starts in MPFR
-    /// arithmetic.
+    /// Whether each component of every constant of the connection and of
+    /// every coefficient of a letter part with registered roots (the numbers
+    /// of the system that double-double arithmetic imports) is zero or lies
+    /// in the double-double domain `[2^-400, 2^400]`. Otherwise every
+    /// transport starts in MPFR arithmetic.
     double_double_domain: bool,
     double_tables: OnceLock<Tables<DoubleDouble>>,
 }
@@ -507,14 +507,14 @@ impl CanonicalKernel {
         let double_double_domain = entries
             .iter()
             .flat_map(|entry| &entry.letters)
-            .all(|(_, re, im)| in_domain(modulus(re, im)))
+            .all(|(_, re, im)| exact_in_domain(re, im))
             && letters
                 .iter()
                 .flat_map(|letter| std::iter::once(&letter.numerator).chain(&letter.denominator))
                 .filter(|polynomial| polynomial.groups.iter().any(|group| group.pattern != 0))
                 .flat_map(|polynomial| &polynomial.groups)
                 .flat_map(|group| &group.terms)
-                .all(|term| in_domain(modulus(&term.re, &term.im)));
+                .all(|term| exact_in_domain(&term.re, &term.im));
         Ok(Self {
             variables,
             roots,
@@ -796,13 +796,13 @@ fn dyson(integral: f64, count: usize) -> f64 {
 
 /// Whether the numbers of a request that a double-double run imports at its
 /// start lie in the double-double domain (see [`in_domain`]), or are exactly
-/// zero: every boundary coefficient and its error (a complex coefficient
-/// measured by its larger component), and the coordinates of both ends of
-/// the segment and of its direction when some letter part with roots is
-/// evaluated from the rounded points. A coefficient below the domain is
-/// admitted when its own error, with the floor of supplied evidence, lies in
-/// the domain (see [`below_its_error`]). The weights `max(1, |coefficient|)`
-/// then lie in the domain too.
+/// zero: each component of every boundary coefficient, every error, and the
+/// coordinates of both ends of the segment and of its direction when some
+/// letter part with roots is evaluated from the rounded points. A component
+/// of a coefficient below the domain is admitted when the coefficient's own
+/// error, with the floor of supplied evidence, lies in the domain (see
+/// [`below_its_error`]). The weights `max(1, |coefficient|)` then lie in the
+/// domain too.
 fn request_in_domain(
     request: &KernelRequest<'_>,
     exact: &ExactLine<'_>,
@@ -812,10 +812,12 @@ fn request_in_domain(
 ) -> bool {
     let floor = request.relative_floor();
     let value = |(value, error): (&C, &Float)| {
-        let modulus = nan_max(value.re.to_f64().abs(), value.im.to_f64().abs());
-        (value.re.is_zero() && value.im.is_zero())
-            || in_domain(modulus)
-            || below_its_error(modulus, account_f64(error) + floor)
+        let bound = account_f64(error) + floor;
+        let component = |x: &Float| {
+            let modulus = x.to_f64().abs();
+            x.is_zero() || in_domain(modulus) || below_its_error(modulus, bound)
+        };
+        component(&value.re) && component(&value.im)
     };
     let error = |error: &Float| error.is_zero() || in_domain(error.to_f64().abs());
     let coordinate = |x: &Rational| x.is_zero() || in_domain(x.to_f64().abs());
@@ -889,19 +891,22 @@ impl CanonicalKernel {
     /// largest Taylor order of a chart; the order actually used follows from
     /// the step length. Double-double arithmetic is used when
     /// `digits + guard_digits + arithmetic_guard_digits` fits it and every
-    /// number it imports lies in its domain: zero, or a modulus in
-    /// `[2^-400, 2^400]` (the constants, the coefficients of letter parts with
-    /// roots, the boundary coefficients and their errors, and, for letter
-    /// parts with roots, the coordinates of the segment); MPFR arithmetic is
-    /// used otherwise. A boundary coefficient below the domain is also
-    /// admitted when its own error, with the floor of supplied evidence, lies
-    /// in the domain. A double-double run that forms a number outside the
-    /// domain at a chart center (a coordinate or a power of it, a partial
-    /// product of a letter term, a radicand, root or root product, a letter
-    /// value, its derivative or logarithmic derivative, a constant times
-    /// that, a coefficient of the solution, unless it lies below the domain
-    /// and its error bound in it) is repeated in MPFR arithmetic, whose
-    /// exponent range holds every such number. When rounding alone exceeds the local
+    /// number it imports lies in its domain: each component zero, or of a
+    /// modulus in `[2^-400, 2^400]` (the constants, the coefficients of letter
+    /// parts with roots, the boundary coefficients and their errors, and, for
+    /// letter parts with roots, the coordinates of the segment); MPFR
+    /// arithmetic is used otherwise. A component of a boundary coefficient
+    /// below the domain is also admitted when the coefficient's own error,
+    /// with the floor of supplied evidence, lies in the domain. A
+    /// double-double run that forms a number outside the domain at a chart
+    /// center (a coordinate or a power of it, a partial product of a letter
+    /// term, a radicand, root or root product, a letter value, its derivative
+    /// or logarithmic derivative, a constant times that, a coefficient of the
+    /// solution, unless it lies below the domain and its error bound in it) is
+    /// repeated in MPFR arithmetic, whose exponent range holds every such
+    /// number. The sheets of the roots at both ends of the segment, those of
+    /// `request.germ` and of the returned germ, are decided from the exact
+    /// values of the radicands there. When rounding alone exceeds the local
     /// budget of a chart, the run is first repeated in double-double
     /// arithmetic with a budget one digit above the rounding estimate, as
     /// long as that budget keeps at least one guard digit beyond `digits`, and
@@ -1228,15 +1233,15 @@ impl CanonicalKernel {
             rounding_floor: &feedback.rounding_floor,
         };
         let one = Rational::one();
-        // Roots on the requested sheets at the boundary point.
+        // Roots on the requested sheets at the boundary point, whose sheets
+        // the exact radicand values there decide.
         let mut signs = Vec::with_capacity(self.roots.len());
         if let Some(germ) = request.germ {
-            for (root, radicand) in self
+            for (root, principal) in self
                 .roots
                 .iter()
-                .zip(self.radicand_series(ar, exact, &zero, &one, 0)?)
+                .zip(self.principal_roots(ar, exact, &zero)?)
             {
-                let principal = ar.principal_sqrt(&radicand.series[0])?;
                 signs.push(match germ.sheets[root] {
                     RootSheet::Principal => principal,
                     RootSheet::Opposite => ar.neg(&principal),
@@ -1272,8 +1277,9 @@ impl CanonicalKernel {
             );
             // The values at the end of the chart start the next one, as the
             // boundary coefficients start the first: in double-double
-            // arithmetic each lies in the domain, is zero with a zero series,
-            // or lies below the domain with an error bound in it.
+            // arithmetic each is zero with a zero series, or each of its
+            // components lies in the domain, is zero next to a nonzero one, or
+            // lies below the domain with the coefficient's error bound in it.
             if ar.bounded() {
                 for ((value, &scale), &bound) in accepted
                     .values
@@ -1281,10 +1287,7 @@ impl CanonicalKernel {
                     .zip(&accepted.scales)
                     .zip(&componentwise)
                 {
-                    if scale != 0.0
-                        && !value_in_domain(ar, value, false)
-                        && !below_its_error(ar.magnitude(value), bound)
-                    {
+                    if scale != 0.0 && !coefficient_in_domain(ar, value, bound) {
                         return Err(outside_double_double("a coefficient at the end of a chart"));
                     }
                 }
@@ -1315,16 +1318,15 @@ impl CanonicalKernel {
         let germ = if self.roots.is_empty() {
             None
         } else {
-            // Compare the continued roots with the principal roots at the
-            // exact destination.
+            // Compare the continued roots with the principal roots of the
+            // exact radicand values at the destination.
             let mut sheets = BTreeMap::new();
-            for ((root, radicand), value) in self
+            for ((root, principal), value) in self
                 .roots
                 .iter()
-                .zip(self.radicand_series(ar, exact, &one, &one, 0)?)
+                .zip(self.principal_roots(ar, exact, &one)?)
                 .zip(&signs)
             {
-                let principal = ar.principal_sqrt(&radicand.series[0])?;
                 let scale = ar.magnitude(&principal);
                 let plus = ar.magnitude(&ar.sub(value, &principal));
                 let minus = ar.magnitude(&ar.add(value, &principal));
