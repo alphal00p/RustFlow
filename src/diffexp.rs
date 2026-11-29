@@ -165,6 +165,7 @@ impl EpsilonSystem {
         p: Precision,
         values: &ahash::HashMap<Atom, C>,
     ) -> Result<CompiledEpsilonSystem> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Compilation);
         self.validate()?;
         // One denominator LCM per physical row across all epsilon orders.
         // Reuse these finite polynomials at every coefficient order; there is
@@ -597,9 +598,11 @@ impl SeriesSystem for CompiledEpsilonSystem {
         context: &RunContext,
     ) -> Result<(Vec<Vec<C>>, Self::Chart)> {
         context.cancellation.check()?;
-        let coefficients = self
-            .rows
-            .taylor_channels(center, values, order, self.count)?;
+        let coefficients = {
+            let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Recurrence);
+            self.rows
+                .taylor_channels(center, values, order, self.count)?
+        };
         let chart = crate::ode::residual::RationalResidualChart::new_with_options(
             self.rows.p,
             &self.rows.exact_source_rows,
@@ -642,8 +645,10 @@ impl SeriesSystem for CompiledEpsilonSystem {
     ) -> Result<crate::ode::MappedTaylorChart<Self::Chart>> {
         context.cancellation.check()?;
         let mapped = self.rows.in_coordinate(coordinate)?;
-        let coefficients =
-            mapped.taylor_channels(&self.rows.p.zero(), values, order, self.count)?;
+        let coefficients = {
+            let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::Recurrence);
+            mapped.taylor_channels(&self.rows.p.zero(), values, order, self.count)?
+        };
         let chart = crate::ode::residual::RationalResidualChart::new_with_options(
             self.rows.p,
             &mapped.exact_source_rows,
@@ -900,7 +905,15 @@ pub(crate) fn refine_epsilon_transport_with_metadata<M>(
         refined.refine_rational_order(attempt);
         refined.validate()?;
         let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-        let (mut result, metadata) = match run(p, &refined) {
+        let pass_started = crate::stage_timing::pass_start();
+        let outcome = run(p, &refined);
+        crate::stage_timing::record_pass(
+            p.bits,
+            refined.series_order,
+            pass_started,
+            outcome.is_ok(),
+        );
+        let (mut result, metadata) = match outcome {
             Ok(result) => result,
             Err(Error::InsufficientPrecision {
                 minimum_bits,
@@ -918,6 +931,7 @@ pub(crate) fn refine_epsilon_transport_with_metadata<M>(
             .checked_add(20)
             .ok_or_else(|| Error::Limit("working precision overflow".into()))?;
         if let Some((old, old_metadata)) = &previous {
+            let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::ProfileComparison);
             if old.leading != result.leading {
                 return Err(Error::InvalidInput(
                     "boundary provider changed the leading epsilon power".into(),

@@ -96,6 +96,7 @@ mod series_limits;
 pub mod singular_endpoint;
 #[cfg(feature = "native")]
 pub mod spectral;
+pub mod stage_timing;
 #[cfg(feature = "automatic")]
 pub mod tensor;
 pub mod transport_cache;
