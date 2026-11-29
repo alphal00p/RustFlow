@@ -4,6 +4,8 @@ use super::*;
 
 pub(super) struct Accepted<A: Arithmetic> {
     pub(super) values: Vec<A::Number>,
+    /// Largest modulus of a Taylor coefficient of every component.
+    pub(super) scales: Vec<f64>,
     pub(super) roots: Vec<A::Number>,
     pub(super) truncation: f64,
     pub(super) rounding: f64,
@@ -457,6 +459,17 @@ impl<A: Arithmetic> Run<'_, A> {
             .iter()
             .map(|series| series.iter().map(|a| ar.magnitude(a)).collect::<Vec<_>>())
             .collect::<Vec<_>>();
+        // The largest modulus of every component's series. In double-double
+        // arithmetic none lies above the domain (an overflow is infinite).
+        let solution_scales = solution_moduli
+            .iter()
+            .map(|moduli| moduli.iter().copied().fold(0.0, f64::max))
+            .collect::<Vec<_>>();
+        if ar.bounded() && solution_scales.iter().any(|&scale| scale > DOMAIN_HIGH) {
+            return Err(outside_double_double(
+                "the solution's series at a chart center",
+            ));
+        }
         drop(recurrence_stage);
 
         let _checks = stage(Stage::AcceptanceChecks);
@@ -615,9 +628,11 @@ impl<A: Arithmetic> Run<'_, A> {
                 // a NaN.
                 let magnitude = ar.magnitude(&end[i]);
                 if !magnitude.is_finite() {
-                    return Err(Error::Numerical(
-                        "nonfinite value in canonical kernel transport".into(),
-                    ));
+                    return Err(if ar.bounded() {
+                        outside_double_double("a coefficient at the end of a chart")
+                    } else {
+                        Error::Numerical("nonfinite value in canonical kernel transport".into())
+                    });
                 }
                 let scale = magnitude.max(1.0);
                 let local_truncation = nan_max(
@@ -655,24 +670,11 @@ impl<A: Arithmetic> Run<'_, A> {
                     .set(self.rounding_floor.get().max(rounding_floor));
             }
             if accepted {
-                // The values at the end of the step start the next chart, as
-                // the boundary coefficients start the first: in double-double
-                // arithmetic each lies in the domain, or is zero with a zero
-                // series.
-                if ar.bounded() {
-                    for (value, moduli) in end.iter().zip(&solution_moduli) {
-                        check_value(
-                            ar,
-                            value,
-                            moduli.iter().all(|&modulus| modulus == 0.0),
-                            "a coefficient at the end of a chart",
-                        )?;
-                    }
-                }
                 return Ok((
                     end_parameter,
                     Accepted {
                         values: end,
+                        scales: solution_scales,
                         roots: end_roots,
                         truncation,
                         rounding,

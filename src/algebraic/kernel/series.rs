@@ -166,10 +166,11 @@ pub(super) fn linear_powers<R: Ring>(
 /// `sum_terms coefficient * prod_j (center_j + l direction_j)^exponent_j`,
 /// truncated after `order`. The result has at least one coefficient.
 ///
-/// Each partial product of a term after a nonzero factor is passed to
-/// `accept`; the evaluation stops with `None` when it returns `false` (in
-/// double-double arithmetic, at a partial product outside the domain, see
-/// [`in_domain`]). A term with a zero factor is zero and not tested.
+/// Each partial product of a term is passed to `accept`; the evaluation stops
+/// with `None` when it returns `false` (in double-double arithmetic, at a
+/// partial product outside the domain, see [`in_domain`]). A partial product
+/// whose leading zeros, the sum of those of its factors, reach beyond
+/// `order` is zero by truncation and not tested.
 pub(super) fn line_polynomial<'a, R: Ring>(
     ring: R,
     terms: impl Iterator<Item = (&'a R::Number, &'a [u16])>,
@@ -186,13 +187,18 @@ where
     for (coefficient, exponents) in terms {
         product.clear();
         product.push(coefficient.clone());
-        let mut zero = false;
+        let mut leading_zeros = 0_usize;
         for (variable, &exponent) in exponents.iter().enumerate() {
             if exponent == 0 {
                 continue;
             }
             let factor = &powers[variable][usize::from(exponent)];
-            zero |= factor.iter().all(|value| ring.is_zero(value));
+            leading_zeros = leading_zeros.saturating_add(
+                factor
+                    .iter()
+                    .position(|value| !ring.is_zero(value))
+                    .unwrap_or(order + 1),
+            );
             if factor.len() == 1 {
                 for value in &mut product {
                     *value = ring.mul(value, &factor[0]);
@@ -211,7 +217,7 @@ where
                 }
                 std::mem::swap(&mut product, &mut scratch);
             }
-            if !zero && !accept(&product) {
+            if leading_zeros <= order && !accept(&product) {
                 return None;
             }
         }

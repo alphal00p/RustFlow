@@ -799,17 +799,19 @@ impl Arithmetic for DoubleDouble {
 // double-double arithmetic therefore keeps to one domain: every number it
 // imports or forms where the estimates rely on it is zero (exactly, as in the
 // source, or because a factor is exactly zero) or has a modulus in
-// `[2^-400, 2^400]`. Wherever a number leaves the domain the run ends with
-// `InsufficientPrecision` and the call is repeated in MPFR arithmetic, whose
-// exponent range holds every such number; numbers of the request are tested
-// before the arithmetic is chosen. The bounds keep every operation of the
-// kernel on numbers in the domain far inside the range where double-double
-// numbers keep their 106 bits:
+// `[2^-400, 2^400]`; a coefficient of the solution may also lie below the
+// domain when its error bound lies in it (see `below_its_error`). Wherever a
+// number leaves the domain the run ends with `InsufficientPrecision` and the
+// call is repeated in MPFR arithmetic, whose exponent range holds every such
+// number; numbers of the request are tested before the arithmetic is chosen.
+// The bounds keep every operation of the kernel on numbers in the domain far
+// inside the range where double-double numbers keep their 106 bits:
 //
 // - a product or quotient of two numbers of the domain lies in
 //   `[2^-800, 2^800]`, `2^169` above `2^-969` and `2^196` below `2^996`, a
 //   margin for sums of up to `2^18` terms (series orders up to 200,000) and
-//   their integer factors;
+//   their integer factors. With bounds of `2^500`, a product of two numbers
+//   could fall to `2^-1000`, below `2^-969`;
 // - a series whose largest coefficient lies in the domain may have smaller
 //   higher coefficients. Each of them errs absolutely by at most a few units
 //   of `2^-1074`, at most `2^(-1074 + 400 + 104) = 2^-570` rounding units of
@@ -822,10 +824,19 @@ impl Arithmetic for DoubleDouble {
 // - every number that the estimates divide by or are relative to (a letter
 //   value and its reciprocal, the size of a logarithmic derivative and a
 //   constant times it, the coefficients at the start and the end of a chart,
-//   the weights) lies in the domain itself.
+//   the weights) lies in the domain itself, or is a coefficient of the
+//   solution below its error bound;
+// - a coefficient of the solution that is zero or below the domain with an
+//   error bound `b >= 2^-400` has lost at most its products' absolute losses,
+//   together below `2^-1047` in a chart (`2^27` products of at most
+//   `2^-1074`). The losses enter the next orders and charts through the same
+//   connection as the bound, below `2^-647` of it.
 //
-// The Higgs+jet transports keep their moduli within about `10^+-40`
-// (`2^+-133`), far inside the domain.
+// The Higgs+jet transports never leave the domain: every number they form,
+// from coordinates and letter values to the errors of their boundaries, lies
+// within `10^+-40`, except for numerical zeros among the coefficients (about
+// `10^-200` in the stored boundaries, with errors of `10^-26`), which lie
+// below their error bounds.
 
 /// Binary exponent of the bounds of the double-double domain.
 pub(super) const DOMAIN_EXPONENT: i32 = 400;
@@ -839,6 +850,19 @@ pub(super) const DOMAIN_HIGH: f64 = f64::from_bits(((1023 + DOMAIN_EXPONENT) as 
 #[inline(always)]
 pub(super) fn in_domain(modulus: f64) -> bool {
     (DOMAIN_LOW..=DOMAIN_HIGH).contains(&modulus)
+}
+
+/// Whether a coefficient of the solution below the double-double domain (zero
+/// included) has an error bound in the domain, and so is smaller than that
+/// bound. The absolute losses of such a coefficient in double-double
+/// arithmetic, below `2^-1047` in a chart, are then negligible next to the
+/// bound, which is at least `2^-400` and is propagated as they are. Stored
+/// boundaries hold such coefficients: numerical zeros, of about `10^-200`
+/// with errors of `10^-26` in the Higgs+jet grids, and the numbers of true
+/// value zero that are formed from them.
+#[inline(always)]
+pub(super) fn below_its_error(modulus: f64, bound: f64) -> bool {
+    modulus < DOMAIN_LOW && bound >= DOMAIN_LOW && bound.is_finite()
 }
 
 /// Whether `a` lies in the domain of a bounded arithmetic, or is zero where

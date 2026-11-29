@@ -1374,6 +1374,47 @@ fn numbers_of_the_system_outside_the_double_double_domain_select_multiprecision(
 }
 
 #[test]
+fn partial_products_are_tested_unless_they_vanish_by_truncation() {
+    // 3 x y at x = y = 0 with direction (1, 1): [0, 3] after the factor x,
+    // and zero to first order after y, which is no number outside the
+    // domain; to second order it is 3. At y = 1 both partial products count,
+    // and the first one that is refused ends the evaluation.
+    let dd = DoubleDouble;
+    let integer = |n: i64| dd.rational(&Rational::from(n), &Rational::zero());
+    let terms = [(integer(3), [1_u16, 1])];
+    let evaluate = |y: i64, order: usize, accept: &mut dyn FnMut(&[DoubleComplex]) -> bool| {
+        let powers = linear_powers(
+            dd,
+            &[integer(0), integer(y)],
+            &[integer(1), integer(1)],
+            &[1, 1],
+            order,
+        );
+        line_polynomial(
+            dd,
+            terms.iter().map(|(c, e)| (c, e.as_slice())),
+            &powers,
+            order,
+            accept,
+        )
+        .map(|series| series.iter().map(|a| a.re.to_f64()).collect::<Vec<_>>())
+    };
+    for (y, order, expected, tested) in [
+        (0, 1, vec![0.0, 0.0], 1),
+        (0, 2, vec![0.0, 0.0, 3.0], 2),
+        (1, 1, vec![0.0, 3.0], 2),
+    ] {
+        let mut count = 0;
+        let series = evaluate(y, order, &mut |_| {
+            count += 1;
+            true
+        });
+        assert_eq!((series, count), (Some(expected), tested), "{y} {order}");
+        assert_eq!(evaluate(y, order, &mut |_| false), None);
+    }
+}
+
+#[test]
 fn numbers_outside_the_double_double_domain_restart_in_multiprecision() {
     // Verification of the fourth and fifth follow-ups of PR #34 and their
     // audits: every number that a double-double run imports or forms where
@@ -1429,6 +1470,25 @@ fn numbers_outside_the_double_double_domain_restart_in_multiprecision() {
     ));
     assert!(scale_in_domain(dd, &[value(0.0, 0.0)], true));
     assert!(!scale_in_domain(dd, &[value(0.0, 0.0)], false));
+    // A coefficient of the solution below the domain needs an error bound in
+    // or above it; one above the domain is never admitted.
+    for (modulus, bound, admitted) in [
+        (1e-200, 1e-26, true),
+        (0.0, DOMAIN_LOW, true),
+        (0.5 * DOMAIN_LOW, DOMAIN_LOW, true),
+        (0.5 * DOMAIN_LOW, 0.5 * DOMAIN_LOW, false),
+        (1e-200, 0.0, false),
+        (1e-200, f64::INFINITY, false),
+        (1e-200, f64::NAN, false),
+        (f64::NAN, 1.0, false),
+        (2.0 * DOMAIN_HIGH, f64::MAX, false),
+    ] {
+        assert_eq!(
+            below_its_error(modulus, bound),
+            admitted,
+            "{modulus:e} {bound:e}"
+        );
+    }
     // Imported series: a value outside the domain, held with or without its
     // precision; derivative coefficients all below it (a segment of length
     // 10^-300) or one beyond it; exact zeros and single small higher

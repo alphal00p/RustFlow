@@ -640,6 +640,16 @@ impl<'a> KernelRequest<'a> {
         self.errors_are_complete = complete;
         self
     }
+
+    /// The floor of every coefficient's relative error: none for complete
+    /// errors, and `10^-verified_digits` otherwise.
+    fn relative_floor(&self) -> f64 {
+        if self.errors_are_complete {
+            0.0
+        } else {
+            decimal_floor(self.verified_digits)
+        }
+    }
 }
 
 /// What one kernel transport did and how its error estimate is composed.
@@ -789,7 +799,9 @@ fn dyson(integral: f64, count: usize) -> f64 {
 /// zero: every boundary coefficient and its error (a complex coefficient
 /// measured by its larger component), and the coordinates of both ends of
 /// the segment and of its direction when some letter part with roots is
-/// evaluated from the rounded points. The weights `max(1, |coefficient|)`
+/// evaluated from the rounded points. A coefficient below the domain is
+/// admitted when its own error, with the floor of supplied evidence, lies in
+/// the domain (see [`below_its_error`]). The weights `max(1, |coefficient|)`
 /// then lie in the domain too.
 fn request_in_domain(
     request: &KernelRequest<'_>,
@@ -798,13 +810,21 @@ fn request_in_domain(
     end: &[Rational],
     direction: &[Rational],
 ) -> bool {
-    let value = |value: &C| {
+    let floor = request.relative_floor();
+    let value = |(value, error): (&C, &Float)| {
+        let modulus = nan_max(value.re.to_f64().abs(), value.im.to_f64().abs());
         (value.re.is_zero() && value.im.is_zero())
-            || in_domain(nan_max(value.re.to_f64().abs(), value.im.to_f64().abs()))
+            || in_domain(modulus)
+            || below_its_error(modulus, account_f64(error) + floor)
     };
     let error = |error: &Float| error.is_zero() || in_domain(error.to_f64().abs());
     let coordinate = |x: &Rational| x.is_zero() || in_domain(x.to_f64().abs());
-    request.coefficients.iter().flatten().all(value)
+    request
+        .coefficients
+        .iter()
+        .flatten()
+        .zip(request.errors.iter().flatten())
+        .all(value)
         && request.errors.iter().flatten().all(error)
         && (!exact.numerical || start.iter().chain(end).chain(direction).all(coordinate))
 }
@@ -873,12 +893,15 @@ impl CanonicalKernel {
     /// `[2^-400, 2^400]` (the constants, the coefficients of letter parts with
     /// roots, the boundary coefficients and their errors, and, for letter
     /// parts with roots, the coordinates of the segment); MPFR arithmetic is
-    /// used otherwise. A double-double run that forms a number outside the
+    /// used otherwise. A boundary coefficient below the domain is also
+    /// admitted when its own error, with the floor of supplied evidence, lies
+    /// in the domain. A double-double run that forms a number outside the
     /// domain at a chart center (a coordinate or a power of it, a partial
     /// product of a letter term, a radicand, root or root product, a letter
     /// value, its derivative or logarithmic derivative, a constant times
-    /// that, a coefficient at the end of a chart) is repeated in MPFR
-    /// arithmetic, whose exponent range holds every such number. When rounding alone exceeds the local
+    /// that, a coefficient of the solution, unless it lies below the domain
+    /// and its error bound in it) is repeated in MPFR arithmetic, whose
+    /// exponent range holds every such number. When rounding alone exceeds the local
     /// budget of a chart, the run is first repeated in double-double
     /// arithmetic with a budget one digit above the rounding estimate, as
     /// long as that budget keeps at least one guard digit beyond `digits`, and
@@ -1164,10 +1187,7 @@ impl CanonicalKernel {
         // its weight times `10^-digits`, rounded upward.
         let complete = request.errors_are_complete;
         let digits = request.verified_digits;
-        let relative_floor = decimal_floor(digits);
-        if !complete {
-            inherited += relative_floor;
-        }
+        inherited += request.relative_floor();
         // Componentwise bounds, with and without the inherited error, with
         // the same floor as the weighted bound.
         let mut componentwise = errors
@@ -1250,6 +1270,25 @@ impl CanonicalKernel {
                 &accepted.local,
                 &accepted.entry_integrals,
             );
+            // The values at the end of the chart start the next one, as the
+            // boundary coefficients start the first: in double-double
+            // arithmetic each lies in the domain, is zero with a zero series,
+            // or lies below the domain with an error bound in it.
+            if ar.bounded() {
+                for ((value, &scale), &bound) in accepted
+                    .values
+                    .iter()
+                    .zip(&accepted.scales)
+                    .zip(&componentwise)
+                {
+                    if scale != 0.0
+                        && !value_in_domain(ar, value, false)
+                        && !below_its_error(ar.magnitude(value), bound)
+                    {
+                        return Err(outside_double_double("a coefficient at the end of a chart"));
+                    }
+                }
+            }
             values = accepted.values;
             signs = accepted.roots;
             evaluation = accepted.evaluation;

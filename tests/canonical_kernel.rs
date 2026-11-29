@@ -3698,9 +3698,10 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
     // full error or floor; every completed transport must lie within its
     // reported errors of the exact transport of that boundary. A request
     // that fits double-double arithmetic runs in MPFR from the start when a
-    // constant, a boundary coefficient or an error lies outside the domain,
-    // and otherwise in double-double arithmetic or, after a double-double
-    // run, in MPFR.
+    // constant or an error lies outside the domain, or a boundary
+    // coefficient that is not below the domain with an error in it, and
+    // otherwise in double-double arithmetic or, after a double-double run,
+    // in MPFR.
     let reference = Precision::decimal(1300)?;
     let stored = Precision::decimal(700)?;
     let ten = |k: i64| reference.powi(&reference.i(10), k);
@@ -3753,8 +3754,8 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
                     continue;
                 }
                 for shape in 0..3 {
-                    for evidence in 0..3 {
-                        if !full_sweep() && (shape != (i + j) % 3 || evidence != (i + 2 * j) % 3) {
+                    for evidence in 0..4 {
+                        if !full_sweep() && (shape != (i + j) % 3 || evidence != (i + 2 * j) % 4) {
                             continue;
                         }
                         // Shape 0 scales every order, 1 the leading order only,
@@ -3785,10 +3786,15 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
                                 reference.real(1)
                             }
                         };
+                        // Complete errors of 10^-330, claims of the request's
+                        // digits plus five and of 600 digits, and complete
+                        // errors of the request's digits plus five.
+                        let complete = evidence == 0 || evidence == 3;
                         let (claim, relative) = match evidence {
                             0 => (330, 330),
                             1 => (digits + 5, digits + 5),
-                            _ => (600, 600),
+                            2 => (600, 600),
+                            _ => (600, digits + 5),
                         };
                         // The full error or floor, with one sign everywhere.
                         let shifts = values
@@ -3809,7 +3815,7 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
                         let label = format!(
                             "c = {constant}, {digits}/{guard}+{arithmetic}, 10^{magnitude}, shape {shape}, evidence {evidence}"
                         );
-                        let outcome = if evidence == 0 {
+                        let outcome = if complete {
                             let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
                             let errors = shifts
                                 .iter()
@@ -3866,16 +3872,21 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
                                     &expected,
                                 ));
                                 // The arithmetic of a request that fits
-                                // double-double arithmetic.
+                                // double-double arithmetic: a coefficient
+                                // below the domain is admitted when its own
+                                // error, or the floor of its claim, lies in
+                                // the domain.
+                                let in_domain = |size: f64| {
+                                    (2.0_f64.powi(-400)..=2.0_f64.powi(400)).contains(&size)
+                                };
                                 let inside = *constant_inside
-                                    && values.iter().all(inside_domain)
-                                    && (evidence != 0
-                                        || shifts.iter().all(|shift| {
-                                            inside_domain(&ComplexFloat::new(
-                                                shift.clone(),
-                                                reference.real(0),
-                                            ))
-                                        }));
+                                    && values.iter().zip(&shifts).all(|(value, shift)| {
+                                        inside_domain(value)
+                                            || reference.norm(value).to_f64() < 1.0
+                                                && in_domain(shift.to_f64())
+                                    })
+                                    && (!complete
+                                        || shifts.iter().all(|shift| in_domain(shift.to_f64())));
                                 if digits + guard + arithmetic <= 27 {
                                     assert!(
                                         if inside {
@@ -4258,8 +4269,10 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
     // or after the first chart that forms them; at 16 + 4 and 24 + 3 digits,
     // through `CanonicalKernel::transport` with complete zero errors and
     // through `transport_from` with a claim of the requested digits plus
-    // five. Every result lies within its reported errors of the exact
-    // transport.
+    // five. A coefficient of the solution below the domain selects MPFR
+    // arithmetic with zero errors, while the claim's floor, which lies in
+    // the domain and above it, keeps it in double-double arithmetic. Every
+    // result lies within its reported errors of the exact transport.
     let reference = Precision::decimal(1400)?;
     let stored = Precision::decimal(700)?;
     let two = |k: i64| reference.powi(&reference.i(2), k);
@@ -4272,7 +4285,9 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
     // log((1/8 + 7/3) / (7/3)) of the letter x + 7/3 from 0 to 1/8.
     let shifted = reference.log(&rational(59, 56));
     let sheets = germ(&[("r", RootSheet::Principal)]);
+    // Every case with the arithmetic of both entry points.
     let mut cases = Vec::new();
+    let both = |run: Run| [run, run];
     let plain = |letter: &str, constant: &str| plain_flow(&[letter], &[vec![vec![constant]]], &[]);
     // Constants: c dlog(x + 7/3) on [0, 1/8], whose logarithmic derivative
     // has size 3/56 (2^-4.2); 2^-400 is inside, but its product with that
@@ -4291,7 +4306,7 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
             None,
             vec![third.clone(), minus_two_sevenths.clone()],
             reference.mul(&value, &shifted),
-            run,
+            both(run),
         ));
     }
     // Boundary values.
@@ -4299,37 +4314,42 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
         (
             "2^-400",
             vec![two(-400), minus_two_sevenths.clone()],
-            Run::DoubleDouble,
+            both(Run::DoubleDouble),
         ),
         (
             "2^-401",
             vec![two(-401), minus_two_sevenths.clone()],
-            Run::FromTheStart,
+            [Run::FromTheStart, Run::DoubleDouble],
         ),
         (
             "2^400",
             vec![two(400), minus_two_sevenths.clone()],
-            Run::DoubleDouble,
+            both(Run::DoubleDouble),
         ),
         (
             "2^401",
             vec![two(401), minus_two_sevenths.clone()],
-            Run::FromTheStart,
+            both(Run::FromTheStart),
         ),
         (
             "0",
             vec![reference.zero(), minus_two_sevenths.clone()],
-            Run::DoubleDouble,
+            both(Run::DoubleDouble),
         ),
         (
             "second order 2^-401",
             vec![third.clone(), two(-401)],
-            Run::FromTheStart,
+            [Run::FromTheStart, Run::DoubleDouble],
+        ),
+        (
+            "second order 2^-1080",
+            vec![third.clone(), two(-1080)],
+            [Run::FromTheStart, Run::DoubleDouble],
         ),
         (
             "second order -2^401",
             vec![third.clone(), reference.neg(&two(401))],
-            Run::FromTheStart,
+            both(Run::FromTheStart),
         ),
     ] {
         cases.push((
@@ -4346,10 +4366,10 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
     // stay inside, 2^-399 times the chart's 0.052 falls below the domain and
     // 2^399 times 64 times it rises above.
     for (constant, factor, magnitude, run) in [
-        ("1", 1, -390, Run::DoubleDouble),
-        ("1", 1, -399, Run::Restarted),
-        ("8", 8, 399, Run::DoubleDouble),
-        ("64", 64, 399, Run::Restarted),
+        ("1", 1, -390, both(Run::DoubleDouble)),
+        ("1", 1, -399, [Run::Restarted, Run::DoubleDouble]),
+        ("8", 8, 399, both(Run::DoubleDouble)),
+        ("64", 64, 399, both(Run::Restarted)),
     ] {
         cases.push((
             format!("chart end, constant {constant}, Y_0 = 2^{magnitude}"),
@@ -4378,7 +4398,7 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
             Some(sheets.clone()),
             vec![third.clone(), minus_two_sevenths.clone()],
             log_ratio(&letter(&a), &letter(&b)),
-            run,
+            both(run),
         ));
     }
     // Powers of a coordinate: x^2 + r with r^2 = x + 1 on [1, 2] 2^-k.
@@ -4397,7 +4417,7 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
             Some(sheets.clone()),
             vec![third.clone(), minus_two_sevenths.clone()],
             log_ratio(&letter(&a), &letter(&b)),
-            run,
+            both(run),
         ));
     }
     // Letter coefficients: a x + r with r^2 = x + 1 on [1, 2]; with
@@ -4420,7 +4440,7 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
             Some(sheets.clone()),
             vec![third.clone(), minus_two_sevenths.clone()],
             log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
-            run,
+            both(run),
         ));
     }
     // Letter values and their reciprocals: x + K on [1, 2], and x on
@@ -4434,7 +4454,7 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
             None,
             vec![third.clone(), minus_two_sevenths.clone()],
             log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
-            run,
+            both(run),
         ));
     }
     for (k, run) in [(390, Run::DoubleDouble), (401, Run::Restarted)] {
@@ -4445,7 +4465,7 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
             None,
             vec![third.clone(), minus_two_sevenths.clone()],
             reference.log(&reference.i(2)),
-            run,
+            both(run),
         ));
     }
     // Radicands: the letter r with r^2 = x + K on [1, 2].
@@ -4458,15 +4478,15 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
             Some(sheets.clone()),
             vec![third.clone(), minus_two_sevenths.clone()],
             log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
-            run,
+            both(run),
         ));
     }
     let mut counts = BTreeMap::new();
-    for (label, flow, (from, to), sheets, values, lambda, run) in &cases {
+    for (label, flow, (from, to), sheets, values, lambda, runs) in &cases {
         let expected = scalar_logarithm(reference, lambda, values);
         for settings in [options(16, 4), options(24, 3)] {
             let label = format!("{label}, {}/{}", settings.digits, settings.guard_digits);
-            for (bits, escalations) in covered_both_ways(
+            let outcomes = covered_both_ways(
                 reference,
                 &label,
                 flow,
@@ -4476,7 +4496,8 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
                 values,
                 &expected,
                 &settings,
-            )? {
+            )?;
+            for ((bits, escalations), run) in outcomes.into_iter().zip(runs) {
                 let observed = match (bits, escalations) {
                     (106, 0) => Run::DoubleDouble,
                     (_, 0) => Run::FromTheStart,
@@ -4494,24 +4515,31 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
     // errors: the true boundary is moved by the full error.
     let flow = plain("x + 7/3", "1")?;
     let kernel = flow.system().kernel()?;
-    let rows = vec![
-        vec![stored.round(&third)],
-        vec![stored.round(&minus_two_sevenths)],
-    ];
-    for (error, run) in [
-        (two(-400), Run::DoubleDouble),
-        (two(-401), Run::FromTheStart),
-        (reference.zero(), Run::DoubleDouble),
+    for (value, error, run) in [
+        (third.clone(), two(-400), Run::DoubleDouble),
+        (third.clone(), two(-401), Run::FromTheStart),
+        (third.clone(), reference.zero(), Run::DoubleDouble),
+        (two(-401), two(-400), Run::DoubleDouble),
+        (two(-401), two(-401), Run::FromTheStart),
+        (two(-700), two(-100), Run::DoubleDouble),
+        (two(-1080), two(-400), Run::DoubleDouble),
+        (two(-1080), two(-401), Run::FromTheStart),
+        (two(401), two(300), Run::FromTheStart),
     ] {
+        let rows = vec![
+            vec![stored.round(&value)],
+            vec![stored.round(&minus_two_sevenths)],
+        ];
         let errors = vec![
             vec![Float::with_val(stored.bits, error.re.as_raw())],
             vec![Float::with_val(stored.bits, 0)],
         ];
-        let truth = [reference.add(&third, &error), minus_two_sevenths.clone()];
+        let truth = [reference.add(&value, &error), minus_two_sevenths.clone()];
         let expected = scalar_logarithm(reference, &shifted, &truth);
         for settings in [options(16, 4), options(24, 3)] {
             let label = format!(
-                "error {:e}, {}/{}",
+                "value {:e}, error {:e}, {}/{}",
+                value.re.to_f64(),
                 error.re.to_f64(),
                 settings.digits,
                 settings.guard_digits
@@ -4546,5 +4574,170 @@ fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> 
         }
     }
     eprintln!("double-double domain edges: {counts:?}");
+    Ok(())
+}
+
+#[test]
+fn solution_coefficients_below_their_errors_stay_in_double_double() -> Result<()> {
+    // Sixth follow-up: stored boundaries hold numerical zeros (those of the
+    // Higgs+jet grids are about 10^-200, known to 10^-26), and numbers of
+    // true value zero are formed from them. A coefficient of the solution
+    // below the double-double domain keeps the run in double-double
+    // arithmetic when its own error bound lies in the domain, where it
+    // dwarfs the absolute losses of such numbers; the true boundary is the
+    // stored one moved by the full error. dY = eps c dlog(x + 7/3) Y on
+    // [0, 1/8] with Y = (10^-k, 0, 0), known to 10^-26: for c = 10^-60 every
+    // order is below the domain, but the error bound of the second order
+    // (10^-86) is in it and that of the third (10^-146) is not.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let shifted = reference.log(&reference.scale(&reference.i(1), 59, 56));
+    for (constant, exponent, value, orders, double_double) in [
+        ("1", 0_i64, 200_i64, 3_usize, true),
+        ("1", 0, 330, 3, true),
+        ("1/10^60", -60, 200, 2, true),
+        ("1/10^60", -60, 200, 3, false),
+        ("10^60", 60, 200, 2, true),
+        ("1/10^110", -110, 200, 2, false),
+    ] {
+        let flow = plain_flow(&["x + 7/3"], &[vec![vec![constant]]], &[])?;
+        let mut truth = vec![reference.zero(); orders];
+        truth[0] = reference.add(&ten(-value), &ten(-26));
+        let rows = (0..orders)
+            .map(|k| {
+                vec![if k == 0 {
+                    stored.round(&ten(-value))
+                } else {
+                    stored.zero()
+                }]
+            })
+            .collect::<Vec<_>>();
+        let errors = (0..orders)
+            .map(|k| {
+                vec![if k == 0 {
+                    Float::with_val(stored.bits, ten(-26).re.as_raw())
+                } else {
+                    Float::with_val(stored.bits, 0)
+                }]
+            })
+            .collect::<Vec<_>>();
+        let lambda = reference.mul(&ten(exponent), &shifted);
+        let expected = scalar_logarithm(reference, &lambda, &truth);
+        // The error of the constant 10^60 misses any digits of the request.
+        for settings in [options(16, 4), options(24, 1)] {
+            let outcome = flow.system().kernel()?.transport(
+                &KernelRequest::new(
+                    &point(&[("x", "0")]),
+                    &point(&[("x", "1/8")]),
+                    None,
+                    &rows,
+                    &errors,
+                    600,
+                )
+                .with_complete_errors(true),
+                &settings,
+                &RunContext::default(),
+            );
+            let label = format!(
+                "c = {constant}, Y_0 = 10^-{value}, {orders} orders, {}/{}",
+                settings.digits, settings.guard_digits
+            );
+            match outcome {
+                Ok(solution) => {
+                    covered(
+                        reference,
+                        &label,
+                        &solution.coefficients,
+                        &solution.errors,
+                        &expected,
+                    );
+                    let diagnostics = &solution.diagnostics;
+                    assert!(
+                        (diagnostics.working_bits == 106) == double_double
+                            && (diagnostics.precision_escalations == 0) == double_double,
+                        "{label}: {diagnostics:?}"
+                    );
+                }
+                Err(Error::Accuracy(_)) if constant == "10^60" => {}
+                Err(error) => panic!("{label}: {error:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A scalar `dY = eps sum_a c_a dlog(L_a) Y` on several variables with
+/// registered roots.
+fn scalar_flow(
+    variables: &[&str],
+    letters: &[(&str, &str)],
+    roots: &[(&str, &str)],
+) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &variables.iter().map(|v| symbol(v)).collect::<Vec<_>>(),
+            &letters.iter().map(|(l, _)| atom(l)).collect::<Vec<_>>(),
+            &letters
+                .iter()
+                .map(|(_, c)| vec![vec![atom(c)]])
+                .collect::<Vec<_>>(),
+            roots
+                .iter()
+                .map(|(root, radicand)| SquareRoot {
+                    symbol: symbol(root),
+                    radicand: atom(radicand),
+                })
+                .collect(),
+        )?,
+        &[atom("Z")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real segment; explicit root germ",
+    )
+}
+
+#[test]
+fn products_that_vanish_by_truncation_stay_in_double_double() -> Result<()> {
+    // Sixth follow-up: the connection is recomputed at the ends and middles
+    // of the steps to first order only, where a product x y at x = y = 0 is
+    // exactly zero by truncation. Such a product is no number outside the
+    // domain: the transport of x y - x^2 + r + s (r^2 = x + 5, s^2 = y + 7;
+    // two roots, so evaluated numerically) to the origin, along which the
+    // letter is r + s, stays in double-double arithmetic.
+    let reference = Precision::decimal(1400)?;
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sqrt = |n: i64| reference.pow(&reference.i(n), &half);
+    let sheets = germ(&[("r", RootSheet::Principal), ("s", RootSheet::Principal)]);
+    let flow = scalar_flow(
+        &["x", "y"],
+        &[("x*y - x^2 + r + s", "1")],
+        &[("r", "x + 5"), ("s", "y + 7")],
+    )?;
+    let lambda = reference.log(&reference.div(
+        &reference.add(&sqrt(5), &sqrt(7)),
+        &reference.add(&sqrt(6), &sqrt(8)),
+    ));
+    let values = [
+        reference.scale(&reference.i(1), 1, 3),
+        reference.scale(&reference.i(1), -2, 7),
+    ];
+    let expected = scalar_logarithm(reference, &lambda, &values);
+    for settings in [options(16, 4), options(24, 3)] {
+        for (bits, escalations) in covered_both_ways(
+            reference,
+            "x y - x^2 + r + s to the origin",
+            &flow,
+            &point(&[("x", "1"), ("y", "1")]),
+            &point(&[("x", "0"), ("y", "0")]),
+            Some(sheets.clone()),
+            &values,
+            &expected,
+            &settings,
+        )? {
+            assert!(bits == 106 && escalations == 0, "{bits} {escalations}");
+        }
+    }
     Ok(())
 }
