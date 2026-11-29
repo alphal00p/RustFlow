@@ -714,6 +714,31 @@ before of the bank scenario is 0.993 (planar), 0.998 (nonplanar) and 0.995
 over all 800 (quartiles 0.977 and 1.013); the grid groups, fastest of three,
 lie between 1.007 and 1.033.
 
+### Sixth follow-up: one double-double domain
+
+A double-double run now keeps every number it imports or forms in
+`[2^-400, 2^400]`, and otherwise the call runs in MPFR arithmetic
+([canonical kernel](canonical-kernel.md#double-double-domain)); the propagated
+bounds include the rounding of the connection's entries. The Higgs+jet
+transports never leave the domain: instrumented runs of all 2,472 grid records
+and of the 800 bank records find every tested number between `2^-93` (a
+boundary error) and `2^41` (a letter value), except for the coefficients of the
+solution, whose numerical zeros go down to `2^-730` (those stored in the
+boundaries are `10^-200`) and lie below their error bounds. Measured in one
+session at a load of 125 to 260 (one-minute load average), the kernel before
+(`ebc3a760`) and after (`8304939d`), as in the fourth follow-up: every field of
+all 2,472 grid records except the times is identical, and every field of all 800
+bank records in three runs, path checks included; a repetition of the grid
+before the change is identical too. Retired user-space instructions (`perf
+stat`, one process per family): the bank scenario (guards 4 and 8, one
+in-process repeat, two runs per kernel) -0.01 percent (planar, 38.750 to 38.744
+billion) and +0.01 percent (nonplanar, 69.047 to 69.056 billion), and the grid's
+near-singular scenarios -0.17 percent (planar, 400.13 to 399.45 billion) and
+-0.13 percent (nonplanar, 661.10 to 660.24 billion): only the powers that the
+root letters contain are evaluated. Paired per transport, fastest of the three
+in-process medians, the median ratio after / before of the bank scenario is
+1.007 (quartiles 0.989 and 1.029) at this load.
+
 ## Reading the numbers
 
 **Checked call.** For a single chart the Taylor recurrence in MPFR arithmetic

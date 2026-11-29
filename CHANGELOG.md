@@ -63,6 +63,16 @@
   relative below the exact floor), and up to 307 digits the relative floor is within one unit of `10^-digits` (unchanged up
   to 64 digits). Higgs+jet records are identical bit for bit. Regression tests for every case, and the tabulated test
   extended to constants from `10^-330` to `10^300`.
+- Canonical kernel fixes of the sixth review follow-up: one conservative double-double domain instead of tests of single kinds
+  of numbers against `2^-969`. Every number a double-double run imports, or forms where the estimates rely on it, is zero or
+  has a modulus in `[2^-400, 2^400]`, or the call runs in MPFR (from the start for the numbers of the system and the request,
+  after the double-double run for those formed at a chart). Before, powers of a coordinate below `2^-969` times a large letter
+  coefficient (`10^290 x^2 + r`), divisions by a letter value above `2^969` and a boundary coefficient imported as zero
+  returned `Ok` with errors far below the true ones. A coefficient of the solution below the domain stays in double-double
+  arithmetic when its own error bound lies in it, so the numerical zeros of stored boundaries cost nothing. The
+  propagated bounds now include the rounding of the connection's entries: entries that cancel to zero in the working
+  arithmetic returned `Ok` with reported errors of zero. Higgs+jet records are identical bit for bit. Regression tests for
+  every case, a test of the domain's edges in every kind of number, and the tabulated test extended to both edges.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not
