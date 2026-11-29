@@ -65,3 +65,13 @@
   atoms, `DifferentialSystem` or `CompiledSystem::patch_kernel_system`.
 - Validation at a five-loop vacuum node (class 16359, eps = 1/150000, 569 masters): 59.2-63.8 digits agreement with the reference
   tool's sample on the five target masters, 0.57x its CPU time; thread-count and kill/resume identity controls.
+
+### Changed
+- Dependencies: the HEPKit, Linnet, Spenso and Idenso crates come from GammaLoop branch `main` (locked to `cd79757a`), into which
+  the deleted `feynkit` branch was merged; Spenso's `shadowing` feature is now `symbolica`, Linnet no longer has
+  `nodestore-vec`, and `python_stubgen` enables `feynkit-py/python-stubs`. Symbolica, Numerica and Graphica stay on community
+  commit `4b15efef`, now pinned by `rev` because the community branch was rewritten after it. RustRed stays on `7142e80e`, now
+  pinned by `rev`: later RustRed main uses Symbolica sparse-solver APIs that are not in `4b15efef`.
+- Higgs-jet amplitude (`gg_hg::amplitude::HiggsJetAmplitude::new`): HEPKit on `main` refuses covariant polarization sums on more
+  than one colored massless vector leg. The two incoming gluons now use each other's momentum as axial reference and the
+  outgoing gluon keeps the covariant sum. The kernels have the same values as before; building them takes longer.

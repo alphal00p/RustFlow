@@ -179,15 +179,17 @@ impl HiggsJetAmplitude {
             name: "summing native Higgs-jet spin and color states".into(),
         })?;
         let diagrams = amplitude.diagrams().to_vec();
+        let momenta = (0..4)
+            .map(|i| feynkit_graph::symbols::external_momentum().call(i))
+            .collect::<Vec<_>>();
+        // HEPKit allows the covariant sum on at most one colored massless
+        // vector: the two incoming gluons use each other's momentum as axial
+        // reference, and the outgoing gluon keeps the covariant sum.
+        let references = BTreeMap::from([(0, momenta[1].clone()), (1, momenta[0].clone())]);
         let summed = amplitude
             .squared()
             .map_err(native_error)?
-            .sum_spins(
-                &[0, 1, 2, 3],
-                true,
-                &Default::default(),
-                &Default::default(),
-            )
+            .sum_spins(&[0, 1, 2, 3], true, &references, &Default::default())
             .map_err(native_error)?
             .sum_colors(&[0, 1, 2, 3], true)
             .map_err(native_error)?;
@@ -224,9 +226,6 @@ impl HiggsJetAmplitude {
         ];
         let [s, t, h] = coordinates.map(Atom::var);
         let u = &h - &s - &t;
-        let momenta = (0..4)
-            .map(|i| feynkit_graph::symbols::external_momentum().call(i))
-            .collect::<Vec<_>>();
         let products = [
             [Atom::Zero, &s / 2, -&t / 2, (&s + &t) / 2],
             [&s / 2, Atom::Zero, -&u / 2, (&s + &u) / 2],

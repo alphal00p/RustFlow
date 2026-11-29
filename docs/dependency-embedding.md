@@ -14,14 +14,17 @@ RustFlow runtime revision.
 The standalone root and community host each own their Cargo patch tables;
 Cargo ignores a dependency's patch table. Both source HEPKit, Linnet, Spenso,
 Idenso and the lean Typst components from the canonical
-`https://github.com/alphal00p/gammaloop` repository, branch `feynkit`. The current
-standalone lock records `635d3a1feb44067583a668c7d18f67405fe144e1`; the former
+`https://github.com/alphal00p/gammaloop` repository, branch `main`, into which
+the former `feynkit` branch was merged before its deletion. The current
+standalone lock records `cd79757a5285b44dbe29feed37040a731ace795e`; the former
 fork-based package overrides have been removed. Historical validation reports
 retain their original owner revisions.
 
-The current lock selects Symbolica, Numerica and Graphica 3.0.1 from official
-community revision `ed2374f1d880d52c3a7ca48cd7c22f4baad5c020`, and RustRed main
-`acc92b0dad27b11fd194a4c284765fb6a93cbc94`. RustRed's core Cargo package is
+The current lock selects Symbolica 3.0.2, Numerica 3.0.2 and Graphica 3.0.1
+from community revision `4b15efef7baa286e41eddf02f72b1088eed0a26b`, and RustRed
+`7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa`. RustRed is pinned by revision: its
+main branch has since moved to a vendored Symbolica with sparse-solver APIs that
+the shared revision lacks. RustRed's core Cargo package is
 `rustred`; its experimental `reconstruction` feature remains disabled. Native
 and Pyodide consumers select one shared arithmetic backend. `python` enables
 the native automatic evaluator; `python_wasm` enables its serial portable
@@ -44,16 +47,17 @@ validation](symbolica-exact-division-mre.md) explain the failure. The correction
 is now in official community commit `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`.
 The current shared revision retains that fix and the earlier polynomial
 root-convergence correction, and adds the generic C++ complex-constant export
-fix. The owning manifests keep all three algebra crates on the same source:
+fix. The community branch was rewritten after that commit, so the owning
+manifests pin all three algebra crates to it by revision:
 
 ```toml
 [patch.crates-io]
-symbolica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-numerica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-graphica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
+symbolica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
+numerica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
+graphica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
 ```
 
-Each checked-in lock selects its recorded immutable commit above. Once dependencies are
+Each checked-in lock selects that immutable commit. Once dependencies are
 fetched, `cargo metadata --locked --offline --format-version 1` checks the graph
 without rebuilding. Exactly one instance of each of these three packages must
 resolve from that upstream revision. The two-line local patch and isolated
@@ -83,7 +87,7 @@ the degree bound is not a general bound on the number of multivariate terms.
 ## Public native owners
 
 The required HEPKit extensions have been consolidated into the canonical
-`feynkit` branch. It provides the graph, parameter and tensor operations
+`main` branch. It provides the graph, parameter and tensor operations
 documented in [hepkit-integration.md](hepkit-integration.md). RustFlow reuses
 those implementations. Historical fork pins and upstream review links in older
 validation reports describe those tested artifacts, not the active source.
@@ -109,8 +113,8 @@ through the host's patch table. Replacing Vakint with the crate from the HEPKit
 owner revision would discard that distinct implementation.
 
 For a custom embedding workspace, carry this crate's crates.io patch table
-into the owning workspace and use the same canonical FeynKit branch for every
-companion crate. Verify the resolved graph and lock contain one source and
+into the owning workspace and use the same canonical GammaLoop branch, `main`,
+for every companion crate. Verify the resolved graph and lock contain one source and
 revision per owner. The community host's package checks validate native and
 browser dependency ownership, including disabled RustRed reconstruction.
 
