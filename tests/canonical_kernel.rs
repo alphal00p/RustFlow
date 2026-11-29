@@ -3669,21 +3669,22 @@ fn full_sweep() -> bool {
 
 #[test]
 fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Result<()> {
-    // dY = eps dlog(x + 7/3) Y from x = 0 to 1/8, four orders, from double-
+    // dY = eps c dlog(x + 7/3) Y from x = 0 to 1/8, four orders, from double-
     // double to 2,300 bits (digits plus guard digits up to the kernel's 280,
     // arithmetic guard digits up to 400) and coefficients from 10^-300 to
     // 10^300, with three kinds of evidence: complete errors of 10^-330
     // relative (below the binary64 range of a quotient by the weight), a
     // supplied claim of the requested digits plus five with zero errors, and
     // a supplied claim of 600 digits with zero errors (a floor below the
-    // binary64 range). The true boundary is the stored one moved by its full
-    // error or floor; every completed transport must lie within its reported
-    // errors of the exact transport of that boundary.
+    // binary64 range). The constant c is one, and in the fifth follow-up also
+    // 10^-330 and 10^-305 (below the double-double range: MPFR from the
+    // start), 10^-150, 10^100 and 10^300 (whose higher orders mostly leave
+    // the binary64 range: refused). The true boundary is the stored one moved
+    // by its full error or floor; every completed transport must lie within
+    // its reported errors of the exact transport of that boundary.
     let reference = Precision::decimal(1300)?;
     let stored = Precision::decimal(700)?;
     let ten = |k: i64| reference.powi(&reference.i(10), k);
-    let flow = plain_flow(&["x + 7/3"], &[vec![vec!["1"]]], &[])?;
-    let kernel = flow.system().kernel()?;
     let c = reference.scale(&reference.i(7), 1, 3);
     let x1 = reference.scale(&reference.i(1), 1, 8);
     let source = point(&[("x", "0")]);
@@ -3704,134 +3705,205 @@ fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Resul
     ];
     let magnitudes = [-300_i64, -150, -30, 0, 30, 150, 300];
     let bases = [(1, 3), (-2, 7), (5, 11), (1, 13)];
-    let (mut completed, mut refused, mut worst) = (0, Vec::new(), 0.0_f64);
-    for (i, &(digits, guard, arithmetic)) in settings.iter().enumerate() {
-        let options = FlowOptions {
-            arithmetic_guard_digits: arithmetic,
-            series_order: if digits + guard > 100 { 400 } else { 160 },
-            ..options(digits, guard)
-        };
-        for (j, &magnitude) in magnitudes.iter().enumerate() {
-            for shape in 0..3 {
-                for evidence in 0..3 {
-                    if !full_sweep() && (shape != (i + j) % 3 || evidence != (i + 2 * j) % 3) {
-                        continue;
-                    }
-                    // Shape 0 scales every order, 1 the leading order only,
-                    // 2 every order but the leading one.
-                    let values = bases
-                        .iter()
-                        .enumerate()
-                        .map(|(order, &(n, d))| {
-                            let base = reference.scale(&reference.i(n), 1, d);
-                            let scaled = match shape {
-                                0 => true,
-                                1 => order == 0,
-                                _ => order > 0,
-                            };
-                            let value = if scaled {
-                                reference.mul(&base, &ten(magnitude))
-                            } else {
-                                base
-                            };
-                            stored.round(&value)
-                        })
-                        .collect::<Vec<_>>();
-                    let scale = |value: &ComplexFloat| {
-                        let norm = reference.norm(value);
-                        if norm > reference.real(1) {
-                            norm
-                        } else {
-                            reference.real(1)
+    // (constant, its decimal exponent, below the double-double range)
+    let constants: [(&str, i64, bool); 6] = [
+        ("1", 0, false),
+        ("1/10^330", -330, true),
+        ("1/10^305", -305, true),
+        ("1/10^150", -150, false),
+        ("10^100", 100, false),
+        ("10^300", 300, false),
+    ];
+    let mut summary = Vec::new();
+    for (k, &(constant, exponent, below)) in constants.iter().enumerate() {
+        let flow = plain_flow(&["x + 7/3"], &[vec![vec![constant]]], &[])?;
+        let kernel = flow.system().kernel()?;
+        let factor = ten(exponent);
+        let (mut completed, mut refused, mut worst) = (0, Vec::new(), 0.0_f64);
+        for (i, &(digits, guard, arithmetic)) in settings.iter().enumerate() {
+            let options = FlowOptions {
+                arithmetic_guard_digits: arithmetic,
+                series_order: if digits + guard > 100 { 400 } else { 160 },
+                ..options(digits, guard)
+            };
+            for (j, &magnitude) in magnitudes.iter().enumerate() {
+                // By default one constant besides one per setting and
+                // magnitude, and one shape and kind of evidence.
+                if !full_sweep() && k > 0 && k != 1 + (i + 3 * j) % (constants.len() - 1) {
+                    continue;
+                }
+                for shape in 0..3 {
+                    for evidence in 0..3 {
+                        if !full_sweep() && (shape != (i + j) % 3 || evidence != (i + 2 * j) % 3) {
+                            continue;
                         }
-                    };
-                    let (claim, relative) = match evidence {
-                        0 => (330, 330),
-                        1 => (digits + 5, digits + 5),
-                        _ => (600, 600),
-                    };
-                    // The full error or floor, with one sign everywhere.
-                    let shifts = values
-                        .iter()
-                        .map(|value| scale(value) * ten(-i64::from(relative)).re)
-                        .collect::<Vec<_>>();
-                    let truth = values
-                        .iter()
-                        .zip(&shifts)
-                        .map(|(value, shift)| {
-                            reference
-                                .add(value, &ComplexFloat::new(shift.clone(), reference.real(0)))
-                        })
-                        .collect::<Vec<_>>();
-                    let expected = shifted_logarithm(reference, &c, &x1, &truth);
-                    let label = format!(
-                        "{digits}/{guard}+{arithmetic}, 10^{magnitude}, shape {shape}, evidence {evidence}"
-                    );
-                    let outcome = if evidence == 0 {
-                        let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
-                        let errors = shifts
+                        // Shape 0 scales every order, 1 the leading order only,
+                        // 2 every order but the leading one.
+                        let values = bases
                             .iter()
-                            .map(|shift| vec![Float::with_val(stored.bits, shift.as_raw())])
+                            .enumerate()
+                            .map(|(order, &(n, d))| {
+                                let base = reference.scale(&reference.i(n), 1, d);
+                                let scaled = match shape {
+                                    0 => true,
+                                    1 => order == 0,
+                                    _ => order > 0,
+                                };
+                                let value = if scaled {
+                                    reference.mul(&base, &ten(magnitude))
+                                } else {
+                                    base
+                                };
+                                stored.round(&value)
+                            })
                             .collect::<Vec<_>>();
-                        kernel
-                            .transport(
-                                &KernelRequest::new(
-                                    &source,
-                                    &destination,
-                                    None,
-                                    &rows,
-                                    &errors,
-                                    claim,
+                        let scale = |value: &ComplexFloat| {
+                            let norm = reference.norm(value);
+                            if norm > reference.real(1) {
+                                norm
+                            } else {
+                                reference.real(1)
+                            }
+                        };
+                        let (claim, relative) = match evidence {
+                            0 => (330, 330),
+                            1 => (digits + 5, digits + 5),
+                            _ => (600, 600),
+                        };
+                        // The full error or floor, with one sign everywhere.
+                        let shifts = values
+                            .iter()
+                            .map(|value| scale(value) * ten(-i64::from(relative)).re)
+                            .collect::<Vec<_>>();
+                        let truth = values
+                            .iter()
+                            .zip(&shifts)
+                            .map(|(value, shift)| {
+                                reference.add(
+                                    value,
+                                    &ComplexFloat::new(shift.clone(), reference.real(0)),
                                 )
-                                .with_complete_errors(true),
+                            })
+                            .collect::<Vec<_>>();
+                        let expected = scaled_logarithm(reference, &factor, &c, &x1, &truth);
+                        let label = format!(
+                            "c = {constant}, {digits}/{guard}+{arithmetic}, 10^{magnitude}, shape {shape}, evidence {evidence}"
+                        );
+                        let outcome = if evidence == 0 {
+                            let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+                            let errors = shifts
+                                .iter()
+                                .map(|shift| vec![Float::with_val(stored.bits, shift.as_raw())])
+                                .collect::<Vec<_>>();
+                            kernel
+                                .transport(
+                                    &KernelRequest::new(
+                                        &source,
+                                        &destination,
+                                        None,
+                                        &rows,
+                                        &errors,
+                                        claim,
+                                    )
+                                    .with_complete_errors(true),
+                                    &options,
+                                    &RunContext::default(),
+                                )
+                                .map(|solution| {
+                                    let bits = solution.diagnostics.working_bits;
+                                    let escalations = solution.diagnostics.precision_escalations;
+                                    (solution.coefficients, solution.errors, bits, escalations)
+                                })
+                        } else {
+                            let zero_errors = vec![Float::with_val(stored.bits, 0); 4];
+                            flow.transport_from(
+                                &scalar_seed(&flow, &values, &zero_errors, claim, stored.bits)?,
+                                &destination,
+                                None,
+                                EpsilonRange::new(0, 3)?,
                                 &options,
                                 &RunContext::default(),
                             )
-                            .map(|solution| (solution.coefficients, solution.errors))
-                    } else {
-                        let zero_errors = vec![Float::with_val(stored.bits, 0); 4];
-                        flow.transport_from(
-                            &scalar_seed(&flow, &values, &zero_errors, claim, stored.bits)?,
-                            &destination,
-                            None,
-                            EpsilonRange::new(0, 3)?,
-                            &options,
-                            &RunContext::default(),
-                        )
-                        .map(|result| {
-                            let errors = result.boundary.accuracy.comparison_errors().to_vec();
-                            (result.boundary.coefficients, errors)
-                        })
-                    };
-                    match outcome {
-                        Ok((coefficients, errors)) => {
-                            completed += 1;
-                            worst = worst.max(covered(
-                                reference,
-                                &label,
-                                &coefficients,
-                                &errors,
-                                &expected,
-                            ));
+                            .map(|result| {
+                                let errors = result.boundary.accuracy.comparison_errors().to_vec();
+                                let diagnostics = result.diagnostics.unwrap();
+                                (
+                                    result.boundary.coefficients,
+                                    errors,
+                                    diagnostics.working_bits,
+                                    diagnostics.precision_escalations,
+                                )
+                            })
+                        };
+                        match outcome {
+                            Ok((coefficients, errors, bits, escalations)) => {
+                                completed += 1;
+                                worst = worst.max(covered(
+                                    reference,
+                                    &label,
+                                    &coefficients,
+                                    &errors,
+                                    &expected,
+                                ));
+                                // Constants below the double-double range
+                                // start in MPFR arithmetic.
+                                if below {
+                                    assert!(bits > 106 && escalations == 0, "{label}: {bits}");
+                                }
+                            }
+                            Err(
+                                error @ (Error::Accuracy(_)
+                                | Error::Numerical(_)
+                                | Error::InsufficientPrecision { .. }),
+                            ) => refused.push(format!("{label}: {error}")),
+                            Err(error) => panic!("{label}: {error:?}"),
                         }
-                        Err(
-                            error @ (Error::Accuracy(_)
-                            | Error::Numerical(_)
-                            | Error::InsufficientPrecision { .. }),
-                        ) => refused.push(format!("{label}: {error}")),
-                        Err(error) => panic!("{label}: {error:?}"),
                     }
                 }
             }
         }
+        eprintln!(
+            "c = {constant}: {completed} completed, {} refused, largest true/reported error {worst:.3e}",
+            refused.len()
+        );
+        for line in &refused {
+            eprintln!("  refused: {line}");
+        }
+        summary.push((constant, completed, refused.len()));
     }
-    eprintln!(
-        "{completed} completed, {} refused, largest true/reported error {worst:.3e}",
-        refused.len()
-    );
-    for line in &refused {
-        eprintln!("  refused: {line}");
+    // With c = 1 as before, and with the small constants, at least eight
+    // completions per refusal.
+    for &(constant, completed, refused) in &summary[..4] {
+        assert!(
+            completed >= 8 * refused,
+            "c = {constant}: {completed} {refused}"
+        );
     }
-    assert!(completed >= 8 * refused.len(), "{refused:#?}");
     Ok(())
+}
+
+/// `Y(x1)` of `dY = eps factor dlog(x + c) Y` from `Y(0)`: with
+/// `lambda = factor log((x1 + c) / c)`,
+/// `Y_k(x1) = sum_j lambda^j / j! Y_{k-j}(0)`.
+fn scaled_logarithm(
+    p: Precision,
+    factor: &ComplexFloat,
+    c: &ComplexFloat,
+    x1: &ComplexFloat,
+    start: &[ComplexFloat],
+) -> Vec<ComplexFloat> {
+    let lambda = p.mul(factor, &p.log(&p.div(&p.add(x1, c), c)));
+    (0..start.len())
+        .map(|k| {
+            let mut term = p.i(1);
+            let mut sum = p.zero();
+            for j in 0..=k {
+                if j > 0 {
+                    term = p.div(&p.mul(&term, &lambda), &p.i(j as i64));
+                }
+                sum = p.add(&sum, &p.mul(&term, &start[k - j]));
+            }
+            sum
+        })
+        .collect()
 }
