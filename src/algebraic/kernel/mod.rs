@@ -158,6 +158,11 @@ pub struct CanonicalKernel {
     singular: Vec<Polynomial>,
     /// Highest power of each variable in any stored polynomial.
     max_exponents: Vec<u16>,
+    /// Whether double-double arithmetic holds every constant of the
+    /// connection with its relative precision: each nonzero constant has a
+    /// modulus between `2^-969` and the largest binary64 number. Otherwise
+    /// every transport starts in MPFR arithmetic.
+    double_double_constants: bool,
     double_tables: OnceLock<Tables<DoubleDouble>>,
 }
 
@@ -475,6 +480,19 @@ impl CanonicalKernel {
             max_exponents,
             ..
         } = converter;
+        // A constant below 2^-969 would be held by double-double numbers with
+        // a subnormal low part, or not at all below 2^-1075; the error model
+        // does not see that rounding, and the differential defect, recomputed
+        // from the same rounded constants, cannot see it either. A constant
+        // beyond the binary64 range is infinite there.
+        let double_double_constants =
+            entries
+                .iter()
+                .flat_map(|entry| &entry.letters)
+                .all(|(_, re, im)| {
+                    let modulus = modulus(re, im);
+                    modulus >= DOUBLE_DOUBLE_SMALLEST && modulus <= f64::MAX
+                });
         Ok(Self {
             variables,
             roots,
@@ -487,6 +505,7 @@ impl CanonicalKernel {
             entries,
             rows,
             singular,
+            double_double_constants,
             double_tables: OnceLock::new(),
         })
     }
@@ -801,8 +820,14 @@ impl CanonicalKernel {
     /// the local error budget of each chart, and `options.series_order` the
     /// largest Taylor order of a chart; the order actually used follows from
     /// the step length. Double-double arithmetic is used when
-    /// `digits + guard_digits + arithmetic_guard_digits` fits it and replaced
-    /// by MPFR arithmetic otherwise. When rounding alone exceeds the local
+    /// `digits + guard_digits + arithmetic_guard_digits` fits it and every
+    /// nonzero constant of the connection has a modulus between `2^-969` and
+    /// the binary64 range, and MPFR arithmetic otherwise. Below `2^-969`
+    /// double-double numbers lose their relative precision, so a
+    /// double-double run that meets such a number where the error model
+    /// relies on it (an imported letter, radicand, coordinate or direction
+    /// value, a letter's logarithmic derivative, or a constant times it) is
+    /// repeated in MPFR arithmetic. When rounding alone exceeds the local
     /// budget of a chart, the run is first repeated in double-double
     /// arithmetic with a budget one digit above the rounding estimate, as
     /// long as that budget keeps at least one guard digit beyond `digits`, and
@@ -898,7 +923,9 @@ impl CanonicalKernel {
         };
         let mut attempts = Attempts::default();
         let mut last = None;
-        if local_digits.saturating_add(options.arithmetic_guard_digits) <= DOUBLE_DOUBLE_DIGITS {
+        if local_digits.saturating_add(options.arithmetic_guard_digits) <= DOUBLE_DOUBLE_DIGITS
+            && self.double_double_constants
+        {
             let mut owned = None;
             let tables = self.tables(DoubleDouble, Some(&self.double_tables), &mut owned);
             let mut budget_digits = local_digits;

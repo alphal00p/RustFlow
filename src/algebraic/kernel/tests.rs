@@ -847,7 +847,9 @@ fn letter_rounding_counts_the_whole_derivative_series() {
     let ar = DoubleDouble;
     let r = |n: i64| ar.rational(&Rational::from(n), &Rational::zero());
     // L = 2 - m^2 around m = 0, with terms of modulus 1000 cancelling to 2.
-    let (derivative, error) = logarithm(ar, vec![r(2), r(0), r(-1)], 1000.0, 2).unwrap();
+    let Logarithm {
+        derivative, error, ..
+    } = logarithm(ar, vec![r(2), r(0), r(-1)], 1000.0, 2).unwrap();
     assert!(ar.magnitude(&derivative[0]) == 0.0);
     assert!((ar.magnitude(&derivative[1]) - 1.0).abs() < 1e-30);
     let error = error.value();
@@ -1184,7 +1186,9 @@ fn letter_values_below_the_double_double_range_escalate() {
     // In multiprecision arithmetic above 1075 bits the estimate is positive.
     let p = Precision { bits: 2000 };
     let r = |n: i64| p.rational(&Rational::from(n), &Rational::zero());
-    let (_, error) = logarithm(p, vec![r(2), r(1), r(-1)], 1000.0, 2).unwrap();
+    let error = logarithm(p, vec![r(2), r(1), r(-1)], 1000.0, 2)
+        .unwrap()
+        .error;
     let expected = Wide::from(1000.0 / 2.0)
         .times(4.0)
         .times(0.5)
@@ -1203,4 +1207,112 @@ fn letter_values_below_the_double_double_range_escalate() {
                 .value()
         )
     );
+}
+
+#[test]
+fn constants_outside_the_double_double_range_start_in_multiprecision() {
+    // Verification of the fourth follow-up of PR #34: double-double numbers
+    // hold a constant below 2^-969 with a subnormal low part, and below
+    // 2^-1075 not at all; the defect check, recomputed from the same rounded
+    // constants, cannot see it. Such kernels, and those with a constant
+    // beyond the binary64 range, start every transport in MPFR arithmetic.
+    let kernel = |constant: &str| {
+        CanonicalKernel::new(
+            &CanonicalAlgebraicSystem::new(
+                symbol("eps"),
+                &[symbol("x")],
+                &[atom("x + 1"), atom("x + 2")],
+                &[vec![vec![Atom::one()]], vec![vec![atom(constant)]]],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    for (constant, double_double) in [
+        ("-1/3", true),
+        ("1/10^290", true),
+        ("1/2^969", true),
+        ("1/2^970", false),
+        ("1/10^300", false),
+        ("1/10^324", false),
+        ("1/10^400", false),
+        ("𝑖/10^290", true),
+        ("(1 + 𝑖)/10^300", false),
+        ("10^300", true),
+        ("10^310", false),
+    ] {
+        assert_eq!(
+            kernel(constant).double_double_constants,
+            double_double,
+            "{constant}"
+        );
+    }
+}
+
+#[test]
+fn numbers_below_the_double_double_range_restart_in_multiprecision() {
+    // Verification of the fourth follow-up of PR #34 and its audit: every
+    // number that a double-double run imports or forms where the error model
+    // relies on its relative precision must lie above 2^-969, or the run is
+    // repeated in MPFR arithmetic.
+    let dd = DoubleDouble;
+    let p = Precision { bits: 300 };
+    let zero = Rational::zero();
+    let tenth = |k: u64| Rational::one() / Rational::from(Integer::from(10).pow(k));
+    let insufficient =
+        |error: Option<Error>| matches!(error, Some(Error::InsufficientPrecision { .. }));
+    let value = |re: f64, im: f64| DoubleComplex {
+        re: DoubleFloat::from(re),
+        im: DoubleFloat::from(im),
+    };
+    assert!(!dd.below_accurate(&value(DOUBLE_DOUBLE_SMALLEST, 0.0)));
+    assert!(dd.below_accurate(&value(DOUBLE_DOUBLE_SMALLEST / 2.0, 0.0)));
+    assert!(dd.below_accurate(&value(0.0, 0.0)));
+    assert!(!dd.below_accurate(&value(1e-300, 1.0)));
+    assert_eq!(dd.smallest_accurate(), power_of_two(-969));
+    assert!(!p.below_accurate(&p.zero()));
+    // Imported series: a value below the range, held with a subnormal low
+    // part or as zero; derivative coefficients all below it (a segment of
+    // length 10^-300); exact zeros and single small coefficients are kept.
+    let series = |values: &[Rational]| {
+        values
+            .iter()
+            .map(|v| (v.clone(), zero.clone()))
+            .collect::<Vec<_>>()
+    };
+    let one = Rational::one();
+    for (values, refused) in [
+        (vec![tenth(300), one.clone()], true),
+        (vec![tenth(330), one.clone()], true),
+        (vec![one.clone(), tenth(300), tenth(600)], true),
+        (vec![one.clone(), one.clone(), tenth(600)], false),
+        (vec![zero.clone(), one.clone()], false),
+        (vec![one.clone(), zero.clone()], false),
+        (vec![tenth(290), tenth(290)], false),
+    ] {
+        let exact = series(&values);
+        assert_eq!(
+            insufficient(rounded_series(dd, &exact, 4, "a test series").err()),
+            refused,
+            "{values:?}"
+        );
+        assert!(rounded_series(p, &exact, 4, "a test series").is_ok());
+    }
+    // A logarithmic derivative below the range: L = 10^299 + m, whose
+    // imported values are all large.
+    let large = Rational::from(Integer::from(10).pow(299));
+    let letter = |ar: DoubleDouble| vec![ar.rational(&large, &zero), ar.one()];
+    assert!(insufficient(logarithm(dd, letter(dd), 1e299, 3).err()));
+    let multiprecision = logarithm(p, vec![p.rational(&large, &zero), p.one()], 1e299, 3).unwrap();
+    assert!(multiprecision.size > 0.0 && multiprecision.size < 1e-298);
+    // A letter value that cancels to zero in the working arithmetic: the
+    // segment decision has excluded zeros of every letter, so more precision
+    // resolves it.
+    assert!(insufficient(
+        logarithm(dd, vec![dd.zero(), dd.one()], 1.0, 2).err()
+    ));
+    assert!(insufficient(
+        logarithm(p, vec![p.zero(), p.one()], 1.0, 2).err()
+    ));
 }

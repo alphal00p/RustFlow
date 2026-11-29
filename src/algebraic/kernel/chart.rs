@@ -238,22 +238,56 @@ pub(super) fn nan_max(a: f64, b: f64) -> f64 {
 }
 
 impl<A: Arithmetic> Run<'_, A> {
-    pub(super) fn point(&self, parameter: &Rational) -> Vec<A::Number> {
-        let zero = Rational::zero();
+    /// An exact coordinate rounded once. The letter parts with registered
+    /// roots are evaluated from these numbers, so in double-double arithmetic
+    /// a coordinate that is not zero but held below `2^-969`, without its
+    /// relative precision, ends the run with `InsufficientPrecision`.
+    fn coordinate(&self, value: &Rational, what: &str) -> Result<A::Number> {
+        let rounded = self.ar.rational(value, &Rational::zero());
+        if self.exact.numerical && !value.is_zero() && self.ar.below_accurate(&rounded) {
+            return Err(below_double_double(what));
+        }
+        Ok(rounded)
+    }
+
+    pub(super) fn point(&self, parameter: &Rational) -> Result<Vec<A::Number>> {
         self.start
             .iter()
             .zip(self.direction)
-            .map(|(x, d)| self.ar.rational(&(x + &(parameter * d)), &zero))
+            .map(|(x, d)| self.coordinate(&(x + &(parameter * d)), "a coordinate of a chart point"))
             .collect()
     }
 
     /// The segment direction times the chart unit, rounded once.
-    pub(super) fn scaled_direction(&self, unit: &Rational) -> Vec<A::Number> {
-        let zero = Rational::zero();
+    pub(super) fn scaled_direction(&self, unit: &Rational) -> Result<Vec<A::Number>> {
         self.direction
             .iter()
-            .map(|d| self.ar.rational(&(d * unit), &zero))
+            .map(|d| self.coordinate(&(d * unit), "a component of the chart direction"))
             .collect()
+    }
+
+    /// In double-double arithmetic, every product of a constant with a
+    /// letter's logarithmic derivative that is not zero must lie in the
+    /// accurate range: below `2^-969` its absolute error of up to `2^-1075`
+    /// exceeds the relative rounding that the estimates assume, and a large
+    /// boundary coefficient multiplies it. The smallest constant of each
+    /// letter decides.
+    fn check_products(&self, connection: &Connection<A>) -> Result<()> {
+        let smallest = self.ar.smallest_accurate();
+        if smallest > 0.0 {
+            for (&size, &modulus) in connection
+                .letter_sizes
+                .iter()
+                .zip(&self.tables.smallest_constants)
+            {
+                if size > 0.0 && mul_up(modulus, size) < smallest {
+                    return Err(below_double_double(
+                        "a constant times the logarithmic derivative of a letter",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Connection matrix entries at one exact point, from the exact letters,
@@ -272,12 +306,13 @@ impl<A: Arithmetic> Run<'_, A> {
             self.exact,
             parameter,
             unit,
-            &self.point(parameter),
+            &self.point(parameter)?,
             direction,
             signs,
             1,
             self.budget * CONJUGATE_SHARE,
         )?;
+        self.check_products(&connection)?;
         Ok(self
             .tables
             .constants
@@ -347,7 +382,7 @@ impl<A: Arithmetic> Run<'_, A> {
         // like (step / radius)^k instead of growing like radius^-k, so no
         // account overflows however close the nearest singular point is.
         let unit = step_exact.clone();
-        let direction = self.scaled_direction(&unit);
+        let direction = self.scaled_direction(&unit)?;
 
         let kernel_stage = stage(Stage::KernelSeries);
         let connection = self.kernel.connection(
@@ -356,12 +391,13 @@ impl<A: Arithmetic> Run<'_, A> {
             self.exact,
             center,
             &unit,
-            &self.point(center),
+            &self.point(center)?,
             &direction,
             signs,
             order,
             self.budget * CONJUGATE_SHARE,
         )?;
+        self.check_products(&connection)?;
         // Connection series position by position, with binary64 moduli for
         // the error bounds.
         let mut matrix = Vec::with_capacity(self.kernel.entries.len());

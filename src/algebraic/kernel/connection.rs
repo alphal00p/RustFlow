@@ -11,6 +11,19 @@ pub(super) struct Connection<A: Arithmetic> {
     /// Estimated absolute rounding error of every coefficient of each letter's
     /// series, with an exponent beyond the binary64 range (see [`Wide`]).
     pub(super) letter_errors: Vec<Wide>,
+    /// Largest modulus of a coefficient of the logarithmic derivative of
+    /// each letter's numerator or denominator (the scale of its rounding
+    /// estimate), at least `f64::MIN_POSITIVE` when not zero.
+    pub(super) letter_sizes: Vec<f64>,
+}
+
+/// The logarithmic derivative of one letter part, its rounding estimate and
+/// the largest modulus of its coefficients.
+#[derive(Debug)]
+pub(super) struct Logarithm<N> {
+    pub(super) derivative: Vec<N>,
+    pub(super) error: Wide,
+    pub(super) size: f64,
 }
 
 impl CanonicalKernel {
@@ -85,24 +98,23 @@ impl CanonicalKernel {
         unit: &Rational,
         order: usize,
     ) -> Result<Vec<Vec<A::Number>>> {
-        let round = |polynomial: &LinePolynomial| -> Vec<A::Number> {
-            let mut series = polynomial
-                .shifted(parameter, unit, order + 1)
-                .iter()
-                .map(|(re, im)| ar.rational(re, im))
-                .collect::<Vec<_>>();
-            series.resize(order + 1, ar.zero());
-            series
+        let round = |polynomial: &LinePolynomial| -> Result<Vec<A::Number>> {
+            rounded_series(
+                ar,
+                &polynomial.shifted(parameter, unit, order + 1),
+                order + 1,
+                "a registered radicand",
+            )
         };
         exact
             .radicands
             .iter()
             .map(|(numerator, denominator)| {
-                let numerator = round(numerator);
+                let numerator = round(numerator)?;
                 let Some(denominator) = denominator else {
                     return Ok(numerator);
                 };
-                let denominator = round(denominator);
+                let denominator = round(denominator)?;
                 if ar.is_zero(&denominator[0]) {
                     return Err(Error::Numerical(
                         "chart center lies on a pole of a registered radicand".into(),
@@ -142,12 +154,7 @@ impl CanonicalKernel {
         order: usize,
         rounding_limit: f64,
     ) -> Result<Connection<A>> {
-        let numerical = exact
-            .letters
-            .iter()
-            .flat_map(|(numerator, denominator)| std::iter::once(numerator).chain(denominator))
-            .any(|part| !matches!(part, LinePart::Exact(_)));
-        let (powers, center_moduli) = if numerical {
+        let (powers, center_moduli) = if exact.numerical {
             (
                 linear_powers(ar, center, direction, &self.max_exponents, order),
                 center
@@ -191,23 +198,22 @@ impl CanonicalKernel {
             }
             patterns.push(product.expect("nonempty root monomial"));
         }
-        let round = |polynomial: &LinePolynomial| -> Vec<A::Number> {
-            let mut series = polynomial
-                .shifted(parameter, unit, order + 1)
-                .iter()
-                .map(|(re, im)| ar.rational(re, im))
-                .collect::<Vec<_>>();
-            series.resize(order + 1, ar.zero());
-            series
+        let round = |polynomial: &LinePolynomial| -> Result<Vec<A::Number>> {
+            rounded_series(
+                ar,
+                &polynomial.shifted(parameter, unit, order + 1),
+                order + 1,
+                "a letter restricted to the segment",
+            )
         };
         let logarithm = |series: Vec<A::Number>, scale: f64| logarithm(ar, series, scale, order);
         let part = |polynomial: &NumericPolynomial<A::Number>,
                     line: &LinePart<'_>|
-         -> Result<(Vec<A::Number>, Wide)> {
+         -> Result<Logarithm<A::Number>> {
             let (p, q, pattern, lines) = match line {
                 LinePart::Exact(line) => {
                     // Correctly rounded: no cancellation to account for.
-                    let series = round(line);
+                    let series = round(line)?;
                     let scale = ar.magnitude(&series[0]);
                     return logarithm(series, scale);
                 }
@@ -231,19 +237,20 @@ impl CanonicalKernel {
             };
             let (series, scale) =
                 self.polynomial_series(ar, polynomial, &powers, &center_moduli, &patterns, order);
-            if let Ok((derivative, error)) = logarithm(series, scale)
-                && error.value() <= rounding_limit
+            if let Ok(logarithm) = logarithm(series, scale)
+                && logarithm.error.value() <= rounding_limit
             {
-                return Ok((derivative, error));
+                return Ok(logarithm);
             }
-            // The terms cancel beyond what the budget allows, or the value
-            // rounds to zero. Round P and Q from their exact restrictions,
-            // and if P and Q m still cancel, use
+            // The terms cancel beyond what the budget allows, the value
+            // rounds to zero, or it lies below the double-double range.
+            // Round P and Q from their exact restrictions, and if P and Q m
+            // still cancel, use
             // dlog(P + Q m) = dlog(P^2 - Q^2 m^2) - dlog(P - Q m)
             // with the norm exact and P - Q m free of cancellation.
             let lines = exact.conjugate(self, p, q, pattern, lines);
-            let p = round(&lines.p);
-            let q_m = series_product(ar, &round(&lines.q), &patterns[pattern], order + 1);
+            let p = round(&lines.p)?;
+            let q_m = series_product(ar, &round(&lines.q)?, &patterns[pattern], order + 1);
             let scale = ar.magnitude(&p[0]) + ar.magnitude(&q_m[0]);
             let sum = p
                 .iter()
@@ -258,33 +265,45 @@ impl CanonicalKernel {
             if ar.magnitude(&sum[0]) >= ar.magnitude(&difference[0]) {
                 return logarithm(sum, scale);
             }
-            let norm = round(&lines.norm);
+            let norm = round(&lines.norm)?;
             let norm_scale = ar.magnitude(&norm[0]);
-            let (mut derivative, norm_error) = logarithm(norm, norm_scale)?;
-            let (conjugate, conjugate_error) = logarithm(difference, scale)?;
-            for (value, subtrahend) in derivative.iter_mut().zip(&conjugate) {
+            let mut norm = logarithm(norm, norm_scale)?;
+            let conjugate = logarithm(difference, scale)?;
+            for (value, subtrahend) in norm.derivative.iter_mut().zip(&conjugate.derivative) {
                 *value = ar.sub(value, subtrahend);
             }
-            Ok((derivative, norm_error.plus(conjugate_error)))
+            Ok(Logarithm {
+                derivative: norm.derivative,
+                error: norm.error.plus(conjugate.error),
+                size: nan_max(norm.size, conjugate.size),
+            })
         };
         let mut letters = Vec::with_capacity(tables.letters.len());
         let mut letter_errors = Vec::with_capacity(tables.letters.len());
+        let mut letter_sizes = Vec::with_capacity(tables.letters.len());
         for (letter, parts) in tables.letters.iter().zip(&exact.letters) {
-            let (mut series, mut error) = part(&letter.numerator, &parts.0)?;
+            let Logarithm {
+                derivative: mut series,
+                mut error,
+                mut size,
+            } = part(&letter.numerator, &parts.0)?;
             if let (Some(denominator), Some(line)) = (&letter.denominator, &parts.1) {
-                let (other, other_error) = part(denominator, line)?;
-                for (value, subtrahend) in series.iter_mut().zip(&other) {
+                let other = part(denominator, line)?;
+                for (value, subtrahend) in series.iter_mut().zip(&other.derivative) {
                     *value = ar.sub(value, subtrahend);
                 }
-                error = error.plus(other_error);
+                error = error.plus(other.error);
+                size = nan_max(size, other.size);
             }
             letters.push(series);
             letter_errors.push(error);
+            letter_sizes.push(size);
         }
         Ok(Connection {
             roots,
             letters,
             letter_errors,
+            letter_sizes,
         })
     }
 }
@@ -306,32 +325,40 @@ pub(super) fn horner<A: Arithmetic>(
     (value, derivative)
 }
 
-/// `dlog` of one letter part to `order` coefficients and its rounding
-/// estimate, from `order + 1` coefficients of its series and the sum `scale` of
-/// the moduli of the terms of its value. The estimate keeps its exponent
-/// beyond the binary64 range: above 1075 bits the rounding unit alone is
-/// below it.
+/// `dlog` of one letter part to `order` coefficients, its rounding estimate
+/// and the largest modulus of its coefficients, from `order + 1` coefficients
+/// of its series and the sum `scale` of the moduli of the terms of its value.
+/// The estimate keeps its exponent beyond the binary64 range: above 1075 bits
+/// the rounding unit alone is below it.
 pub(super) fn logarithm<A: Arithmetic>(
     ar: A,
     series: Vec<A::Number>,
     scale: f64,
     order: usize,
-) -> Result<(Vec<A::Number>, Wide)> {
+) -> Result<Logarithm<A::Number>> {
+    // The exact segment decision of the transport has found no singular
+    // point on the segment, and every letter's zeros are among those of the
+    // singular polynomials: a value that is zero in the working arithmetic
+    // has cancelled, and more precision resolves it.
+    if ar.is_zero(&series[0]) {
+        return Err(Error::InsufficientPrecision {
+            minimum_bits: ar.bits().saturating_mul(2),
+            context: "a letter value at a chart center cancelled to zero".into(),
+        });
+    }
     // A lower bound of the modulus of the value, which divides the
     // estimate below.
     let leading = magnitude_below(ar, &series[0]);
     if !(leading > 0.0) || !leading.is_finite() {
         return Err(Error::Numerical(
-            "chart center lies on a singular point of a canonical letter".into(),
+            "a letter value at a chart center lies outside the binary64 range of the error accounts"
+                .into(),
         ));
     }
     if leading < ar.smallest_accurate() {
         // Double-double arithmetic holds such a value with less than its
         // relative precision; multiprecision arithmetic holds it exactly.
-        return Err(Error::InsufficientPrecision {
-            minimum_bits: ar.bits().saturating_mul(2),
-            context: "a letter value at a chart center lies below the double-double range".into(),
-        });
+        return Err(below_double_double("a letter value at a chart center"));
     }
     let derivative = logarithmic_derivative(ar, &series, order);
     // Cancellation in the letter value limits both it and its derivative to
@@ -351,6 +378,15 @@ pub(super) fn logarithm<A: Arithmetic>(
         .iter()
         .map(|value| ar.magnitude_bound(value))
         .fold(0.0, nan_max);
+    // A derivative that is not zero but lies below the double-double range
+    // as a whole (a letter with a huge constant term, a short segment) has
+    // lost its relative precision, which the estimate below assumes; its
+    // product with a large boundary coefficient would carry that loss.
+    if slope > 0.0 && size < ar.smallest_accurate() {
+        return Err(below_double_double(
+            "the logarithmic derivative of a letter at a chart center",
+        ));
+    }
     // As four rounding units times the cancellation `scale / leading` times
     // the size of the series, where that product is a normal number (the
     // plain product of earlier versions), and with a wide exponent
@@ -368,5 +404,9 @@ pub(super) fn logarithm<A: Arithmetic>(
             .times(nan_max(slope, size))
     }
     .scaled(ar.rounding_exponent());
-    Ok((derivative, error))
+    Ok(Logarithm {
+        derivative,
+        error,
+        size,
+    })
 }

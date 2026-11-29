@@ -3227,6 +3227,354 @@ fn supplied_floors_and_tiny_errors_survive_binary64_underflow() -> Result<()> {
     Ok(())
 }
 
+/// A boundary at `at` with one coefficient per epsilon order, zero errors
+/// and `claim` digits, stored at `bits`.
+fn seed_at(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    at: &BTreeMap<Symbol, Atom>,
+    sheets: Option<RootGerm>,
+    values: &[ComplexFloat],
+    claim: u32,
+    bits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision { bits };
+    let point = CachedPoint::Exact(at.clone());
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: match sheets {
+            Some(sheets) => point.with_root_germ(sheets)?,
+            None => point,
+        },
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, values.len() as i32 - 1)?,
+        coefficients: values.iter().map(|value| vec![p.round(value)]).collect(),
+        accuracy: BoundaryAccuracy::supplied(
+            claim,
+            bits,
+            vec![vec![Float::with_val(bits, 0)]; values.len()],
+            "supplied test boundary",
+        )?,
+    })
+}
+
+/// A scalar two-order transport from `from` to `to` through
+/// `CanonicalKernel::transport` (complete zero errors) and through
+/// `transport_from` (a claim of the requested digits plus five), each within
+/// its reported errors of `expected`; the working bits and escalations of
+/// both.
+#[allow(clippy::too_many_arguments)]
+fn covered_both_ways(
+    reference: Precision,
+    label: &str,
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    from: &BTreeMap<Symbol, Atom>,
+    to: &BTreeMap<Symbol, Atom>,
+    sheets: Option<RootGerm>,
+    values: &[ComplexFloat],
+    expected: &[ComplexFloat],
+    settings: &FlowOptions,
+) -> Result<[(u32, usize); 2]> {
+    let stored = Precision::decimal(700)?;
+    let kernel = flow.system().kernel()?;
+    let rows = values
+        .iter()
+        .map(|v| vec![stored.round(v)])
+        .collect::<Vec<_>>();
+    let errors = vec![vec![Float::with_val(stored.bits, 0)]; values.len()];
+    let solution = kernel.transport(
+        &KernelRequest::new(from, to, sheets.as_ref(), &rows, &errors, 600)
+            .with_complete_errors(true),
+        settings,
+        &RunContext::default(),
+    )?;
+    covered(
+        reference,
+        &format!("{label}, kernel"),
+        &solution.coefficients,
+        &solution.errors,
+        expected,
+    );
+    let result = flow.transport_from(
+        &seed_at(
+            flow,
+            from,
+            sheets.clone(),
+            values,
+            settings.digits + 5,
+            stored.bits,
+        )?,
+        to,
+        sheets.as_ref(),
+        EpsilonRange::new(0, values.len() as i32 - 1)?,
+        settings,
+        &RunContext::default(),
+    )?;
+    covered(
+        reference,
+        &format!("{label}, transport_from"),
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        expected,
+    );
+    let diagnostics = result.diagnostics.as_ref().unwrap();
+    Ok([
+        (
+            solution.diagnostics.working_bits,
+            solution.diagnostics.precision_escalations,
+        ),
+        (diagnostics.working_bits, diagnostics.precision_escalations),
+    ])
+}
+
+#[test]
+fn constants_outside_the_double_double_range_start_in_multiprecision() -> Result<()> {
+    // Verification of the fourth follow-up: double-double numbers hold a
+    // constant below 2^-969 with a subnormal low part and a constant below
+    // 2^-1075 as zero; the error model does not see that rounding, and the
+    // differential defect, recomputed from the same rounded constants,
+    // cannot see it either. With a large boundary coefficient the previous
+    // head returned Ok with errors far below the true ones (first case:
+    // reported 5.4e-29 against 6.9e-16, beyond the 16 requested digits;
+    // then 2.8e-19 against 4.5e-19, 4.0e-24 against 7.0e-24, and 5.4e-33
+    // against 6.9e-26). These kernels start in MPFR arithmetic, where every
+    // case is covered.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1")]);
+    for (letter, shift, constant, magnitude, digits, guard) in [
+        ("x + 1/1000", (1, 1000), 324, 308, 16, 4),
+        ("x + 1", (1, 1), 305, 305, 16, 4),
+        ("x + 1", (1, 1), 321, 300, 20, 5),
+        ("x + 1", (1, 1), 330, 305, 24, 3),
+    ] {
+        let label = format!("{letter}, constant 10^-{constant}, Y_0 = 10^{magnitude}");
+        let flow = plain_flow(
+            &[letter],
+            &[vec![vec![format!("1/10^{constant}").as_str()]]],
+            &[],
+        )?;
+        let shift = reference.scale(&reference.i(shift.0), 1, shift.1);
+        let lambda = reference.log(&reference.div(&reference.add(&shift, &reference.i(1)), &shift));
+        let values = [stored.round(&ten(magnitude)), stored.zero()];
+        let expected = [
+            values[0].clone(),
+            reference.mul(&reference.mul(&ten(-constant), &lambda), &values[0]),
+        ];
+        for (bits, escalations) in covered_both_ways(
+            reference,
+            &label,
+            &flow,
+            &source,
+            &destination,
+            None,
+            &values,
+            &expected,
+            &options(digits, guard),
+        )? {
+            assert!(bits > 106 && escalations == 0, "{label}: {bits} bits");
+        }
+    }
+    // A constant beyond the binary64 range has no binary64 error account in
+    // either arithmetic: refused, as before.
+    let flow = plain_flow(&["x + 1"], &[vec![vec!["10^310"]]], &[])?;
+    let rows = vec![vec![stored.i(1)], vec![stored.zero()]];
+    let errors = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    let refused = flow.system().kernel()?.transport(
+        &KernelRequest::new(&source, &destination, None, &rows, &errors, 600)
+            .with_complete_errors(true),
+        &options(16, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(refused, Err(Error::Numerical(_))), "{refused:?}");
+    Ok(())
+}
+
+#[test]
+fn double_double_runs_restart_in_multiprecision_below_its_range() -> Result<()> {
+    // Audit of the fifth follow-up: every other number that double-double
+    // arithmetic imports or forms where the error model relies on its
+    // relative precision. Each case below returned Ok on the previous head
+    // with errors below the true ones (true against reported): a segment of
+    // length 10^-300, whose letter restriction has derivative coefficients
+    // below 2^-969 (5.7e-25 against 5.3e-30); a letter x + 10^299, whose
+    // logarithmic derivative lies below 2^-969 (7.7e-25 against 5.3e-29); a
+    // constant of 10^-200 times the logarithmic derivative 10^-100 of x +
+    // 10^100 (5.7e-17 against 5.3e-22 on a coefficient of 3.3e7); and the
+    // root letter 10^290 x + r at x = 10^-300, whose rounded coordinate and
+    // direction carry no relative precision (5.0e-25 against 1.1e-29). Now
+    // each double-double run is repeated in MPFR arithmetic and covered.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let third = |k: i64| reference.scale(&ten(k), 1, 3);
+    let zero = point(&[("x", "0")]);
+    let one = point(&[("x", "1")]);
+    let log1p = |k: i64| reference.log(&reference.add(&reference.i(1), &ten(-k)));
+    let restarted = |label: &str, outcome: [(u32, usize); 2]| {
+        for (bits, escalations) in outcome {
+            assert!(bits > 106 && escalations >= 1, "{label}: {bits} bits");
+        }
+    };
+    for settings in [options(16, 4), options(24, 3)] {
+        // A short segment.
+        let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &[])?;
+        let values = [third(300), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&log1p(300), &values[0])];
+        let to = point(&[("x", "1/10^300")]);
+        restarted(
+            "segment of length 10^-300",
+            covered_both_ways(
+                reference,
+                "segment of length 10^-300",
+                &flow,
+                &zero,
+                &to,
+                None,
+                &values,
+                &expected,
+                &settings,
+            )?,
+        );
+        // A letter with a huge constant term.
+        let flow = plain_flow(&["x + 10^299"], &[vec![vec!["1"]]], &[])?;
+        let expected = [values[0].clone(), reference.mul(&log1p(299), &values[0])];
+        restarted(
+            "x + 10^299",
+            covered_both_ways(
+                reference,
+                "x + 10^299",
+                &flow,
+                &zero,
+                &one,
+                None,
+                &values,
+                &expected,
+                &settings,
+            )?,
+        );
+        // A small constant times a small logarithmic derivative.
+        let flow = plain_flow(&["x + 10^100"], &[vec![vec!["1/10^200"]]], &[])?;
+        let values = [third(308), reference.zero()];
+        let expected = [
+            values[0].clone(),
+            reference.mul(&reference.mul(&ten(-200), &log1p(100)), &values[0]),
+        ];
+        restarted(
+            "10^-200 dlog(x + 10^100)",
+            covered_both_ways(
+                reference,
+                "10^-200 dlog(x + 10^100)",
+                &flow,
+                &zero,
+                &one,
+                None,
+                &values,
+                &expected,
+                &settings,
+            )?,
+        );
+        // A root letter at a coordinate below the double-double range.
+        let flow = root_letter_flow("10^290*x + r", "x + 1")?;
+        let sheets = germ(&[("r", RootSheet::Principal)]);
+        let half = reference.scale(&reference.i(1), 1, 2);
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(&ten(290), x),
+                &reference.pow(&reference.add(x, &reference.i(1)), &half),
+            )
+        };
+        let lambda = reference.log(&reference.div(
+            &letter(&reference.scale(&ten(-300), 3, 1)),
+            &letter(&ten(-300)),
+        ));
+        let values = [third(10), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        restarted(
+            "10^290 x + r at x = 10^-300",
+            covered_both_ways(
+                reference,
+                "10^290 x + r at x = 10^-300",
+                &flow,
+                &point(&[("x", "1/10^300")]),
+                &point(&[("x", "3/10^300")]),
+                Some(sheets),
+                &values,
+                &expected,
+                &settings,
+            )?,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn letter_values_that_cancel_to_zero_are_resolved_with_more_precision() -> Result<()> {
+    // Verification of the fourth follow-up (nit): a letter value that cancels
+    // to exactly zero in the working arithmetic was refused as a chart center
+    // on a singular point of a letter, although the exact segment decision
+    // excludes every letter zero from the segment. It now repeats the run
+    // with more precision: 1/10^200 + r - w with w^2 = x + 10^-150 in
+    // double-double arithmetic, and 1/10^300 + r - w with w^2 = x + 10^-250
+    // from 150 digits on.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    for (constant, shift, settings) in [
+        (200_i64, 150_i64, options(16, 4)),
+        (300, 250, options(150, 10)),
+    ] {
+        let flow = RustFlow::new_canonical(
+            CanonicalAlgebraicSystem::new(
+                symbol("eps"),
+                &[symbol("x")],
+                &[atom(&format!("1/10^{constant} + r - w"))],
+                &[vec![vec![Atom::one()]]],
+                vec![
+                    SquareRoot {
+                        symbol: symbol("r"),
+                        radicand: atom("x"),
+                    },
+                    SquareRoot {
+                        symbol: symbol("w"),
+                        radicand: atom(&format!("x + 1/10^{shift}")),
+                    },
+                ],
+            )?,
+            &[atom("U")],
+            &Atom::one(),
+            Prescription::PlusI0,
+            "1 <= x <= 2 on the principal sheets; explicit root germ",
+        )?;
+        let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+        let letter = |x: i64| {
+            let x = reference.i(x);
+            reference.sub(
+                &reference.add(&ten(-constant), &reference.pow(&x, &half)),
+                &reference.pow(&reference.add(&x, &ten(-shift)), &half),
+            )
+        };
+        let lambda = reference.log(&reference.div(&letter(2), &letter(1)));
+        let values = [reference.scale(&reference.i(1), 1, 3), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        let label = format!("1/10^{constant} + r - w, w^2 = x + 10^-{shift}");
+        for (_, escalations) in covered_both_ways(
+            reference,
+            &label,
+            &flow,
+            &point(&[("x", "1")]),
+            &point(&[("x", "2")]),
+            Some(sheets),
+            &values,
+            &expected,
+            &settings,
+        )? {
+            assert!(escalations >= 1, "{label}");
+        }
+    }
+    Ok(())
+}
+
 /// Cases of the precision and magnitude sweep; all of them with
 /// `RUSTFLOW_PRECISION_SWEEP=full`.
 fn full_sweep() -> bool {

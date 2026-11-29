@@ -30,6 +30,8 @@ pub(super) struct Tables<A: Arithmetic> {
     pub(super) letters: Vec<NumericFraction<A::Number>>,
     /// For every entry: its letters with their rounded constants and moduli.
     pub(super) constants: Vec<Vec<(usize, A::Number, f64)>>,
+    /// For every letter: the smallest modulus of a constant it enters with.
+    pub(super) smallest_constants: Vec<f64>,
 }
 
 // The cached double-double tables hold plain `f64` pairs.
@@ -83,6 +85,10 @@ impl<A: Arithmetic> Tables<A> {
         }
     }
     pub(super) fn new(ar: A, kernel: &CanonicalKernel) -> Self {
+        let mut smallest_constants = vec![f64::INFINITY; kernel.letters.len()];
+        for (letter, re, im) in kernel.entries.iter().flat_map(|entry| &entry.letters) {
+            smallest_constants[*letter] = smallest_constants[*letter].min(modulus(re, im));
+        }
         Self {
             letters: kernel
                 .letters
@@ -100,6 +106,7 @@ impl<A: Arithmetic> Tables<A> {
                         .collect()
                 })
                 .collect(),
+            smallest_constants,
         }
     }
 }
@@ -361,6 +368,47 @@ impl LinePolynomial {
     }
 }
 
+/// The exact coefficients of a series at one chart center, rounded once to
+/// the working arithmetic and padded with zeros to `length`.
+///
+/// Double-double numbers below `2^-969` have lost their relative precision:
+/// their low part is subnormal, and below `2^-1075` they are zero. A run in
+/// double-double arithmetic therefore ends with `InsufficientPrecision`, to
+/// be repeated in MPFR arithmetic, when the value is not zero but held below
+/// that range, or when the derivative coefficients are not all zero but all
+/// held below it: the letter rounding estimates are relative to the value
+/// and to the largest derivative coefficient. A single higher coefficient
+/// below the range is kept; its absolute error of at most `2^-1075` is at
+/// most `2^-106` of the largest one.
+pub(super) fn rounded_series<A: Arithmetic>(
+    ar: A,
+    exact: &[(Rational, Rational)],
+    length: usize,
+    what: &str,
+) -> Result<Vec<A::Number>> {
+    let mut series = exact
+        .iter()
+        .map(|(re, im)| ar.rational(re, im))
+        .collect::<Vec<_>>();
+    if ar.smallest_accurate() > 0.0 {
+        let nonzero = |(re, im): &(Rational, Rational)| !(re.is_zero() && im.is_zero());
+        if series.first().is_some_and(|value| ar.below_accurate(value))
+            && exact.first().is_some_and(nonzero)
+        {
+            return Err(below_double_double(&format!("the value of {what}")));
+        }
+        if series.iter().skip(1).all(|value| ar.below_accurate(value))
+            && exact.iter().skip(1).any(nonzero)
+        {
+            return Err(below_double_double(&format!(
+                "every derivative coefficient of {what}"
+            )));
+        }
+    }
+    series.resize(length, ar.zero());
+    Ok(series)
+}
+
 /// Exact restriction of `sum_terms coefficient * monomial` to a segment.
 pub(super) fn restrict_terms<'a>(
     terms: impl Iterator<Item = &'a Term>,
@@ -422,6 +470,9 @@ pub(super) struct ExactLine<'a> {
     pub(super) powers: Vec<Vec<Vec<(Rational, Rational)>>>,
     pub(super) radicands: Vec<(LinePolynomial, Option<LinePolynomial>)>,
     pub(super) letters: Vec<(LinePart<'a>, Option<LinePart<'a>>)>,
+    /// Whether some letter part is evaluated from the rounded point and
+    /// direction (a part with registered roots).
+    pub(super) numerical: bool,
 }
 
 impl<'a> ExactLine<'a> {
@@ -473,11 +524,16 @@ impl<'a> ExactLine<'a> {
                     letter.denominator.as_ref().map(part),
                 )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let numerical = letters
+            .iter()
+            .flat_map(|(numerator, denominator)| std::iter::once(numerator).chain(denominator))
+            .any(|part| !matches!(part, LinePart::Exact(_)));
         Self {
             powers,
             radicands,
             letters,
+            numerical,
         }
     }
 

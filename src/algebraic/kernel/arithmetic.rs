@@ -51,6 +51,12 @@ pub(super) trait Arithmetic: Ring {
     fn smallest_accurate(self) -> f64 {
         0.0
     }
+    /// Whether `a`, as held by this arithmetic, lies below
+    /// [`Arithmetic::smallest_accurate`] (zero included), so that it may have
+    /// lost its relative precision; never for multiprecision numbers.
+    fn below_accurate(self, _a: &Self::Number) -> bool {
+        false
+    }
     /// Whether every coefficient of a series is real or imaginary.
     fn shape(self, _series: &[Self::Number]) -> Shape {
         Shape::Complex
@@ -144,10 +150,13 @@ pub(super) const SUBNORMAL_UNIT: f64 = f64::from_bits(1);
 /// Slack for a sum of `terms` products whose factors after the first are at
 /// most one (at most 8/3 in a geometric tail): each loses at most half a
 /// subnormal unit below the normal range, and later factors only shrink
-/// that. Three units per term and eight more cover such a sum with its tail;
-/// the slack vanishes in the rounding of every sum above `2^-1012`, so it
-/// changes no bound in the normal range. Zero for a series that is zero,
-/// whose sums are exact.
+/// that. Three units per term and eight more cover such a sum with its tail.
+/// The slack, `(3 terms + 8) 2^-1074`, is below half a unit in the last place
+/// of every sum of at least `2^-1012` for series of up to 167 terms (81 at
+/// the series order 80 of the Higgs+jet benchmark), and of every sum of at
+/// least about `2^-1001` for the largest series order: it vanishes in the
+/// rounding of such sums and changes no bound well inside the normal range.
+/// Zero for a series that is zero, whose sums are exact.
 #[inline(always)]
 pub(super) fn underflow_slack(terms: usize, nonzero: bool) -> f64 {
     if nonzero {
@@ -715,7 +724,26 @@ impl Arithmetic for DoubleDouble {
     fn smallest_accurate(self) -> f64 {
         // Below 2^-969 the low part of a double-double number is subnormal,
         // and its relative precision falls below 106 bits.
-        power_of_two(-969)
+        DOUBLE_DOUBLE_SMALLEST
+    }
+    fn below_accurate(self, a: &DoubleComplex) -> bool {
+        // Each component is a double-double number of its own, with an
+        // absolute error of up to 2^-1075 below the range; relative to the
+        // modulus that is at most 2^-106 when either component is in range.
+        a.re.to_f64().abs().max(a.im.to_f64().abs()) < DOUBLE_DOUBLE_SMALLEST
+    }
+}
+
+/// [`Arithmetic::smallest_accurate`] of double-double arithmetic, `2^-969`.
+pub(super) const DOUBLE_DOUBLE_SMALLEST: f64 = f64::from_bits((1023 - 969) << 52);
+
+/// `InsufficientPrecision` for a number below the double-double range: a run
+/// in double-double arithmetic that meets one restarts in MPFR arithmetic,
+/// which has no such limit.
+pub(super) fn below_double_double(what: &str) -> Error {
+    Error::InsufficientPrecision {
+        minimum_bits: 2 * 106,
+        context: format!("{what} lies below the double-double range (2^-969)"),
     }
 }
 
