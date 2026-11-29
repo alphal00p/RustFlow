@@ -483,9 +483,11 @@ in a chart (`2^27` products of at most `2^-1074`), at most `2^-647` of `b >=
 connection as `b`. The numbers that the estimates divide by or are relative to
 lie in the domain themselves.
 
-**What it costs.** A zero error with a coefficient outside the domain, or a
-coordinate, letter, constant or error outside `2.6 10^120` or `3.9 10^-121`,
-costs the transport in MPFR arithmetic. The Higgs+jet transports never leave
+**What it costs.** A zero error with a coefficient outside the domain (with
+complete errors, or with supplied evidence of more than 120 digits, whose floor
+`10^-digits` would otherwise put the bound in the domain), a coordinate outside
+it when some letter part has registered roots, or a letter, constant or error
+outside `2.6 10^120` or `3.9 10^-121`, costs the transport in MPFR arithmetic. The Higgs+jet transports never leave
 the domain: every number they form lies within `10^+-40`, except for the
 numerical zeros above, and the guard leaves their records identical bit for bit
 ([benchmark](gg-hg-transport-benchmark.md#sixth-follow-up-one-double-double-domain)).
@@ -521,10 +523,13 @@ the accuracy cap on to whatever is transported from them.
   the working precision.
 - Double-double arithmetic is used only in its
   [domain](#double-double-domain): a system with a constant or a root letter's
-  coefficient, or a request with a coefficient, error or coordinate, outside
-  `[2^-400, 2^400]` is transported in MPFR arithmetic, at MPFR's cost, and so is
-  a transport that forms such a number, unless a coefficient of the solution
-  lies below the domain and its own error bound in it.
+  coefficient, or a request with a coefficient or error outside
+  `[2^-400, 2^400]` (a zero error counts when the errors are complete or the
+  supplied evidence claims more than 120 digits), or with a coordinate outside
+  it when some letter part has registered roots, is transported in MPFR
+  arithmetic, at MPFR's cost, and so is a transport that forms such a number,
+  unless a coefficient of the solution lies below the domain and its own error
+  bound in it.
 - No trajectory checkpoints are returned; only the destination.
 
 ## Tests
