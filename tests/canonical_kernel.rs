@@ -3575,6 +3575,92 @@ fn letter_values_that_cancel_to_zero_are_resolved_with_more_precision() -> Resul
     Ok(())
 }
 
+#[test]
+fn supplied_floors_beyond_307_digits_are_rounded_upward() -> Result<()> {
+    // Verification of the fourth follow-up: beyond 307 digits the absolute
+    // floor 10^-digits max(1, |c|) was formed by round-to-nearest decimal
+    // steps, up to 6.5e-16 relative below the exact floor; where the floor
+    // dominates, the reported error fell below the true one (claim 330:
+    // true 3.333e-91 above the reported 3.333e-91; claim 400: true
+    // 3.333e-111 above the reported value). The floor is now the exact
+    // product rounded upward. x + 10^50 on [0, 1], Y = (10^290 / 3, -2/7),
+    // the truth moved by the full claimed floor.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let flow = plain_flow(&["x + 10^50"], &[vec![vec!["1"]]], &[])?;
+    let kernel = flow.system().kernel()?;
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1")]);
+    let values = [
+        stored.round(&reference.scale(&ten(290), 1, 3)),
+        stored.round(&reference.scale(&reference.i(-2), 1, 7)),
+    ];
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let zero_errors = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    for claim in [330_u32, 400, 500] {
+        let shift = |value: &ComplexFloat| {
+            let norm = reference.norm(value);
+            let scale = if norm > reference.real(1) {
+                norm
+            } else {
+                reference.real(1)
+            };
+            reference.add(
+                value,
+                &ComplexFloat::new(scale * ten(-i64::from(claim)).re, reference.real(0)),
+            )
+        };
+        let truth = values.iter().map(shift).collect::<Vec<_>>();
+        let expected = shifted_logarithm(reference, &ten(50), &reference.i(1), &truth);
+        for (digits, arithmetic) in [(100, 350), (270, 400)] {
+            let settings = FlowOptions {
+                arithmetic_guard_digits: arithmetic,
+                series_order: 160,
+                ..options(digits, 10)
+            };
+            let label = format!("claim {claim}, {digits}/10+{arithmetic}");
+            let solution = kernel.transport(
+                &KernelRequest::new(&source, &destination, None, &rows, &zero_errors, claim),
+                &settings,
+                &RunContext::default(),
+            )?;
+            covered(
+                reference,
+                &format!("{label}, kernel"),
+                &solution.coefficients,
+                &solution.errors,
+                &expected,
+            );
+            let result = flow.transport_from(
+                &scalar_seed(
+                    &flow,
+                    &values,
+                    &[
+                        Float::with_val(stored.bits, 0),
+                        Float::with_val(stored.bits, 0),
+                    ],
+                    claim,
+                    stored.bits,
+                )?,
+                &destination,
+                None,
+                EpsilonRange::new(0, 1)?,
+                &settings,
+                &RunContext::default(),
+            )?;
+            covered(
+                reference,
+                &format!("{label}, transport_from"),
+                &result.boundary.coefficients,
+                result.boundary.accuracy.comparison_errors(),
+                &expected,
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Cases of the precision and magnitude sweep; all of them with
 /// `RUSTFLOW_PRECISION_SWEEP=full`.
 fn full_sweep() -> bool {

@@ -1109,7 +1109,7 @@ impl CanonicalKernel {
         // the boundary's claimed digits: the checked interface adds the same
         // floor to inherited errors. Beyond 307 digits the relative floor is
         // `f64::MIN_POSITIVE`, and the absolute floor of each coefficient is
-        // formed from its weight by decimal steps.
+        // its weight times `10^-digits`, rounded upward.
         let complete = request.errors_are_complete;
         let digits = request.verified_digits;
         let relative_floor = decimal_floor(digits);
@@ -1125,8 +1125,6 @@ impl CanonicalKernel {
                 error
                     + if complete {
                         0.0
-                    } else if digits <= 307 {
-                        mul_up(relative_floor, weight)
                     } else {
                         scaled_decimal_floor(weight, digits)
                     }
@@ -1151,7 +1149,9 @@ impl CanonicalKernel {
             direction,
             weights: &weights,
             singularities,
-            budget: decimal_floor(budget_digits),
+            // At most 280 digits: a normal number. Not a floor, so `powi`
+            // as before, without the correction of `decimal_floor`.
+            budget: 10.0_f64.powi(-(budget_digits as i32)),
             max_order: options.series_order,
             rounding_floor: &feedback.rounding_floor,
         };

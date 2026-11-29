@@ -1052,14 +1052,17 @@ fn binary64_accounts_stay_upper_bounds_below_the_normal_range() {
         let p = Precision { bits: 128 };
         p.powi(&p.i(10), -i64::from(digits)).re
     };
-    // The relative floor 10^-digits: unchanged up to 307 digits (powi,
-    // within a few rounding units of the exact power), then the normal
-    // floor, which exceeds it; never zero, also beyond i32::MAX digits.
+    // The relative floor 10^-digits: within a rounding unit of the exact
+    // power up to 307 digits (see `decimal_floors_are_upper_bounds_after_the_
+    // export_widening`), then the normal floor, which exceeds it; never zero,
+    // also beyond i32::MAX digits.
     for digits in [0, 1, 16, 300, 307, 308, 309, 324, 400, 1 << 31, u32::MAX] {
         let floor = decimal_floor(std::hint::black_box(digits));
         assert!(floor >= f64::MIN_POSITIVE, "{digits}");
         if digits <= 307 {
-            assert_eq!(floor, 10.0_f64.powi(-(digits as i32)));
+            if digits <= 64 {
+                assert_eq!(floor, 10.0_f64.powi(-(digits as i32)));
+            }
             let ratio = (exact(floor) / ten(digits)).to_f64();
             assert!((ratio - 1.0).abs() < 1e-14, "{digits}: {ratio}");
         } else {
@@ -1070,7 +1073,8 @@ fn binary64_accounts_stay_upper_bounds_below_the_normal_range() {
         }
     }
     // The absolute floor scale * 10^-digits keeps what a large scale lifts
-    // into the binary64 range, within a few rounding units.
+    // into the binary64 range, within a few rounding units (rounded upward
+    // beyond 307 digits).
     for scale in [1.0, 3.5, 1e100, 1e290, f64::MAX] {
         for digits in [16, 300, 307, 308, 325, 600, 700, 1000, u32::MAX] {
             let floor = scaled_decimal_floor(std::hint::black_box(scale), digits);
@@ -1207,6 +1211,99 @@ fn letter_values_below_the_double_double_range_escalate() {
                 .value()
         )
     );
+}
+
+/// The weights of the verifier's replication of the floor (fourth follow-up
+/// of PR #34): fixed values, values near the ends of the binary64 range and
+/// 200 pseudo-random ones from 1 to about 10^298.
+fn floor_weights() -> Vec<f64> {
+    let mut weights = vec![
+        1.0,
+        3.0,
+        7.0 / 3.0,
+        1e10,
+        3.333_333_333_333_333_3e289,
+        1e290,
+        1e300,
+        1.7e308,
+        f64::MAX,
+        std::f64::consts::PI * 1e200,
+    ];
+    let mut x = 1.234_567_890_123_456_7_f64;
+    for k in 0..200 {
+        x = (x * 1.618_033_988_749_895 + 0.1).fract() + 1.0;
+        weights.push(x * 10.0_f64.powi(k * 3 / 2));
+    }
+    weights
+}
+
+#[test]
+fn decimal_floors_are_upper_bounds_after_the_export_widening() {
+    // Verification of the fourth follow-up of PR #34: beyond 307 digits the
+    // absolute floor weight * 10^-digits was formed by round-to-nearest
+    // decimal steps and fell up to 6.5e-16 relative below the exact floor,
+    // which the export widening did not cover. It is now the exact product
+    // rounded upward. Up to 307 digits the relative floor is within one unit
+    // of the exact power (`powi` where it is that close, every count up to
+    // 64 digits as before), and the exported floor, after the product with
+    // the weight and the widening by four units, is never below the exact
+    // one. Exact rational comparisons, digits 1 to 700.
+    let ten = Rational::from(10);
+    let unit = Rational::from((1, 1_i64 << 52));
+    let mut power = Rational::one();
+    let weights = floor_weights()
+        .into_iter()
+        .map(|weight| (weight, Rational::try_from(weight).unwrap()))
+        .collect::<Vec<_>>();
+    let mut replaced = Vec::new();
+    for digits in 0..=700_u32 {
+        if digits > 0 {
+            power = &power / &ten;
+        }
+        let relative = decimal_floor(std::hint::black_box(digits));
+        let relative_exact = Rational::try_from(relative).unwrap();
+        if digits <= 307 {
+            assert!(
+                relative_exact >= &power * &(Rational::one() - unit.clone()),
+                "{digits}"
+            );
+            let powi = 10.0_f64.powi(-std::hint::black_box(digits as i32));
+            if relative != powi {
+                assert!(relative_exact >= power, "{digits}");
+                replaced.push(digits);
+            }
+        } else {
+            assert_eq!(relative, f64::MIN_POSITIVE);
+            assert!(relative_exact >= power, "{digits}");
+        }
+        for (weight, weight_exact) in &weights {
+            if digits == 0 {
+                continue;
+            }
+            let floor = scaled_decimal_floor(std::hint::black_box(*weight), digits);
+            let exact = weight_exact * &power;
+            if digits <= 307 {
+                let exported = Rational::try_from(floor * WIDENING).unwrap();
+                assert!(exported >= exact, "{weight:e}, {digits} digits");
+            } else {
+                let floor_exact = Rational::try_from(floor).unwrap();
+                assert!(floor_exact >= exact, "{weight:e}, {digits} digits");
+                // The smallest such binary64 number, or the normal floor.
+                if floor > f64::MIN_POSITIVE {
+                    let below = Rational::try_from(f64::from_bits(floor.to_bits() - 1)).unwrap();
+                    assert!(below < exact, "{weight:e}, {digits} digits");
+                }
+            }
+        }
+    }
+    // Every count up to 64 digits keeps the floor of earlier versions (196
+    // of the 308 counts up to 307 change).
+    assert!(replaced.iter().all(|&digits| digits > 64), "{replaced:?}");
+    assert_eq!(replaced.len(), 196);
+    // Beyond 616 digits and for every u32 the floor is the normal floor.
+    for digits in [617, 1000, 1 << 31, u32::MAX] {
+        assert_eq!(scaled_decimal_floor(f64::MAX, digits), f64::MIN_POSITIVE);
+    }
 }
 
 #[test]

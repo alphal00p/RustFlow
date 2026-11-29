@@ -238,33 +238,96 @@ pub(super) fn scaled_up(magnitude: f64, exponent: i64) -> f64 {
     }
 }
 
-/// `10^-digits`, at least `f64::MIN_POSITIVE`: `powi` up to 307 digits, where
-/// its result is normal, and the normal floor beyond (`-(digits as i32)`
-/// would also overflow above `i32::MAX`).
+/// The relative floor `10^-digits` of supplied evidence in binary64, at least
+/// `f64::MIN_POSITIVE` and never more than one unit (`2^-52` relative) below
+/// the exact power:
+///
+/// - up to 307 digits, `powi` where it lies at most that far below `10^-digits`
+///   or above it (every count up to 64 digits, as in earlier versions), and
+///   otherwise `10^-digits` rounded upward (`powi` falls up to 3.4 units
+///   below the exact power);
+/// - beyond 307 digits the normal floor, which exceeds `10^-digits`
+///   (`-(digits as i32)` would also overflow above `i32::MAX`).
+///
+/// The floor is then rounded once more as the factor of a product (the
+/// weight, the growth bound) before its export, which widens it by four
+/// units: an exported floor is never below the exact one.
 pub(super) fn decimal_floor(digits: u32) -> f64 {
-    if digits <= 307 {
-        10.0_f64.powi(-(digits as i32))
-    } else {
-        f64::MIN_POSITIVE
+    match decimal_floors().get(digits as usize) {
+        Some(&floor) => floor,
+        None => f64::MIN_POSITIVE,
     }
 }
 
-/// `scale * 10^-digits` for `scale >= 1`, at least `f64::MIN_POSITIVE`: the
-/// product with [`decimal_floor`] up to 307 digits, and beyond by decimal
-/// factors of at most `10^-300`, so that a large scale keeps a floor that
-/// `10^-digits` alone cannot represent (`10^290 * 10^-325 = 10^-35`).
+/// [`decimal_floor`] for 0 to 307 digits, computed once against the exact
+/// powers.
+fn decimal_floors() -> &'static [f64; 308] {
+    static FLOORS: std::sync::OnceLock<[f64; 308]> = std::sync::OnceLock::new();
+    FLOORS.get_or_init(|| {
+        let ten = Rational::from(10);
+        let lower = Rational::one() - Rational::from((1, 1_i64 << 52));
+        let mut exact = Rational::one();
+        let mut floors = [0.0; 308];
+        for (digits, floor) in floors.iter_mut().enumerate() {
+            if digits > 0 {
+                exact = &exact / &ten;
+            }
+            // black_box: the run-time `powi` of earlier versions, which the
+            // compiler would evaluate differently for constant arguments.
+            let power = std::hint::black_box(10.0_f64).powi(-std::hint::black_box(digits as i32));
+            *floor = match Rational::try_from(power) {
+                Ok(value) if value >= &exact * &lower => power,
+                _ => rounded_up(&exact),
+            };
+        }
+        floors
+    })
+}
+
+/// The smallest binary64 number not below a positive rational in the normal
+/// range.
+fn rounded_up(exact: &Rational) -> f64 {
+    let exact_of = |value: f64| Rational::try_from(value).ok();
+    let mut value = exact.to_f64();
+    while exact_of(value).is_some_and(|v| &v < exact) {
+        value = f64::from_bits(value.to_bits() + 1);
+    }
+    while value > f64::MIN_POSITIVE {
+        let below = f64::from_bits(value.to_bits() - 1);
+        if exact_of(below).is_some_and(|v| &v >= exact) {
+            value = below;
+        } else {
+            break;
+        }
+    }
+    value
+}
+
+/// `scale * 10^-digits` for a finite `scale >= 1`, at least
+/// `f64::MIN_POSITIVE`: the product with [`decimal_floor`] up to 307 digits
+/// (the export widening covers its rounding, see there), and beyond the exact
+/// product rounded upward, so that a large scale keeps a floor that
+/// `10^-digits` alone cannot represent (`10^290 * 10^-325 = 10^-35`). Beyond
+/// 616 digits even `f64::MAX * 10^-digits` lies below the normal range.
 pub(super) fn scaled_decimal_floor(scale: f64, digits: u32) -> f64 {
     if digits <= 307 {
         return mul_up(decimal_floor(digits), scale);
     }
-    let mut value = scale;
-    let mut remaining = digits;
-    while remaining > 0 && value >= f64::MIN_POSITIVE && value.is_finite() {
-        let step = remaining.min(300);
-        value *= 10.0_f64.powi(-(step as i32));
-        remaining -= step;
+    if digits > 616 || !scale.is_finite() {
+        return if scale.is_finite() {
+            f64::MIN_POSITIVE
+        } else {
+            scale
+        };
     }
-    normal_up(value).max(f64::MIN_POSITIVE)
+    let Ok(scale) = Rational::try_from(scale) else {
+        return f64::MIN_POSITIVE;
+    };
+    let exact = &scale / &Rational::from(Integer::from(10).pow(u64::from(digits)));
+    match Rational::try_from(f64::MIN_POSITIVE) {
+        Ok(normal) if exact > normal => rounded_up(&exact),
+        _ => f64::MIN_POSITIVE,
+    }
 }
 
 /// A nonnegative account `mantissa * 2^exponent` whose exponent is not
