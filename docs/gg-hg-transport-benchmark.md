@@ -739,6 +739,21 @@ root letters contain are evaluated. Paired per transport, fastest of the three
 in-process medians, the median ratio after / before of the bank scenario is
 1.007 (quartiles 0.989 and 1.029) at this load.
 
+The last commit of the sixth follow-up adds the cancellation of derivative
+terms to the letter rounding. The planar records are identical to the ones
+before; of the nonplanar ones, 243 of 1,236 grid records (guards 4 and 8) and 6
+of 400 bank records change, in the rounding of the letters and what follows from
+it: the recorded rounding share of 178 grid records rises by up to a factor of
+32, the largest reported error of a transport changes by at most `1.65e-4`
+relative (216 records), and the truncation share of five transports, some of
+whose parts are now evaluated from exact restrictions, changes too. Steps, orders, working bits and verified digits are
+unchanged. Retired instructions relative to `8304939d`: bank scenario +0.27
+percent (planar, 38.848 billion) and +0.37 percent (nonplanar, 69.31 billion),
+near-singular scenarios +0.27 percent (planar, 400.53 billion) and +0.38
+percent (nonplanar, 662.73 billion), relative to `ebc3a760` +0.25, +0.38, +0.10
+and +0.25 percent; the bank's paired median wall-clock ratio is 1.020 (quartiles
+0.989 and 1.042).
+
 ## Reading the numbers
 
 **Checked call.** For a single chart the Taylor recurrence in MPFR arithmetic

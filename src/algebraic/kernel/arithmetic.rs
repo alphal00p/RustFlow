@@ -105,6 +105,12 @@ pub(super) trait Arithmetic: Ring {
     fn rounding_exponent(self) -> i64 {
         1 - i64::from(self.bits())
     }
+    /// Binary exponent of the relative rounding unit of one plain addition,
+    /// multiplication or division, without the dot products of the
+    /// recurrence that [`Arithmetic::rounding_exponent`] also covers.
+    fn operation_exponent(self) -> i64 {
+        self.rounding_exponent()
+    }
     /// `magnitude` times the relative rounding unit of one operation, by
     /// exponent arithmetic: the unit itself leaves the binary64 range above
     /// 1075 bits, but the product never vanishes for a positive magnitude
@@ -402,6 +408,26 @@ impl Wide {
             mantissa,
             exponent: large.exponent + carry,
         }
+    }
+
+    /// The larger of two accounts; a NaN is kept.
+    pub(super) fn larger(self, other: Self) -> Self {
+        if self.mantissa.is_nan() || other.mantissa == 0.0 {
+            return self;
+        }
+        if other.mantissa.is_nan() || self.mantissa == 0.0 {
+            return other;
+        }
+        let key = |a: &Self| {
+            // Infinity is returned with exponent zero by `split`.
+            (a.mantissa.is_infinite(), a.exponent)
+        };
+        let larger = match key(&self).cmp(&key(&other)) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => self.mantissa >= other.mantissa,
+        };
+        if larger { self } else { other }
     }
 
     /// The value in binary64: infinite above the binary64 range, and raised
@@ -779,6 +805,10 @@ impl Arithmetic for DoubleDouble {
         // The dot products accumulate their low parts in binary64, which
         // costs a few of the 106 bits on long sums.
         -100
+    }
+    fn operation_exponent(self) -> i64 {
+        // A double-double sum or product errs by a few units of 2^-106.
+        -104
     }
     fn bounded(self) -> bool {
         true

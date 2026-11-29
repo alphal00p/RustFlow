@@ -860,7 +860,7 @@ fn letter_rounding_counts_the_whole_derivative_series() {
     // L = 2 - m^2 around m = 0, with terms of modulus 1000 cancelling to 2.
     let Logarithm {
         derivative, error, ..
-    } = logarithm(ar, vec![r(2), r(0), r(-1)], 1000.0, 2).unwrap();
+    } = logarithm(ar, vec![r(2), r(0), r(-1)], 1000.0, 0.0, 2).unwrap();
     assert!(ar.magnitude(&derivative[0]) == 0.0);
     assert!((ar.magnitude(&derivative[1]) - 1.0).abs() < 1e-30);
     let error = error.value();
@@ -1193,7 +1193,7 @@ fn letter_values_below_the_double_double_range_escalate() {
         re: DoubleFloat::from(x),
         im: DoubleFloat::from(0.0),
     };
-    let result = logarithm(ar, vec![value(1e-300), value(1e-301)], 1e-300, 1);
+    let result = logarithm(ar, vec![value(1e-300), value(1e-301)], 1e-300, 0.0, 1);
     assert!(
         matches!(result, Err(Error::InsufficientPrecision { .. })),
         "{result:?}"
@@ -1201,7 +1201,7 @@ fn letter_values_below_the_double_double_range_escalate() {
     // In multiprecision arithmetic above 1075 bits the estimate is positive.
     let p = Precision { bits: 2000 };
     let r = |n: i64| p.rational(&Rational::from(n), &Rational::zero());
-    let error = logarithm(p, vec![r(2), r(1), r(-1)], 1000.0, 2)
+    let error = logarithm(p, vec![r(2), r(1), r(-1)], 1000.0, 0.0, 2)
         .unwrap()
         .error;
     let expected = Wide::from(1000.0 / 2.0)
@@ -1385,6 +1385,26 @@ fn numbers_of_the_system_outside_the_double_double_domain_select_multiprecision(
 }
 
 #[test]
+fn the_larger_of_two_wide_accounts_keeps_not_a_number() {
+    let wide = |value: f64, exponent: i64| Wide::from(value).scaled(exponent);
+    for (a, b, expected) in [
+        (wide(1.0, 0), wide(1.5, 0), 1.5),
+        (wide(1.0, 1), wide(1.5, 0), 2.0),
+        (wide(1.0, -2000), wide(1.0, 3), 8.0),
+        (Wide::ZERO, wide(1.0, -900), power_of_two(-900)),
+        (Wide::ZERO, Wide::ZERO, 0.0),
+        (wide(f64::INFINITY, 0), wide(1.0, 1000), f64::INFINITY),
+    ] {
+        assert_eq!(a.larger(b).value(), expected);
+        assert_eq!(b.larger(a).value(), expected);
+    }
+    for other in [Wide::ZERO, wide(1.0, 5), wide(f64::INFINITY, 0)] {
+        assert!(wide(f64::NAN, 0).larger(other).value().is_nan());
+        assert!(other.larger(wide(f64::NAN, 0)).value().is_nan());
+    }
+}
+
+#[test]
 fn partial_products_are_tested_unless_they_vanish_by_truncation() {
     // 3 x y at x = y = 0 with direction (1, 1): [0, 3] after the factor x,
     // and zero to first order after y, which is no number outside the
@@ -1550,21 +1570,57 @@ fn numbers_outside_the_double_double_domain_restart_in_multiprecision() {
     ] {
         let series = letter.iter().map(|x| number(dd, x)).collect::<Vec<_>>();
         assert_eq!(
-            insufficient(logarithm(dd, series, 1.0, 3).err()),
+            insufficient(logarithm(dd, series, 1.0, 0.0, 3).err()),
             refused,
             "{letter:?}"
         );
     }
     let large = tens(299);
-    let multiprecision = logarithm(p, vec![p.rational(&large, &zero), p.one()], 1e299, 3).unwrap();
+    let multiprecision =
+        logarithm(p, vec![p.rational(&large, &zero), p.one()], 1e299, 0.0, 3).unwrap();
     assert!(multiprecision.size > 0.0 && multiprecision.size < 1e-298);
+    // A derivative that cancels, to a small number or to zero, carries the
+    // rounding of its terms: four operations of 2^-104 in double-double and
+    // of 2^(1 - bits) in MPFR arithmetic, over the value.
+    for (slope, spread) in [(zero.clone(), 64.0), (tenth(30), 64.0), (one.clone(), 2.0)] {
+        for (error, operation, rounding) in [
+            (
+                logarithm(
+                    dd,
+                    vec![number(dd, &tens(0)), number(dd, &slope)],
+                    1.0,
+                    spread,
+                    3,
+                ),
+                -104,
+                -100,
+            ),
+            (
+                logarithm(p, vec![p.one(), p.rational(&slope, &zero)], 1.0, spread, 3).map(
+                    |value| Logarithm {
+                        derivative: Vec::new(),
+                        error: value.error,
+                        size: value.size,
+                    },
+                ),
+                -299,
+                -299,
+            ),
+        ]
+        .map(|(value, operation, rounding)| (value.unwrap().error.value(), operation, rounding))
+        {
+            let expected = (4.0 * spread * power_of_two(operation))
+                .max(4.0 * slope.to_f64() * power_of_two(rounding));
+            assert_eq!(error, expected, "{slope} {spread}");
+        }
+    }
     // A letter value that cancels to zero in the working arithmetic: the
     // segment decision has excluded zeros of every letter, so more precision
     // resolves it.
     assert!(insufficient(
-        logarithm(dd, vec![dd.zero(), dd.one()], 1.0, 2).err()
+        logarithm(dd, vec![dd.zero(), dd.one()], 1.0, 0.0, 2).err()
     ));
     assert!(insufficient(
-        logarithm(p, vec![p.zero(), p.one()], 1.0, 2).err()
+        logarithm(p, vec![p.zero(), p.one()], 1.0, 0.0, 2).err()
     ));
 }

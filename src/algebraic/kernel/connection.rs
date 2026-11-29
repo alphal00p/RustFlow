@@ -26,9 +26,82 @@ pub(super) struct Logarithm<N> {
     pub(super) size: f64,
 }
 
+/// Sizes of a series of which a letter part is a sum or product: the modulus
+/// of its value and the sum of the moduli of its other coefficients, without
+/// the cancellation between the numbers it is formed from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sizes {
+    pub(super) value: f64,
+    pub(super) rest: f64,
+}
+
+impl Sizes {
+    pub(super) const ONE: Self = Self {
+        value: 1.0,
+        rest: 0.0,
+    };
+
+    pub(super) fn of<A: Arithmetic>(ar: A, series: &[A::Number]) -> Self {
+        let mut moduli = series.iter().map(|value| ar.magnitude_bound(value));
+        Self {
+            value: moduli.next().unwrap_or(0.0),
+            rest: moduli.sum(),
+        }
+    }
+
+    /// Sizes of a product, without cancellation between its terms.
+    pub(super) fn times(self, other: Self) -> Self {
+        Self {
+            value: mul_up(self.value, other.value),
+            rest: mul_up(self.value, other.rest) + mul_up(self.rest, other.value + other.rest),
+        }
+    }
+}
+
+/// One radicand as a series.
+pub(super) struct Radicand<N> {
+    pub(super) series: Vec<N>,
+    sizes: Sizes,
+}
+
+impl<N> Radicand<N> {
+    /// Sizes of its root with the series `root`: the rounding of a
+    /// coefficient of the radicand moves that of the root by its quotient
+    /// by `2 root[0]`, also where the root's own coefficients cancel.
+    fn root_sizes<A: Arithmetic<Number = N>>(&self, ar: A, root: &[N]) -> Sizes {
+        let sizes = Sizes::of(ar, root);
+        Sizes {
+            value: sizes.value,
+            rest: nan_max(sizes.rest, div_up(0.5 * self.sizes.rest, sizes.value)),
+        }
+    }
+}
+
+/// The numbers that the letter parts with registered roots are evaluated
+/// from at one chart center.
+pub(super) struct Numerical<A: Arithmetic> {
+    /// Powers of the coordinates as series, see [`linear_powers`].
+    powers: Vec<Vec<Vec<A::Number>>>,
+    /// Moduli of the coordinates of the center.
+    center_moduli: Vec<f64>,
+    /// Sizes of every coordinate as a series.
+    coordinates: Vec<Sizes>,
+    /// Series of the root monomials, and their sizes.
+    patterns: Vec<Vec<A::Number>>,
+    pattern_sizes: Vec<Sizes>,
+}
+
+/// One polynomial in variables and roots as a series.
+pub(super) struct Evaluated<N> {
+    series: Vec<N>,
+    /// Sum of the moduli of the terms of the value.
+    scale: f64,
+    /// Sum of the moduli of the terms of all other coefficients.
+    spread: f64,
+}
+
 impl CanonicalKernel {
     /// Evaluate one polynomial in variables and roots as a series in `l`.
-    /// Returns the series and the sum of the moduli of its leading terms.
     /// In double-double arithmetic every series that is a factor of a
     /// product lies in the domain (see [`in_domain`]): each partial product
     /// of a term, and the polynomial factor of a root monomial.
@@ -36,13 +109,19 @@ impl CanonicalKernel {
         &self,
         ar: A,
         polynomial: &NumericPolynomial<A::Number>,
-        powers: &[Vec<Vec<A::Number>>],
-        center_moduli: &[f64],
-        patterns: &[Vec<A::Number>],
+        numerical: &Numerical<A>,
         order: usize,
-    ) -> Result<(Vec<A::Number>, f64)> {
+    ) -> Result<Evaluated<A::Number>> {
+        let Numerical {
+            powers,
+            center_moduli,
+            coordinates,
+            patterns,
+            pattern_sizes,
+        } = numerical;
         let mut result = vec![ar.zero(); order + 1];
         let mut scale = 0.0_f64;
+        let mut spread = 0.0_f64;
         for group in &polynomial.groups {
             let line = line_polynomial(
                 ar,
@@ -82,11 +161,26 @@ impl CanonicalKernel {
                     )
                 })
                 .sum::<f64>();
+            // The same with the moduli of all coefficients: one factor of a
+            // coordinate at a time, so that no power leaves the binary64
+            // range before its coefficient scales it.
+            let sizes = group.terms.iter().map(|term| {
+                term.exponents.iter().zip(coordinates).fold(
+                    Sizes {
+                        value: term.magnitude,
+                        rest: 0.0,
+                    },
+                    |product, (&e, &coordinate)| {
+                        (0..e).fold(product, |product, _| product.times(coordinate))
+                    },
+                )
+            });
             if group.pattern == 0 {
                 for (total, value) in result.iter_mut().zip(&line) {
                     *total = ar.add(total, value);
                 }
                 scale += leading;
+                spread += sizes.map(|term| term.rest).sum::<f64>();
             } else {
                 let roots = &patterns[group.pattern];
                 for (i, a) in line.iter().enumerate() {
@@ -95,9 +189,15 @@ impl CanonicalKernel {
                     }
                 }
                 scale += mul_up(leading, ar.magnitude(&roots[0]));
+                let root = pattern_sizes[group.pattern];
+                spread += sizes.map(|term| term.times(root).rest).sum::<f64>();
             }
         }
-        Ok((result, scale))
+        Ok(Evaluated {
+            series: result,
+            scale,
+            spread,
+        })
     }
 
     /// Series of every radicand at the exact chart center `parameter` in the
@@ -110,7 +210,7 @@ impl CanonicalKernel {
         parameter: &Rational,
         unit: &Rational,
         order: usize,
-    ) -> Result<Vec<Vec<A::Number>>> {
+    ) -> Result<Vec<Radicand<A::Number>>> {
         let round = |polynomial: &LinePolynomial| -> Result<Vec<A::Number>> {
             rounded_series(
                 ar,
@@ -124,8 +224,12 @@ impl CanonicalKernel {
             .iter()
             .map(|(numerator, denominator)| {
                 let numerator = round(numerator)?;
+                let sizes = Sizes::of(ar, &numerator);
                 let Some(denominator) = denominator else {
-                    return Ok(numerator);
+                    return Ok(Radicand {
+                        series: numerator,
+                        sizes,
+                    });
                 };
                 let denominator = round(denominator)?;
                 if ar.is_zero(&denominator[0]) {
@@ -141,7 +245,18 @@ impl CanonicalKernel {
                     "the value of a registered radicand",
                 )?;
                 check_scale(ar, &radicand, false, "a registered radicand")?;
-                Ok(radicand)
+                // The coefficients of the quotient may cancel.
+                let (quotient, divisor) = (Sizes::of(ar, &radicand), Sizes::of(ar, &denominator));
+                Ok(Radicand {
+                    series: radicand,
+                    sizes: Sizes {
+                        value: quotient.value,
+                        rest: div_up(
+                            sizes.rest + mul_up(divisor.rest, quotient.value + quotient.rest),
+                            magnitude_below(ar, &denominator[0]),
+                        ),
+                    },
+                })
             })
             .collect()
     }
@@ -175,16 +290,26 @@ impl CanonicalKernel {
         order: usize,
         rounding_limit: f64,
     ) -> Result<Connection<A>> {
-        let (powers, center_moduli) = if exact.numerical {
+        let (powers, center_moduli, coordinates) = if exact.numerical {
+            let center_moduli = center
+                .iter()
+                .map(|value| ar.magnitude(value))
+                .collect::<Vec<_>>();
+            let coordinates = center_moduli
+                .iter()
+                .zip(direction)
+                .map(|(&value, d)| Sizes {
+                    value,
+                    rest: ar.magnitude(d),
+                })
+                .collect();
             (
                 linear_powers(ar, center, direction, &self.numerical_exponents, order),
-                center
-                    .iter()
-                    .map(|value| ar.magnitude(value))
-                    .collect::<Vec<_>>(),
+                center_moduli,
+                coordinates,
             )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
         // In double-double arithmetic the powers of the coordinates that the
         // letter parts with roots contain, with their Taylor coefficients up
@@ -207,8 +332,9 @@ impl CanonicalKernel {
         }
         let radicands = self.radicand_series(ar, exact, parameter, unit, order)?;
         let mut roots = Vec::with_capacity(radicands.len());
+        let mut root_sizes = Vec::with_capacity(radicands.len());
         for (radicand, sign) in radicands.iter().zip(signs) {
-            let principal = ar.principal_sqrt(&radicand[0])?;
+            let principal = ar.principal_sqrt(&radicand.series[0])?;
             let opposite = ar.neg(&principal);
             let near = ar.magnitude(&ar.sub(&principal, sign));
             let far = ar.magnitude(&ar.sub(&opposite, sign));
@@ -222,16 +348,21 @@ impl CanonicalKernel {
                     "continued square root does not select a sheet at this chart center".into(),
                 ));
             }
-            let root = series_sqrt(ar, radicand, &leading, order + 1);
+            let root = series_sqrt(ar, &radicand.series, &leading, order + 1);
             check_scale(ar, &root, false, "the series of a registered root")?;
+            root_sizes.push(radicand.root_sizes(ar, &root));
             roots.push(root);
         }
         let mut patterns = Vec::with_capacity(self.patterns.len());
+        let mut pattern_sizes = Vec::with_capacity(self.patterns.len());
         patterns.push(vec![ar.one()]);
+        pattern_sizes.push(Sizes::ONE);
         for pattern in &self.patterns[1..] {
             let mut product: Option<Vec<A::Number>> = None;
+            let mut sizes = Sizes::ONE;
             for &(root, power) in pattern {
                 for _ in 0..power {
+                    sizes = sizes.times(root_sizes[root]);
                     product = Some(match product {
                         None => roots[root].clone(),
                         Some(previous) => {
@@ -243,7 +374,15 @@ impl CanonicalKernel {
                 }
             }
             patterns.push(product.expect("nonempty root monomial"));
+            pattern_sizes.push(sizes);
         }
+        let numerical = Numerical {
+            powers,
+            center_moduli,
+            coordinates,
+            patterns,
+            pattern_sizes,
+        };
         let round = |polynomial: &LinePolynomial| -> Result<Vec<A::Number>> {
             rounded_series(
                 ar,
@@ -252,7 +391,9 @@ impl CanonicalKernel {
                 "a letter restricted to the segment",
             )
         };
-        let logarithm = |series: Vec<A::Number>, scale: f64| logarithm(ar, series, scale, order);
+        let logarithm = |series: Vec<A::Number>, scale: f64, spread: f64| {
+            logarithm(ar, series, scale, spread, order)
+        };
         let part = |polynomial: &NumericPolynomial<A::Number>,
                     line: &LinePart<'_>|
          -> Result<Logarithm<A::Number>> {
@@ -261,18 +402,15 @@ impl CanonicalKernel {
                     // Correctly rounded: no cancellation to account for.
                     let series = round(line)?;
                     let scale = ar.magnitude(&series[0]);
-                    return logarithm(series, scale);
+                    return logarithm(series, scale, 0.0);
                 }
                 LinePart::Numerical => {
-                    let (series, scale) = self.polynomial_series(
-                        ar,
-                        polynomial,
-                        &powers,
-                        &center_moduli,
-                        &patterns,
-                        order,
-                    )?;
-                    return logarithm(series, scale);
+                    let Evaluated {
+                        series,
+                        scale,
+                        spread,
+                    } = self.polynomial_series(ar, polynomial, &numerical, order)?;
+                    return logarithm(series, scale, spread);
                 }
                 LinePart::Conjugate {
                     p,
@@ -282,23 +420,28 @@ impl CanonicalKernel {
                 } => (p, q, *pattern, lines),
             };
             if let Ok(logarithm) = self
-                .polynomial_series(ar, polynomial, &powers, &center_moduli, &patterns, order)
-                .and_then(|(series, scale)| logarithm(series, scale))
+                .polynomial_series(ar, polynomial, &numerical, order)
+                .and_then(|value| logarithm(value.series, value.scale, value.spread))
                 && logarithm.error.value() <= rounding_limit
             {
                 return Ok(logarithm);
             }
-            // The terms cancel beyond what the budget allows, the value
-            // rounds to zero, or a number of the evaluation lies outside the
-            // double-double domain.
+            // The terms of the value or of its derivatives cancel beyond
+            // what the budget allows, the value rounds to zero, or a number
+            // of the evaluation lies outside the double-double domain.
             // Round P and Q from their exact restrictions, and if P and Q m
             // still cancel, use
             // dlog(P + Q m) = dlog(P^2 - Q^2 m^2) - dlog(P - Q m)
             // with the norm exact and P - Q m free of cancellation.
             let lines = exact.conjugate(self, p, q, pattern, lines);
             let p = round(&lines.p)?;
-            let q_m = series_product(ar, &round(&lines.q)?, &patterns[pattern], order + 1);
+            let q = round(&lines.q)?;
+            let q_m = series_product(ar, &q, &numerical.patterns[pattern], order + 1);
             let scale = ar.magnitude(&p[0]) + ar.magnitude(&q_m[0]);
+            let spread = Sizes::of(ar, &p).rest
+                + Sizes::of(ar, &q)
+                    .times(numerical.pattern_sizes[pattern])
+                    .rest;
             let sum = p
                 .iter()
                 .zip(&q_m)
@@ -310,12 +453,12 @@ impl CanonicalKernel {
                 .map(|(a, b)| ar.sub(a, b))
                 .collect::<Vec<_>>();
             if ar.magnitude(&sum[0]) >= ar.magnitude(&difference[0]) {
-                return logarithm(sum, scale);
+                return logarithm(sum, scale, spread);
             }
             let norm = round(&lines.norm)?;
             let norm_scale = ar.magnitude(&norm[0]);
-            let mut norm = logarithm(norm, norm_scale)?;
-            let conjugate = logarithm(difference, scale)?;
+            let mut norm = logarithm(norm, norm_scale, 0.0)?;
+            let conjugate = logarithm(difference, scale, spread)?;
             for (value, subtrahend) in norm.derivative.iter_mut().zip(&conjugate.derivative) {
                 *value = ar.sub(value, subtrahend);
             }
@@ -374,13 +517,16 @@ pub(super) fn horner<A: Arithmetic>(
 
 /// `dlog` of one letter part to `order` coefficients, its rounding estimate
 /// and the largest modulus of its coefficients, from `order + 1` coefficients
-/// of its series and the sum `scale` of the moduli of the terms of its value.
-/// The estimate keeps its exponent beyond the binary64 range: above 1075 bits
-/// the rounding unit alone is below it.
+/// of its series, the sum `scale` of the moduli of the terms of its value and
+/// the sum `spread` of the moduli of the terms of all its other coefficients
+/// (zero for a series rounded once from exact coefficients). The estimate
+/// keeps its exponent beyond the binary64 range: above 1075 bits the rounding
+/// unit alone is below it.
 pub(super) fn logarithm<A: Arithmetic>(
     ar: A,
     series: Vec<A::Number>,
     scale: f64,
+    spread: f64,
     order: usize,
 ) -> Result<Logarithm<A::Number>> {
     // The exact segment decision of the transport has found no singular
@@ -452,6 +598,19 @@ pub(super) fn logarithm<A: Arithmetic>(
             .times(nan_max(slope, size))
     }
     .scaled(ar.rounding_exponent());
+    // The terms of the derivative coefficients may cancel where those of the
+    // value do not: the coefficients, even when they cancel to zero, then
+    // carry the rounding of those terms, four units of a plain operation
+    // times their sum, relative to the value.
+    let error = if spread == 0.0 {
+        error
+    } else {
+        error.larger(
+            Wide::from(4.0 * spread)
+                .over(leading)
+                .scaled(ar.operation_exponent()),
+        )
+    };
     Ok(Logarithm {
         derivative,
         error,

@@ -4743,6 +4743,163 @@ fn products_that_vanish_by_truncation_stay_in_double_double() -> Result<()> {
 }
 
 #[test]
+fn derivative_terms_that_cancel_enter_the_letter_rounding() -> Result<()> {
+    // Sixth follow-up: the rounding estimate of a letter part with roots was
+    // the cancellation of the terms of its value times the size of its
+    // computed derivative. Where the terms of the derivative cancel and
+    // those of the value do not, the computed derivative is noise, or zero
+    // although the exact one is not, and the estimate followed it. Letters
+    // K + roots + 10^b x - 10^b y along x = l / 3, y = l / 3 (1 + 10^-b),
+    // whose exact derivative is -1/3, returned Ok at 16 + 4 digits with true
+    // errors of 4.3e-7 (b = 30) and, the connection being zero to all digits,
+    // 1.4e-2 (b = 40) against reported 9.0e-31, and at 40 + 10 digits in MPFR
+    // arithmetic of 1.4e-2 (b = 70) against 5.6e-63. So did a root whose
+    // radicand is the quotient of two nearly equal polynomials. The estimate
+    // now includes the rounding of every term of the derivative
+    // coefficients.
+    let reference = Precision::decimal(1400)?;
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sqrt = |x: &ComplexFloat| reference.pow(x, &half);
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let log_ratio = |a: &ComplexFloat, b: &ComplexFloat| reference.log(&reference.div(b, a));
+    let values = [rational(1, 3), rational(-2, 7)];
+    let check = |label: &str,
+                 flow: &RustFlow<CanonicalAlgebraicSystem>,
+                 from: &BTreeMap<Symbol, Atom>,
+                 to: &BTreeMap<Symbol, Atom>,
+                 sheets: &RootGerm,
+                 lambda: &ComplexFloat|
+     -> Result<()> {
+        for start in [values.clone(), [rational(1, 3), reference.zero()]] {
+            let expected = scalar_logarithm(reference, lambda, &start);
+            for settings in [options(16, 4), options(24, 3), options(40, 10)] {
+                covered_both_ways(
+                    reference,
+                    &format!("{label}, {}/{}", settings.digits, settings.guard_digits),
+                    flow,
+                    from,
+                    to,
+                    Some(sheets.clone()),
+                    &start,
+                    &expected,
+                    &settings,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    // Roots constant and varying along the segment; conjugate-shaped with one
+    // root, and not with two.
+    for b in [5_i64, 10, 20, 30, 33, 40, 60, 119] {
+        let end = [
+            rational(1, 3),
+            reference.add(&rational(1, 3), &reference.scale(&ten(-b), 1, 3)),
+        ];
+        for (constant, roots) in [
+            (1000_i64, &[("r", "z + 10"), ("s", "z + 12")][..]),
+            (5, &[("r", "z + 10")][..]),
+            (500, &[("r", "x + 1000"), ("s", "y + 1200")][..]),
+        ] {
+            let names = roots.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            let letter = format!("{constant} + {} + 10^{b}*x - 10^{b}*y", names.join(" + "));
+            let flow = scalar_flow(&["x", "y", "z"], &[(&letter, "1")], roots)?;
+            let value = |x: &ComplexFloat, y: &ComplexFloat, drop: &ComplexFloat| {
+                roots.iter().fold(
+                    reference.sub(&reference.i(constant), drop),
+                    |sum, (_, radicand)| {
+                        let root = match *radicand {
+                            "z + 10" => sqrt(&reference.i(11)),
+                            "z + 12" => sqrt(&reference.i(13)),
+                            "x + 1000" => sqrt(&reference.add(x, &reference.i(1000))),
+                            _ => sqrt(&reference.add(y, &reference.i(1200))),
+                        };
+                        reference.add(&sum, &root)
+                    },
+                )
+            };
+            let zero = reference.zero();
+            let lambda = log_ratio(
+                &value(&zero, &zero, &zero),
+                &value(&end[0], &end[1], &rational(1, 3)),
+            );
+            let sheets = germ(
+                &names
+                    .iter()
+                    .map(|name| (*name, RootSheet::Principal))
+                    .collect::<Vec<_>>(),
+            );
+            check(
+                &letter,
+                &flow,
+                &point(&[("x", "0"), ("y", "0"), ("z", "1")]),
+                &point(&[
+                    ("x", "1/3"),
+                    ("y", &format!("1/3 + 1/(3*10^{b})")),
+                    ("z", "1"),
+                ]),
+                &sheets,
+                &lambda,
+            )?;
+        }
+    }
+    // A product whose first-order terms cancel: 500 + x y + r + s on x =
+    // 1 + d, y = 1 - d with d = 10^-10 l / 3: the letter changes by -d^2.
+    let d = reference.scale(&ten(-10), 1, 3);
+    let flow = scalar_flow(
+        &["x", "y", "z"],
+        &[("500 + x*y + r + s", "1")],
+        &[("r", "z + 10"), ("s", "z + 12")],
+    )?;
+    let start = reference.add(
+        &reference.i(501),
+        &reference.add(&sqrt(&reference.i(11)), &sqrt(&reference.i(13))),
+    );
+    let sheets = germ(&[("r", RootSheet::Principal), ("s", RootSheet::Principal)]);
+    check(
+        "500 + x y + r + s at its stationary point",
+        &flow,
+        &point(&[("x", "1"), ("y", "1"), ("z", "1")]),
+        &point(&[
+            ("x", "1 + 1/(3*10^10)"),
+            ("y", "1 - 1/(3*10^10)"),
+            ("z", "1"),
+        ]),
+        &sheets,
+        &log_ratio(&start, &reference.sub(&start, &reference.mul(&d, &d))),
+    )?;
+    // r^2 = (x + 1) / (x + 1 + 10^-b).
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    for b in [20_i64, 33, 60, 100] {
+        let radicand = format!("(x + 1)/(x + 1 + 1/10^{b})");
+        for (letter, shift) in [("r", 0_i64), ("r + 2", 2)] {
+            let flow = root_letter_flow(letter, &radicand)?;
+            let value = |x: &ComplexFloat| {
+                let x = reference.add(x, &reference.i(1));
+                reference.add(
+                    &sqrt(&reference.div(&x, &reference.add(&x, &ten(-b)))),
+                    &reference.i(shift),
+                )
+            };
+            for (from, to) in [((0, 1), (1, 1)), ((1, 3), (4, 3))] {
+                check(
+                    &format!("{letter}, r^2 = {radicand}, from {from:?}"),
+                    &flow,
+                    &point(&[("x", &format!("{}/{}", from.0, from.1))]),
+                    &point(&[("x", &format!("{}/{}", to.0, to.1))]),
+                    &sheets,
+                    &log_ratio(
+                        &value(&rational(from.0, from.1)),
+                        &value(&rational(to.0, to.1)),
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn errors_are_propagated_by_the_rounding_of_cancelling_entries() -> Result<()> {
     // Sixth follow-up: an entry of the connection whose letters cancel below
     // the working precision, dlog(x + 1 + 2^-b) - dlog(x + 1) from 1/3 to

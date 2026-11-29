@@ -73,6 +73,11 @@
   propagated bounds now include the rounding of the connection's entries: entries that cancel to zero in the working
   arithmetic returned `Ok` with reported errors of zero. Higgs+jet records are identical bit for bit. Regression tests for
   every case, a test of the domain's edges in every kind of number, and the tabulated test extended to both edges.
+- The letter rounding estimate of the canonical kernel includes the rounding of derivative terms that cancel where those of the
+  value do not: a root letter whose derivative is noise or zero in the working arithmetic, in double-double or MPFR arithmetic
+  and independent of the range of the numbers, returned `Ok` with reported errors far below the true ones. A few nonplanar
+  Higgs+jet letters had their rounding understated this way: 243 of 2,472 grid records and 6 of 800 bank records, all
+  nonplanar, change their reported rounding, by at most `1.7e-4` of the largest reported error of a transport.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not

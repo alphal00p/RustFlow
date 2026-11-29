@@ -1236,7 +1236,7 @@ impl CanonicalKernel {
                 .iter()
                 .zip(self.radicand_series(ar, exact, &zero, &one, 0)?)
             {
-                let principal = ar.principal_sqrt(&radicand[0])?;
+                let principal = ar.principal_sqrt(&radicand.series[0])?;
                 signs.push(match germ.sheets[root] {
                     RootSheet::Principal => principal,
                     RootSheet::Opposite => ar.neg(&principal),
@@ -1324,7 +1324,7 @@ impl CanonicalKernel {
                 .zip(self.radicand_series(ar, exact, &one, &one, 0)?)
                 .zip(&signs)
             {
-                let principal = ar.principal_sqrt(&radicand[0])?;
+                let principal = ar.principal_sqrt(&radicand.series[0])?;
                 let scale = ar.magnitude(&principal);
                 let plus = ar.magnitude(&ar.sub(value, &principal));
                 let minus = ar.magnitude(&ar.add(value, &principal));

@@ -266,10 +266,19 @@ For each step the kernel forms, per coefficient:
    slowly varying factors, not arbitrary growth. Taking six terms keeps the
    estimate for even or odd series, whose every other term vanishes.
 3. **Rounding.** The rounding unit times the magnitude of the terms of the
-   defect evaluation and of the polynomial evaluation, plus the cancellation of
-   each letter value at the chart center propagated through the connection
-   (see [binary64 accounts](#binary64-accounts) for how these products are
-   formed).
+   defect evaluation and of the polynomial evaluation, plus the letters'
+   rounding at the chart center propagated through the connection (see
+   [binary64 accounts](#binary64-accounts) for how these products are formed).
+   A letter part's rounding is the cancellation of the terms of its value times
+   the size of its logarithmic derivative, and at least four plain operations
+   (`2^-104` in double-double, `2^(1 - bits)` in MPFR) times the sum of the
+   moduli of the terms of all its other Taylor coefficients over the value. The
+   second covers derivative terms that cancel where those of the value do not,
+   down to a computed derivative of zero (`10^b x - 10^b y + 5 + r` along
+   `x = l / 3`, `y = l / 3 (1 + 10^-b)`). The defect cannot see such a loss,
+   because the ends and the middles of the steps share the rounded direction.
+   Products are expanded there without cancellation, and roots count with the
+   sizes of their radicands' terms.
 
 The larger of 1 and 2 plus 3 must not exceed the local budget times
 `max(1, |value|)`. A step that fails is halved; if rounding alone exceeds the
@@ -478,7 +487,7 @@ lie in the domain themselves.
 coordinate, letter, constant or error outside `2.6 10^120` or `3.9 10^-121`,
 costs the transport in MPFR arithmetic. The Higgs+jet transports never leave
 the domain: every number they form lies within `10^+-40`, except for the
-numerical zeros above, and their records are identical bit for bit
+numerical zeros above, and the guard leaves their records identical bit for bit
 ([benchmark](gg-hg-transport-benchmark.md#sixth-follow-up-one-double-double-domain)).
 
 The returned `CachedBoundary` carries the provenance `single numerical pass of
@@ -677,7 +686,11 @@ reported error:
   errors. Entries whose letters cancel to zero, at 16 + 4, 24 + 3 and 40 + 10
   digits (before the change, errors reported as exactly zero: a second order
   of `9.7e-75` for a shift of `2^-120`), and coefficients below their errors, and
-  truncated zero products, staying in double-double. The tabulated test extended to the constants `2^-395` and
+  truncated zero products, staying in double-double. Derivative terms that
+  cancel in root letters (one and two roots, a stationary product, radicands
+  that are quotients of nearly equal polynomials; before, a true error of
+  `1.4e-2` against a reported `9.0e-31` at 16 + 4 digits, and `1.4e-2` against
+  `5.6e-63` in MPFR at 40 + 10) within their reported errors. The tabulated test extended to the constants `2^-395` and
   `2^-401`, coefficients of `10^-121` to `10^121` at the domain's edges and
   complete errors of the request's digits, asserting MPFR from the start
   wherever a double-double request has a number outside (12,672 cases with
@@ -713,7 +726,8 @@ arithmetic for constants and root letter coefficients outside the
 double-double domain, and the restart of double-double runs at imported values,
 derivative coefficients, logarithmic
 derivatives, letter values and partial products outside the domain, coefficients
-below their errors against their bounds, products zero by truncation, and the
-propagation of entry rounding estimates in both bounds.
+below their errors against their bounds, products zero by truncation, the
+propagation of entry rounding estimates in both bounds, and the letter rounding
+of cancelling derivatives.
 
 Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).
