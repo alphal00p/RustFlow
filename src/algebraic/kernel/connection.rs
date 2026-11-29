@@ -29,6 +29,9 @@ pub(super) struct Logarithm<N> {
 impl CanonicalKernel {
     /// Evaluate one polynomial in variables and roots as a series in `l`.
     /// Returns the series and the sum of the moduli of its leading terms.
+    /// In double-double arithmetic every series that is a factor of a
+    /// product lies in the domain (see [`in_domain`]): each partial product
+    /// of a term, and the polynomial factor of a root monomial.
     pub(super) fn polynomial_series<A: Arithmetic>(
         &self,
         ar: A,
@@ -37,7 +40,7 @@ impl CanonicalKernel {
         center_moduli: &[f64],
         patterns: &[Vec<A::Number>],
         order: usize,
-    ) -> (Vec<A::Number>, f64) {
+    ) -> Result<(Vec<A::Number>, f64)> {
         let mut result = vec![ar.zero(); order + 1];
         let mut scale = 0.0_f64;
         for group in &polynomial.groups {
@@ -49,7 +52,17 @@ impl CanonicalKernel {
                     .map(|term| (&term.coefficient, term.exponents.as_slice())),
                 powers,
                 order,
-            );
+                |product| scale_in_domain(ar, product, false),
+            )
+            .ok_or_else(|| outside_double_double("a partial product of a letter term"))?;
+            if group.pattern != 0 {
+                check_scale(
+                    ar,
+                    &line,
+                    true,
+                    "the polynomial factor of a root monomial in a letter",
+                )?;
+            }
             let leading = group
                 .terms
                 .iter()
@@ -84,7 +97,7 @@ impl CanonicalKernel {
                 scale += mul_up(leading, ar.magnitude(&roots[0]));
             }
         }
-        (result, scale)
+        Ok((result, scale))
     }
 
     /// Series of every radicand at the exact chart center `parameter` in the
@@ -120,7 +133,15 @@ impl CanonicalKernel {
                         "chart center lies on a pole of a registered radicand".into(),
                     ));
                 }
-                Ok(series_quotient(ar, &numerator, &denominator, order + 1))
+                let radicand = series_quotient(ar, &numerator, &denominator, order + 1);
+                check_value(
+                    ar,
+                    &radicand[0],
+                    false,
+                    "the value of a registered radicand",
+                )?;
+                check_scale(ar, &radicand, false, "a registered radicand")?;
+                Ok(radicand)
             })
             .collect()
     }
@@ -156,7 +177,7 @@ impl CanonicalKernel {
     ) -> Result<Connection<A>> {
         let (powers, center_moduli) = if exact.numerical {
             (
-                linear_powers(ar, center, direction, &self.max_exponents, order),
+                linear_powers(ar, center, direction, &self.numerical_exponents, order),
                 center
                     .iter()
                     .map(|value| ar.magnitude(value))
@@ -165,6 +186,25 @@ impl CanonicalKernel {
         } else {
             (Vec::new(), Vec::new())
         };
+        // In double-double arithmetic the powers of the coordinates that the
+        // letter parts with roots contain, with their Taylor coefficients up
+        // to the series order, lie in the domain (see `in_domain`): the value
+        // of each power unless the coordinate is zero, and its largest
+        // coefficient unless the power is zero.
+        if ar.bounded() {
+            for ((variable, x), d) in powers.iter().zip(center).zip(direction) {
+                let (x_zero, d_zero) = (ar.is_zero(x), ar.is_zero(d));
+                for (e, power) in variable.iter().enumerate().skip(1) {
+                    check_value(ar, &power[0], x_zero, "a power of a chart coordinate")?;
+                    check_scale(
+                        ar,
+                        power,
+                        x_zero && (d_zero || e > order),
+                        "the series of a power of a chart coordinate",
+                    )?;
+                }
+            }
+        }
         let radicands = self.radicand_series(ar, exact, parameter, unit, order)?;
         let mut roots = Vec::with_capacity(radicands.len());
         for (radicand, sign) in radicands.iter().zip(signs) {
@@ -182,7 +222,9 @@ impl CanonicalKernel {
                     "continued square root does not select a sheet at this chart center".into(),
                 ));
             }
-            roots.push(series_sqrt(ar, radicand, &leading, order + 1));
+            let root = series_sqrt(ar, radicand, &leading, order + 1);
+            check_scale(ar, &root, false, "the series of a registered root")?;
+            roots.push(root);
         }
         let mut patterns = Vec::with_capacity(self.patterns.len());
         patterns.push(vec![ar.one()]);
@@ -192,7 +234,11 @@ impl CanonicalKernel {
                 for _ in 0..power {
                     product = Some(match product {
                         None => roots[root].clone(),
-                        Some(previous) => series_product(ar, &previous, &roots[root], order + 1),
+                        Some(previous) => {
+                            let next = series_product(ar, &previous, &roots[root], order + 1);
+                            check_scale(ar, &next, false, "a product of registered roots")?;
+                            next
+                        }
                     });
                 }
             }
@@ -225,7 +271,7 @@ impl CanonicalKernel {
                         &center_moduli,
                         &patterns,
                         order,
-                    );
+                    )?;
                     return logarithm(series, scale);
                 }
                 LinePart::Conjugate {
@@ -235,15 +281,16 @@ impl CanonicalKernel {
                     lines,
                 } => (p, q, *pattern, lines),
             };
-            let (series, scale) =
-                self.polynomial_series(ar, polynomial, &powers, &center_moduli, &patterns, order);
-            if let Ok(logarithm) = logarithm(series, scale)
+            if let Ok(logarithm) = self
+                .polynomial_series(ar, polynomial, &powers, &center_moduli, &patterns, order)
+                .and_then(|(series, scale)| logarithm(series, scale))
                 && logarithm.error.value() <= rounding_limit
             {
                 return Ok(logarithm);
             }
             // The terms cancel beyond what the budget allows, the value
-            // rounds to zero, or it lies below the double-double range.
+            // rounds to zero, or a number of the evaluation lies outside the
+            // double-double domain.
             // Round P and Q from their exact restrictions, and if P and Q m
             // still cancel, use
             // dlog(P + Q m) = dlog(P^2 - Q^2 m^2) - dlog(P - Q m)
@@ -346,6 +393,11 @@ pub(super) fn logarithm<A: Arithmetic>(
             context: "a letter value at a chart center cancelled to zero".into(),
         });
     }
+    // In double-double arithmetic the value, which divides every coefficient
+    // (through its reciprocal), its derivative coefficients and the size of
+    // the logarithmic derivative, to which the estimate below is relative,
+    // lie in the domain (see `in_domain`).
+    check_value(ar, &series[0], false, "a letter value at a chart center")?;
     // A lower bound of the modulus of the value, which divides the
     // estimate below.
     let leading = magnitude_below(ar, &series[0]);
@@ -355,10 +407,17 @@ pub(super) fn logarithm<A: Arithmetic>(
                 .into(),
         ));
     }
-    if leading < ar.smallest_accurate() {
-        // Double-double arithmetic holds such a value with less than its
-        // relative precision; multiprecision arithmetic holds it exactly.
-        return Err(below_double_double("a letter value at a chart center"));
+    // The largest derivative coefficient: in the domain, or zero for a
+    // letter that is constant along the segment.
+    let rest = series
+        .iter()
+        .skip(1)
+        .map(|next| ar.magnitude_bound(next))
+        .fold(0.0, nan_max);
+    if ar.bounded() && !(rest == 0.0 || in_domain(rest)) {
+        return Err(outside_double_double(
+            "the derivative of a letter at a chart center",
+        ));
     }
     let derivative = logarithmic_derivative(ar, &series, order);
     // Cancellation in the letter value limits both it and its derivative to
@@ -366,24 +425,13 @@ pub(super) fn logarithm<A: Arithmetic>(
     // over the whole series: at a stationary point of the letter its leading
     // coefficient vanishes while the next ones carry the same relative
     // rounding.
-    let slope = div_up(
-        series
-            .iter()
-            .skip(1)
-            .map(|next| ar.magnitude_bound(next))
-            .fold(0.0, nan_max),
-        leading,
-    );
+    let slope = div_up(rest, leading);
     let size = derivative
         .iter()
         .map(|value| ar.magnitude_bound(value))
         .fold(0.0, nan_max);
-    // A derivative that is not zero but lies below the double-double range
-    // as a whole (a letter with a huge constant term, a short segment) has
-    // lost its relative precision, which the estimate below assumes; its
-    // product with a large boundary coefficient would carry that loss.
-    if slope > 0.0 && size < ar.smallest_accurate() {
-        return Err(below_double_double(
+    if ar.bounded() && slope > 0.0 && !in_domain(size) {
+        return Err(outside_double_double(
             "the logarithmic derivative of a letter at a chart center",
         ));
     }

@@ -1307,20 +1307,24 @@ fn decimal_floors_are_upper_bounds_after_the_export_widening() {
 }
 
 #[test]
-fn constants_outside_the_double_double_range_start_in_multiprecision() {
-    // Verification of the fourth follow-up of PR #34: double-double numbers
-    // hold a constant below 2^-969 with a subnormal low part, and below
-    // 2^-1075 not at all; the defect check, recomputed from the same rounded
-    // constants, cannot see it. Such kernels, and those with a constant
-    // beyond the binary64 range, start every transport in MPFR arithmetic.
-    let kernel = |constant: &str| {
+fn numbers_of_the_system_outside_the_double_double_domain_select_multiprecision() {
+    // Verification of the fourth and fifth follow-ups of PR #34: a constant
+    // or a coefficient of a letter part with roots outside the double-double
+    // domain [2^-400, 2^400] is held without its relative precision, or a
+    // product with it leaves the range where double-double numbers keep it.
+    // Such kernels start every transport in MPFR arithmetic. Coefficients of
+    // root-free letters are not imported: they are restricted exactly.
+    let kernel = |constant: &str, letter: &str| {
         CanonicalKernel::new(
             &CanonicalAlgebraicSystem::new(
                 symbol("eps"),
                 &[symbol("x")],
-                &[atom("x + 1"), atom("x + 2")],
+                &[atom("x + 1"), atom(letter)],
                 &[vec![vec![Atom::one()]], vec![vec![atom(constant)]]],
-                vec![],
+                vec![SquareRoot {
+                    symbol: symbol("r"),
+                    radicand: atom("x"),
+                }],
             )
             .unwrap(),
         )
@@ -1328,50 +1332,107 @@ fn constants_outside_the_double_double_range_start_in_multiprecision() {
     };
     for (constant, double_double) in [
         ("-1/3", true),
-        ("1/10^290", true),
-        ("1/2^969", true),
-        ("1/2^970", false),
-        ("1/10^300", false),
-        ("1/10^324", false),
+        ("1/2^400", true),
+        ("3/2^401", true),
+        ("1/2^401", false),
+        ("1/10^120", true),
+        ("1/10^121", false),
+        ("1/10^290", false),
+        ("1/2^969", false),
         ("1/10^400", false),
-        ("𝑖/10^290", true),
-        ("(1 + 𝑖)/10^300", false),
-        ("10^300", true),
+        ("𝑖/2^400", true),
+        ("(1 + 𝑖)/2^400", true),
+        ("(1 + 𝑖)/2^401", false),
+        ("2^400", true),
+        ("2^401", false),
+        ("10^120", true),
+        ("10^121", false),
+        ("10^300", false),
         ("10^310", false),
     ] {
         assert_eq!(
-            kernel(constant).double_double_constants,
+            kernel(constant, "x + 2").double_double_domain,
             double_double,
             "{constant}"
+        );
+    }
+    for (letter, double_double) in [
+        ("2^400*x + r", true),
+        ("2^401*x + r", false),
+        ("10^290*x^2 + r", false),
+        ("10^300*x + r", false),
+        ("x^2/10^300 + r", false),
+        ("10^300*x + 1", true),
+        ("x + 10^400", true),
+    ] {
+        assert_eq!(
+            kernel("1", letter).double_double_domain,
+            double_double,
+            "{letter}"
         );
     }
 }
 
 #[test]
-fn numbers_below_the_double_double_range_restart_in_multiprecision() {
-    // Verification of the fourth follow-up of PR #34 and its audit: every
-    // number that a double-double run imports or forms where the error model
-    // relies on its relative precision must lie above 2^-969, or the run is
-    // repeated in MPFR arithmetic.
+fn numbers_outside_the_double_double_domain_restart_in_multiprecision() {
+    // Verification of the fourth and fifth follow-ups of PR #34 and their
+    // audits: every number that a double-double run imports or forms where
+    // the estimates rely on it is zero or lies in the domain [2^-400, 2^400],
+    // or the run is repeated in MPFR arithmetic.
     let dd = DoubleDouble;
     let p = Precision { bits: 300 };
     let zero = Rational::zero();
     let tenth = |k: u64| Rational::one() / Rational::from(Integer::from(10).pow(k));
+    let tens = |k: u64| Rational::from(Integer::from(10).pow(k));
     let insufficient =
         |error: Option<Error>| matches!(error, Some(Error::InsufficientPrecision { .. }));
     let value = |re: f64, im: f64| DoubleComplex {
         re: DoubleFloat::from(re),
         im: DoubleFloat::from(im),
     };
-    assert!(!dd.below_accurate(&value(DOUBLE_DOUBLE_SMALLEST, 0.0)));
-    assert!(dd.below_accurate(&value(DOUBLE_DOUBLE_SMALLEST / 2.0, 0.0)));
-    assert!(dd.below_accurate(&value(0.0, 0.0)));
-    assert!(!dd.below_accurate(&value(1e-300, 1.0)));
-    assert_eq!(dd.smallest_accurate(), power_of_two(-969));
-    assert!(!p.below_accurate(&p.zero()));
-    // Imported series: a value below the range, held with a subnormal low
-    // part or as zero; derivative coefficients all below it (a segment of
-    // length 10^-300); exact zeros and single small coefficients are kept.
+    // The bounds, with the sum of the moduli of complex components.
+    assert_eq!(DOMAIN_LOW, power_of_two(-400));
+    assert_eq!(DOMAIN_HIGH, power_of_two(400));
+    for (re, im, inside) in [
+        (DOMAIN_LOW, 0.0, true),
+        (DOMAIN_LOW / 2.0, 0.0, false),
+        (DOMAIN_LOW / 2.0, DOMAIN_LOW / 2.0, true),
+        (0.0, -DOMAIN_HIGH, true),
+        (DOMAIN_HIGH * 2.0, 0.0, false),
+        (1e-300, 1.0, true),
+        (f64::NAN, 1.0, false),
+        (f64::INFINITY, 0.0, false),
+    ] {
+        assert_eq!(
+            value_in_domain(dd, &value(re, im), false),
+            inside,
+            "{re:e} {im:e}"
+        );
+    }
+    assert!(!value_in_domain(dd, &value(0.0, 0.0), false));
+    assert!(value_in_domain(dd, &value(0.0, 0.0), true));
+    assert!(value_in_domain(p, &p.zero(), false));
+    assert!(scale_in_domain(
+        dd,
+        &[value(1.0, 0.0), value(1e-300, 0.0)],
+        false
+    ));
+    assert!(!scale_in_domain(
+        dd,
+        &[value(1e-130, 0.0), value(1e-300, 0.0)],
+        false
+    ));
+    assert!(!scale_in_domain(
+        dd,
+        &[value(1.0, 0.0), value(1e130, 0.0)],
+        false
+    ));
+    assert!(scale_in_domain(dd, &[value(0.0, 0.0)], true));
+    assert!(!scale_in_domain(dd, &[value(0.0, 0.0)], false));
+    // Imported series: a value outside the domain, held with or without its
+    // precision; derivative coefficients all below it (a segment of length
+    // 10^-300) or one beyond it; exact zeros and single small higher
+    // coefficients are kept.
     let series = |values: &[Rational]| {
         values
             .iter()
@@ -1382,11 +1443,17 @@ fn numbers_below_the_double_double_range_restart_in_multiprecision() {
     for (values, refused) in [
         (vec![tenth(300), one.clone()], true),
         (vec![tenth(330), one.clone()], true),
+        (vec![tenth(121), one.clone()], true),
+        (vec![tenth(120), one.clone()], false),
+        (vec![tens(121), one.clone()], true),
+        (vec![tens(120), one.clone()], false),
         (vec![one.clone(), tenth(300), tenth(600)], true),
+        (vec![one.clone(), tenth(121)], true),
+        (vec![one.clone(), tens(121)], true),
         (vec![one.clone(), one.clone(), tenth(600)], false),
         (vec![zero.clone(), one.clone()], false),
         (vec![one.clone(), zero.clone()], false),
-        (vec![tenth(290), tenth(290)], false),
+        (vec![tenth(120), tenth(120)], false),
     ] {
         let exact = series(&values);
         assert_eq!(
@@ -1396,11 +1463,28 @@ fn numbers_below_the_double_double_range_restart_in_multiprecision() {
         );
         assert!(rounded_series(p, &exact, 4, "a test series").is_ok());
     }
-    // A logarithmic derivative below the range: L = 10^299 + m, whose
-    // imported values are all large.
-    let large = Rational::from(Integer::from(10).pow(299));
-    let letter = |ar: DoubleDouble| vec![ar.rational(&large, &zero), ar.one()];
-    assert!(insufficient(logarithm(dd, letter(dd), 1e299, 3).err()));
+    // Letter values and their reciprocals: L = 10^299 + m and L = 10^-299 + m
+    // leave the domain; L = 10^120 + 10^120 m keeps it, with a logarithmic
+    // derivative of size one. The derivative 10^-300 of 1 + 10^-300 m, and
+    // the logarithmic derivative 10^-240 of 10^120 + 10^-120 m, lie below
+    // it.
+    let number = |ar: DoubleDouble, x: &Rational| ar.rational(x, &zero);
+    for (letter, refused) in [
+        (vec![tens(299), one.clone()], true),
+        (vec![tenth(299), one.clone()], true),
+        (vec![tens(120), tens(120)], false),
+        (vec![one.clone(), tenth(300)], true),
+        (vec![tens(120), tenth(120)], true),
+        (vec![one.clone(), zero.clone()], false),
+    ] {
+        let series = letter.iter().map(|x| number(dd, x)).collect::<Vec<_>>();
+        assert_eq!(
+            insufficient(logarithm(dd, series, 1.0, 3).err()),
+            refused,
+            "{letter:?}"
+        );
+    }
+    let large = tens(299);
     let multiprecision = logarithm(p, vec![p.rational(&large, &zero), p.one()], 1e299, 3).unwrap();
     assert!(multiprecision.size > 0.0 && multiprecision.size < 1e-298);
     // A letter value that cancels to zero in the working arithmetic: the

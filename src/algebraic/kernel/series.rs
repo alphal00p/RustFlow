@@ -32,6 +32,8 @@ pub(super) struct Tables<A: Arithmetic> {
     pub(super) constants: Vec<Vec<(usize, A::Number, f64)>>,
     /// For every letter: the smallest modulus of a constant it enters with.
     pub(super) smallest_constants: Vec<f64>,
+    /// For every letter: the largest modulus of a constant it enters with.
+    pub(super) largest_constants: Vec<f64>,
 }
 
 // The cached double-double tables hold plain `f64` pairs.
@@ -86,8 +88,11 @@ impl<A: Arithmetic> Tables<A> {
     }
     pub(super) fn new(ar: A, kernel: &CanonicalKernel) -> Self {
         let mut smallest_constants = vec![f64::INFINITY; kernel.letters.len()];
+        let mut largest_constants = vec![0.0_f64; kernel.letters.len()];
         for (letter, re, im) in kernel.entries.iter().flat_map(|entry| &entry.letters) {
-            smallest_constants[*letter] = smallest_constants[*letter].min(modulus(re, im));
+            let modulus = modulus(re, im);
+            smallest_constants[*letter] = smallest_constants[*letter].min(modulus);
+            largest_constants[*letter] = largest_constants[*letter].max(modulus);
         }
         Self {
             letters: kernel
@@ -107,6 +112,7 @@ impl<A: Arithmetic> Tables<A> {
                 })
                 .collect(),
             smallest_constants,
+            largest_constants,
         }
     }
 }
@@ -159,12 +165,18 @@ pub(super) fn linear_powers<R: Ring>(
 
 /// `sum_terms coefficient * prod_j (center_j + l direction_j)^exponent_j`,
 /// truncated after `order`. The result has at least one coefficient.
+///
+/// Each partial product of a term after a nonzero factor is passed to
+/// `accept`; the evaluation stops with `None` when it returns `false` (in
+/// double-double arithmetic, at a partial product outside the domain, see
+/// [`in_domain`]). A term with a zero factor is zero and not tested.
 pub(super) fn line_polynomial<'a, R: Ring>(
     ring: R,
     terms: impl Iterator<Item = (&'a R::Number, &'a [u16])>,
     powers: &[Vec<Vec<R::Number>>],
     order: usize,
-) -> Vec<R::Number>
+    mut accept: impl FnMut(&[R::Number]) -> bool,
+) -> Option<Vec<R::Number>>
 where
     R::Number: 'a,
 {
@@ -174,29 +186,34 @@ where
     for (coefficient, exponents) in terms {
         product.clear();
         product.push(coefficient.clone());
+        let mut zero = false;
         for (variable, &exponent) in exponents.iter().enumerate() {
             if exponent == 0 {
                 continue;
             }
             let factor = &powers[variable][usize::from(exponent)];
+            zero |= factor.iter().all(|value| ring.is_zero(value));
             if factor.len() == 1 {
                 for value in &mut product {
                     *value = ring.mul(value, &factor[0]);
                 }
-                continue;
-            }
-            let length = (product.len() + factor.len() - 1).min(order + 1);
-            scratch.clear();
-            scratch.resize(length, ring.zero());
-            for (i, a) in product.iter().enumerate() {
-                for (j, b) in factor.iter().enumerate() {
-                    if i + j >= length {
-                        break;
+            } else {
+                let length = (product.len() + factor.len() - 1).min(order + 1);
+                scratch.clear();
+                scratch.resize(length, ring.zero());
+                for (i, a) in product.iter().enumerate() {
+                    for (j, b) in factor.iter().enumerate() {
+                        if i + j >= length {
+                            break;
+                        }
+                        scratch[i + j] = ring.add(&scratch[i + j], &ring.mul(a, b));
                     }
-                    scratch[i + j] = ring.add(&scratch[i + j], &ring.mul(a, b));
                 }
+                std::mem::swap(&mut product, &mut scratch);
             }
-            std::mem::swap(&mut product, &mut scratch);
+            if !zero && !accept(&product) {
+                return None;
+            }
         }
         if result.len() < product.len() {
             result.resize(product.len(), ring.zero());
@@ -205,7 +222,7 @@ where
             *total = ring.add(total, value);
         }
     }
-    result
+    Some(result)
 }
 
 /// Product of two series, truncated to `length` coefficients.
@@ -371,15 +388,14 @@ impl LinePolynomial {
 /// The exact coefficients of a series at one chart center, rounded once to
 /// the working arithmetic and padded with zeros to `length`.
 ///
-/// Double-double numbers below `2^-969` have lost their relative precision:
-/// their low part is subnormal, and below `2^-1075` they are zero. A run in
-/// double-double arithmetic therefore ends with `InsufficientPrecision`, to
-/// be repeated in MPFR arithmetic, when the value is not zero but held below
-/// that range, or when the derivative coefficients are not all zero but all
-/// held below it: the letter rounding estimates are relative to the value
-/// and to the largest derivative coefficient. A single higher coefficient
-/// below the range is kept; its absolute error of at most `2^-1075` is at
-/// most `2^-106` of the largest one.
+/// In double-double arithmetic the value, unless it is exactly zero, and the
+/// largest derivative coefficient, unless they are all exactly zero, lie in
+/// the domain (see [`in_domain`]), or the run ends with
+/// `InsufficientPrecision`, to be repeated in MPFR arithmetic: the letter
+/// rounding estimates are relative to the value and to the largest
+/// derivative coefficient. A higher coefficient below the domain is kept; its
+/// absolute error of at most `2^-1075` is at most `2^-570` rounding units of
+/// the largest one.
 pub(super) fn rounded_series<A: Arithmetic>(
     ar: A,
     exact: &[(Rational, Rational)],
@@ -390,18 +406,16 @@ pub(super) fn rounded_series<A: Arithmetic>(
         .iter()
         .map(|(re, im)| ar.rational(re, im))
         .collect::<Vec<_>>();
-    if ar.smallest_accurate() > 0.0 {
-        let nonzero = |(re, im): &(Rational, Rational)| !(re.is_zero() && im.is_zero());
-        if series.first().is_some_and(|value| ar.below_accurate(value))
-            && exact.first().is_some_and(nonzero)
+    if ar.bounded() {
+        let zero = |(re, im): &(Rational, Rational)| re.is_zero() && im.is_zero();
+        if let (Some(value), Some(exact_value)) = (series.first(), exact.first())
+            && !value_in_domain(ar, value, zero(exact_value))
         {
-            return Err(below_double_double(&format!("the value of {what}")));
+            return Err(outside_double_double(&format!("the value of {what}")));
         }
-        if series.iter().skip(1).all(|value| ar.below_accurate(value))
-            && exact.iter().skip(1).any(nonzero)
-        {
-            return Err(below_double_double(&format!(
-                "every derivative coefficient of {what}"
+        if series.len() > 1 && !scale_in_domain(ar, &series[1..], exact[1..].iter().all(zero)) {
+            return Err(outside_double_double(&format!(
+                "the derivative coefficients of {what}"
             )));
         }
     }
@@ -422,13 +436,21 @@ pub(super) fn restrict_terms<'a>(
             )
         })
         .collect::<Vec<_>>();
-    LinePolynomial(line_polynomial(
-        Exact,
+    LinePolynomial(exact_line_polynomial(
         terms.iter().map(|(c, e)| (c, *e)),
         powers,
-        usize::MAX - 1,
     ))
     .trimmed()
+}
+
+/// [`line_polynomial`] in exact arithmetic, untruncated: every product is
+/// accepted.
+pub(super) fn exact_line_polynomial<'a>(
+    terms: impl Iterator<Item = (&'a (Rational, Rational), &'a [u16])>,
+    powers: &[Vec<Vec<(Rational, Rational)>>],
+) -> Vec<(Rational, Rational)> {
+    line_polynomial(Exact, terms, powers, usize::MAX - 1, |_| true)
+        .expect("exact arithmetic accepts every product")
 }
 
 /// Exact restrictions of the parts of a conjugate-shaped letter part.

@@ -424,11 +424,9 @@ impl CanonicalKernel {
                     )
                 })
                 .collect::<Vec<_>>();
-            let line = trim(line_polynomial(
-                Exact,
+            let line = trim(exact_line_polynomial(
                 coefficients.iter().map(|(c, e)| (c, *e)),
                 &powers,
-                usize::MAX - 1,
             ));
             if line.len() == 1 && Exact.is_zero(&line[0]) {
                 return Err(Error::InvalidInput(

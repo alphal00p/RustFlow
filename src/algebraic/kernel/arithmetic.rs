@@ -46,15 +46,11 @@ pub(super) trait Arithmetic: Ring {
     fn magnitude_bound(self, a: &Self::Number) -> f64 {
         self.magnitude(a)
     }
-    /// Smallest modulus that this arithmetic holds with its full relative
-    /// precision; multiprecision numbers have no such limit.
-    fn smallest_accurate(self) -> f64 {
-        0.0
-    }
-    /// Whether `a`, as held by this arithmetic, lies below
-    /// [`Arithmetic::smallest_accurate`] (zero included), so that it may have
-    /// lost its relative precision; never for multiprecision numbers.
-    fn below_accurate(self, _a: &Self::Number) -> bool {
+    /// Whether this arithmetic keeps to the [double-double domain](in_domain):
+    /// every number it imports or forms where the estimates rely on it is
+    /// zero or has a modulus in `[2^-400, 2^400]`. Multiprecision numbers have
+    /// no such limit.
+    fn bounded(self) -> bool {
         false
     }
     /// Whether every coefficient of a series is real or imaginary.
@@ -784,29 +780,132 @@ impl Arithmetic for DoubleDouble {
         // costs a few of the 106 bits on long sums.
         -100
     }
-    fn smallest_accurate(self) -> f64 {
-        // Below 2^-969 the low part of a double-double number is subnormal,
-        // and its relative precision falls below 106 bits.
-        DOUBLE_DOUBLE_SMALLEST
-    }
-    fn below_accurate(self, a: &DoubleComplex) -> bool {
-        // Each component is a double-double number of its own, with an
-        // absolute error of up to 2^-1075 below the range; relative to the
-        // modulus that is at most 2^-106 when either component is in range.
-        a.re.to_f64().abs().max(a.im.to_f64().abs()) < DOUBLE_DOUBLE_SMALLEST
+    fn bounded(self) -> bool {
+        true
     }
 }
 
-/// [`Arithmetic::smallest_accurate`] of double-double arithmetic, `2^-969`.
-pub(super) const DOUBLE_DOUBLE_SMALLEST: f64 = f64::from_bits((1023 - 969) << 52);
+// ---------------------------------------------------------------------------
+// The double-double domain
+// ---------------------------------------------------------------------------
+//
+// A double-double number keeps its 106 bits only between `2^-969` and about
+// `2^996`: below, its low part is subnormal and errs by up to `2^-1075`
+// absolutely (below `2^-1075` the number is zero), and above, the splitting of
+// a product overflows. The rounding estimates of the kernel are relative to
+// the numbers they describe, and the differential defect, recomputed from the
+// same rounded numbers, cannot see such an absolute loss, which a large
+// constant, coefficient or boundary value then multiplies. A run in
+// double-double arithmetic therefore keeps to one domain: every number it
+// imports or forms where the estimates rely on it is zero (exactly, as in the
+// source, or because a factor is exactly zero) or has a modulus in
+// `[2^-400, 2^400]`. Wherever a number leaves the domain the run ends with
+// `InsufficientPrecision` and the call is repeated in MPFR arithmetic, whose
+// exponent range holds every such number; numbers of the request are tested
+// before the arithmetic is chosen. The bounds keep every operation of the
+// kernel on numbers in the domain far inside the range where double-double
+// numbers keep their 106 bits:
+//
+// - a product or quotient of two numbers of the domain lies in
+//   `[2^-800, 2^800]`, `2^169` above `2^-969` and `2^196` below `2^996`, a
+//   margin for sums of up to `2^18` terms (series orders up to 200,000) and
+//   their integer factors;
+// - a series whose largest coefficient lies in the domain may have smaller
+//   higher coefficients. Each of them errs absolutely by at most a few units
+//   of `2^-1074`, at most `2^(-1074 + 400 + 104) = 2^-570` rounding units of
+//   the largest coefficient; a product with another such series adds at most
+//   a few units of `2^-1074` per product, at most `2^-170` rounding units of
+//   its largest product (at least `2^-800`). Later operations amplify these
+//   errors exactly as they amplify the rounding errors of the same
+//   coefficients, which the estimates account for, so they stay below
+//   `2^-170` of those;
+// - every number that the estimates divide by or are relative to (a letter
+//   value and its reciprocal, the size of a logarithmic derivative and a
+//   constant times it, the coefficients at the start and the end of a chart,
+//   the weights) lies in the domain itself.
+//
+// The Higgs+jet transports keep their moduli within about `10^+-40`
+// (`2^+-133`), far inside the domain.
 
-/// `InsufficientPrecision` for a number below the double-double range: a run
-/// in double-double arithmetic that meets one restarts in MPFR arithmetic,
-/// which has no such limit.
-pub(super) fn below_double_double(what: &str) -> Error {
+/// Binary exponent of the bounds of the double-double domain.
+pub(super) const DOMAIN_EXPONENT: i32 = 400;
+/// `2^-400`, the lower bound of the double-double domain.
+pub(super) const DOMAIN_LOW: f64 = f64::from_bits(((1023 - DOMAIN_EXPONENT) as u64) << 52);
+/// `2^400`, the upper bound of the double-double domain.
+pub(super) const DOMAIN_HIGH: f64 = f64::from_bits(((1023 + DOMAIN_EXPONENT) as u64) << 52);
+
+/// Whether a binary64 modulus lies in the double-double domain
+/// `[2^-400, 2^400]`; never for zero or NaN.
+#[inline(always)]
+pub(super) fn in_domain(modulus: f64) -> bool {
+    (DOMAIN_LOW..=DOMAIN_HIGH).contains(&modulus)
+}
+
+/// Whether `a` lies in the domain of a bounded arithmetic, or is zero where
+/// `zero` allows it; always for multiprecision numbers. A complex number is
+/// measured by the sum of the moduli of its components: a component far
+/// below the other errs by at most `2^-1075`, negligible next to that sum.
+#[inline(always)]
+pub(super) fn value_in_domain<A: Arithmetic>(ar: A, a: &A::Number, zero: bool) -> bool {
+    if !ar.bounded() {
+        return true;
+    }
+    let modulus = ar.magnitude_bound(a);
+    in_domain(modulus) || (zero && modulus == 0.0)
+}
+
+/// Whether the largest coefficient of `series` lies in the domain of a bounded
+/// arithmetic, or the series is zero where `zero` allows it; always for
+/// multiprecision numbers.
+#[inline]
+pub(super) fn scale_in_domain<A: Arithmetic>(ar: A, series: &[A::Number], zero: bool) -> bool {
+    if !ar.bounded() {
+        return true;
+    }
+    let scale = series
+        .iter()
+        .map(|a| ar.magnitude_bound(a))
+        .fold(0.0, nan_max);
+    in_domain(scale) || (zero && scale == 0.0)
+}
+
+/// [`value_in_domain`], or the error that repeats the call in MPFR.
+#[inline(always)]
+pub(super) fn check_value<A: Arithmetic>(
+    ar: A,
+    a: &A::Number,
+    zero: bool,
+    what: &str,
+) -> Result<()> {
+    if value_in_domain(ar, a, zero) {
+        Ok(())
+    } else {
+        Err(outside_double_double(what))
+    }
+}
+
+/// [`scale_in_domain`], or the error that repeats the call in MPFR.
+#[inline]
+pub(super) fn check_scale<A: Arithmetic>(
+    ar: A,
+    series: &[A::Number],
+    zero: bool,
+    what: &str,
+) -> Result<()> {
+    if scale_in_domain(ar, series, zero) {
+        Ok(())
+    } else {
+        Err(outside_double_double(what))
+    }
+}
+
+/// `InsufficientPrecision` for a number outside the double-double domain: a
+/// run in double-double arithmetic that meets one restarts in MPFR
+/// arithmetic.
+pub(super) fn outside_double_double(what: &str) -> Error {
     Error::InsufficientPrecision {
         minimum_bits: 2 * 106,
-        context: format!("{what} lies below the double-double range (2^-969)"),
+        context: format!("{what} lies outside the double-double domain [2^-400, 2^400]"),
     }
 }
 

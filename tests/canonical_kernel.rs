@@ -3326,6 +3326,17 @@ fn covered_both_ways(
     ])
 }
 
+/// Both entry points of [`covered_both_ways`] ran in MPFR arithmetic: from
+/// the start when `from_start`, after a double-double run otherwise.
+fn ran_in_multiprecision(label: &str, outcome: [(u32, usize); 2], from_start: bool) {
+    for (bits, escalations) in outcome {
+        assert!(
+            bits > 106 && (escalations == 0) == from_start,
+            "{label}: {bits} bits after {escalations} escalations"
+        );
+    }
+}
+
 #[test]
 fn constants_outside_the_double_double_range_start_in_multiprecision() -> Result<()> {
     // Verification of the fourth follow-up: double-double numbers hold a
@@ -3395,64 +3406,54 @@ fn constants_outside_the_double_double_range_start_in_multiprecision() -> Result
 fn double_double_runs_restart_in_multiprecision_below_its_range() -> Result<()> {
     // Audit of the fifth follow-up: every other number that double-double
     // arithmetic imports or forms where the error model relies on its
-    // relative precision. Each case below returned Ok on the previous head
-    // with errors below the true ones (true against reported): a segment of
-    // length 10^-300, whose letter restriction has derivative coefficients
-    // below 2^-969 (5.7e-25 against 5.3e-30); a letter x + 10^299, whose
-    // logarithmic derivative lies below 2^-969 (7.7e-25 against 5.3e-29); a
-    // constant of 10^-200 times the logarithmic derivative 10^-100 of x +
-    // 10^100 (5.7e-17 against 5.3e-22 on a coefficient of 3.3e7); and the
-    // root letter 10^290 x + r at x = 10^-300, whose rounded coordinate and
-    // direction carry no relative precision (5.0e-25 against 1.1e-29). Now
-    // each double-double run is repeated in MPFR arithmetic and covered.
+    // relative precision. Each case below returned Ok on the head before the
+    // fifth follow-up with errors below the true ones (true against
+    // reported): a segment of length 10^-300, whose letter restriction has
+    // derivative coefficients below 2^-969 (5.7e-25 against 5.3e-30); a
+    // letter x + 10^299, whose logarithmic derivative lies below 2^-969
+    // (7.7e-25 against 5.3e-29); a constant of 10^-200 times the logarithmic
+    // derivative 10^-100 of x + 10^100 (5.7e-17 against 5.3e-22 on a
+    // coefficient of 3.3e7); and the root letter 10^290 x + r at x =
+    // 10^-300, whose rounded coordinate and direction carry no relative
+    // precision (5.0e-25 against 1.1e-29). Since the sixth follow-up the
+    // boundary values, constant and coefficient of these cases lie outside
+    // the double-double domain [2^-400, 2^400], so they run in MPFR
+    // arithmetic from the start; with the boundary value 1/3 the first two
+    // restart in MPFR at the first chart, where the restriction's derivative
+    // coefficients and the letter value leave the domain.
     let reference = Precision::decimal(1400)?;
     let ten = |k: i64| reference.powi(&reference.i(10), k);
     let third = |k: i64| reference.scale(&ten(k), 1, 3);
     let zero = point(&[("x", "0")]);
     let one = point(&[("x", "1")]);
     let log1p = |k: i64| reference.log(&reference.add(&reference.i(1), &ten(-k)));
-    let restarted = |label: &str, outcome: [(u32, usize); 2]| {
-        for (bits, escalations) in outcome {
-            assert!(bits > 106 && escalations >= 1, "{label}: {bits} bits");
-        }
-    };
     for settings in [options(16, 4), options(24, 3)] {
-        // A short segment.
-        let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &[])?;
-        let values = [third(300), reference.zero()];
-        let expected = [values[0].clone(), reference.mul(&log1p(300), &values[0])];
-        let to = point(&[("x", "1/10^300")]);
-        restarted(
-            "segment of length 10^-300",
-            covered_both_ways(
-                reference,
-                "segment of length 10^-300",
-                &flow,
-                &zero,
-                &to,
-                None,
-                &values,
-                &expected,
-                &settings,
-            )?,
-        );
-        // A letter with a huge constant term.
-        let flow = plain_flow(&["x + 10^299"], &[vec![vec!["1"]]], &[])?;
-        let expected = [values[0].clone(), reference.mul(&log1p(299), &values[0])];
-        restarted(
-            "x + 10^299",
-            covered_both_ways(
-                reference,
-                "x + 10^299",
-                &flow,
-                &zero,
-                &one,
-                None,
-                &values,
-                &expected,
-                &settings,
-            )?,
-        );
+        for magnitude in [300, 0] {
+            // A short segment.
+            let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &[])?;
+            let values = [third(magnitude), reference.zero()];
+            let expected = [values[0].clone(), reference.mul(&log1p(300), &values[0])];
+            let to = point(&[("x", "1/10^300")]);
+            let label = format!("segment of length 10^-300, Y_0 = 10^{magnitude}/3");
+            ran_in_multiprecision(
+                &label,
+                covered_both_ways(
+                    reference, &label, &flow, &zero, &to, None, &values, &expected, &settings,
+                )?,
+                magnitude > 0,
+            );
+            // A letter with a huge constant term.
+            let flow = plain_flow(&["x + 10^299"], &[vec![vec!["1"]]], &[])?;
+            let expected = [values[0].clone(), reference.mul(&log1p(299), &values[0])];
+            let label = format!("x + 10^299, Y_0 = 10^{magnitude}/3");
+            ran_in_multiprecision(
+                &label,
+                covered_both_ways(
+                    reference, &label, &flow, &zero, &one, None, &values, &expected, &settings,
+                )?,
+                magnitude > 0,
+            );
+        }
         // A small constant times a small logarithmic derivative.
         let flow = plain_flow(&["x + 10^100"], &[vec![vec!["1/10^200"]]], &[])?;
         let values = [third(308), reference.zero()];
@@ -3460,7 +3461,7 @@ fn double_double_runs_restart_in_multiprecision_below_its_range() -> Result<()> 
             values[0].clone(),
             reference.mul(&reference.mul(&ten(-200), &log1p(100)), &values[0]),
         ];
-        restarted(
+        ran_in_multiprecision(
             "10^-200 dlog(x + 10^100)",
             covered_both_ways(
                 reference,
@@ -3473,6 +3474,7 @@ fn double_double_runs_restart_in_multiprecision_below_its_range() -> Result<()> 
                 &expected,
                 &settings,
             )?,
+            true,
         );
         // A root letter at a coordinate below the double-double range.
         let flow = root_letter_flow("10^290*x + r", "x + 1")?;
@@ -3490,7 +3492,7 @@ fn double_double_runs_restart_in_multiprecision_below_its_range() -> Result<()> 
         ));
         let values = [third(10), reference.zero()];
         let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
-        restarted(
+        ran_in_multiprecision(
             "10^290 x + r at x = 10^-300",
             covered_both_ways(
                 reference,
@@ -3503,6 +3505,7 @@ fn double_double_runs_restart_in_multiprecision_below_its_range() -> Result<()> 
                 &expected,
                 &settings,
             )?,
+            true,
         );
     }
     Ok(())

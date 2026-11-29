@@ -240,12 +240,12 @@ pub(super) fn nan_max(a: f64, b: f64) -> f64 {
 impl<A: Arithmetic> Run<'_, A> {
     /// An exact coordinate rounded once. The letter parts with registered
     /// roots are evaluated from these numbers, so in double-double arithmetic
-    /// a coordinate that is not zero but held below `2^-969`, without its
-    /// relative precision, ends the run with `InsufficientPrecision`.
+    /// a coordinate that is not exactly zero must lie in the domain (see
+    /// [`in_domain`]), or the run ends with `InsufficientPrecision`.
     fn coordinate(&self, value: &Rational, what: &str) -> Result<A::Number> {
         let rounded = self.ar.rational(value, &Rational::zero());
-        if self.exact.numerical && !value.is_zero() && self.ar.below_accurate(&rounded) {
-            return Err(below_double_double(what));
+        if self.exact.numerical {
+            check_value(self.ar, &rounded, value.is_zero(), what)?;
         }
         Ok(rounded)
     }
@@ -266,22 +266,22 @@ impl<A: Arithmetic> Run<'_, A> {
             .collect()
     }
 
-    /// In double-double arithmetic, every product of a constant with a
-    /// letter's logarithmic derivative that is not zero must lie in the
-    /// accurate range: below `2^-969` its absolute error of up to `2^-1075`
-    /// exceeds the relative rounding that the estimates assume, and a large
-    /// boundary coefficient multiplies it. The smallest constant of each
-    /// letter decides.
+    /// In double-double arithmetic, every product of a constant with the size
+    /// of a letter's logarithmic derivative that is not zero must lie in the
+    /// domain: the connection entries are formed from these products, and
+    /// the solution's series from products with them. The smallest and the
+    /// largest constant of each letter decide.
     fn check_products(&self, connection: &Connection<A>) -> Result<()> {
-        let smallest = self.ar.smallest_accurate();
-        if smallest > 0.0 {
-            for (&size, &modulus) in connection
+        if self.ar.bounded() {
+            for ((&size, &smallest), &largest) in connection
                 .letter_sizes
                 .iter()
                 .zip(&self.tables.smallest_constants)
+                .zip(&self.tables.largest_constants)
             {
-                if size > 0.0 && mul_up(modulus, size) < smallest {
-                    return Err(below_double_double(
+                if size != 0.0 && !(in_domain(mul_up(smallest, size)) && in_domain(largest * size))
+                {
+                    return Err(outside_double_double(
                         "a constant times the logarithmic derivative of a letter",
                     ));
                 }
@@ -655,6 +655,20 @@ impl<A: Arithmetic> Run<'_, A> {
                     .set(self.rounding_floor.get().max(rounding_floor));
             }
             if accepted {
+                // The values at the end of the step start the next chart, as
+                // the boundary coefficients start the first: in double-double
+                // arithmetic each lies in the domain, or is zero with a zero
+                // series.
+                if ar.bounded() {
+                    for (value, moduli) in end.iter().zip(&solution_moduli) {
+                        check_value(
+                            ar,
+                            value,
+                            moduli.iter().all(|&modulus| modulus == 0.0),
+                            "a coefficient at the end of a chart",
+                        )?;
+                    }
+                }
                 return Ok((
                     end_parameter,
                     Accepted {

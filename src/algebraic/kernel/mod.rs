@@ -158,11 +158,15 @@ pub struct CanonicalKernel {
     singular: Vec<Polynomial>,
     /// Highest power of each variable in any stored polynomial.
     max_exponents: Vec<u16>,
-    /// Whether double-double arithmetic holds every constant of the
-    /// connection with its relative precision: each nonzero constant has a
-    /// modulus between `2^-969` and the largest binary64 number. Otherwise
-    /// every transport starts in MPFR arithmetic.
-    double_double_constants: bool,
+    /// Highest power of each variable in a letter part with registered
+    /// roots: the powers that a transport evaluates numerically.
+    numerical_exponents: Vec<u16>,
+    /// Whether every constant of the connection and every coefficient of a
+    /// letter part with registered roots (the numbers of the system that
+    /// double-double arithmetic imports) lies in the double-double domain
+    /// `[2^-400, 2^400]`. Otherwise every transport starts in MPFR
+    /// arithmetic.
+    double_double_domain: bool,
     double_tables: OnceLock<Tables<DoubleDouble>>,
 }
 
@@ -480,32 +484,51 @@ impl CanonicalKernel {
             max_exponents,
             ..
         } = converter;
-        // A constant below 2^-969 would be held by double-double numbers with
-        // a subnormal low part, or not at all below 2^-1075; the error model
-        // does not see that rounding, and the differential defect, recomputed
-        // from the same rounded constants, cannot see it either. A constant
-        // beyond the binary64 range is infinite there.
-        let double_double_constants =
-            entries
+        // The constants and the coefficients of letter parts with roots are
+        // imported into double-double arithmetic once per system; the
+        // coefficients of root-free parts and of radicands are not, they
+        // are restricted exactly to each segment. Outside the double-double
+        // domain (see `in_domain`) such a number is held without its
+        // relative precision, or a product with it leaves the range where
+        // double-double numbers keep it, unseen by the estimates and by the
+        // differential defect, which is recomputed from the same numbers.
+        let mut numerical_exponents = vec![0_u16; variables.len()];
+        for term in letters
+            .iter()
+            .flat_map(|letter| std::iter::once(&letter.numerator).chain(&letter.denominator))
+            .filter(|polynomial| polynomial.groups.iter().any(|group| group.pattern != 0))
+            .flat_map(|polynomial| &polynomial.groups)
+            .flat_map(|group| &group.terms)
+        {
+            for (highest, &exponent) in numerical_exponents.iter_mut().zip(&term.exponents) {
+                *highest = (*highest).max(exponent);
+            }
+        }
+        let double_double_domain = entries
+            .iter()
+            .flat_map(|entry| &entry.letters)
+            .all(|(_, re, im)| in_domain(modulus(re, im)))
+            && letters
                 .iter()
-                .flat_map(|entry| &entry.letters)
-                .all(|(_, re, im)| {
-                    let modulus = modulus(re, im);
-                    modulus >= DOUBLE_DOUBLE_SMALLEST && modulus <= f64::MAX
-                });
+                .flat_map(|letter| std::iter::once(&letter.numerator).chain(&letter.denominator))
+                .filter(|polynomial| polynomial.groups.iter().any(|group| group.pattern != 0))
+                .flat_map(|polynomial| &polynomial.groups)
+                .flat_map(|group| &group.terms)
+                .all(|term| in_domain(modulus(&term.re, &term.im)));
         Ok(Self {
             variables,
             roots,
             dimension,
             patterns,
             max_exponents,
+            numerical_exponents,
             radicands,
             letters,
             columns: entries.iter().map(|entry| entry.column).collect(),
             entries,
             rows,
             singular,
-            double_double_constants,
+            double_double_domain,
             double_tables: OnceLock::new(),
         })
     }
@@ -761,6 +784,31 @@ fn dyson(integral: f64, count: usize) -> f64 {
     sum
 }
 
+/// Whether the numbers of a request that a double-double run imports at its
+/// start lie in the double-double domain (see [`in_domain`]), or are exactly
+/// zero: every boundary coefficient and its error (a complex coefficient
+/// measured by its larger component), and the coordinates of both ends of
+/// the segment and of its direction when some letter part with roots is
+/// evaluated from the rounded points. The weights `max(1, |coefficient|)`
+/// then lie in the domain too.
+fn request_in_domain(
+    request: &KernelRequest<'_>,
+    exact: &ExactLine<'_>,
+    start: &[Rational],
+    end: &[Rational],
+    direction: &[Rational],
+) -> bool {
+    let value = |value: &C| {
+        (value.re.is_zero() && value.im.is_zero())
+            || in_domain(nan_max(value.re.to_f64().abs(), value.im.to_f64().abs()))
+    };
+    let error = |error: &Float| error.is_zero() || in_domain(error.to_f64().abs());
+    let coordinate = |x: &Rational| x.is_zero() || in_domain(x.to_f64().abs());
+    request.coefficients.iter().flatten().all(value)
+        && request.errors.iter().flatten().all(error)
+        && (!exact.numerical || start.iter().chain(end).chain(direction).all(coordinate))
+}
+
 impl CanonicalKernel {
     /// Carry componentwise error bounds across one step. An error of epsilon
     /// order `e` obeys `err_e' = A err_{e-1} + defect_e`, so with the lower
@@ -821,13 +869,16 @@ impl CanonicalKernel {
     /// largest Taylor order of a chart; the order actually used follows from
     /// the step length. Double-double arithmetic is used when
     /// `digits + guard_digits + arithmetic_guard_digits` fits it and every
-    /// nonzero constant of the connection has a modulus between `2^-969` and
-    /// the binary64 range, and MPFR arithmetic otherwise. Below `2^-969`
-    /// double-double numbers lose their relative precision, so a
-    /// double-double run that meets such a number where the error model
-    /// relies on it (an imported letter, radicand, coordinate or direction
-    /// value, a letter's logarithmic derivative, or a constant times it) is
-    /// repeated in MPFR arithmetic. When rounding alone exceeds the local
+    /// number it imports lies in its domain: zero, or a modulus in
+    /// `[2^-400, 2^400]` (the constants, the coefficients of letter parts with
+    /// roots, the boundary coefficients and their errors, and, for letter
+    /// parts with roots, the coordinates of the segment); MPFR arithmetic is
+    /// used otherwise. A double-double run that forms a number outside the
+    /// domain at a chart center (a coordinate or a power of it, a partial
+    /// product of a letter term, a radicand, root or root product, a letter
+    /// value, its derivative or logarithmic derivative, a constant times
+    /// that, a coefficient at the end of a chart) is repeated in MPFR
+    /// arithmetic, whose exponent range holds every such number. When rounding alone exceeds the local
     /// budget of a chart, the run is first repeated in double-double
     /// arithmetic with a budget one digit above the rounding estimate, as
     /// long as that budget keeps at least one guard digit beyond `digits`, and
@@ -924,7 +975,8 @@ impl CanonicalKernel {
         let mut attempts = Attempts::default();
         let mut last = None;
         if local_digits.saturating_add(options.arithmetic_guard_digits) <= DOUBLE_DOUBLE_DIGITS
-            && self.double_double_constants
+            && self.double_double_domain
+            && request_in_domain(request, &exact, &start, &end, &direction)
         {
             let mut owned = None;
             let tables = self.tables(DoubleDouble, Some(&self.double_tables), &mut owned);
