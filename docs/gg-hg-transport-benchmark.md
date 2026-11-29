@@ -689,7 +689,7 @@ Double-double arithmetic is now used only for numbers it holds with their 106
 bits: kernels with a constant below `2^-969` start in MPFR, and a double-double
 run that meets a letter, radicand, coordinate or derivative value below that
 range is repeated in MPFR; the supplied floors are rounded upward beyond 307
-digits ([canonical kernel](canonical-kernel.md#double-double-range)). The
+digits ([canonical kernel](canonical-kernel.md#double-double-domain)). The
 Higgs+jet constants are small rationals, no Higgs+jet transport meets any of
 these conditions, and the floors of their claims (16 to 24 digits) are
 unchanged. Measured in one session at a load of 162 to 230 (one-minute load
@@ -753,6 +753,38 @@ near-singular scenarios +0.27 percent (planar, 400.53 billion) and +0.38
 percent (nonplanar, 662.73 billion), relative to `ebc3a760` +0.25, +0.38, +0.10
 and +0.25 percent; the bank's paired median wall-clock ratio is 1.020 (quartiles
 0.989 and 1.042).
+
+### Seventh follow-up: exact root sheets and factor counts
+
+The root sheets at both ends of a segment are now decided from the exact
+radicand values, the double-double domain is tested per component, the letter
+rounding counts the rounded factors of every term, and zero and infinite wide
+accounts no longer become NaN
+([canonical kernel](canonical-kernel.md#what-is-exact-and-what-is-numerical)).
+Measured in one session at a load of 135 to 570 (one-minute load average)
+against the kernel before (`fe757fb0`), on the 1,236 grid transports per
+setting and two process runs of the bank scenario per kernel: the exact sheets
+with the per-component domain (`944bf95d`), and the wide accounts with the
+other fixes of the estimates (`cf537003` against `789b5108`), leave every field
+of all 2,472 grid records and of all 800 bank records except the times
+identical. The factor counts (`789b5108`) change error fields, and where the
+larger estimate of a `P + Q m` part sends it to its exact restrictions, values
+far below their errors. In the grid: the rounding share of 1,758 records
+(median factor 1.05, at most 2.96, down to 0.007 where exact restrictions take
+over), the truncation share of 219, and the largest reported error of 2,137,
+by at most `1e-3` relative in all but five nonplanar records and by 42 percent
+at most (a nonplanar collinear record at 16/4 whose largest error comes from
+the letter rounding); the difference to the recorded values of 191 records
+moves at the level of `1e-29` to `1e-25`, many orders below their errors, and
+152 of them come closer. Steps, rejected steps, orders, working bits (106
+throughout), verified digits and the 44 refused calls are unchanged. In the
+bank scenario the path check (difference over both errors) of 73 planar and 265
+nonplanar records changes, its largest values staying 0.027 and 0.031, and
+nothing else. Retired user-space instructions of the bank scenario (two runs
+each, spread below 0.003 percent): -0.21 and -0.27 percent (planar, nonplanar)
+for the exact sheets, +0.10 and +0.26 percent with the factor counts, and +0.26
+percent (38.848 to 38.947 billion) and +0.48 percent (69.311 to 69.642 billion)
+for the whole round.
 
 ## Reading the numbers
 

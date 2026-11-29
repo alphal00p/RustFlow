@@ -125,6 +125,21 @@ caller-supplied conditions. Caller-supplied conditions are unknown to the
 kernel: `transport_from` tests them along the whole straight path, and the full
 `CachedBoundary::validate` runs on the result.
 
+The sheets of the registered roots are defined at the two ends of the segment:
+the request's germ names the sheet of every root at the source, and the
+returned germ the sheet that the continued root reaches at the destination.
+Both are decided from the exact Gaussian rational value of each radicand at
+that end (a radicand with a denominator is divided exactly), rounded once: the
+root takes its magnitude from the rounded value and its sheet from the exact
+signs. The principal root jumps across the negative real axis (it is
+`+i sqrt|r^2|` on the axis), and a rounded value, or a quotient formed in the
+working arithmetic, can lie on its other side: `-1 - i/2^1080` rounds to `-1`
+in double-double arithmetic, and the division of two complex polynomials whose
+exact quotient is negative real leaves an imaginary part of either sign.
+Between the ends no sheet is decided: at each chart center the kernel takes, of
+the two roots of the rounded radicand, the one nearest to the continued root, a
+pair that depends continuously on the radicand on both sides of the axis.
+
 The source need not come from a bank, so `transport_from` checks it as a bank
 would before either path reads it: its accuracy record and dimensions, and for
 every coefficient of the requested orders the stored precision (at least the
@@ -257,7 +272,9 @@ For each step the kernel forms, per coefficient:
    by about the Taylor order.
 2. **Tail.** A geometric estimate of the neglected terms: the largest of the
    last six terms `|c_k| step^k`, carried to the truncation order `K` with the
-   ratio `step / R`, continued as a geometric series in `step / R` and doubled.
+   ratio `step / R` (one factor at a time where a power of the ratio would leave
+   the binary64 range), continued as a geometric series in `step / R` and
+   doubled.
    The solution is analytic inside the disk of radius `R`, so its coefficients
    fall like `R^-k` up to slowly varying factors. The estimate assumes that
    the singularities on the circle `|z| = R` are poles, logarithms or algebraic
@@ -278,7 +295,11 @@ For each step the kernel forms, per coefficient:
    `x = l / 3`, `y = l / 3 (1 + 10^-b)`). The defect cannot see such a loss,
    because the ends and the middles of the steps share the rounded direction.
    Products are expanded there without cancellation, and roots count with the
-   sizes of their radicands' terms.
+   sizes of their radicands' terms. Every term counts with its number of
+   factors, coordinates and roots (at least one): the rounding of each factor
+   moves the term by one unit, so `x^P - y^P`, zero in the working arithmetic
+   where `x` and `y` round to the same number, errs by up to `P` units of its
+   terms in its value and `P - 1` more in its derivative coefficients.
 
 The larger of 1 and 2 plus 3 must not exceed the local budget times
 `max(1, |value|)`. A step that fails is halved; if rounding alone exceeds the
@@ -380,7 +401,13 @@ to `10^300`) lies within its reported errors:
   the binary64 range above 1075 bits. The rounding estimates of the letters
   keep a wide exponent through the constants and coefficients that multiply
   them, so that a unit far below `2^-1074` times a coefficient of `10^300` is
-  still the right error.
+  still the right error. A zero estimate stays zero whatever exponents its
+  factors bring, and an infinite one absorbs every other. An exact zero factor
+  gives zero also next to an infinite estimate or size, which stands for a
+  finite bound beyond the binary64 range: the letter
+  `10^200 x - 10^200 y + (r + s)/10^200` is stored as
+  `10^400 x - 10^400 y + r + s`, and along a segment on which it is constant
+  its rounding estimate is zero.
 - **Positive floors.** A positive error, modulus, constant, product or
   quotient whose binary64 value would fall below the normal range is raised to
   `f64::MIN_POSITIVE = 2.2e-308`, an upper bound of it: an inherited error of
@@ -436,10 +463,14 @@ division multiplies for a divisor above `2^969`, and boundary coefficients
 imported as zero.
 
 A run in double-double arithmetic therefore keeps to one conservative domain:
-every number that it imports, or forms where the estimates rely on it, is zero
-(exactly, as in the source, or because a factor is exactly zero) or has a
-modulus in `[2^-400, 2^400]`. Where a number leaves the domain, the call runs in
-MPFR arithmetic, whose exponent range holds every such number:
+each component of every number that it imports, or forms where the estimates
+rely on it, is zero (exactly, as in the source, or because a factor is exactly
+zero) or has a modulus in `[2^-400, 2^400]`; a series is measured by its largest
+coefficient. The components are tested one by one, not by the modulus of the
+number: the sign of a component can decide a branch, and a component rounded
+from an exact one must not vanish next to a large one (`-1 - i/2^1080`). Where a
+number leaves the domain, the call runs in MPFR arithmetic, whose exponent range
+holds every such number:
 
 - **From the start**, for the numbers of the system and of the request: every
   constant of the connection and every coefficient of a letter part with
@@ -460,14 +491,15 @@ MPFR arithmetic, whose exponent range holds every such number:
   and the smallest and the largest constant of each letter times the latter;
   and the solution's series and the coefficients at the end of every chart.
 
-**Coefficients below their errors.** A coefficient of the solution below the
-domain, imported or formed, keeps the run in double-double arithmetic when its
-own error bound (with the floor of supplied evidence) lies in the domain, and
-so exceeds it. Stored boundaries hold such coefficients: numerical zeros, about
-`10^-200` with errors of `10^-26` in the Higgs+jet grids, and numbers of true
-value zero are formed from them. A nonzero coefficient below the domain with a
-zero error, or one below the domain itself, selects MPFR arithmetic. An error
-that is not zero must lie in the domain too.
+**Coefficients below their errors.** A component of a coefficient of the
+solution below the domain, imported or formed, keeps the run in double-double
+arithmetic when the coefficient's own error bound (with the floor of supplied
+evidence) lies in the domain, and so exceeds it. Stored boundaries hold such
+coefficients: numerical zeros, about `10^-200` with errors of `10^-26` in the
+Higgs+jet grids, and numbers of true value zero are formed from them. A nonzero
+component below the domain with a zero error bound, or one below the domain
+itself, selects MPFR arithmetic. An error that is not zero must lie in the
+domain too.
 
 **Why these bounds.** A product or quotient of two numbers of the domain lies in
 `[2^-800, 2^800]`, `2^169` above `2^-969` and `2^196` below `2^996`, a margin
@@ -483,14 +515,17 @@ in a chart (`2^27` products of at most `2^-1074`), at most `2^-647` of `b >=
 connection as `b`. The numbers that the estimates divide by or are relative to
 lie in the domain themselves.
 
-**What it costs.** A zero error with a coefficient outside the domain (with
-complete errors, or with supplied evidence of more than 120 digits, whose floor
-`10^-digits` would otherwise put the bound in the domain), a coordinate outside
-it when some letter part has registered roots, or a letter, constant or error
-outside `2.6 10^120` or `3.9 10^-121`, costs the transport in MPFR arithmetic. The Higgs+jet transports never leave
-the domain: every number they form lies within `10^+-40`, except for the
-numerical zeros above, and the guard leaves their records identical bit for bit
-([benchmark](gg-hg-transport-benchmark.md#sixth-follow-up-one-double-double-domain)).
+**What it costs.** A coefficient above the domain, a zero error with a
+coefficient below it (with complete errors, or with supplied evidence of more
+than 120 digits, whose floor `10^-digits` would otherwise put the bound in the
+domain), a coordinate outside it when some letter part has registered roots,
+or a constant, root letter coefficient or error with a nonzero component above
+`2.6 10^120` or below `3.9 10^-121`, costs the transport in MPFR arithmetic.
+The Higgs+jet transports never leave the domain: every number they form lies
+within `10^+-40`, except for the numerical zeros above, and the guard leaves
+their records identical bit for bit, also with each component tested
+([benchmark](gg-hg-transport-benchmark.md#sixth-follow-up-one-double-double-domain),
+[seventh follow-up](gg-hg-transport-benchmark.md#seventh-follow-up-exact-root-sheets-and-factor-counts)).
 
 The returned `CachedBoundary` carries the provenance `single numerical pass of
 the canonical kernel (kernel hop N from the origin); error estimated from
@@ -510,11 +545,11 @@ the accuracy cap on to whatever is transported from them.
   contours, complex segments and singular end points are not supported; a
   prescribed identity is refused.
 - Root germs are continued along the segment, and a request for another
-  destination germ than the continuation reaches is refused. With real
-  radicands the germ cannot change on a segment free of branch points; a
-  complex (Gaussian rational) radicand can cross the negative real axis, where
-  the principal root jumps, and the continued germ then differs from the
-  start's.
+  destination germ than the continuation reaches is refused. The sheets at
+  both ends are decided from the exact radicand values. With real radicands the
+  germ cannot change on a segment free of branch points; a complex (Gaussian
+  rational) radicand can cross the negative real axis, where the principal
+  root jumps, and the continued germ then differs from the start's.
 - One source per call. Destinations in different directions do not share a
   chart, because the expansion is in the segment parameter.
 - The error accounts are binary64 numbers (see
@@ -522,14 +557,15 @@ the accuracy cap on to whatever is transported from them.
   with a nonzero error is advertised with at most about 305 digits, whatever
   the working precision.
 - Double-double arithmetic is used only in its
-  [domain](#double-double-domain): a system with a constant or a root letter's
-  coefficient, or a request with a coefficient or error outside
-  `[2^-400, 2^400]` (a zero error counts when the errors are complete or the
-  supplied evidence claims more than 120 digits), or with a coordinate outside
-  it when some letter part has registered roots, is transported in MPFR
-  arithmetic, at MPFR's cost, and so is a transport that forms such a number,
-  unless a coefficient of the solution lies below the domain and its own error
-  bound in it.
+  [domain](#double-double-domain): a system with a component of a constant or
+  of a root letter's coefficient outside `[2^-400, 2^400]` (and not zero), a
+  request with a coefficient above it, a component of a coefficient below it
+  without an error bound in it (a zero error counts when the errors are
+  complete or the supplied evidence claims more than 120 digits), an error
+  outside it, or a coordinate outside it when some letter part has registered
+  roots, is transported in MPFR arithmetic, at MPFR's cost, and so is a
+  transport that forms such a number, unless a component of a coefficient of
+  the solution lies below the domain and the coefficient's error bound in it.
 - No trajectory checkpoints are returned; only the destination.
 
 ## Tests
@@ -700,6 +736,25 @@ reported error:
   complete errors of the request's digits, asserting MPFR from the start
   wherever a double-double request has a number outside (12,672 cases with
   `RUSTFLOW_PRECISION_SWEEP=full`).
+- seventh review follow-up, each failing on the kernel before it: the root
+  letter `2 + r` from `x = 0` to `x = 1` on both sheets with radicands next to
+  or on the negative real axis at the ends, `-1 - x - i/2^1080` (before: `Ok`
+  at 16 + 4 digits with a true error of 0.30 against a reported `2.0e-25`),
+  `-1 + (1 - x - x/2^1080) i`, which crosses the axis `2^-1080` before the end
+  (before: the wrong destination germ), two rational radicands whose exact
+  values at both ends are negative real, and
+  `(-1 + i)(1 + x)/((1 - i)(1 + 2x) - i/2^b)` at `b = 120` and `200`, below
+  the axis by `2^-(b+1)` relative, at 16 + 4 to 80 + 10 digits through
+  `transport_from` and `CanonicalKernel::transport`, against the continued
+  logarithm, with the destination germ; root letters whose terms `x^P - y^P`
+  vanish in the working arithmetic, at `P` from 16 to 64, along the review's
+  segments (both coordinates moving up to `P = 36`, one up to `P = 24`) and
+  along segments on which a factor `u` or a summand `w` moves, in
+  double-double arithmetic and in MPFR at 40 + 10 digits (before: true errors
+  up to 1.9 times the reported ones at `P = 16` in MPFR); and the letter
+  `10^200 x - 10^200 y + (r + s)/10^200`, constant along the segment and stored
+  with terms beyond binary64, whose zero rounding estimate was a NaN account
+  (before: `Error::Numerical`).
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent
@@ -733,6 +788,10 @@ derivative coefficients, logarithmic
 derivatives, letter values and partial products outside the domain, coefficients
 below their errors against their bounds, products zero by truncation, the
 propagation of entry rounding estimates in both bounds, and the letter rounding
-of cancelling derivatives.
+of cancelling derivatives; the principal roots at the ends of the segment from
+exact values next to and on the negative real axis, the domain test of each
+component, wide accounts that are zero after factors with large exponents or
+infinite, tails whose powers of the ratio leave the binary64 range, and the
+letter rounding of spreads above `f64::MAX / 4`.
 
 Measured times are in [the Higgs+jet transport benchmark](gg-hg-transport-benchmark.md).
