@@ -1,5 +1,6 @@
 //! One chart of an integration: Taylor recurrence, step selection and the
 //! local error estimate.
+use super::growth::observed_tail;
 use super::growth::*;
 use super::propagator::*;
 use super::real::*;
