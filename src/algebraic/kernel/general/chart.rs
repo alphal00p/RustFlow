@@ -428,6 +428,7 @@ impl<A: RealArithmetic> Run<'_, A> {
                 context,
             )? {
                 Outcome::Accepted(end, accepted) => {
+                    let expanded = order;
                     let length = (&end - center).to_f64();
                     let ratio = div_up(length, radius);
                     let short = length < 0.999 * by_singular_points.min(remaining);
@@ -435,18 +436,28 @@ impl<A: RealArithmetic> Run<'_, A> {
                     let excess = div_up(accepted.truncation, self.budget);
                     let by_truncation = 0.9 * excess.max(1e-300).powf(-1.0 / (order + 1) as f64);
                     let by_growth = 1.0 / accepted.growth.load.max(0.25);
+                    // Where it keeps the next step from being longer, a higher order
+                    // pays, up to the one at which the cost of a Taylor series per
+                    // length is least. Where the growth of errors does, a lower one may
+                    // suffice.
+                    let efficient = (-self.budget.log10() * std::f64::consts::LN_10) as usize;
+                    let order = if by_truncation < by_growth.min(2.0) {
+                        let higher = order + order.div_ceil(4);
+                        higher.min(efficient).min(highest).max(order)
+                    } else if excess < 1e-6 && by_growth < 2.0 {
+                        (order * 3 / 4).max(8)
+                    } else {
+                        order
+                    };
                     self.last.set(Some(Last {
                         step: length,
-                        order: if excess < 1e-6 {
-                            (order * 3 / 4).max(8)
-                        } else {
-                            order
-                        },
+                        order,
                         factor: by_truncation.min(by_growth).clamp(0.5, 2.0),
                         limited: short,
                     }));
                     // A cancellation that one chart needed digits for is there
                     // in the next one too.
+                    let order = expanded;
                     let reserve = self.reserve.get();
                     if order > first_order && unit == step && ratio > FAR_RATIO {
                         let missing = (order - first_order) as f64 * -ratio.log10();
@@ -756,13 +767,15 @@ impl<A: RealArithmetic> Run<'_, A> {
                 });
             }
             if !(growth.load <= 1.0) || growth.order {
-                // A shorter step bounds the errors closer to their growth.
+                // A shorter step bounds the errors closer to their growth. The load falls
+                // like the step, or faster where coefficients of high degrees make it.
                 let load = if growth.load.is_finite() {
                     growth.load
                 } else {
                     f64::from(1 << EXPANSION_HALVINGS)
                 };
-                more = (load.log2().ceil().clamp(1.0, 60.0)) as u32;
+                let halvings = (0.5 * load.log2()).ceil();
+                more = halvings.clamp(1.0, f64::from(EXPANSION_HALVINGS)) as u32;
                 continue;
             }
             if !growth.is_finite() {
