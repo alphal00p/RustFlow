@@ -17,6 +17,47 @@ struct PreparedRow {
     cleared: Vec<(usize, Atom)>,
 }
 
+/// The roots of one pole factor at the precision of `p`. The root finder may not
+/// resolve them at that precision: close roots, or roots of very different sizes, as
+/// of physical surfaces at the scale of a light mass. The coefficients of a factor
+/// without parameters are exact numbers: they are evaluated again and solved with
+/// more bits, and the roots are rounded. A factor that depends on a parameter in
+/// `values` is only known to the precision of that value, at which its roots cannot
+/// be resolved: the failure stands.
+fn factor_roots(
+    p: Precision,
+    factor: &Atom,
+    coefficients: &[C],
+    variable: Symbol,
+    values: &ahash::HashMap<Atom, C>,
+    context: &RunContext,
+) -> Result<Vec<C>> {
+    let first = match polynomial_roots(p, coefficients, variable) {
+        Err(error @ Error::Numerical(_)) => error,
+        other => return other,
+    };
+    let exact = factor
+        .get_all_symbols(true)
+        .into_iter()
+        .all(|symbol| symbol == variable || symbol == crate::family::imaginary_parameter());
+    if !exact {
+        return Err(first);
+    }
+    for scale in [2, 4, 8] {
+        context.cancellation.check()?;
+        let q = Precision {
+            bits: p.bits.saturating_mul(scale),
+        };
+        let coefficients = polynomial_coefficients(factor, variable, q, values)?;
+        match polynomial_roots(q, &coefficients, variable) {
+            Ok(roots) => return Ok(roots.iter().map(|root| p.round(root)).collect()),
+            Err(Error::Numerical(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(first)
+}
+
 /// Exact source snapshot and denominator clearing shared by precision profiles.
 /// Numeric parameter values are supplied to each compilation, never retained here.
 #[derive(Clone, Debug)]
@@ -175,7 +216,7 @@ impl PreparedRows {
                         continue;
                     }
                     pole_polynomials.push(factor.clone());
-                    let roots = polynomial_roots(p, &coefficients, variable)?;
+                    let roots = factor_roots(p, factor, &coefficients, variable, values, context)?;
                     context.cancellation.check()?;
                     for root in roots {
                         retain_distinct_pole(p, &mut poles, root);
@@ -303,6 +344,84 @@ impl PreparedRows {
 #[cfg(test)]
 mod polynomial_rows_tests {
     use super::*;
+
+    /// Two roots within `2^-100` of each other: unresolved at 80 bits.
+    #[test]
+    fn close_pole_roots_are_resolved_with_more_bits() -> Result<()> {
+        let context = RunContext::default();
+        let factor = parse!("(3*x-1)^2*2^200-5");
+        let rows = PreparedRows::new(symbol!("x"), &[vec![Atom::one() / &factor]], &context)?;
+        let p = Precision { bits: 80 };
+        let coefficients =
+            polynomial_coefficients(&factor.expand(), symbol!("x"), p, &Default::default())?;
+        assert!(matches!(
+            polynomial_roots(p, &coefficients, symbol!("x")),
+            Err(Error::Numerical(_))
+        ));
+        let compiled = rows.compile(p, &Default::default(), &context)?;
+        // Both roots round to the same number at 80 bits.
+        assert_eq!(compiled.poles.len(), 1);
+        assert!(p.close(&compiled.poles[0], &p.rational(&Rational::from((1, 3))), 20));
+        let q = Precision { bits: 400 };
+        let compiled = rows.compile(q, &Default::default(), &context)?;
+        assert_eq!(compiled.poles.len(), 2);
+        Ok(())
+    }
+
+    /// A factor with a parameter is known to the precision of the parameter's value
+    /// only: its close roots are not resolved, whatever the number of bits.
+    #[test]
+    fn close_pole_roots_of_rounded_parameters_stay_unresolved() -> Result<()> {
+        let context = RunContext::default();
+        let x = symbol!("x");
+        let p = Precision { bits: 80 };
+        let values = ahash::HashMap::from_iter([(parse!("a"), p.rational(&(1, 3).into()))]);
+        let failure = |text: &str| {
+            let rows = PreparedRows::new(x, &[vec![parse!(text)]], &context).unwrap();
+            match rows.compile(p, &values, &context) {
+                Err(Error::Numerical(message)) => Some(message),
+                Err(error) => panic!("{text}: {error}"),
+                Ok(_) => None,
+            }
+        };
+        // a = 1/3 rounded to 80 bits, and roots within 2^-98 of it.
+        let factor = parse!("(x-a)^2*2^200-5").expand();
+        let coefficients = polynomial_coefficients(&factor, x, p, &values)?;
+        let Err(Error::Numerical(expected)) = polynomial_roots(p, &coefficients, x) else {
+            panic!("resolved");
+        };
+        assert_eq!(failure("1/((x-a)^2*2^200-5)"), Some(expected));
+        // A factor without the parameter is exact, next to others that have it.
+        assert_eq!(failure("a/((3*x-1)^2*2^200-5)/(x-a)"), None);
+        Ok(())
+    }
+
+    /// The first attempt decides where it succeeds: the same roots to the last bit.
+    #[test]
+    fn pole_roots_that_need_no_more_bits_are_unchanged() -> Result<()> {
+        let context = RunContext::default();
+        let x = symbol!("x");
+        for bits in [80, 133, 200] {
+            let p = Precision { bits };
+            let values = ahash::HashMap::from_iter([(parse!("a"), p.rational(&(22, 7).into()))]);
+            for text in [
+                "3*x-1",
+                "x^2+1",
+                "x^5-x-1",
+                "x^3-1000*x+3",
+                "(x-1)*(x-2)*(x-3)*(x-4)+1/7",
+                "x^2-a",
+                "x^4+a*x^3-a^2*x+5",
+            ] {
+                let factor = parse!(text).expand();
+                let coefficients = polynomial_coefficients(&factor, x, p, &values)?;
+                let expected = polynomial_roots(p, &coefficients, x)?;
+                let found = factor_roots(p, &factor, &coefficients, x, &values, &context)?;
+                assert_eq!(found, expected, "{text} at {bits} bits");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn rows_only_specialization_matches_full_compiler() -> Result<()> {
