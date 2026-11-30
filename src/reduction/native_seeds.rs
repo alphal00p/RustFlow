@@ -183,6 +183,7 @@ impl ReductionBackend for SeededRustRedBackend {
             None,
             Some(&self.bank),
             None,
+            self.backend.terminal_limit(),
         )
     }
     fn reduce_at_epsilon(
@@ -200,6 +201,7 @@ impl ReductionBackend for SeededRustRedBackend {
             None,
             Some(&self.bank),
             None,
+            self.backend.terminal_limit(),
         )
     }
     // ReductionBackend's explicit Unsupported defaults retain the cut measure.

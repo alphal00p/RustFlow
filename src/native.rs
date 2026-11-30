@@ -3,6 +3,7 @@
 //! search and exact replay remain entirely in RustRed.
 mod coefficient;
 mod parametric;
+mod substitution;
 mod symmetry;
 
 use crate::family::{ConvertedFamily, substitute};
@@ -17,6 +18,8 @@ use rustred::solver::{
     CoordinateCase, NumericalExactBackend, SearchOptions, SectorConfig, SectorSolver, SourceSystem,
 };
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use substitution::ExactSubstitution;
+use substitution::{AdaptivePlan, Direction, ForwardReason};
 use symbolica::prelude::*;
 
 pub(crate) fn reduce(
@@ -29,6 +32,7 @@ pub(crate) fn reduce(
     cuts: Option<&crate::cuts::CutFamily>,
     seed: Option<&crate::reduction::ResolvedIdentityBank>,
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
+    substitution: ExactSubstitution,
 ) -> Result<Reduction> {
     let cut_options;
     let options = if cuts.is_some() {
@@ -44,7 +48,7 @@ pub(crate) fn reduce(
     };
     rustred::dispatch_arity!(
         family.family.denominator_count(),
-        solve(family, original, dimension, targets, options, context, cuts, seed, provider),
+        solve(family, original, dimension, targets, options, context, cuts, seed, provider, substitution),
         n => Err(Error::Unsupported(format!(
             "native runtime was compiled for {:?} scalar-product slots; received {n}",
             rustred::compiled_runtime_arities()
@@ -333,6 +337,7 @@ fn solve<const N: usize>(
     cuts: Option<&crate::cuts::CutFamily>,
     seed: Option<&crate::reduction::ResolvedIdentityBank>,
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
+    substitution: ExactSubstitution,
 ) -> Result<Reduction> {
     let mut pending = targets
         .iter()
@@ -1083,8 +1088,7 @@ fn solve<const N: usize>(
                     save_stage(options, &stage_key, &mut result, &visited, &pending)?;
                     last_saved = std::time::Instant::now();
                 }
-                let mut expander = Expander::new(&result, context)?
-                    .with_max_backward_frontier(options.max_backward_frontier);
+                let mut expander = Expander::new(&result, context)?.with_substitution(substitution);
                 frontier = BTreeSet::new();
                 let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
                 let filtered = if let Some(previous) = &frontier_cache.targets {
@@ -1183,7 +1187,7 @@ fn solve<const N: usize>(
             context,
         )?;
         Expander::new(&result, context)?
-            .with_max_backward_frontier(options.max_backward_frontier)
+            .with_substitution(substitution)
             .expand_many(&roots, 0)?
     };
     for (integral, terms) in expansions {
@@ -1387,7 +1391,7 @@ struct Expander<'a> {
     variables: Arc<Vec<PolyVariable>>,
     field: CoefficientField,
     coefficients: ahash::HashMap<Atom, Arc<Coefficient>>,
-    max_backward_frontier: usize,
+    substitution: ExactSubstitution,
 }
 impl<'a> Expander<'a> {
     fn new(reduction: &'a Reduction, context: &'a RunContext) -> Result<Self> {
@@ -1410,12 +1414,44 @@ impl<'a> Expander<'a> {
             field: CoefficientField::new(variables.clone()),
             variables,
             coefficients: Default::default(),
-            max_backward_frontier: 128,
+            substitution: ExactSubstitution::TerminalLimit(
+                crate::reduction::DEFAULT_BACKWARD_FRONTIER,
+            ),
         })
     }
-    fn with_max_backward_frontier(mut self, maximum: usize) -> Self {
-        self.max_backward_frontier = maximum;
+    fn with_substitution(mut self, substitution: ExactSubstitution) -> Self {
+        self.substitution = substitution;
         self
+    }
+    #[cfg(test)]
+    fn with_max_backward_frontier(self, maximum: usize) -> Self {
+        self.with_substitution(ExactSubstitution::TerminalLimit(maximum))
+    }
+    fn substitution_direction(
+        &self,
+        roots: &[Integral],
+        order: &[Integral],
+        retained: &BTreeSet<Integral>,
+        terminals: usize,
+        weighted: Option<&BTreeMap<Integral, Terms>>,
+    ) -> Result<Direction> {
+        match self.substitution {
+            ExactSubstitution::TerminalLimit(maximum) => Ok(if terminals <= maximum {
+                Direction::Backward
+            } else {
+                Direction::Forward(ForwardReason::TerminalLimit)
+            }),
+            ExactSubstitution::Adaptive => AdaptivePlan {
+                rules: &self.reduction.rules,
+                roots,
+                order,
+                retained,
+                terminals,
+                weighted,
+                cancellation: &self.context.cancellation,
+            }
+            .direction(),
+        }
     }
     fn coefficient(&mut self, a: &Atom) -> Result<Arc<Coefficient>> {
         if let Some(c) = self.coefficients.get(a) {
@@ -1452,15 +1488,18 @@ impl<'a> Expander<'a> {
             .iter()
             .filter(|node| !self.reduction.rules.contains_key(*node))
             .count();
+        let backward = self
+            .substitution_direction(integrals, &order, &retained, terminals, None)?
+            .is_backward();
         self.context.emit(Progress::SubstitutionPlan {
             roots: integrals.len(),
             retained_nodes: retained.len(),
             terminals,
             minimum_lines,
-            backward: terminals <= self.max_backward_frontier,
+            backward,
             weighted: false,
         })?;
-        if terminals <= self.max_backward_frontier {
+        if backward {
             return self.expand_backward(integrals, &order, &retained);
         }
         integrals
@@ -1550,15 +1589,18 @@ impl<'a> Expander<'a> {
             .iter()
             .filter(|node| !self.reduction.rules.contains_key(*node))
             .count();
+        let backward = self
+            .substitution_direction(&roots, &order, &retained, terminals, Some(inputs))?
+            .is_backward();
         self.context.emit(Progress::SubstitutionPlan {
             roots: roots.len(),
             retained_nodes: retained.len(),
             terminals,
             minimum_lines,
-            backward: terminals <= self.max_backward_frontier,
+            backward,
             weighted: true,
         })?;
-        if terminals > self.max_backward_frontier {
+        if !backward {
             return inputs
                 .iter()
                 .map(|(target, seeds)| {
@@ -2332,6 +2374,15 @@ mod tests {
         let context = RunContext::default();
         let mut expander = Expander::new(&reduction, &context).unwrap();
         let forward = expander.expand(&root).unwrap();
+        let adaptive = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        assert!(
+            adaptive
+                .substitution_direction(std::slice::from_ref(&root), &order, &retained, 129, None)
+                .unwrap()
+                .is_backward()
+        );
         let backward = expander
             .expand_backward(std::slice::from_ref(&root), &order, &retained)
             .unwrap()
@@ -2348,6 +2399,146 @@ mod tests {
                     .is_zero()
             );
         }
+    }
+
+    #[test]
+    fn adaptive_substitution_limits_simultaneously_live_wide_rows() {
+        let i = |n| Integral(vec![n]);
+        let root = i(1000);
+        let hub = i(999);
+        let mut reduction = Reduction::default();
+        reduction.rules.insert(
+            hub.clone(),
+            (1..=512).map(|n| (i(n), Atom::num(1))).collect(),
+        );
+        reduction.rules.insert(
+            root.clone(),
+            (600..740).map(|n| (i(n), Atom::num(1))).collect(),
+        );
+        for n in 600..740 {
+            reduction
+                .rules
+                .insert(i(n), BTreeMap::from([(hub.clone(), Atom::num(1))]));
+        }
+        let cheaper_forward = i(1001);
+        reduction.rules.insert(
+            cheaper_forward.clone(),
+            (600..616).map(|n| (i(n), Atom::num(1))).collect(),
+        );
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = reported.clone();
+        let context = RunContext {
+            progress: Some(Arc::new(move |event| {
+                if let Progress::SubstitutionPlan { backward, .. } = event {
+                    observed.lock().unwrap().push(backward);
+                }
+            })),
+            ..Default::default()
+        };
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let adaptive = expander.expand(&root).unwrap();
+        // This smaller plan fits the live entry budget. Forward still avoids
+        // expanding a broad intermediate row separately for each branch.
+        let small_roots = std::slice::from_ref(&cheaper_forward);
+        let (order, retained) = expander.plan(small_roots, 0).unwrap();
+        assert!(matches!(
+            expander
+                .substitution_direction(small_roots, &order, &retained, 512, None)
+                .unwrap(),
+            Direction::Forward(ForwardReason::RelativeProducts(_))
+        ));
+        let smaller = expander.expand(&cheaper_forward).unwrap();
+        let explicit = expander
+            .with_max_backward_frontier(usize::MAX)
+            .expand(&root)
+            .unwrap();
+        assert_eq!(*reported.lock().unwrap(), [false, false, true]);
+        assert_eq!(adaptive, explicit);
+        assert_eq!(adaptive.len(), 512);
+        assert_eq!(smaller.len(), 512);
+        assert!(
+            smaller
+                .values()
+                .all(|c| coefficient_atom(c) == Atom::num(16))
+        );
+        assert!(
+            adaptive
+                .values()
+                .all(|c| coefficient_atom(c) == Atom::num(140))
+        );
+    }
+
+    #[test]
+    fn adaptive_weighted_substitution_counts_seed_and_final_output_lifetimes() {
+        let i = |n| Integral(vec![n]);
+        let shared = i(300);
+        let dependent = i(301);
+        let reduction = Reduction {
+            rules: BTreeMap::from([
+                (
+                    shared.clone(),
+                    (1..=257).map(|n| (i(n), Atom::num(1))).collect(),
+                ),
+                (
+                    dependent.clone(),
+                    BTreeMap::from([(shared.clone(), Atom::num(2))]),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = reported.clone();
+        let context = RunContext {
+            progress: Some(Arc::new(move |event| {
+                if let Progress::SubstitutionPlan {
+                    backward,
+                    weighted: true,
+                    ..
+                } = event
+                {
+                    observed.lock().unwrap().push(backward);
+                }
+            })),
+            ..Default::default()
+        };
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let roots = [shared, dependent];
+        let make_input = |n: i16| {
+            let root = roots[(n % 2) as usize].clone();
+            (i(n), BTreeMap::from([(root, expander.field.one())]))
+        };
+        let few = (400..402).map(make_input).collect();
+        let many = (400..656).map(make_input).collect();
+        let few_result = expander.expand_weighted(&few, 1).unwrap();
+        let many_result = expander.expand_weighted(&many, 1).unwrap();
+        assert_eq!(*reported.lock().unwrap(), [true, false]);
+        for n in 400..402 {
+            assert_eq!(few_result[&i(n)].len(), 257);
+            assert!(
+                few_result[&i(n)]
+                    .values()
+                    .all(|c| coefficient_atom(c) == Atom::num(1 + n % 2))
+            );
+        }
+        for n in 400..656 {
+            assert_eq!(many_result[&i(n)], few_result[&i(400 + n % 2)]);
+        }
+        let (order, retained) = expander.plan(&roots, 1).unwrap();
+        assert!(matches!(
+            expander
+                .substitution_direction(&roots, &order, &retained, 257, Some(&many))
+                .unwrap(),
+            Direction::Forward(ForwardReason::LiveEntries(_))
+        ));
+        context.cancellation.cancel();
+        assert!(matches!(
+            expander.substitution_direction(&roots, &order, &retained, 257, Some(&few)),
+            Err(Error::Cancelled)
+        ));
     }
 
     #[test]

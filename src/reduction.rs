@@ -91,6 +91,8 @@ pub trait ReductionBackend: Send + Sync {
     ) -> Result<Reduction>;
 }
 
+pub(crate) const DEFAULT_BACKWARD_FRONTIER: usize = 128;
+
 #[derive(Clone, Debug)]
 pub struct RustRedBackend {
     pub max_depth: u32,
@@ -103,7 +105,8 @@ pub struct RustRedBackend {
     /// Use backward substitution when at most this many terminal integrals
     /// remain. Larger values can expose cancellations earlier but retain more
     /// intermediate coefficient maps. Zero selects forward substitution for
-    /// every nonempty terminal set. The default is 128.
+    /// every nonempty terminal set. The default is 128. Use
+    /// [Self::with_adaptive_substitution] for the graph CLI policy.
     pub max_backward_frontier: usize,
     /// Maximum number of concrete targets sharing one native exact replay.
     /// Smaller batches trade shared searches for smaller elimination systems.
@@ -138,7 +141,7 @@ impl Default for RustRedBackend {
             max_targets: 4096,
             include_lorentz: false,
             max_exact_frontier: 512,
-            max_backward_frontier: 128,
+            max_backward_frontier: DEFAULT_BACKWARD_FRONTIER,
             max_sector_batch: usize::MAX,
             native_workers: 1,
             factorized: true,
@@ -198,7 +201,7 @@ impl ReductionBackend for RustRedBackend {
         if self.symmetry_rules {
             identity.push_str(":symmetry-v1");
         }
-        if self.max_backward_frontier != 128 {
+        if self.max_backward_frontier != DEFAULT_BACKWARD_FRONTIER {
             identity.push_str(&format!(
                 ":backward-frontier-v1={}",
                 self.max_backward_frontier
@@ -224,7 +227,102 @@ impl ReductionBackend for RustRedBackend {
         self.reduce_native(family, targets, None, context)
     }
 }
+#[derive(Clone, Debug)]
+struct AdaptiveRustRedBackend(RustRedBackend);
+
+impl AdaptiveRustRedBackend {
+    fn policy(&self) -> crate::native::ExactSubstitution {
+        use crate::native::ExactSubstitution;
+        if self.0.max_backward_frontier == DEFAULT_BACKWARD_FRONTIER {
+            ExactSubstitution::Adaptive
+        } else {
+            self.0.terminal_limit()
+        }
+    }
+}
+
+impl ReductionBackend for AdaptiveRustRedBackend {
+    fn identity(&self) -> String {
+        let mut identity = self.0.identity();
+        if self.0.factorized && self.policy() == crate::native::ExactSubstitution::Adaptive {
+            identity.push_str(":backward-live-v1");
+        }
+        identity
+    }
+
+    fn reduce(
+        &self,
+        family: &IntegralFamily,
+        targets: &[Integral],
+        context: &RunContext,
+    ) -> Result<Reduction> {
+        self.0
+            .reduce_native_with_policy(family, targets, None, context, None, self.policy())
+    }
+
+    fn reduce_at_epsilon(
+        &self,
+        family: &IntegralFamily,
+        targets: &[Integral],
+        epsilon: &Rational,
+        context: &RunContext,
+    ) -> Result<Reduction> {
+        self.0.reduce_native_with_policy(
+            family,
+            targets,
+            Some(epsilon),
+            context,
+            None,
+            self.policy(),
+        )
+    }
+
+    fn reduce_cut(
+        &self,
+        family: &crate::cuts::CutFamily,
+        targets: &[Integral],
+        context: &RunContext,
+    ) -> Result<Reduction> {
+        self.0.reduce_native_with_policy(
+            family.family(),
+            targets,
+            None,
+            context,
+            Some(family),
+            self.policy(),
+        )
+    }
+
+    fn reduce_cut_at_epsilon(
+        &self,
+        family: &crate::cuts::CutFamily,
+        targets: &[Integral],
+        epsilon: &Rational,
+        context: &RunContext,
+    ) -> Result<Reduction> {
+        self.0.reduce_native_with_policy(
+            family.family(),
+            targets,
+            Some(epsilon),
+            context,
+            Some(family),
+            self.policy(),
+        )
+    }
+}
+
 impl RustRedBackend {
+    /// Select the graph CLI's bounded topology-based rule for exact substitution.
+    /// A nondefault [Self::max_backward_frontier] continues to set the terminal
+    /// limit explicitly. Use this backend directly for the inclusive 128 limit.
+    pub fn with_adaptive_substitution(self) -> impl ReductionBackend + Clone + std::fmt::Debug {
+        AdaptiveRustRedBackend(self)
+    }
+
+    fn terminal_limit(&self) -> crate::native::ExactSubstitution {
+        crate::native::ExactSubstitution::TerminalLimit(self.max_backward_frontier)
+    }
+
     fn reduce_native(
         &self,
         family: &IntegralFamily,
@@ -242,7 +340,34 @@ impl RustRedBackend {
         context: &RunContext,
         cuts: Option<&crate::cuts::CutFamily>,
     ) -> Result<Reduction> {
-        self.reduce_native_with_seed(family, targets, epsilon, context, cuts, None, None)
+        self.reduce_native_with_policy(
+            family,
+            targets,
+            epsilon,
+            context,
+            cuts,
+            self.terminal_limit(),
+        )
+    }
+    fn reduce_native_with_policy(
+        &self,
+        family: &IntegralFamily,
+        targets: &[Integral],
+        epsilon: Option<&Rational>,
+        context: &RunContext,
+        cuts: Option<&crate::cuts::CutFamily>,
+        substitution: crate::native::ExactSubstitution,
+    ) -> Result<Reduction> {
+        self.reduce_native_with_seed(
+            family,
+            targets,
+            epsilon,
+            context,
+            cuts,
+            None,
+            None,
+            substitution,
+        )
     }
     fn reduce_native_with_seed(
         &self,
@@ -253,6 +378,7 @@ impl RustRedBackend {
         cuts: Option<&crate::cuts::CutFamily>,
         seed: Option<&NativeIdentityBank>,
         provider: Option<&dyn NativeIdentityProvider>,
+        substitution: crate::native::ExactSubstitution,
     ) -> Result<Reduction> {
         if (seed.is_some() || provider.is_some()) && (cuts.is_some() || !self.factorized) {
             return Err(Error::Unsupported(
@@ -317,6 +443,7 @@ impl RustRedBackend {
                 cuts,
                 resolved_seed.as_ref(),
                 provider,
+                substitution,
             );
         }
         let cut_constraint = if let Some(cuts) = cuts {

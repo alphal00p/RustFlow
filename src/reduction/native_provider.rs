@@ -89,6 +89,7 @@ impl ReductionBackend for ProvidedRustRedBackend {
             None,
             self.seed.as_deref(),
             Some(self.provider.as_ref()),
+            self.backend.terminal_limit(),
         )
     }
     fn reduce_at_epsilon(

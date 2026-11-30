@@ -292,7 +292,7 @@ fn graph(request: GraphRequest, directory: &Path) -> CliResult<Value> {
             .map(|(edge, power)| (EdgeId(*edge), *power))
             .collect(),
     )?;
-    let backend = RustRedBackend::default();
+    let backend = RustRedBackend::default().with_adaptive_substitution();
     let (result, operation, conditions) = if let Some(cut) = request.cut {
         let channel = cuts::FutureTimelikeChannel {
             external: cut
@@ -355,7 +355,7 @@ fn graph(request: GraphRequest, directory: &Path) -> CliResult<Value> {
             &KinematicPoint::default(),
             request.last_epsilon_power,
             &options,
-            &RustRedBackend::default(),
+            &backend,
             &context,
         )?;
         (result, "graph", None)
