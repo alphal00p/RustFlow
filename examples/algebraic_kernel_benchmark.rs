@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release --example algebraic_kernel_benchmark -- \
-//!     fixtures/qcd-hj/elliptic-sector.json --profiles 16:4,30:10 \
+//!     fixtures/qcd-hj/elliptic-sector.json --profiles 16:4,30:10:120 \
 //!     --general 20:15:70 top-999-6 top-1002-6 bottom-999-6 bottom-1002-6
 //! ```
 //!
@@ -11,7 +11,8 @@
 //! file or JSON files with a `point` and, for a source, `values`. Options:
 //!
 //! - `--profiles D:G[:ORDER],...`: digits, guard digits and largest series order of
-//!   the kernel transports (default `16:4`);
+//!   the kernel transports (default `16:4`; the order is 80 unless given, too low for
+//!   30 + 10 digits, see `docs/algebraic-kernel.md`);
 //! - `--general D:G:ORDER`: also transport every pair once with the general route,
 //!   from the exact preparation of the segment by `prepare_connection`;
 //! - `--workers N`: threads of the preparation (default 1; more need a Symbolica

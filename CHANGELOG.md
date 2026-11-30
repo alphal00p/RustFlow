@@ -51,8 +51,9 @@
   included, along real segments and paths of several segments (`transport_path`). Every entry is brought to an exact normal
   form once per system; a segment costs integer restrictions, exact decisions about singular points and exact Taylor shifts.
   Double-double arithmetic, fixed-size multiprecision numbers (188 to 508 bits) with a fixed-point recurrence, MPFR beyond.
-  Error estimates per coefficient: truncation over the whole step, rounding of the entries and of the recurrence, and propagation
-  by signed propagators of the strongly connected blocks of `A_0` and of the whole connection, whose own errors are included.
+  Error estimates per coefficient: truncation over the whole step, with the remainders of the entries' series bounded through
+  every product, quotient and square root; rounding of the entries and of the recurrence; and propagation by signed propagators
+  of the strongly connected blocks of `A_0` and of the whole connection, whose own errors are included.
   The canonical kernel and the checked `evaluate_to` are unchanged. See `docs/algebraic-kernel.md` and
   `examples/algebraic_kernel_benchmark.rs`. Its test data in `fixtures/qcd-hj` are licensed under 0BSD, see
   `fixtures/qcd-hj/LICENSE.md`.

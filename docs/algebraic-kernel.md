@@ -165,7 +165,8 @@ factors; every factor is normalized to one at the center, its zeros lie at
 least four units away in the chart variable, and all series are real, with the
 phase apart. Roots of real radicands cannot change their sheet on a segment
 free of branch points; roots of complex radicands are followed by their
-series, and the germ at the destination is reported.
+series, whose remainders must be small against the root, and the germ at the
+destination is reported.
 
 Everything else is numerical. The solution's Taylor coefficients satisfy
 `(k + 1) Y_(e, k+1) = sum_(o <= e) sum_l A_(o, l) Y_(e - o, k - l)`, including
@@ -186,8 +187,10 @@ Multiprecision numbers have a fixed size of 3 to 8 limbs of 64 bits, kept in
 place; beyond 508 bits, and for boundary numbers with binary exponents above
 `10^5`, they are MPFR numbers. The recurrence at a fixed size uses fixed-point
 integers relative to the largest coefficient of every series, so that its sums
-of products need no alignment and no rounding per term. Its absolute accuracy is
-what the error estimate assumes of the recurrence.
+of products need no alignment and no rounding per term. The error estimate accounts for
+their absolute errors too: they matter where a step is so much shorter than the unit of
+its series that the terms that remain are far smaller than the largest coefficients, and
+the chart is then expanded again in a shorter unit.
 
 If rounding alone exceeds the local budget of a chart in double-double
 arithmetic and a budget one digit above its rounding estimate leaves at least
@@ -215,17 +218,24 @@ starts low. Where the truncation misses the budget, the decay of the last terms,
 like that of an exponential, whose ratio falls like the inverse of the order, tells
 the fewest halvings of the step that some order can serve, and that order; the chart
 is expanded again in that unit. The truncation of an accepted step, and the growth of
-errors in it, give the length of the next one, at most twice the last. Values and
-error accounts that leave the binary64 range over a step that is long for a block of
-`A_0` shorten it too.
+errors in it, give the length of the next one, at most twice the last. Where the
+truncation alone keeps it from being longer, the order rises, up to `ln(10)` times the
+digits of the budget, at which a Taylor series costs least per length. Values and error
+accounts that leave the binary64 range over a step that is long for a block of `A_0`
+shorten it too.
 
 The error bounds ask for shorter steps as well:
 
+- a series that may leave out more of its entry than it holds does not represent the
+  entry, as next to a pole whose order is far beyond the Taylor order. The order is
+  doubled where terms of the numerators are missing, and the step is halved otherwise.
+  Where the remainders of the series have no bound in the unit of a chart, the chart
+  is expanded again, in half of that unit;
 - the growth of errors within a step is bounded through moduli of Taylor
   coefficients, and errors that arise in a step as if they arose at its worst point.
   Both lose cancellations, by a factor that grows exponentially with the step. A
   bound may exceed the growth itself by `10^3`, and by `10^6` where it uses moduli
-  alone; otherwise the step is shortened in proportion to the logarithms;
+  alone; otherwise the step is shortened, by up to eight halvings at a time;
 - a block of `A_0` whose entries cancel beyond the terms that the chart's order keeps
   raises the order, and beyond their digits it raises the precision;
 - where the terms of a Taylor polynomial add up to more than `10^3` times its
@@ -237,40 +247,58 @@ every trial step.
 
 ## Error estimate
 
-The reported errors are estimates. What is called a bound below is one for the
-computed series; what the series leave out is estimated from their terms.
+The reported errors are bounds in exact arithmetic of what the series leave out, and
+accounts of rounding, both evaluated in binary64 arithmetic. Nothing is extrapolated
+from the terms of a series.
 
 The local error of a chart has three parts, per coefficient.
 
 1. **Truncation.** The defect of the Taylor polynomials `y_c` is
    `y_c' - A y_c`. It consists of the products `A_l y_k` with
-   `l + k >= order` that the recurrence leaves out, and of the tails of the
-   connection's series times the solution. The first part is computed, degree by
+   `l + k >= order` that the recurrence leaves out, and of what the connection's
+   series leave out, times the solution. The first part is computed, degree by
    degree with the signs of the couplings, and summed over the degrees by
-   moduli: a bound over the whole step. The second part is estimated twice, and
-   the larger estimate counts: from the terms of the entries' series, by moduli,
-   and at the end of the step, where the complete defect is evaluated against the
-   connection recomputed from its exact numerators (there the second part is at
-   most that defect plus the first part). Numerator terms beyond the Taylor order
-   are bounded separately and never lost. The tail of the solution's own series
-   is taken where it is larger.
-
-   The tail of a series is estimated by a geometric series above all of its terms
-   for the ratio of the step to `R`, or for the observed decay of its last six
-   terms where that is slower.
-
-   A defect that is evaluated at the end and the middle of a step does not suffice.
-   Entries of a general connection can vanish at both, and to a high order at the
-   center, such as `1000 x^20 (x - 1)(2x - 1)` on `[0, 1]`: two points see nothing,
-   the first part above does. And they can vanish at the end of a step while their
-   coefficients vanish just below the Taylor order and not above it, such as
-   `x^2 (1 - x)/(1 - (2x/9)^8)`: there only the terms of their series tell.
+   moduli; what binary64 rounds in it is added. The second part is bounded through
+   the operations that form the series (below). Both bounds hold over the whole step.
+   At its end the complete defect is evaluated too, against the connection recomputed
+   from its exact numerators: where that contradicts the second bound, it counts.
 2. **Rounding** of the recurrence and the evaluation: the rounding unit times the
-   sums of the moduli of all products and terms.
+   sums of the moduli of all products and terms, and in fixed point the absolute errors
+   of all coefficients and products on the scale of the largest ones.
 3. **Entries.** The rounding of every entry's series, tracked through its
    products and divisions with the norms of the factors' inverses, times the
    solution's moduli. Entries whose terms cancel, such as `1/(r + w)` for two
    nearby roots, err by the rounding of their terms.
+
+**Remainders of the series.** Let the norm of a function be the sum of the moduli of
+its Taylor coefficients in the chart variable `m`. It bounds the function for
+`|m| <= 1`, and the norm of a product is at most the product of the norms. Every series
+of `N` coefficients is kept with a bound of the norm of what it leaves out, which is at
+most `|m|^N` times that. Each operation has a remainder that is known:
+
+- a polynomial leaves out its terms from the degree `N` on;
+- the product of two polynomials leaves out products of their coefficients, which are
+  added degree by degree with their signs; what the factors leave out counts with the
+  norm of the other factor;
+- the quotient `q` of `p` by a factor `F` with `F(0) = 1` satisfies `F q = p + m^N e`,
+  where `e` consists of products of the coefficients of `F` with the last ones of `q`.
+  It differs from `p / F` by `m^N e / F`, at most the product of two norms. The norm of
+  `1 / F` is at most `norm(c) / (1 - norm(d))` for its first coefficients `c`, which
+  satisfy `F c = 1 + m^k d`;
+- the square root `s` of `F` satisfies `s^2 = F + m^N e`. The difference `t` to the
+  exact root solves `t (2 s + t) = -m^N e`, and its norm is at most the smaller zero of
+  `x = norm(1 / s) (norm(e) + x^2) / 2`, because it grows continuously with the radius
+  of the disk. The same holds for a complex radicand.
+
+For the powers `1 / (R - x)^p` these bounds are the remainders themselves, for any order
+`p`. No test of the defect at points of a step and no extrapolation of the last
+coefficients can replace them. Entries of a general connection can vanish at the points
+and to a high order at the center, such as `1000 x^20 (x - 1)(2x - 1)` on `[0, 1]`. They
+can vanish at the end of a step while their coefficients vanish just below the Taylor
+order and not above it, such as `x^2 (1 - x)/(1 - (2x/9)^8)`. And the coefficients of
+`(x - 1)/(4 - x)^500` grow up to the order 166, while it vanishes at `x = 1`: from the
+first 43 of them and from the defect at the end of the step from 0 to 1, the error of
+its integral looks `10^19` times smaller than it is.
 
 An error obeys `e' = A e + defect`. Local errors and the errors of the boundary
 are carried to the destination by the connection's own propagators, in two
@@ -293,7 +321,8 @@ kernel. Inside a block the error grows:
 
 The computed polynomials `U_c(m)` and `V_c(s)` of a propagator and of its inverse
 are not trusted: with the defect `d = U_c' - A U_c`, bounded by the sums of the
-moduli of the products left out, the rounding and the uncertainty of the
+moduli of the products left out (of all coefficients of the chart's `A`, also those
+beyond the Taylor order of `U_c`), the rounding and the uncertainty of the
 entries, and with `r(s) = U_c(s) V_c(s) - 1`, the exact propagator satisfies
 `U(m, s) (1 + r(s)) = U_c(m) V_c(s) - int_s^m U(m, t) d(t) V_c(s) dt`, so
 `|U| <= P (1 - G)^-1` entry by entry, with the sums of moduli `P` of the computed
@@ -325,8 +354,9 @@ two-loop top corner (129 GeV, next to the soft and collinear limits), carried
 over 11 charts in the angle, changes the result by `4.3e-15` (largest coefficient);
 the bound is `1.4e-13`, and `3.9e-8` without the signed propagators.
 
-Both bounds use the estimates of the neglected terms of the entries' series. They
-are estimates in finite arithmetic, not interval proofs.
+Both bounds include what the entries' series leave out and what they round. They are
+evaluated in finite arithmetic, and the rounding of the recurrence is an estimate: they
+are not interval proofs.
 
 The [binary64 accounts](canonical-kernel.md#binary64-accounts) are those of the
 canonical kernel: a positive error never becomes zero below the binary64 range,
@@ -351,7 +381,7 @@ parameter are known to its precision only, and are not tried again.
 ## Cost
 
 The numbers below are from one thread of a busy host (two AMD EPYC 9754, a load of
-150 to 460 on 384 hardware threads), the best of three; the
+240 to 480 on 384 hardware threads), the best of the repetitions; the
 [report](../reports/performance/2026-11-30-algebraic-kernel/README.md) keeps all
 records. The system is that of the two-loop QCD amplitudes for Higgs plus jet with
 a massive quark loop (arXiv:2206.10490): 447 masters in three variables, 35 roots,
@@ -361,31 +391,34 @@ blocks in `A_0`.
 **Once per system.** `AlgebraicKernel::new` takes 44 s on one thread, 15 s on four
 and 8 s on sixteen, with a peak of 0.4 GB. Transports raise the peak to 0.43 GB.
 
-**Per segment.**
+**Per segment**, with the profiles `16:4`, `20:6` and `30:10:120` of
+`examples/algebraic_kernel_benchmark.rs` (digits, guard digits and, for the last one,
+`series_order` 120: with the default of 80 the segments of several charts take up to
+twice as many at 30 + 10).
 
 | Segment | Charts | 16 + 4 | 20 + 6 | 30 + 10 | General route |
 | --- | ---: | ---: | ---: | ---: | --- |
-| top, 999 to 1002 GeV | 1 | 0.34 s | 0.38 s | 0.90 s | 411 s; 71 s prepared |
-| top, next angle at 999 GeV | 3 | 0.84 s | 1.2 s | 5.4 s | 318 s prepared |
-| top, 999 to 1002 GeV, collinear edge `z = 0.005` | 1 | 0.35 s | 0.42 s | 0.82 s | 611 s prepared |
-| top, 342 to 345 GeV, below the threshold | 5 | 2.0 s | 2.3 s | 9.4 s | 505 s prepared |
-| top, 348 to 351 GeV, above it | 5 | 1.9 s | 2.2 s | 9.1 s | 447 s prepared |
-| top, 129 to 132 GeV, corner `z = 0.995` | 5 | 2.4 s | 10 s | 13 s | fails after 57 min |
-| top, next angle in that corner | 11 | 5.0 s | 21 s | 27 s | |
-| bottom, 999 to 1002 GeV | 1 | 0.32 s | 0.42 s | 0.75 s | 379 s; 76 s prepared |
-| bottom, next angle at 999 GeV | 3 | 0.87 s | 1.1 s | 4.6 s | |
+| top, 999 to 1002 GeV | 1 | 0.36 s | 0.41 s | 0.96 s | 411 s; 71 s prepared |
+| top, next angle at 999 GeV | 3 | 0.90 s | 1.3 s | 6.1 s | 318 s prepared |
+| top, 999 to 1002 GeV, collinear edge `z = 0.005` | 1 | 0.40 s | 0.46 s | 1.1 s | 611 s prepared |
+| top, 342 to 345 GeV, below the threshold | 5 | 2.6 s | 2.6 s | 11 s | 505 s prepared |
+| top, 348 to 351 GeV, above it | 5 | 2.2 s | 2.5 s | 12 s | 447 s prepared |
+| top, 129 to 132 GeV, corner `z = 0.995` | 5 | 2.2 s | 8.9 s | 13 s | fails after 57 min |
+| top, next angle in that corner | 11 | 5.3 s | 21 s | 30 s | |
+| bottom, 999 to 1002 GeV | 1 | 0.33 s | 0.43 s | 0.80 s | 379 s; 76 s prepared |
+| bottom, next angle at 999 GeV | 3 | 0.93 s | 1.1 s | 5.2 s | |
 | bottom, 129 to 132 GeV, corner | 15 | 6.0 s | 24 s | 32 s | 1500 s prepared |
-| bottom, 30069 to 30099 GeV, collinear edge | 1 | 0.40 s | 0.66 s | 0.66 s | 74 s prepared |
-| top, 450 to 450.1 GeV, `z` from 0.005 to 0.0052 | 1 | 0.42 s | 0.58 s | 1.2 s | 4145 s; 3771 s prepared |
-| top, 9099 to 9009.1 GeV, `z` from 0.005 to 0.0052 | 1 | 0.80 s | 1.1 s | 2.1 s | fails after 2 h |
-| bottom, the same | 1 | 0.68 s | 1.7 s | 2.2 s | 398 s |
-| top, eight segments to points next to a record or between records | 1 to 2 | 0.35 to 0.88 s | 0.37 to 1.3 s | 0.76 to 3.7 s | 360 to 590 s |
-| top, 252 to 250.5 GeV and half an angular step | 7 | 3.0 s | 3.5 s | 13 s | 637 s |
-| top, 3399 to 3504 GeV and a part of an angular step | 5 | 1.8 s | 2.3 s | 8.7 s | 1104 s |
-| top, 990 GeV to 1 TeV, `z` from 0.005 to 0.001 | 8 | 3.7 s | 20 s | 22 s | no result after 2 h |
-| top, 129 GeV to 127 GeV and `z = 0.3` | 14 | 6.0 s | 30 s | 37 s | no result after 2 h |
-| top, 30 TeV to 40 TeV and `z = 0.3` | 13 | 5.9 s | 7.7 s | 32 s | no result after 2 h |
-| top, 1011 GeV to 1 TeV and another mass ratio | 1 | 0.89 s | 1.2 s | 2.9 s | 900 s |
+| bottom, 30069 to 30099 GeV, collinear edge | 1 | 0.46 s | 0.68 s | 0.76 s | 74 s prepared |
+| top, 450 to 450.1 GeV, `z` from 0.005 to 0.0052 | 1 | 0.43 s | 0.62 s | 1.5 s | 4145 s; 3771 s prepared |
+| top, 9099 to 9009.1 GeV, `z` from 0.005 to 0.0052 | 1 | 0.59 s | 0.86 s | 2.3 s | fails after 2 h |
+| bottom, the same | 1 | 0.69 s | 1.1 s | 1.3 s | 398 s |
+| top, eight segments to points next to a record or between records | 1 to 2 | 0.42 to 1.0 s | 0.41 to 1.7 s | 0.79 to 4.5 s | 360 to 590 s |
+| top, 252 to 250.5 GeV and half an angular step | 7 | 3.2 s | 3.8 s | 15 s | 637 s |
+| top, 3399 to 3504 GeV and a part of an angular step | 5 | 2.3 s | 2.5 s | 10 s | 1104 s |
+| top, 990 GeV to 1 TeV, `z` from 0.005 to 0.001 | 8 | 4.2 s | 4.7 s | 24 s | no result after 2 h |
+| top, 129 GeV to 127 GeV and `z = 0.3` | 14 | 6.6 s | 7.6 s | 39 s | no result after 2 h |
+| top, 30 TeV to 40 TeV and `z = 0.3` | 13 | 7.6 s | 9.6 s | 36 s | no result after 2 h |
+| top, 1011 GeV to 1 TeV and another mass ratio | 1 | 0.99 s | 1.3 s | 2.8 s | 900 s |
 
 `16 + 4` means `digits + guard_digits`. "Prepared" is the general route from
 `prepare_segment`, at 30 + 10 digits (top) and 40 + 30 (bottom): 3 to 4 s for the
@@ -411,10 +444,10 @@ singular point: it grows with the logarithm of that distance, as in the corners,
 and not with the accuracy.
 
 **Smaller systems.** The one-loop system of the same amplitudes (14 masters):
-0.6 to 1.2 ms per segment in the bulk and 4 to 16 ms around thresholds and in the
-corners at 16 + 4 digits; the general route 0.3 to 0.4 and 1.6 to 2.4 s at 20 + 15 from
-`prepare_segment`. An elliptic sector of the two-loop system with 42 masters: 5 to 6 ms
-and 26 to 86 ms, against 2 and 7 to 24 s. The three-loop banana with unequal masses
+0.7 to 1.8 ms per segment in the bulk and 5 to 19 ms around thresholds and in the
+corners at 16 + 4 digits; the general route 0.3 to 0.7 and 2.0 to 4.7 s at 20 + 15 from
+`prepare_segment`. An elliptic sector of the two-loop system with 42 masters: 6 to 8 ms
+and 30 to 106 ms, against 3 to 4 and 10 to 42 s. The three-loop banana with unequal masses
 (15 masters, a coupled block of eleven): 0.03 to 0.3 s between its thresholds, against
 15 to 89 s for the transport of its compiled lines.
 
@@ -439,9 +472,14 @@ segments above, where the general route alone costs 280 to 410 s.
 - The number of charts grows like the logarithm of the distance from a singular
   point: a destination at relative distance `10^-n` from one takes about `8 n`
   charts. A distance below the binary64 range is an error.
+- Poles of high order shorten the steps once their order exceeds about three times the
+  Taylor order: with a pole of order 500 or 800, four units from a segment of length
+  one, a transport takes about 6 or 11 charts at 16 + 4 digits. A factor of high degree
+  whose zeros cluster does the same, since the norm of its inverse is bounded in binary64
+  arithmetic.
 - Far from all singular points the number of charts grows with the size of the
-  connection. Solutions that turn by `k` radians take about `k / 3.5` charts, and
-  those that grow or decay like `exp(k x)` about `k / 6` and `k / 13`, at 16 + 4 to
+  connection. Solutions that turn by `k` radians take about `k / 3.6` charts, and
+  those that grow or decay like `exp(k x)` about `k / 6` and `k / 18`, at 16 + 4 to
   30 + 10 digits. Where `max_steps` does not suffice, the call ends in `Error::Limit`.
 - The entries of a strongly connected block of `A_0` may be of the size `k` and cancel
   to solutions that vary slowly. The tests reach every requested accuracy for blocks
@@ -475,7 +513,7 @@ the error that the kernel itself reports.
   diagonal systems with known solutions, which couple all components at `A_0`;
   real and Gaussian radicands that turn around the origin, both sheets, three
   accuracy requests, and boundaries moved by exactly their claimed errors. Forty
-  cases by default; `RUSTFLOW_ALGEBRAIC_CASES` sets more. In 2,500 cases 7,296
+  cases by default; `RUSTFLOW_ALGEBRAIC_CASES` sets more. In 2,500 cases 7,298
   transports completed, 42 of them with a root on another sheet at the end, all
   within their reported errors (the largest ratio of the true to the reported
   error is 0.999999, for moved boundaries), and 1,256 paths were refused at a
@@ -515,10 +553,28 @@ estimate could make:
   against `1.7e-22` reported), and 428 lacunary ones that vanish at the end of the
   step, quotients and real and complex square roots (before the entries' own tails
   counted: `9.9e-25` true against `8.7e-29` reported at 12 + 4 digits);
+- entries with poles of order 100 to 800 that vanish at the end of a step, or whose
+  Taylor remainder vanishes there, scaled so that the first coefficients promise the
+  accuracy (before the remainders were bounded: errors up to `2e70` times the reported
+  ones): 168 transports in double-double, fixed-size and MPFR arithmetic, with a largest
+  ratio of the true to the reported error of 0.025. Such poles also in blocks of `A_0`,
+  under real and complex square roots, as complex pairs and for inherited errors alone,
+  and a factor of degree 101;
+- entries that fall by a hundred orders of magnitude along the segment, with Taylor
+  coefficients of up to `10^30` times their values (before the absolute errors of the
+  fixed-point recurrence were accounted for: `1.2e-15` true against `2.7e-24` reported at
+  8 + 4 digits);
+- blocks of `A_0` whose entries vanish to a high order at the center, whose propagators
+  need fewer Taylor orders than that (before all coefficients of the entries belonged to
+  their defects: an inherited error `1.4e6` times the reported one);
 - random rational connections whose entries hide behind powers of `x` and `1 - x`,
   poles of several orders and lacunary denominators, against transports with
   60 digits: forty cases by default; in 3,000 cases all 15,000 transports completed
-  with a largest ratio of the true to the reported error of 0.11;
+  with a largest ratio of the true to the reported error of 0.12;
+- the same with poles and zeros of orders up to 400, and with boundary errors of single
+  coefficients, which only the connection carries to the others: twelve cases by
+  default; in 1,500 cases all 7,500 transports completed with a largest ratio of 0.13,
+  and the 1,500 with a boundary error cover the solution that starts from it;
 - solutions that vary faster than the singular points tell: rotations by up to 400
   radians, exponentials of -300 to 250 and of `x^4`, each with its digits and a bounded
   number of charts; connections that are too large for `max_steps` and solutions
@@ -526,8 +582,8 @@ estimate could make:
   amplification of a path;
 - random connections without singular points, `Y = T(x) exp((D + epsilon C) x) c` with
   rates and rotations of up to 120 that polynomial matrices `T` of determinant one and
-  entries of up to thousands mix: forty cases by default; in 3,000 cases 11,983 of
-  12,000 transports completed with a largest ratio of 0.083, and 17 were refused;
+  entries of up to thousands mix: forty cases by default; in 3,000 cases 11,988 of
+  12,000 transports completed with a largest ratio of 0.083, and 12 were refused;
 - blocks whose entries of `10` to `10^80` cancel, and a block whose components differ in
   size by `10^47`;
 - chains of 17 integrals, at one and at successive epsilon orders, whose last
@@ -549,7 +605,8 @@ estimate could make:
   largest change by a perturbation, where moduli would grow without limit.
 
 Unit tests compare the double-double and the fixed-size arithmetic, their series
-operations and recurrences with MPFR numbers, the signed propagators entry by
+operations and recurrences with MPFR numbers, the bounds of the remainders of products,
+quotients and square roots with longer series, the signed propagators entry by
 entry with exact ones (within their own error bounds), the bounds of blocks with
 their closed forms (for cancelling entries of up to `10^16`), the binary64 zeros with
 exact ones, the normal form with the general pullback, and the kernels that a flow
@@ -558,8 +615,8 @@ shares while others are built.
 On the complete two-loop system the kernel agrees with the general route to 41 to
 71 digits on nine segments of both masses, among them the collinear edge at
 450 GeV, as far as the general route's own accuracy goes. On 42 segments,
-double-double results differ from 316-bit transports by at most `0.023` of their
-reported errors at every coefficient, and 188-bit ones by at most `0.048`.
+double-double results differ from 316-bit transports by at most `0.039` of their
+reported errors at every coefficient, and 188-bit ones by at most `0.13`.
 Random errors of `10^-24` of the boundary change the result by at most `0.93` of their
 propagated bound; on the scale of every component, the bound of the component
 that changes most is 1.9 to 5.4 times the largest change, for growth factors

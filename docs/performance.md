@@ -560,15 +560,15 @@ evidence; the checked call itself is not faster than above.
 The [algebraic kernel](algebraic-kernel.md) transports systems that are not in
 canonical form. On the two-loop QCD Higgs+jet system with a massive quark (447
 masters, 35 roots, elliptic blocks in `A_0`), one thread of a busy host took 0.3 to
-1.2 s for a segment between a boundary record and a point next to it in
-double-double arithmetic, and 0.7 to 5.6 s at 30 + 10 digits; 2 to 6 s and 9 to 37 s
+1.3 s for a segment between a boundary record and a point next to it in
+double-double arithmetic, and 0.7 to 6.1 s at 30 + 10 digits; 2 to 8 s and 10 to 39 s
 for the segments of 5 to 15 charts around thresholds and in soft and collinear
 corners. The general route takes 360 to 640 s for the first kind, 1100 s to more
 than two hours for the second, of which the exact preparation of the segment is
 about 300 s; `prepare_connection` and `prepare_segment` reduce that part to 4 s,
 after 10 to 15 s once per system. The kernel's construction takes 8 to 44 s once.
 Both routes agree to 41 to 71 digits on nine segments, and double-double results
-lie within 0.023 of their reported errors of 316-bit transports at every coefficient of
+lie within 0.039 of their reported errors of 316-bit transports at every coefficient of
 42 segments. [Cost](algebraic-kernel.md#cost),
 [report](../reports/performance/2026-11-30-algebraic-kernel/README.md).
 
