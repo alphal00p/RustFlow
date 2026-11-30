@@ -25,6 +25,13 @@ stationary coordinate therefore cannot hide a source pole or a path that lies
 identically on a root branch locus; such paths require a separate limiting
 prescription and are rejected.
 
+A system whose segments are many need not be pulled back for each of them:
+`prepare_connection` computes the exact normal form of all entries once, and
+`prepare_segment` gives the prepared system of a straight segment from it
+([algebraic-preparation.md](algebraic-preparation.md)). For transports along real
+segments, the [algebraic kernel](algebraic-kernel.md) goes further and replaces
+the compiled system by one numerical pass.
+
 Integer powers of every registered root are reduced with `r² = R`. This applies
 to numerator and denominator before the denominator is checked. Thus `r⁻¹`
 becomes `r/R`, and `1/(r²+1)` becomes `1/(R+1)`. Root sums in denominators are

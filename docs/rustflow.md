@@ -30,7 +30,10 @@ For canonical d-log systems, `RustFlow::transport_from` and
 `RustFlow::evaluate_single_pass` offer a second, opt-in route: one numerical
 pass of the [canonical kernel](canonical-kernel.md) through shared references,
 with an error estimate from that pass instead of an independent profile and
-without writing to a bank. `evaluate_to` remains the checked interface.
+without writing to a bank. Rational and algebraic systems that are not in
+canonical form have the same methods through the
+[algebraic kernel](algebraic-kernel.md). `evaluate_to` remains the checked
+interface.
 
 `KinematicDerivative` derives invariant derivatives from an integral family,
 including the change of the external Gram matrix. The older

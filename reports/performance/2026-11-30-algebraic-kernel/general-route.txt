@@ -1,0 +1,15 @@
+# The general route from prepare_segment on the two-loop system, one thread, and the agreement of the
+# kernel with it: -log10 of the largest difference over max(1, |value|) of all 2,682 coefficients.
+# prepare_connection took 5.8 to 15.5 s once (4 to 12 threads).
+source             destination      digits  prepare_segment  compile  series    charts rejected  peak     kernel agrees to
+top-999-6          top-1002-6        30+10           3.23 s  11.46 s    56.60 s       1        0  0.80 GB  44.1 digits
+top-999-6          top-999-7         30+10           2.45 s   8.17 s   307.89 s       5        7  0.65 GB  42.4 digits
+top-999-0          top-1002-0        30+10           3.20 s  11.12 s   597.16 s      10       22  0.71 GB  42.2 digits
+top-342-10         top-345-10        30+10           3.02 s   9.93 s   492.22 s       7        6  0.70 GB  42.9 digits
+top-348-10         top-351-10        30+10           3.22 s  10.96 s   432.83 s       6        5  0.77 GB  43.5 digits
+top-450-0          C4-top            30+10           3.99 s  11.81 s  3755.44 s      59      273  0.90 GB  41.2 digits
+top-129-21         top-132-21        30+10           3.00 s  10.60 s  3429.48 s  fails: step budget  0.70 GB  -
+bottom-999-6       bottom-1002-6     40+30           3.34 s  11.43 s    60.92 s       1        0  0.75 GB  71.3 digits
+bottom-999-0       bottom-1002-0     40+30           3.07 s  11.30 s    64.63 s       1        0  0.69 GB  69.8 digits
+bottom-30069-0     bottom-30099-0    40+30           3.16 s  10.98 s    59.33 s       1        0  0.76 GB  66.2 digits
+bottom-129-21      bottom-132-21     30+10           3.29 s  11.24 s  1482.80 s      25       86  0.80 GB  -

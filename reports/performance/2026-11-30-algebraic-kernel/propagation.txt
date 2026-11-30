@@ -1,0 +1,47 @@
+# Errors of the boundary of relative size 1e-24 on the scale of every component (its largest
+# coefficient over the epsilon orders), transported with 188 bits. largest change: over three random
+# sets of phases, on the scale of the component at the destination, over 1e-24; median: of the
+# components; bound: the kernel's bound of the same.
+source             destination      charts  largest change  median  bound     median  bound/change
+top-999-6          top-1002-6            1         3.3e+02    1.02  1.8e+03    1.08    5.4
+top-999-6          top-999-7             3         3.9e+04    1.77  1.6e+05    3.58    4.1
+top-999-0          top-1002-0            1         4.4e+04    1.02  8.6e+04    1.07    2.0
+top-342-10         top-345-10            5         3.1e+03    1.21  1.1e+04    1.80    3.6
+top-348-10         top-351-10            5         2.1e+03    1.67  4.1e+03    2.57    2.0
+top-129-21         top-132-21            5         5.2e+09   11.12  1.3e+10   24.22    2.6
+top-129-21         top-129-20           11         8.5e+10   73.18  2.2e+11  205.54    2.6
+top-30069-0        top-30099-0           1         2.9e+05    1.01  9.7e+05    1.02    3.4
+bottom-999-6       bottom-1002-6         1         1.5e+04    1.02  5.8e+04    1.06    3.8
+bottom-999-6       bottom-999-7          3         2.1e+05    1.60  7.8e+05    2.92    3.7
+bottom-999-0       bottom-1002-0         1         4.0e+05    1.03  1.4e+06    1.08    3.4
+bottom-129-21      bottom-132-21        15         2.8e+09   13.05  7.0e+09   29.84    2.5
+bottom-30069-0     bottom-30099-0        1         4.4e+08    1.01  1.6e+09    1.02    3.6
+top-150-9          C1-top                1         2.3e+03    1.03  6.2e+03    1.10    2.7
+bottom-150-9       C1-bottom             1         2.9e+02    1.02  9.6e+02    1.06    3.3
+top-300-2          C2-top                1         9.7e+02    1.01  2.8e+03    1.03    2.9
+bottom-300-2       C2-bottom             1         5.4e+02    1.01  1.9e+03    1.02    3.5
+top-351-7          C3-top                1         9.9e+01    1.01  2.6e+02    1.03    2.7
+bottom-351-7       C3-bottom             1         1.2e+02    1.00  4.8e+02    1.01    4.0
+top-450-0          C4-top                1         3.6e+05    1.09  1.2e+06    1.28    3.4
+bottom-456-0       C4-bottom             1         8.6e+04    1.17  3.1e+05    1.42    3.5
+top-801-2          C5-top                1         9.5e+02    1.01  2.3e+03    1.02    2.4
+bottom-801-2       C5-bottom             1         2.8e+03    1.01  1.0e+04    1.02    3.5
+top-1200-6         C6-top                1         2.2e+02    1.00  9.4e+02    1.01    4.4
+bottom-1200-6      C6-bottom             1         1.1e+03    1.00  4.3e+03    1.01    4.1
+top-2400-9         C7-top                1         3.6e+02    1.00  1.2e+03    1.01    3.2
+bottom-2400-9      C7-bottom             1         3.1e+03    1.00  1.3e+04    1.00    4.2
+top-9099-0         C8-top                1         4.7e+05    1.17  1.7e+06    1.43    3.5
+bottom-9099-0      C8-bottom             1         3.7e+08    1.13  1.4e+09    1.36    3.9
+top-252-7          F1-top                7         6.0e+03    1.43  2.5e+04    2.37    4.1
+bottom-246-8       F1-bottom             2         5.3e+03    1.24  2.2e+04    1.86    4.1
+top-1011-8         F2-top                1         1.0e+04    1.24  4.4e+04    1.70    4.4
+bottom-1011-8      F2-bottom             1         6.2e+04    1.21  2.3e+05    1.60    3.8
+top-1956-6         F3-top                2         4.0e+04    1.29  1.7e+05    1.96    4.2
+bottom-1956-6      F3-bottom             2         3.8e+05    1.30  1.5e+06    1.99    3.9
+top-3399-4         F4-top                5         6.5e+04    1.44  2.6e+05    2.42    3.9
+bottom-3399-4      F4-bottom             5         2.2e+06    1.46  8.9e+06    2.41    4.0
+top-990-0          E1000a-top            8         5.8e+07   14.14  2.0e+08   48.43    3.4
+top-990-0          E1000b-top            8         5.8e+07   14.14  2.0e+08   48.43    3.4
+top-129-10         E127-top             14         3.1e+07   37.71  5.8e+07   90.92    1.9
+top-30099-10       E40000-top           13         5.7e+05    5.38  1.8e+06   14.78    3.2
+top-1011-8         M1000-top             1         1.0e+04    1.24  4.4e+04    1.70    4.4
