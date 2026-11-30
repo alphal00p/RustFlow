@@ -612,10 +612,10 @@ estimate could make:
 Unit tests compare the double-double and the fixed-size arithmetic, their series
 operations and recurrences with MPFR numbers, the bounds of the remainders of products,
 quotients and square roots with longer series, the signed propagators entry by
-entry with exact ones (within their own error bounds), the bounds of blocks with
-their closed forms (for cancelling entries of up to `10^16`), the binary64 zeros with
-exact ones, the normal form with the general pullback, and the kernels that a flow
-shares while others are built.
+entry with exact ones (within their own error bounds, also over a step whose powers lie
+below the binary64 range), the bounds of blocks with their closed forms (for cancelling
+entries of up to `10^16`), the binary64 zeros with exact ones, the normal form with the
+general pullback, and the kernels that a flow shares while others are built.
 
 On the complete two-loop system the kernel agrees with the general route to 41 to
 71 digits on nine segments of both masses, among them the collinear edge at

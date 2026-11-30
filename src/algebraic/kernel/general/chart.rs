@@ -222,12 +222,13 @@ impl<A: RealArithmetic> Run<'_, A> {
             let center = ar.to_f64(&series[0]);
             let change = sum - moduli[0] + uncertain;
             let change = change + 4.0 * f64::EPSILON * moduli[0];
-            let signed = series
-                .iter()
-                .zip(powers)
-                .enumerate()
-                .map(|(l, (value, power))| ar.to_f64(value) * power / (l + 1) as f64)
-                .sum::<f64>();
+            // The powers, not raised below the binary64 range as those of the moduli are.
+            let mut power = 1.0;
+            let mut signed = 0.0;
+            for (l, value) in series.iter().enumerate() {
+                signed += ar.to_f64(value) * power / (l + 1) as f64;
+                power *= span;
+            }
             let rounding = 64.0 * f64::EPSILON * sum + slack;
             bound.signed_supremum = (center + change) * span;
             bound.signed_integral = (signed + uncertain + rounding) * span;

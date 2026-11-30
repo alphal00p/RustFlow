@@ -504,6 +504,9 @@ impl SignedChart {
         let mut values = vec![0.0; pairs * 2 * count];
         let mut moduli = Vec::with_capacity(order + 1);
         let mut sums = vec![0.0; pairs * count];
+        // The powers for the values are not raised below the binary64 range, as those of
+        // the moduli are: that would count as terms of a sign.
+        let mut signed_power = 1.0;
         for (coefficients, &power) in taylor.iter().zip(&powers) {
             let mut terms = vec![0.0; pairs * count];
             for (((value, pair), term), sum) in values
@@ -512,12 +515,13 @@ impl SignedChart {
                 .zip(&mut terms)
                 .zip(&mut sums)
             {
-                value[0] += pair[0] * power;
-                value[1] += pair[1] * power;
+                value[0] += pair[0] * signed_power;
+                value[1] += pair[1] * signed_power;
                 *term = mul_up(pair[0].hypot(pair[1]), power);
                 *sum += *term;
             }
             moduli.push(terms);
+            signed_power *= step.span;
         }
         // Bounds of the defects over the step, times its length.
         let mut truncation = vec![0.0; pairs * count];
@@ -892,19 +896,27 @@ impl SignedState {
             return;
         };
         // The errors of the propagator act on what it is applied to; its
-        // values then count as exact.
+        // values then count as exact. What the window started with and the product
+        // of the propagators so far differ by the drift: they act on that product too.
         let entered = [0, 1].map(|version| {
+            let errors = |bounds: &[f64]| {
+                let mut sum = vec![0.0; entered.len()];
+                apply(
+                    closure,
+                    propagator.count,
+                    &propagator.errors,
+                    bounds,
+                    &mut sum,
+                );
+                sum
+            };
             let mut drift = carry(&self.drift[version]);
-            let mut sum = vec![0.0; entered.len()];
-            apply(
-                closure,
-                propagator.count,
-                &propagator.errors,
-                &before[version],
-                &mut sum,
-            );
-            for ((drift, sum), entered) in drift.iter_mut().zip(&mut sum).zip(entered) {
-                *drift += *sum;
+            let mut sum = errors(&before[version]);
+            let more = errors(&self.drift[version]);
+            for (((drift, sum), more), entered) in
+                drift.iter_mut().zip(&mut sum).zip(more).zip(entered)
+            {
+                *drift += *sum + more;
                 *sum += entered;
             }
             self.drift[version] = drift;
@@ -1015,8 +1027,16 @@ mod tests {
         AlgebraicKernel::new(&system, orders, 1, &RunContext::default()).unwrap()
     }
 
-    /// The propagator of one chart over the whole path from zero to `end`.
-    fn one_chart(kernel: &AlgebraicKernel, end: &Rational, count: usize) -> SignedPropagator {
+    /// The first chart of the path from zero to `end`, for errors of the first component
+    /// alone or for a solution: where it ends and its propagator.
+    fn first_chart<A: RealArithmetic>(
+        ar: A,
+        kernel: &AlgebraicKernel,
+        end: &Rational,
+        count: usize,
+        solution: bool,
+        max_order: usize,
+    ) -> (Rational, SignedPropagator) {
         let context = RunContext::default();
         let segment = Segment::new(
             &kernel.connection,
@@ -1027,35 +1047,116 @@ mod tests {
         )
         .unwrap();
         let singularities = singularities_of(&segment, &context).unwrap();
-        let numbers = Numbers::new(DoubleDouble, kernel, &segment);
+        let numbers = Numbers::new(ar, kernel, &segment);
         let size = kernel.dimension() * count;
         let floor = std::cell::Cell::new(0.0);
         let run = Run {
             numbers: &numbers,
             count,
             singularities: &singularities,
-            active: &vec![true; size],
+            active: &vec![solution; size],
             budget: 1e-18,
-            max_order: 80,
+            max_order,
             rounding_floor: &floor,
             last: std::cell::Cell::new(None),
             reserve: std::cell::Cell::new(3.0),
             steps: &Steps::new(1000),
         };
         let states = numbers.initial_states(None).unwrap();
-        let one = DoubleFloat::from(1.0);
+        let mut bounds = vec![f64::from(u8::from(solution)); size];
+        bounds[0] = 1.0;
         let (next, accepted) = run
             .step(
                 &Rational::zero(),
-                &vec![(one, one); size],
-                &vec![1.0; size],
+                &vec![(ar.one(), ar.one()); size],
+                &bounds,
                 &states,
                 &mut KernelDiagnostics::default(),
                 &context,
             )
             .unwrap();
+        (next, accepted.propagator.unwrap())
+    }
+
+    /// The propagator of one chart over the whole path from zero to `end`.
+    fn one_chart(kernel: &AlgebraicKernel, end: &Rational, count: usize) -> SignedPropagator {
+        let (next, propagator) = first_chart(DoubleDouble, kernel, end, count, true, 80);
         assert!(next.is_one(), "more than one chart");
-        accepted.propagator.unwrap()
+        propagator
+    }
+
+    /// Powers of a short step below the binary64 range: those of the moduli are raised to
+    /// its smallest normal number, those of the signed terms are not.
+    #[test]
+    fn signed_terms_keep_the_powers_of_a_short_step() {
+        // The last component makes the step short.
+        let coupling = format!("{}*x^63", Integer::from(2).pow(511));
+        let kernel = kernel(
+            &rows(&[
+                &["0", "0", "0", "0"],
+                &[&coupling, "0", "0", "0"],
+                &["1/32", &format!("-{coupling}"), "0", "0"],
+                &["0", "0", "0", "1400+1/(x+4)"],
+            ]),
+            1,
+        );
+        let ar = Precision::decimal(200).unwrap();
+        let (next, propagator) = first_chart(ar, &kernel, &Rational::one(), 1, false, 200);
+        let h = Rational::from((1, 256));
+        assert_eq!(next, h);
+        let closure = kernel.closure(1).unwrap();
+        let pair = closure.pair(2, 0);
+        // h / 32 - (2^511)^2 h^128 / (64 128)
+        let power = &Rational::from(Integer::from(2).pow(1022)) * &h.pow(128);
+        let exact = &(&h / &Rational::from(32)) - &(&power / &Rational::from(64 * 128));
+        let (value, error) = (propagator.values[2 * pair], propagator.errors[pair]);
+        let difference = (&Rational::try_from(value).unwrap() - &exact)
+            .to_f64()
+            .abs();
+        assert!(difference <= error && error < 1e-10, "{value:e} {error:e}");
+    }
+
+    /// The errors of a propagator act on the product of the earlier ones, which can exceed
+    /// the bounds of the errors that it stands for.
+    #[test]
+    fn drifts_include_the_errors_of_drifts() {
+        let closure = Closure::new(
+            &[vec![(0, 0), (1, 0)], vec![(0, 0), (1, 0)], vec![(2, 0)]],
+            1,
+        );
+        let closure = closure.unwrap();
+        let propagator = |entries: &[(usize, usize, f64, f64)]| {
+            let mut result = SignedPropagator::identity(&closure, 1);
+            result.values.fill(0.0);
+            for &(row, column, value, error) in entries {
+                let pair = closure.pair(row, column);
+                result.values[2 * pair] = value;
+                result.errors[pair] = error;
+            }
+            result
+        };
+        // The exact propagators are diag(1, 0, 0), and so are the bounds.
+        let m = 1e8;
+        let charts = [
+            propagator(&[(0, 0, 1.0, 0.0), (1, 0, m, m)]),
+            propagator(&[(0, 0, 1.0, 0.0), (0, 1, -1.0 / m, 1.0 / m)]),
+            propagator(&[(0, 0, 0.0, 1.0)]),
+        ];
+        let componentwise = [vec![1.0, 0.0, 0.0], vec![0.0; 3]];
+        let mut state = SignedState::new(componentwise.clone());
+        for chart in charts {
+            let before = state.current(&closure, &componentwise);
+            assert!(before[0][0] >= 1.0, "{before:?}");
+            state.push(
+                &closure,
+                Some(chart),
+                &[0.0; 3],
+                &before,
+                &componentwise,
+                |bounds| vec![bounds[0], 0.0, 0.0],
+            );
+            assert!(state.bounds(&closure)[0][0] >= 1.0);
+        }
     }
 
     /// Every entry of the propagator lies within its error of the solution
