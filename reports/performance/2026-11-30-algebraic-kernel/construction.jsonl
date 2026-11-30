@@ -1,0 +1,6 @@
+{"construction_seconds": 43.75, "coupled_blocks": [2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2], "dimension": 447, "factors": 56, "nonzero_entries": 15274, "numerator_terms": 1000223, "orders": 6, "peak_megabytes": 358, "singular_polynomials": 56, "system": "two-loop", "workers": 1}
+{"peak_megabytes": 358}
+{"construction_seconds": 14.74, "coupled_blocks": [2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2], "dimension": 447, "factors": 56, "nonzero_entries": 15274, "numerator_terms": 1000223, "orders": 6, "peak_megabytes": 359, "singular_polynomials": 56, "system": "two-loop", "workers": 4}
+{"peak_megabytes": 359}
+{"construction_seconds": 7.608, "coupled_blocks": [2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2], "dimension": 447, "factors": 56, "nonzero_entries": 15274, "numerator_terms": 1000223, "orders": 6, "peak_megabytes": 417, "singular_polynomials": 56, "system": "two-loop", "workers": 16}
+{"peak_megabytes": 418}

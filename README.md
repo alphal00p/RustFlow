@@ -187,6 +187,12 @@ supports persistent transport caches across processes.
   an error estimate from the differential defect of that pass. The checked
   `evaluate_to` is unchanged. The [Higgs+jet benchmark](docs/gg-hg-transport-benchmark.md)
   records times and the agreement with the checked interface.
+- [`algebraic::AlgebraicKernel`](docs/algebraic-kernel.md) does the same for rational
+  and algebraic systems that are not in canonical form, with `A_0 != 0`: the exact
+  work is done once per system, a segment costs integer arithmetic, and the error
+  estimates follow the connection's own propagators. A two-loop transport with 447
+  masters takes about half a second. `AlgebraicKinematicSystem::prepare_connection`
+  gives the general route the same one-time preparation.
 - [`contour::PrescribedContour`](docs/prescribed-contours.md) constructs real-axis
   detours from explicit polynomial prescriptions, retaining exact root identities
   and certified isolation disks from Symbolica.
@@ -257,8 +263,9 @@ commit `26005517a288086c4cb4d1b26d829691bc088485`.
   `784c8229bf92369a03f011a48e161522c8c54bbd`.
 
 Upstream attribution and license terms are preserved in `NOTICE` and
-`fixtures/amflow-2.0/LICENSE.md`. Symbolica's separate licensing terms apply to
-that dependency.
+`fixtures/amflow-2.0/LICENSE.md`. The data in `fixtures/qcd-hj` are licensed under
+CC BY-SA 4.0 (`fixtures/qcd-hj/LICENSE.md`). Symbolica's separate licensing terms
+apply to that dependency.
 
 The complete epsilon-dependent indicial sector is retained during numerical
 sampling. For exact sampled IBP systems it is reconstructed uniquely from a

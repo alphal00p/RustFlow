@@ -1,0 +1,8 @@
+random gauge transforms with known solutions (tests/algebraic_kernel.rs, RUSTFLOW_ALGEBRAIC_CASES=2500):
+7296 completed, 42 of them with a root on another sheet at the end, 1256 refused, 0 without the requested accuracy; largest true error over reported error 0.999999 (boundaries moved by exactly their claimed errors)
+
+random rational connections (tests/algebraic_kernel_edges.rs, RUSTFLOW_ALGEBRAIC_CASES=3000):
+3000 cases: 15000 completed, 0 without the accuracy; largest ratio of the true to the reported error 0.113063
+
+random entire connections with known solutions (tests/algebraic_kernel_edges.rs, RUSTFLOW_ALGEBRAIC_CASES=3000):
+3000 entire connections: 11983 completed with 89255 charts, 17 refused; largest ratio of the true to the reported error 0.083333
