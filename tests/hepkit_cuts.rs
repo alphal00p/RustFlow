@@ -2,7 +2,7 @@
 mod native_cut_graph;
 use feynkit_graph::EdgeId;
 use idenso::tensor::SymbolicTensor;
-use native_cut_graph::{diagram, kinematics};
+use native_cut_graph::{diagram, kinematics, model, selection_only_diagram};
 use std::{collections::BTreeMap, sync::Arc};
 use symbolica::prelude::*;
 use symbolica_amflow::cuts::*;
@@ -141,5 +141,21 @@ fn cut_cancellations_vanish_without_relabeling_the_native_basis() {
             &RunContext::default()
         ),
         Err(Error::InvalidInput(_))
+    ));
+}
+#[test]
+fn selection_only_diagrams_are_refused_before_conversion() {
+    // HEPKit validates a cross-section diagram selected only by spectator
+    // cuts. It has no physical cut, so neither workflow may treat its cut
+    // lines as ordinary propagators, also after a DOT round trip.
+    let diagram = selection_only_diagram();
+    let dot = diagram.to_dot().unwrap();
+    assert!(matches!(
+        GraphIntegral::new(Arc::new(diagram), &kinematics()),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        GraphIntegral::from_dot(model(), &dot, &kinematics()),
+        Err(Error::Unsupported(_))
     ));
 }

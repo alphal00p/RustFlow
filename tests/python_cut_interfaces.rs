@@ -103,6 +103,49 @@ assert control.cancelled
 }
 
 #[test]
+fn selection_only_diagrams_are_refused_by_both_python_workflows() {
+    Python::initialize();
+    Python::attach(|py| -> PyResult<()> {
+        let core = PyModule::new(py, "symbolica.core")?;
+        create_symbolica_module(&core)?;
+        let hep = PyModule::new(py, "symbolica.community.hepkit")?;
+        feynkit_py::initialize_feynkit(&hep)?;
+        let integration = PyModule::new(py, "symbolica.community.hep.integration")?;
+        symbolica_amflow::python::register(&integration)?;
+        let local = PyDict::new(py);
+        local.set_item("integration", &integration)?;
+        local.set_item("hep", &hep)?;
+        local.set_item("diagram", PyFeynmanDiagram::from(native_cut_graph::selection_only_diagram()))?;
+        for (name, value) in [
+            ("D", native_cut_graph::kinematics().dimension().to_symbolic()),
+            ("P", feynkit_graph::symbols::external_momentum().call(0)),
+            ("s", Atom::num(25)),
+            ("eps", Atom::var(symbol!("native_cut_python_selection::eps"))),
+            ("one", Atom::one()),
+            ("sample", Atom::num(Rational::from((1, 13)))),
+        ] {
+            local.set_item(name, PythonExpression::from(value))?;
+        }
+        py.run(c"
+kinematics = hep.Kinematics(D).with_scalar_product(P, P, s)
+evaluator = integration.IntegralEvaluator(options=integration.EvaluationOptions(digits=30))
+selection = dict(cut_index=0, future_channel=[one], loop_prescriptions=['insensitive'])
+for call in [
+    lambda: evaluator.evaluate_diagram(diagram, kinematics, {}, eps),
+    lambda: evaluator.evaluate_cut_diagram(diagram, kinematics, {}, eps, **selection),
+    lambda: evaluator.evaluate_cut_diagram_samples(diagram, kinematics, {}, eps, [sample], **selection),
+]:
+    try:
+        call()
+        raise AssertionError('selection-only diagram was accepted')
+    except integration.UnsupportedInputError as error:
+        assert 'selection-only' in str(error), str(error)
+", Some(&local), Some(&local))?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn explicit_slot_options_roundtrip_and_evaluate_native_partial_cut_flow() {
     Python::initialize();
     Python::attach(|py| -> PyResult<()> {

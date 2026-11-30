@@ -36,6 +36,12 @@ pub struct GraphIntegral {
 impl GraphIntegral {
     pub fn new(diagram: Arc<FeynmanDiagram>, kinematics: &Kinematics) -> Result<Self> {
         diagram.validate().map_err(input_error)?;
+        // HEPKit admits cross-section diagrams selected only by spectator
+        // cuts. They carry no physical cut to finalize, so their cut lines must
+        // not be converted as ordinary propagators.
+        if diagram.is_selection_only() {
+            return Err(Error::Unsupported("HEPKit: a selection-only cross-section diagram has spectator cuts but no physical cut; its cut lines are not ordinary propagators, and physical-cut finalization for spectators does not exist".into()));
+        }
         if !matches!(
             kinematics.dimension().to_symbolic().as_view(),
             AtomView::Var(_)

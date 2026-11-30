@@ -75,3 +75,6 @@
 - Higgs-jet amplitude (`gg_hg::amplitude::HiggsJetAmplitude::new`): HEPKit on `main` refuses covariant polarization sums on more
   than one colored massless vector leg. The two incoming gluons now use each other's momentum as axial reference and the
   outgoing gluon keeps the covariant sum. The kernels have the same values as before; building them takes longer.
+- Native graphs: GammaLoop `main` admits selection-only cross-section diagrams (spectator cuts, no physical cut).
+  `GraphIntegral::new`, and with it `from_dot` and the Python evaluators, refuses them with `Error::Unsupported` instead of
+  converting their cut lines as ordinary propagators.
