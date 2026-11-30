@@ -28,6 +28,19 @@
     or distances below the binary64 range, are `Error::Numerical`. `KernelRequest::new`, `with_complete_errors`,
     `KernelDiagnostics::{budget_digits, budget_relaxations}`; `KernelDiagnostics`, `KernelSolution`, `KernelTransport` and
     `KernelRequest` are `#[non_exhaustive]`; a root germ that does not name exactly the registered roots is reported as such.
+- Algebraic kernel (`algebraic::AlgebraicKernel`, `RustFlow::{kernel, transport_from, evaluate_single_pass}` for
+  `AlgebraicKinematicSystem` and `KinematicSystem`): single-pass transport of general algebraic systems, `A_0 != 0`
+  included, along real segments and paths of several segments (`transport_path`). Every entry is brought to an exact normal
+  form once per system; a segment costs integer restrictions, exact decisions about singular points and exact Taylor shifts.
+  Double-double arithmetic, fixed-size multiprecision numbers (188 to 508 bits) with a fixed-point recurrence, MPFR beyond.
+  Error estimates per coefficient: truncation over the whole step, rounding of the entries and of the recurrence, and propagation
+  by signed propagators of the strongly connected blocks of `A_0` and of the whole connection, whose own errors are included.
+  The canonical kernel and the checked `evaluate_to` are unchanged. See `docs/algebraic-kernel.md` and
+  `examples/algebraic_kernel_benchmark.rs`. Its test data in `fixtures/qcd-hj` are licensed under CC BY-SA 4.0, see
+  `fixtures/qcd-hj/LICENSE.md`.
+- `AlgebraicKinematicSystem::prepare_connection` and `PreparedAlgebraicConnection::prepare_segment`: one exact preparation of an
+  algebraic system for any number of straight segments, instead of a pullback and a preparation for each. Exact pole factors
+  whose roots do not converge at the working precision are solved with more bits. See `docs/algebraic-preparation.md`.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not

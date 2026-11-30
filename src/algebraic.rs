@@ -8,17 +8,19 @@
 //! shared Frobenius treatment exposed by [`AlgebraicSystem::prepare_frobenius`].
 mod analytic_origin;
 mod canonical;
+mod connection;
 mod frobenius;
 mod kernel;
 mod prepared;
 mod quotient;
 mod residual;
+mod segment;
 pub use analytic_origin::{AnalyticOriginOptions, AnalyticOriginSeed};
 pub(crate) use frobenius::EndpointLinearMap;
 pub use frobenius::{
     AlgebraicEndpointExpansion, PreparedAlgebraicFrobenius, RationalAlgebraicSystem,
 };
-pub use prepared::PreparedAlgebraicSystem;
+pub use prepared::{PreparedAlgebraicConnection, PreparedAlgebraicSystem};
 use residual::AlgebraicResidualChart;
 
 use crate::diffexp::{EpsilonBoundary, EpsilonSolution, EpsilonSystem};
@@ -33,8 +35,10 @@ use crate::{
     Prescription, Result, RunContext,
 };
 pub use canonical::CanonicalAlgebraicSystem;
-pub(crate) use kernel::KERNEL_PROVENANCE;
-pub use kernel::{CanonicalKernel, KernelDiagnostics, KernelRequest, KernelSolution};
+pub(crate) use kernel::{ALGEBRAIC_KERNEL_PROVENANCE, KERNEL_PROVENANCE};
+pub use kernel::{
+    AlgebraicKernel, CanonicalKernel, KernelDiagnostics, KernelRequest, KernelSolution,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 
@@ -124,6 +128,16 @@ impl AlgebraicKinematicSystem {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let allowed = self.validate_structure()?;
+        for a in self.derivatives.values().flatten().flatten() {
+            rational(a, &allowed)?;
+        }
+        Ok(())
+    }
+
+    /// Every check of [`Self::validate`] except the exact conversion of the
+    /// matrix entries. Returns the symbols that the entries may contain.
+    fn validate_structure(&self) -> Result<BTreeSet<Atom>> {
         let Some((&first_variable, first)) = self.derivatives.first_key_value() else {
             return Err(Error::InvalidInput(
                 "an algebraic kinematic system needs physical derivative matrices".into(),
@@ -165,17 +179,16 @@ impl AlgebraicKinematicSystem {
                 ));
             }
         }
-        for matrix in self.derivatives.values() {
-            if matrix.len() != n || matrix.iter().any(|row| row.len() != n) {
-                return Err(Error::InvalidInput(
-                    "algebraic kinematic matrices must be square with equal dimensions".into(),
-                ));
-            }
-            for a in matrix.iter().flatten() {
-                rational(a, &allowed)?;
-            }
+        if self
+            .derivatives
+            .values()
+            .any(|matrix| matrix.len() != n || matrix.iter().any(|row| row.len() != n))
+        {
+            return Err(Error::InvalidInput(
+                "algebraic kinematic matrices must be square with equal dimensions".into(),
+            ));
         }
-        Ok(())
+        Ok(allowed)
     }
 
     /// Construct dY = epsilon * sum M_letter dlog(letter) Y. Matrices are exact
