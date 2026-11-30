@@ -35,10 +35,12 @@ state and power limits return typed limit errors; malformed native families
 retain typed input errors. A returned partial-fraction weight must be independent
 of the loop scalar products. No partially accumulated result escapes an error.
 
-The shared HEPKit revision is
-[`b96600b`](https://github.com/ValentinHirschi/gammaloop/commit/b96600b0085d9ddfa9e6acbc11fa72ec6163253c).
-It extends exact affine extraction and native matrix operations to Gaussian
-rationals, preserving original row denominators. The earlier extraction fix
+This support was introduced in HEPKit owner revision
+[`b96600b`](https://github.com/ValentinHirschi/gammaloop/commit/b96600b0085d9ddfa9e6acbc11fa72ec6163253c);
+the current standalone source is GammaLoop `main` (see
+[dependency embedding](dependency-embedding.md)). The owner revision extends
+exact affine extraction and native matrix operations to Gaussian rationals,
+preserving original row denominators. The earlier extraction fix
 also covers momentum and Symanzik coefficient grouping. The previous owner could
 lose an expanded symbolic coefficient such as `(a+b)/10^1000` during statistical
 zero testing and return a loop-dependent weight. The direct regression checks

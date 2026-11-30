@@ -44,11 +44,14 @@ cargo test --locked --test symbolica_root_scaling
 Physical nonplanar boundary preparation exposed an exact-zero-policy bug in
 Symbolica's checked division and inversion. The [minimal reproducer and
 validation](symbolica-exact-division-mre.md) explain the failure. The correction
-is now in official community commit `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`.
-The current shared revision retains that fix and the earlier polynomial
-root-convergence correction, and adds the generic C++ complex-constant export
-fix. The community branch was rewritten after that commit, so the owning
-manifests pin all three algebra crates to it by revision:
+was first published in community commit `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`.
+That commit is no longer on any branch of the rewritten community history; the
+same patch is `07fc5edf`, an ancestor of the current shared revision `4b15efef`.
+The shared revision retains that fix and the earlier polynomial
+root-convergence correction (`473f49a6`), and adds the generic C++
+complex-constant export fix (`8fddba9e`). The community branch was rewritten
+after `4b15efef`, so the owning manifests pin all three algebra crates to it by
+revision:
 
 ```toml
 [patch.crates-io]

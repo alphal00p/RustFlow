@@ -38,6 +38,12 @@ machine-local Cargo source configuration.
 | Symbolica, Numerica and Graphica | [Official community revision `6defcca968ca8411977fb1f641a9dee49ee7b7a7`](https://github.com/symbolica-dev/symbolica/commit/6defcca968ca8411977fb1f641a9dee49ee7b7a7) |
 | RustRed | [Official main revision `7c1ed03722b8c05daf60c89ba4ecc79457ed2ada`](https://github.com/alphal00p/rustred/commit/7c1ed03722b8c05daf60c89ba4ecc79457ed2ada) |
 
+These are the sources of community snapshot `66a67bb0`. RustFlow's standalone
+manifest has since moved to GammaLoop `main`, Symbolica community `4b15efef`
+and RustRed `7142e80e`, the last two pinned by revision. A community host that
+embeds a later RustFlow revision must declare the same sources; see
+[dependency embedding](dependency-embedding.md).
+
 The Cargo package for RustRed's core is `rustred`. Its experimental
 `reconstruction` feature stays disabled. The community bridge retains
 `campaign-api` and uses the same RustRed source as Vakint and RustFlow.

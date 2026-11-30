@@ -1,12 +1,17 @@
 # Exact division rejected as statistically inconclusive
 
-The fix is now available on Symbolica's official `community` branch at
+The fix was published on Symbolica's official `community` branch at
 [`c3408e4ba1d3bdd4ea55678fad50e27009be13d4`](https://github.com/symbolica-dev/symbolica/commit/c3408e4ba1d3bdd4ea55678fad50e27009be13d4).
-Use that upstream revision instead of the local owner patch below. The patch
-and failing-version instructions are retained to reproduce the original bug.
-All four modes of the Cargo example pass against that official revision. The
-original nonplanar 4-by-4 matrix also passes its exact equality assertion when
-linked against the same upstream release artifact, returning
+That commit is no longer on any branch of the rewritten community history; the
+same patch is `07fc5edf`, which is contained in RustFlow's current pin
+`4b15efef7baa286e41eddf02f72b1088eed0a26b` (see
+[dependency embedding](dependency-embedding.md)).
+Use an upstream revision with the fix instead of the local owner patch below.
+The patch and failing-version instructions are retained to reproduce the
+original bug. All four modes of the Cargo example pass against `c3408e4b` and
+against the current pin. The original nonplanar 4-by-4 matrix also passes its
+exact equality assertion when linked against the `c3408e4b` release artifact,
+returning
 `(lambda - 2*eps)^3 * (lambda - 2*eps + 1/2)`.
 
 The physical nonplanar Higgs–jet boundary calculation exposed a Symbolica
