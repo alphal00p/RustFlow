@@ -117,6 +117,15 @@ top-level tests, strict Python/stub-generation Clippy and formatting; its
 [archive](../reports/validation/2026-10-06-endpoint-cut-arithmetic-integration/summary.json)
 records the unchanged numerical sources and separate publication-wheel scope.
 
+The exact-source complex Taylor loops reconstruct a symmetric ball after each
+directed coefficient operation. On the native backend, they halve the
+nearest-rounded sum of the endpoints by scaling its MPFR exponent in place.
+Each radius still uses the larger of the two upward-rounded distances, so
+later operations receive the same center and radius at the same precision.
+The native kernel uses the standard division for nonfinite sums and exponent
+ranges that cannot represent two. The portable backend continues to use its
+standard ball arithmetic.
+
 ## Preceding checked release
 
 Library commit `3f1daea` was measured on 2026-10-05 against the original,

@@ -11,6 +11,8 @@ use symbolica::domains::float::{ComplexBall, FloatField, RealBall, RoundingDirec
 use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::prelude::*;
 
+#[path = "source/ball.rs"]
+mod ball;
 #[path = "source/polynomials.rs"]
 mod polynomials;
 

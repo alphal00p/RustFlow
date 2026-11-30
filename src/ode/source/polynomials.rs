@@ -84,7 +84,7 @@ fn multiply_by_point(interval: &RealBall, point: &RealBall) -> RealBall {
     } else {
         (lower, upper)
     };
-    RealBall::from_bounds(
+    ball::from_bounds(
         lower.mul_round(&point.center, precision, RoundingDirection::Down),
         upper.mul_round(&point.center, precision, RoundingDirection::Up),
     )
@@ -96,10 +96,15 @@ fn multiply_coefficient(left: &ComplexBall, right: &ComplexBall) -> ComplexBall 
         return left * right;
     }
 
-    ComplexBall::new(
-        multiply_by_point(&left.re, &right.re) - multiply_by_point(&left.im, &right.im),
-        multiply_by_point(&left.re, &right.im) + multiply_by_point(&left.im, &right.re),
-    )
+    let real = ball::sub(
+        &multiply_by_point(&left.re, &right.re),
+        &multiply_by_point(&left.im, &right.im),
+    );
+    let imaginary = ball::add(
+        &multiply_by_point(&left.re, &right.im),
+        &multiply_by_point(&left.im, &right.re),
+    );
+    ComplexBall::new(real, imaginary)
 }
 
 pub(super) fn shift_complex_source(
@@ -119,7 +124,7 @@ pub(super) fn shift_complex_source(
     for first in 0..degree {
         for j in (first..degree).rev() {
             let (lower, higher) = coefficients.split_at_mut(j + 1);
-            lower[j] = multiply_coefficient(&higher[0], center) + &lower[j];
+            lower[j] = ball::add_complex(&multiply_coefficient(&higher[0], center), &lower[j]);
         }
     }
     BallPolynomial::from_coefficients(
@@ -154,7 +159,7 @@ pub(super) fn multiply_complex_solution(
         }
         for &(j, right) in &right_terms {
             let sum = &mut coefficients[i + j];
-            *sum = multiply_coefficient(left, right) + &*sum;
+            *sum = ball::add_complex(&multiply_coefficient(left, right), sum);
         }
     }
     BallPolynomial::from_coefficients(ring, coefficients, variable.clone())
