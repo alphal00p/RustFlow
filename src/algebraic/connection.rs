@@ -830,6 +830,17 @@ fn divides_by_degree(factor: &Poly, poly: &Poly) -> bool {
     (0..poly.nvars()).all(|variable| factor.degree(variable) <= poly.degree(variable))
 }
 
+/// Whether an exact connection can hold that many epsilon orders.
+pub(crate) fn check_orders(orders: usize) -> Result<()> {
+    if (1..=1024).contains(&orders) {
+        Ok(())
+    } else {
+        Err(Error::Limit(
+            "an exact connection holds 1 to 1024 epsilon orders".into(),
+        ))
+    }
+}
+
 impl ExactConnection {
     /// Extract the exact data of `system` through `orders` epsilon orders,
     /// `A_0, ..., A_(orders - 1)`. The conversions of the entries run on up to
@@ -844,11 +855,7 @@ impl ExactConnection {
         context: &RunContext,
     ) -> Result<Self> {
         let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::ExactPreparation);
-        if orders == 0 || orders > 1024 {
-            return Err(Error::Limit(
-                "an exact connection holds 1 to 1024 epsilon orders".into(),
-            ));
-        }
+        check_orders(orders)?;
         for root in &system.roots {
             check_exponents(root.radicand.as_view())?;
         }

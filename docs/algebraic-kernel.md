@@ -68,7 +68,8 @@ A flow keeps the kernel with the most epsilon orders that a call has needed. The
 report of a call does not depend on the calls before it: a request for fewer orders
 than a kernel holds gives, to the last bit, the values, errors and diagnostics of a
 kernel with exactly as many. The construction of a kernel holds up only the calls
-that need it, not those that a finished kernel serves.
+that need it, not those that a finished kernel serves. Other numbers of epsilon orders
+than 1 to 1024 end in `Error::Limit`.
 
 ### As the engine of an application
 

@@ -10,7 +10,7 @@ mod uncertainty;
 
 use crate::algebraic::{
     AlgebraicKernel, AlgebraicKinematicSystem, AlgebraicSystem, CanonicalAlgebraicSystem,
-    CompiledAlgebraicSystem, KernelRequest, KernelSolution, PreparedAlgebraicSystem,
+    CompiledAlgebraicSystem, KernelRequest, KernelSolution, PreparedAlgebraicSystem, check_orders,
 };
 use crate::diffexp::{EpsilonSolution, EpsilonSystem, transport_epsilon};
 use crate::kinematics::{KinematicPath, KinematicSystem};
@@ -90,7 +90,8 @@ struct KernelSlot {
 impl SharedKernel {
     /// A kernel with at least `orders` epsilon orders. Callers for the same number
     /// wait for one construction. It does not hold up those whom a finished kernel
-    /// serves, nor the construction of another one.
+    /// serves, nor the construction of another one. A number that no kernel can hold
+    /// is refused, whatever kernels there are.
     fn get(
         &self,
         orders: usize,
@@ -101,6 +102,7 @@ impl SharedKernel {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
+        check_orders(orders)?;
         let finished = |slots: &BTreeMap<usize, Arc<KernelSlot>>| {
             slots
                 .range(orders..)
@@ -1149,7 +1151,8 @@ impl RustFlow<AlgebraicKinematicSystem> {
     /// one requires a Symbolica licence) and shared by all later calls for as many
     /// orders or fewer; their results do not depend on how many it holds. The
     /// transports build it themselves, on one thread, when it is missing. A
-    /// construction holds up only the calls that need its kernel.
+    /// construction holds up only the calls that need its kernel. Other numbers of
+    /// orders than 1 to 1024 are refused with [`Error::Limit`].
     pub fn kernel(
         &self,
         orders: usize,
@@ -2180,6 +2183,73 @@ mod shared_kernel_tests {
         assert_eq!(held(&shared), [4]);
         for orders in 1..=4 {
             assert_eq!(shared.get(orders, fails)?.orders(), 4);
+        }
+        Ok(())
+    }
+
+    /// A number of orders that no kernel holds is refused before any is built and after,
+    /// by the kernel of a general flow and by that of an algebraic one, and leaves nothing
+    /// behind.
+    #[test]
+    fn impossible_numbers_of_orders_are_refused() -> Result<()> {
+        let refused = [0, 1025, usize::MAX];
+        let unbuilt = || -> Result<AlgebraicKernel> { panic!("a kernel is built") };
+        let shared = SharedKernel::default();
+        for warm in [false, true] {
+            if warm {
+                shared.get(3, || kernel(3))?;
+            }
+            for orders in refused {
+                assert!(matches!(shared.get(orders, unbuilt), Err(Error::Limit(_))));
+            }
+            assert_eq!(shared.0.lock().unwrap().len(), usize::from(warm));
+        }
+
+        let (x, r) = (symbol!("shared_kernel::x"), symbol!("shared_kernel::r"));
+        let epsilon = symbol!("shared_kernel::eps");
+        let basis = [Atom::var(symbol!("shared_kernel::f"))];
+        let rooted = RustFlow::new_algebraic(
+            AlgebraicKinematicSystem {
+                epsilon,
+                derivatives: BTreeMap::from([(x, vec![vec![Atom::one() / Atom::var(r)]])]),
+                roots: vec![crate::algebraic::SquareRoot {
+                    symbol: r,
+                    radicand: Atom::var(x),
+                }],
+            },
+            &basis,
+            &Atom::one(),
+            Prescription::PlusI0,
+            "0 < x",
+        )?;
+        let rational = RustFlow::new(
+            KinematicSystem {
+                epsilon,
+                derivatives: BTreeMap::from([(x, vec![vec![Atom::one() / Atom::var(x)]])]),
+            },
+            &basis,
+            &Atom::one(),
+            Prescription::PlusI0,
+            "0 < x",
+        )?;
+        let context = RunContext::default();
+        for warm in [false, true] {
+            if warm {
+                assert_eq!(rooted.kernel(1, 1, &context)?.orders(), 1);
+                assert_eq!(rational.kernel(1, 1, &context)?.orders(), 1);
+            }
+            for orders in refused {
+                let results = [
+                    rooted.kernel(orders, 1, &context),
+                    rational.kernel(orders, 1, &context),
+                ];
+                for result in results {
+                    assert!(matches!(result, Err(Error::Limit(_))));
+                }
+            }
+            for shared in [&rooted.kernel, &rational.kernel] {
+                assert_eq!(shared.0.lock().unwrap().len(), usize::from(warm));
+            }
         }
         Ok(())
     }
