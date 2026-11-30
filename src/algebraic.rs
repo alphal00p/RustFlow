@@ -35,7 +35,7 @@ use crate::{
     Prescription, Result, RunContext,
 };
 pub use canonical::CanonicalAlgebraicSystem;
-pub(crate) use kernel::KERNEL_PROVENANCE;
+pub(crate) use kernel::{ALGEBRAIC_KERNEL_PROVENANCE, KERNEL_PROVENANCE};
 pub use kernel::{
     AlgebraicKernel, CanonicalKernel, KernelDiagnostics, KernelRequest, KernelSolution,
 };

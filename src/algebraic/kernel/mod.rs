@@ -84,6 +84,9 @@ const CONJUGATE_SHARE: f64 = 1e-3;
 /// [`crate::RustFlow::transport_from`]. Text for people only: the evidence
 /// kind is the typed [`crate::transport_cache::EvidenceKind`].
 pub(crate) const KERNEL_PROVENANCE: &str = "single numerical pass of the canonical kernel";
+/// The same for the [`AlgebraicKernel`].
+pub(crate) const ALGEBRAIC_KERNEL_PROVENANCE: &str =
+    "single numerical pass of the algebraic kernel";
 
 // ---------------------------------------------------------------------------
 // Exact data
