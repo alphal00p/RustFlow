@@ -1,0 +1,216 @@
+{
+ "licence": "CC-BY-SA-4.0",
+ "checksums": "SHA-256 unless stated otherwise; the records are paths inside the archives",
+ "fixtures": {
+  "one-loop.json": {
+   "sha256": "36fbd3d5b2dddb025eae9a4a7ee18cd5123cd07212605eda78bb87b21ceb9861",
+   "equations": "all 14 masters of the one-loop basis"
+  },
+  "elliptic-sector.json": {
+   "sha256": "8798363abf994cba24ec781fa8371f7b08de5add71d2f52f3b949d635ea88286",
+   "equations": "the 42 masters that master 206 (counted from zero) of the two-loop basis depends on, itself included"
+  }
+ },
+ "dataset": {
+  "doi": "10.14428/DVN/046TAO",
+  "title": "LINLO_pp_hj_boundary_conditions",
+  "repository": "UCLouvain Dataverse",
+  "author": "V. Hirschi",
+  "version": "1.0",
+  "year": 2022,
+  "licence": "CC-BY-SA-4.0",
+  "archives": {
+   "1LCombined.tar.gz": {
+    "bytes": 536884716,
+    "md5": "ccf45fe36302d2d30ea5d26179d1d61e"
+   },
+   "2LCombined_part1.tar.gz": {
+    "bytes": 4824601163,
+    "md5": "f29bac556f2e06ddcb08278609bda119"
+   },
+   "2LCombined_part2.tar.gz": {
+    "bytes": 2844588399,
+    "md5": "5a33bbc2f10cd841fc4f3314d4a98579"
+   },
+   "2LCombined_part3.tar.gz": {
+    "bytes": 3818947557,
+    "md5": "486cd75537512a296a3fdc422f6419ee"
+   },
+   "2LCombined_part4.tar.gz": {
+    "bytes": 3817191954,
+    "md5": "f23950525223ab2ae87819ee63651d51"
+   }
+  },
+  "records": {
+   "one-loop.json": {
+    "top-999-6": {
+     "file": "1LCombined/DataPoints/2cf4d67874e52fc9934e93d9a8d1dcf4f8eaa0cbcdc40182802c01032821d029.m",
+     "sha256": "35af7c23b2aa73f9cb6c35e1b32bf6c0dc72490975b6bd72cf9bd0932d3d07a3"
+    },
+    "top-1002-6": {
+     "file": "1LCombined/DataPoints/d83f8405f64c2437b5eba3ddeb2bd085be6a839621e713d44d317b947810c834.m",
+     "sha256": "1fa0cf204025830a2d1eb9313d1d20e41f1cafa47521745530b52a19b08685fb"
+    },
+    "top-999-7": {
+     "file": "1LCombined/DataPoints/907c57e93c0ea483a707c19d710550fdd38fa30d0196a99a0fccd84f4488f605.m",
+     "sha256": "2350ee3b499137a023b9bdb4c49c5938b9ba3f8e98bb4c9d0f5206cab4440a7b"
+    },
+    "top-129-21": {
+     "file": "1LCombined/DataPoints/7875df31d5e959fce0ffb87bf88f57d3ccbcb402944cdeec71182738aa66c4b6.m",
+     "sha256": "920717b4540ef2f58e039fc7bfd02336bfce6010e95761028480aedfee6efad5"
+    },
+    "top-132-21": {
+     "file": "1LCombined/DataPoints/f3cd6d241580fe8eea06c378fc4cc7bab99543a99cf2ccedd7c66a292a9141c4.m",
+     "sha256": "f56b59e55075d986cbbf9e51761fb192a52363203cf8889d38a3e678bbd5ecb2"
+    },
+    "top-129-20": {
+     "file": "1LCombined/DataPoints/c25bc72d68e9d3d99af782663d883dadd839d48f7363d601f866b5a2a3f49e09.m",
+     "sha256": "9bd9dc10f57484b7e9e7d223394a39375bc333e7de834d910245f69462715293"
+    },
+    "top-342-10": {
+     "file": "1LCombined/DataPoints/6d57ed31cb178dc54181d35784ef40d59219ddabb8ee90289496de29ff5826ea.m",
+     "sha256": "499509dd74c24ffb2f59d729c91a6c4717dbc7b84cb49472894dca96a98ba532"
+    },
+    "top-345-10": {
+     "file": "1LCombined/DataPoints/fa80b291293a0d3c4fe9a35fced3e9d2438eed44b08214a86ce097b19f8d18ec.m",
+     "sha256": "9c6d4236bf2a7b249c892e054791cddc2d1de690f6671a7a48d29685719a4709"
+    },
+    "top-348-10": {
+     "file": "1LCombined/DataPoints/269337a1f56ba111383c785e0b13229a90ad6935e4ab25e2ff9e2eb9bd093c05.m",
+     "sha256": "c96f3efec0f58d3a7c82f572df396c37588ab16c815d26c7e44479b60ec2ba4b"
+    },
+    "top-351-10": {
+     "file": "1LCombined/DataPoints/d42402adcdc33e0c5c31c3e323fed64b5329615e90756cb63fcd3f9a9df2f439.m",
+     "sha256": "a704dac5ed1e2ad469f89e78140aecf203e98715ee5eb9b4e2cc12249019d3b0"
+    },
+    "bottom-999-6": {
+     "file": "1LCombined/DataPoints/e0d92cab8361a2d857196efaa0f4b7b5d83d2f710b6983e6754f6f13f9238bcd.m",
+     "sha256": "2051047881ac630037fd7b70abe75fc437ad8b67bed0b716d4bbe407713a3b45"
+    },
+    "bottom-1002-6": {
+     "file": "1LCombined/DataPoints/ee4d0991c8ce333f22a140180ef6c4bd073b9b7e9e30781fda40f6b966d6b516.m",
+     "sha256": "f0f677f24f64d4d5b2667aeb6ce6fb436f80dd2155132b0177b933fe2d199e45"
+    },
+    "bottom-999-7": {
+     "file": "1LCombined/DataPoints/abb513fc1dea6d5be91a3982c51601b30d359875bc4cbdf63fa06ee1da8d0c85.m",
+     "sha256": "6d6902059e697667ed9d5a9bfef06b1b1abe138d750e7f55cfe5c23d893055b2"
+    },
+    "bottom-129-21": {
+     "file": "1LCombined/DataPoints/3a7913447237ebb5db96cd358609f52fe3fa15b646c2cf59bb3f8a864606ae64.m",
+     "sha256": "aafebed5f6cd38b8e0100fd951387098e79f72d44bf914f970eb9c3bf5c14386"
+    },
+    "bottom-132-21": {
+     "file": "1LCombined/DataPoints/bcb45a0c952a26980c5a72f61f8f7b32714ab6d2127062f2a2a90be1daf5a5ae.m",
+     "sha256": "cf3139b538ba8f0a5f627816cb41b2513121f381eb9a73b576b50ef592fcbd61"
+    },
+    "bottom-30069-0": {
+     "file": "1LCombined/DataPoints/1f0e2512ee4ffb441dc68fcff4efa9916ff4a8d29d2cf81b907a343a6f40a305.m",
+     "sha256": "285438ccd01bca1ee52e5801ba2eb958ab6d1d5d7aa0a1c107874dad27b0be50"
+    },
+    "bottom-30099-0": {
+     "file": "1LCombined/DataPoints/209659fa929ad6e49bcb9e94ed963daae6287caad69d9dc6442c9ef8cb1968cc.m",
+     "sha256": "ac9a6af1cabbab96a5c50af668dca9947b4205c2e2e3ec6029bf06c7bd022125"
+    }
+   },
+   "elliptic-sector.json": {
+    "top-999-6": {
+     "file": "2LCombined/DataPoints/2cf4d67874e52fc9934e93d9a8d1dcf4f8eaa0cbcdc40182802c01032821d029.m",
+     "sha256": "0cf2af3e037db2e1c86bd49e21d5a1c05ba6c5dc81753359e11f903e15117375"
+    },
+    "top-1002-6": {
+     "file": "2LCombined/DataPoints/d83f8405f64c2437b5eba3ddeb2bd085be6a839621e713d44d317b947810c834.m",
+     "sha256": "04a541a574e2e19b66bbb08d72f12e3e6858b5aa3f026c00c3da3a084c0dbee1"
+    },
+    "top-999-7": {
+     "file": "2LCombined/DataPoints/907c57e93c0ea483a707c19d710550fdd38fa30d0196a99a0fccd84f4488f605.m",
+     "sha256": "3505a4cde69d51aa98df6e36ee8542cbb0a4edec2fdb23fb817a16d4ab1997c2"
+    },
+    "top-129-21": {
+     "file": "2LCombined/DataPoints/7875df31d5e959fce0ffb87bf88f57d3ccbcb402944cdeec71182738aa66c4b6.m",
+     "sha256": "8ec8e9c0dcf376f5f0d18c6b92da0998967138cf33c173498e4ced2736d0b7be"
+    },
+    "top-132-21": {
+     "file": "2LCombined/DataPoints/f3cd6d241580fe8eea06c378fc4cc7bab99543a99cf2ccedd7c66a292a9141c4.m",
+     "sha256": "cb48cc9df80a86bb6b6faade9cfc21e9aa611bb495fc52bd97e6e1d16c24c6e7"
+    },
+    "top-129-20": {
+     "file": "2LCombined/DataPoints/c25bc72d68e9d3d99af782663d883dadd839d48f7363d601f866b5a2a3f49e09.m",
+     "sha256": "5dffd4766d91e7a82a2f6c833ed979f68aa48eb5803c013f015f13e6343a8ddd"
+    },
+    "top-342-10": {
+     "file": "2LCombined/DataPoints/6d57ed31cb178dc54181d35784ef40d59219ddabb8ee90289496de29ff5826ea.m",
+     "sha256": "4c12b84076616d4dbb63626995abd6ec6e7d9a9156706e773ce87630bb0de614"
+    },
+    "top-345-10": {
+     "file": "2LCombined/DataPoints/fa80b291293a0d3c4fe9a35fced3e9d2438eed44b08214a86ce097b19f8d18ec.m",
+     "sha256": "cd07eaca23b9764258b0c6c3cd3d62f99f5e933000b3fdb994d01db9da213a14"
+    },
+    "top-348-10": {
+     "file": "2LCombined/DataPoints/269337a1f56ba111383c785e0b13229a90ad6935e4ab25e2ff9e2eb9bd093c05.m",
+     "sha256": "55a6ebec2878eb9bee31818198bcb79c58231d0081c7ec6b09e670a63ae30225"
+    },
+    "top-351-10": {
+     "file": "2LCombined/DataPoints/d42402adcdc33e0c5c31c3e323fed64b5329615e90756cb63fcd3f9a9df2f439.m",
+     "sha256": "515efbffc7f60934cb3ae7b16520d513e876001020806157ad1ffd0bdcb2cdcc"
+    },
+    "bottom-999-6": {
+     "file": "2LCombined/DataPoints/e0d92cab8361a2d857196efaa0f4b7b5d83d2f710b6983e6754f6f13f9238bcd.m",
+     "sha256": "5bd75067ca93b413e23939015c079d13f36197dcdd0fa0fc7feea9e59c0eb51b"
+    },
+    "bottom-1002-6": {
+     "file": "2LCombined/DataPoints/ee4d0991c8ce333f22a140180ef6c4bd073b9b7e9e30781fda40f6b966d6b516.m",
+     "sha256": "eeea7e4ddf9a0621fb64f3de90aa6dc215b07c8cafad05ef343c01d0b03f32bb"
+    },
+    "bottom-999-7": {
+     "file": "2LCombined/DataPoints/abb513fc1dea6d5be91a3982c51601b30d359875bc4cbdf63fa06ee1da8d0c85.m",
+     "sha256": "560cc5d2c7c64214f63f36539bc8051b0f8d242858454c03f290a21448bd44c7"
+    },
+    "bottom-129-21": {
+     "file": "2LCombined/DataPoints/3a7913447237ebb5db96cd358609f52fe3fa15b646c2cf59bb3f8a864606ae64.m",
+     "sha256": "75731098b5d2f8126e07a94394ffafa6018f8ae50a5190be2e41ff406d7f1f40"
+    },
+    "bottom-132-21": {
+     "file": "2LCombined/DataPoints/bcb45a0c952a26980c5a72f61f8f7b32714ab6d2127062f2a2a90be1daf5a5ae.m",
+     "sha256": "b0625d858c557e5bf43db06ea0244767e56c46b9513d20df35ed3ea683f620e7"
+    },
+    "bottom-30069-0": {
+     "file": "2LCombined/DataPoints/1f0e2512ee4ffb441dc68fcff4efa9916ff4a8d29d2cf81b907a343a6f40a305.m",
+     "sha256": "8264a13f519ea18d7cbe644ff30538be564eb17efc8a0eb8d1f84e0a2733eb57"
+    },
+    "bottom-30099-0": {
+     "file": "2LCombined/DataPoints/209659fa929ad6e49bcb9e94ed963daae6287caad69d9dc6442c9ef8cb1968cc.m",
+     "sha256": "17d949a59d2b046b233de3442f8fbbf198d072294f1ccc7e74f3c6116e873fe3"
+    }
+   }
+  }
+ },
+ "equations": {
+  "work": "arXiv:2206.10490",
+  "authors": [
+   "R. Bonciani",
+   "V. Del Duca",
+   "H. Frellesvig",
+   "M. Hidding",
+   "V. Hirschi",
+   "F. Moriello",
+   "G. Salvatori",
+   "G. Somogyi",
+   "F. Tramontano"
+  ],
+  "plugin": {
+   "name": "linlo_pp_hj",
+   "commit": "fdb93682903aa2f284cadcae43abe0ac1ca0ac82"
+  },
+  "sessions": {
+   "ComputationFormFac_PPHJ_Shared/Dependencies/Server/Sessions/1L.mx": "6c59e11e4289c1142baf10166dcd533c1823bd3cfe237c0ae040386712f6636c",
+   "ComputationFormFac_PPHJ_Shared/Dependencies/Server/Sessions/2L.mx": "1f4a72878884142f41f0a7ed6529de2e212a12da85ae9a70d679b52baec06ec4"
+  },
+  "read": "DiffExp`Private`ExpansionMatrices",
+  "tools": "Wolfram Language 15.0.1, DiffExp 1.0.8",
+  "export": {
+   "1L.json": "8cf3f95620e20e7222d04815dd53aafd8d29aaf67341bba0e130288168c9a84e",
+   "2L.json": "48a81ad8966d99d60bb5e70bc64f665106df0631c15bb7b8ea68603b6097ee72"
+  },
+  "checks": "the export read back is identical (SameQ) to the matrices of the sessions; the entries agree at random rational points"
+ }
+}
