@@ -92,40 +92,68 @@ fn observed_tail(terms: &[f64], ratio: f64) -> Option<f64> {
     ))
 }
 
+/// Terms below this fraction of the largest of the last three terms of a
+/// series are insignificant for its observed decay (see [`last_tail`]).
+const INSIGNIFICANT: f64 = 1.0 / (1u64 << 40) as f64;
+
 /// The geometric tail of a series from its last six terms, carried by their
 /// observed decay where that is slower than `ratio`: of the largest of the
-/// last three over the largest of the three before, or, where those vanish,
-/// over the last nonzero term before them. `None` where that decay exceeds
-/// [`OBSERVED_DECAY_LIMIT`], or where no earlier term is nonzero.
+/// last three over the largest of the three before; where those are
+/// insignificant next to it (below [`INSIGNIFICANT`] of it), the smallest
+/// decay to it from a significant term before them, at their separation; and
+/// where the last three vanish, the same for the three before them. `None` where that decay
+/// exceeds [`OBSERVED_DECAY_LIMIT`], where no earlier term is significant, and
+/// where the last significant term of the last six rises above every
+/// significant one before it there carried by that limit (growth that the
+/// largest terms of two blocks miss). NaN where a term is.
 fn last_tail(terms: &[f64], ratio: f64) -> Option<f64> {
     let n = terms.len();
     let mut decay = ratio;
-    if n >= 7 {
-        let largest = |range: Range<usize>| terms[range].iter().copied().fold(0.0, nan_max);
-        let last = largest(n - 3..n);
-        let before = largest(n - 6..n - 3);
-        if last > 0.0 {
-            let observed = if before > 0.0 {
+    if n >= 7 && !terms.iter().any(|term| term.is_nan()) {
+        let largest = |range: Range<usize>| terms[range].iter().copied().fold(0.0, f64::max);
+        let (last, before) = (largest(n - 3..n), largest(n - 6..n - 3));
+        // The block of three whose largest term is the last nonzero one of
+        // the last six, and that term.
+        let (end, top) = if last > 0.0 {
+            (n - 3, last)
+        } else {
+            (n - 6, before)
+        };
+        if top > 0.0 {
+            let significant = |term: f64| term > 0.0 && term >= top * INSIGNIFICANT;
+            let observed = if end == n - 3 && significant(before) {
                 (last / before).cbrt()
             } else {
-                // A lacunary series whose terms vanish in the block before:
-                // the decay from its last earlier nonzero term to the
-                // largest of the last three, which a series that only starts
-                // there does not have.
-                let (index, earlier) = terms[..n - 6]
+                // A lacunary series whose terms nearly vanish in the block
+                // before, as between the bursts of `(x/4)^9` in a logarithm:
+                // the smallest decay to the largest term of the block from an
+                // earlier significant term, at their separation, which is
+                // that from the previous burst rather than from the smaller
+                // terms that follow it. A series whose last terms rise from
+                // insignificant ones has none.
+                let position = (end..end + 3)
+                    .max_by(|&i, &j| terms[i].total_cmp(&terms[j]))
+                    .unwrap_or(end + 2);
+                terms[..end]
                     .iter()
                     .enumerate()
-                    .rev()
-                    .find(|&(_, &term)| term > 0.0)?;
-                let position = (n - 3..n)
-                    .max_by(|&i, &j| terms[i].total_cmp(&terms[j]))
-                    .unwrap_or(n - 1);
-                (last / earlier).powf(1.0 / (position - index) as f64)
+                    .filter(|&(_, &term)| significant(term))
+                    .map(|(index, &earlier)| (top / earlier).powf(1.0 / (position - index) as f64))
+                    .reduce(f64::min)?
             };
+            if let Some(latest) = (n - 6..n).rev().find(|&j| significant(terms[j])) {
+                let envelope = (n - 6..latest)
+                    .filter(|&i| significant(terms[i]))
+                    .map(|i| terms[i] * OBSERVED_DECAY_LIMIT.powi((latest - i) as i32))
+                    .reduce(f64::max);
+                if envelope.is_some_and(|envelope| terms[latest] > envelope) {
+                    return None;
+                }
+            }
             if observed.is_nan() || observed > OBSERVED_DECAY_LIMIT {
                 return None;
             }
-            decay = nan_max(decay, observed);
+            decay = decay.max(observed);
         }
     }
     Some(geometric_tail(terms, decay))
@@ -165,6 +193,35 @@ pub(super) enum PartTail {
         normalized: Vec<f64>,
         complete: bool,
     },
+    /// A part that is a polynomial along the segment of a degree beyond
+    /// `MAX_TAIL_LENGTH`, expanded to the order only: its tail from this
+    /// degree and the distance of its zeros (see [`zeros_bound`]).
+    Zeros(usize),
+}
+
+/// Upper bound of the tail beyond the order `N` of the logarithmic
+/// derivative of a polynomial of degree `degree` on the disk `|m| <= span`,
+/// whose zeros `z_j` are singular points, at least `R = span / ratio` away:
+/// the tail is `-sum_j (m / z_j)^N / (z_j - m)`, so it is at most
+/// `degree ratio^(N+1) / (span (1 - ratio))`; tight where the zeros cluster.
+/// The distance of the nearest singular point is a lower bound up to the
+/// relative accuracy `1e-6` of its binary64 evaluation (see
+/// `Singularities::radius`), which the margin covers. The power has a wide
+/// exponent: a far singular point gives a tail far below the binary64 range,
+/// which a large coefficient of the solution may multiply.
+fn zeros_bound(degree: usize, order: usize, span: f64, ratio: f64) -> Wide {
+    let ratio = ratio * (1.0 + 1e-5);
+    if ratio.is_nan() || ratio >= 1.0 {
+        return Wide::from(if ratio.is_nan() {
+            f64::NAN
+        } else {
+            f64::INFINITY
+        });
+    }
+    (0..=order)
+        .fold(Wide::from(degree as f64), |power, _| power.times(ratio))
+        .over(span * (1.0 - ratio))
+        .times(1.0 + 1e-12)
 }
 
 impl PartTail {
@@ -173,6 +230,7 @@ impl PartTail {
     pub(super) fn polynomial_degree(&self) -> usize {
         match self {
             Self::Polynomial { normalized, .. } => normalized.len(),
+            Self::Zeros(degree) => *degree,
             Self::Observed { .. } => 0,
         }
     }
@@ -182,13 +240,12 @@ impl PartTail {
     /// distance of the nearest singular point and `powers` are the powers of
     /// `span` to `order`, with a wide exponent.
     ///
-    /// For a polynomial of degree `d`, the smaller of two bounds. Its zeros
-    /// `z_j` are singular points, at least `R = span / ratio` away, and the
-    /// tail is `-sum_j (m / z_j)^N / (z_j - m)`, so it is at most
-    /// `d ratio^(N+1) / (span (1 - ratio))`; tight where the zeros cluster.
-    /// And `sup |R| / inf |L|` with `|L(m) / L_0| >= (1 - ratio)^d` and
+    /// For a polynomial of degree `d`, the smaller of two bounds: that of its
+    /// zeros (see [`zeros_bound`]), and `sup |R| / inf |L|` with
+    /// `|L(m) / L_0| >= (1 - ratio)^d` and
     /// `|L(m) / L_0| >= 1 - sum_k |L_k / L_0| span^k`; tight where the zeros'
     /// contributions cancel, as for a nearly constant letter of high degree.
+    /// Beyond `MAX_TAIL_LENGTH`, that of its zeros alone.
     /// Otherwise the terms of the series beyond `N` and the estimate of the
     /// rest from all its terms ([`observed_tail`]): an estimate, not a bound,
     /// for letters with roots that vary along the segment. `None` asks for a
@@ -212,24 +269,14 @@ impl PartTail {
                 if remainder.is_empty() {
                     return Some(Wide::ZERO);
                 }
-                // The distance of the nearest singular point carries the
-                // relative accuracy 1e-6 of its binary64 evaluation.
+                let zeros = zeros_bound(normalized.len(), order, span, ratio);
+                // With the margin of `zeros_bound` for the accuracy of the
+                // distance of the nearest singular point.
                 let ratio = ratio * (1.0 + 1e-5);
                 if ratio.is_nan() || ratio >= 1.0 {
-                    return Some(Wide::from(if ratio.is_nan() {
-                        f64::NAN
-                    } else {
-                        f64::INFINITY
-                    }));
+                    return Some(zeros);
                 }
                 let degree = normalized.len() as f64;
-                // `ratio^(N+1)` with a wide exponent: a far singular point
-                // gives a tail far below the binary64 range, which a large
-                // coefficient of the solution may multiply.
-                let zeros = (0..=order)
-                    .fold(Wide::from(degree), |power, _| power.times(ratio))
-                    .over(span * (1.0 - ratio))
-                    .times(1.0 + 1e-12);
                 let sum = remainder.iter().rev().fold(0.0, |sum, &r| sum * span + r);
                 let numerator = mul_up(powers[order], sum);
                 let below = nan_max(
@@ -246,23 +293,60 @@ impl PartTail {
                 };
                 Some(quotient.smaller(zeros))
             }
+            Self::Zeros(degree) => Some(zeros_bound(*degree, order, span, ratio)),
             Self::Observed {
                 scale,
                 normalized,
                 complete,
             } => {
-                let mut terms = Vec::with_capacity(normalized.len());
-                let mut power = 1.0;
-                for &modulus in normalized {
-                    terms.push(modulus * power);
-                    power = mul_up(power, span);
-                }
-                let beyond = terms.iter().skip(order).sum::<f64>();
-                if !complete && (beyond.is_nan() || beyond <= 0.0) {
+                if !complete
+                    && !normalized
+                        .iter()
+                        .skip(order)
+                        .any(|&m| m > 0.0 || m.is_nan())
+                {
                     return None;
                 }
-                let slack = underflow_slack(terms.len(), normalized.iter().any(|&m| m > 0.0));
-                Some(scale.times(beyond + observed_tail(&terms, ratio)? + slack))
+                let length = normalized.len();
+                let slack = underflow_slack(length, normalized.iter().any(|&m| m > 0.0));
+                if (length.max(1) - 1) as f64 * span.log2() > -1000.0 {
+                    // Every power of the span lies in the binary64 normal
+                    // range.
+                    let mut terms = Vec::with_capacity(length);
+                    let mut power = 1.0;
+                    for &modulus in normalized {
+                        terms.push(modulus * power);
+                        power = mul_up(power, span);
+                    }
+                    let beyond = terms.iter().skip(order).sum::<f64>();
+                    return Some(scale.times(beyond + observed_tail(&terms, ratio)? + slack));
+                }
+                // On a step short enough for a power of the span to leave
+                // the binary64 range, the terms relative to the largest one,
+                // formed with wide exponents: a power raised to the floor of
+                // that range would stop decaying with the step, and with it
+                // the decay that a shorter step brings.
+                let mut power = Wide::from(1.0);
+                let wide = normalized
+                    .iter()
+                    .map(|&modulus| {
+                        let term = power.times(modulus);
+                        power = power.times(span);
+                        term
+                    })
+                    .collect::<Vec<_>>();
+                let top = wide.iter().fold(Wide::ZERO, |top, &term| top.larger(term));
+                if top.exponent().is_none() {
+                    // Zero, or NaN.
+                    return Some(scale.product(top));
+                }
+                let terms = wide.iter().map(|term| term.ratio(top)).collect::<Vec<_>>();
+                let beyond = terms.iter().skip(order).sum::<f64>();
+                Some(
+                    scale
+                        .product(top)
+                        .times(beyond + observed_tail(&terms, ratio)? + slack),
+                )
             }
         }
     }
@@ -1113,8 +1197,20 @@ impl<A: Arithmetic> Run<'_, A> {
                     };
                 }
             }
+            // Integrals beyond the binary64 range ask for the raised order or
+            // a shorter step, like a truncation bound beyond it, where the
+            // entries' tails bring them; a coefficient of the connection or of
+            // the solution beyond that range (a constant of `10^310`, a value
+            // of `10^400`) has no binary64 account at any step.
             if !integrated_norm.is_finite() || entry_integrals.iter().any(|x| !x.is_finite()) {
-                return Err(nonfinite_account());
+                if integrated_norm.is_nan()
+                    || entry_integrals.iter().any(|x| x.is_nan())
+                    || matrix_moduli.iter().flatten().any(|m| m.is_infinite())
+                    || solution_scales.iter().any(|scale| !scale.is_finite())
+                {
+                    return Err(nonfinite_account());
+                }
+                continue;
             }
             let mut truncation = 0.0_f64;
             let mut rounding = 0.0_f64;
@@ -1151,7 +1247,10 @@ impl<A: Arithmetic> Run<'_, A> {
                 let noise = 4.0 * ar.rounding(mul_up(span, nan_max(end_scale[i], middle_scale[i])));
                 let horner_rounding = 4.0 * ar.rounding(sums[i]);
                 let local_rounding = noise + kernel_rounding[i] + horner_rounding;
-                if !local_truncation.is_finite() || !local_rounding.is_finite() {
+                // A truncation bound beyond the binary64 range misses the
+                // budget like any other: the order is raised or the step
+                // halved. NaN, or rounding beyond that range, ends the run.
+                if local_truncation.is_nan() || !local_rounding.is_finite() {
                     return Err(nonfinite_account());
                 }
                 if local_truncation + local_rounding > self.budget * scale {

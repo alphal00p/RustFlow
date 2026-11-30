@@ -1,37 +1,68 @@
 //! Singular points of the connection on one straight line.
 //!
 //! Whether a singular polynomial vanishes on the closed segment is decided
-//! exactly: both ends by evaluation, the interior by Sturm's theorem applied to
-//! the square-free part of the greatest common divisor of the real and
-//! imaginary parts of the restricted polynomial, all over the rationals. The
-//! zeros themselves choose the steps, and the distance of the nearest one
-//! bounds the tails of the letters that are polynomials along the segment
-//! (`PartTail::bound`, with a margin for its relative accuracy `1e-6`). They
-//! are computed from the square-free part over the Gaussian rationals in
-//! multiprecision and kept
-//! at `ZERO_BITS` next to their binary64 images: a distance from a chart
-//! center that binary64 cannot resolve, for a zero next to an end of the
-//! segment or next to the real line, is recomputed from the exact center and
-//! the multiprecision zero.
+//! exactly: both ends by evaluation, the interior by Descartes' rule of signs
+//! or by Sturm's theorem applied to the square-free part of the greatest
+//! common divisor of the real and imaginary parts of the restricted
+//! polynomial, all over the rationals. The zeros themselves choose the steps,
+//! and a lower bound of the distance of the nearest one bounds the tails of
+//! the letters that are polynomials along the segment (`PartTail::bound`).
+//!
+//! The zeros of linear restrictions, and the double zero of a real quadratic,
+//! are exact Gaussian rationals. The others are approximated in
+//! multiprecision: by the quadratic formula from the exact discriminant, or by
+//! the checked numerical root finder, applied to the exact square-free part
+//! only where it refuses the restriction itself (a line tangent to a singular
+//! surface has repeated zeros). Where one of them lies next to the segment,
+//! every zero of such a polynomial lies within an inclusion radius of one of
+//! its approximations, from their Weierstrass corrections and the bounds of
+//! their rounding; where a radius is not small next to the distance of its
+//! approximation from the segment, the zeros are computed again at doubled
+//! precision. The distance from a chart center is reduced by the inclusion
+//! radius. Where binary64 cannot resolve it, for a
+//! zero next to an end of the segment or next to the real line, it is
+//! computed exactly from the exact center and the exact zero or
+//! approximation, and rounded down.
 use super::*;
+use symbolica::domains::float::RoundingDirection;
 
 /// A Gaussian rational `re + i im`.
 type Gaussian = (Rational, Rational);
 
-/// Bits at which the zeros are kept for distances below the binary64
-/// resolution.
+/// Bits at which the approximate zeros near the segment are kept at least.
 const ZERO_BITS: u32 = 256;
 
-/// Distances below this fraction of `max(1, |zero|)` are recomputed in
-/// multiprecision; above it the binary64 distance is accurate to `1e-6`.
+/// Bits beyond which approximate zeros are not refined: a chart center
+/// closer than `2^-1022` to a singular point is refused anyway (see
+/// `Run::step`).
+const MAX_ZERO_BITS: u32 = 2048;
+
+/// The largest fraction of the distance of an approximate zero from the
+/// segment that its inclusion radius may reach before the approximations of
+/// its polynomial are refined.
+const INCLUSION_FRACTION: f64 = 1.0 / (1u64 << 30) as f64;
+
+/// Zeros within this fraction of `max(1, |zero|)` of the segment get
+/// inclusion radii: only they can come closer to a chart center than the
+/// binary64 resolution of the distance (see [`Singularities::radius`]).
+const NEAR_SEGMENT: f64 = 1.0 / (1u64 << 20) as f64;
+
+/// Distances below this fraction of `max(1, |zero|)` are computed exactly;
+/// above it the binary64 distance is accurate to `1e-6`.
 const BINARY64_RESOLUTION: f64 = 1.0 / (1u64 << 30) as f64;
 
-/// Singular parameters of one line, for step selection.
+/// Singular parameters of one line, for step selection and the tails of the
+/// letters that are polynomials along the segment.
 pub(super) struct Singularities {
     /// Binary64 images `(re, im)` of the zeros.
     pub(super) points: Vec<(f64, f64)>,
-    /// The same zeros at `ZERO_BITS`.
-    pub(super) precise: Vec<C>,
+    /// The zeros as Gaussian rationals: exact where they are rational,
+    /// otherwise the approximations whose images are `points`.
+    zeros: Vec<Gaussian>,
+    /// Upper bounds of the inclusion radii: every zero of a singular
+    /// polynomial lies within `inclusion[i]` of one of the `zeros[i]` of that
+    /// polynomial. Zero for exact zeros.
+    inclusion: Vec<f64>,
 }
 
 /// Minimum of two distances that keeps a NaN instead of dropping it.
@@ -43,37 +74,240 @@ fn nan_min(a: f64, b: f64) -> f64 {
     }
 }
 
+/// A lower bound in binary64 of the square root of a nonnegative rational;
+/// below the binary64 normal range it may lose its relative accuracy, where
+/// `Run::step` refuses a distance anyway.
+fn sqrt_down(square: &Rational) -> f64 {
+    if square.is_zero() {
+        return 0.0;
+    }
+    let root = Float::from_rational_round(square, 128, RoundingDirection::Down)
+        .sqrt()
+        .to_f64();
+    // The square root at 129 bits and its conversion each round to the
+    // nearest: together less than `2^-52` above.
+    root * (1.0 - 2.0 * f64::EPSILON)
+}
+
+/// An upper bound in binary64 of a nonnegative multiprecision number.
+fn above_in_binary64(value: &Float) -> f64 {
+    if value.is_zero() {
+        return 0.0;
+    }
+    let rounded = value.to_f64();
+    if rounded < f64::MIN_POSITIVE {
+        return f64::MIN_POSITIVE;
+    }
+    // One rounding to the nearest, at most `2^-53` below.
+    rounded * (1.0 + 2.0 * f64::EPSILON)
+}
+
+/// A lower bound of the distance from `zero` to the real segment `[0, 1]`.
+fn segment_distance(zero: &Gaussian) -> f64 {
+    let one = Rational::one();
+    let gap = if zero.0.is_negative() {
+        zero.0.clone()
+    } else if zero.0 > one {
+        &zero.0 - &one
+    } else {
+        Rational::zero()
+    };
+    sqrt_down(&(&(&gap * &gap) + &(&zero.1 * &zero.1)))
+}
+
+/// Upper bounds of the inclusion radii `n |W_i|` of distinct approximations
+/// `z_i` of all `n` zeros of `line`, a polynomial of degree `n`, with at most
+/// `bits` bits each, from the Weierstrass corrections
+/// `W_i = line(z_i) / (a_n prod_{j != i} (z_i - z_j))`: every zero of `line`
+/// lies within `n |W_i|` of some `z_i`. Lagrange interpolation at the `z_i`
+/// gives `line(x) = a_n prod_j (x - z_j) (1 + sum_i W_i / (x - z_i))`, which
+/// away from the `z_i` vanishes only where `sum_i |W_i| / |x - z_i| >= 1`.
+///
+/// The corrections are evaluated with 64 bits more than the approximations,
+/// rounded to the nearest, and bounded with the a priori bounds of their
+/// rounding: with the unit roundoff `u` and `gamma_m = m u / (1 - m u)`, a
+/// complex product is within `2 sqrt(2) u` of the modulus of the exact one,
+/// a sum or difference and a rounded coefficient within `u`, so Horner's
+/// scheme is within `gamma_{4n+2} sum_k |a_k| |z|^k` of `line(z)`, and the
+/// product within `gamma_{4n}` of its modulus. Infinite for coinciding
+/// approximations.
+fn inclusion_radii(line: &[Gaussian], zeros: &[C], bits: u32) -> Vec<f64> {
+    use RoundingDirection::{Down, Up};
+    let n = zeros.len();
+    if line.len() != n + 1 {
+        return vec![f64::INFINITY; n];
+    }
+    let prec = bits + 64;
+    let p = Precision { bits: prec };
+    let real = |value: usize| Float::with_val(prec, value as u64);
+    let unit = Float::from_rational_round(
+        &(&Rational::one() / &Rational::from(2).pow(u64::from(prec) - 1)),
+        prec,
+        Up,
+    );
+    let gamma = |m: usize| {
+        let multiple = unit.mul_round(&real(m), prec, Up);
+        multiple.div_round(&real(1).sub_round(&multiple, prec, Down), prec, Up)
+    };
+    let (value_slack, product_slack) = (gamma(4 * n + 2), gamma(4 * n));
+    // `|re| + |im|`, at least the modulus, rounded up.
+    let above = |re: &Float, im: &Float| re.norm().add_round(&im.norm(), prec, Up);
+    let moduli = line
+        .iter()
+        .map(|(re, im)| {
+            above(
+                &Float::from_rational_round(&re.abs(), prec, Up),
+                &Float::from_rational_round(&im.abs(), prec, Up),
+            )
+        })
+        .collect::<Vec<_>>();
+    let coefficients = to_complex(p, line);
+    let points = zeros.iter().map(|zero| p.round(zero)).collect::<Vec<_>>();
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, z)| {
+            let value = coefficients
+                .iter()
+                .rev()
+                .fold(p.zero(), |sum, c| p.add(&p.mul(&sum, z), c));
+            let size = above(&z.re, &z.im);
+            let reach = moduli.iter().rev().fold(real(0), |sum, modulus| {
+                sum.mul_round(&size, prec, Up).add_round(modulus, prec, Up)
+            });
+            let numerator = above(&value.re, &value.im).add_round(
+                &value_slack.mul_round(&reach, prec, Up),
+                prec,
+                Up,
+            );
+            let product = points
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .fold(coefficients[n].clone(), |product, (_, other)| {
+                    p.mul(&product, &p.sub(z, other))
+                });
+            // `max(|re|, |im|)`, at most the modulus.
+            let (re, im) = (product.re.norm(), product.im.norm());
+            let largest = if re >= im { re } else { im };
+            let denominator =
+                largest.div_round(&real(1).add_round(&product_slack, prec, Up), prec, Down);
+            if denominator.is_zero() || !numerator.is_finite() {
+                return f64::INFINITY;
+            }
+            above_in_binary64(&numerator.mul_round(&real(n), prec, Up).div_round(
+                &denominator,
+                prec,
+                Up,
+            ))
+        })
+        .collect()
+}
+
 impl Singularities {
-    /// Distance from the exact chart center `center` to the nearest singular
-    /// point; NaN if any account is NaN.
+    /// A lower bound of the distance from the exact chart center `center` to
+    /// the nearest singular point, up to the relative accuracy `1e-6` of a
+    /// binary64 distance where that resolves it; NaN if any binary64 account
+    /// is NaN.
     pub(super) fn radius(&self, center: &Rational) -> f64 {
         let rounded = center.to_f64();
-        let p = Precision { bits: ZERO_BITS };
-        let mut precise_center = None;
         let mut nearest = f64::INFINITY;
-        for (&(re, im), zero) in self.points.iter().zip(&self.precise) {
+        for ((&(re, im), zero), &inclusion) in
+            self.points.iter().zip(&self.zeros).zip(&self.inclusion)
+        {
             let mut distance = (re - rounded).hypot(im);
             // Also when the binary64 distance is NaN.
             if !(distance > BINARY64_RESOLUTION * re.abs().max(rounded.abs()).max(1.0)) {
-                let center = precise_center
-                    .get_or_insert_with(|| Ring::rational(p, center, &Rational::zero()));
-                distance = p.norm(&p.sub(zero, center)).to_f64();
+                let gap = &zero.0 - center;
+                distance = sqrt_down(&(&(&gap * &gap) + &(&zero.1 * &zero.1)));
             }
-            nearest = nan_min(nearest, distance);
+            let lower = if inclusion == 0.0 || distance.is_nan() {
+                distance
+            } else if inclusion < distance {
+                (distance - inclusion) * (1.0 - f64::EPSILON)
+            } else {
+                0.0
+            };
+            nearest = nan_min(nearest, lower);
         }
         nearest
     }
 
-    fn push(&mut self, zero: C) -> Result<()> {
-        let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
-        if re.is_nan() || im.is_nan() {
-            return Err(Error::Numerical(
-                "singular point of the path is not a number".into(),
-            ));
+    /// An exact zero.
+    fn push_exact(&mut self, zero: Gaussian) {
+        self.points.push((zero.0.to_f64(), zero.1.to_f64()));
+        self.zeros.push(zero);
+        self.inclusion.push(0.0);
+    }
+
+    /// The approximations `zeros`, at `bits`, of all zeros of `line`, with
+    /// their inclusion radii where one of them lies within `NEAR_SEGMENT` of
+    /// the segment. While a radius exceeds `INCLUSION_FRACTION` of the
+    /// distance of its approximation from the segment, the zeros are computed
+    /// again by `solve` at doubled precision, up to `MAX_ZERO_BITS`; where that
+    /// fails, the last radii are kept.
+    fn push_approximations(
+        &mut self,
+        line: &[Gaussian],
+        bits: u32,
+        zeros: Vec<C>,
+        solve: impl Fn(u32) -> Result<Vec<C>>,
+    ) -> Result<()> {
+        let not_a_number = || Error::Numerical("singular point of the path is not a number".into());
+        let mut bits = bits;
+        let mut zeros = zeros;
+        loop {
+            let exact = zeros
+                .iter()
+                .map(|z| Some((z.re.try_to_rational()?, z.im.try_to_rational()?)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(not_a_number)?;
+            // The other zeros keep their binary64 distance, accurate to `1e-6`
+            // like that of an exact zero there, which the margin of the tail
+            // bounds covers.
+            let near = zeros.iter().any(|z| {
+                let (re, im) = (z.re.to_f64(), z.im.to_f64());
+                let gap = if re < 0.0 {
+                    re
+                } else if re > 1.0 {
+                    re - 1.0
+                } else {
+                    0.0
+                };
+                gap.hypot(im) <= NEAR_SEGMENT * re.abs().max(im.abs()).max(1.0)
+            });
+            let inclusion = if near {
+                inclusion_radii(line, &zeros, bits)
+            } else {
+                vec![0.0; zeros.len()]
+            };
+            let resolved = !near
+                || exact
+                    .iter()
+                    .zip(&inclusion)
+                    .all(|(zero, &radius)| radius <= INCLUSION_FRACTION * segment_distance(zero));
+            let refined = if resolved || bits >= MAX_ZERO_BITS {
+                None
+            } else {
+                solve(2 * bits)
+                    .ok()
+                    .filter(|refined| refined.len() == zeros.len())
+            };
+            let Some(refined) = refined else {
+                for (zero, radius) in exact.into_iter().zip(inclusion) {
+                    let (re, im) = (zero.0.to_f64(), zero.1.to_f64());
+                    if re.is_nan() || im.is_nan() {
+                        return Err(not_a_number());
+                    }
+                    self.points.push((re, im));
+                    self.zeros.push(zero);
+                    self.inclusion.push(radius);
+                }
+                return Ok(());
+            };
+            bits *= 2;
+            zeros = refined;
         }
-        self.points.push((re, im));
-        self.precise.push(zero);
-        Ok(())
     }
 }
 
@@ -114,8 +348,8 @@ fn derivative(a: &[Gaussian]) -> Vec<Gaussian> {
         .collect()
 }
 
-/// Quotient and remainder of `a` by `b`, whose leading coefficient is nonzero.
-fn divide(a: &[Gaussian], b: &[Gaussian]) -> (Vec<Gaussian>, Vec<Gaussian>) {
+/// Quotient and remainder of `a` by `b`, which is not zero.
+pub(super) fn divide(a: &[Gaussian], b: &[Gaussian]) -> (Vec<Gaussian>, Vec<Gaussian>) {
     let zero = || (Rational::zero(), Rational::zero());
     let b = trim(b.to_vec());
     let mut remainder = trim(a.to_vec());
@@ -331,39 +565,14 @@ fn polished(p: Precision, a: &[C], z: C) -> C {
     z
 }
 
-/// Zeros of a restriction of degree three or more, or with complex
-/// coefficients, from the checked numerical root finder. A line tangent to a
-/// singular surface has repeated zeros, which the root finder may refuse; the
-/// exact square-free part is then used instead. Zeros within `2^-20` of the
-/// segment, whose distance to a chart center may need more than binary64, are
-/// polished at `ZERO_BITS` or more.
-fn numerical_zeros(line: &[Gaussian], variable: Symbol) -> Result<Vec<C>> {
-    let attempt = |polynomial: &[Gaussian]| {
-        let mut last = None;
-        for bits in [128, 256, 512] {
-            let q = Precision { bits };
-            match crate::ode::polynomial_roots(q, &to_complex(q, polynomial), variable) {
-                Ok(zeros) => return Ok((q, zeros)),
-                Err(error) => last = Some(error),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            Error::Numerical("singular points of the path are unresolved".into())
-        }))
-    };
-    let (polynomial, (q, found)) = match attempt(line) {
-        Ok(found) => (line.to_vec(), found),
-        Err(error) => {
-            let simple = square_free(line);
-            if simple.len() == line.len() {
-                return Err(error);
-            }
-            let found = attempt(&simple)?;
-            (simple, found)
-        }
-    };
+/// The zeros of `polynomial` from the checked numerical root finder at
+/// `bits`, those within `2^-20` of the segment, whose distance to a chart
+/// center may need more than binary64, polished at `ZERO_BITS` or more.
+fn solved(polynomial: &[Gaussian], variable: Symbol, bits: u32) -> Result<Vec<C>> {
+    let q = Precision { bits };
+    let found = crate::ode::polynomial_roots(q, &to_complex(q, polynomial), variable)?;
     let p = Precision {
-        bits: q.bits.max(ZERO_BITS),
+        bits: bits.max(ZERO_BITS),
     };
     let near = 2.0_f64.powi(-20);
     let mut numeric = None;
@@ -372,13 +581,45 @@ fn numerical_zeros(line: &[Gaussian], variable: Symbol) -> Result<Vec<C>> {
         .map(|zero| {
             let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
             if im.abs() <= near && re >= -near && re <= 1.0 + near {
-                let numeric = numeric.get_or_insert_with(|| to_complex(p, &polynomial));
+                let numeric = numeric.get_or_insert_with(|| to_complex(p, polynomial));
                 polished(p, numeric, p.round(&zero))
             } else {
                 zero
             }
         })
         .collect())
+}
+
+/// Zeros of a restriction of degree three or more, or of a quadratic with
+/// complex coefficients, from the checked numerical root finder (see
+/// [`solved`]): the polynomial whose zeros they are, the precision and the
+/// zeros. A line tangent to a singular surface has repeated zeros, which the
+/// root finder may refuse; the exact square-free part, with the same zeros,
+/// is then used instead.
+fn numerical_zeros(line: &[Gaussian], variable: Symbol) -> Result<(Vec<Gaussian>, u32, Vec<C>)> {
+    let attempt = |polynomial: &[Gaussian]| {
+        let mut last = None;
+        for bits in [128, 256, 512] {
+            match solved(polynomial, variable, bits) {
+                Ok(zeros) => return Ok((bits.max(ZERO_BITS), zeros)),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            Error::Numerical("singular points of the path are unresolved".into())
+        }))
+    };
+    match attempt(line) {
+        Ok((bits, zeros)) => Ok((line.to_vec(), bits, zeros)),
+        Err(error) => {
+            let simple = square_free(line);
+            if simple.len() == line.len() {
+                return Err(error);
+            }
+            let (bits, zeros) = attempt(&simple)?;
+            Ok((simple, bits, zeros))
+        }
+    }
 }
 
 impl CanonicalKernel {
@@ -413,7 +654,8 @@ impl CanonicalKernel {
         };
         let mut zeros = Singularities {
             points: Vec::new(),
-            precise: Vec::new(),
+            zeros: Vec::new(),
+            inclusion: Vec::new(),
         };
         for polynomial in &self.singular {
             context.cancellation.check()?;
@@ -449,15 +691,16 @@ impl CanonicalKernel {
                 continue;
             }
             let real = line.iter().all(|c| c.1.is_zero());
-            let p = Precision { bits: ZERO_BITS };
             match (real, line.len()) {
-                (true, 2) => {
-                    // Exact rational zero: decide the segment test exactly.
-                    let zero = -(&line[0].0 / &line[1].0);
-                    if !zero.is_negative() && zero <= Rational::one() {
+                (_, 2) => {
+                    // Exact Gaussian rational zero: decide the segment test
+                    // exactly.
+                    let zero = quotient_of(&line[0], &line[1]);
+                    let zero = (-zero.0, -zero.1);
+                    if zero.1.is_zero() && !zero.0.is_negative() && zero.0 <= Rational::one() {
                         return Err(on_path());
                     }
-                    zeros.push(Ring::rational(p, &zero, &Rational::zero()))?;
+                    zeros.push_exact(zero);
                 }
                 (true, 3) => {
                     // Real quadratic: its discriminant and its values at both
@@ -475,18 +718,24 @@ impl CanonicalKernel {
                         {
                             return Err(on_path());
                         }
+                        if discriminant.is_zero() {
+                            // A double zero at the vertex, exactly.
+                            zeros.push_exact((vertex.clone(), Rational::zero()));
+                            zeros.push_exact((vertex, Rational::zero()));
+                            continue;
+                        }
                     }
-                    for zero in quadratic_zeros(p, &line, &discriminant)? {
-                        zeros.push(zero)?;
-                    }
+                    let solve = |bits| quadratic_zeros(Precision { bits }, &line, &discriminant);
+                    zeros.push_approximations(&line, ZERO_BITS, solve(ZERO_BITS)?, solve)?;
                 }
                 _ => {
                     if vanishes_inside(&line) {
                         return Err(on_path());
                     }
-                    for zero in numerical_zeros(&line, variable)? {
-                        zeros.push(zero)?;
-                    }
+                    let (polynomial, bits, found) = numerical_zeros(&line, variable)?;
+                    zeros.push_approximations(&polynomial, bits, found, |bits| {
+                        solved(&polynomial, variable, bits)
+                    })?;
                 }
             }
         }

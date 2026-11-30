@@ -374,7 +374,7 @@ impl CanonicalKernel {
         };
         let length = |shape: PartShape| {
             if tails {
-                order.max(shape.length().min(MAX_TAIL_LENGTH))
+                order.max(shape.expansion())
             } else {
                 order
             }
@@ -507,9 +507,11 @@ impl CanonicalKernel {
         // A root-free polynomial, from its exact restriction: correctly
         // rounded, so there is no cancellation to account for. With tails,
         // every coefficient beyond the order is rounded too, for the
-        // remainder; in double-double arithmetic these coefficients are
-        // checked with the others (see `rounded_series`), since one that
-        // left the domain would take its part of the tail with it.
+        // remainder; in double-double arithmetic the largest of all
+        // derivative coefficients, those beyond the order included, must lie
+        // in the domain (see `rounded_series`): above it a coefficient would
+        // take its part of the tail with it, and one below it is kept within
+        // `2^-1075`, far below the rounding of the largest.
         let exact_part = |line: &LinePolynomial| -> Result<(Logarithm<A::Number>, Vec<PartTail>)> {
             if !tails {
                 let series = round(line, order + 1)?;
@@ -549,6 +551,13 @@ impl CanonicalKernel {
                     let result = logarithm(series.clone(), scale, spread, order)?;
                     let tail = polynomial_tail(ar, &series, &result.derivative, order);
                     (result, tail)
+                }
+                PartShape::Polynomial(degree) => {
+                    // A polynomial of a degree beyond `MAX_TAIL_LENGTH`,
+                    // expanded to the order only: its tail from its degree
+                    // and the distance of its zeros.
+                    let result = logarithm(series, scale, spread, order)?;
+                    (result, PartTail::Zeros(degree))
                 }
                 _ => {
                     let result = logarithm(series, scale, spread, length)?;

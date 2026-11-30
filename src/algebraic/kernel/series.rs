@@ -58,11 +58,11 @@ pub(super) fn modulus(re: &Rational, im: &Rational) -> f64 {
     }
 }
 
-/// [`modulus`] with a wide exponent: beyond the binary64 range from a 64-bit
-/// MPFR modulus, otherwise the same number.
+/// [`modulus`] with a wide exponent: beyond the binary64 normal range from a
+/// 64-bit MPFR modulus, otherwise the same number.
 pub(super) fn wide_modulus(re: &Rational, im: &Rational) -> Wide {
     let modulus = modulus(re, im);
-    if modulus.is_finite() {
+    if modulus == 0.0 || (modulus.is_finite() && modulus > f64::MIN_POSITIVE) {
         return Wide::from(modulus);
     }
     let p = Precision { bits: 64 };
@@ -439,20 +439,6 @@ impl LinePolynomial {
         result
     }
 
-    /// The constant `c` with `self = c other` for a nonzero `other`, if
-    /// there is one: the quotient of the two restrictions is then constant
-    /// along the segment.
-    pub(super) fn ratio(&self, other: &Self) -> Option<(Rational, Rational)> {
-        let zero = (Rational::zero(), Rational::zero());
-        let first = other.0.iter().position(|c| !Exact.is_zero(c))?;
-        let c = quotient_of(self.0.get(first).unwrap_or(&zero), &other.0[first]);
-        (0..self.0.len().max(other.0.len()))
-            .all(|k| {
-                Exact.mul(&c, other.0.get(k).unwrap_or(&zero)) == *self.0.get(k).unwrap_or(&zero)
-            })
-            .then_some(c)
-    }
-
     /// Without vanishing coefficients beyond the degree.
     pub(super) fn trimmed(mut self) -> Self {
         while self.0.len() > 1 && Exact.is_zero(self.0.last().unwrap()) {
@@ -570,12 +556,31 @@ impl PartShape {
             Self::Algebraic(bound) => bound.saturating_add(6),
         }
     }
+
+    /// The number of coefficients to which the part is expanded for its
+    /// tail where that exceeds the series order: its [`length`](Self::length)
+    /// up to [`MAX_TAIL_LENGTH`], and none for a polynomial of a higher
+    /// degree, whose tail is bounded from its degree and the distance of its
+    /// zeros alone (see `PartTail::Zeros`).
+    pub(super) fn expansion(self) -> usize {
+        match self {
+            Self::Polynomial(degree) if degree > MAX_TAIL_LENGTH => 0,
+            _ => self.length().min(MAX_TAIL_LENGTH),
+        }
+    }
 }
+
+/// The largest [`PartShape::length`] of a letter part with registered roots
+/// that is taken from the degrees of its moving variables (see
+/// [`ExactLine::new`]); beyond it the polynomial factors of its groups are
+/// restricted exactly, which leaves out those that vanish along the segment.
+pub(super) const ESTIMATED_SHAPE_LENGTH: usize = 64;
 
 /// The largest number of coefficients to which a letter part with registered
 /// roots is expanded for its tail: beyond it the expansion would cost more
-/// than the transport, and the tail of an algebraic part with a larger
-/// [`PartShape::length`] stays an estimate (see `PartTail::Observed`).
+/// than the transport. The tail of a polynomial of a higher degree is then
+/// bounded from its zeros alone, and that of an algebraic part with a larger
+/// [`PartShape::length`] stays an estimate (see `PartTail`).
 pub(super) const MAX_TAIL_LENGTH: usize = 1024;
 
 /// One numerator or denominator of a letter on one segment.
@@ -583,7 +588,8 @@ pub(super) const MAX_TAIL_LENGTH: usize = 1024;
 pub(super) enum LinePart<'a> {
     /// Without registered roots, or with each root entering with even powers
     /// only and having a radicand that is a polynomial along the segment
-    /// (constant ones included): its exact restriction, with `r^(2k)`
+    /// (constant ones included), once the groups whose polynomial factors
+    /// vanish there are left out: its exact restriction, with `r^(2k)`
     /// replaced by the `k`-th power of the restricted radicand.
     Exact(LinePolynomial),
     /// `P + Q m` with `P` and `Q` free of roots and `m` a product of distinct
@@ -605,10 +611,10 @@ pub(super) enum LinePart<'a> {
 
 /// Exact restrictions to one segment of every polynomial without root
 /// generators: all radicands, the numerators and denominators of the
-/// root-free letters and of the letters whose roots enter with even powers
-/// only and have polynomial radicands there, and, on first use, the parts of
-/// conjugate-shaped letter parts; and the shape of every other letter part
-/// along the segment (see [`PartShape`]).
+/// letters that are free of roots there or whose roots enter with even
+/// powers only and have polynomial radicands there (see [`LinePart::Exact`]),
+/// and, on first use, the parts of conjugate-shaped letter parts; and the
+/// shape of every other letter part along the segment (see [`PartShape`]).
 #[derive(Debug)]
 pub(super) struct ExactLine<'a> {
     pub(super) powers: Vec<Vec<Vec<(Rational, Rational)>>>,
@@ -617,16 +623,22 @@ pub(super) struct ExactLine<'a> {
     /// Whether some letter part is evaluated from the rounded point and
     /// direction (a part with registered roots).
     pub(super) numerical: bool,
-    /// The largest [`PartShape::length`] of a part evaluated numerically, at most
-    /// [`MAX_TAIL_LENGTH`]: the order to which the series of the roots are
-    /// expanded when the tails of the letters are bounded.
+    /// The largest [`PartShape::expansion`] of a part evaluated numerically:
+    /// the order to which the series of the roots are expanded when the
+    /// tails of the letters are bounded.
     pub(super) tail_length: usize,
 }
 
 impl<'a> ExactLine<'a> {
     /// The exact restrictions to the segment whose powers of the
     /// coordinates are `powers`, and the shape of every letter part with
-    /// registered roots there.
+    /// registered roots there: from the degrees of the moving variables, and
+    /// where that shape is longer than [`ESTIMATED_SHAPE_LENGTH`] or the part
+    /// is a polynomial along the segment, from the exact restrictions of the
+    /// polynomial factors of its groups, without the groups whose factor
+    /// vanishes there (a part left without roots is restricted exactly). A
+    /// radicand is a polynomial along the segment where its restricted
+    /// denominator divides its restricted numerator exactly.
     ///
     /// The bound `K` of an algebraic part `f` (see [`PartShape::Algebraic`])
     /// comes from its norm. Write each root as `r = s / q` with `s^2 = p q`
@@ -672,44 +684,47 @@ impl<'a> ExactLine<'a> {
             })
             .collect();
         // The restricted radicand of each root where it is a polynomial along
-        // the segment: without a denominator, with a constant one, or as a
-        // constant quotient.
+        // the segment: without a denominator, or with a denominator that
+        // divides the numerator exactly there.
         let squares = radicands
             .iter()
             .map(|(numerator, denominator)| match denominator {
                 None => Some(numerator.clone()),
-                Some(denominator) => match &denominator.0[..] {
-                    [constant] if !Exact.is_zero(constant) => Some(LinePolynomial(
-                        numerator
-                            .0
-                            .iter()
-                            .map(|c| quotient_of(c, constant))
-                            .collect(),
-                    )),
-                    _ => numerator
-                        .ratio(denominator)
-                        .map(|c| LinePolynomial(vec![c])),
-                },
+                Some(denominator) => {
+                    if denominator.0.iter().all(|c| Exact.is_zero(c)) {
+                        return None;
+                    }
+                    let (quotient, remainder) = divide(&numerator.0, &denominator.0);
+                    remainder
+                        .iter()
+                        .all(|c| Exact.is_zero(c))
+                        .then(|| LinePolynomial(quotient).trimmed())
+                }
             })
             .collect::<Vec<_>>();
         // A root is constant along the segment where its radicand is: its
-        // restriction is constant, or that of its numerator is a constant
-        // multiple of that of its denominator.
+        // restriction is a constant, or the quotient of its numerator by its
+        // denominator there.
         let constant_roots = squares
             .iter()
             .map(|square| square.as_ref().is_some_and(|square| square.0.len() == 1))
             .collect::<Vec<_>>();
-        // The degrees of the restricted numerator and denominator of each
-        // radicand (zero without a denominator).
+        // The degrees along the segment of `p` and `q` for each root
+        // `r = s / q` with `s^2 = p q`: of the quotient and zero where the
+        // radicand is a polynomial there, otherwise of its restricted
+        // numerator and denominator.
         let degrees = radicands
             .iter()
-            .map(|(numerator, denominator)| {
-                (
+            .zip(&squares)
+            .map(|((numerator, denominator), square)| match square {
+                Some(square) => (square.0.len() - 1, 0),
+                None => (
                     numerator.0.len() - 1,
                     denominator.as_ref().map_or(0, |d| d.0.len() - 1),
-                )
+                ),
             })
             .collect::<Vec<_>>();
+        let roots = |group: &Group| kernel.patterns[group.pattern].iter().copied();
         // A variable that does not move along the segment adds nothing to a
         // degree there: its powers are constants.
         let moving = powers
@@ -717,8 +732,8 @@ impl<'a> ExactLine<'a> {
             .map(|variable| variable.get(1).is_some_and(|power| power.len() > 1))
             .collect::<Vec<_>>();
         // An upper bound of the degree along the segment of the polynomial
-        // factor of a root monomial.
-        let degree = |terms: &[Term]| {
+        // factor of a group, from the powers of its moving variables.
+        let estimated = |terms: &[Term]| {
             terms
                 .iter()
                 .map(|term| {
@@ -732,17 +747,18 @@ impl<'a> ExactLine<'a> {
                 .max()
                 .unwrap_or(0)
         };
-        let roots = |group: &Group| kernel.patterns[group.pattern].iter().copied();
-        let part = |polynomial: &'a Polynomial| -> LinePart<'a> {
-            if polynomial.groups.iter().all(|group| group.pattern == 0) {
-                return LinePart::Exact(restrict_polynomial(polynomial));
-            }
+        // The shape of a part from its groups, each with a degree of its
+        // polynomial factor along the segment; `None` where every root that
+        // varies there enters with even powers only and has a polynomial
+        // radicand there, and every constant root with even powers: the part
+        // is then a polynomial along the segment, restricted exactly.
+        let classify = |groups: &[(&Group, usize)]| -> Option<PartShape> {
             // The varying roots with an odd power and with even powers only,
             // and whether a constant root enters with an odd power.
             let mut odd = BTreeSet::new();
             let mut even = BTreeSet::new();
             let mut constant_odd = false;
-            for (root, power) in polynomial.groups.iter().flat_map(roots) {
+            for (root, power) in groups.iter().flat_map(|&(group, _)| roots(group)) {
                 if constant_roots[root] {
                     constant_odd |= power % 2 == 1;
                 } else if power % 2 == 1 {
@@ -754,28 +770,16 @@ impl<'a> ExactLine<'a> {
             even.retain(|root| !odd.contains(root));
             let polynomial_squares = even.iter().all(|&root| squares[root].is_some());
             if odd.is_empty() && polynomial_squares && !constant_odd {
-                // `r^(2k) = p^k` for every root: a polynomial along the
-                // segment, restricted exactly.
-                let mut line = LinePolynomial(vec![(Rational::zero(), Rational::zero())]);
-                for group in &polynomial.groups {
-                    let mut factor = restrict(&group.terms);
-                    for (root, power) in roots(group) {
-                        let square = squares[root].as_ref().expect("a polynomial radicand");
-                        factor = factor.product(&square.power(usize::from(power / 2)));
-                    }
-                    line = line.sum(&factor);
-                }
-                return LinePart::Exact(line);
+                return None;
             }
-            let shape = if odd.is_empty() && polynomial_squares {
+            Some(if odd.is_empty() && polynomial_squares {
                 // Constant roots with odd powers: a polynomial with
                 // algebraic coefficients, evaluated numerically.
                 PartShape::Polynomial(
-                    polynomial
-                        .groups
+                    groups
                         .iter()
-                        .map(|group| {
-                            degree(&group.terms)
+                        .map(|&(group, degree)| {
+                            degree
                                 + roots(group)
                                     .filter(|&(root, _)| !constant_roots[root])
                                     .map(|(root, power)| usize::from(power / 2) * degrees[root].0)
@@ -790,10 +794,9 @@ impl<'a> ExactLine<'a> {
                 // in the part, `q^C r^power` is
                 // `s^(power mod 2) p^floor(power / 2) q^(C - ceil(power / 2))`
                 // in a group, and `f(0)` multiplies `q^C`.
-                let varying = polynomial
-                    .groups
+                let varying = groups
                     .iter()
-                    .flat_map(roots)
+                    .flat_map(|&(group, _)| roots(group))
                     .map(|(root, _)| root)
                     .filter(|&root| !constant_roots[root])
                     .collect::<BTreeSet<_>>();
@@ -803,10 +806,9 @@ impl<'a> ExactLine<'a> {
                         .map_or(0, |(_, power)| usize::from(power))
                 };
                 let ceiling = |root: usize| {
-                    polynomial
-                        .groups
+                    groups
                         .iter()
-                        .map(|group| power_in(group, root).div_ceil(2))
+                        .map(|&(group, _)| power_in(group, root).div_ceil(2))
                         .max()
                         .unwrap_or(0)
                 };
@@ -814,11 +816,10 @@ impl<'a> ExactLine<'a> {
                     .iter()
                     .map(|&root| 2 * ceiling(root) * degrees[root].1)
                     .sum::<usize>();
-                let twice = polynomial
-                    .groups
+                let twice = groups
                     .iter()
-                    .map(|group| {
-                        2 * degree(&group.terms)
+                    .map(|&(group, degree)| {
+                        2 * degree
                             + varying
                                 .iter()
                                 .map(|&root| {
@@ -849,7 +850,7 @@ impl<'a> ExactLine<'a> {
                 } else {
                     // Reduced masks with distinct leading bits, largest first.
                     let mut basis: Vec<u128> = Vec::new();
-                    for group in &polynomial.groups {
+                    for &(group, _) in groups {
                         let mut mask = roots(group)
                             .filter(|&(_, power)| power % 2 == 1)
                             .filter_map(|(root, _)| position.get(&root))
@@ -866,8 +867,67 @@ impl<'a> ExactLine<'a> {
                     }
                     basis.len()
                 };
-                let shift = u32::try_from(rank).unwrap_or(u32::MAX).min(48);
+                let shift = u32::try_from(rank)
+                    .unwrap_or(u32::MAX)
+                    .min(48)
+                    .min(usize::BITS - 2);
                 PartShape::Algebraic(twice.saturating_mul(1 << shift) / 2)
+            })
+        };
+        let part = |polynomial: &'a Polynomial| -> LinePart<'a> {
+            if polynomial.groups.iter().all(|group| group.pattern == 0) {
+                return LinePart::Exact(restrict_polynomial(polynomial));
+            }
+            // The shape from the degrees of the moving variables; where it
+            // makes the part long to expand, or the part is a polynomial along
+            // the segment, from the exact restrictions of the groups' factors
+            // instead, without the groups whose factor vanishes there: they
+            // contribute nothing (`z x^512 r` along `z = 0`).
+            let estimated_groups = polynomial
+                .groups
+                .iter()
+                .map(|group| (group, estimated(&group.terms)))
+                .collect::<Vec<_>>();
+            let shape = match classify(&estimated_groups) {
+                Some(shape) if shape.length() <= ESTIMATED_SHAPE_LENGTH => shape,
+                _ => {
+                    let factors = polynomial
+                        .groups
+                        .iter()
+                        .map(|group| restrict(&group.terms))
+                        .collect::<Vec<_>>();
+                    let groups = polynomial
+                        .groups
+                        .iter()
+                        .zip(&factors)
+                        .filter(|(_, factor)| !factor.0.iter().all(|c| Exact.is_zero(c)))
+                        .collect::<Vec<_>>();
+                    let exact_groups = groups
+                        .iter()
+                        .map(|&(group, factor)| (group, factor.0.len() - 1))
+                        .collect::<Vec<_>>();
+                    match classify(&exact_groups) {
+                        Some(shape) => shape,
+                        None => {
+                            // `r^(2k) = p^k` for every root: a polynomial
+                            // along the segment, restricted exactly; free of
+                            // roots there where only the groups without
+                            // roots remain.
+                            let mut line =
+                                LinePolynomial(vec![(Rational::zero(), Rational::zero())]);
+                            for (group, factor) in &groups {
+                                let mut factor = (*factor).clone();
+                                for (root, power) in roots(group) {
+                                    let square =
+                                        squares[root].as_ref().expect("a polynomial radicand");
+                                    factor = factor.product(&square.power(usize::from(power / 2)));
+                                }
+                                line = line.sum(&factor);
+                            }
+                            return LinePart::Exact(line.trimmed());
+                        }
+                    }
+                }
             };
             if let [p, q] = &polynomial.groups[..]
                 && p.pattern == 0
@@ -906,7 +966,7 @@ impl<'a> ExactLine<'a> {
         let numerical = !shapes.is_empty();
         let tail_length = shapes
             .iter()
-            .map(|shape| shape.length().min(MAX_TAIL_LENGTH))
+            .map(|shape| shape.expansion())
             .max()
             .unwrap_or(0);
         Self {
