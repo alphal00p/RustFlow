@@ -53,14 +53,27 @@ The shared revision retains that fix and the earlier polynomial
 root-convergence correction (`473f49a6`), and adds the generic C++
 complex-constant export fix (`8fddba9e`). The community branch was rewritten
 after `4b15efef`, so the owning manifests pin all three algebra crates to it by
-revision:
+revision. An embedding workspace copies this whole table:
 
 ```toml
 [patch.crates-io]
 symbolica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
 numerica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
 graphica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
+symbolica-typst-plugin = { git = "https://github.com/symbolica-dev/symbolica-typst-plugin", rev = "57b7455b37c30f4f87353c0073e49f5225e937ab" }
 ```
+
+The fourth line is required even without Python. GammaLoop's Spenso and
+Spynso3 declare `symbolica-typst-plugin` as a crates.io dependency, which is not
+published there, and Cargo resolves optional dependencies when it writes a
+lock. GammaLoop's own patch table supplies it only inside GammaLoop's workspace.
+
+`4b15efef` is on no branch or tag of symbolica-dev/symbolica; Cargo fetches it
+from that repository by hash. It stays reachable through the annotated tag
+`rustflow-4b15efef` and the branch `loop_me_pyamplicol` of the fork
+`https://github.com/ValentinHirschi/symbolica`, in the same GitHub repository
+network, and as an ancestor of `refs/pull/163/head` (`3e2317a6`) of
+symbolica-dev/symbolica, the head of the closed pull request #163.
 
 Each checked-in lock selects that immutable commit. Once dependencies are
 fetched, `cargo metadata --locked --offline --format-version 1` checks the graph

@@ -58,9 +58,15 @@ digits on the target masters at 0.57x its CPU time.
 Requires Rust 1.96 or newer. The standalone manifest and lock pin Symbolica and
 its companion crates to community commit
 [`4b15efef7baa286e41eddf02f72b1088eed0a26b`](https://github.com/symbolica-dev/symbolica/commit/4b15efef7baa286e41eddf02f72b1088eed0a26b)
-(package version 3.0.2), including the root convergence, exact division and complex
-C++ export fixes. The embedding host owns its corresponding shared dependency
-graph; the frozen notebook wheel retains its recorded revision. See
+(Symbolica and Numerica 3.0.2, Graphica 3.0.1), including the root convergence,
+exact division and complex C++ export fixes. The commit is on no branch of
+symbolica-dev/symbolica; Cargo fetches it from there by hash. It stays reachable
+through the annotated tag `rustflow-4b15efef` and the branch
+`loop_me_pyamplicol` of the fork
+[ValentinHirschi/symbolica](https://github.com/ValentinHirschi/symbolica), and as
+an ancestor of symbolica-dev/symbolica's `refs/pull/163/head`. The embedding host
+owns its corresponding shared dependency graph; the frozen notebook wheel retains
+its recorded revision. See
 [embedding and source fingerprints](docs/dependency-embedding.md).
 
 RustRed is a Git dependency, pinned to `7142e80e` by revision because later
