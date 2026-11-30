@@ -15,9 +15,10 @@ the same format.
 
 ## Licence
 
-The data of this directory are licensed under CC BY-SA 4.0, separately from the
-code (MIT): see [LICENSE.md](LICENSE.md) for the licence and the attribution. Please
-cite the dataset [doi:10.14428/DVN/046TAO](https://doi.org/10.14428/DVN/046TAO) and
+The data of this directory, equations and values, are licensed under the BSD Zero
+Clause License (0BSD), separately from the code (MIT): see [LICENSE.md](LICENSE.md).
+As a courtesy, please cite the dataset
+[doi:10.14428/DVN/046TAO](https://doi.org/10.14428/DVN/046TAO) and
 [arXiv:2206.10490](https://arxiv.org/abs/2206.10490) when you use them.
 
 ## Format

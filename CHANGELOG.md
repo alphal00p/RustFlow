@@ -54,7 +54,7 @@
   Error estimates per coefficient: truncation over the whole step, rounding of the entries and of the recurrence, and propagation
   by signed propagators of the strongly connected blocks of `A_0` and of the whole connection, whose own errors are included.
   The canonical kernel and the checked `evaluate_to` are unchanged. See `docs/algebraic-kernel.md` and
-  `examples/algebraic_kernel_benchmark.rs`. Its test data in `fixtures/qcd-hj` are licensed under CC BY-SA 4.0, see
+  `examples/algebraic_kernel_benchmark.rs`. Its test data in `fixtures/qcd-hj` are licensed under 0BSD, see
   `fixtures/qcd-hj/LICENSE.md`.
 - `AlgebraicKinematicSystem::prepare_connection` and `PreparedAlgebraicConnection::prepare_segment`: one exact preparation of an
   algebraic system for any number of straight segments, instead of a pullback and a preparation for each. Exact pole factors

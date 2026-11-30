@@ -264,8 +264,8 @@ commit `26005517a288086c4cb4d1b26d829691bc088485`.
 
 Upstream attribution and license terms are preserved in `NOTICE` and
 `fixtures/amflow-2.0/LICENSE.md`. The data in `fixtures/qcd-hj` are licensed under
-CC BY-SA 4.0 (`fixtures/qcd-hj/LICENSE.md`). Symbolica's separate licensing terms
-apply to that dependency.
+0BSD (`fixtures/qcd-hj/LICENSE.md`). Symbolica's separate licensing terms apply to
+that dependency.
 
 The complete epsilon-dependent indicial sector is retained during numerical
 sampling. For exact sampled IBP systems it is reconstructed uniquely from a
