@@ -733,7 +733,8 @@ impl Propagator {
         let operation = T::operation;
         let PropagatorSeries { series, inverse } = taylor;
         let order = series.len() - 1;
-        let powers = span_powers(span, order + 1);
+        // Of all coefficients of A too: those beyond the order belong to the defect.
+        let powers = span_powers(span, connection.len().max(order + 1));
         let powers = &powers[..];
         // U at the end of the step, by Horner's rule.
         let h = T::rounded(block.h);
@@ -1795,6 +1796,42 @@ mod tests {
         // Entries that are not known as accurately as they cancel.
         assert!(cancelling(1e6, 1e-30).is_ok());
         assert_eq!(cancelling(1e12, 1e-30).err(), Some(Failure::Entries));
+    }
+
+    /// `dU/dm = A U` with the entry `(first + 1) m^first` of `A` alone: whatever the
+    /// Taylor order of the propagator is, its bounds know the entry.
+    #[test]
+    fn propagators_know_the_terms_beyond_their_order() {
+        let number = |x: f64| (DoubleFloat::from(x), DoubleFloat::from(0.0));
+        for first in [0, 4, 11, 22, 39] {
+            for (ratio, span) in [(0.0, 1.0), (0.03, 1.0), (0.1, 1.0), (0.25, 1.0), (0.1, 0.5)] {
+                let mut double = vec![vec![number(0.0); 4]; 40];
+                double[first][2] = number(first as f64 + 1.0);
+                let propagator = Propagator::new(&BlockSeries {
+                    size: 2,
+                    double,
+                    wide: &|| unreachable!("the rounding is not the reason"),
+                    neglected: vec![0.0; 4],
+                    rounding: vec![0.0; 4],
+                    h: DoubleFloat::from(span),
+                    span,
+                    ratio,
+                })
+                .unwrap();
+                let exact = power_of_two(if span < 1.0 { -1 } else { 0 }).powi(first as i32 + 1);
+                // A term of the defect is not integrated.
+                let most = 4.0 * (first as f64 + 1.0);
+                for bound in [propagator.late[2], propagator.any[2]] {
+                    assert!(
+                        bound >= exact && bound < most * exact,
+                        "{first} {bound} {exact}"
+                    );
+                }
+                let value = modulus(&propagator.whole[2]);
+                let error = (value - exact).abs();
+                assert!(error <= propagator.error[2], "{first} {value} {exact}");
+            }
+        }
     }
 
     /// A solution that turns many times within the step loses its size in the

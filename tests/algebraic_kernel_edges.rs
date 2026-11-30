@@ -490,6 +490,66 @@ fn hidden_poles_in_blocks_roots_and_inherited_errors() {
     }
 }
 
+/// Blocks of `A_0` whose entries vanish to a high order at the center: their
+/// propagators have a lower Taylor order than the chart, and still carry the errors that
+/// the entries couple.
+#[test]
+fn blocks_whose_entries_begin_late() {
+    let path = (point(&[("x", "0")]), point(&[("x", "1")]));
+    let mut largest = 0.0_f64;
+    for (first, second) in [
+        ("(7-6*x-3*x^2)*x^41/(78^12-8^12*x^12)", "(13+4*x+x^2)*x^22"),
+        ("x^30/10^20", "23*x^22/(1+x^9/9^9)"),
+        ("x^17/(9-x)^20", "40*x^39"),
+        ("50*x^49", "20*x^19"),
+    ] {
+        let kernel = kernel(&system(&[("x", &[&["0", first], &[second, "0"]])], &[]), 1);
+        for values in [
+            vec![vec![ratio(3, 2), P.i(2)]],
+            vec![vec![P.zero(), P.zero()]],
+        ] {
+            let what = format!("{first}, {second}");
+            let reference = run(
+                &kernel,
+                (&path.0, &path.1),
+                None,
+                &values,
+                &zero_errors(&values),
+                &options(45, 15),
+            )
+            .unwrap();
+            for (digits, guard) in [(8, 4), (12, 4), (16, 4), (20, 6), (30, 10)] {
+                let o = options(digits, guard);
+                let solution = run(
+                    &kernel,
+                    (&path.0, &path.1),
+                    None,
+                    &values,
+                    &zero_errors(&values),
+                    &o,
+                )
+                .unwrap();
+                largest = largest.max(check(&solution, &reference.coefficients, &what));
+            }
+            // An error of either component reaches the other one.
+            for component in 0..2 {
+                let mut errors = zero_errors(&values);
+                errors[0][component] = Float::with_val(64, 1e-12);
+                let mut moved = values.clone();
+                moved[0][component] = P.add(&moved[0][component], &real("1e-12"));
+                let o = options(8, 8);
+                let solution =
+                    run(&kernel, (&path.0, &path.1), None, &values, &errors, &o).unwrap();
+                let path = (&path.0, &path.1);
+                let what = format!("{what}, component {component}");
+                let ratio = covers_moved(&kernel, path, &solution, &moved, &options(40, 12), &what);
+                largest = largest.max(ratio);
+            }
+        }
+    }
+    assert!(largest > 0.1 && largest <= 1.0, "{largest}");
+}
+
 /// A rational function without zeros of its denominator on `[0, 1]`: powers of
 /// `x` and `1 - x` that hide it from the low Taylor orders and from the end of the
 /// segment, and poles of several orders, complex poles and lacunary denominators
