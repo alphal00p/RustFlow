@@ -686,6 +686,12 @@ impl<A: RealArithmetic> Run<'_, A> {
                             .map(|value| ar.to_double(value))
                             .collect()
                     },
+                    wide: &|index| {
+                        chart.matrix[index * order..(index + 1) * order]
+                            .iter()
+                            .map(|value| ar.to_wide(value))
+                            .collect()
+                    },
                     bounds: &coupling_bounds,
                     order,
                     h: ar.to_double(&h),
