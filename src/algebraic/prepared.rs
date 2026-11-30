@@ -210,6 +210,10 @@ impl AlgebraicKinematicSystem {
 }
 
 impl PreparedAlgebraicConnection {
+    pub(crate) fn connection(&self) -> Arc<ExactConnection> {
+        self.connection.clone()
+    }
+
     /// The exact pullback to the straight segment from `start` to `end`,
     /// prepared for numerical compilation: the same system as
     /// `pullback(path, order)?.prepare()?` for the path

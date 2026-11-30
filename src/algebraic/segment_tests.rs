@@ -336,6 +336,26 @@ fn several_workers_give_the_same_connection() {
 }
 
 #[test]
+fn exact_taylor_shift() {
+    let coefficients = [3, -5, 0, 7, 11].map(Integer::from).to_vec();
+    let value = |coefficients: &[Integer], x: &Rational| line_value(coefficients, x);
+    for (center, unit, bits) in [(0, 1, 0), (5, 3, 4), (-7, 1, 2), (13, 13, 6)] {
+        let shifted = shifted(
+            &coefficients,
+            &Integer::from(center),
+            &Integer::from(unit),
+            bits,
+        );
+        for m in [q(0, 1), q(1, 1), q(-2, 3), q(5, 7)] {
+            let l = &(&q(center, 1) + &(&q(unit, 1) * &m)) / &q(1 << bits, 1);
+            let scale = Rational::from(Integer::from(1_i64 << bits).pow(4));
+            assert_eq!(value(&shifted, &m), &scale * &value(&coefficients, &l));
+        }
+    }
+    assert!(super::shifted(&[], &Integer::one(), &Integer::one(), 3).is_empty());
+}
+
+#[test]
 fn paths_on_singular_surfaces_are_refused() {
     let s = system(&["x", "y"], &[&[&["1/(x-y)"]], &[&["1/(x-y)"]]], &[]);
     let connection = ExactConnection::new(&s, 1, 1, &RunContext::default()).unwrap();
