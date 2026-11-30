@@ -640,7 +640,10 @@ impl BoundaryIdentity {
         domain: &str,
         conditions: &[Atom],
     ) -> Result<Self> {
-        system.validate()?;
+        if system.roots.is_empty() {
+            // With roots, the conditions of the system validate it.
+            system.validate()?;
+        }
         Self::build(
             &KinematicSystem {
                 epsilon: system.epsilon,
@@ -686,8 +689,8 @@ impl BoundaryIdentity {
     }
 
     /// Whether every nonzero condition of this identity follows from the
-    /// canonical system's own letters and radicands. The canonical kernel
-    /// tests exactly those surfaces at both ends of a path.
+    /// system itself: its letters or matrix entries and its radicands. The
+    /// numerical kernels test exactly those surfaces along a path.
     pub(crate) fn conditions_are_system_domain(&self) -> bool {
         self.0.system_domain_only
     }
@@ -717,7 +720,7 @@ impl BoundaryIdentity {
                 roots: roots.to_vec(),
             })?);
         }
-        Self::from_parts(
+        let mut identity = Self::from_parts(
             IdentitySystem::Dense(system.clone()),
             roots,
             basis,
@@ -725,7 +728,13 @@ impl BoundaryIdentity {
             prescription,
             domain,
             &candidates,
-        )
+        )?;
+        if conditions.is_empty()
+            && let Some(data) = Arc::get_mut(&mut identity.0)
+        {
+            data.system_domain_only = true;
+        }
+        Ok(identity)
     }
 
     #[allow(clippy::too_many_arguments)] // Shared metadata for dense and canonical exact representations.
@@ -2815,3 +2824,56 @@ impl RustFlowCache {
 #[cfg(test)]
 #[path = "transport_cache_serialization_tests.rs"]
 mod serialization_tests;
+
+#[cfg(test)]
+mod algebraic_identity_tests {
+    use super::*;
+
+    /// The identity of an algebraic system validates it, with and without roots:
+    /// the imaginary unit is reserved, and no other symbol enters.
+    #[test]
+    fn reserved_and_undeclared_symbols_are_refused() {
+        let unit = crate::family::imaginary_parameter();
+        let x = symbol!("algebraic_identity::x");
+        let epsilon = symbol!("algebraic_identity::eps");
+        let root = SquareRoot {
+            symbol: symbol!("algebraic_identity::r"),
+            radicand: Atom::var(x) - 1,
+        };
+        let identity = |epsilon: Symbol, variable: Symbol, entry: Atom, roots: &[SquareRoot]| {
+            BoundaryIdentity::with_algebraic_conditions(
+                &AlgebraicKinematicSystem {
+                    epsilon,
+                    derivatives: BTreeMap::from([(variable, vec![vec![entry]])]),
+                    roots: roots.to_vec(),
+                },
+                &[Atom::var(symbol!("algebraic_identity::f"))],
+                &Atom::one(),
+                Prescription::PlusI0,
+                "real x",
+                &[],
+            )
+        };
+        let entry = || Atom::one() / Atom::var(x);
+        for roots in [&[][..], &[root]] {
+            assert!(identity(epsilon, x, entry(), roots).is_ok());
+            for (epsilon, variable, entry) in [
+                (unit, x, entry()),
+                (epsilon, unit, Atom::one()),
+                (x, x, entry()),
+                (
+                    epsilon,
+                    x,
+                    entry() * Atom::var(symbol!("algebraic_identity::y")),
+                ),
+            ] {
+                let refusal = identity(epsilon, variable, entry, roots);
+                assert!(
+                    matches!(refusal, Err(Error::InvalidInput(_) | Error::Unsupported(_))),
+                    "{:?}",
+                    refusal.map(|_| ())
+                );
+            }
+        }
+    }
+}
