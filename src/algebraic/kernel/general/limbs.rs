@@ -479,6 +479,12 @@ impl<const L: usize> RealArithmetic for LimbArithmetic<L> {
     fn operation_exponent(self) -> i64 {
         1 - i64::from(RealArithmetic::bits(self))
     }
+    fn fixed_exponent(self) -> Option<i64> {
+        // A factor and a result are truncated by one unit of their last digit, on
+        // scales up to four times their largest coefficients, and up to nine
+        // columns of a product are left out.
+        Some(8 - fixed::DIGIT as i64 * fixed::digits(L) as i64)
+    }
     fn zero(self) -> Limbs<L> {
         Limbs::ZERO
     }
@@ -591,15 +597,17 @@ impl<const L: usize> RealArithmetic for LimbArithmetic<L> {
 /// that its largest coefficient determines: `coefficient = integer 2^(scale - 58 D)`.
 /// All digits of a number carry its sign. The products of two series' digits are
 /// below `2^116`, and sums of `2^11` of them fit 128-bit integers. Of the double
-/// length product only the columns from `D - 1` on are formed: what the others hold
-/// is, with the truncation of the factors, far below the rounding unit of the numbers
-/// relative to the largest coefficients, which is how the kernel accounts for the
-/// rounding of the recurrence.
+/// length product only the columns from `D - 1` on are formed: what the others hold,
+/// with the truncation of the factors and of the results, is below
+/// [`RealArithmetic::fixed_exponent`] relative to the largest coefficients. That is far
+/// below the rounding unit of the numbers, but not where coefficients far larger than
+/// the terms of a shortened step share their series with them: the kernel accounts for
+/// both.
 mod fixed {
     use super::*;
 
     /// Bits of a digit.
-    const DIGIT: u32 = 58;
+    pub(super) const DIGIT: u32 = 58;
     const MASK: u64 = (1 << DIGIT) - 1;
     /// Largest number of terms of one sum of products.
     const MOST_TERMS: usize = 128;
@@ -1243,10 +1251,24 @@ mod tests {
                     RealArithmetic::add(Q, &sum, &exact(value).norm())
                 })
             };
-            let unit =
-                RealArithmetic::shifted(Q, &RealArithmetic::one(Q), ar.rounding_exponent() + 4);
+            let power = |exponent| RealArithmetic::shifted(Q, &RealArithmetic::one(Q), exponent);
+            let unit = power(ar.rounding_exponent() + 4);
+            // The largest modulus of a series, and the units of the fixed point and of
+            // the numbers.
+            let largest = |series: &[Limbs<L>]| {
+                series.iter().fold(RealArithmetic::zero(Q), |sum, value| {
+                    let modulus = exact(value).norm();
+                    if RealArithmetic::is_negative(Q, &RealArithmetic::sub(Q, &sum, &modulus)) {
+                        modulus
+                    } else {
+                        sum
+                    }
+                })
+            };
+            let fixed = power(ar.fixed_exponent().unwrap());
+            let number = power(1 - 64 * L as i64);
             for e in 0..count {
-                for row in 0..dimension {
+                for (row, range) in rows.iter().enumerate() {
                     let target = e * dimension + row;
                     if !active[target] {
                         assert!(solution.real[target].iter().skip(1).all(Limbs::vanishes));
@@ -1254,7 +1276,7 @@ mod tests {
                     }
                     for part in 0..2 {
                         let mut allowed = RealArithmetic::zero(Q);
-                        for index in rows[row].clone() {
+                        for index in range.clone() {
                             let coupling = &couplings[index];
                             if coupling.order > e {
                                 continue;
@@ -1283,9 +1305,17 @@ mod tests {
                         } else {
                             &solution.imaginary[target]
                         });
+                        let own_largest = largest(if part == 0 {
+                            &solution.real[target]
+                        } else {
+                            &solution.imaginary[target]
+                        });
                         for k in 0..order {
                             let mut sum = RealArithmetic::zero(Q);
-                            for index in rows[row].clone() {
+                            // Products of the largest coefficients, and of the moduli.
+                            let mut scales = own_largest.clone();
+                            let mut products = RealArithmetic::zero(Q);
+                            for index in range.clone() {
                                 let coupling = &couplings[index];
                                 if coupling.order > e {
                                     continue;
@@ -1300,12 +1330,19 @@ mod tests {
                                     (_, false) => (&solution.imaginary[source], false),
                                     (_, true) => (&solution.real[source], false),
                                 };
+                                let scale = RealArithmetic::mul(
+                                    Q,
+                                    &largest(&matrix[index * order..(index + 1) * order]),
+                                    &largest(series),
+                                );
+                                scales = RealArithmetic::add(Q, &scales, &scale);
                                 for l in 0..=k {
                                     let product = RealArithmetic::mul(
                                         Q,
                                         &exact(&matrix[index * order + l]),
                                         &exact(&series[k - l]),
                                     );
+                                    products = RealArithmetic::add(Q, &products, &product.norm());
                                     sum = if negative {
                                         RealArithmetic::sub(Q, &sum, &product)
                                     } else {
@@ -1324,6 +1361,18 @@ mod tests {
                                 &RealArithmetic::small(Q, k + 1),
                             );
                             let difference = RealArithmetic::sub(Q, &left, &sum).norm();
+                            let degree = RealArithmetic::small(Q, k + 1);
+                            let scales = RealArithmetic::mul(Q, &scales, &degree);
+                            let products = RealArithmetic::add(Q, &products, &left.norm());
+                            let apart = RealArithmetic::add(
+                                Q,
+                                &RealArithmetic::mul(Q, &scales, &fixed),
+                                &RealArithmetic::mul(Q, &products, &number),
+                            );
+                            assert!(
+                                difference <= apart,
+                                "{L} limbs, case {case}, component {target}, part {part}, order {k}"
+                            );
                             let own = RealArithmetic::mul(
                                 Q,
                                 &RealArithmetic::mul(Q, &own, &unit),

@@ -550,11 +550,69 @@ fn blocks_whose_entries_begin_late() {
     assert!(largest > 0.1 && largest <= 1.0, "{largest}");
 }
 
+/// Entries that fall by a hundred orders of magnitude along the segment, whose Taylor
+/// coefficients in the first unit are up to `10^30` times their values: the recurrence in
+/// fixed point errs on the scale of the largest ones, also where the step is shortened.
+#[test]
+fn fixed_point_errors_follow_the_largest_coefficients() {
+    let path = (point(&[("x", "0")]), point(&[("x", "1")]));
+    let waypoints = (1..16)
+        .map(|k| point(&[("x", &format!("{k}/16"))]))
+        .collect::<Vec<_>>();
+    let mut largest = 0.0_f64;
+    for (lower, diagonal) in [
+        (
+            "(-4+9*x-8*x^2)*x^36/(70+8*x)^4",
+            "eps*11*x^24*(1-x)*(44-8*x)^400/44^400",
+        ),
+        ("(28-8*x)^200/28^200", "eps*(28-8*x)^200/28^200"),
+        ("eps*(1-x)*20^400/(20+8*x)^400", "(44-8*x)^400/44^400"),
+    ] {
+        let kernel = kernel(
+            &system(&[("x", &[&["0", "0"], &[lower, diagonal]])], &[]),
+            3,
+        );
+        let values = vec![
+            vec![ratio(3, 2), P.i(2)],
+            vec![ratio(1, 2), P.i(7)],
+            vec![ratio(5, 2), ratio(4, 3)],
+        ];
+        let errors = zero_errors(&values);
+        let transport = |waypoints: &[BTreeMap<Symbol, Atom>], o: &FlowOptions| {
+            let request = KernelRequest::new(&path.0, &path.1, None, &values, &errors, 200)
+                .with_complete_errors(true);
+            let context = RunContext::default();
+            kernel
+                .transport_path(&request, waypoints, o, &context)
+                .unwrap()
+        };
+        // In MPFR arithmetic, whose numbers have their own exponents.
+        let precise = FlowOptions {
+            arithmetic_guard_digits: 160,
+            ..options(45, 15)
+        };
+        let reference = transport(&waypoints, &precise);
+        for (digits, guard) in [(8, 4), (12, 4), (16, 4), (20, 6), (30, 10)] {
+            for series_order in [60, 160] {
+                let o = FlowOptions {
+                    series_order,
+                    ..options(digits, guard)
+                };
+                let what = format!("{diagonal}, {digits} + {guard} digits, {series_order}");
+                let solution = transport(&[], &o);
+                largest = largest.max(check_against(solution, &reference, &what));
+            }
+        }
+    }
+    println!("largest ratio of the true to the reported error: {largest:.3e}");
+}
+
 /// A rational function without zeros of its denominator on `[0, 1]`: powers of
 /// `x` and `1 - x` that hide it from the low Taylor orders and from the end of the
 /// segment, and poles of several orders, complex poles and lacunary denominators
-/// at different distances.
-fn hidden_entry(random: &mut Random) -> String {
+/// at different distances. With `far`, poles of orders far beyond the Taylor order too,
+/// with the value one where they are largest.
+fn hidden_entry(random: &mut Random, far: bool) -> String {
     let mut numerator = format!("({}", random.nonzero(20));
     if random.below(2) == 0 {
         numerator += &format!("+{}*x+{}*x^2", random.nonzero(9), random.nonzero(9));
@@ -568,6 +626,22 @@ fn hidden_entry(random: &mut Random) -> String {
     }
     let distance = [1, 3, 8, 20, 36, 70][random.below(6) as usize];
     let power = random.integer(1, 4);
+    if far && random.below(2) == 0 {
+        let distance = [20, 36, 70][random.below(3) as usize];
+        let power = [40, 90, 200, 400][random.below(4) as usize];
+        let root = distance + 8;
+        let factor = match random.below(4) {
+            0 => format!("{distance}^{power}/({root}-8*x)^{power}"),
+            1 => format!("{distance}^{power}/({distance}+8*x)^{power}"),
+            2 => format!("({root}-8*x)^{power}/{root}^{power}"),
+            _ => format!(
+                "{distance}^{}/({distance}^2+(8*x-{})^2)^{power}",
+                2 * power,
+                random.integer(0, 8)
+            ),
+        };
+        return format!("{numerator}*{factor}");
+    }
     let denominator = match random.below(5) {
         0 => "1".into(),
         1 => format!("({distance}+8*x)^{power}"),
@@ -582,15 +656,36 @@ fn hidden_entry(random: &mut Random) -> String {
     format!("{numerator}/{denominator}")
 }
 
+/// [`check`] against a solution whose own errors count: it may have fewer bits.
+fn check_against(mut solution: KernelSolution, reference: &KernelSolution, what: &str) -> f64 {
+    let errors = solution.errors.iter_mut().flatten();
+    for (error, other) in errors.zip(reference.errors.iter().flatten()) {
+        *error = error.clone() + other.clone();
+    }
+    check(&solution, &reference.coefficients, what)
+}
+
 /// Random rational connections built to hide from a Taylor series and from a test
 /// of the defect at the end of a step, against transports with 60 digits.
 /// Set `RUSTFLOW_ALGEBRAIC_CASES` for more cases.
 #[test]
 fn random_rational_connections_lie_within_their_errors() {
-    let mut random = Random(0x0DD_5E_21_E5_A7_AA);
+    random_rational_connections(0x0000_DD5E_21E5_A7AA, false);
+}
+
+/// The same with poles and zeros of orders up to 400, and with boundary errors of single
+/// coefficients, which only the connection carries to the others.
+#[test]
+fn random_connections_with_hidden_poles_lie_within_their_errors() {
+    random_rational_connections(0x0000_B01D_FACE_D0E5, true);
+}
+
+fn random_rational_connections(seed: u64, far: bool) {
+    let mut random = Random(seed);
     let (mut completed, mut inaccurate, mut largest) = (0, 0, 0.0_f64);
+    let (mut inherited, mut largest_inherited) = (0, 0.0_f64);
     let path = (point(&[("x", "0")]), point(&[("x", "1")]));
-    let cases = cases(40);
+    let cases = cases(if far { 12 } else { 40 });
     for case in 0..cases {
         let n = random.integer(2, 4) as usize;
         let rows = (0..n)
@@ -603,9 +698,9 @@ fn random_rational_connections_lie_within_their_errors() {
                         }
                         // Sometimes a block of A_0 that couples both ways.
                         if lower || random.below(6) == 0 {
-                            hidden_entry(&mut random)
+                            hidden_entry(&mut random, far)
                         } else {
-                            format!("eps*{}", hidden_entry(&mut random))
+                            format!("eps*{}", hidden_entry(&mut random, far))
                         }
                     })
                     .collect::<Vec<_>>()
@@ -625,19 +720,20 @@ fn random_rational_connections_lie_within_their_errors() {
             })
             .collect::<Vec<_>>();
         let errors = zero_errors(&start);
-        let transport = |digits, guard| {
+        let transport_from = |start: &[Vec<C>], errors: &[Vec<Float>], digits, guard| {
             run(
                 &kernel,
                 (&path.0, &path.1),
                 None,
-                &start,
-                &errors,
+                start,
+                errors,
                 &FlowOptions {
                     series_order: 160,
                     ..options(digits, guard)
                 },
             )
         };
+        let transport = |digits, guard| transport_from(&start, &errors, digits, guard);
         let reference = match transport(45, 15) {
             Ok(reference) => reference,
             // Solutions that grow by many orders of magnitude.
@@ -652,17 +748,35 @@ fn random_rational_connections_lie_within_their_errors() {
             match transport(digits, guard) {
                 Ok(solution) => {
                     completed += 1;
-                    largest = largest.max(check(&solution, &reference.coefficients, &what));
+                    largest = largest.max(check_against(solution, &reference, &what));
                 }
                 Err(Error::Accuracy(_) | Error::InsufficientPrecision { .. }) => inaccurate += 1,
                 Err(error) => panic!("{what}: {error}"),
             }
         }
+        if !far {
+            continue;
+        }
+        // A boundary error of one coefficient, and the solution that starts from there.
+        let (e, i) = (random.below(3) as usize, random.below(n as u64) as usize);
+        let mut errors = errors.clone();
+        errors[e][i] = Float::with_val(64, 1e-10);
+        let mut moved = start.clone();
+        moved[e][i] = P.add(&moved[e][i], &real("1e-10"));
+        let what = format!("case {case}, error of coefficient ({e}, {i}), {rows:?}");
+        let Ok(moved) = transport_from(&moved, &zero_errors(&start), 45, 15) else {
+            continue;
+        };
+        if let Ok(solution) = transport_from(&start, &errors, 4, 12) {
+            inherited += 1;
+            largest_inherited = largest_inherited.max(check_against(solution, &moved, &what));
+        }
     }
     println!(
-        "{cases} cases: {completed} completed, {inaccurate} without the accuracy; largest ratio of the true to the reported error {largest:.6}"
+        "{cases} cases: {completed} completed, {inaccurate} without the accuracy; largest ratio of the true to the reported error {largest:.6}; {inherited} with a boundary error, {largest_inherited:.6}"
     );
     assert!(completed > 4 * inaccurate, "{completed} {inaccurate}");
+    assert!(!far || 4 * inherited > cases, "{inherited}");
 }
 
 /// Chains of integrals that are longer than the Taylor order of any propagator:

@@ -56,6 +56,12 @@ pub(super) trait RealArithmetic: Copy {
     fn rounding_exponent(self) -> i64;
     /// Binary exponent of the relative rounding unit of one operation.
     fn operation_exponent(self) -> i64;
+    /// For a recurrence in fixed point, binary exponent of the unit by which every
+    /// coefficient of a series and every product of two of them errs, relative to the
+    /// largest coefficients of the series, however small these two are.
+    fn fixed_exponent(self) -> Option<i64> {
+        None
+    }
     fn zero(self) -> Self::Number;
     fn one(self) -> Self::Number;
     fn is_zero(self, a: &Self::Number) -> bool;

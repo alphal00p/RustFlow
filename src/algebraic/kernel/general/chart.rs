@@ -578,6 +578,20 @@ impl<A: RealArithmetic> Run<'_, A> {
             ));
         }
         let left_out = self.left_out(&chart, &solution, order);
+        // For a recurrence in fixed point, the largest coefficient of every coupling.
+        let fixed = ar.fixed_exponent().map(|exponent| {
+            let largest = chart
+                .matrix
+                .chunks_exact(order)
+                .map(|series| {
+                    series
+                        .iter()
+                        .map(|value| ar.magnitude(value))
+                        .fold(0.0, nan_max)
+                })
+                .collect::<Vec<_>>();
+            (exponent, largest)
+        });
         drop(recurrence_stage);
 
         let _checks = stage(Stage::AcceptanceChecks);
@@ -764,6 +778,16 @@ impl<A: RealArithmetic> Run<'_, A> {
             // cancels between them.
             let mut products = vec![0.0_f64; size];
             let mut entry_rounding = vec![0.0_f64; size];
+            // The same in fixed point, where every coefficient of a series and every
+            // product errs on the scale of the largest ones: for `sum_k m^k` of the
+            // former and `sum_k (k + 1) m^k` of the latter.
+            let mut fixed_products = vec![0.0_f64; size];
+            let every = powers.iter().sum::<f64>();
+            let pairs = powers
+                .iter()
+                .enumerate()
+                .map(|(k, power)| (k + 1) as f64 * power)
+                .sum::<f64>();
             // What the connection's series leave out, times the solution.
             let mut neglected = vec![0.0_f64; size];
             for (row, couplings) in chart.rows.iter().enumerate() {
@@ -777,6 +801,10 @@ impl<A: RealArithmetic> Run<'_, A> {
                         }
                         let target = e * n + row;
                         products[target] += mul_up(bound.sum, sums[source]);
+                        if let Some((_, largest)) = &fixed {
+                            let unit = mul_up(largest[index], pairs) + mul_up(bound.sum, every);
+                            fixed_products[target] += mul_up(unit, scales[source]);
+                        }
                         neglected[target] += mul_up(bound.neglected, sums[source]);
                         entry_rounding[target] += mul_up(chart.errors[index], sums[source]);
                     }
@@ -787,8 +815,10 @@ impl<A: RealArithmetic> Run<'_, A> {
             let mut local = Vec::with_capacity(size);
             let mut accepted = true;
             let mut precision_limited = false;
-            // Whether the rounding is that of terms that cancel within the step.
+            // Whether the rounding is that of terms that cancel within the step, or of
+            // coefficients that only matter in the longer unit.
             let mut cancelling = false;
+            let mut long_unit = false;
             let mut rounding_floor = 0.0_f64;
             // Largest excess of a truncation estimate over the budget, and the
             // components whose estimate exceeds it.
@@ -830,9 +860,14 @@ impl<A: RealArithmetic> Run<'_, A> {
                 let local_truncation = mul_up(span, defect);
                 let noise = 4.0 * ar.rounding(mul_up(span, products[i]));
                 let evaluation = 4.0 * ar.rounding(sums[i]);
-                let local_rounding = noise + mul_up(span, entry_rounding[i]) + evaluation;
+                let fixed = fixed.as_ref().map_or(0.0, |(exponent, _)| {
+                    let products = mul_up(span, fixed_products[i]);
+                    scaled_up(products + mul_up(every, scales[i]), *exponent)
+                });
+                let local_rounding = noise + mul_up(span, entry_rounding[i]) + evaluation + fixed;
                 if !local_truncation.is_finite() || !local_rounding.is_finite() {
                     out_of_range = !neglected[i].is_finite() && products[i].is_finite();
+                    long_unit |= !fixed.is_finite();
                     beyond = Some(nonfinite_account());
                     break;
                 }
@@ -843,6 +878,7 @@ impl<A: RealArithmetic> Run<'_, A> {
                         missing.push(i);
                     }
                     excess = excess.max(share);
+                    long_unit |= fixed > 0.1 * self.budget * scale;
                     if local_rounding > self.budget * scale {
                         precision_limited = true;
                         rounding_floor = rounding_floor.max(div_up(local_rounding, scale));
@@ -854,6 +890,9 @@ impl<A: RealArithmetic> Run<'_, A> {
                 truncation = truncation.max(div_up(local_truncation, scale));
                 rounding = rounding.max(div_up(local_rounding, scale));
                 local.push(local_truncation + local_rounding);
+            }
+            if long_unit && halvings > 0 {
+                return Ok(Outcome::Again { halvings, order });
             }
             if out_of_range {
                 continue;
