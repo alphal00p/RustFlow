@@ -5,6 +5,7 @@
 //! arithmetic, either MPFR or double-double. The solution alone is complex, and
 //! its components are two real series.
 use super::super::arithmetic::{Accumulator, parts};
+use super::limbs::{LimbArithmetic, Wide};
 use super::*;
 
 /// `value * 2^exponent`.
@@ -70,6 +71,8 @@ pub(super) trait RealArithmetic: Copy {
     fn to_f64(self, a: &Self::Number) -> f64;
     /// The nearest double-double number.
     fn to_double(self, a: &Self::Number) -> DoubleFloat;
+    /// The nearest number of the largest fixed size, for a finite one.
+    fn to_wide(self, a: &Self::Number) -> Wide;
     fn is_negative(self, a: &Self::Number) -> bool;
     /// The modulus in binary64, at least `f64::MIN_POSITIVE` for a nonzero
     /// number, also one that binary64 rounds to zero.
@@ -282,6 +285,16 @@ impl RealArithmetic for Precision {
     fn to_double(self, a: &Float) -> DoubleFloat {
         a.to_double_float()
     }
+    fn to_wide(self, a: &Float) -> Wide {
+        match a.try_to_rational() {
+            Some(rational) => {
+                // The denominator is a power of two.
+                let bits = rational.denominator_ref().significant_bits() as i64 - 1;
+                LimbArithmetic.integer(rational.numerator_ref(), -bits)
+            }
+            None => Wide::from_f64(0.0),
+        }
+    }
     fn is_negative(self, a: &Float) -> bool {
         a.is_negative()
     }
@@ -415,6 +428,9 @@ impl RealArithmetic for DoubleDouble {
     }
     fn to_double(self, a: &DoubleFloat) -> DoubleFloat {
         *a
+    }
+    fn to_wide(self, a: &DoubleFloat) -> Wide {
+        Wide::of_double(*a)
     }
     fn is_negative(self, a: &DoubleFloat) -> bool {
         RealLike::to_f64(a) < 0.0

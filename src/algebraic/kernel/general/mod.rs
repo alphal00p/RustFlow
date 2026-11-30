@@ -40,12 +40,14 @@ use symbolica::domains::float::RoundingDirection::Nearest;
 
 mod chart;
 mod growth;
+mod limbs;
 mod propagator;
 mod real;
 mod series;
 
 use chart::{ORDER_RESERVE_DIGITS, Run, Steps};
 use growth::{Blocks, ErrorState};
+use limbs::LimbArithmetic;
 use propagator::{Closure, SignedState, smaller};
 use real::RealArithmetic;
 use series::{Dyadic, Numbers};
@@ -67,6 +69,32 @@ struct Report {
 /// Repetitions of a run with a tighter local budget, where its estimate misses the
 /// request by the amplification of local errors alone.
 const MAX_BUDGET_TIGHTENINGS: usize = 3;
+
+/// Limbs of the fixed-size arithmetic that holds `bits` bits and every number of
+/// a boundary, if there is one: beyond it, and for numbers of extreme size, MPFR
+/// numbers are used.
+fn fixed_size_limbs(bits: u32, request: &KernelRequest<'_>) -> Option<usize> {
+    let limbs = [3, 4, 5, 6, 8].into_iter().find(|&limbs| {
+        let held = match limbs {
+            3 => RealArithmetic::bits(LimbArithmetic::<3>),
+            4 => RealArithmetic::bits(LimbArithmetic::<4>),
+            5 => RealArithmetic::bits(LimbArithmetic::<5>),
+            6 => RealArithmetic::bits(LimbArithmetic::<6>),
+            _ => RealArithmetic::bits(LimbArithmetic::<8>),
+        };
+        bits <= held
+    })?;
+    let moderate = |value: &Float| {
+        let exponent = value.as_raw().get_exp().unwrap_or(0);
+        exponent.unsigned_abs() < 100_000
+    };
+    request
+        .coefficients
+        .iter()
+        .flatten()
+        .all(|value| moderate(&value.re) && moderate(&value.im))
+        .then_some(limbs)
+}
 
 /// One straight segment with everything that is exact about it.
 struct Line<'a> {
@@ -480,7 +508,8 @@ impl AlgebraicKernel {
     /// chart, and `series_order` the largest Taylor order of a chart.
     /// Double-double arithmetic is used when
     /// `digits + guard_digits + arithmetic_guard_digits` fits it and every
-    /// number lies in its domain, and MPFR arithmetic otherwise. A budget that
+    /// number lies in its domain, and multiprecision arithmetic otherwise:
+    /// numbers of a fixed size of up to 508 bits, MPFR numbers beyond. A budget that
     /// rounding alone exceeds is relaxed or the arithmetic escalated, as there;
     /// a relaxed budget applies from the chart that needs it. Where the path
     /// amplifies local errors by more than the guard digits, the run is repeated
@@ -713,7 +742,18 @@ impl AlgebraicKernel {
                     )
                 }};
             }
-            let outcome = if double { run!(DoubleDouble) } else { run!(p) };
+            let outcome = if double {
+                run!(DoubleDouble)
+            } else {
+                match fixed_size_limbs(p.bits, request) {
+                    Some(3) => run!(LimbArithmetic::<3>),
+                    Some(4) => run!(LimbArithmetic::<4>),
+                    Some(5) => run!(LimbArithmetic::<5>),
+                    Some(6) => run!(LimbArithmetic::<6>),
+                    Some(8) => run!(LimbArithmetic::<8>),
+                    _ => run!(p),
+                }
+            };
             let relaxed = report.relaxations.get() > 0;
             match outcome {
                 Err(Error::InsufficientPrecision {

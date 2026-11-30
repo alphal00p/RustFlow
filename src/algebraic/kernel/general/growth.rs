@@ -28,6 +28,7 @@
 //! Taking moduli of the propagators at the end of every chart would still multiply
 //! those bounds chart by chart. The errors that entered a block in one chart are
 //! therefore kept apart, each with the product of the later propagators.
+use super::limbs::{Limbs, Wide};
 use super::real::*;
 use super::*;
 
@@ -195,6 +196,28 @@ impl Number for DoubleFloat {
     }
     fn storage(_: f64) -> f64 {
         0.0
+    }
+}
+
+impl<const L: usize> Number for Limbs<L> {
+    fn of(x: f64) -> Self {
+        Limbs::from_f64(x)
+    }
+    fn rounded(x: DoubleFloat) -> Self {
+        Limbs::of_double(x)
+    }
+    /// The nearest double-double number.
+    fn exact(self) -> DoubleFloat {
+        RealArithmetic::to_double(LimbArithmetic::<L>, &self)
+    }
+    fn magnitude(self) -> f64 {
+        RealArithmetic::magnitude(LimbArithmetic::<L>, &self)
+    }
+    fn operation(magnitude: f64) -> f64 {
+        RealArithmetic::operation(LimbArithmetic::<L>, magnitude)
+    }
+    fn storage(magnitude: f64) -> f64 {
+        RealArithmetic::operation(DoubleDouble, magnitude)
     }
 }
 
@@ -459,9 +482,11 @@ const BINARY64_SIZE: usize = 4;
 /// order of the chart.
 const BLOCK_ORDERS: (usize, usize) = (8, 64);
 /// Products of complex numbers of one double-double propagator beyond which
-/// Gronwall's bound is used instead; binary64 ones may take more.
+/// Gronwall's bound is used instead; binary64 ones may take more, and fixed-size
+/// multiprecision ones less.
 const BLOCK_WORK: usize = 8_000_000;
 const BINARY64_WORK: usize = 25 * BLOCK_WORK;
+const WIDE_WORK: usize = BLOCK_WORK / 8;
 
 /// The norm of a nonnegative matrix in which the weights multiply the columns and
 /// divide the rows.
@@ -587,10 +612,12 @@ struct Computed {
 }
 
 /// The diagonal block of one strongly connected block of `A_0` in a chart.
-struct BlockSeries {
+struct BlockSeries<'a> {
     size: usize,
     /// The coefficients in the chart variable, each a matrix.
     double: Vec<Matrix<DoubleFloat>>,
+    /// The same with more bits.
+    wide: &'a dyn Fn() -> Vec<Matrix<Wide>>,
     /// Bounds of the neglected terms of every entry over the step, and of the
     /// rounding of the others.
     neglected: Vec<f64>,
@@ -603,12 +630,13 @@ struct BlockSeries {
 
 impl Propagator {
     /// In the fastest arithmetic that keeps the cancellations of the block.
-    fn new(block: &BlockSeries) -> std::result::Result<Self, Failure> {
+    fn new(block: &BlockSeries<'_>) -> std::result::Result<Self, Failure> {
         let size = block.size;
         let expensive = size * size * size * BLOCK_ORDERS.0 * BLOCK_ORDERS.0 > BLOCK_WORK;
         let mut best: Option<Computed> = None;
+        let mut wide = Vec::new();
         let first = if size >= BINARY64_SIZE { 0 } else { 1 };
-        for arithmetic in first..2 {
+        for arithmetic in first..4 {
             let result = match arithmetic {
                 0 => {
                     let series = block
@@ -623,10 +651,24 @@ impl Propagator {
                         .collect::<Vec<Matrix<f64>>>();
                     Self::best::<f64>(block, &series, BINARY64_ACCURACY, BINARY64_WORK)
                 }
-                _ => {
+                1 => {
                     let series = &block.double;
                     Self::best::<DoubleFloat>(block, series, BLOCK_ACCURACY, BLOCK_WORK)
                 }
+                2 => {
+                    wide = (block.wide)();
+                    let series = wide
+                        .iter()
+                        .map(|matrix| {
+                            matrix
+                                .iter()
+                                .map(|(x, y)| (Limbs::<4>::of_size(x), Limbs::<4>::of_size(y)))
+                                .collect()
+                        })
+                        .collect::<Vec<Matrix<Limbs<4>>>>();
+                    Self::best::<Limbs<4>>(block, &series, BLOCK_ACCURACY, WIDE_WORK)
+                }
+                _ => Self::best::<Wide>(block, &wide, BLOCK_ACCURACY, WIDE_WORK),
             };
             match result {
                 Ok(computed) => {
@@ -653,7 +695,7 @@ impl Propagator {
     /// The propagator at the lowest Taylor order that gives a relative error,
     /// or the best one within the limit of the work.
     fn best<T: Number>(
-        block: &BlockSeries,
+        block: &BlockSeries<'_>,
         connection: &[Matrix<T>],
         accuracy: f64,
         work: usize,
@@ -711,7 +753,7 @@ impl Propagator {
     /// part tells why: the series of the propagator have not converged at this order,
     /// or the rounding or the entries are not as accurate as the block cancels.
     fn of_series<T: Number>(
-        block: &BlockSeries,
+        block: &BlockSeries<'_>,
         connection: &[Matrix<T>],
         taylor: &PropagatorSeries<T>,
         accuracy: f64,
@@ -1085,8 +1127,9 @@ pub(super) fn extent(
 pub(super) struct ChartView<'a> {
     pub(super) rows: &'a [Range<usize>],
     pub(super) couplings: &'a [Coupling],
-    /// The series of a coupling in double-double numbers.
+    /// The series of a coupling in double-double numbers, and with more bits.
     pub(super) series: &'a dyn Fn(usize) -> Vec<DoubleFloat>,
+    pub(super) wide: &'a dyn Fn(usize) -> Vec<Wide>,
     pub(super) bounds: &'a [CouplingBound],
     pub(super) order: usize,
     /// Length of the step in the chart variable, and over the distance of the
@@ -1145,9 +1188,28 @@ impl ChartView<'_> {
                 }
             }
         }
+        let wide = || {
+            let mut matrices = vec![zeros::<Wide>(size); self.order];
+            for &(place, coupling, imaginary) in &inside {
+                for (matrix, value) in matrices.iter_mut().zip((self.wide)(coupling)) {
+                    // Every one that is dropped here has been above, too.
+                    if value.magnitude() < 0.5 * PROPAGATOR_RANGE.0 {
+                        continue;
+                    }
+                    let target = &mut matrix[place];
+                    if imaginary {
+                        target.1 = value;
+                    } else {
+                        target.0 = value;
+                    }
+                }
+            }
+            matrices
+        };
         Some(Propagator::new(&BlockSeries {
             size,
             double,
+            wide: &wide,
             neglected,
             rounding,
             h: self.h,
@@ -1694,15 +1756,23 @@ mod tests {
     /// rounding of its entries relative to them.
     fn cancelling(x: f64, rounding: f64) -> std::result::Result<Propagator, Failure> {
         let order = 40;
-        let (one, quarter) = (DoubleFloat::from(1.0), DoubleFloat::from(0.25));
-        let zero = DoubleFloat::from(0.0);
-        let number = DoubleFloat::from(x);
-        let entries = [number, number * number - quarter, -one, -number];
-        let mut double = vec![vec![(zero, zero); 4]; order];
-        double[0] = entries.map(|entry| (entry, zero)).to_vec();
+        let (one, quarter) = (Wide::of(1.0), Wide::of(0.25));
+        let wide = Wide::of(x);
+        let entries = [wide, wide * wide - quarter, -one, -wide];
+        let matrices = |zero: (Wide, Wide)| {
+            let mut connection = vec![vec![zero; 4]; order];
+            connection[0] = entries.map(|entry| (entry, zero.0)).to_vec();
+            connection
+        };
+        let zero = (Wide::of(0.0), Wide::of(0.0));
+        let double = matrices(zero)
+            .iter()
+            .map(|matrix| matrix.iter().map(|(x, y)| (x.exact(), y.exact())).collect())
+            .collect();
         Propagator::new(&BlockSeries {
             size: 2,
             double,
+            wide: &|| matrices(zero),
             neglected: vec![0.0; 4],
             rounding: entries.map(|entry| rounding * entry.magnitude()).to_vec(),
             h: DoubleFloat::from(1.0),
@@ -1712,11 +1782,12 @@ mod tests {
     }
 
     /// The propagator of a constant matrix is its exponential; a nearly nilpotent
-    /// one with large entries keeps a bound of their size.
+    /// one with large entries keeps a bound of their size, in an arithmetic that
+    /// keeps their cancellations.
     #[test]
     fn propagators_keep_the_cancellation_of_a_block() {
         let (cosh, sinh) = (0.5_f64.cosh(), 0.5_f64.sinh() * 2.0);
-        for x in [1e3, 1e6] {
+        for x in [1e3, 1e6, 1e9, 1e12, 1e16] {
             let propagator = cancelling(x, 0.0).unwrap();
             for (index, a) in [x, x * x - 0.25, -1.0, -x].into_iter().enumerate() {
                 let exact = if index % 3 == 0 { cosh } else { 0.0 } + a * sinh;
@@ -1752,7 +1823,7 @@ mod tests {
         }
         // Entries that are not known as accurately as they cancel.
         assert!(cancelling(1e6, 1e-30).is_ok());
-        assert_eq!(cancelling(1e6, 1e-15).err(), Some(Failure::Entries));
+        assert_eq!(cancelling(1e12, 1e-30).err(), Some(Failure::Entries));
     }
 
     /// A solution that turns many times within the step loses its size in the
@@ -1767,6 +1838,7 @@ mod tests {
             Propagator::new(&BlockSeries {
                 size: 2,
                 double,
+                wide: &|| unreachable!("the rounding is not the reason"),
                 neglected: vec![0.0; 4],
                 rounding: vec![0.0; 4],
                 h: DoubleFloat::from(span),
