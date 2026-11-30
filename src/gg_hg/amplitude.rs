@@ -9,6 +9,7 @@ use feynkit_graph::FeynmanDiagram;
 use feynkit_kinematics::Kinematics;
 use feynkit_model::Model;
 use idenso::color::ColorSimplifier;
+use spenso::structure::representation::{Minkowski, RepName};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -179,17 +180,31 @@ impl HiggsJetAmplitude {
             name: "summing native Higgs-jet spin and color states".into(),
         })?;
         let diagrams = amplitude.diagrams().to_vec();
+        let momenta = (0..4)
+            .map(|i| feynkit_graph::symbols::external_momentum().call(i))
+            .collect::<Vec<_>>();
+        // HEPKit allows the covariant sum on at most one colored massless
+        // vector: the two incoming gluons use each other's momentum as axial
+        // reference, and the outgoing gluon keeps the covariant sum.
+        let references = BTreeMap::from([(0, momenta[1].clone()), (1, momenta[0].clone())]);
+        let lorentz = Minkowski {}.new_rep(amplitude.dimension());
         let summed = amplitude
             .squared()
             .map_err(native_error)?
-            .sum_spins(
-                &[0, 1, 2, 3],
-                true,
-                &Default::default(),
-                &Default::default(),
-            )
+            .sum_spins(&[0, 1, 2, 3], true, &references, &Default::default())
             .map_err(native_error)?
             .sum_colors(&[0, 1, 2, 3], true)
+            .map_err(native_error)?;
+        // The three gluons are massless. The axial sums carry the squares of
+        // their references, P(1)^2 and P(0)^2; zeroing the gluon squares
+        // before contraction shrinks the intermediate expressions.
+        let on_shell = momenta[..3]
+            .iter()
+            .map(|p| Replacement::new(lorentz.inner_product(p, p).to_pattern(), Atom::Zero))
+            .collect::<Vec<_>>();
+        let summed = summed
+            .expression()
+            .with_checked_expression(summed.expression().expression().replace_multiple(&on_shell))
             .map_err(native_error)?;
         context.emit(crate::Progress::Stage {
             name: "contracting native Higgs-jet tensors".into(),
@@ -201,8 +216,6 @@ impl HiggsJetAmplitude {
         // Reduce connected tensor work before distributing products. Expansion
         // exposes deferred closed scopes for the final native reduction.
         let scalar = summed
-            .expression()
-            .clone()
             .simplify_algebra(&algebra)
             .map_err(native_error)?
             .expanded(None, false)
@@ -224,9 +237,6 @@ impl HiggsJetAmplitude {
         ];
         let [s, t, h] = coordinates.map(Atom::var);
         let u = &h - &s - &t;
-        let momenta = (0..4)
-            .map(|i| feynkit_graph::symbols::external_momentum().call(i))
-            .collect::<Vec<_>>();
         let products = [
             [Atom::Zero, &s / 2, -&t / 2, (&s + &t) / 2],
             [&s / 2, Atom::Zero, -&u / 2, (&s + &u) / 2],

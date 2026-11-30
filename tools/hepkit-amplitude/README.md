@@ -6,6 +6,17 @@ and evaluates the recorded coherent W/Z form factors. Native evaluation needs no
 Python; the optional `ufo-import` feature uses HEPKit's existing `UfoLoader` for
 input conversion. The dependency layout expects `../hepkit` beside this checkout.
 
+The workspace stays pinned to the HEPKit checkout of its recorded validation,
+`a33254faf0ac960c0589891ffdd2d8f38d334b05`, with Symbolica `75f8350`. It is not
+part of the RustFlow build and does not build against GammaLoop `main`, which
+RustFlow now uses. On `main`, `Amplitude::expression` and the state-summed
+expression are typed `SymbolicTensor` values rather than atoms. `main` also
+refuses covariant polarization sums on more than one colored massless vector
+leg, and `native-amplitude` and the shared scalar preparation sum all four
+legs covariantly. A port to `main` would give the two incoming gluons each
+other's momentum as axial reference, as `HiggsJetAmplitude::new` does. It
+would also need the shared Symbolica revision and a new validation run.
+
 The external UFO must come from `mg5_higgs_ew_plugin` at commit
 `89f64b93d0bdbd8ee90eb85737021189229b034a`. No upstream model or generated MG5
 computational source is bundled here. The preparation helper checks the Git

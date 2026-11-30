@@ -55,16 +55,23 @@ digits on the target masters at 0.57x its CPU time.
 
 ## Build
 
-Requires Rust 1.96 or newer. The standalone lock pins Symbolica and its companion
-crates to community commit
-[`6defcca968ca8411977fb1f641a9dee49ee7b7a7`](https://github.com/symbolica-dev/symbolica/commit/6defcca968ca8411977fb1f641a9dee49ee7b7a7)
-(package version 3.0.1), including the root convergence, exact division and complex
-C++ export fixes. The embedding host owns its corresponding shared dependency
-graph; the frozen notebook wheel retains its recorded revision. See
+Requires Rust 1.96 or newer. The standalone manifest and lock pin Symbolica and
+its companion crates to community commit
+[`4b15efef7baa286e41eddf02f72b1088eed0a26b`](https://github.com/symbolica-dev/symbolica/commit/4b15efef7baa286e41eddf02f72b1088eed0a26b)
+(Symbolica and Numerica 3.0.2, Graphica 3.0.1), including the root convergence,
+exact division and complex C++ export fixes. The commit is on no branch or tag of
+symbolica-dev/symbolica; Cargo fetches it from there by hash. It stays reachable
+through the annotated tag `rustflow-4b15efef` and the branch
+`loop_me_pyamplicol` of the fork
+[ValentinHirschi/symbolica](https://github.com/ValentinHirschi/symbolica), and as
+an ancestor of symbolica-dev/symbolica's `refs/pull/163/head`. The embedding host
+owns its corresponding shared dependency graph; the frozen notebook wheel retains
+its recorded revision. See
 [embedding and source fingerprints](docs/dependency-embedding.md).
 
-RustRed is a Git dependency, locked to `7c1ed037`; its experimental
-reconstruction feature is disabled. The high-level multiloop solver defaults to
+RustRed is a Git dependency, pinned to `7142e80e` by revision because later
+RustRed main uses Symbolica sparse-solver APIs that the shared Symbolica commit
+lacks; its experimental reconstruction feature is disabled. The high-level multiloop solver defaults to
 exact rational epsilon specialization before IBP elimination;
 `sampled_reduction: false` selects fully symbolic epsilon reduction. Upstream
 RustRed updates are checked between validation milestones; local work is
@@ -75,8 +82,9 @@ representation limits still apply.
 Basis refinement also retains symbolic epsilon, taking precedence over sampled
 reduction so that dimension-dependent denominator factors can be identified.
 
-The manifest fetches the public HEPKit/Linnet/Spenso/Idenso owner at
-[`635d3a1feb44067583a668c7d18f67405fe144e1`](https://github.com/alphal00p/gammaloop/commit/635d3a1feb44067583a668c7d18f67405fe144e1),
+The manifest pins the public HEPKit/Linnet/Spenso/Idenso owner by revision to
+GammaLoop `main` commit
+[`cd79757a5285b44dbe29feed37040a731ace795e`](https://github.com/alphal00p/gammaloop/commit/cd79757a5285b44dbe29feed37040a731ace795e),
 including its native rendering components. Normal builds need no sibling checkout
 or local patch configuration. The community host keeps Vakint at its separate
 [`6203c6cbba6ae5e90329ba5081fad55319e678db`](https://github.com/ValentinHirschi/gammaloop/commit/6203c6cbba6ae5e90329ba5081fad55319e678db)

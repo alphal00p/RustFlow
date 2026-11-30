@@ -2,25 +2,36 @@
 
 RustFlow accepts HEPKit's model JSON and native compact or serialized DOT directly through `FeynmanDiagram::from_dot`. HEPKit/Linnet own parsing, edge identities, graph validation, routing, denominator construction and partial fractions. Spenso/Idenso own scalar numerator contraction. This crate translates the resulting complete denominator basis into `IntegralFamily` and exact `LinearCombination` values. The application owns one loaded UFO model at a time and shares its `Arc<Model>` with all graph inputs; RustFlow does not maintain a competing model registry. Python bindings are optional modules in this crate, registered by the shared community extension under `symbolica.community.hep.integration`; the library and CLI remain usable without Python. See [dependency-embedding.md](dependency-embedding.md) for the current shared dependency graph and source fingerprint configuration.
 
-The standalone build selects public native owner
-[`b96600b0085d9ddfa9e6acbc11fa72ec6163253c`](https://github.com/ValentinHirschi/gammaloop/commit/b96600b0085d9ddfa9e6acbc11fa72ec6163253c),
-based on upstream HEPKit `6c707c6b77a437256eb1180da13d4d327b371d13`, and official
-Symbolica/Numerica/Graphica community `6defcca968ca8411977fb1f641a9dee49ee7b7a7`.
+The standalone build takes HEPKit, Linnet, Spenso and Idenso from GammaLoop
+`main` commit
+[`cd79757a5285b44dbe29feed37040a731ace795e`](https://github.com/alphal00p/gammaloop/commit/cd79757a5285b44dbe29feed37040a731ace795e),
+and Symbolica/Numerica/Graphica from community commit
+[`4b15efef7baa286e41eddf02f72b1088eed0a26b`](https://github.com/symbolica-dev/symbolica/commit/4b15efef7baa286e41eddf02f72b1088eed0a26b),
+both pinned by revision. RustRed is pinned by revision to
+[`7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa`](https://github.com/alphal00p/rustred/commit/7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa).
+[Dependency embedding](dependency-embedding.md) gives the reasons for these pins.
 The standalone and community manifests each own their shared-owner patch tables.
-Community `main` now aligns with the standalone `b96600b` owner and official
-Symbolica community `6defcca9` after PR #19.
-The frozen publication runtime retains native owner
-`a3d1c8a867ac0e89d8f58f9722cf9a7e83338901` and Symbolica community
-`c3408e4ba1d3bdd4ea55678fad50e27009be13d4`; its acceptance data keep those original
-pins. The [published-input build recipe](clean-community-build.md) needs no
-private checkout or patch application.
 
-Both resolve RustRed from official main `7c1ed03722b8c05daf60c89ba4ecc79457ed2ada`.
-The community host preserves its separate Vakint implementation at
-`6203c6cbba6ae5e90329ba5081fad55319e678db`. See
+Earlier sources, kept for provenance:
+- The public native owner
+  [`b96600b0085d9ddfa9e6acbc11fa72ec6163253c`](https://github.com/ValentinHirschi/gammaloop/commit/b96600b0085d9ddfa9e6acbc11fa72ec6163253c)
+  was based on upstream HEPKit `6c707c6b77a437256eb1180da13d4d327b371d13` and used
+  Symbolica community `6defcca968ca8411977fb1f641a9dee49ee7b7a7` and RustRed
+  `7c1ed03722b8c05daf60c89ba4ecc79457ed2ada`. Community `main` adopted these pins
+  with PR #19.
+- The frozen publication runtime retains native owner
+  `a3d1c8a867ac0e89d8f58f9722cf9a7e83338901` and Symbolica community
+  `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`; its acceptance data keep those
+  original pins.
+
+The [published-input build recipe](clean-community-build.md) needs no private
+checkout or patch application. The community host preserves its separate Vakint
+implementation at `6203c6cbba6ae5e90329ba5081fad55319e678db`. See
 [native boundary integration](native-boundary-integrands.md) for the newer
-Gaussian coefficient support. The native owner changes are proposed upstream in
-[GammaLoop PR #125](https://github.com/alphal00p/gammaloop/pull/125).
+Gaussian coefficient support. The native owner changes were first proposed in
+[GammaLoop PR #125](https://github.com/alphal00p/gammaloop/pull/125). That pull
+request was closed; the changes were consolidated into GammaLoop's `feynkit`
+branch, which has since been merged into `main`.
 
 The native owner supplies:
 
@@ -85,7 +96,7 @@ HEPKit and RustRed order scalar products differently when there is more than one
 
 `TensorProjector` retains its Gram-matrix interface for boundary recursion, but now labels those vectors in Spenso notation and calls native `TensorReducer`. Only the translation and a cache of native projection results remain here. HEPKit owns contraction orbits, pairing counts and coefficient inversion. A mixed rank-20 case with multiplicities `[2,18]` reduces to two invariants; the former RustFlow implementation stopped at mixed rank 14.
 
-The adapter supports scalar numerators and quadratic model denominators with exactly zero widths. It rejects free tensor indices without a scalar projector, nonstandard model denominator formulas, inexact substitutions and loop kinematic constraints. Cut metadata is preserved by the native graph. Ordinary `integral_groups` rejects it; `cut_integral_group` converts one explicitly selected native `DiagramCut` with oriented momenta and unchanged denominator slots. Dependent cut denominators are rejected until their decomposition can preserve measure metadata. The supported two-body phase-space terminal and native cut IBPs are described in [cuts.md](cuts.md); a cut is never silently treated as an uncut propagator. Native compact `is_cut` attributes identify matched dangling legs, rather than Boolean labels on arbitrary internal edges.
+The adapter supports scalar numerators and quadratic model denominators with exactly zero widths. It rejects free tensor indices without a scalar projector, nonstandard model denominator formulas, inexact substitutions and loop kinematic constraints. Cut metadata is preserved by the native graph. Ordinary `integral_groups` rejects it; `cut_integral_group` converts one explicitly selected native `DiagramCut` with oriented momenta and unchanged denominator slots. Dependent cut denominators are rejected until their decomposition can preserve measure metadata. The supported two-body phase-space terminal and native cut IBPs are described in [cuts.md](cuts.md); a cut is never silently treated as an uncut propagator. HEPKit also admits selection-only cross-section diagrams, which carry spectator cuts but no physical cut. `GraphIntegral::new` refuses them with `Error::Unsupported`, and so do `GraphIntegral::from_dot` and the Python evaluators, which construct the graph through it: physical-cut finalization for spectators does not exist. Native compact `is_cut` attributes identify matched dangling legs, rather than Boolean labels on arbitrary internal edges.
 
 The fixtures in `fixtures/hepkit` are small model and graph inputs, not copied computational implementations. FeynKit and Spenso declare `MIT OR Apache-2.0`; Linnet declares MIT. Some companion manifests, including Idenso, do not declare a separate SPDX license; the repository's top-level notice states that GammaLoop has no usage restrictions. Symbolica retains its independent license. RustFlow's MIT license does not relicense these dependencies.
 
@@ -123,7 +134,7 @@ The evaluator accepts native HEPKit `IntegralFamily`, `FeynmanDiagram` and `Kine
 
 The standalone Python `DifferentialSystem` currently exposes rational regular-point continuation with supplied `BoundaryData`, block decomposition and rational basis changes. Its fixed-precision transport reports diagnostics and retains input accuracy/provenance, but does not certify a global output error bound. Native Frobenius initialization, infinity expansions and dimensional endpoint selection are not yet separate Python methods. Generic `KinematicTransport` and prepared-family transport currently expose admitted straight paths with native singularity/branch checks; custom physical route objects are not wrapped.
 
-`evaluate_diagram` covers the ordinary scalar graph workflow. A graph carrying cut metadata raises `UnsupportedInputError`; the Rust `cut_integral_group` workflow has not yet been exposed to Python. This preserves the distinction between a cut measure and an ordinary propagator.
+`evaluate_diagram` covers the ordinary scalar graph workflow. A graph carrying cut metadata raises `UnsupportedInputError` there; an explicitly selected cut goes through `evaluate_cut_diagram` and `evaluate_cut_diagram_samples` (see [cuts.md](cuts.md#native-hepkit-graph-input)). A selection-only diagram raises `UnsupportedInputError` in all three. This preserves the distinction between a cut measure and an ordinary propagator.
 
 Computation releases the GIL. `ComputationControl.poll()` drains native progress events and `cancel()` requests cooperative cancellation. The Python reducer defaults to batches of 32 targets, configurable with `reduction_batch_size`; cancellation is checked between reducer batches and native algorithm stages. A running HEPKit/Idenso tensor operation finishes before acknowledging cancellation. No Python callback runs while a cache lock is held.
 
@@ -158,6 +169,6 @@ does not reset the registry.
 
 ## Remaining numerical specialization
 
-Exact matrix determinant, multiplication and inversion already use Symbolica's matrix facilities. At official Symbolica/Numerica revision `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`, native `Float::{add,sub,mul,div}_round` accepts an explicit precision and rounding direction. `numeric.rs` uses those primitives with `RoundingDirection::Nearest` for the real components of complex arithmetic, retaining the order and working precision of each intermediate operation. Output accuracy continues to come from independent checks, not from the working precision.
+Exact matrix determinant, multiplication and inversion already use Symbolica's matrix facilities. Since Symbolica/Numerica community revision `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`, and at the pinned `4b15efef`, native `Float::{add,sub,mul,div}_round` accepts an explicit precision and rounding direction. `numeric.rs` uses those primitives with `RoundingDirection::Nearest` for the real components of complex arithmetic, retaining the order and working precision of each intermediate operation. Output accuracy continues to come from independent checks, not from the working precision.
 
 Floating matching and reusable Frobenius block solves still require numerical policies absent from the native matrix APIs. Numerica's `lib/numerica/src/tensors/matrix.rs::partial_row_reduce`/`solve` selects the first nonzero pivot, whereas these solves use magnitude pivoting. `FloatField` delegates to ordinary `Float` arithmetic, whose `fixed_precision()` remains false; it does not select the explicit rounding primitives above. The sparse native row reducer exposes LU/RREF factors, but no magnitude-pivot policy or reusable numerical right-hand-side solver. Replacing these routines therefore needs an owner-level field/pivot policy and reusable-factor solve API, followed by ill-conditioned matching and resonance validation. A generic field adapter alone would not preserve their behavior.

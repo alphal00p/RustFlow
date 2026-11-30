@@ -1,37 +1,36 @@
-# OPTIONAL: standalone RustFlow development against a local HEPKit checkout.
-# Normal builds use the public owner pin in Cargo.toml; no config copy is needed.
-# Start the checkout at a3d1c8a867ac0e89d8f58f9722cf9a7e83338901 and replace all paths.
+# OPTIONAL: standalone RustFlow development against a local GammaLoop checkout.
+# Normal builds use the GammaLoop revision pinned in Cargo.toml; no config copy
+# is needed. Start the checkout at that revision
+# (cd79757a5285b44dbe29feed37040a731ace795e) and replace all paths. The table
+# lists every package Cargo.lock takes from GammaLoop.
 # Keep this machine-local file out of Git and deliberately update the local lock.
 # Do not copy it over a community host's fingerprint configuration: that host
-# owns its direct fork dependencies and its separate Vakint pin.
+# owns its direct dependencies and its separate Vakint pin.
 # Symbolica/Numerica/Graphica and RustRed continue to use the manifest and lock.
 [patch."https://github.com/alphal00p/gammaloop"]
-feynkit-amplitude = { path = "/path/to/native-hepkit/crates/feynkit-amplitude" }
-feynkit-cff = { path = "/path/to/native-hepkit/crates/feynkit-cff" }
-feynkit-generator = { path = "/path/to/native-hepkit/crates/feynkit-generator" }
-feynkit-graph = { path = "/path/to/native-hepkit/crates/feynkit-graph" }
-feynkit-kinematics = { path = "/path/to/native-hepkit/crates/feynkit-kinematics" }
-feynkit-model = { path = "/path/to/native-hepkit/crates/feynkit-model" }
-feynkit-py = { path = "/path/to/native-hepkit/crates/feynkit-py" }
-feynkit-tensor = { path = "/path/to/native-hepkit/crates/feynkit-tensor" }
-feynkit-ufo = { path = "/path/to/native-hepkit/crates/feynkit-ufo" }
-gammaloop-workspace-hack = { path = "/path/to/native-hepkit/crates/gammaloop-workspace-hack" }
-idenso = { path = "/path/to/native-hepkit/crates/idenso" }
-kurvst = { path = "/path/to/native-hepkit/crates/kurvst" }
-linnest = { path = "/path/to/native-hepkit/crates/linnest" }
-linnet = { path = "/path/to/native-hepkit/crates/linnet" }
-linnet-py = { path = "/path/to/native-hepkit/crates/linnet-py" }
-spenso = { path = "/path/to/native-hepkit/crates/spenso" }
-spenso-hep-lib = { path = "/path/to/native-hepkit/crates/spenso-hep-lib" }
-spenso-macros = { path = "/path/to/native-hepkit/crates/spenso-macros" }
-spynso3 = { path = "/path/to/native-hepkit/crates/spynso3" }
-symbolica-utils = { path = "/path/to/native-hepkit/crates/symbolica-utils" }
-three-dimensional-reps = { path = "/path/to/native-hepkit/crates/three-dimensional-reps" }
-typst-renderer = { path = "/path/to/native-hepkit/crates/typst-renderer" }
-
-# Use the same checkout's lean rendering components during local development.
-[patch.crates-io]
-typst-library = { path = "/path/to/native-hepkit/vendor/typst-library" }
-typst-svg = { path = "/path/to/native-hepkit/vendor/typst-svg" }
+dot-parser = { path = "/path/to/gammaloop/vendor/dot-parser" }
+feynkit-amplitude = { path = "/path/to/gammaloop/crates/feynkit-amplitude" }
+feynkit-cff = { path = "/path/to/gammaloop/crates/feynkit-cff" }
+feynkit-generator = { path = "/path/to/gammaloop/crates/feynkit-generator" }
+feynkit-graph = { path = "/path/to/gammaloop/crates/feynkit-graph" }
+feynkit-kinematics = { path = "/path/to/gammaloop/crates/feynkit-kinematics" }
+feynkit-model = { path = "/path/to/gammaloop/crates/feynkit-model" }
+feynkit-py = { path = "/path/to/gammaloop/crates/feynkit-py" }
+feynkit-tensor = { path = "/path/to/gammaloop/crates/feynkit-tensor" }
+gammaloop-workspace-hack = { path = "/path/to/gammaloop/crates/gammaloop-workspace-hack" }
+idenso = { path = "/path/to/gammaloop/crates/idenso" }
+kurvst = { path = "/path/to/gammaloop/crates/kurvst" }
+linnest = { path = "/path/to/gammaloop/crates/linnest" }
+linnet = { path = "/path/to/gammaloop/crates/linnet" }
+linnet-py = { path = "/path/to/gammaloop/crates/linnet-py" }
+linnet-render-py = { path = "/path/to/gammaloop/crates/linnet-render-py" }
+spenso = { path = "/path/to/gammaloop/crates/spenso" }
+spenso-hep-lib = { path = "/path/to/gammaloop/crates/spenso-hep-lib" }
+spenso-macros = { path = "/path/to/gammaloop/crates/spenso-macros" }
+spynso3 = { path = "/path/to/gammaloop/crates/spynso3" }
+symbolica-data = { path = "/path/to/gammaloop/crates/symbolica-data" }
+symbolica-notation = { path = "/path/to/gammaloop/crates/symbolica-notation" }
+symbolica-utils = { path = "/path/to/gammaloop/crates/symbolica-utils" }
+three-dimensional-reps = { path = "/path/to/gammaloop/crates/three-dimensional-reps" }
 
 # Intentionally no Vakint override: its separate implementation is host-owned.

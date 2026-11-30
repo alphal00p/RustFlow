@@ -12,16 +12,21 @@ application or sibling checkout. The community manifest and lock select its
 RustFlow runtime revision.
 
 The standalone root and community host each own their Cargo patch tables;
-Cargo ignores a dependency's patch table. Both source HEPKit, Linnet, Spenso,
-Idenso and the lean Typst components from the canonical
-`https://github.com/alphal00p/gammaloop` repository, branch `feynkit`. The current
-standalone lock records `635d3a1feb44067583a668c7d18f67405fe144e1`; the former
-fork-based package overrides have been removed. Historical validation reports
+Cargo ignores a dependency's patch table. Both source HEPKit, Linnet, Spenso
+and Idenso from the canonical `https://github.com/alphal00p/gammaloop`
+repository. The standalone manifest pins every GammaLoop crate by revision to
+`main` commit `cd79757a5285b44dbe29feed37040a731ace795e`; the former `feynkit`
+branch was merged into `main` before its deletion. An embedding workspace must
+declare the same `rev`: Cargo treats `branch = "main"` and a `rev` as different
+sources of the same crates. The former fork-based package overrides have been
+removed. Historical validation reports
 retain their original owner revisions.
 
-The current lock selects Symbolica, Numerica and Graphica 3.0.1 from official
-community revision `ed2374f1d880d52c3a7ca48cd7c22f4baad5c020`, and RustRed main
-`acc92b0dad27b11fd194a4c284765fb6a93cbc94`. RustRed's core Cargo package is
+The current lock selects Symbolica 3.0.2, Numerica 3.0.2 and Graphica 3.0.1
+from community revision `4b15efef7baa286e41eddf02f72b1088eed0a26b`, and RustRed
+`7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa`. RustRed is pinned by revision: its
+main branch has since moved to a vendored Symbolica with sparse-solver APIs that
+the shared revision lacks. RustRed's core Cargo package is
 `rustred`; its experimental `reconstruction` feature remains disabled. Native
 and Pyodide consumers select one shared arithmetic backend. `python` enables
 the native automatic evaluator; `python_wasm` enables its serial portable
@@ -41,19 +46,36 @@ cargo test --locked --test symbolica_root_scaling
 Physical nonplanar boundary preparation exposed an exact-zero-policy bug in
 Symbolica's checked division and inversion. The [minimal reproducer and
 validation](symbolica-exact-division-mre.md) explain the failure. The correction
-is now in official community commit `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`.
-The current shared revision retains that fix and the earlier polynomial
-root-convergence correction, and adds the generic C++ complex-constant export
-fix. The owning manifests keep all three algebra crates on the same source:
+was first published in community commit `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`.
+That commit is no longer on any branch of the rewritten community history; the
+same patch is `07fc5edf`, an ancestor of the current shared revision `4b15efef`.
+The shared revision retains that fix and the earlier polynomial
+root-convergence correction (`473f49a6`), and adds the generic C++
+complex-constant export fix (`8fddba9e`). The community branch was rewritten
+after `4b15efef`, so the owning manifests pin all three algebra crates to it by
+revision. An embedding workspace copies this whole table:
 
 ```toml
 [patch.crates-io]
-symbolica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-numerica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-graphica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
+symbolica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
+numerica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
+graphica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
+symbolica-typst-plugin = { git = "https://github.com/symbolica-dev/symbolica-typst-plugin", rev = "57b7455b37c30f4f87353c0073e49f5225e937ab" }
 ```
 
-Each checked-in lock selects its recorded immutable commit above. Once dependencies are
+The fourth line is required even without Python. GammaLoop's Spenso and
+Spynso3 declare `symbolica-typst-plugin` as a crates.io dependency, which is not
+published there, and Cargo resolves optional dependencies when it writes a
+lock. GammaLoop's own patch table supplies it only inside GammaLoop's workspace.
+
+`4b15efef` is on no branch or tag of symbolica-dev/symbolica; Cargo fetches it
+from that repository by hash. It stays reachable through the annotated tag
+`rustflow-4b15efef` and the branch `loop_me_pyamplicol` of the fork
+`https://github.com/ValentinHirschi/symbolica`, in the same GitHub repository
+network, and as an ancestor of `refs/pull/163/head` (`3e2317a6`) of
+symbolica-dev/symbolica, the head of the closed pull request #163.
+
+Each checked-in lock selects that immutable commit. Once dependencies are
 fetched, `cargo metadata --locked --offline --format-version 1` checks the graph
 without rebuilding. Exactly one instance of each of these three packages must
 resolve from that upstream revision. The two-line local patch and isolated
@@ -83,7 +105,7 @@ the degree bound is not a general bound on the number of multivariate terms.
 ## Public native owners
 
 The required HEPKit extensions have been consolidated into the canonical
-`feynkit` branch. It provides the graph, parameter and tensor operations
+`main` branch. It provides the graph, parameter and tensor operations
 documented in [hepkit-integration.md](hepkit-integration.md). RustFlow reuses
 those implementations. Historical fork pins and upstream review links in older
 validation reports describe those tested artifacts, not the active source.
@@ -109,9 +131,10 @@ through the host's patch table. Replacing Vakint with the crate from the HEPKit
 owner revision would discard that distinct implementation.
 
 For a custom embedding workspace, carry this crate's crates.io patch table
-into the owning workspace and use the same canonical FeynKit branch for every
-companion crate. Verify the resolved graph and lock contain one source and
-revision per owner. The community host's package checks validate native and
+into the owning workspace and use the same pinned GammaLoop revision,
+`cd79757a5285b44dbe29feed37040a731ace795e`, for every companion crate (and RustRed
+`7142e80e` if the host declares it directly). Verify the resolved graph and lock
+contain one source and revision per owner. The community host's package checks validate native and
 browser dependency ownership, including disabled RustRed reconstruction.
 
 `.cargo/config.example.toml` is optional and intended only for standalone
