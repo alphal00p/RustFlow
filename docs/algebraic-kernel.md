@@ -363,6 +363,8 @@ The [binary64 accounts](canonical-kernel.md#binary64-accounts) are those of the
 canonical kernel: a positive error never becomes zero below the binary64 range,
 and a nonfinite account is an error, never a result. A solution beyond the binary64
 range ends in `Error::Numerical`, and propagated bounds beyond it in `Error::Accuracy`.
+Growth factors are not below `2.2e-308` either: where a path diminishes an error further
+and then amplifies it, its bound is too large, and the call may end in `Error::Accuracy`.
 
 ## One preparation for the general route
 
@@ -600,9 +602,10 @@ estimate could make:
   products leave the binary64 range;
 - coordinates of `10^400`, segments of length `10^-2000`, compensating constants of
   `10^700`, and components of one block that differ by `10^100`;
-- boundary errors down to `10^-5000`, precisions up to 190 digits, rational
-  dependence on epsilon, paths of several segments there and back, the step budget of
-  all their segments and of arithmetics that a call gives up, and their digits;
+- boundary errors down to `10^-5000`, errors that one segment diminishes by `exp(-800)`
+  and the next amplifies, in a component and in a block, precisions up to 190 digits,
+  rational dependence on epsilon, paths of several segments there and back, the step
+  budget of all their segments and of arithmetics that a call gives up, and their digits;
 - forty and more charts in a block: the bounds stay within a factor of 200 of the
   largest change by a perturbation, where moduli would grow without limit.
 

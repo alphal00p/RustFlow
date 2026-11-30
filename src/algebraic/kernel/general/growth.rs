@@ -354,6 +354,20 @@ fn balance(matrix: &[f64], size: usize) -> Vec<f64> {
     scales
 }
 
+/// Largest shift of the diagonal of a block, see [`gronwall`].
+const LARGEST_SHIFT: f64 = 600.0;
+
+/// Upper bound of `exp(x)`, positive also below the binary64 range: what one step
+/// diminishes a later one can amplify.
+fn exponential_up(x: f64) -> f64 {
+    let value = x.exp() * UP;
+    if value < f64::MIN_POSITIVE {
+        f64::MIN_POSITIVE
+    } else {
+        value
+    }
+}
+
 /// Upper bound of the exponential of a matrix with nonnegative entries.
 fn exponential(matrix: &[f64], size: usize) -> Vec<f64> {
     let scales = balance(matrix, size);
@@ -404,7 +418,10 @@ fn exponential(matrix: &[f64], size: usize) -> Vec<f64> {
         result = product(&result, &result);
     }
     (0..size * size)
-        .map(|index| result[index] * scales[index / size] / scales[index % size])
+        .map(|index| {
+            let value = mul_up(result[index], scales[index / size]);
+            div_up(value, scales[index % size])
+        })
         .collect()
 }
 
@@ -1048,17 +1065,23 @@ fn gronwall(
             }
         }
     }
-    // A diagonal below zero is shifted out of the exponential.
+    // A diagonal below zero is shifted out of the exponential, as far as the exponential
+    // of the shift is a binary64 number; what remains below zero counts as zero.
     let shift = (0..size).map(|i| -whole[i * (size + 1)]).fold(0.0, nan_max);
+    let shift = nan_min(shift, LARGEST_SHIFT);
+    let mut diagonal = 0.0;
     for i in 0..size {
-        whole[i * (size + 1)] = nan_max(whole[i * (size + 1)] + shift, 0.0);
+        let entry = &mut whole[i * (size + 1)];
+        *entry = nan_max(*entry + shift, 0.0);
+        diagonal = nan_max(diagonal, *entry);
     }
-    let factor = (-shift).exp() * UP;
+    // With the rounding of the shifted diagonal.
+    let factor = exponential_up(-shift) * (1.0 + f64::EPSILON * diagonal);
     let exponent = weighted_norm(&largest, &balance(&largest, size));
     let growth = BlockGrowth::Gronwall {
         whole: exponential(&whole, size)
             .into_iter()
-            .map(|x| if x == 0.0 { 0.0 } else { x * factor * UP })
+            .map(|x| mul_up(x, factor) * UP)
             .collect(),
         largest: exponential(&largest, size),
     };
@@ -1237,8 +1260,8 @@ impl StepGrowth {
                     // arose at its start.
                     load = nan_max(load, largest / GROWTH_LIMIT);
                     BlockGrowth::Scalar {
-                        whole: whole.exp() * UP,
-                        largest: largest.exp() * UP,
+                        whole: exponential_up(whole),
+                        largest: exponential_up(largest),
                     }
                 } else {
                     match chart.propagator(blocks, index) {
@@ -1722,6 +1745,16 @@ mod tests {
         }
         assert!(exponential(&[1e3, 1.0, 1.0, 1.0], 2)[0].is_infinite());
         assert!(exponential(&[f64::NAN, 0.0, 0.0, 1.0], 2)[0].is_nan());
+        // Entries below the binary64 range stay positive.
+        for matrix in [[0.0, 1e-300, 1e300, 0.0], [0.0, 1e-200, 0.0, 600.0]] {
+            let bound = exponential(&matrix, 2);
+            assert!(bound.iter().all(|&x| x >= f64::MIN_POSITIVE), "{bound:?}");
+        }
+        for x in [-700.0, -708.0, -720.0, -745.0, -746.0, -800.0, -1e300] {
+            let bound = exponential_up(x);
+            assert!(bound >= f64::MIN_POSITIVE && bound >= x.exp());
+        }
+        assert!(exponential_up(f64::NAN).is_nan());
     }
 
     /// The propagator over a unit step of the constant block with the entries

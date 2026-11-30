@@ -1367,6 +1367,106 @@ fn tiny_boundary_errors_survive() {
     }
 }
 
+/// Errors that a segment diminishes below the binary64 range are there for a later
+/// segment that amplifies them: in a block of one component and in one of two.
+#[test]
+fn diminished_errors_do_not_vanish() {
+    let at = |x: &str, u: &str| point(&[("x", x), ("u", u)]);
+    let (start, middle, end) = (at("0", "0"), at("1", "0"), at("1", "1"));
+    // Of a boundary of zeros with an error of its last component. Whether the second
+    // segment is accepted.
+    let covered = |s: &AlgebraicKinematicSystem, after: &[C], growth: i64, digits: u32| {
+        let kernel = kernel(s, 1);
+        let zero = vec![vec![P.zero(); after.len()]];
+        let mut errors = zero_errors(&zero);
+        *errors[0].last_mut().unwrap() = Float::with_val(64, 1e-24);
+        let inherited = C::new(errors[0].last().unwrap().clone(), P.real(0));
+        let mut accepted = false;
+        for (end, waypoints, growth) in [
+            (&middle, Vec::new(), 0),
+            (&end, vec![middle.clone()], growth),
+        ] {
+            let request = KernelRequest::new(&start, end, None, &zero, &errors, 24)
+                .with_complete_errors(true);
+            let context = RunContext::default();
+            match kernel.transport_path(&request, &waypoints, &options(digits, 4), &context) {
+                Ok(solution) => {
+                    for (error, factor) in solution.errors[0].iter().zip(after) {
+                        let factor = P.mul(factor, &P.exp(&P.i(growth)));
+                        let becomes = P.norm(&P.mul(&factor, &inherited));
+                        assert!(*error >= becomes, "{growth}: {error} {becomes}");
+                    }
+                    accepted = true;
+                }
+                Err(Error::Accuracy(_)) if !waypoints.is_empty() => accepted = false,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        accepted
+    };
+    for digits in [16, 20] {
+        for (decay, growth) in [(800, 900), (800, 700), (720, 740), (300, 310)] {
+            let s = system(
+                &[
+                    ("x", &[&[&format!("-{decay}")]]),
+                    ("u", &[&[&format!("{growth}")]]),
+                ],
+                &[],
+            );
+            let accepted = covered(&s, &[P.exp(&P.i(-decay))], growth, digits);
+            assert_eq!(accepted, decay == 300 && digits == 16, "{decay} {growth}");
+        }
+        for growth in [1_i64, 140, 900] {
+            let diagonal = growth.to_string();
+            let s = system(
+                &[
+                    ("x", &[&["-800", "1"], &["1", "-150"]]),
+                    ("u", &[&[&diagonal, "0"], &["0", &diagonal]]),
+                ],
+                &[],
+            );
+            // The second column of the exponential of the first matrix.
+            let root = power(&P.i(650 * 650 + 4), (1, 2));
+            let [a, b] = [1, -1].map(|sign| {
+                let root = P.scale(&root, sign, 2);
+                (P.exp(&P.sub(&root, &P.i(475))), P.add(&root, &P.i(325)))
+            });
+            let after = [
+                P.div(&P.sub(&a.0, &b.0), &root),
+                P.div(&P.sub(&P.mul(&a.0, &a.1), &P.mul(&b.0, &b.1)), &root),
+            ];
+            let accepted = covered(&s, &after, growth, digits);
+            assert_eq!(accepted, growth < 900, "{growth}");
+        }
+    }
+    // Large errors that the segment diminishes to less than one, but not below the request.
+    let path = (point(&[("x", "0")]), point(&[("x", "1")]));
+    let block: &[&[&str]] = &[&["-760", "1/10^10"], &["1/10^10", "-61"]];
+    for (rows, error) in [(block, 1e20), (&[&["-760"]], 1e307)] {
+        let kernel = kernel(&system(&[("x", rows)], &[]), 1);
+        let zero = vec![vec![P.zero(); rows.len()]];
+        let mut errors = zero_errors(&zero);
+        *errors[0].last_mut().unwrap() = Float::with_val(64, error);
+        let transport = |digits: u32| {
+            let path = (&path.0, &path.1);
+            run(&kernel, path, None, &zero, &errors, &options(digits, 10))
+        };
+        assert!(matches!(transport(30), Err(Error::Accuracy(_))));
+        if rows.len() == 2 {
+            // 10^20 exp(-61)
+            let error = transport(5).unwrap().errors[0][1].to_f64();
+            assert!((3.2213e-7..3.3e-7).contains(&error), "{error:e}");
+            // The floor of supplied digits.
+            let none = zero_errors(&zero);
+            let request = KernelRequest::new(&path.0, &path.1, None, &zero, &none, 20);
+            let solution = kernel
+                .transport(&request, &options(20, 6), &RunContext::default())
+                .unwrap();
+            assert!(solution.errors[0][1].to_f64() >= 3.2213e-47);
+        }
+    }
+}
+
 /// Many charts: the products of the propagators are folded into bounds that stay
 /// close to the true growth.
 #[test]
