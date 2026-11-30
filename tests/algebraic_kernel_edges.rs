@@ -1966,6 +1966,41 @@ fn unsupported_connections_are_refused() {
     ));
 }
 
+/// Degrees that the exact polynomials do not represent, in an entry or in what its
+/// preparation forms, are refused: they neither panic nor wrap around.
+#[test]
+fn degrees_beyond_their_representation_are_refused() {
+    let construct = |entry: &str, roots: &[(&str, &str)], orders: usize| {
+        let s = system(&[("x", &[&[entry]]), ("y", &[&["0"]])], roots);
+        AlgebraicKernel::new(&s, orders, 1, &RunContext::default())
+    };
+    let none: &[(&str, &str)] = &[];
+    for (entry, roots, orders) in [
+        ("1/(x^32768+𝑖)", none, 1),
+        ("1/(x^40000+y+𝑖)", none, 1),
+        ("x^65536", none, 1),
+        ("(x^40000+y)*(x^40000-y)", none, 1),
+        ("1/(x^40000+1)+1/(x^40000+2)", none, 1),
+        ("r", &[("r", "x^65536")], 1),
+        // Of moderate powers: norms, radicands and denominators of the expansion.
+        ("1/((x^16000+1)*(x^16000+y)*(x^16000+2)+𝑖)", none, 1),
+        ("r^10", &[("r", "x^16000+𝑖")], 1),
+        ("r^10000", &[("r", "x^16000")], 1),
+        ("1/(x^16000+eps)", none, 5),
+    ] {
+        match construct(entry, roots, orders) {
+            Err(Error::Limit(message)) => assert!(message.contains("65535"), "{message}"),
+            Err(error) => panic!("{entry}: {error}"),
+            Ok(_) => panic!("{entry} is accepted"),
+        }
+    }
+    for (entry, orders) in [("y/x^16000", 1), ("1/(x^300+eps)", 5)] {
+        if let Err(error) = construct(entry, none, orders) {
+            panic!("{entry}: {error}");
+        }
+    }
+}
+
 /// Several segments in one call: the errors of one are inherited by the next.
 #[test]
 fn paths_of_several_segments_inherit_their_errors() {

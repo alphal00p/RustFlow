@@ -465,7 +465,10 @@ segments above, where the general route alone costs 280 to 410 s.
 - Straight real segments between exact real rational points. Prescribed
   contours, complex segments and singular end points are not supported.
 - Entries rational in the variables, registered square roots and epsilon, with
-  rational or Gaussian rational coefficients, regular in epsilon at zero.
+  rational or Gaussian rational coefficients, regular in epsilon at zero. Exponents
+  beyond 16383 in an entry or a radicand, and degrees beyond 65535 of what is formed
+  from them (norms, powers of radicands, the expansion in epsilon), end in
+  `Error::Limit`.
 - Both ends and the whole segment must avoid every zero of a retained
   denominator, of a root's norm and of a radicand, on every sheet, also where
   one sheet or one epsilon order is regular there.
@@ -606,6 +609,7 @@ estimate could make:
   and the next amplifies, in a component and in a block, precisions up to 190 digits,
   rational dependence on epsilon, paths of several segments there and back, the step
   budget of all their segments and of arithmetics that a call gives up, and their digits;
+- degrees that the exact polynomials do not represent: they are refused;
 - forty and more charts in a block: the bounds stay within a factor of 200 of the
   largest change by a perturbation, where moduli would grow without limit.
 

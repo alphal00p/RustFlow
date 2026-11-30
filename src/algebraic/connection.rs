@@ -399,6 +399,41 @@ fn epsilon_coefficients(value: AtomView<'_>, epsilon: Symbol) -> Option<BTreeMap
     }
 }
 
+/// The largest exponent of a power in an entry or a radicand. Polynomials represent
+/// degrees up to 65535, and the conversion of a product of larger powers may exceed them.
+const LARGEST_EXPONENT: i64 = 16383;
+
+fn degree_limit() -> Error {
+    Error::Limit("polynomial degrees of an algebraic connection beyond 65535".into())
+}
+
+/// Refuse powers beyond [`LARGEST_EXPONENT`].
+fn check_exponents(value: AtomView<'_>) -> Result<()> {
+    match value {
+        AtomView::Pow(power) => {
+            let (base, exponent) = power.get_base_exp();
+            // The conversion refuses exponents that are not integers.
+            if Integer::try_from(exponent).is_ok_and(|n| n.abs() > LARGEST_EXPONENT) {
+                return Err(degree_limit());
+            }
+            check_exponents(base)
+        }
+        AtomView::Mul(factors) => factors.iter().try_for_each(check_exponents),
+        AtomView::Add(terms) => terms.iter().try_for_each(check_exponents),
+        _ => Ok(()),
+    }
+}
+
+/// The product of two polynomials, if its degrees can be represented.
+fn product(a: &Poly, b: &Poly) -> Result<Poly> {
+    let represented = |variable| a.degree(variable).checked_add(b.degree(variable));
+    if (0..a.nvars()).all(|variable| represented(variable).is_some()) {
+        Ok(a * b)
+    } else {
+        Err(degree_limit())
+    }
+}
+
 /// One raw matrix entry.
 struct Source<'a> {
     variable: usize,
@@ -468,6 +503,7 @@ impl<'a> Conversion<'a> {
         allowed: &BTreeSet<Atom>,
         map: &Arc<Vec<PolyVariable>>,
     ) -> Result<Fraction> {
+        check_exponents(value.as_view())?;
         let mut symbols = BTreeSet::new();
         scalar_symbols(value.as_view(), &mut symbols)?;
         if !symbols.is_subset(allowed) {
@@ -508,6 +544,13 @@ impl<'a> Conversion<'a> {
         // Rational dependence on epsilon: the quotient of two polynomials in
         // epsilon, expanded exactly.
         let fraction = self.fraction(value, &self.allowed_with_epsilon, &self.with_epsilon)?;
+        // Every order has one power of the denominator more, and sums take two of them.
+        let kept = self.complete.len();
+        let degree = |poly: &Poly| (0..kept).map(|v| poly.degree(v)).max().unwrap_or(0);
+        let [over, under] = [&fraction.numerator, &fraction.denominator].map(degree);
+        if usize::from(over) + 2 * orders * usize::from(under) > usize::from(u16::MAX) {
+            return Err(degree_limit());
+        }
         let numerator = self.epsilon_powers(&fraction.numerator);
         let denominator = self.epsilon_powers(&fraction.denominator);
         let field = RationalPolynomialField::<IntegerRing, u16>::new(Z);
@@ -634,7 +677,7 @@ impl<'a> Conversion<'a> {
         let complex = !imaginary.is_zero();
         // A complex denominator is made real by its conjugate.
         let denominator = if complex {
-            &(&real * &real) + &(&imaginary * &imaginary)
+            &product(&real, &real)? + &product(&imaginary, &imaginary)?
         } else {
             real.clone()
         };
@@ -647,8 +690,8 @@ impl<'a> Conversion<'a> {
         for (roots, (a, b)) in self.separated(numerator) {
             let (a, b) = if complex {
                 (
-                    &(&a * &real) + &(&b * &imaginary),
-                    &(&b * &real) - &(&a * &imaginary),
+                    &product(&a, &real)? + &product(&b, &imaginary)?,
+                    &product(&b, &real)? - &product(&a, &imaginary)?,
                 )
             } else {
                 (a, b)
@@ -805,6 +848,9 @@ impl ExactConnection {
             return Err(Error::Limit(
                 "an exact connection holds 1 to 1024 epsilon orders".into(),
             ));
+        }
+        for root in &system.roots {
+            check_exponents(root.radicand.as_view())?;
         }
         system.validate_structure()?;
         let variables = system.derivatives.keys().copied().collect::<Vec<_>>();
@@ -1303,6 +1349,15 @@ impl Conversion<'_> {
             return Ok(());
         }
         let count = u64::from(power.unsigned_abs());
+        // Powers that denominators and numerators can have.
+        let mut add = |factor: usize, change: i64| {
+            let entry = powers.entry(factor).or_default();
+            *entry = i32::try_from(i64::from(*entry) + change)
+                .ok()
+                .filter(|power| power.unsigned_abs() <= u32::from(u16::MAX))
+                .ok_or_else(degree_limit)?;
+            Ok::<_, Error>(())
+        };
         match radicand {
             Radicand::Real {
                 constant: c,
@@ -1315,7 +1370,7 @@ impl Conversion<'_> {
                     &*constant / &scale
                 };
                 for &(factor, exponent) in exponents {
-                    *powers.entry(factor).or_default() -= power * exponent;
+                    add(factor, -i64::from(power) * i64::from(exponent))?;
                 }
             }
             Radicand::Complex {
@@ -1331,24 +1386,24 @@ impl Conversion<'_> {
                     &*constant / &scale
                 };
                 for &(factor, exponent) in denominator {
-                    *powers.entry(factor).or_default() += power * exponent as i32;
+                    add(factor, i64::from(power) * i64::from(exponent))?;
                 }
                 let (a, b) = (self.physical_poly(a), self.physical_poly(b));
                 // 1 / (a + i b) = (a - i b) / (a^2 + b^2)
                 let b = if power > 0 {
                     b
                 } else {
-                    let norm = &(&a * &a) + &(&b * &b);
+                    let norm = &product(&a, &a)? + &product(&b, &b)?;
                     let (content, norm) = factors.factorization(&norm)?;
                     *constant = &*constant / &Rational::from(content).pow(count);
                     for (factor, exponent) in norm {
-                        *powers.entry(factor).or_default() += (count as u32 * exponent) as i32;
+                        add(factor, count as i64 * i64::from(exponent))?;
                     }
                     -b
                 };
                 for _ in 0..count {
-                    let next = &(&*real * &a) - &(&*imaginary * &b);
-                    *imaginary = &(&*real * &b) + &(&*imaginary * &a);
+                    let next = &product(real, &a)? - &product(imaginary, &b)?;
+                    *imaginary = &product(real, &b)? + &product(imaginary, &a)?;
                     *real = next;
                 }
             }
