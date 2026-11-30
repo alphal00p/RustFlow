@@ -59,7 +59,7 @@ Requires Rust 1.96 or newer. The standalone manifest and lock pin Symbolica and
 its companion crates to community commit
 [`4b15efef7baa286e41eddf02f72b1088eed0a26b`](https://github.com/symbolica-dev/symbolica/commit/4b15efef7baa286e41eddf02f72b1088eed0a26b)
 (Symbolica and Numerica 3.0.2, Graphica 3.0.1), including the root convergence,
-exact division and complex C++ export fixes. The commit is on no branch of
+exact division and complex C++ export fixes. The commit is on no branch or tag of
 symbolica-dev/symbolica; Cargo fetches it from there by hash. It stays reachable
 through the annotated tag `rustflow-4b15efef` and the branch
 `loop_me_pyamplicol` of the fork

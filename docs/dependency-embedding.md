@@ -131,9 +131,10 @@ through the host's patch table. Replacing Vakint with the crate from the HEPKit
 owner revision would discard that distinct implementation.
 
 For a custom embedding workspace, carry this crate's crates.io patch table
-into the owning workspace and use the same canonical GammaLoop branch, `main`,
-for every companion crate. Verify the resolved graph and lock contain one source and
-revision per owner. The community host's package checks validate native and
+into the owning workspace and use the same pinned GammaLoop revision,
+`cd79757a5285b44dbe29feed37040a731ace795e`, for every companion crate (and RustRed
+`7142e80e` if the host declares it directly). Verify the resolved graph and lock
+contain one source and revision per owner. The community host's package checks validate native and
 browser dependency ownership, including disabled RustRed reconstruction.
 
 `.cargo/config.example.toml` is optional and intended only for standalone
