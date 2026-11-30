@@ -188,6 +188,308 @@ fn lacunary_series_that_vanish_at_the_end() {
     println!("largest ratio of the true to the reported error: {largest:.3e}");
 }
 
+/// `(4 / (4 - x))^p + beta (4 / (4 - x))^(p - 1)`: its Taylor coefficients at zero grow
+/// up to the order `p / 3`, so that the first ones tell nothing about the others.
+struct HiddenPole {
+    p: u32,
+    beta: Rational,
+}
+
+impl HiddenPole {
+    /// It vanishes at `x = 1`.
+    fn zero_at_the_end(p: u32) -> Self {
+        Self {
+            p,
+            beta: Rational::from((-4, 3)),
+        }
+    }
+
+    /// Its remainder at `x = 1` beyond a Taylor order vanishes.
+    fn exact_at_the_end(p: u32, order: u32) -> Self {
+        let remainder = |q: u32| {
+            let sum = Self::coefficients(q, order)
+                .iter()
+                .fold(Rational::zero(), |sum, c| &sum + c);
+            &Rational::from((4, 3)).pow(u64::from(q)) - &sum
+        };
+        Self {
+            p,
+            beta: -(&remainder(p) / &remainder(p - 1)),
+        }
+    }
+
+    /// Taylor coefficients of `(4 / (4 - x))^q`.
+    fn coefficients(q: u32, order: u32) -> Vec<Rational> {
+        let mut coefficient = Rational::one();
+        (0..i64::from(order))
+            .map(|n| {
+                let next = &coefficient * &Rational::from((n + i64::from(q), 4 * (n + 1)));
+                std::mem::replace(&mut coefficient, next)
+            })
+            .collect()
+    }
+
+    /// The largest power of ten that lets an extrapolation of the last of `order`
+    /// coefficients, together with the defect at `x = 1`, promise a share of `10^-digits`.
+    fn scale(&self, order: u32, digits: u32) -> i32 {
+        let series = Self::coefficients(self.p, order)
+            .into_iter()
+            .zip(Self::coefficients(self.p - 1, order))
+            .map(|(a, b)| &a + &(&self.beta * &b))
+            .collect::<Vec<_>>();
+        let third = Rational::from((4, 3));
+        let value =
+            &third.pow(u64::from(self.p)) + &(&self.beta * &third.pow(u64::from(self.p - 1)));
+        let defect = series.iter().fold(value, |sum, c| &sum - c);
+        let last = series.last().unwrap().to_f64().abs();
+        let estimate = 18.0 * last + defect.to_f64().abs();
+        (-estimate.log10() - f64::from(digits) - 1.0).floor() as i32
+    }
+
+    fn entry(&self) -> String {
+        let Self { p, beta } = self;
+        format!("4^{}*(4+({beta})*(4-x))/(4-x)^{p}", p - 1)
+    }
+
+    /// Its integral from 0 to 1.
+    fn integral(&self) -> Rational {
+        let integral = |q: u32| {
+            let power = &Rational::from((4, 3)).pow(u64::from(q - 1)) - &Rational::one();
+            &power * &Rational::from((4, i64::from(q) - 1))
+        };
+        &integral(self.p) + &(&self.beta * &integral(self.p - 1))
+    }
+}
+
+/// `10^k` exactly.
+fn ten(k: i32) -> Rational {
+    let power = Rational::from(Integer::from(10).pow(u64::from(k.unsigned_abs())));
+    if k < 0 { power.inv() } else { power }
+}
+
+/// Entries with poles whose order is far beyond the Taylor order of a chart, scaled so
+/// that the first coefficients of a step over the whole segment promise the accuracy:
+/// the missing ones are up to `10^90` times as large as these suggest, and the defect at
+/// the end of that step does not see them.
+#[test]
+fn poles_of_orders_beyond_the_taylor_order() {
+    let path = (point(&[("x", "0")]), point(&[("x", "1")]));
+    let mut largest = 0.0_f64;
+    for (digits, guard, order, poles) in [
+        (4, 0, 17, &[100, 160, 240, 300, 500, 800][..]),
+        (8, 0, 23, &[160, 240, 300, 500, 800]),
+        (16, 4, 43, &[300, 500, 800]),
+        (26, 0, 53, &[300, 400, 500, 600, 800]),
+        (30, 10, 76, &[500, 800]),
+    ] {
+        for &p in poles {
+            for pole in [
+                HiddenPole::zero_at_the_end(p),
+                HiddenPole::exact_at_the_end(p, order - 1),
+                HiddenPole::exact_at_the_end(p, order),
+                HiddenPole::exact_at_the_end(p, order + 1),
+            ] {
+                let c = ten(pole.scale(order, digits + guard));
+                let s = system(&[("x", &[&[&format!("eps*({c})*{}", pole.entry())]])], &[]);
+                let kernel = kernel(&s, 2);
+                let start = vec![vec![P.i(1)], vec![P.zero()]];
+                let end = vec![vec![P.i(1)], vec![P.rational(&(&c * &pole.integral()))]];
+                // Double-double or fixed-size arithmetic, and MPFR numbers.
+                for arithmetic_guard_digits in [options(digits, guard).arithmetic_guard_digits, 160]
+                {
+                    let what = format!(
+                        "p = {p}, beta = {}, {digits} + {guard} + {arithmetic_guard_digits} digits",
+                        pole.beta.to_f64()
+                    );
+                    let solution = exact_case(
+                        &kernel,
+                        &path.0,
+                        &path.1,
+                        None,
+                        &start,
+                        &end,
+                        &FlowOptions {
+                            arithmetic_guard_digits,
+                            ..options(digits, guard)
+                        },
+                        &what,
+                    );
+                    let bits = solution.diagnostics.working_bits;
+                    assert_eq!(bits > 508, arithmetic_guard_digits == 160, "{what}: {bits}");
+                    largest = largest.max(check(&solution, &end, &what));
+                }
+            }
+        }
+    }
+    println!("largest ratio of the true to the reported error: {largest:.3e}");
+}
+
+/// Poles of high order in other places of a connection: in its blocks at `eps = 0`, where
+/// the bounds of errors grow with them, under real and complex square roots, as pairs of
+/// complex poles, and next to a boundary error that only they carry on.
+#[test]
+fn hidden_poles_in_blocks_roots_and_inherited_errors() {
+    let path = (point(&[("x", "0")]), point(&[("x", "1")]));
+    for (digits, guard, p) in [(4, 0, 100), (8, 0, 160), (16, 4, 300), (30, 10, 500)] {
+        let o = options(digits, guard);
+        let pole = HiddenPole::zero_at_the_end(p);
+        // The integral of the entry is between 0.1 and 1.
+        let integral = pole.integral();
+        let c = ten(-(integral.to_f64().abs().log10().ceil() as i32));
+        let entry = format!("({c})*{}", pole.entry());
+        let integral = P.rational(&(&c * &integral));
+        let exact = |rows: &[&[&str]], start: Vec<C>, end: Vec<C>, what: &str| {
+            let kernel = kernel(&system(&[("x", rows)], &[]), 1);
+            exact_case(
+                &kernel,
+                &path.0,
+                &path.1,
+                None,
+                &[start],
+                &[end],
+                &o,
+                &format!("{what}, p = {p}, {digits} + {guard} digits"),
+            );
+        };
+        exact(
+            &[&[&entry]],
+            vec![P.i(1)],
+            vec![P.exp(&integral)],
+            "diagonal entry",
+        );
+        // A rotation by the integral.
+        let (i, half) = (P.complex(0, 1), ratio(1, 2));
+        let turned = P.exp(&P.mul(&i, &integral));
+        let back = P.exp(&P.mul(&P.complex(0, -1), &integral));
+        let cosine = P.mul(&half, &P.add(&turned, &back));
+        let sine = P.mul(&P.complex(0, -1), &P.mul(&half, &P.sub(&turned, &back)));
+        exact(
+            &[&["0", &entry], &[&format!("-{entry}"), "0"]],
+            vec![P.i(1), P.zero()],
+            vec![cosine, P.neg(&sine)],
+            "rotation",
+        );
+        // An error of the first component, carried on by the hidden pole alone.
+        let kernel = kernel(&system(&[("x", &[&["0", "0"], &[&entry, "0"]])], &[]), 1);
+        let zero = vec![vec![P.zero(); 2]];
+        let mut errors = zero_errors(&zero);
+        errors[0][0] = Float::with_val(64, 1e-40);
+        let solution = run(&kernel, (&path.0, &path.1), None, &zero, &errors, &o).unwrap();
+        let inherited = P.scale(&integral, 1, 1).re.to_f64().abs() * 1e-40;
+        let error = solution.errors[0][1].to_f64();
+        assert!(
+            error >= inherited && error < 1e3 * inherited,
+            "{error:e} {inherited:e}"
+        );
+    }
+    // (4 / (4 - x))^q with a half-integer q, as a root, and (z / (z - x))^q with z = 4 + i.
+    // With the factor (x - 1) / (z - 1) the entry vanishes at the end.
+    for (digits, guard, odd) in [(4, 0, 121_i64), (8, 0, 161), (16, 4, 301)] {
+        let o = options(digits, guard);
+        for (z, text) in [(P.i(4), "4"), (P.complex(4, 1), "(4+𝑖)")] {
+            let radicand = format!("{text}^{odd}/({text}-x)^{odd}");
+            let end = P.sub(&z, &P.i(1));
+            let base = P.div(&z, &end);
+            // int (z / (z - x))^q = z / (q - 1) ((z / (z - 1))^(q - 1) - 1)
+            let integral = |twice: i64| {
+                let power = P.exp(&P.mul(&ratio(twice - 2, 2), &P.log(&base)));
+                let factor = P.mul(&z, &ratio(2, twice - 2));
+                P.mul(&factor, &P.sub(&power, &P.i(1)))
+            };
+            // (z / (z - x))^q (x - 1) / (z - 1) = (z / (z - x))^q - z / (z - 1) (...)^(q - 1)
+            let entry = format!("eps*r*(x-1)/({text}-1)");
+            let total = P.sub(&integral(odd), &P.mul(&base, &integral(odd - 2)));
+            let c = -(P.norm(&total).to_f64().log10().ceil() as i32) - (digits + guard) as i32 / 2;
+            let entry = format!("({})*{entry}", ten(c));
+            let total = P.mul(&total, &P.rational(&ten(c)));
+            let s = system(&[("x", &[&[&entry]])], &[("r", &radicand)]);
+            let kernel = kernel(&s, 2);
+            let start = vec![vec![P.i(1)], vec![P.zero()]];
+            let at_end = vec![vec![P.i(1)], vec![total]];
+            let sheets = germ(&[("r", RootSheet::Principal)]);
+            let what = format!("root, z = {text}, power {odd}, {digits} + {guard} digits");
+            let solution = run(
+                &kernel,
+                (&path.0, &path.1),
+                Some(&sheets),
+                &start,
+                &zero_errors(&start),
+                &o,
+            )
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+            check(&solution, &at_end, &what);
+            // The sheet of the continued root: half of the phase of its square.
+            let phase = P.mul(&ratio(odd, 2), &P.log(&base)).im.to_f64();
+            let turns = (phase / std::f64::consts::PI).round() as i64;
+            let sheet = if turns % 2 == 0 {
+                RootSheet::Principal
+            } else {
+                RootSheet::Opposite
+            };
+            let germ = solution.germ.unwrap();
+            assert_eq!(germ.sheets[&symbol("r")], sheet, "{what}");
+        }
+    }
+    // An irreducible factor of high degree, whose zeros lie on a circle around 4: binary64
+    // resolves the norm of its inverse on small disks only.
+    let pole = |j: i64| {
+        let q = 101 * (j + 1) - 1;
+        let powers = P.sub(&P.powi(&ratio(1, 3), q), &P.powi(&ratio(1, 4), q));
+        P.mul(&powers, &P.scale(&P.powi(&P.i(2), j), 1, q))
+    };
+    let integral = (0..20).fold(P.zero(), |sum, j| P.add(&sum, &pole(j)));
+    let integral = P.mul(&integral, &P.powi(&P.i(3), 101));
+    let s = system(&[("x", &[&["eps*3^101/((4-x)^101-2)"]])], &[]);
+    let kernel_of_degree = kernel(&s, 2);
+    for (digits, guard) in PROFILES {
+        exact_case(
+            &kernel_of_degree,
+            &path.0,
+            &path.1,
+            None,
+            &[vec![P.i(1)], vec![P.zero()]],
+            &[vec![P.i(1)], vec![integral.clone()]],
+            &options(digits, guard),
+            &format!("factor of degree 101, {digits} + {guard} digits"),
+        );
+    }
+    // A pair of complex poles of high order: 1 / (16 + x^2)^p, against shorter segments.
+    for (digits, guard, p) in [(4, 0, 160), (16, 4, 500)] {
+        let entry = format!("eps*16^{p}*(1-x)/(16+(x-1)^2)^{p}");
+        let kernel = kernel(&system(&[("x", &[&[&entry]])], &[]), 2);
+        let start = vec![vec![P.i(1)], vec![P.zero()]];
+        let errors = zero_errors(&start);
+        let request = KernelRequest::new(&path.0, &path.1, None, &start, &errors, 250)
+            .with_complete_errors(true);
+        let waypoints = (1..8)
+            .map(|k| point(&[("x", &format!("{k}/8"))]))
+            .collect::<Vec<_>>();
+        let reference = kernel
+            .transport_path(
+                &request,
+                &waypoints,
+                &options(40, 10),
+                &RunContext::default(),
+            )
+            .unwrap();
+        // int_0^1 u / (16 + u^2)^p du in u = 1 - x.
+        let power = &Rational::from((16, 17)).pow(p - 1) - &Rational::one();
+        let exact = &power * &Rational::from((-16, 2 * (p as i64 - 1)));
+        let exact = vec![vec![P.i(1)], vec![P.rational(&exact)]];
+        check(&reference, &exact, "pair of poles, reference");
+        exact_case(
+            &kernel,
+            &path.0,
+            &path.1,
+            None,
+            &start,
+            &exact,
+            &options(digits, guard),
+            &format!("pair of poles, p = {p}, {digits} + {guard} digits"),
+        );
+    }
+}
+
 /// A rational function without zeros of its denominator on `[0, 1]`: powers of
 /// `x` and `1 - x` that hide it from the low Taylor orders and from the end of the
 /// segment, and poles of several orders, complex poles and lacunary denominators

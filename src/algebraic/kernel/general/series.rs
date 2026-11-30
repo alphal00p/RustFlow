@@ -98,21 +98,52 @@ impl<N: Clone> Point<N> {
     }
 }
 
-/// A series with the sum of the moduli of its coefficients and a bound of the
-/// sum of the moduli of their errors.
+/// The first coefficients of the power series of an exact function, and bounds of
+/// what they leave of it.
+///
+/// The functions here are analytic on the unit disk of the chart variable `m` and have
+/// absolutely convergent series there. The sum of the moduli of the coefficients, the
+/// norm, bounds a function on the disk, and the norm of a product is at most the product
+/// of the norms. The exact function is the polynomial of the computed coefficients plus
+/// two deviations: one that comes from rounding, and one that comes from the truncation
+/// of series at the Taylor order `N`. The latter has no coefficient below `N`, so its
+/// modulus is at most `|m|^N` times its norm. Both norms are bounded through every
+/// operation by identities that hold for the computed polynomials: the quotient `q` of
+/// the polynomials `p` and `F`, for one, satisfies `F q = p + m^N e` up to its rounding,
+/// where `e` consists of products of known coefficients, and deviates by `m^N e / F` from
+/// `p / F`. Nothing is extrapolated from the size or from the decay of coefficients.
 #[derive(Clone)]
 struct Tracked<N> {
     series: Vec<N>,
+    /// Norm of the computed polynomial.
     size: f64,
+    /// Bound of the norm of the deviation that comes from rounding.
     error: f64,
+    /// Bound of the norm of the deviation that comes from truncation.
+    rest: f64,
+}
+
+/// A polynomial in the chart variable with all its coefficients.
+struct Polynomial<N> {
+    /// Without a rest.
+    all: Tracked<N>,
+    /// The coefficients in binary64.
+    double: Vec<f64>,
 }
 
 /// `F(m) / F(0)` of one factor at a chart center.
 struct FactorSeries<N> {
     /// Coefficients from 1 for `m^0`.
-    normalized: Tracked<N>,
-    /// Bound of the sum of the moduli of the coefficients of its inverse.
+    normalized: Polynomial<N>,
+    /// Bound of the norm of its inverse.
     inverse: f64,
+}
+
+/// A complex root, or a product of them, over its value at the chart center.
+#[derive(Clone)]
+struct RootSeries<N> {
+    real: Tracked<N>,
+    imaginary: Tracked<N>,
 }
 
 /// The product of registered roots over its value at the center, as a series.
@@ -124,6 +155,7 @@ enum MonomialSeries<N> {
         imaginary: Vec<N>,
         size: f64,
         error: f64,
+        rest: f64,
     },
 }
 
@@ -135,13 +167,17 @@ pub(super) struct ChartSeries<N> {
     /// `order` coefficients of every coupling.
     pub(super) matrix: Vec<N>,
     /// Bound of the rounding error of every coupling anywhere in the unit
-    /// disk of the chart variable.
+    /// disk of the chart variable `m`.
     pub(super) errors: Vec<f64>,
-    /// Bound there of the terms of the numerators beyond the Taylor order,
-    /// which no extrapolation of the retained terms could see.
-    pub(super) dropped: Vec<f64>,
+    /// Bound of what the series of every coupling leaves out there, over `|m|` to the
+    /// power that is the Taylor order.
+    pub(super) rests: Vec<f64>,
+    /// Whether numerators or radicands have terms beyond the Taylor order.
+    pub(super) beyond: bool,
+    /// Whether what the series leave out has a bound in this unit, to this order.
+    pub(super) bounded: bool,
     /// Series of every complex root over its value at the center.
-    complex_roots: Vec<Option<(Vec<N>, Vec<N>)>>,
+    complex_roots: Vec<Option<RootSeries<N>>>,
 }
 
 /// A segment in one arithmetic.
@@ -155,39 +191,381 @@ pub(super) struct Numbers<'a, A: RealArithmetic> {
     radicands: Vec<Scaled<A::Number>>,
 }
 
-/// Sum of the moduli of the first coefficients of `1 / p` with `p(0) = 1`,
-/// continued geometrically; `imaginary` is empty for a real series.
+/// Factor that covers the binary64 rounding of a sum or a product of bounds, of up to a
+/// few thousand terms.
+const UP: f64 = 1.0 + 1e-12;
+
+/// The modulus of a number in binary64, with its sign.
+fn signed<A: RealArithmetic>(ar: A, value: &A::Number) -> f64 {
+    let modulus = ar.magnitude(value);
+    if ar.is_negative(value) {
+        -modulus
+    } else {
+        modulus
+    }
+}
+
+/// The coefficients of a polynomial in binary64.
+fn signed_moduli<A: RealArithmetic>(ar: A, series: &[A::Number]) -> Vec<f64> {
+    series.iter().map(|value| signed(ar, value)).collect()
+}
+
+/// Norm of a polynomial.
+fn norm<A: RealArithmetic>(ar: A, series: &[A::Number]) -> f64 {
+    series.iter().map(|value| ar.magnitude(value)).sum()
+}
+
+/// Bound of the norm of `1 / p` with `p(0) = 1`, infinite where the first coefficients of
+/// the inverse do not tell; `imaginary` is empty for a real polynomial.
+///
+/// Those coefficients `c` satisfy `p c = 1 + r + m^k e` with the rounding `r` of `c` and
+/// of binary64, and with `e` of products of known coefficients. The inverse is
+/// `c / (1 + r + m^k e)`, and its norm at most `norm(c) / (1 - norm(r) - norm(e))`.
 fn inverse_norm(real: &[f64], imaginary: &[f64]) -> f64 {
-    let mut series = vec![(1.0_f64, 0.0_f64)];
+    let part = |series: &[f64], j: usize| series.get(j).copied().unwrap_or(0.0);
+    let polynomial = (0..real.len().max(imaginary.len()))
+        .map(|j| (part(real, j), part(imaginary, j)))
+        .collect::<Vec<_>>();
+    let moduli = polynomial
+        .iter()
+        .map(|(x, y)| f64::hypot(*x, *y))
+        .collect::<Vec<_>>();
+    let rounding = (2 * polynomial.len() + 8) as f64 * f64::EPSILON * moduli.iter().sum::<f64>();
+    let mut inverse = vec![(1.0_f64, 0.0_f64)];
+    let mut sizes = vec![1.0_f64];
     let mut sum = 1.0_f64;
-    for k in 1..400 {
-        let mut value = (0.0, 0.0);
-        for (j, &a) in real.iter().enumerate().skip(1).take(k) {
-            let (x, y) = series[k - j];
-            value.0 -= a * x;
-            value.1 -= a * y;
+    while sizes.len() <= 400 {
+        let k = sizes.len();
+        // The products of degree `k` and higher, by the coefficients of `p`.
+        let mut last = 0.0_f64;
+        let mut beyond = 0.0_f64;
+        for (j, modulus) in moduli.iter().enumerate().skip(1) {
+            if j <= k {
+                last += sizes[k - j];
+            }
+            beyond += modulus * last;
         }
-        for (j, &b) in imaginary.iter().enumerate().skip(1).take(k) {
-            let (x, y) = series[k - j];
-            value.0 += b * y;
-            value.1 -= b * x;
+        let deviation = beyond + rounding * sum;
+        if beyond <= 0.01 && deviation <= 0.5 {
+            return UP * sum / (1.0 - deviation);
         }
-        sum += f64::hypot(value.0, value.1);
-        series.push(value);
-        if !sum.is_finite() {
-            return sum;
+        if !(rounding * sum <= 0.5) {
+            break;
         }
-        // Coefficients fall at least like those of the widest chart, one
-        // quarter per order; the last few bound the rest.
-        if k >= 8
-            && series[k - 7..]
-                .iter()
-                .all(|x| f64::hypot(x.0, x.1) < 1e-3 * sum)
-        {
-            return sum * 1.01;
+        let (mut x, mut y) = (0.0, 0.0);
+        for (j, (a, b)) in polynomial.iter().enumerate().skip(1).take(k) {
+            let (u, v) = inverse[k - j];
+            x -= a * u - b * v;
+            y -= a * v + b * u;
         }
+        let size = f64::hypot(x, y);
+        sum += size;
+        inverse.push((x, y));
+        sizes.push(size);
     }
     f64::INFINITY
+}
+
+/// Bound of the norm of the solution `t` of `t (2 s + t) = g` with `t(0) = 0`, from bounds
+/// of the norms of `1 / s` and of `g`. On a disk of any radius up to one, the norm `x` of
+/// `t` satisfies `x <= inverse (g + x^2) / 2`; it grows continuously from zero with the
+/// radius, so it stays below the smaller root of the equation, if there are two.
+fn square_root_deviation(inverse: f64, g: f64) -> f64 {
+    let discriminant = 1.0 - UP * inverse * inverse * g;
+    if discriminant > 1e-6 {
+        UP * inverse * g / (1.0 + discriminant.sqrt())
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Deviations of a computed square root `s` from the exact one that come from rounding and
+/// from truncation, from bounds of the norm of `1 / s` and of the norms of the two parts
+/// of the difference of the exact radicand and the square of `s`.
+fn square_root_deviations(inverse: f64, rounding: f64, truncation: f64) -> (f64, f64) {
+    let error = square_root_deviation(inverse, rounding);
+    // The inverse of the root without the truncation.
+    let distance = 1.0 - inverse * error;
+    let rest = if distance > 1e-6 {
+        square_root_deviation(UP * inverse / distance, truncation)
+    } else {
+        f64::INFINITY
+    };
+    (error, rest)
+}
+
+/// What binary64 loses of sums of `terms` products of two lists, at most as many as they
+/// have terms, whose norms are `p` and `q`: factors and products below the normal range.
+fn lost_products(terms: usize, p: f64, q: f64) -> f64 {
+    if p > 0.0 && q > 0.0 {
+        terms as f64 * f64::MIN_POSITIVE * (1.0 + p + q)
+    } else {
+        0.0
+    }
+}
+
+/// Norm of the polynomial `e` in `p q = (terms of degree below N) + m^N e` for a polynomial
+/// `p` and the polynomial `q` of `N` coefficients. The products of every degree are added
+/// with their signs; what binary64 rounds and loses of them is included.
+fn products_beyond(p: &[f64], q: &[f64]) -> f64 {
+    let degree = p.len().saturating_sub(1);
+    let last = &q[q.len() - degree.min(q.len())..];
+    let rounding = (last.len() + 4) as f64 * f64::EPSILON;
+    let mut sum = 0.0_f64;
+    for k in 1..=degree {
+        let (mut value, mut moduli) = (0.0_f64, 0.0_f64);
+        for (p, q) in p[k..].iter().zip(last.iter().rev()) {
+            let product = p * q;
+            value += product;
+            moduli += product.abs();
+        }
+        sum += value.abs() + rounding * moduli;
+    }
+    let size = |values: &[f64]| values.iter().map(|value| value.abs()).sum::<f64>();
+    let first = degree.min(1);
+    UP * (sum + lost_products(degree * last.len(), size(&p[first..]), size(last)))
+}
+
+/// The same norm for the square of a polynomial with `N` real and imaginary parts.
+fn square_beyond(real: &[f64], imaginary: &[f64]) -> f64 {
+    let length = real.len();
+    let rounding = (2 * length + 4) as f64 * f64::EPSILON;
+    let mut sum = 0.0_f64;
+    for k in 1..length {
+        let (mut x, mut y, mut moduli) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (i, j) in (k..length).zip((k..length).rev()) {
+            let (a, b) = (real[i] * real[j], imaginary[i] * imaginary[j]);
+            let c = 2.0 * real[i] * imaginary[j];
+            x += a - b;
+            y += c;
+            moduli += a.abs() + b.abs() + c.abs();
+        }
+        sum += f64::hypot(x, y) + rounding * moduli;
+    }
+    let size = |values: &[f64]| values.iter().skip(1).map(|value| value.abs()).sum::<f64>();
+    let size = size(real) + size(imaginary);
+    UP * (sum + lost_products(4 * length * length, size, size))
+}
+
+impl<N: Clone> Polynomial<N> {
+    /// A polynomial with a bound of the norm of the errors of its coefficients.
+    fn new<A: RealArithmetic<Number = N>>(ar: A, series: Vec<N>, error: f64) -> Self {
+        Self {
+            double: signed_moduli(ar, &series),
+            all: Tracked {
+                size: norm(ar, &series),
+                error,
+                rest: 0.0,
+                series,
+            },
+        }
+    }
+
+    /// Its terms below a degree.
+    fn truncated<A: RealArithmetic<Number = N>>(&self, ar: A, order: usize) -> Tracked<N> {
+        let mut series = self.all.series.clone();
+        series.resize(order, ar.zero());
+        let complete = self.double.len() <= order;
+        Tracked {
+            size: if complete {
+                self.all.size
+            } else {
+                norm(ar, &series)
+            },
+            error: self.all.error,
+            rest: UP * self.double.iter().skip(order).map(|x| x.abs()).sum::<f64>(),
+            series,
+        }
+    }
+
+    /// Its product with a series, to the length of the latter.
+    fn times<A: RealArithmetic<Number = N>>(&self, ar: A, series: &Tracked<N>) -> Tracked<N> {
+        let product = ar.polynomial_product(&self.all.series, &series.series);
+        Tracked {
+            size: norm(ar, &product),
+            error: product_error_bound(ar, &self.all, series),
+            rest: UP
+                * (products_beyond(&self.double, &signed_moduli(ar, &series.series))
+                    + size_product(self.all.size + self.all.error, series.rest)),
+            series: product,
+        }
+    }
+}
+
+impl<N: Clone> Tracked<N> {
+    /// The product with another series of the same length.
+    fn times<A: RealArithmetic<Number = N>>(&self, ar: A, other: &Self) -> Self {
+        let product = ar.polynomial_product(&self.series, &other.series);
+        let beyond = products_beyond(
+            &signed_moduli(ar, &self.series),
+            &signed_moduli(ar, &other.series),
+        );
+        Self {
+            size: norm(ar, &product),
+            error: product_error_bound(ar, self, other),
+            rest: UP
+                * (beyond
+                    + size_product(self.rest, other.size + other.error + other.rest)
+                    + size_product(self.size + self.error, other.rest)),
+            series: product,
+        }
+    }
+
+    /// Divide by a power of a factor.
+    fn divide<A: RealArithmetic<Number = N>>(
+        &mut self,
+        ar: A,
+        factor: &FactorSeries<N>,
+        power: u32,
+    ) {
+        let divisor = &factor.normalized;
+        if divisor.double.len() <= 1 {
+            return;
+        }
+        for _ in 0..power {
+            let before = self.size;
+            ar.divide(&mut self.series, &divisor.all.series);
+            self.size = norm(ar, &self.series);
+            self.error = factor.inverse
+                * (self.error
+                    + divisor.all.error * self.size
+                    + ar.rounding(before + divisor.all.size * self.size));
+            let last = self.series.len().saturating_sub(divisor.double.len() - 1);
+            let last = signed_moduli(ar, &self.series[last..]);
+            let beyond = products_beyond(&divisor.double, &last);
+            self.rest = UP * size_product(factor.inverse, self.rest + beyond);
+        }
+    }
+}
+
+impl<N: Clone> FactorSeries<N> {
+    /// `F / F(center)` of an exact polynomial in the chart variable.
+    fn new<A: RealArithmetic<Number = N>>(ar: A, exact: &[Integer]) -> Self {
+        let exponent = ar.scale_of(&exact[0]);
+        let leading = ar.integer(&exact[0], -exponent);
+        let series = exact
+            .iter()
+            .enumerate()
+            .map(|(power, coefficient)| {
+                if power == 0 {
+                    ar.one()
+                } else {
+                    ar.div(&ar.integer(coefficient, -exponent), &leading)
+                }
+            })
+            .collect::<Vec<_>>();
+        let size = norm(ar, &series);
+        // Two conversions and one division.
+        let error = ar.operation(3.0 * (size - 1.0).max(0.0));
+        let normalized = Polynomial::new(ar, series, error);
+        Self {
+            inverse: inverse_norm(&normalized.double, &[]),
+            normalized,
+        }
+    }
+
+    /// The square root with leading coefficient one, to a length.
+    fn square_root<A: RealArithmetic<Number = N>>(&self, ar: A, order: usize) -> Tracked<N> {
+        let source = self.normalized.truncated(ar, order);
+        let two = ar.small(2);
+        let mut series = Vec::with_capacity(order);
+        series.push(ar.one());
+        for k in 1..order {
+            let mut value = source.series[k].clone();
+            for j in 1..k {
+                value = ar.sub(&value, &ar.mul(&series[j], &series[k - j]));
+            }
+            series.push(ar.div(&value, &two));
+        }
+        let size = norm(ar, &series);
+        let double = signed_moduli(ar, &series);
+        let (error, rest) = square_root_deviations(
+            inverse_norm(&double, &[]),
+            source.error + 2.0 * ar.rounding(size * size),
+            source.rest + square_beyond(&double, &vec![0.0; order]),
+        );
+        Tracked {
+            series,
+            size,
+            error,
+            rest,
+        }
+    }
+}
+
+impl<N: Clone> RootSeries<N> {
+    /// The square root with leading coefficient one of `a + i b`, of series with leading
+    /// coefficients one and zero.
+    fn new<A: RealArithmetic<Number = N>>(ar: A, a: &Tracked<N>, b: &Tracked<N>) -> Self {
+        let two = ar.small(2);
+        let mut real = vec![ar.one()];
+        let mut imaginary = vec![ar.zero()];
+        for k in 1..a.series.len() {
+            let mut u = a.series[k].clone();
+            let mut v = b.series[k].clone();
+            for j in 1..k {
+                let (p, q) = complex_product(
+                    ar,
+                    (&real[j], &imaginary[j]),
+                    (&real[k - j], &imaginary[k - j]),
+                );
+                u = ar.sub(&u, &p);
+                v = ar.sub(&v, &q);
+            }
+            real.push(ar.div(&u, &two));
+            imaginary.push(ar.div(&v, &two));
+        }
+        let (x, y) = (signed_moduli(ar, &real), signed_moduli(ar, &imaginary));
+        let (real_size, imaginary_size) = (norm(ar, &real), norm(ar, &imaginary));
+        let size = real_size + imaginary_size;
+        // The deviations of both parts are at most those of the root.
+        let (error, rest) = square_root_deviations(
+            inverse_norm(&x, &y),
+            a.error + b.error + 4.0 * ar.rounding(size * size),
+            a.rest + b.rest + square_beyond(&x, &y),
+        );
+        let tracked = |series, size| Tracked {
+            series,
+            size,
+            error,
+            rest,
+        };
+        Self {
+            real: tracked(real, real_size),
+            imaginary: tracked(imaginary, imaginary_size),
+        }
+    }
+
+    /// The product with another one.
+    fn times<A: RealArithmetic<Number = N>>(&self, ar: A, other: &Self) -> Self {
+        let combined = |p: Tracked<N>, q: Tracked<N>, subtract: bool| {
+            let series = p
+                .series
+                .iter()
+                .zip(&q.series)
+                .map(|(x, y)| if subtract { ar.sub(x, y) } else { ar.add(x, y) })
+                .collect::<Vec<_>>();
+            Tracked {
+                error: p.error + q.error + ar.operation(p.size + q.size),
+                size: norm(ar, &series),
+                rest: p.rest + q.rest,
+                series,
+            }
+        };
+        let (a, b, c, d) = (&self.real, &self.imaginary, &other.real, &other.imaginary);
+        Self {
+            real: combined(a.times(ar, c), b.times(ar, d), true),
+            imaginary: combined(a.times(ar, d), b.times(ar, c), false),
+        }
+    }
+
+    /// The product with a real series.
+    fn times_real<A: RealArithmetic<Number = N>>(&self, ar: A, factor: &Tracked<N>) -> Self {
+        Self {
+            real: self.real.times(ar, factor),
+            imaginary: self.imaginary.times(ar, factor),
+        }
+    }
 }
 
 impl<'a, A: RealArithmetic> Numbers<'a, A> {
@@ -625,112 +1003,6 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
         Ok(result)
     }
 
-    /// Norm of the inverse of a series with leading coefficient one.
-    fn inverse_norm(&self, real: &[A::Number], imaginary: &[A::Number]) -> f64 {
-        let rounded = |series: &[A::Number]| {
-            series
-                .iter()
-                .map(|value| self.ar.to_f64(value))
-                .collect::<Vec<_>>()
-        };
-        inverse_norm(&rounded(real), &rounded(imaginary))
-    }
-
-    /// The sum of the moduli of a list of numbers.
-    fn size(&self, series: &[A::Number]) -> f64 {
-        series
-            .iter()
-            .map(|value| self.ar.magnitude(value))
-            .sum::<f64>()
-    }
-
-    /// `F / F(center)` of an exact polynomial in the chart variable.
-    fn factor_series(&self, exact: &[Integer]) -> FactorSeries<A::Number> {
-        let ar = self.ar;
-        let exponent = ar.scale_of(&exact[0]);
-        let leading = ar.integer(&exact[0], -exponent);
-        let series = exact
-            .iter()
-            .enumerate()
-            .map(|(power, coefficient)| {
-                if power == 0 {
-                    ar.one()
-                } else {
-                    ar.div(&ar.integer(coefficient, -exponent), &leading)
-                }
-            })
-            .collect::<Vec<_>>();
-        let size = self.size(&series);
-        let inverse = self.inverse_norm(&series, &[]);
-        FactorSeries {
-            normalized: Tracked {
-                // Two conversions and one division.
-                error: ar.operation(3.0 * (size - 1.0).max(0.0)),
-                series,
-                size,
-            },
-            inverse,
-        }
-    }
-
-    /// The square root with leading coefficient one of a series with leading
-    /// coefficient one.
-    fn square_root(&self, factor: &FactorSeries<A::Number>, order: usize) -> Tracked<A::Number> {
-        let ar = self.ar;
-        let source = &factor.normalized;
-        let two = ar.small(2);
-        let mut series = Vec::with_capacity(order);
-        series.push(ar.one());
-        for k in 1..order {
-            let mut value = source.series.get(k).cloned().unwrap_or_else(|| ar.zero());
-            for j in 1..k {
-                value = ar.sub(&value, &ar.mul(&series[j], &series[k - j]));
-            }
-            series.push(ar.div(&value, &two));
-        }
-        let size = self.size(&series);
-        let inverse = self.inverse_norm(&series, &[]);
-        Tracked {
-            // delta s = (delta g - rounding) / (2 s)
-            error: 0.5 * inverse * (source.error + 2.0 * ar.rounding(size * size)),
-            series,
-            size,
-        }
-    }
-
-    fn product(&self, a: &Tracked<A::Number>, b: &Tracked<A::Number>) -> Tracked<A::Number> {
-        let series = self.ar.polynomial_product(&a.series, &b.series);
-        Tracked {
-            size: self.size(&series),
-            error: product_error_bound(self.ar, a, b),
-            series,
-        }
-    }
-
-    /// Divide a tracked series `count` times by a factor.
-    fn divided(
-        &self,
-        series: &mut Tracked<A::Number>,
-        factor: &FactorSeries<A::Number>,
-        count: u32,
-    ) {
-        if factor.normalized.series.len() <= 1 {
-            return;
-        }
-        for _ in 0..count {
-            let before = series.size;
-            self.ar
-                .divide(&mut series.series, &factor.normalized.series);
-            series.size = self.size(&series.series);
-            series.error = factor.inverse
-                * (series.error
-                    + factor.normalized.error * series.size
-                    + self
-                        .ar
-                        .rounding(before + factor.normalized.size * series.size));
-        }
-    }
-
     /// Series of every complex root over its value at the center.
     fn complex_roots(
         &self,
@@ -739,7 +1011,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
         unit: &Integer,
         bits: usize,
         order: usize,
-    ) -> Result<Vec<Option<(Tracked<A::Number>, Tracked<A::Number>)>>> {
+    ) -> Result<Vec<Option<RootSeries<A::Number>>>> {
         let ar = self.ar;
         self.segment
             .connection
@@ -768,62 +1040,27 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                         .collect::<Vec<_>>()
                 };
                 let (x, y) = (numbers(&x), numbers(&y));
-                let norm = ar.add(&ar.mul(&x[0], &x[0]), &ar.mul(&y[0], &y[0]));
-                let mut a = Vec::with_capacity(order);
-                let mut b = Vec::with_capacity(order);
-                for k in 0..order {
-                    let (u, v) = match (x.get(k), y.get(k)) {
-                        (Some(u), Some(v)) => (u.clone(), v.clone()),
-                        _ => (ar.zero(), ar.zero()),
-                    };
+                let square = ar.add(&ar.mul(&x[0], &x[0]), &ar.mul(&y[0], &y[0]));
+                let mut a = Vec::with_capacity(degree + 1);
+                let mut b = Vec::with_capacity(degree + 1);
+                for (u, v) in x.iter().zip(&y) {
                     // (u + i v) / (x0 + i y0)
-                    let re = ar.add(&ar.mul(&u, &x[0]), &ar.mul(&v, &y[0]));
-                    let im = ar.sub(&ar.mul(&v, &x[0]), &ar.mul(&u, &y[0]));
-                    a.push(ar.div(&re, &norm));
-                    b.push(ar.div(&im, &norm));
+                    let re = ar.add(&ar.mul(u, &x[0]), &ar.mul(v, &y[0]));
+                    let im = ar.sub(&ar.mul(v, &x[0]), &ar.mul(u, &y[0]));
+                    a.push(ar.div(&re, &square));
+                    b.push(ar.div(&im, &square));
                 }
-                let tracked = |series: Vec<A::Number>| {
-                    let size = self.size(&series);
-                    Tracked {
-                        series,
-                        size,
-                        error: 0.0,
-                    }
-                };
-                let (mut a, mut b) = (tracked(a), tracked(b));
-                let total = a.size + b.size;
-                a.error = ar.operation(8.0 * total);
-                b.error = a.error;
+                let error = ar.operation(8.0 * (norm(ar, &a) + norm(ar, &b)));
+                let mut a = Polynomial::new(ar, a, error).truncated(ar, order);
+                let mut b = Polynomial::new(ar, b, error).truncated(ar, order);
                 for &(factor, power) in denominator {
                     let factor = factors[factor].as_ref().ok_or_else(|| {
                         Error::Numerical("missing factor of a complex radicand".into())
                     })?;
-                    self.divided(&mut a, factor, power);
-                    self.divided(&mut b, factor, power);
+                    a.divide(ar, factor, power);
+                    b.divide(ar, factor, power);
                 }
-                // The square root with leading coefficient one.
-                let two = ar.small(2);
-                let mut re = vec![ar.one()];
-                let mut im = vec![ar.zero()];
-                for k in 1..order {
-                    let mut u = a.series[k].clone();
-                    let mut v = b.series[k].clone();
-                    for j in 1..k {
-                        let (p, q) =
-                            complex_product(ar, (&re[j], &im[j]), (&re[k - j], &im[k - j]));
-                        u = ar.sub(&u, &p);
-                        v = ar.sub(&v, &q);
-                    }
-                    re.push(ar.div(&u, &two));
-                    im.push(ar.div(&v, &two));
-                }
-                let (mut re, mut im) = (tracked(re), tracked(im));
-                let size = re.size + im.size;
-                let inverse = self.inverse_norm(&re.series, &im.series);
-                let error = 0.5 * inverse * (a.error + b.error + 4.0 * ar.rounding(size * size));
-                re.error = error;
-                im.error = error;
-                Ok(Some((re, im)))
+                Ok(Some(RootSeries::new(ar, &a, &b)))
             })
             .collect()
     }
@@ -849,7 +1086,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             .iter()
             .zip(&self.kernel.used_factors)
             .map(|(coefficients, &used)| {
-                used.then(|| self.factor_series(&shifted(coefficients, &center, &unit, bits)))
+                used.then(|| FactorSeries::new(ar, &shifted(coefficients, &center, &unit, bits)))
             })
             .collect::<Vec<_>>();
         let complex_roots = self.complex_roots(&factors, &center, &unit, bits, order)?;
@@ -866,12 +1103,12 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                         .ok_or_else(|| Error::Numerical("missing factor of a radicand".into()))?;
                     square_roots
                         .entry(factor)
-                        .or_insert_with(|| self.square_root(series, order))
+                        .or_insert_with(|| series.square_root(ar, order))
                 }
             };
             let product = match previous {
                 None => root.clone(),
-                Some(previous) => self.product(&products[previous], root),
+                Some(previous) => products[previous].times(ar, root),
             };
             products.push(product);
         }
@@ -880,53 +1117,29 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             .monomials
             .iter()
             .map(|monomial| {
-                let mut complex: Option<(Tracked<A::Number>, Tracked<A::Number>)> = None;
+                let mut complex: Option<RootSeries<A::Number>> = None;
                 for &root in &monomial.complex {
-                    let (x, y) = complex_roots[root]
+                    let root = complex_roots[root]
                         .as_ref()
                         .ok_or_else(|| Error::Numerical("missing complex root".into()))?;
                     complex = Some(match complex {
-                        None => (x.clone(), y.clone()),
-                        Some((a, b)) => {
-                            let combine =
-                                |p: Tracked<A::Number>, q: Tracked<A::Number>, subtract: bool| {
-                                    let series = p
-                                        .series
-                                        .iter()
-                                        .zip(&q.series)
-                                        .map(
-                                            |(x, y)| {
-                                                if subtract { ar.sub(x, y) } else { ar.add(x, y) }
-                                            },
-                                        )
-                                        .collect::<Vec<_>>();
-                                    Tracked {
-                                        error: p.error + q.error + ar.operation(p.size + q.size),
-                                        size: self.size(&series),
-                                        series,
-                                    }
-                                };
-                            (
-                                combine(self.product(&a, x), self.product(&b, y), true),
-                                combine(self.product(&a, y), self.product(&b, x), false),
-                            )
-                        }
+                        None => root.clone(),
+                        Some(product) => product.times(ar, root),
                     });
                 }
                 Ok(match (complex, monomial.product) {
                     (None, None) => MonomialSeries::One,
                     (None, Some(product)) => MonomialSeries::Real(product),
-                    (Some((x, y)), product) => {
-                        let (x, y) = match product {
-                            None => (x, y),
-                            Some(product) => (
-                                self.product(&x, &products[product]),
-                                self.product(&y, &products[product]),
-                            ),
+                    (Some(root), product) => {
+                        let root = match product {
+                            None => root,
+                            Some(product) => root.times_real(ar, &products[product]),
                         };
+                        let (x, y) = (root.real, root.imaginary);
                         MonomialSeries::Complex {
                             size: x.size + y.size,
                             error: x.error + y.error,
+                            rest: x.rest + y.rest,
                             real: x.series,
                             imaginary: y.series,
                         }
@@ -942,7 +1155,17 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
         let mut couplings = Vec::new();
         let mut matrix = Vec::new();
         let mut errors = Vec::new();
-        let mut dropped = Vec::new();
+        let mut rests = Vec::new();
+        let mut beyond = self
+            .segment
+            .radicands
+            .iter()
+            .flatten()
+            .any(|line| line.0.len().max(line.1.len()) > order);
+        let mut bounded = complex_roots
+            .iter()
+            .flatten()
+            .all(|root| root.real.rest.is_finite());
         let mut rows = Vec::with_capacity(connection.dimension);
         let mut positions = connection.positions.iter().enumerate().peekable();
         for row in 0..connection.dimension {
@@ -957,7 +1180,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                 // Real and imaginary part of the entry.
                 let mut sums: [Option<Vec<A::Number>>; 2] = [None, None];
                 let mut sum_errors = [0.0_f64; 2];
-                let mut sum_dropped = [0.0_f64; 2];
+                let mut sum_rests = [0.0_f64; 2];
                 for index in position.terms.clone() {
                     let Some(constant) = self.term_constant(index, point) else {
                         continue;
@@ -978,46 +1201,18 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                             .iter()
                             .map(|c| ar.integer(c, -exponent))
                             .collect::<Vec<_>>();
-                        let size = self.size(&series);
-                        Tracked {
-                            error: ar.operation(size),
-                            series,
-                            size,
-                        }
+                        let error = ar.operation(norm(ar, &series));
+                        Polynomial::new(ar, series, error)
                     };
+                    beyond |= numerator.double.len() > order;
                     let phase = point.monomials[term.monomial].phase + u8::from(term.imaginary);
-                    // What the truncation of the numerator drops, through the
-                    // factors that multiply it.
-                    let beyond = numerator
-                        .series
-                        .iter()
-                        .skip(order)
-                        .map(|value| ar.magnitude(value))
-                        .sum::<f64>();
-                    let factor_norm = if beyond > 0.0 {
-                        self.kernel.term_powers[index]
-                            .iter()
-                            .filter_map(|&(factor, power)| Some((factors[factor].as_ref()?, power)))
-                            .map(|(factor, power)| {
-                                let norm = if power > 0 {
-                                    factor.inverse
-                                } else {
-                                    factor.normalized.size
-                                };
-                                norm.powi(power.abs())
-                            })
-                            .product::<f64>()
-                    } else {
-                        1.0
-                    };
                     // `weight` is the modulus of the whole constant, of which
                     // `factor` is the real or imaginary part.
                     let mut contribution = |part: usize,
                                             negative: bool,
                                             series: &Tracked<A::Number>,
                                             factor: &A::Number,
-                                            weight: f64,
-                                            monomial: f64|
+                                            weight: f64|
                      -> Result<()> {
                         // The constant's own roundings: conversions, powers
                         // and products of the factors and roots.
@@ -1030,10 +1225,9 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                         }
                         sum_errors[part] += mul_up(weight, series.error)
                             + ar.operation(self.kernel.operations[index] * size);
-                        if beyond > 0.0 {
-                            sum_dropped[part] +=
-                                mul_up(weight, mul_up(beyond, factor_norm) * monomial);
-                        }
+                        let rest = mul_up(weight, series.rest);
+                        bounded &= rest.is_finite() || !weight.is_finite();
+                        sum_rests[part] += rest;
                         let sum = sums[part].get_or_insert_with(|| vec![ar.zero(); order]);
                         for (total, value) in sum.iter_mut().zip(&series.series) {
                             let value = ar.mul(factor, value);
@@ -1051,50 +1245,34 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                                 continue;
                             };
                             if power > 0 {
-                                self.divided(&mut series, factor, power as u32);
+                                series.divide(ar, factor, power as u32);
                             } else {
                                 for _ in 0..power.unsigned_abs() {
-                                    series = self.product(&factor.normalized, &series);
+                                    series = factor.normalized.times(ar, &series);
                                 }
                             }
                         }
                         series
                     };
-                    let padded = |tracked: &Tracked<A::Number>| {
-                        let mut series = tracked.series.clone();
-                        let complete = series.len() <= order;
-                        series.resize(order, ar.zero());
-                        Tracked {
-                            size: if complete {
-                                tracked.size
-                            } else {
-                                self.size(&series)
-                            },
-                            series,
-                            error: tracked.error,
-                        }
-                    };
                     match &monomials[term.monomial] {
                         MonomialSeries::One => {
-                            let series = reduce(padded(&numerator));
+                            let series = reduce(numerator.truncated(ar, order));
                             contribution(
                                 usize::from(phase % 2),
                                 phase % 4 >= 2,
                                 &series,
                                 &constant,
                                 ar.magnitude(&constant),
-                                1.0,
                             )?;
                         }
                         MonomialSeries::Real(product) => {
-                            let series = reduce(self.product(&numerator, &products[*product]));
+                            let series = reduce(numerator.times(ar, &products[*product]));
                             contribution(
                                 usize::from(phase % 2),
                                 phase % 4 >= 2,
                                 &series,
                                 &constant,
                                 ar.magnitude(&constant),
-                                products[*product].size,
                             )?;
                         }
                         MonomialSeries::Complex {
@@ -1102,6 +1280,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                             imaginary,
                             size,
                             error,
+                            rest,
                         } => {
                             let (x, y) = point.monomials[term.monomial]
                                 .complex
@@ -1111,9 +1290,10 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                                 series: series.to_vec(),
                                 size: *size,
                                 error: *error,
+                                rest: *rest,
                             };
-                            let re = reduce(self.product(&numerator, &part(real)));
-                            let im = reduce(self.product(&numerator, &part(imaginary)));
+                            let re = reduce(numerator.times(ar, &part(real)));
+                            let im = reduce(numerator.times(ar, &part(imaginary)));
                             let (cx, cy) = (ar.mul(&constant, x), ar.mul(&constant, y));
                             let weight = ar.magnitude(&cx).hypot(ar.magnitude(&cy));
                             // i^phase (cx + i cy) (re + i im)
@@ -1134,15 +1314,14 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                                     series,
                                     factor,
                                     weight,
-                                    *size,
                                 )?;
                             }
                         }
                     }
                 }
-                for (part, (sum, (error, beyond))) in sums
+                for (part, (sum, (error, rest))) in sums
                     .into_iter()
-                    .zip(sum_errors.into_iter().zip(sum_dropped))
+                    .zip(sum_errors.into_iter().zip(sum_rests))
                     .enumerate()
                 {
                     let Some(sum) = sum else {
@@ -1155,7 +1334,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                         position: position_index,
                     });
                     errors.push(error);
-                    dropped.push(beyond);
+                    rests.push(UP * rest);
                     matrix.extend(sum);
                 }
             }
@@ -1166,11 +1345,10 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             rows,
             matrix,
             errors,
-            dropped,
-            complex_roots: complex_roots
-                .into_iter()
-                .map(|root| root.map(|(x, y)| (x.series, y.series)))
-                .collect(),
+            rests,
+            beyond,
+            bounded,
+            complex_roots,
         })
     }
 
@@ -1190,14 +1368,19 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             .zip(&chart.complex_roots)
             .zip(states)
             .map(|((value, series), state)| match (value, series) {
-                (RootValue::Complex { real, imaginary }, Some((re, im))) => {
-                    let sum = |series: &[A::Number]| {
+                (RootValue::Complex { real, imaginary }, Some(root)) => {
+                    let sum = |series: &Tracked<A::Number>| {
                         series
+                            .series
                             .iter()
                             .rev()
                             .fold(ar.zero(), |sum, c| ar.add(&ar.mul(&sum, m), c))
                     };
-                    let (x, y) = complex_product(ar, (real, imaginary), (&sum(re), &sum(im)));
+                    let (x, y) = complex_product(
+                        ar,
+                        (real, imaginary),
+                        (&sum(&root.real), &sum(&root.imaginary)),
+                    );
                     RootState::Complex {
                         real: x,
                         imaginary: y,
@@ -1206,6 +1389,35 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                 _ => state.clone(),
             })
             .collect()
+    }
+
+    /// Whether the series of the complex roots tell their sheets at a point of the chart:
+    /// the deviation of every series there is small against the root. `power` is `|m|` to
+    /// the power that is the Taylor order.
+    pub(super) fn tell_sheets(
+        &self,
+        chart: &ChartSeries<A::Number>,
+        center: &Point<A::Number>,
+        point: &Point<A::Number>,
+        power: f64,
+    ) -> bool {
+        let modulus = |root: &RootValue<A::Number>| match root {
+            RootValue::Real { .. } => 0.0,
+            RootValue::Complex { real, imaginary } => {
+                f64::hypot(self.ar.magnitude(real), self.ar.magnitude(imaginary))
+            }
+        };
+        center
+            .roots
+            .iter()
+            .zip(&point.roots)
+            .zip(&chart.complex_roots)
+            .all(|((center, point), series)| {
+                series.as_ref().is_none_or(|series| {
+                    let deviation = mul_up(series.real.rest, power) + series.real.error;
+                    4.0 * mul_up(deviation, modulus(center)) <= modulus(point)
+                })
+            })
     }
 }
 
@@ -1248,47 +1460,357 @@ fn product_error_bound<A: RealArithmetic>(
 mod tests {
     use super::*;
 
+    const Q: Precision = Precision { bits: 600 };
+
+    /// Coefficients of `(1 - ratio m)^power` in binary64.
+    fn clustered(power: u32, ratio: f64) -> Vec<f64> {
+        let mut polynomial = vec![0.0; power as usize + 1];
+        polynomial[0] = 1.0;
+        for degree in 1..polynomial.len() {
+            for k in (1..=degree).rev() {
+                polynomial[k] -= ratio * polynomial[k - 1];
+            }
+        }
+        polynomial
+    }
+
     #[test]
     fn norms_of_inverses_cover_their_closed_forms() {
         // 1 / (1 - x / 4)^n and 1 / (1 - i x / 4)^n: (4/3)^n.
-        for n in [1_i32, 2, 5, 12] {
-            let mut power = vec![(1.0, 0.0)];
-            let mut turned = vec![(1.0, 0.0)];
-            for _ in 0..n {
-                let multiply = |p: &[(f64, f64)], z: (f64, f64)| {
-                    let mut next = p.to_vec();
-                    next.push((0.0, 0.0));
-                    for (k, x) in p.iter().enumerate() {
-                        next[k + 1].0 += x.0 * z.0 - x.1 * z.1;
-                        next[k + 1].1 += x.0 * z.1 + x.1 * z.0;
-                    }
-                    next
-                };
-                power = multiply(&power, (-0.25, 0.0));
-                turned = multiply(&turned, (0.0, -0.25));
-            }
-            let exact = (4.0_f64 / 3.0).powi(n);
-            let parts = |p: &[(f64, f64)]| {
-                (
-                    p.iter().map(|x| x.0).collect::<Vec<_>>(),
-                    p.iter().map(|x| x.1).collect::<Vec<_>>(),
-                )
+        for n in [0_u32, 1, 2, 5, 12] {
+            let real = clustered(n, 0.25);
+            let exact = (4.0_f64 / 3.0).powi(n as i32);
+            let turned = |phase: usize| {
+                real.iter()
+                    .enumerate()
+                    .map(|(k, x)| match (k + phase) % 4 {
+                        0 => *x,
+                        2 => -x,
+                        _ => 0.0,
+                    })
+                    .collect::<Vec<_>>()
             };
-            let (real, _) = parts(&power);
-            for norm in [inverse_norm(&real, &[]), {
-                let (real, imaginary) = parts(&turned);
-                inverse_norm(&real, &imaginary)
-            }] {
+            for norm in [
+                inverse_norm(&real, &[]),
+                inverse_norm(&turned(0), &turned(3)),
+            ] {
+                assert!(norm >= exact && norm < 1.02 * exact, "{n} {norm} {exact}");
+            }
+        }
+        // A pole inside the unit disk has no norm, and neither has a polynomial whose
+        // inverse binary64 does not resolve.
+        assert!(inverse_norm(&[1.0, -2.0], &[]).is_infinite());
+        assert!(inverse_norm(&[1.0, -1.0], &[]).is_infinite());
+        assert!(inverse_norm(&clustered(100, 0.25), &[]).is_infinite());
+        assert!(inverse_norm(&[1.0, f64::NAN], &[]).is_infinite());
+        assert!(inverse_norm(&[1.0, f64::INFINITY], &[]).is_infinite());
+        let far = inverse_norm(&clustered(100, 0.125), &[]);
+        let exact = (8.0_f64 / 7.0).powi(100);
+        assert!(far >= exact * (1.0 - 1e-5) && far < 1.1 * exact, "{far}");
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self, below: u64) -> i64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            ((self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 20) % below) as i64
+        }
+        /// A polynomial without zeros in the disk of radius four: powers of linear and
+        /// of quadratic polynomials.
+        fn factor(&mut self) -> Vec<Integer> {
+            let base = if self.next(2) == 0 {
+                let a = 1 + self.next(5);
+                let sign = 2 * self.next(2) - 1;
+                vec![4 * a + self.next(40 * a as u64), sign * a]
+            } else {
+                let (x, y) = loop {
+                    let (x, y) = (self.next(13) - 6, 1 + self.next(6));
+                    if x * x + y * y >= 16 {
+                        break (x, y);
+                    }
+                };
+                vec![x * x + y * y, -2 * x, 1]
+            };
+            let base = base.into_iter().map(Integer::from).collect::<Vec<_>>();
+            let mut result = vec![Integer::one()];
+            for _ in 0..1 + self.next(4) {
+                let mut next = vec![Integer::zero(); result.len() + base.len() - 1];
+                for (i, a) in result.iter().enumerate() {
+                    for (j, b) in base.iter().enumerate() {
+                        next[i + j] = &next[i + j] + &(a * b);
+                    }
+                }
+                result = next;
+            }
+            result
+        }
+        fn polynomial(&mut self, length: usize) -> Vec<Integer> {
+            let mut result = (0..length)
+                .map(|_| Integer::from(self.next(2001) - 1000))
+                .collect::<Vec<_>>();
+            result[0] = Integer::from(1 + self.next(1000));
+            result
+        }
+    }
+
+    /// `series` in an arithmetic, as a polynomial.
+    fn polynomial<A: RealArithmetic>(ar: A, coefficients: &[Integer]) -> Polynomial<A::Number> {
+        let series = coefficients
+            .iter()
+            .map(|c| ar.integer(c, -10))
+            .collect::<Vec<_>>();
+        let error = ar.operation(norm(ar, &series));
+        Polynomial::new(ar, series, error)
+    }
+
+    /// The norms of the first coefficients' errors and of the remaining coefficients of a
+    /// series, against one that is longer and more accurate.
+    fn deviations<A: RealArithmetic>(ar: A, series: &[A::Number], exact: &[Float]) -> (f64, f64) {
+        let error = series
+            .iter()
+            .zip(exact)
+            .map(|(value, exact)| {
+                let value = Float::with_val(Q.bits, ar.export(value, Q.bits).as_raw());
+                RealArithmetic::magnitude(Q, &RealArithmetic::sub(Q, &value, exact))
+            })
+            .sum();
+        (error, norm(Q, &exact[series.len()..]))
+    }
+
+    /// The bounds of a tracked series cover what it leaves of `exact`, and the one of the
+    /// truncation is at most `factor` times as large as that, unless the series is a
+    /// polynomial up to its rounding. Returns that ratio.
+    fn covers<A: RealArithmetic>(
+        ar: A,
+        tracked: &Tracked<A::Number>,
+        exact: &[Float],
+        factor: f64,
+        what: &str,
+    ) -> f64 {
+        let (error, rest) = deviations(ar, &tracked.series, exact);
+        assert!(
+            error <= tracked.error,
+            "{what}: {error:e} {:e}",
+            tracked.error
+        );
+        let floor = 1e-28 * tracked.size;
+        assert!(
+            rest <= tracked.rest + 1e-150 * tracked.size && tracked.rest <= factor * rest + floor,
+            "{what}: {rest:e} {:e}",
+            tracked.rest
+        );
+        if tracked.rest > floor {
+            tracked.rest / rest
+        } else {
+            1.0
+        }
+    }
+
+    fn products_and_quotients<A: RealArithmetic>(ar: A, name: &str) {
+        const LONG: usize = 300;
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut largest = [0.0_f64; 2];
+        for case in 0..40 {
+            let order = [8, 17, 43, 76][case % 4];
+            let numerator = {
+                let length = 1 + random.next(30) as usize;
+                random.polynomial(length)
+            };
+            // sqrt(F1 F2) F3 / (F4^n F5): the product and the order of the operations
+            // are those of the entries of a connection.
+            let exact = (0..5).map(|_| random.factor()).collect::<Vec<_>>();
+            let power = 1 + random.next(9) as u32;
+            let what = format!("{name}, case {case}, order {order}");
+            let factors = exact
+                .iter()
+                .map(|f| FactorSeries::new(ar, f))
+                .collect::<Vec<_>>();
+            let long = exact
+                .iter()
+                .map(|f| FactorSeries::new(Q, f))
+                .collect::<Vec<_>>();
+            let root = factors[0]
+                .square_root(ar, order)
+                .times(ar, &factors[1].square_root(ar, order));
+            let long_root = long[0]
+                .square_root(Q, LONG)
+                .times(Q, &long[1].square_root(Q, LONG));
+            let ratio = covers(ar, &root, &long_root.series, 1e3, &format!("{what}, root"));
+            largest[0] = largest[0].max(ratio);
+            for with_root in [false, true] {
+                let mut series = polynomial(ar, &numerator);
+                let mut long_series = polynomial(Q, &numerator);
+                let (mut entry, mut long_entry) = if with_root {
+                    (series.times(ar, &root), long_series.times(Q, &long_root))
+                } else {
+                    (series.truncated(ar, order), long_series.truncated(Q, LONG))
+                };
+                for (k, power) in [(3, power), (4, 1)] {
+                    entry.divide(ar, &factors[k], power);
+                    long_entry.divide(Q, &long[k], power);
+                }
+                entry = factors[2].normalized.times(ar, &entry);
+                long_entry = long[2].normalized.times(Q, &long_entry);
+                let ratio = covers(
+                    ar,
+                    &entry,
+                    &long_entry.series,
+                    1e6,
+                    &format!("{what}, {with_root}"),
+                );
+                largest[1] = largest[1].max(ratio);
+                // Nothing is left out of a polynomial.
+                series = polynomial(ar, &numerator);
+                long_series = polynomial(Q, &numerator);
+                let product = long[2].normalized.times(Q, &long_series.truncated(Q, LONG));
+                assert_eq!(product.rest, 0.0);
+                let product = factors[2].normalized.times(ar, &series.truncated(ar, 80));
+                assert_eq!(product.rest, 0.0);
+            }
+        }
+        println!("{name}: largest ratios of the bounds to the remainders {largest:?}");
+    }
+
+    #[test]
+    fn remainders_cover_what_series_leave_out() {
+        products_and_quotients(DoubleDouble, "double-double");
+        products_and_quotients(LimbArithmetic::<4>, "fixed size");
+        products_and_quotients(Precision { bits: 300 }, "multiprecision");
+    }
+
+    /// The terms of `1 / (1 - m / 4)^p` grow up to the order `p / 3`: nothing in its first
+    /// coefficients tells how large the others are.
+    #[test]
+    fn remainders_of_poles_of_high_order_are_exact() {
+        let four = [Integer::from(4), Integer::from(-1)];
+        for (power, order) in [(1, 8), (20, 43), (160, 17), (300, 43), (500, 43), (800, 76)] {
+            let mut entry =
+                polynomial(DoubleDouble, &[Integer::from(1024)]).truncated(DoubleDouble, order);
+            entry.divide(DoubleDouble, &FactorSeries::new(DoubleDouble, &four), power);
+            let mut long = polynomial(Q, &[Integer::from(1024)]).truncated(Q, 2000);
+            long.divide(Q, &FactorSeries::new(Q, &four), power);
+            covers(
+                DoubleDouble,
+                &entry,
+                &long.series,
+                1.0 + 1e-8,
+                &format!("{power}, {order}"),
+            );
+        }
+    }
+
+    #[test]
+    fn remainders_of_square_roots_are_sharp() {
+        for (coefficients, order, factor) in [
+            (vec![4, -1], 8, 1.4),
+            (vec![4, -1], 43, 1.4),
+            (vec![25, -8, 1], 17, 4.0),
+            // A radicand with terms beyond the order.
+            (vec![1 << 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 8, 1.1),
+            (vec![1 << 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 12, 1.1),
+        ] {
+            let exact = coefficients
+                .iter()
+                .map(|&c| Integer::from(c))
+                .collect::<Vec<_>>();
+            let root = FactorSeries::new(DoubleDouble, &exact).square_root(DoubleDouble, order);
+            let long = FactorSeries::new(Q, &exact).square_root(Q, 400);
+            let what = format!("{coefficients:?}, {order}");
+            covers(DoubleDouble, &root, &long.series, factor, &what);
+        }
+        // sqrt(1 + i m / 4), against the binomial series.
+        let quarter = Rational::from((1, 4));
+        let mut binomial = Rational::one();
+        let mut exact = vec![(Rational::one(), Rational::zero())];
+        for k in 1..400_i64 {
+            let next = &(&Rational::from((3 - 2 * k, 2 * k)) * &quarter) * &binomial;
+            binomial = next;
+            exact.push(match k % 4 {
+                0 => (binomial.clone(), Rational::zero()),
+                1 => (Rational::zero(), binomial.clone()),
+                2 => (-binomial.clone(), Rational::zero()),
+                _ => (Rational::zero(), -binomial.clone()),
+            });
+        }
+        for order in [8, 43] {
+            let a = polynomial(DoubleDouble, &[Integer::from(1024)]).truncated(DoubleDouble, order);
+            let b = polynomial(DoubleDouble, &[Integer::zero(), Integer::from(256)])
+                .truncated(DoubleDouble, order);
+            let root = RootSeries::new(DoubleDouble, &a, &b);
+            let of = |part: fn(&(Rational, Rational)) -> &Rational| {
+                exact
+                    .iter()
+                    .map(|c| part(c).to_multi_prec_float(Q.bits))
+                    .collect::<Vec<Float>>()
+            };
+            for (part, exact) in [(&root.real, of(|c| &c.0)), (&root.imaginary, of(|c| &c.1))] {
+                let (error, rest) = deviations(DoubleDouble, &part.series, &exact);
+                assert!(error <= part.error, "{order}: {error:e} {:e}", part.error);
+                // The bound is one of both parts together.
                 assert!(
-                    norm >= exact * (1.0 - 1e-12) && norm < 1.03 * exact,
-                    "{n} {norm} {exact}"
+                    rest <= part.rest && part.rest <= 6.0 * rest,
+                    "{order}: {rest:e} {:e}",
+                    part.rest
                 );
             }
         }
-        // A pole inside the unit disk has no norm.
-        assert!(inverse_norm(&[1.0, -2.0], &[]).is_infinite());
-        assert!(inverse_norm(&[1.0, f64::NAN], &[]).is_nan());
-        assert_eq!(inverse_norm(&[1.0], &[]), 1.01);
+    }
+
+    #[test]
+    fn products_beyond_the_order_match_their_sums() {
+        let mut random = Random(0x1357_9BDF_2468_ACE1);
+        for _ in 0..50 {
+            let (n, m) = (1 + random.next(12) as usize, 1 + random.next(20) as usize);
+            let mut numbers = |length: usize| {
+                (0..length)
+                    .map(|_| (random.next(2001) - 1000) as f64 / 8.0)
+                    .collect::<Vec<_>>()
+            };
+            // Degree by degree: the products `p q`, and `(q + i r)^2`.
+            let (p, q, r) = (numbers(m), numbers(n), numbers(n));
+            let mut product = vec![0.0_f64; n + m];
+            let mut square = vec![(0.0_f64, 0.0_f64); 2 * n];
+            let mut moduli = 0.0;
+            for (j, b) in q.iter().enumerate() {
+                for (i, a) in p.iter().enumerate() {
+                    product[i + j] += a * b;
+                    moduli += (a * b).abs();
+                }
+                for i in 0..n {
+                    square[i + j].0 += q[i] * b - r[i] * r[j];
+                    square[i + j].1 += q[i] * r[j] + r[i] * b;
+                    moduli += 4.0 * (q[i] * b).abs() + 4.0 * (r[i] * r[j]).abs();
+                }
+            }
+            let product = product[n..].iter().map(|x| x.abs()).sum::<f64>();
+            let square = square[n..].iter().map(|x| x.0.hypot(x.1)).sum::<f64>();
+            for (exact, bound) in [
+                (product, products_beyond(&p, &q)),
+                (square, square_beyond(&q, &r)),
+            ] {
+                assert!(exact <= bound, "{exact} {bound}");
+                assert!(bound <= exact + 1e-11 * moduli, "{exact} {bound}");
+            }
+        }
+        // Products below the binary64 range are not lost, and zeros are exact.
+        assert!(products_beyond(&[1.0, 1e-200], &[1e-200]) >= f64::MIN_POSITIVE);
+        assert!(square_beyond(&[1.0, 1e-200], &[0.0; 2]) >= f64::MIN_POSITIVE);
+        assert_eq!(products_beyond(&[1.0, 0.0], &[1e-200]), 0.0);
+        assert_eq!(products_beyond(&[1.0], &[1e-200]), 0.0);
+        assert_eq!(square_beyond(&[1.0, 0.0], &[0.0; 2]), 0.0);
+        assert_eq!(square_beyond(&[1.0], &[0.0]), 0.0);
+        // The deviation of a square root satisfies its quadratic equation.
+        for (inverse, g) in [(1.0, 1e-3), (3.0, 0.1), (1.5, 1e-30)] {
+            let x = square_root_deviation(inverse, g);
+            let image = inverse * (g + x * x) / 2.0;
+            assert!(x >= image && x <= image * (1.0 + 1e-11), "{x} {image}");
+        }
+        assert!(square_root_deviation(3.0, 0.2).is_infinite());
+        assert!(square_root_deviation(f64::INFINITY, 0.0).is_infinite());
+        assert!(square_root_deviation(1.0, f64::NAN).is_infinite());
     }
 
     #[test]

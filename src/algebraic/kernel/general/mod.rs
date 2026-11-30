@@ -21,8 +21,8 @@
 //!
 //! The error estimate is that of one pass. The truncation of a chart is bounded
 //! on the whole step by the products of the connection and the solution that the
-//! recurrence leaves out, and by the differential defect at the end of the step
-//! with the connection recomputed there from its exact numerators; the rounding
+//! recurrence leaves out, and by the remainders of the entries' series, which follow
+//! from those of every product, quotient and square root (see [`series`]); the rounding
 //! of the entries, of the recurrence and of the evaluation is added. Local and
 //! inherited errors are propagated by the smaller of two bounds for every
 //! coefficient: a componentwise one in the order of the dependencies, with block

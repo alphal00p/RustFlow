@@ -125,9 +125,9 @@ pub(super) struct PositionBound {
 pub(super) struct CouplingBound {
     /// Sum of the moduli of its terms at the end of the step.
     pub(super) sum: f64,
-    /// Estimate of the sum of the moduli of the neglected terms there.
+    /// Bound of what its series leaves out, anywhere in the step.
     pub(super) neglected: f64,
-    /// Bound of the rounding of the others anywhere in the step.
+    /// Bound of the rounding of its series, anywhere in the step.
     pub(super) rounding: f64,
     /// Both together: the difference between the entry and its series.
     pub(super) uncertain: f64,
@@ -318,35 +318,6 @@ fn add_matrix_product<T: Number>(size: usize, sum: &mut Matrix<T>, a: &Matrix<T>
             }
         }
     }
-}
-
-/// Estimate of the neglected terms of a series from the moduli of its terms:
-/// the geometric tail of the canonical kernel for the ratio of the step to the
-/// distance of the nearest singular point, or for the observed decay of the last
-/// six terms where that is slower, as near a pole of high order, next to an
-/// irregular singular point, or for a solution without singular points.
-/// At least the smallest geometric series of that ratio above all terms: the
-/// coefficients of a lacunary series vanish for a while and return.
-pub(super) fn observed_tail(terms: &[f64], ratio: f64) -> f64 {
-    let next = terms
-        .iter()
-        .fold(0.0, |reach, &term| nan_max(reach, term) * ratio);
-    nan_max(2.0 * next / (1.0 - ratio), last_tail(terms, ratio))
-}
-
-/// The geometric tail of a series from its last six terms.
-fn last_tail(terms: &[f64], ratio: f64) -> f64 {
-    let n = terms.len();
-    let mut decay = ratio;
-    if n >= 7 {
-        let largest = |range: Range<usize>| terms[range].iter().copied().fold(0.0, nan_max);
-        let last = largest(n - 3..n);
-        let before = largest(n - 6..n - 3);
-        if last > 0.0 && before > 0.0 {
-            decay = nan_max(decay, (last / before).cbrt().min(0.9));
-        }
-    }
-    geometric_tail(terms, decay)
 }
 
 /// Powers of two that make the sums of the rows and of the columns of a

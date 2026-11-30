@@ -161,16 +161,9 @@ fn shorter_step(extent: f64) -> Option<u32> {
     })
 }
 
-/// Sum of the first terms of a series and of the estimate of the others.
-struct SeriesBound {
-    sum: f64,
-    tail: f64,
-    /// What the sum may have lost below the binary64 range; part of both.
-    slack: f64,
-}
-
-/// `sum_l moduli[l] powers[l]` and the geometric tail of those terms.
-fn series_bound(terms: &mut Vec<f64>, moduli: &[f64], powers: &[f64], ratio: f64) -> SeriesBound {
+/// `sum_l moduli[l] powers[l]` with what it may have lost below the binary64 range, and
+/// that slack. `terms` receives the terms.
+fn sum_of_moduli(terms: &mut Vec<f64>, moduli: &[f64], powers: &[f64]) -> (f64, f64) {
     terms.clear();
     terms.extend(
         moduli
@@ -179,11 +172,7 @@ fn series_bound(terms: &mut Vec<f64>, moduli: &[f64], powers: &[f64], ratio: f64
             .map(|(modulus, power)| modulus * power),
     );
     let slack = underflow_slack(terms.len(), moduli.iter().any(|&modulus| modulus > 0.0));
-    SeriesBound {
-        sum: terms.iter().sum::<f64>() + slack,
-        tail: observed_tail(terms, ratio) + slack,
-        slack,
-    }
+    (terms.iter().sum::<f64>() + slack, slack)
 }
 
 impl<A: RealArithmetic> Run<'_, A> {
@@ -195,7 +184,6 @@ impl<A: RealArithmetic> Run<'_, A> {
         order: usize,
         span: f64,
         powers: &[f64],
-        ratio: f64,
     ) -> (Vec<PositionBound>, Vec<CouplingBound>) {
         let ar = self.numbers.ar;
         let connection = self.numbers.segment.connection;
@@ -207,12 +195,12 @@ impl<A: RealArithmetic> Run<'_, A> {
             let series = &chart.matrix[index * order..(index + 1) * order];
             moduli.clear();
             moduli.extend(series.iter().map(|value| ar.magnitude(value)));
-            let supremum = series_bound(&mut terms, &moduli, powers, ratio);
-            let dropped = mul_up(chart.dropped[index], powers[order]);
-            let uncertain = supremum.tail + chart.errors[index] + dropped;
+            let (sum, slack) = sum_of_moduli(&mut terms, &moduli, powers);
+            let neglected = mul_up(chart.rests[index], powers[order]);
+            let uncertain = neglected + chart.errors[index];
             coupling_bounds.push(CouplingBound {
-                sum: supremum.sum,
-                neglected: supremum.tail + dropped,
+                sum,
+                neglected,
                 rounding: chart.errors[index],
                 uncertain,
             });
@@ -221,9 +209,9 @@ impl<A: RealArithmetic> Run<'_, A> {
                 .enumerate()
                 .map(|(l, term)| term / (l + 1) as f64)
                 .sum::<f64>()
-                + supremum.slack;
+                + slack;
             let bound = &mut bounds[coupling.position];
-            bound.supremum += mul_up(supremum.sum + uncertain, span);
+            bound.supremum += mul_up(sum + uncertain, span);
             bound.integral += mul_up(integral + uncertain, span);
             let position = &connection.positions[coupling.position];
             if coupling.imaginary || position.order != 0 || position.row != position.column {
@@ -232,7 +220,7 @@ impl<A: RealArithmetic> Run<'_, A> {
             // The real part of a diagonal entry, with its sign: its value at
             // the center and the moduli of all changes.
             let center = ar.to_f64(&series[0]);
-            let change = supremum.sum - moduli[0] + uncertain;
+            let change = sum - moduli[0] + uncertain;
             let change = change + 4.0 * f64::EPSILON * moduli[0];
             let signed = series
                 .iter()
@@ -240,7 +228,7 @@ impl<A: RealArithmetic> Run<'_, A> {
                 .enumerate()
                 .map(|(l, (value, power))| ar.to_f64(value) * power / (l + 1) as f64)
                 .sum::<f64>();
-            let rounding = 64.0 * f64::EPSILON * supremum.sum + supremum.slack;
+            let rounding = 64.0 * f64::EPSILON * sum + slack;
             bound.signed_supremum = (center + change) * span;
             bound.signed_integral = (signed + uncertain + rounding) * span;
         }
@@ -252,7 +240,8 @@ impl<A: RealArithmetic> Run<'_, A> {
     /// of the connection, by component: the sums of the products
     /// `A_l y_k`, `l + k >= order`, that the recurrence leaves out. The sums over
     /// the couplings keep their signs; binary64 suffices for them, in units that
-    /// every series chooses where its coefficients leave the domain.
+    /// every series chooses where its coefficients leave the domain. The bound of
+    /// what it rounds is added to the first of every component.
     fn left_out(
         &self,
         chart: &ChartSeries<A::Number>,
@@ -268,7 +257,9 @@ impl<A: RealArithmetic> Run<'_, A> {
             .zip(chart.matrix.chunks_exact(order))
             .map(|(target, series)| binary64_series(ar, series.iter(), target))
             .collect::<Vec<_>>();
-        // In reverse, so that the products read both factors forward.
+        let moduli = matrix.iter().map(|value| value.abs()).collect::<Vec<_>>();
+        // In reverse, so that the products read both factors forward; and the sums of
+        // the moduli from the end.
         let reversed = |series: &[Vec<A::Number>]| {
             let mut result = vec![0.0; size * (order + 1)];
             let exponents = result
@@ -283,14 +274,24 @@ impl<A: RealArithmetic> Run<'_, A> {
                     }
                 })
                 .collect::<Vec<_>>();
-            (result, exponents)
+            let mut ends = result.clone();
+            for series in ends.chunks_exact_mut(order + 1) {
+                let mut sum = 0.0;
+                for value in series {
+                    sum += value.abs();
+                    *value = sum;
+                }
+            }
+            (result, exponents, ends)
         };
         let (real, imaginary) = (reversed(&solution.real), reversed(&solution.imaginary));
         let mut result = vec![0.0; size * order];
         let mut sums = [vec![0.0; order], vec![0.0; order]];
         for (row, couplings) in chart.rows.iter().enumerate() {
-            // What the products of every sum lose below the binary64 range.
+            // What the products of every sum lose below the binary64 range, and what
+            // they and their sums round.
             let lost = underflow_slack(2 * couplings.len() * order, true);
+            let unit_roundoff = (order + couplings.len() + 16) as f64 * f64::EPSILON;
             for e in 0..self.count {
                 let target = e * n + row;
                 if !self.active[target] {
@@ -299,6 +300,7 @@ impl<A: RealArithmetic> Run<'_, A> {
                 for sum in &mut sums {
                     sum.fill(0.0);
                 }
+                let mut products = 0.0;
                 let mut any = false;
                 for index in couplings.clone() {
                     let coupling = &chart.couplings[index];
@@ -312,13 +314,16 @@ impl<A: RealArithmetic> Run<'_, A> {
                     any = true;
                     let a = &matrix[index * order..(index + 1) * order];
                     let range = source * (order + 1)..(source + 1) * (order + 1);
-                    let (x, y) = (&real.0[range.clone()], &imaginary.0[range]);
+                    let (x, y) = (&real.0[range.clone()], &imaginary.0[range.clone()]);
                     let unit = |of: i64| match of + exponents[index] {
                         0 => 1.0,
                         exponent => ldexp(1.0, exponent),
                     };
                     let (real_unit, imaginary_unit) =
                         (unit(real.1[source]), unit(imaginary.1[source]));
+                    let modulus = &moduli[index * order..(index + 1) * order];
+                    products += dot(modulus, &real.2[range.clone()]) * real_unit
+                        + dot(modulus, &imaginary.2[range]) * imaginary_unit;
                     for q in 0..order {
                         let a = &a[q..];
                         let u = dot(a, x) * real_unit;
@@ -342,6 +347,7 @@ impl<A: RealArithmetic> Run<'_, A> {
                 {
                     *value = f64::hypot(*x, *y) + lost;
                 }
+                result[target * order] += unit_roundoff * products;
             }
         }
         result
@@ -529,6 +535,14 @@ impl<A: RealArithmetic> Run<'_, A> {
             context,
         )?;
         drop(kernel_stage);
+        // More terms of the numerators, where there are some, or a shorter unit.
+        let more_terms = (chart.beyond && order < highest).then(|| (2 * order).min(highest));
+        if !chart.bounded {
+            return Ok(Outcome::Again {
+                halvings: u32::from(more_terms.is_none()),
+                order: more_terms.unwrap_or(order),
+            });
+        }
 
         let recurrence_stage = stage(Stage::Recurrence);
         let layout = Layout {
@@ -597,7 +611,7 @@ impl<A: RealArithmetic> Run<'_, A> {
             let h = rounded(ar, &span_exact);
             let powers = span_powers(span, order + 1);
             // Values and derivatives of the Taylor polynomials at the end of
-            // the step, their tails and their sums of moduli.
+            // the step, and their sums of moduli.
             let mut end = Vec::with_capacity(size);
             let mut end_derivative = Vec::with_capacity(size);
             for ((real, imaginary), &active) in solution
@@ -616,14 +630,11 @@ impl<A: RealArithmetic> Run<'_, A> {
                 end.push((x, y));
                 end_derivative.push((dx, dy));
             }
-            let mut tails = Vec::with_capacity(size);
-            let mut sums = Vec::with_capacity(size);
             let mut terms = Vec::with_capacity(order + 1);
-            for moduli in &moduli {
-                let bound = series_bound(&mut terms, moduli, &powers, ratio);
-                tails.push(bound.tail);
-                sums.push(bound.sum);
-            }
+            let sums = moduli
+                .iter()
+                .map(|moduli| sum_of_moduli(&mut terms, moduli, &powers).0)
+                .collect::<Vec<_>>();
             let end_parameter = center + &step_exact;
             let end_dyadic = Dyadic::new(&end_parameter)?;
             let predicted = numbers.predicted(&chart, &point, states, &h);
@@ -633,6 +644,9 @@ impl<A: RealArithmetic> Run<'_, A> {
                 Err(Error::Accuracy(_)) => continue,
                 Err(error) => return Err(error),
             };
+            if !numbers.tell_sheets(&chart, &point, &end_point, powers[order]) {
+                continue;
+            }
             let end_matrix =
                 numbers.matrix_at(&end_dyadic, &scaled_unit, self.count, &end_point)?;
             let end_roots = end_point.states(states);
@@ -669,7 +683,22 @@ impl<A: RealArithmetic> Run<'_, A> {
                     end_defect[target] = ar.magnitude(&x).hypot(ar.magnitude(&y));
                 }
             }
-            let (bounds, coupling_bounds) = self.step_bounds(&chart, order, span, &powers, ratio);
+            let (bounds, coupling_bounds) = self.step_bounds(&chart, order, span, &powers);
+            // A series that may leave out more than it has does not represent its entry,
+            // neither for the solution nor for the bounds of its errors.
+            let hidden = |(coupling, bound): (&Coupling, &CouplingBound)| {
+                mul_up(bound.neglected, span) > 1.0
+                    && bound.neglected > bound.sum
+                    && (0..self.count.saturating_sub(coupling.order))
+                        .map(|e| e * n + coupling.column)
+                        .any(|source| self.active[source] || start_bounds[source] > 0.0)
+            };
+            if chart.couplings.iter().zip(&coupling_bounds).any(hidden) {
+                if let Some(order) = more_terms {
+                    return Ok(Outcome::Again { halvings, order });
+                }
+                continue;
+            }
             let too_long =
                 || shorter_step(extent(&kernel.blocks, connection, &kernel.rows, &bounds));
             let growth = StepGrowth::new(
@@ -767,6 +796,8 @@ impl<A: RealArithmetic> Run<'_, A> {
             let mut missing = Vec::new();
             // A number that is not finite.
             let mut beyond = None;
+            // Whether it is what the connection's series leave out.
+            let mut out_of_range = false;
             for i in 0..size {
                 if !self.active[i] {
                     local.push(0.0);
@@ -784,10 +815,10 @@ impl<A: RealArithmetic> Run<'_, A> {
                 }
                 let scale = magnitude.max(1.0);
                 // The defect consists of the products that the recurrence
-                // leaves out, bounded over the whole step, and of what the
-                // connection's series leave out. That is estimated from their
-                // terms, and measured at the end of the step: there it is at
-                // most what the defect and those products add up to.
+                // leaves out and of what the connection's series leave out,
+                // both bounded over the whole step. The defect measured at
+                // the end of the step with the recomputed connection and those
+                // products must not exceed the latter bound.
                 let products_left_out = left_out[i * order..(i + 1) * order]
                     .iter()
                     .zip(&powers)
@@ -796,11 +827,12 @@ impl<A: RealArithmetic> Run<'_, A> {
                     * powers[order];
                 let defect =
                     products_left_out + nan_max(neglected[i], products_left_out + end_defect[i]);
-                let local_truncation = nan_max(mul_up(span, defect), tails[i]);
+                let local_truncation = mul_up(span, defect);
                 let noise = 4.0 * ar.rounding(mul_up(span, products[i]));
                 let evaluation = 4.0 * ar.rounding(sums[i]);
                 let local_rounding = noise + mul_up(span, entry_rounding[i]) + evaluation;
                 if !local_truncation.is_finite() || !local_rounding.is_finite() {
+                    out_of_range = !neglected[i].is_finite() && products[i].is_finite();
                     beyond = Some(nonfinite_account());
                     break;
                 }
@@ -822,6 +854,9 @@ impl<A: RealArithmetic> Run<'_, A> {
                 truncation = truncation.max(div_up(local_truncation, scale));
                 rounding = rounding.max(div_up(local_rounding, scale));
                 local.push(local_truncation + local_rounding);
+            }
+            if out_of_range {
+                continue;
             }
             if let Some(error) = beyond {
                 let Some(halvings) = too_long() else {
@@ -886,7 +921,7 @@ impl<A: RealArithmetic> Run<'_, A> {
                         .into(),
                 });
             }
-            if precision_limited || !(excess > 1.0) || order < 7 {
+            if precision_limited || !(excess > 1.0 && excess.is_finite()) || order < 7 {
                 // Terms that cancel within the step, or rounding and truncation
                 // together: half of it.
                 continue;
@@ -934,9 +969,8 @@ impl<A: RealArithmetic> Run<'_, A> {
                 more = shorter.max(1);
                 continue;
             }
-            if chart.dropped.iter().any(|&dropped| dropped > 0.0) {
-                // Terms of the numerators are missing altogether.
-                next = next.max((2 * order).min(highest));
+            if let Some(order) = more_terms {
+                next = next.max(order);
             }
             return Ok(Outcome::Again {
                 halvings: halvings + shorter,
