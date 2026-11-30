@@ -258,6 +258,15 @@ overflows binary64 however close the destination lies to a singular surface.
 A non-finite value or error account is a hard `Error::Numerical`; it is never
 mistaken for insufficient precision.
 
+A chart whose first proposed step misses its budget while a letter part that
+is a polynomial along the segment has a higher degree than the order is
+expanded once more, to that degree (at most `series_order`). The remainder of
+that part's tail (see [tails of the letters](#tails-of-the-letters)) then
+holds only products of its coefficients with those of its logarithmic
+derivative, which a nearly constant letter of high degree keeps small where
+halving the step would not. Letters of the Higgs+jet systems have degree three
+or less on a segment, below the smallest order, eight.
+
 ## Error estimate
 
 For the Taylor polynomial `P` of one chart, `D = P' - A P` is its differential
@@ -265,12 +274,26 @@ defect. The error `e = P - Y` of that chart solves `e' = A e + D` with
 `e(center) = 0`, so it is determined by `D` and the growth of the connection.
 For each step the kernel forms, per coefficient:
 
-1. **Defect.** `step * max(|D(end)|, |D(middle)|)`, where `A` at the end and the
+1. **Truncation over the whole step.** Every term of `D` has a degree of at
+   least the series order `K` in the chart variable: `D` consists of the
+   products `a_l y_k`, `l < K <= l + k`, of connection and solution
+   coefficients that the recurrence leaves out, and of the tails of the
+   connection entries beyond `K` times `P`. Both are bounded on the whole step
+   by moduli, and the integral of `|D|` over the step by `step / (K + 1)` times
+   that bound (with `step` in the chart variable): the left-out products of a
+   row by `sum_l |a_l| step^l sum_{k >= K - l} |y_k| step^k` over its entries,
+   and the tail of an entry by the moduli of its letters' constants times the
+   bounds of the letters' tails ([below](#tails-of-the-letters)), times
+   `sum_k |y_k| step^k`. The leading epsilon order is constant along the path
+   and leaves no products out.
+2. **Defect.** `step * max(|D(end)|, |D(middle)|)`, where `A` at the end and the
    middle of the step is recomputed from the exact letters at those exact
    points, independently of the chart's series. For a polynomial whose stored
    coefficients satisfy the recurrence this overestimates the integrated defect
-   by about the Taylor order.
-2. **Tail.** A geometric estimate of the neglected terms: the largest of the
+   by about the Taylor order. It is kept as a further check of 1: it sees the
+   letters exactly, but only at two points, where a connection can vanish to
+   high order (see [tests](#tests)).
+3. **Tail.** A geometric estimate of the neglected terms: the largest of the
    last six terms `|c_k| step^k`, carried to the truncation order `K` with the
    ratio `step / R` (one factor at a time where a power of the ratio would leave
    the binary64 range), continued as a geometric series in `step / R` and
@@ -281,8 +304,9 @@ For each step the kernel forms, per coefficient:
    branch points, as they are for a canonical d-log system, and that order `K`
    is high enough for that asymptotic behaviour; the factor two covers the
    slowly varying factors, not arbitrary growth. Taking six terms keeps the
-   estimate for even or odd series, whose every other term vanishes.
-3. **Rounding.** The rounding unit times the magnitude of the terms of the
+   estimate for even or odd series, whose every other term vanishes. It is
+   kept as a further check of 1.
+4. **Rounding.** The rounding unit times the magnitude of the terms of the
    defect evaluation and of the polynomial evaluation, plus the letters'
    rounding at the chart center propagated through the connection (see
    [binary64 accounts](#binary64-accounts) for how these products are formed).
@@ -301,9 +325,80 @@ For each step the kernel forms, per coefficient:
    where `x` and `y` round to the same number, errs by up to `P` units of its
    terms in its value and `P - 1` more in its derivative coefficients.
 
-The larger of 1 and 2 plus 3 must not exceed the local budget times
+The largest of 1, 2 and 3, plus 4, must not exceed the local budget times
 `max(1, |value|)`. A step that fails is halved; if rounding alone exceeds the
-budget the arithmetic is escalated.
+budget the arithmetic is escalated. The entries' tails are also added, like
+their rounding, to the bounds of `|A_ij|` from which errors are propagated
+(below), so that an error of a lower epsilon order is carried by the part of
+an entry that its series lacks.
+
+### Tails of the letters
+
+A letter enters the connection through the logarithmic derivatives `S = L'/L`
+of its numerator and denominator, its parts. The tail of a part beyond the
+order `K` is bounded on the disk `|m| <= step` of the chart variable as
+follows; `ratio = step / R` as above.
+
+- **A part that is a polynomial along the segment**, root-free or with every
+  registered root constant there (as the roots of the Higgs+jet systems are on
+  segments of constant `b`). With `S_K` its computed logarithmic derivative,
+  `R = L' - L S_K` is a polynomial whose coefficients vanish below `K`, formed
+  in binary64 relative to `L(0)` from all coefficients of `L`, beyond `K`
+  too, and the last coefficients of `S_K`, with the rounding of those sums.
+  The tail is `R / L`. Every zero of `L` is a singular point, so
+  `|L(m) / L(0)| >= (1 - ratio)^d` for the degree `d`, and also
+  `|L(m) / L(0)| >= 1 - sum_k |L_k / L(0)| step^k`; the tail is at most
+  `sup |R|` over the larger of the two. The zeros also bound it directly:
+  `S - S_K = -sum_j (m / z_j)^K / (z_j - m)` gives at most
+  `d ratio^(K+1) / (step (1 - ratio))`. The smaller bound is used: the first
+  is tight where the contributions of the zeros cancel, as for a nearly
+  constant letter of high degree, the second where they do not, as for a zero
+  of high multiplicity. Both are formed with a wide exponent (see
+  [binary64 accounts](#binary64-accounts)): a far singular point gives a tail
+  far below the binary64 range, which a large coefficient of the solution can
+  multiply.
+- **Any other part**, with a root that varies along the segment. It is
+  expanded to at least the number of coefficients of its polynomial factors
+  plus the degrees of the radicands of its roots, the largest over the system,
+  so that a combination whose value agrees with a constant to a higher order
+  than the chart's is seen. Its tail is the sum of its terms beyond `K` and an
+  estimate of the rest from all its terms: twice the smallest geometric series
+  of `ratio` above every term, which keeps a lacunary series whose terms vanish
+  for a while and return from looking finished, or the geometric continuation
+  of its last six terms with their observed decay where that is slower.
+
+**Guarantees.** For a chart whose letters are polynomials along the segment,
+1 bounds the integral of the truncation part of the defect, up to the binary64
+rounding of the bound itself, which a few units per term cover, and the
+relative accuracy `1e-6` of the distance of the nearest singular point, which a
+margin covers; the rounding of the computed series is 4. With the propagation
+below, which carries the lower epsilon orders' errors through `|A|` including
+the entries' tails, the reported errors bound the truncation error of the
+transport. A connection that is not constant along its segment never gets a
+zero truncation: a polynomial part that is not constant there has a positive
+tail bound, and so has any other part with a nonzero coefficient among the
+terms it is expanded to.
+
+**Limits.**
+
+- For letters with roots that vary along the segment, 1 is an estimate from
+  the letter's terms, not a bound.
+- Moduli do not see cancellations: between the letters of an entry (in the
+  lacunary reproducer, constants of about `10^24` that cancel to a sum of
+  order one), between the entries of a row, and between the left-out products
+  and the tails, which cancel where the solution itself varies slowly. The
+  defect at two points sees them, and is then far smaller. On 2,428
+  Higgs+jet transports between neighbouring grid records the truncation share
+  of the estimate grew by a median factor of 133, and the largest reported
+  error by a median factor of 1.00 (90th percentile 1.31, at most 2.06; one
+  verified digit less in 92 of them). On 800 transports from a bank of
+  boundaries, the Monte Carlo setting, the sum of the errors of the
+  transports from two different sources grew by a median factor of 1.00 for
+  the planar family (at most 1.6) and 1.43 for the nonplanar one at 16 + 4
+  digits (at most 5.7; unchanged at 16 + 8). No step and no value changed.
+  Recovering these cancellations needs signed sums of the defect's leading
+  coefficients, which this bound does not form. Constructions with large
+  cancelling constants need shorter steps than before.
 
 Local errors and the inherited boundary error are then propagated to the
 destination in two ways, and the smaller result is reported for each
@@ -567,6 +662,14 @@ the accuracy cap on to whatever is transported from them.
   transport that forms such a number, unless a component of a coefficient of
   the solution lies below the domain and the coefficient's error bound in it.
 - No trajectory checkpoints are returned; only the destination.
+- The rounding estimate of a letter's logarithmic derivative does not cover
+  the amplification of its rounding by zeros of high multiplicity, which the
+  recurrence of the derivative raises by about `k^(m-1) / (m-1)!` at order `k`
+  for multiplicity `m`: the letter `(x^2 - 2 a x + a^2 + b^2)^27`
+  (`a = 75/64`, `b = 25/32`) on `[0, 5/8]` in double-double arithmetic is
+  returned with true errors up to 4.7 times the reported ones, before and
+  after the whole-step bound. Canonical systems write one letter per distinct
+  factor.
 
 ## Tests
 
@@ -755,6 +858,36 @@ reported error:
   `10^200 x - 10^200 y + (r + s)/10^200`, constant along the segment and stored
   with terms beyond binary64, whose zero rounding estimate was a NaN account
   (before: `Error::Numerical`).
+- truncation over the whole step (wrong `Ok` found by an independent
+  verification, each failing on the kernel before it): `dY = eps 10^52 dlog(L) Y` with
+  `L = 1 + x^15 (x - 1/2)^2 (x - 20/19) / 2^210` on `[0, 1]`, whose added
+  polynomial vanishes to order 15 at the start and has a vanishing derivative
+  at the end and the middle of the one-chart step (before: `Y_1 = 0` with an
+  error of `1e-60` through `transport_from` and of exactly zero through
+  `CanonicalKernel::transport`, 25 and 46 verified digits, against
+  `Y_1 = -7.996e-14`), the same with the constant one and `Y_0 = 10^52`, and the
+  degree-84 letter `1 + x^81 (x - 1/2)^2 (x - 86/85) / 2^190` with `10^46`; and
+  lacunary letters `1 - (x/4)^P` on `[0, 63/64]` with the periods 20, 40, 80 and
+  8, 16, 24 and constants that make the connection's tail beyond the order 71
+  or 38 vanish at the end and the middle of the step (before: a reported
+  `7.4e-51` against a true `1.29e-50` at 30 + 10 digits); at 16 + 4 and
+  30 + 10 digits through both entry points. A randomized sweep (fixed seed,
+  30 cases, about 7 s; more with `RUSTFLOW_TRUNCATION_CASES`) builds letters
+  against the estimate: added polynomials that vanish to random orders at the
+  start and have vanishing derivatives at the tested points, in numerators and
+  denominators; lacunary letters with constants built for the order the kernel
+  takes; letters of degree 40 to 100 and powers of quadratics whose complex
+  zeros have multiplicities two to six; destinations `10^-1` to `10^-10` before
+  a letter's zero next to such letters; constants and boundary values scaled by `10^+-40` to
+  `10^+-250`; and root letters with such added parts. Two to four epsilon
+  orders, 16 + 4 to 50 + 10 digits, both entry points, each against its exact
+  value at 704 bits. With 1,200 cases (3,196 transports) every completed one
+  of 2,997 lies within its reported errors, the largest ratio of the true to
+  the reported error being 0.12; the kernel before the whole-step bound
+  returned 511 of 3,012 completed transports outside their reported errors,
+  the worst with a reported error of zero. `RUSTFLOW_TRUNCATION_CASE=<n>`
+  transports case `n` alone and `RUSTFLOW_TRUNCATION_VERBOSE` prints every
+  outcome.
 
 `tests/gg_hg.rs` transports supplied Higgs+jet boundaries with the kernel and
 compares with the original solver's end points and with an independent

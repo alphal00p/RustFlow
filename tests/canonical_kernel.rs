@@ -5484,3 +5484,888 @@ fn letter_estimates_that_vanish_with_wide_exponents_stay_zero() -> Result<()> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Truncation over the whole step
+// ---------------------------------------------------------------------------
+
+/// A polynomial in `x` with exact rational coefficients, constant term first.
+#[derive(Clone, Debug)]
+struct Exact(Vec<Rational>);
+
+impl Exact {
+    fn constant(value: Rational) -> Self {
+        Self(vec![value])
+    }
+
+    /// `x - root`.
+    fn root(root: &Rational) -> Self {
+        Self(vec![-root.clone(), Rational::one()])
+    }
+
+    /// `x^k`.
+    fn power(k: usize) -> Self {
+        let mut coefficients = vec![Rational::zero(); k + 1];
+        coefficients[k] = Rational::one();
+        Self(coefficients)
+    }
+
+    fn times(&self, other: &Self) -> Self {
+        let mut result = vec![Rational::zero(); self.0.len() + other.0.len() - 1];
+        for (i, a) in self.0.iter().enumerate() {
+            if a.is_zero() {
+                continue;
+            }
+            for (j, b) in other.0.iter().enumerate() {
+                result[i + j] = &result[i + j] + &(a * b);
+            }
+        }
+        Self(result)
+    }
+
+    fn plus(&self, other: &Self) -> Self {
+        let zero = Rational::zero();
+        Self(
+            (0..self.0.len().max(other.0.len()))
+                .map(|k| self.0.get(k).unwrap_or(&zero) + other.0.get(k).unwrap_or(&zero))
+                .collect(),
+        )
+    }
+
+    fn scaled(&self, factor: &Rational) -> Self {
+        Self(self.0.iter().map(|c| c * factor).collect())
+    }
+
+    fn value(&self, x: &Rational) -> Rational {
+        self.0
+            .iter()
+            .rev()
+            .fold(Rational::zero(), |sum, c| &(&sum * x) + c)
+    }
+
+    fn text(&self) -> String {
+        let terms = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_zero())
+            .map(|(k, c)| format!("({c})*x^{k}"))
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
+            "0".into()
+        } else {
+            terms.join(" + ")
+        }
+    }
+}
+
+/// `10^k` exactly.
+fn ten_to(k: i64) -> Rational {
+    let power = Rational::from(10).pow(k.unsigned_abs());
+    if k < 0 { power.inv() } else { power }
+}
+
+/// `2^-k` exactly.
+fn half_to(k: u64) -> Rational {
+    Rational::from(2).pow(k).inv()
+}
+
+/// One letter of a scalar test system: `polynomial`, or `1 / polynomial`
+/// when `inverted`, with its constant.
+#[derive(Clone, Debug)]
+struct ScalarLetter {
+    polynomial: Exact,
+    inverted: bool,
+    constant: Rational,
+}
+
+impl ScalarLetter {
+    fn new(polynomial: Exact, constant: Rational) -> Self {
+        Self {
+            polynomial,
+            inverted: false,
+            constant,
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.inverted {
+            format!("1/({})", self.polynomial.text())
+        } else {
+            self.polynomial.text()
+        }
+    }
+}
+
+/// `dY = eps sum_a constant_a dlog(letter_a) Y` in one component and the
+/// variable `x`.
+fn scalar_letters_flow(
+    letters: &[ScalarLetter],
+    roots: &[(&str, &str)],
+) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    let texts = letters
+        .iter()
+        .map(|letter| (letter.text(), format!("{}", letter.constant)))
+        .collect::<Vec<_>>();
+    scalar_flow(
+        &["x"],
+        &texts
+            .iter()
+            .map(|(letter, constant)| (letter.as_str(), constant.as_str()))
+            .collect::<Vec<_>>(),
+        roots,
+    )
+}
+
+/// `sum_a constant_a log(letter_a(x1) / letter_a(x0))` for root-free letters
+/// that keep their sign between `x0` and `x1`.
+fn letters_logarithm(
+    p: Precision,
+    letters: &[ScalarLetter],
+    x0: &Rational,
+    x1: &Rational,
+) -> ComplexFloat {
+    letters.iter().fold(p.zero(), |sum, letter| {
+        let ratio = &letter.polynomial.value(x1) / &letter.polynomial.value(x0);
+        let logarithm = p.log(&p.rational(&ratio));
+        let logarithm = if letter.inverted {
+            p.neg(&logarithm)
+        } else {
+            logarithm
+        };
+        p.add(&sum, &p.mul(&p.rational(&letter.constant), &logarithm))
+    })
+}
+
+/// The kernel's options for these tests: the default series order 80, as in
+/// the reproducers of the verification that found these cases.
+fn truncation_options(digits: u32, guard: u32) -> FlowOptions {
+    FlowOptions {
+        digits,
+        guard_digits: guard,
+        ..Default::default()
+    }
+}
+
+/// What one call returned: the largest ratio of a true to a reported error,
+/// whether a coefficient lies outside its reported error, the working bits,
+/// the accepted and rejected steps and the largest series order.
+#[derive(Clone, Debug)]
+struct Checked {
+    ratio: f64,
+    wrong: bool,
+    bits: u32,
+    steps: usize,
+    rejected: usize,
+    order: usize,
+}
+
+/// `a / b` in binary64, also where either leaves its range.
+fn error_quotient(p: Precision, a: &Float, b: &Float) -> f64 {
+    let (x, y) = (a.to_f64(), b.to_f64());
+    if x.is_normal() && y.is_normal() {
+        return x / y;
+    }
+    if x == 0.0 && *a <= Float::with_val(p.bits, 0) {
+        return 0.0;
+    }
+    let zero = Float::with_val(p.bits, 0);
+    let quotient = p.div(
+        &ComplexFloat::new(a.clone(), zero.clone()),
+        &ComplexFloat::new(b.clone(), zero),
+    );
+    let quotient = quotient.re.to_f64();
+    if quotient.is_nan() {
+        f64::INFINITY
+    } else {
+        quotient
+    }
+}
+
+/// The largest ratio of the true to the reported error of a scalar result,
+/// and whether a coefficient lies outside its reported error.
+fn against_expected(
+    p: Precision,
+    values: &[Vec<ComplexFloat>],
+    errors: &[Vec<Float>],
+    expected: &[ComplexFloat],
+) -> (f64, bool) {
+    let mut ratio = 0.0_f64;
+    let mut wrong = false;
+    for ((value, error), expected) in values.iter().zip(errors).zip(expected) {
+        let difference = p.norm(&p.sub(&value[0], expected));
+        wrong |= difference > error[0];
+        ratio = ratio.max(error_quotient(p, &difference, &error[0]));
+    }
+    (ratio, wrong)
+}
+
+/// A scalar transport of `start` from `x0` to `x1` through
+/// `CanonicalKernel::transport` (complete zero errors) and through
+/// `RustFlow::transport_from` (60 claimed digits, zero errors), each compared
+/// with the exact `expected`.
+#[allow(clippy::too_many_arguments)]
+fn scalar_calls(
+    reference: Precision,
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    x0: &Rational,
+    x1: &Rational,
+    sheets: Option<RootGerm>,
+    start: &[ComplexFloat],
+    expected: &[ComplexFloat],
+    settings: &FlowOptions,
+) -> Result<[std::result::Result<Checked, Error>; 2]> {
+    let from = point(&[("x", &format!("{x0}"))]);
+    let to = point(&[("x", &format!("{x1}"))]);
+    let kernel = flow.system().kernel()?;
+    let rows = start
+        .iter()
+        .map(|value| vec![reference.round(value)])
+        .collect::<Vec<_>>();
+    let zero_errors = vec![vec![Float::with_val(reference.bits, 0)]; start.len()];
+    let direct = kernel
+        .transport(
+            &KernelRequest::new(&from, &to, sheets.as_ref(), &rows, &zero_errors, 600)
+                .with_complete_errors(true),
+            settings,
+            &RunContext::default(),
+        )
+        .map(|solution| {
+            let (ratio, wrong) = against_expected(
+                reference,
+                &solution.coefficients,
+                &solution.errors,
+                expected,
+            );
+            Checked {
+                ratio,
+                wrong,
+                bits: solution.working_bits,
+                steps: solution.diagnostics.steps,
+                rejected: solution.diagnostics.rejected_steps,
+                order: solution.diagnostics.series_order,
+            }
+        });
+    let seed = seed_at(flow, &from, sheets.clone(), start, 60, reference.bits)?;
+    let through_flow = flow
+        .transport_from(
+            &seed,
+            &to,
+            sheets.as_ref(),
+            EpsilonRange::new(0, start.len() as i32 - 1)?,
+            settings,
+            &RunContext::default(),
+        )
+        .map(|result| {
+            let errors = result.boundary.accuracy.comparison_errors();
+            let (ratio, wrong) =
+                against_expected(reference, &result.boundary.coefficients, &errors, expected);
+            let diagnostics = result.diagnostics.unwrap_or_default();
+            Checked {
+                ratio,
+                wrong,
+                bits: diagnostics.working_bits,
+                steps: diagnostics.steps,
+                rejected: diagnostics.rejected_steps,
+                order: diagnostics.series_order,
+            }
+        });
+    Ok([direct, through_flow])
+}
+
+/// `1 + kappa x^k (x - h/2)^2 (x - beta)` with `beta = h (k + 5) / (k + 4)`:
+/// the derivative of the added polynomial vanishes at `h / 2` and at `h`,
+/// the middle and the end of a step from zero to `h`, and the polynomial
+/// vanishes to order `k` at zero.
+fn hidden_letter(k: usize, kappa: &Rational, h: &Rational) -> Exact {
+    let beta = h * &Rational::from((k as i64 + 5, k as i64 + 4));
+    let middle = h * &Rational::from((1, 2));
+    let added = Exact::power(k)
+        .times(&Exact::root(&middle))
+        .times(&Exact::root(&middle))
+        .times(&Exact::root(&beta))
+        .scaled(kappa);
+    Exact::constant(Rational::one()).plus(&added)
+}
+
+/// The tail beyond degree `n - 1` of `d/dx log(1 - (x/c)^period)` at `x`:
+/// that series has terms of degrees `period j + period - 1` only.
+fn lacunary_tail(period: u64, n: u64, x: &Rational, c: &Rational) -> Rational {
+    let mut j = 0;
+    while period * j + period - 1 < n {
+        j += 1;
+    }
+    let u = (x / c).pow(period);
+    let one = Rational::one();
+    let factor = &(&Rational::from(-(period as i64)) * &x.pow(period - 1)) / &c.pow(period);
+    &(&factor * &u.pow(j)) / &(&one - &u)
+}
+
+/// Constants of the letters `1 - (x/c)^P_a` whose combined connection has a
+/// tail beyond degree `n - 1` that vanishes at `h` and at `h / 2`, scaled so
+/// that the leading terms of `Y_1(h)` sum to one in modulus (the construction
+/// of the verification that found the case).
+fn lacunary_constants(periods: [u64; 3], n: u64, h: &Rational, c: &Rational) -> [Rational; 3] {
+    let half = h * &Rational::from((1, 2));
+    let a = periods.map(|period| lacunary_tail(period, n, h, c));
+    let b = periods.map(|period| lacunary_tail(period, n, &half, c));
+    let cross = |i: usize, j: usize| &(&a[i] * &b[j]) - &(&a[j] * &b[i]);
+    let g = [cross(1, 2), cross(2, 0), cross(0, 1)];
+    let lead = g
+        .iter()
+        .zip(periods)
+        .fold(Rational::zero(), |sum, (g, period)| {
+            &sum - &(g * &(h / c).pow(period))
+        });
+    let scale = lead.abs().inv();
+    g.map(|g| &g * &scale)
+}
+
+/// `1 - (x/c)^period`.
+fn lacunary_letter(period: u64, c: &Rational) -> Exact {
+    Exact::constant(Rational::one())
+        .plus(&Exact::power(period as usize).scaled(&-c.pow(period).inv()))
+}
+
+#[test]
+fn connections_hidden_at_the_tested_points_are_not_reported_as_exact() -> Result<()> {
+    // Found by an independent verification: dY = eps 10^52 dlog(L) Y with
+    // L = 1 + x^15 (x - 1/2)^2 (x - 20/19) / 2^210 on [0, 1]. The added
+    // polynomial vanishes to order 15 at zero and has a vanishing derivative
+    // at the end and the middle of the one-chart step, so the kernel's series
+    // (order 9 at 16 + 4, 14 at 30 + 10) were zero and so was the defect at
+    // the two points where it was tested. Main 74e24c53 returned Y_1 = 0 with
+    // 25 (double-double) and 46 (MPFR) verified digits and a reported error of
+    // 1e-60 (transport_from, the supplied floor) or exactly 0.0
+    // (CanonicalKernel::transport), against Y_1 = -7.996e-14. The degree-84
+    // letter 1 + x^81 (x - 1/2)^2 (x - 86/85) / 2^190 with the constant 10^46
+    // (zeros 4.8 away, orders 34 and 64) failed the same way, and so did the
+    // constant one with the boundary value 10^52.
+    let reference = Precision { bits: 704 };
+    for (k, kappa, constant, boundary) in [(15, 210, 52, 0), (81, 190, 46, 0), (15, 210, 0, 52)] {
+        let letter = hidden_letter(k, &half_to(kappa), &Rational::one());
+        let letters = [ScalarLetter::new(letter, ten_to(constant))];
+        let flow = scalar_letters_flow(&letters, &[])?;
+        let (x0, x1) = (Rational::zero(), Rational::one());
+        let lambda = letters_logarithm(reference, &letters, &x0, &x1);
+        if (k, constant) == (15, 52) {
+            // The exact value that the verification recorded.
+            let recorded = reference.parse(
+                "-7.996267575376672629451151384894279708817655438837848393e-14",
+                "0",
+            )?;
+            assert!(within(
+                reference,
+                &lambda,
+                &recorded,
+                &Float::with_val(reference.bits, 1e-68)
+            ));
+        }
+        let start = [reference.rational(&ten_to(boundary)), reference.zero()];
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        for (digits, guard) in [(16, 4), (30, 10)] {
+            let calls = scalar_calls(
+                reference,
+                &flow,
+                &x0,
+                &x1,
+                None,
+                &start,
+                &expected,
+                &truncation_options(digits, guard),
+            )?;
+            for (call, outcome) in ["CanonicalKernel::transport", "transport_from"]
+                .into_iter()
+                .zip(calls)
+            {
+                let label = format!(
+                    "x^{k} hidden by 2^-{kappa}, constant 10^{constant}, Y_0 = 10^{boundary}, {digits}/{guard}, {call}"
+                );
+                let checked = outcome.unwrap_or_else(|error| panic!("{label}: {error}"));
+                println!("{label}: {checked:?}");
+                assert!(!checked.wrong, "{label}: {checked:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lacunary_entries_are_bounded_beyond_their_last_terms() -> Result<()> {
+    // Found by the same verification: dY = eps sum_a gamma_a dlog(1 - (x/4)^P_a) Y
+    // on [0, 63/64], one chart of order 71 at 30 + 10 (38 at 16 + 4). With
+    // the periods 20, 40 and 80 the last six Taylor terms of Y_1 vanish, and
+    // the constants make the tail of the connection beyond the order vanish
+    // at the end and the middle of the step. Main 74e24c53 returned Ok at
+    // 30 + 10 reporting 7.4e-51 against a true error of 1.29e-50 (the exact
+    // integral of the neglected tail); with the periods 8, 16 and 24 the
+    // truncation share was 1,350 times too small and only the rounding share
+    // covered the true error.
+    let reference = Precision { bits: 704 };
+    let (h, c) = (Rational::from((63, 64)), Rational::from(4));
+    for (periods, order) in [
+        ([20, 40, 80], 71),
+        ([8, 16, 24], 71),
+        ([20, 40, 80], 38),
+        ([8, 16, 24], 38),
+    ] {
+        let constants = lacunary_constants(periods, order, &h, &c);
+        let letters = periods
+            .iter()
+            .zip(&constants)
+            .map(|(&period, constant)| {
+                ScalarLetter::new(lacunary_letter(period, &c), constant.clone())
+            })
+            .collect::<Vec<_>>();
+        let flow = scalar_letters_flow(&letters, &[])?;
+        let x0 = Rational::zero();
+        let lambda = letters_logarithm(reference, &letters, &x0, &h);
+        if (periods, order) == ([20, 40, 80], 71) {
+            // The exact value that the verification recorded.
+            let recorded = reference.parse(
+                "-1.000000000000663760292799124895597708348128892359816115272893",
+                "0",
+            )?;
+            assert!(within(
+                reference,
+                &lambda,
+                &recorded,
+                &Float::with_val(reference.bits, 1e-58)
+            ));
+        }
+        let start = [reference.i(1), reference.zero()];
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        for (digits, guard) in [(16, 4), (30, 10)] {
+            let calls = scalar_calls(
+                reference,
+                &flow,
+                &x0,
+                &h,
+                None,
+                &start,
+                &expected,
+                &truncation_options(digits, guard),
+            )?;
+            for (call, outcome) in ["CanonicalKernel::transport", "transport_from"]
+                .into_iter()
+                .zip(calls)
+            {
+                let label = format!(
+                    "periods {periods:?} built for order {order}, {digits}/{guard}, {call}"
+                );
+                let checked = outcome.unwrap_or_else(|error| panic!("{label}: {error}"));
+                println!("{label}: {checked:?}");
+                assert!(!checked.wrong, "{label}: {checked:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Number of cases of
+/// `adversarial_truncation_sweep_stays_within_reported_errors`, 30 unless
+/// `RUSTFLOW_TRUNCATION_CASES` is set.
+fn truncation_cases() -> usize {
+    std::env::var("RUSTFLOW_TRUNCATION_CASES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(30)
+}
+
+/// Counts of one family of the adversarial sweep.
+#[derive(Debug, Default)]
+struct SweepCounts {
+    transports: usize,
+    completed: usize,
+    refused: BTreeMap<String, usize>,
+    wrong: Vec<String>,
+    worst: f64,
+    worst_label: String,
+    double_double: usize,
+    steps: usize,
+    rejected: usize,
+    order: usize,
+}
+
+impl SweepCounts {
+    fn record(&mut self, label: &str, outcome: std::result::Result<Checked, Error>) {
+        if std::env::var("RUSTFLOW_TRUNCATION_VERBOSE").is_ok() {
+            println!("outcome {label}: {outcome:?}");
+        }
+        self.transports += 1;
+        match outcome {
+            Ok(checked) => {
+                self.completed += 1;
+                self.steps += checked.steps;
+                self.rejected += checked.rejected;
+                self.order = self.order.max(checked.order);
+                if checked.bits == 106 {
+                    self.double_double += 1;
+                }
+                if checked.wrong {
+                    self.wrong.push(format!("{label}: {checked:?}"));
+                }
+                if checked.ratio > self.worst {
+                    self.worst = checked.ratio;
+                    self.worst_label = format!("{label}: {checked:?}");
+                }
+            }
+            Err(error) => {
+                let kind = format!("{error:?}");
+                let kind = kind.split('(').next().unwrap_or("").to_string();
+                *self.refused.entry(kind).or_default() += 1;
+            }
+        }
+    }
+}
+
+/// A small positive rational `n / d` with `d` a power of two.
+fn dyadic(random: &mut SplitMix, low: i64, high: i64, denominator: i64) -> Rational {
+    Rational::from((random.range(low, high), denominator))
+}
+
+#[test]
+fn adversarial_truncation_sweep_stays_within_reported_errors() -> Result<()> {
+    // A randomized sweep (fixed seed) of scalar systems built against the
+    // local error estimate, each transported from an exact boundary through
+    // both entry points and compared with its exact value at 704 bits:
+    //   0. letters 1 + kappa x^k (x - h/2)^2 (x - beta) whose added part
+    //      vanishes to a random order k at the start and has a vanishing
+    //      derivative at the middle and the end of [0, h], in the numerator
+    //      or the denominator, with zeros 1.6 to 1000 times h away and a
+    //      constant that makes the hidden value 10^-18 to 10^-1, sometimes
+    //      next to an ordinary letter;
+    //   1. lacunary letters 1 - (x/c)^P with three random periods, with the
+    //      constants of the verification's construction for the order
+    //      the kernel takes (probed with the same letters), or random ones;
+    //   2. letters of high degree: hidden parts of degree 40 to 100, and
+    //      powers of quadratics, whose complex zeros have multiplicities two
+    //      to six;
+    //   3. near-singular segments: an ordinary letter with its zero 10^-1 to
+    //      10^-10 beyond the destination next to a hidden or lacunary one;
+    //   4. tiny and huge magnitudes: families 0 and 1 with constants and
+    //      boundary values scaled by 10^+-40 to 10^+-250;
+    //   5. letters with a registered root, 1 + kappa x^k (x - h/2)^2 (x - beta) r
+    //      with r^2 = 1 + x and 1 + h a square, beta making the derivative of
+    //      the added part vanish at h.
+    // Two to four epsilon orders, settings from double-double 16 + 4 to MPFR
+    // 50 + 10. Every completed transport must lie within its reported errors;
+    // refusals are counted. More cases: RUSTFLOW_TRUNCATION_CASES=1200 cargo
+    // test --release --test canonical_kernel adversarial_truncation -- --nocapture;
+    // RUSTFLOW_TRUNCATION_CASE=<n> transports case n alone, and
+    // RUSTFLOW_TRUNCATION_VERBOSE prints every outcome.
+    let reference = Precision { bits: 704 };
+    let mut random = SplitMix(0x7a11_5eed_c0de_0b5e);
+    let cases = truncation_cases();
+    // One case of the sequence alone, for its diagnosis.
+    let only = std::env::var("RUSTFLOW_TRUNCATION_CASE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok());
+    let mut families: [SweepCounts; 6] = Default::default();
+    let settings_list = [(16, 4), (16, 8), (20, 6), (30, 10), (50, 10)];
+    for case in 0..cases {
+        let family = case % 6;
+        let orders = random.range(2, 4) as usize;
+        let mut boundary_scale = Rational::one();
+        let mut roots: Vec<(&str, &str)> = Vec::new();
+        let mut sheets = None;
+        let x0 = Rational::zero();
+        let (letters, x1, label) = match family {
+            0 | 4 => {
+                let k = random.range(8, 40) as usize;
+                let h = dyadic(&mut random, 2, 16, 8);
+                // Zeros of the letter about 10^u h away.
+                let u = random.range(20, 300) as f64 / 100.0;
+                let exponent = ((k + 3) as f64 * (u * 10f64.log2() + h.to_f64().log2()))
+                    .round()
+                    .max(1.0) as u64;
+                let kappa = half_to(exponent);
+                let letter = hidden_letter(k, &kappa, &h);
+                let hidden = (&letter.value(&h) - &Rational::one()).abs().to_f64();
+                let target = random.range(-18, -1);
+                let size = if hidden > 0.0 { hidden.log10() } else { -300.0 };
+                let mut constant = ten_to(target - size.round() as i64);
+                if random.chance(1, 2) {
+                    constant = -constant;
+                }
+                let mut letters = vec![ScalarLetter {
+                    polynomial: letter,
+                    inverted: random.chance(1, 3),
+                    constant,
+                }];
+                if random.chance(1, 2) {
+                    let a = &h * &dyadic(&mut random, 2, 50, 1);
+                    letters.push(ScalarLetter::new(
+                        Exact::root(&-a),
+                        Rational::from((random.range(-3, 3), 4)),
+                    ));
+                }
+                let label = format!("hidden k = {k}, h = {h}, kappa = 2^-{exponent}");
+                (letters, h, label)
+            }
+            1 => {
+                let mut periods = [8_u64, 12, 16, 20, 24, 32, 40, 60, 80];
+                for i in (1..periods.len()).rev() {
+                    periods.swap(i, random.range(0, i as i64) as usize);
+                }
+                let mut chosen = [periods[0], periods[1], periods[2]];
+                chosen.sort_unstable();
+                let c = Rational::from([2, 4, 8][random.range(0, 2) as usize]);
+                let h = &c * &dyadic(&mut random, 6, 63, 256);
+                let probe_letters = chosen
+                    .iter()
+                    .map(|&period| ScalarLetter::new(lacunary_letter(period, &c), Rational::one()))
+                    .collect::<Vec<_>>();
+                let (digits, guard) = settings_list[random.range(0, 4) as usize];
+                let constructed = random.chance(3, 4);
+                let constants = if constructed {
+                    // The order of the kernel's first chart for these letters.
+                    let probe = scalar_letters_flow(&probe_letters, &[])?;
+                    let zero = vec![vec![Float::with_val(reference.bits, 0)]; 2];
+                    let rows = vec![vec![reference.i(1)], vec![reference.zero()]];
+                    let order = probe
+                        .system()
+                        .kernel()?
+                        .transport(
+                            &KernelRequest::new(
+                                &point(&[("x", "0")]),
+                                &point(&[("x", &format!("{h}"))]),
+                                None,
+                                &rows,
+                                &zero,
+                                600,
+                            )
+                            .with_complete_errors(true),
+                            &truncation_options(digits, guard),
+                            &RunContext::default(),
+                        )
+                        .map(|solution| solution.diagnostics.series_order)
+                        .unwrap_or(40);
+                    lacunary_constants(chosen, order as u64, &h, &c)
+                } else {
+                    chosen.map(|_| Rational::from((random.range(-9, 9), random.range(1, 9))))
+                };
+                let letters = chosen
+                    .iter()
+                    .zip(constants)
+                    .map(|(&period, constant)| {
+                        ScalarLetter::new(lacunary_letter(period, &c), constant)
+                    })
+                    .collect::<Vec<_>>();
+                let label = format!(
+                    "lacunary {chosen:?}, c = {c}, h = {h}, {}",
+                    if constructed { "constructed" } else { "random" }
+                );
+                (letters, h, label)
+            }
+            2 => {
+                let h = dyadic(&mut random, 4, 16, 8);
+                if random.chance(1, 2) {
+                    // A hidden part of high degree.
+                    let k = random.range(40, 97) as usize;
+                    let u = random.range(10, 100) as f64 / 100.0;
+                    let exponent = ((k + 3) as f64 * (u * 10f64.log2() + h.to_f64().log2()))
+                        .round()
+                        .max(1.0) as u64;
+                    let letter = hidden_letter(k, &half_to(exponent), &h);
+                    let hidden = (&letter.value(&h) - &Rational::one()).abs().to_f64();
+                    let size = if hidden > 0.0 { hidden.log10() } else { -300.0 };
+                    let constant = ten_to(random.range(-16, -2) - size.round() as i64);
+                    let label = format!("high degree k = {k}, h = {h}, kappa = 2^-{exponent}");
+                    (vec![ScalarLetter::new(letter, constant)], h, label)
+                } else {
+                    // (x^2 - 2 a x + a^2 + b^2)^m: zeros of multiplicity m
+                    // at a +- i b. Beyond a multiplicity of about seven the
+                    // recurrence of the logarithmic derivative amplifies its
+                    // rounding by about k^(m-1) / (m-1)! at order k, which the
+                    // letters' rounding estimate does not cover (on the
+                    // kernel before this test too): not a truncation.
+                    let m = random.range(2, 6) as usize;
+                    let a = &h * &dyadic(&mut random, -8, 24, 8);
+                    let b = &h * &dyadic(&mut random, 2, 12, 8);
+                    let quadratic = Exact(vec![
+                        &(&a * &a) + &(&b * &b),
+                        &Rational::from(-2) * &a,
+                        Rational::one(),
+                    ]);
+                    let mut letter = Exact::constant(Rational::one());
+                    for _ in 0..m {
+                        letter = letter.times(&quadratic);
+                    }
+                    let constant = Rational::from((random.range(-9, 9), random.range(1, 4)));
+                    let label = format!("clustered ({a} +- {b} i)^{m}, h = {h}");
+                    (vec![ScalarLetter::new(letter, constant)], h, label)
+                }
+            }
+            3 => {
+                let h = dyadic(&mut random, 4, 16, 8);
+                let gap = random.range(1, 10);
+                let near = ScalarLetter::new(
+                    Exact::root(&(&h + &ten_to(-gap))),
+                    Rational::from((random.range(1, 5), 4)),
+                );
+                let other = if random.chance(1, 2) {
+                    let k = random.range(8, 30) as usize;
+                    let exponent = ((k + 3) as f64 * (1.0 + h.to_f64().log2()))
+                        .round()
+                        .max(1.0) as u64;
+                    let letter = hidden_letter(k, &half_to(exponent), &h);
+                    let hidden = (&letter.value(&h) - &Rational::one()).abs().to_f64();
+                    let size = if hidden > 0.0 { hidden.log10() } else { -300.0 };
+                    ScalarLetter::new(letter, ten_to(random.range(-12, -2) - size.round() as i64))
+                } else {
+                    let period = [8_u64, 16, 20, 40][random.range(0, 3) as usize];
+                    ScalarLetter::new(
+                        lacunary_letter(period, &(&h * &Rational::from(4))),
+                        Rational::from((random.range(1, 9), 1)),
+                    )
+                };
+                let label = format!("near singular 10^-{gap} beyond h = {h}");
+                (vec![near, other], h, label)
+            }
+            _ => {
+                // A root letter; 1 + h is the square of q.
+                let q = [(3, 2), (2, 1), (5, 4), (7, 4), (5, 2)][random.range(0, 4) as usize];
+                let q = Rational::from(q);
+                let h = &(&q * &q) - &Rational::one();
+                let k = random.range(8, 24) as usize;
+                // derivative of kappa x^k (x - h/2)^2 (x - beta) sqrt(1 + x)
+                // vanishing at h
+                let inverse = &(&Rational::from(k as i64 + 4) / &h)
+                    + &(&Rational::one() / &(&Rational::from(2) * &(&Rational::one() + &h)));
+                let beta = &h + &inverse.inv();
+                let middle = &h * &Rational::from((1, 2));
+                let u = random.range(30, 200) as f64 / 100.0;
+                let exponent = ((k + 3) as f64 * (u * 10f64.log2() + h.to_f64().log2()))
+                    .round()
+                    .max(1.0) as u64;
+                let added = Exact::power(k)
+                    .times(&Exact::root(&middle))
+                    .times(&Exact::root(&middle))
+                    .times(&Exact::root(&beta))
+                    .scaled(&half_to(exponent));
+                let hidden = (&added.value(&h) * &q).abs().to_f64();
+                let size = if hidden > 0.0 { hidden.log10() } else { -300.0 };
+                let constant = ten_to(random.range(-16, -2) - size.round() as i64);
+                roots.push(("r", "1 + x"));
+                sheets = Some(germ(&[("r", RootSheet::Principal)]));
+                // The letter is 1 + added * r; its value at h is rational.
+                let label = format!("root letter k = {k}, h = {h}, kappa = 2^-{exponent}");
+                let letter = ScalarLetter {
+                    polynomial: added,
+                    inverted: false,
+                    constant,
+                };
+                (vec![letter], h, label)
+            }
+        };
+        let mut letters = letters;
+        if family == 4 {
+            // Constants and boundary values scaled by 10^+-40 to 10^+-250.
+            let mut exponent = || {
+                let sign = if random.chance(1, 2) { 1 } else { -1 };
+                sign * random.range(40, 250)
+            };
+            boundary_scale = ten_to(exponent());
+            let scale = ten_to(exponent());
+            for letter in &mut letters {
+                letter.constant = &letter.constant * &scale;
+            }
+        }
+        // The system and the exact logarithm; the root letter of family 5 is
+        // 1 + polynomial * r, with r = q at h.
+        let (flow, lambda) = if family == 5 {
+            let letter = &letters[0];
+            let text = format!("1 + ({}) * r", letter.polynomial.text());
+            let constant = format!("{}", letter.constant);
+            let flow = scalar_flow(&["x"], &[(text.as_str(), constant.as_str())], &roots);
+            let target = &Rational::one() + &x1;
+            let q = [(3, 2), (2, 1), (5, 4), (7, 4), (5, 2)]
+                .into_iter()
+                .map(Rational::from)
+                .find(|q| &(q * q) == &target)
+                .expect("1 + h is a square");
+            let value = &Rational::one() + &(&letter.polynomial.value(&x1) * &q);
+            let lambda = reference.mul(
+                &reference.rational(&letter.constant),
+                &reference.log(&reference.rational(&value)),
+            );
+            (flow, lambda)
+        } else {
+            let flow = scalar_letters_flow(&letters, &roots);
+            (flow, letters_logarithm(reference, &letters, &x0, &x1))
+        };
+        let flow = match flow {
+            Ok(flow) => flow,
+            Err(error) => {
+                families[family].record(&label, Err(error));
+                continue;
+            }
+        };
+        let mut start = vec![reference.rational(&boundary_scale)];
+        for _ in 1..orders {
+            start.push(if random.chance(1, 2) {
+                reference.zero()
+            } else {
+                reference.mul(
+                    &reference.rational(&boundary_scale),
+                    &reference.rational(&Rational::from((random.range(-9, 9), random.range(1, 9)))),
+                )
+            });
+        }
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        let count = 1 + usize::from(random.chance(1, 3));
+        for _ in 0..count {
+            let (digits, guard) = settings_list[random.range(0, 4) as usize];
+            if only.is_some_and(|only| only != case) {
+                continue;
+            }
+            let calls = scalar_calls(
+                reference,
+                &flow,
+                &x0,
+                &x1,
+                sheets.clone(),
+                &start,
+                &expected,
+                &truncation_options(digits, guard),
+            )?;
+            for (call, outcome) in ["kernel", "transport_from"].into_iter().zip(calls) {
+                families[family].record(
+                    &format!("case {case}: {label}, {orders} orders, {digits}/{guard}, {call}"),
+                    outcome,
+                );
+            }
+        }
+    }
+    let names = [
+        "hidden at the tested points",
+        "lacunary",
+        "high degree",
+        "near-singular segments",
+        "tiny and huge magnitudes",
+        "root letters",
+    ];
+    let mut wrong = Vec::new();
+    for (name, counts) in names.iter().zip(&families) {
+        println!(
+            "{name}: {} transports, {} completed ({} in double-double, {} charts, {} rejected steps, orders up to {}), refused {:?}, {} wrong, largest true/reported {:.3e} ({})",
+            counts.transports,
+            counts.completed,
+            counts.double_double,
+            counts.steps,
+            counts.rejected,
+            counts.order,
+            counts.refused,
+            counts.wrong.len(),
+            counts.worst,
+            counts.worst_label
+        );
+        wrong.extend(counts.wrong.iter().cloned());
+    }
+    for line in wrong.iter().take(40) {
+        println!("wrong: {line}");
+    }
+    assert!(wrong.is_empty(), "{} wrong results", wrong.len());
+    Ok(())
+}

@@ -12,10 +12,15 @@
     whose terms cancel, from the exact restrictions of `P`, `Q` and the norm `P^2 - Q^2 m^2`; every radicand with its
     constant content; the root sheets at both ends of the segment, from the exact radicand values there. Each chart is
     expanded in its own step.
-  - Error estimate from the differential defect at the end and the middle of every step, the Taylor tail and the rounding
-    (letter parts by the cancellation of the terms of their value and of their derivative coefficients, each term with its
-    count of rounded factors), propagated by a weighted Dyson bound and componentwise through the sparse connection, the
-    rounding of its entries included; the smaller bound is reported. The binary64 accounts never vanish below its range
+  - Error estimate per step from a bound of the truncation over the whole step by moduli: the products that the recurrence
+    leaves out, and the tails of the letters' series beyond the order, which letters that are polynomials along the segment
+    bound through their exact remainder `L' - L S` and their zeros (letters with roots that vary there: an estimate from all
+    their terms, expanded past the degrees of their polynomials and radicands); the differential defect at the end and the
+    middle of the step and the solution's Taylor tail as further checks; and the rounding (letter parts by the cancellation
+    of the terms of their value and of their derivative coefficients, each term with its count of rounded factors). A chart
+    whose first step misses its budget while a polynomial letter has a higher degree than the order is expanded to that
+    degree. Propagated by a weighted Dyson bound and componentwise through the sparse connection, the rounding and the tails
+    of its entries included; the smaller bound is reported. The binary64 accounts never vanish below its range
     (rounding units by exponent arithmetic, letter estimates with a wide exponent, positive floors, floors of supplied
     evidence rounded upward beyond 307 digits), and a weighted bound that overflows loses the minimum.
   - Double-double arithmetic only inside one domain: each component of every imported or formed number zero or of a modulus

@@ -34,6 +34,14 @@ pub(super) struct Tables<A: Arithmetic> {
     pub(super) smallest_constants: Vec<f64>,
     /// For every letter: the largest modulus of a constant it enters with.
     pub(super) largest_constants: Vec<f64>,
+    /// The Taylor order to which a letter part with registered roots is
+    /// expanded at least when the tails of the letters are bounded: the
+    /// number of coefficients of its polynomial factors, which are at most
+    /// their total degrees plus one, and the degrees of the radicands of its
+    /// roots, the largest over all such parts. A combination of roots whose
+    /// value agrees with a constant to a higher order than its expansion
+    /// shows is then excluded (see [`PartTail`]).
+    pub(super) root_order: usize,
 }
 
 // The cached double-double tables hold plain `f64` pairs.
@@ -94,7 +102,59 @@ impl<A: Arithmetic> Tables<A> {
             smallest_constants[*letter] = smallest_constants[*letter].min(modulus);
             largest_constants[*letter] = largest_constants[*letter].max(modulus);
         }
+        // Total degrees in the variables: upper bounds of the degrees along
+        // any segment.
+        let degree = |terms: &[Term]| {
+            terms
+                .iter()
+                .map(|term| {
+                    term.exponents
+                        .iter()
+                        .map(|&e| usize::from(e))
+                        .sum::<usize>()
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let polynomial_degree = |polynomial: &Polynomial| {
+            polynomial
+                .groups
+                .iter()
+                .map(|group| degree(&group.terms))
+                .max()
+                .unwrap_or(0)
+        };
+        let root_order = kernel
+            .letters
+            .iter()
+            .flat_map(|letter| std::iter::once(&letter.numerator).chain(&letter.denominator))
+            .filter(|polynomial| polynomial.groups.iter().any(|group| group.pattern != 0))
+            .map(|polynomial| {
+                let factors = polynomial
+                    .groups
+                    .iter()
+                    .map(|group| degree(&group.terms) + 1)
+                    .sum::<usize>();
+                let roots = polynomial
+                    .groups
+                    .iter()
+                    .flat_map(|group| &kernel.patterns[group.pattern])
+                    .map(|&(root, _)| root)
+                    .collect::<BTreeSet<_>>();
+                factors
+                    + roots
+                        .into_iter()
+                        .map(|root| {
+                            let radicand = &kernel.radicands[root];
+                            polynomial_degree(&radicand.numerator)
+                                + radicand.denominator.as_ref().map_or(0, polynomial_degree)
+                        })
+                        .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
         Self {
+            root_order,
             letters: kernel
                 .letters
                 .iter()
@@ -512,6 +572,9 @@ pub(super) struct ExactLine<'a> {
     /// Whether some letter part is evaluated from the rounded point and
     /// direction (a part with registered roots).
     pub(super) numerical: bool,
+    /// Whether the radicand of each registered root is constant along the
+    /// segment, so that the root is.
+    pub(super) constant_roots: Vec<bool>,
 }
 
 impl<'a> ExactLine<'a> {
@@ -544,7 +607,7 @@ impl<'a> ExactLine<'a> {
             }
             LinePart::Numerical
         };
-        let radicands = kernel
+        let radicands: Vec<(LinePolynomial, Option<LinePolynomial>)> = kernel
             .radicands
             .iter()
             .map(|radicand| {
@@ -568,11 +631,18 @@ impl<'a> ExactLine<'a> {
             .iter()
             .flat_map(|(numerator, denominator)| std::iter::once(numerator).chain(denominator))
             .any(|part| !matches!(part, LinePart::Exact(_)));
+        let constant_roots = radicands
+            .iter()
+            .map(|(numerator, denominator)| {
+                numerator.0.len() == 1 && denominator.as_ref().is_none_or(|d| d.0.len() == 1)
+            })
+            .collect();
         Self {
             powers,
             radicands,
             letters,
             numerical,
+            constant_roots,
         }
     }
 

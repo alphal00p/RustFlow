@@ -20,14 +20,18 @@
 //! from the requested digits. Its error estimate does not come from a second
 //! profile. For the Taylor polynomial `P` of one chart the differential defect
 //! `D = P' - A P` determines the error `e = P - Y` through `e' = A e + D`,
-//! `e(center) = 0`. The kernel evaluates `D` at the end and the middle of each
-//! step with the connection recomputed from the exact letters at those exact
-//! points, adds a geometric bound on the Taylor tail from the known distance to
-//! the nearest singular point, the rounding of the series arithmetic and of
-//! the letter evaluation. Everything is propagated, together with the
-//! uncertainty inherited from the boundary, by the weighted Dyson bound of
-//! the checked interface and by a componentwise bound that follows the sparse
-//! connection; the smaller of the two is reported. These are estimates in
+//! `e(center) = 0`. The kernel bounds `D` over the whole step by moduli: the
+//! products that the recurrence leaves out, and the tails of the letters'
+//! series beyond the order, which a letter that is a polynomial along the
+//! segment bounds through its exact remainder and its zeros. As further checks
+//! it evaluates `D` at the end and the middle of each step with the connection
+//! recomputed from the exact letters at those exact points, and estimates the
+//! Taylor tail of the solution from the known distance to the nearest singular
+//! point; the largest of the three counts. It adds the rounding of the series
+//! arithmetic and of the letter evaluation. Everything is propagated, together
+//! with the uncertainty inherited from the boundary, by the weighted Dyson
+//! bound of the checked interface and by a componentwise bound that follows the
+//! sparse connection; the smaller of the two is reported. These are estimates in
 //! finite arithmetic, not interval proofs; `docs/canonical-kernel.md` records
 //! their scope and tests.
 use super::{CanonicalAlgebraicSystem, decoded, principal_sqrt, rational};

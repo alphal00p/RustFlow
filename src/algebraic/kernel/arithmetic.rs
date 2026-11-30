@@ -46,6 +46,11 @@ pub(super) trait Arithmetic: Ring {
     fn magnitude_bound(self, a: &Self::Number) -> f64 {
         self.magnitude(a)
     }
+    /// The modulus as a [`Wide`] account, rounded to the nearest, also
+    /// outside the binary64 range.
+    fn wide_magnitude(self, a: &Self::Number) -> Wide {
+        Wide::from(self.nearest_magnitude(a))
+    }
     /// The moduli of the real and the imaginary component, rounded to the
     /// nearest binary64 numbers: for the tests of the
     /// [double-double domain](in_domain), which measure each component.
@@ -408,6 +413,18 @@ impl Wide {
         Self::new(mantissa, self.exponent + exponent + shift)
     }
 
+    /// `self * other` of two accounts: zero where either is zero, also next
+    /// to an infinite one; a NaN is kept.
+    pub(super) fn product(self, other: Self) -> Self {
+        if (other.mantissa == 0.0 && !self.mantissa.is_nan())
+            || (self.mantissa == 0.0 && !other.mantissa.is_nan())
+        {
+            return Self::ZERO;
+        }
+        let (mantissa, shift) = split(self.mantissa * other.mantissa);
+        Self::new(mantissa, self.exponent + other.exponent + shift)
+    }
+
     /// `self / divisor` for a positive divisor.
     pub(super) fn over(self, divisor: f64) -> Self {
         let (mantissa, exponent) = split(divisor);
@@ -459,6 +476,30 @@ impl Wide {
             std::cmp::Ordering::Equal => self.mantissa >= other.mantissa,
         };
         if larger { self } else { other }
+    }
+
+    /// The smaller of two accounts; a NaN is kept.
+    pub(super) fn smaller(self, other: Self) -> Self {
+        if self.mantissa.is_nan() || other.mantissa.is_nan() {
+            return Self::new(f64::NAN, 0);
+        }
+        let larger = self.larger(other);
+        if larger.mantissa.to_bits() == self.mantissa.to_bits() && larger.exponent == self.exponent
+        {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// `self / other` in binary64 for a positive finite `other`, below the
+    /// normal range as zero or subnormal.
+    pub(super) fn ratio(self, other: Self) -> f64 {
+        if !self.mantissa.is_finite() || self.mantissa == 0.0 {
+            return self.mantissa;
+        }
+        let shift = self.exponent - other.exponent;
+        (self.mantissa / other.mantissa) * power_of_two(shift.clamp(-1100, 1100) as i32)
     }
 
     /// The value in binary64: infinite above the binary64 range, and raised
@@ -619,6 +660,26 @@ impl Arithmetic for Precision {
     }
     fn nearest_magnitude(self, a: &C) -> f64 {
         self.norm(a).to_f64()
+    }
+    fn wide_magnitude(self, a: &C) -> Wide {
+        let norm = self.norm(a);
+        let rounded = norm.to_f64();
+        if rounded.is_normal() || rounded.is_nan() || norm.is_zero() {
+            return Wide::from(rounded);
+        }
+        match norm.as_raw().get_exp() {
+            // `norm 2^-exponent` lies in [1/2, 1), and the power is exact.
+            Some(exponent) => {
+                let power = Float::with_val(64, 2).pow(u64::from(exponent.unsigned_abs()));
+                let scaled = if exponent > 0 {
+                    norm / power
+                } else {
+                    norm * power
+                };
+                Wide::from(scaled.to_f64()).scaled(i64::from(exponent))
+            }
+            None => Wide::from(rounded),
+        }
     }
     fn component_moduli(self, a: &C) -> (f64, f64) {
         (a.re.to_f64().abs(), a.im.to_f64().abs())
