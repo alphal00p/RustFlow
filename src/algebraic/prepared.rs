@@ -1,6 +1,9 @@
 //! Immutable exact preparation for repeated numerical registered-root compilation.
+use super::connection::{ExactConnection, Radicand};
+use super::segment::{Segment, real_coordinates};
 use super::*;
-use crate::ode::prepared::PreparedRows;
+use crate::ode::prepared::{FactoredRational, PreparedRows};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 struct PreparedKernelTerm {
@@ -18,7 +21,7 @@ struct PreparedKernelTerm {
 /// are retained before cancellations, as in direct compilation.
 #[derive(Clone, Debug)]
 pub struct PreparedAlgebraicSystem {
-    source: std::sync::Arc<AlgebraicSystem>,
+    source: Arc<AlgebraicSystem>,
     entries: PreparedRows,
     normalized: Vec<PreparedKernelTerm>,
     residual_entries: PreparedRows,
@@ -158,7 +161,7 @@ impl AlgebraicSystem {
         };
         context.cancellation.check()?;
         Ok(PreparedAlgebraicSystem {
-            source: std::sync::Arc::new(self.clone()),
+            source: Arc::new(self.clone()),
             entries,
             normalized,
             residual_entries,
@@ -170,7 +173,350 @@ impl AlgebraicSystem {
     }
 }
 
+/// The path-independent exact preparation of an algebraic system.
+///
+/// [`AlgebraicKinematicSystem::pullback`] and
+/// [`AlgebraicSystem::prepare`] repeat their exact work for every path: the
+/// conversion of every matrix entry to a rational function, the domain of the
+/// source, the substitution of the path and the normalization of the result. This
+/// type performs the path-independent part once and restricts the result to
+/// straight segments with integer arithmetic on polynomials in one variable, see
+/// [`Self::prepare_segment`]. It can be shared between threads.
+#[derive(Clone, Debug)]
+pub struct PreparedAlgebraicConnection {
+    connection: Arc<ExactConnection>,
+    epsilon: Symbol,
+}
+
+impl AlgebraicKinematicSystem {
+    /// Perform the path-independent exact preparation for transports through
+    /// the epsilon order `order` along straight segments. The conversions of
+    /// the matrix entries run on up to `workers` threads; more than one
+    /// requires a Symbolica licence.
+    pub fn prepare_connection(
+        &self,
+        order: usize,
+        workers: usize,
+        context: &RunContext,
+    ) -> Result<PreparedAlgebraicConnection> {
+        let orders = order
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("epsilon order overflow".into()))?;
+        Ok(PreparedAlgebraicConnection {
+            connection: Arc::new(ExactConnection::new(self, orders, workers, context)?),
+            epsilon: self.epsilon,
+        })
+    }
+}
+
+impl PreparedAlgebraicConnection {
+    /// The exact pullback to the straight segment from `start` to `end`,
+    /// prepared for numerical compilation: the same system as
+    /// `pullback(path, order)?.prepare()?` for the path
+    /// `x = start + parameter (end - start)`.
+    ///
+    /// The coordinates are real rational numbers. Two differences in
+    /// representation do not change the system: a common factor that the
+    /// numerator and the denominator of an entry share only on this segment is
+    /// not cancelled, and the excluded points are the zeros of the irreducible
+    /// factors of the source's domain.
+    pub fn prepare_segment(
+        &self,
+        parameter: Symbol,
+        start: &BTreeMap<Symbol, Atom>,
+        end: &BTreeMap<Symbol, Atom>,
+        order: usize,
+        context: &RunContext,
+    ) -> Result<PreparedAlgebraicSystem> {
+        let _stage = crate::stage_timing::stage(crate::stage_timing::Stage::ExactPreparation);
+        let connection = &*self.connection;
+        if parameter == self.epsilon
+            || parameter == imaginary_parameter()
+            || connection.variables.contains(&parameter)
+            || connection.roots.iter().any(|root| root.symbol == parameter)
+        {
+            return Err(Error::InvalidInput(
+                "algebraic path must use a distinct parameter".into(),
+            ));
+        }
+        let orders = order
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("epsilon order overflow".into()))?;
+        let segment = Segment::new(
+            connection,
+            &real_coordinates(&connection.variables, start)?,
+            &real_coordinates(&connection.variables, end)?,
+            orders,
+            context,
+        )?;
+        PreparedAlgebraicSystem::from_segment(&segment, parameter, orders, context)
+    }
+}
+
+/// A polynomial in the path parameter with integer coefficients as an
+/// expression, times the imaginary unit if `imaginary`.
+fn line_expression(coefficients: &[Integer], parameter: Symbol, imaginary: bool) -> Atom {
+    let unit = |coefficient: &Integer| {
+        if imaginary {
+            Atom::num(Complex::new(
+                Rational::zero(),
+                Rational::from(coefficient.clone()),
+            ))
+        } else {
+            Atom::num(coefficient.clone())
+        }
+    };
+    coefficients
+        .iter()
+        .enumerate()
+        .filter(|(_, coefficient)| !coefficient.is_zero())
+        .fold(Atom::new(), |sum, (power, coefficient)| {
+            sum + unit(coefficient) * Atom::var(parameter).pow(Atom::num(power as i64))
+        })
+}
+
 impl PreparedAlgebraicSystem {
+    /// The exact rows of a connection restricted to a segment.
+    fn from_segment(
+        segment: &Segment<'_>,
+        parameter: Symbol,
+        orders: usize,
+        context: &RunContext,
+    ) -> Result<Self> {
+        let connection = segment.connection;
+        let variables = Arc::new(vec![
+            PolyVariable::Symbol(parameter),
+            PolyVariable::Symbol(imaginary_parameter()),
+        ]);
+        let polynomial = |coefficients: &[Integer], imaginary: bool| {
+            let mut result = MultivariatePolynomial::<IntegerRing, u16>::new(
+                &Z,
+                Some(coefficients.len()),
+                variables.clone(),
+            );
+            for (power, coefficient) in coefficients.iter().enumerate() {
+                let power = u16::try_from(power)
+                    .map_err(|_| Error::Limit("path polynomial degree exceeds 65535".into()))?;
+                result.append_monomial(coefficient.clone(), &[power, u16::from(imaginary)]);
+            }
+            Ok::<_, Error>(result)
+        };
+        let factors = segment
+            .factors
+            .iter()
+            .map(|coefficients| polynomial(coefficients, false))
+            .collect::<Result<Vec<_>>>()?;
+        let n = connection.dimension;
+        let scale = |power: i64| {
+            let scale = Rational::from(segment.scale.pow(power.unsigned_abs()));
+            if power >= 0 { scale } else { scale.inv() }
+        };
+        // The terms of every entry.
+        let mut normalized = Vec::new();
+        let mut entries = Vec::new();
+        let mut residual_terms = vec![Vec::<usize>::new(); n];
+        let mut matrices = vec![vec![vec![Atom::new(); n]; n]; orders];
+        for position in &connection.positions {
+            if position.order >= orders {
+                continue;
+            }
+            context.cancellation.check()?;
+            for index in position.terms.clone() {
+                let term = &connection.terms[index];
+                let line = &segment.numerators[index];
+                if line.coefficients.is_empty() {
+                    continue;
+                }
+                let content = line
+                    .coefficients
+                    .iter()
+                    .fold(Integer::zero(), |gcd, coefficient| gcd.gcd(coefficient));
+                let constant =
+                    &(&term.constant * &scale(line.power)) * &Rational::from(content.clone());
+                let coefficients = line
+                    .coefficients
+                    .iter()
+                    .map(|coefficient| &(coefficient / &content) * constant.numerator_ref())
+                    .collect::<Vec<_>>();
+                let roots = connection.monomials[term.monomial].clone();
+                let mut expression = line_expression(&coefficients, parameter, term.imaginary);
+                let mut denominator = Atom::num(constant.denominator_ref().clone());
+                for &(factor, power) in &term.denominator {
+                    denominator *= line_expression(&segment.factors[factor], parameter, false)
+                        .pow(Atom::num(i64::from(power)));
+                }
+                expression /= denominator;
+                for &root in &roots {
+                    expression *= Atom::var(connection.roots[root].symbol);
+                }
+                matrices[position.order][position.row][position.column] += expression;
+                residual_terms[position.row].push(normalized.len());
+                normalized.push(PreparedKernelTerm {
+                    shift: position.order,
+                    row: position.row,
+                    column: position.column,
+                    roots,
+                });
+                entries.push(vec![FactoredRational {
+                    numerator: polynomial(&coefficients, term.imaginary)?,
+                    constant: constant.denominator_ref().clone(),
+                    denominator: term
+                        .denominator
+                        .iter()
+                        .map(|&(factor, power)| (factor, power as usize))
+                        .collect(),
+                }]);
+            }
+        }
+        let term_count = entries.len();
+        let zero = || {
+            Ok::<_, Error>(FactoredRational {
+                numerator: polynomial(&[], false)?,
+                constant: Integer::one(),
+                denominator: Vec::new(),
+            })
+        };
+        let residual_rows = residual_terms
+            .iter()
+            .map(|indices| {
+                if indices.is_empty() {
+                    return Ok(vec![zero()?]);
+                }
+                Ok(indices
+                    .iter()
+                    .map(|&index| entries[index][0].clone())
+                    .collect())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The registered roots with their radicands on the segment.
+        let roots = connection
+            .roots
+            .iter()
+            .zip(&segment.radicands)
+            .map(|(root, line)| {
+                let power_of = |factor: usize, power: i32| {
+                    let degree = connection.factors[factor].degree as i64;
+                    Atom::num(scale(-degree * i64::from(power)))
+                        * line_expression(&segment.factors[factor], parameter, false)
+                            .pow(Atom::num(i64::from(power)))
+                };
+                let radicand = match (&root.radicand, line) {
+                    (Radicand::Real { constant, factors }, _) => factors
+                        .iter()
+                        .fold(Atom::num(constant.clone()), |product, &(factor, power)| {
+                            product * power_of(factor, power)
+                        }),
+                    (
+                        Radicand::Complex {
+                            constant,
+                            denominator,
+                            ..
+                        },
+                        Some((real, imaginary, degree)),
+                    ) => denominator.iter().fold(
+                        Atom::num(constant * &scale(-(*degree as i64)))
+                            * (line_expression(real, parameter, false)
+                                + line_expression(imaginary, parameter, true)),
+                        |product, &(factor, power)| product * power_of(factor, -(power as i32)),
+                    ),
+                    (Radicand::Complex { .. }, None) => {
+                        return Err(Error::Numerical(
+                            "a complex radicand has no restriction".into(),
+                        ));
+                    }
+                };
+                let radicand = decoded(&radicand);
+                if radicand.is_zero() {
+                    return Err(Error::InvalidInput(
+                        "algebraic path lies identically on a root branch locus".into(),
+                    ));
+                }
+                Ok(SquareRoot {
+                    symbol: root.symbol,
+                    radicand,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut tail = Vec::new();
+        let mut root_matrix = vec![vec![Atom::new(); roots.len()]; roots.len()];
+        for (index, root) in roots.iter().enumerate() {
+            context.cancellation.check()?;
+            let r = encode_complex(&root.radicand).together().cancel();
+            tail.push(vec![r.clone()]);
+            tail.push(vec![Atom::num(1) / &r]); // zeros are branch singularities
+            let logarithmic_derivative = (r.derivative(parameter) / (&r * 2)).cancel();
+            tail.push(vec![logarithmic_derivative.clone()]);
+            root_matrix[index][index] = logarithmic_derivative;
+        }
+        // Every singular polynomial of the source, in its own row.
+        let mut domain_guards = Vec::new();
+        for (real, imaginary) in &segment.singular {
+            if real.len().max(imaginary.len()) <= 1 {
+                continue;
+            }
+            domain_guards.push(
+                (line_expression(real, parameter, false)
+                    + line_expression(imaginary, parameter, true))
+                .expand(),
+            );
+        }
+        domain_guards.sort();
+        domain_guards.dedup();
+        tail.extend(
+            domain_guards
+                .iter()
+                .map(|guard| vec![Atom::one() / encode_complex(guard)]),
+        );
+        let mut seen = ahash::HashSet::default();
+        let entries = if entries.is_empty() {
+            // A vanishing connection still needs one valid row; it belongs
+            // to no term.
+            if tail.is_empty() {
+                tail.push(vec![Atom::new()]);
+            }
+            PreparedRows::new_after(parameter, &tail, &mut seen, context)?
+        } else {
+            let terms =
+                PreparedRows::from_factored(parameter, &factors, &entries, &mut seen, context)?;
+            if tail.is_empty() {
+                terms
+            } else {
+                terms.followed_by(PreparedRows::new_after(
+                    parameter, &tail, &mut seen, context,
+                )?)?
+            }
+        };
+        let residual_entries = PreparedRows::from_factored(
+            parameter,
+            &factors,
+            &residual_rows,
+            &mut ahash::HashSet::default(),
+            context,
+        )?;
+        let root_matrix = if root_matrix.is_empty() {
+            None
+        } else {
+            Some(PreparedRows::new(parameter, &root_matrix, context)?)
+        };
+        Ok(PreparedAlgebraicSystem {
+            source: Arc::new(AlgebraicSystem {
+                system: EpsilonSystem {
+                    variable: parameter,
+                    matrices,
+                },
+                roots,
+                nonzero_conditions: domain_guards.clone(),
+            }),
+            entries,
+            normalized,
+            residual_entries,
+            residual_terms,
+            term_count,
+            root_matrix,
+            domain_guards,
+        })
+    }
+
     /// Read the immutable exact snapshot from which all profiles are compiled.
     pub fn source(&self) -> &AlgebraicSystem {
         &self.source
