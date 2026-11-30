@@ -1142,6 +1142,11 @@ impl ExactConnection {
             terms,
         })
     }
+
+    /// Number of terms of all distinct numerators.
+    pub(crate) fn numerator_terms(&self) -> usize {
+        self.numerators.iter().map(|p| p.terms.len()).sum()
+    }
 }
 
 impl Conversion<'_> {

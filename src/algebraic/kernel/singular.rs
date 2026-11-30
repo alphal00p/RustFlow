@@ -27,7 +27,7 @@ use super::*;
 use symbolica::domains::float::RoundingDirection;
 
 /// A Gaussian rational `re + i im`.
-type Gaussian = (Rational, Rational);
+pub(super) type Gaussian = (Rational, Rational);
 
 /// Bits at which the approximate zeros near the segment are kept at least.
 const ZERO_BITS: u32 = 256;
@@ -238,6 +238,18 @@ impl Singularities {
         self.points.push((zero.0.to_f64(), zero.1.to_f64()));
         self.zeros.push(zero);
         self.inclusion.push(0.0);
+    }
+
+    /// A number from [`approximate_zeros`], with a bound of its inclusion
+    /// radius. Away from the segment it keeps its binary64 distance, accurate
+    /// to `1e-6` like those of the other zeros there.
+    fn push_approximation(&mut self, zero: Gaussian, radius: f64) {
+        let (re, im) = (zero.0.to_f64(), zero.1.to_f64());
+        let distance = (re - re.clamp(0.0, 1.0)).hypot(im);
+        let near = distance <= NEAR_SEGMENT * re.abs().max(im.abs()).max(1.0);
+        self.points.push((re, im));
+        self.zeros.push(zero);
+        self.inclusion.push(if near { radius } else { 0.0 });
     }
 
     /// The approximations `zeros`, at `bits`, of all zeros of `line`, with
@@ -622,62 +634,200 @@ fn numerical_zeros(line: &[Gaussian], variable: Symbol) -> Result<(Vec<Gaussian>
     }
 }
 
-impl CanonicalKernel {
-    /// Zeros in the line parameter of every singular polynomial. A zero on the
-    /// closed segment rejects the path; that decision is exact.
-    pub(super) fn singularities(
-        &self,
-        start: &[Rational],
-        direction: &[Rational],
-        context: &RunContext,
-    ) -> Result<Singularities> {
-        let exact_start = start
-            .iter()
-            .map(|x| (x.clone(), Rational::zero()))
-            .collect::<Vec<_>>();
-        let exact_direction = direction
-            .iter()
-            .map(|x| (x.clone(), Rational::zero()))
-            .collect::<Vec<_>>();
-        let powers = linear_powers(
-            Exact,
-            &exact_start,
-            &exact_direction,
-            &self.max_exponents,
-            usize::MAX - 1,
+/// Relative accuracy of the distance of a zero from the segment that
+/// [`approximate_zeros`] must reach.
+const DISTANCE_ACCURACY: f64 = 1e-7;
+
+/// Zeros of a restriction of degree three or more in binary64 arithmetic,
+/// where their distances from the segment `[0, 1]` need no more, with bounds of
+/// their inclusion radii: `None` unless every zero lies within
+/// [`DISTANCE_ACCURACY`] of its distance from the segment of one of the
+/// returned numbers.
+///
+/// A line through a region where all invariants are much larger than a mass
+/// meets many singular surfaces next to the point where the invariants
+/// vanish: the zeros of one polynomial then lie close to each other and far
+/// from the segment. The polynomial is moved exactly to the mean of its zeros
+/// and scaled by a bound of their distances from it, which spreads such a group
+/// over the unit disk, and solved there by Aberth's iteration. The zeros of a
+/// polynomial of degree `n` lie in the union of the disks of radius
+/// `n |p(z_i)| / |a_n prod_(j != i) (z_i - z_j)|` around any distinct numbers
+/// `z_i`; the disks, with the rounding of `p(z_i)`, decide. Where they do not,
+/// repeated zeros may be the reason (a line through a singular point of the
+/// surface): the exact square-free part is tried then.
+pub(super) fn approximate_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)>> {
+    if let Some(zeros) = binary64_zeros(line) {
+        return Some(zeros);
+    }
+    let simple = square_free(line);
+    if simple.len() == line.len() {
+        return None;
+    }
+    if simple.len() == 2 {
+        let zero = quotient_of(&simple[0], &simple[1]);
+        return Some(vec![((-zero.0, -zero.1), 0.0)]);
+    }
+    binary64_zeros(&simple)
+}
+
+/// See [`approximate_zeros`].
+fn binary64_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)>> {
+    type Pair = (f64, f64);
+    let add = |a: Pair, b: Pair| (a.0 + b.0, a.1 + b.1);
+    let sub = |a: Pair, b: Pair| (a.0 - b.0, a.1 - b.1);
+    let mul = |a: Pair, b: Pair| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let modulus = |a: Pair| a.0.hypot(a.1);
+    let div = |a: Pair, b: Pair| {
+        let norm = b.0 * b.0 + b.1 * b.1;
+        let product = mul(a, (b.0, -b.1));
+        (product.0 / norm, product.1 / norm)
+    };
+    let degree = line.len() - 1;
+    // The mean of the zeros, rounded to a short binary number: the shift by
+    // it is exact.
+    let leading = &line[degree];
+    let mean = quotient_of(&line[degree - 1], leading);
+    let mean = -(&mean.0 / &Rational::from(degree as i64));
+    let mean = Rational::try_from(mean.to_f64()).ok()?;
+    let shifted = LinePolynomial(line.to_vec()).shifted(&mean, &Rational::one(), line.len());
+    // Bound of the moduli of the zeros (Fujiwara), as a power of two.
+    let ratio = |c: &Gaussian| {
+        let value = quotient_of(c, leading);
+        (value.0.to_f64(), value.1.to_f64())
+    };
+    let mut exponent = i32::MIN;
+    for (power, coefficient) in shifted[..degree].iter().enumerate() {
+        if Exact.is_zero(coefficient) {
+            continue;
+        }
+        // The size of the exact quotient, also beyond the binary64 range.
+        let quotient = quotient_of(coefficient, leading);
+        let bits = |x: &Rational| {
+            if x.is_zero() {
+                i64::MIN
+            } else {
+                x.numerator_ref().significant_bits() as i64
+                    - x.denominator_ref().significant_bits() as i64
+                    + 1
+            }
+        };
+        let size = bits(&quotient.0).max(bits(&quotient.1)) + 1;
+        let n = (degree - power) as i64;
+        exponent = exponent.max((size.div_euclid(n) + 2) as i32);
+    }
+    if exponent == i32::MIN || exponent.abs() > 500 {
+        return None;
+    }
+    let scale = Rational::try_from(power_of_two(exponent)).ok()?;
+    let mut power = Rational::one();
+    let mut coefficients = Vec::with_capacity(line.len());
+    for coefficient in shifted.iter().rev() {
+        // a_(n - k) scale^-k / a_n
+        coefficients.push(ratio(&(&coefficient.0 / &power, &coefficient.1 / &power)));
+        power = &power * &scale;
+    }
+    coefficients.reverse();
+    let evaluate = |z: Pair| {
+        let mut value = (0.0, 0.0);
+        let mut slope = (0.0, 0.0);
+        let mut size = 0.0;
+        for &c in coefficients.iter().rev() {
+            slope = add(mul(slope, z), value);
+            value = add(mul(value, z), c);
+            size = size * modulus(z) + modulus(c);
+        }
+        (value, slope, size)
+    };
+    // Aberth's iteration from points of a circle without symmetry.
+    let mut zeros = (0..degree)
+        .map(|k| {
+            let angle = 0.7 + std::f64::consts::TAU * (k as f64 + 0.25) / degree as f64;
+            (0.6 * angle.cos(), 0.6 * angle.sin())
+        })
+        .collect::<Vec<Pair>>();
+    for _ in 0..200 {
+        let mut change = 0.0_f64;
+        for i in 0..degree {
+            let (value, slope, size) = evaluate(zeros[i]);
+            if modulus(value) <= 4.0 * f64::EPSILON * size {
+                continue;
+            }
+            let newton = div(value, slope);
+            let mut attraction = (0.0, 0.0);
+            for j in (0..degree).filter(|&j| j != i) {
+                attraction = add(attraction, div((1.0, 0.0), sub(zeros[i], zeros[j])));
+            }
+            let step = div(newton, sub((1.0, 0.0), mul(newton, attraction)));
+            if !step.0.is_finite() || !step.1.is_finite() {
+                return None;
+            }
+            zeros[i] = sub(zeros[i], step);
+            change = change.max(modulus(step));
+        }
+        if change <= 1e-15 {
+            break;
+        }
+    }
+    let p = Precision { bits: ZERO_BITS };
+    let unit = power_of_two(exponent);
+    let origin = Ring::rational(p, &mean, &Rational::zero());
+    let mut result = Vec::with_capacity(degree);
+    for i in 0..degree {
+        let (value, _, size) = evaluate(zeros[i]);
+        let bound = modulus(value) + 16.0 * degree as f64 * f64::EPSILON * size;
+        let separation = (0..degree)
+            .filter(|&j| j != i)
+            .map(|j| modulus(sub(zeros[i], zeros[j])))
+            .product::<f64>();
+        // With the rounding of the radius itself.
+        let radius = degree as f64 * bound / separation * unit * (1.0 + 1e-9);
+        let zero = C::new(
+            Float::with_val(ZERO_BITS, zeros[i].0 * unit) + &origin.re,
+            Float::with_val(ZERO_BITS, zeros[i].1 * unit),
         );
+        let zero = p.round(&zero);
+        let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
+        let distance = (re - re.clamp(0.0, 1.0)).hypot(im);
+        // Also when any of them is not a number.
+        if !(radius <= DISTANCE_ACCURACY * distance) {
+            return None;
+        }
+        let zero = (zero.re.try_to_rational()?, zero.im.try_to_rational()?);
+        result.push((zero, radius));
+    }
+    Some(result)
+}
+
+impl Singularities {
+    /// Zeros in the line parameter of the restrictions of all singular
+    /// polynomials of a `connection`, as errors call it. A zero on the closed
+    /// segment `[0, 1]` rejects the path; that decision is exact. With
+    /// `approximate`, zeros whose distances from the segment binary64 arithmetic
+    /// resolves are not refined further.
+    pub(super) fn of_lines(
+        connection: &str,
+        lines: impl Iterator<Item = Vec<Gaussian>>,
+        approximate: bool,
+        context: &RunContext,
+    ) -> Result<Self> {
         let variable = symbol!("symbolica_amflow::canonical_kernel_parameter");
         let on_path = || {
-            Error::Unsupported(
-                "straight path meets a singular point of the canonical connection; use explicit prescribed physical transport".into(),
-            )
+            Error::Unsupported(format!(
+                "straight path meets a singular point of the {connection}; use explicit prescribed physical transport"
+            ))
         };
         let mut zeros = Singularities {
             points: Vec::new(),
             zeros: Vec::new(),
             inclusion: Vec::new(),
         };
-        for polynomial in &self.singular {
+        for line in lines {
             context.cancellation.check()?;
-            let coefficients = polynomial
-                .groups
-                .iter()
-                .flat_map(|group| &group.terms)
-                .map(|term| {
-                    (
-                        (term.re.clone(), term.im.clone()),
-                        term.exponents.as_slice(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let line = trim(exact_line_polynomial(
-                coefficients.iter().map(|(c, e)| (c, *e)),
-                &powers,
-            ));
+            let line = trim(line);
             if line.len() == 1 && Exact.is_zero(&line[0]) {
-                return Err(Error::InvalidInput(
-                    "straight path lies identically on a singular surface of the canonical connection".into(),
-                ));
+                return Err(Error::InvalidInput(format!(
+                    "straight path lies identically on a singular surface of the {connection}"
+                )));
             }
             // Both ends are tested exactly: the start is the constant term and
             // the destination the sum of all coefficients.
@@ -732,6 +882,12 @@ impl CanonicalKernel {
                     if vanishes_inside(&line) {
                         return Err(on_path());
                     }
+                    if let Some(found) = approximate.then(|| approximate_zeros(&line)).flatten() {
+                        for (zero, radius) in found {
+                            zeros.push_approximation(zero, radius);
+                        }
+                        continue;
+                    }
                     let (polynomial, bits, found) = numerical_zeros(&line, variable)?;
                     zeros.push_approximations(&polynomial, bits, found, |bits| {
                         solved(&polynomial, variable, bits)
@@ -740,5 +896,47 @@ impl CanonicalKernel {
             }
         }
         Ok(zeros)
+    }
+}
+
+impl CanonicalKernel {
+    /// Zeros in the line parameter of every singular polynomial. A zero on the
+    /// closed segment rejects the path; that decision is exact.
+    pub(super) fn singularities(
+        &self,
+        start: &[Rational],
+        direction: &[Rational],
+        context: &RunContext,
+    ) -> Result<Singularities> {
+        let exact_start = start
+            .iter()
+            .map(|x| (x.clone(), Rational::zero()))
+            .collect::<Vec<_>>();
+        let exact_direction = direction
+            .iter()
+            .map(|x| (x.clone(), Rational::zero()))
+            .collect::<Vec<_>>();
+        let powers = linear_powers(
+            Exact,
+            &exact_start,
+            &exact_direction,
+            &self.max_exponents,
+            usize::MAX - 1,
+        );
+        let lines = self.singular.iter().map(|polynomial| {
+            let coefficients = polynomial
+                .groups
+                .iter()
+                .flat_map(|group| &group.terms)
+                .map(|term| {
+                    (
+                        (term.re.clone(), term.im.clone()),
+                        term.exponents.as_slice(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            exact_line_polynomial(coefficients.iter().map(|(c, e)| (c, *e)), &powers)
+        });
+        Singularities::of_lines("canonical connection", lines, false, context)
     }
 }

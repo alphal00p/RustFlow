@@ -32,16 +32,20 @@ pub(crate) fn real_coordinates(
                     "a path point must specify exactly the physical variables".into(),
                 )
             })?;
-            let value = value.together().cancel();
-            if let AtomView::Num(n) = value.as_view()
-                && let Coefficient::Complex(c) = n.get_coeff_view().to_owned()
-                && c.im.is_zero()
-            {
-                return Ok(c.re);
-            }
-            Err(Error::Unsupported(
-                "exact restriction to a segment requires real rational coordinates".into(),
-            ))
+            let number = |value: &Atom| match value.as_view() {
+                AtomView::Num(n) => match n.get_coeff_view().to_owned() {
+                    Coefficient::Complex(c) if c.im.is_zero() => Some(c.re),
+                    _ => None,
+                },
+                _ => None,
+            };
+            number(value)
+                .or_else(|| number(&value.together().cancel()))
+                .ok_or_else(|| {
+                    Error::Unsupported(
+                        "exact restriction to a segment requires real rational coordinates".into(),
+                    )
+                })
         })
         .collect()
 }
@@ -106,6 +110,41 @@ pub(crate) fn product(a: &[Integer], b: &[Integer]) -> Vec<Integer> {
     for (i, x) in a.iter().enumerate() {
         for (j, y) in b.iter().enumerate() {
             Z.add_mul_assign(&mut result[i + j], x, y);
+        }
+    }
+    result
+}
+
+/// The coefficients in `m` of `2^(bits degree) p((center + unit m) / 2^bits)`
+/// for integers `center` and `unit`: an exact Taylor shift by repeated
+/// synthetic division.
+pub(crate) fn shifted(
+    coefficients: &[Integer],
+    center: &Integer,
+    unit: &Integer,
+    bits: usize,
+) -> Vec<Integer> {
+    let Some(degree) = coefficients.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let mut result = coefficients
+        .iter()
+        .enumerate()
+        .map(|(power, coefficient)| coefficient << (bits * (degree - power)))
+        .collect::<Vec<_>>();
+    if !center.is_zero() {
+        for lowest in 0..degree {
+            for power in (lowest..degree).rev() {
+                let (head, tail) = result.split_at_mut(power + 1);
+                Z.add_mul_assign(&mut head[power], &tail[0], center);
+            }
+        }
+    }
+    if !unit.is_one() {
+        let mut power = Integer::one();
+        for coefficient in result.iter_mut().skip(1) {
+            power = &power * unit;
+            *coefficient = &*coefficient * &power;
         }
     }
     result

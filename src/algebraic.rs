@@ -36,7 +36,9 @@ use crate::{
 };
 pub use canonical::CanonicalAlgebraicSystem;
 pub(crate) use kernel::KERNEL_PROVENANCE;
-pub use kernel::{CanonicalKernel, KernelDiagnostics, KernelRequest, KernelSolution};
+pub use kernel::{
+    AlgebraicKernel, CanonicalKernel, KernelDiagnostics, KernelRequest, KernelSolution,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 
