@@ -6999,12 +6999,13 @@ fn adversarial_root_and_range_sweep_stays_within_reported_errors() -> Result<()>
     //      (x - a)^2 + b^2 with a inside, x - 1 - b and the cubic
     //      (x - 1)(x^2 + 1) - 2 b;
     //  10. nearly lacunary root letters r, r^3 and 2 + r with
-    //      r^2 = 1 + 2^-e x + (x/c)^q;
+    //      r^2 = 1 + 2^-e x + (x/c)^q, e from 10 to 200;
     //  11. letters c0 + (z x^k + w) r along z = 0 and c0 + ((x - z) x^k + w) r
     //      along x = z, with w = 0 or 1 and r^2 = 1 + x/b: groups that vanish
     //      along the path;
     //  12. radicands ((b + x) p(x) + z)/(b + x) along z = 0, polynomials there,
-    //      with p = 1 + 2^-e x + (x/c)^q, in the letters r^2, r and 2 + r;
+    //      with p = 1 + 2^-e x + (x/c)^q, e from 10 to 200, in the letters r^2,
+    //      r and 2 + r;
     //  13. letters 1 + r (y^a x^j + y^b x^K) with r^2 = 4 y along y = 1/4,
     //      polynomials with a constant root of degree K from 16 to 64.
     // Two or three epsilon orders, settings from double-double 16 + 4 to
@@ -7418,7 +7419,7 @@ fn adversarial_root_and_range_sweep_stays_within_reported_errors() -> Result<()>
                 )
             }
             10 => {
-                let e = random.range(40, 200) as u64;
+                let e = random.range(10, 200) as u64;
                 let q = random.range(5, 12) as u64;
                 let c = random.range(2, 6);
                 let radicand = format!("1 + x/2^{e} + (x/{c})^{q}");
@@ -7493,7 +7494,7 @@ fn adversarial_root_and_range_sweep_stays_within_reported_errors() -> Result<()>
                 )
             }
             12 => {
-                let e = random.range(40, 200) as u64;
+                let e = random.range(10, 200) as u64;
                 let q = random.range(5, 12) as u64;
                 let c = random.range(2, 6);
                 let b = random.range(2, 12);
@@ -8531,5 +8532,161 @@ fn constants_below_the_binary64_range_keep_their_moduli() -> Result<()> {
         },
     )?;
     both_covered("2^-1184 dlog(4 - x) from 2^1010, 30/10, order 24", calls);
+    Ok(())
+}
+
+#[test]
+fn root_letters_with_a_burst_above_a_faster_mode_complete() -> Result<()> {
+    // Gemini's confirmation review of PR #37 (third round): elementary root
+    // letters whose logarithmic derivative has a lacunary mode, bursts every
+    // four or more terms, next to a faster-decaying one, such as the pole of
+    // 2 + x or a term x/1000. A burst at the third-last index rises above the
+    // trough of the faster mode in the block before it, so the cube root of
+    // the ratio of the two blocks read as growth, and every halving was
+    // refused; main completes them in one to five steps. The decay now comes
+    // from the previous burst where the last block rises. Unit boundary,
+    // principal sheet, both entry points.
+    let reference = Precision { bits: 2048 };
+    let q = |n: i64, d: i64| Rational::from((n, d));
+    let root = |value: &Rational| principal_sqrt(reference, &reference.rational(value));
+    let product = |a: &Rational, b: &ComplexFloat| reference.mul(&reference.rational(a), b);
+    // (letter, radicand, end, L(0), L(end), digits, guard, series order)
+    let quarter = q(1, 4);
+    let cases = vec![
+        (
+            "(2 + x)*r",
+            "1 + x^4",
+            quarter.clone(),
+            reference.i(2),
+            product(&q(9, 4), &root(&q(257, 256))),
+            16,
+            4,
+            80,
+        ),
+        (
+            "(2 + x)*r",
+            "1 + x^4",
+            q(1, 1),
+            reference.i(2),
+            product(&q(3, 1), &root(&q(2, 1))),
+            16,
+            4,
+            80,
+        ),
+        (
+            "r",
+            "(2 + x)*(1 + x^4)",
+            quarter.clone(),
+            root(&q(2, 1)),
+            root(&(&q(9, 4) * &q(257, 256))),
+            16,
+            4,
+            80,
+        ),
+        (
+            "r",
+            "(2 + x)*(1 + x^4)",
+            q(1, 1),
+            root(&q(2, 1)),
+            root(&q(6, 1)),
+            16,
+            4,
+            80,
+        ),
+        (
+            "(3 + x)*r",
+            "1 + x^7",
+            quarter.clone(),
+            reference.i(3),
+            product(&q(13, 4), &root(&(&q(1, 1) + &q(1, 4).pow(7)))),
+            12,
+            6,
+            48,
+        ),
+        (
+            "(2 + x)*r",
+            "1 + x^6",
+            quarter.clone(),
+            reference.i(2),
+            product(&q(9, 4), &root(&(&q(1, 1) + &q(1, 4).pow(6)))),
+            16,
+            4,
+            80,
+        ),
+        (
+            "r",
+            "(7 + x)*(256 + x^4)",
+            q(1, 1),
+            root(&q(7 * 256, 1)),
+            root(&q(8 * 257, 1)),
+            16,
+            4,
+            80,
+        ),
+        (
+            "r",
+            "1 + x/1000 + (x/4)^9",
+            q(1, 1),
+            reference.i(1),
+            root(&(&(&q(1, 1) + &q(1, 1000)) + &q(1, 4).pow(9))),
+            16,
+            4,
+            80,
+        ),
+        (
+            "r",
+            "1 + x/10000 + (x/4)^6",
+            q(1, 1),
+            reference.i(1),
+            root(&(&(&q(1, 1) + &q(1, 10000)) + &q(1, 4).pow(6))),
+            16,
+            4,
+            80,
+        ),
+    ];
+    let start = [reference.i(1), reference.zero()];
+    for (letter, radicand, end, first, value, digits, guard, order) in cases {
+        let flow = scalar_flow(&["x"], &[(letter, "1")], &[("r", radicand)])?;
+        let lambda = reference.log(&reference.div(&value, &first));
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        let calls = scalar_calls(
+            reference,
+            &flow,
+            &Rational::zero(),
+            &end,
+            Some(principal(&["r"])),
+            &start,
+            &expected,
+            &FlowOptions {
+                series_order: order,
+                ..truncation_options(digits, guard)
+            },
+        )?;
+        both_covered(
+            &format!("{letter}, r^2 = {radicand} to {end}, {digits}/{guard}, order {order}"),
+            calls,
+        );
+    }
+    // The same mode next to a vanishing group: 1 + x/1000 + (x/4)^9 + z r
+    // along z = 0.
+    let flow = scalar_flow(
+        &["x", "z"],
+        &[("1 + x/1000 + (x/4)^9 + z*r", "1")],
+        &[("r", "1 + x/4")],
+    )?;
+    let lambda = reference.log(&reference.rational(&(&(&q(1, 1) + &q(1, 1000)) + &q(1, 4).pow(9))));
+    let expected = scalar_logarithm(reference, &lambda, &start);
+    let calls = rows_calls(
+        reference,
+        &flow,
+        &point(&[("x", "0"), ("z", "0")]),
+        &point(&[("x", "1"), ("z", "0")]),
+        Some(principal(&["r"])),
+        &column(&start),
+        &column(&expected),
+        &truncation_options(16, 4),
+        60,
+    )?;
+    both_covered("1 + x/1000 + (x/4)^9 + z r along z = 0, 16/4", calls);
     Ok(())
 }

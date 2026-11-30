@@ -977,6 +977,25 @@ fn observed_tails_scale_with_the_step_and_see_growth_in_their_last_terms() {
             .bound(38, 1.0, &span_powers(1.0, 39), 0.25)
             .is_some()
     );
+    // A burst of a lacunary mode, every four terms and falling by 1/4 per
+    // term, above the trough of a faster one falling by 1/8 (the logarithm
+    // of (2 + x) r with r^2 = 1 + x^4 on a step of 1/4): it falls from the
+    // previous burst, not from the trough before it.
+    let two_modes = (0..38)
+        .map(|k| {
+            0.125_f64.powi(k) / 2.0
+                + if k % 4 == 3 {
+                    2.0 * 0.25_f64.powi(k)
+                } else {
+                    0.0
+                }
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        observed(two_modes)
+            .bound(38, 1.0, &span_powers(1.0, 39), 0.25)
+            .is_some()
+    );
     // The same blocks falling are continued.
     for terms in [
         vec![1.0, 0.0, 0.0, 0.0, 0.0, 1e-6, 0.0, 0.0, 0.0],

@@ -97,23 +97,27 @@ fn observed_tail(terms: &[f64], ratio: f64) -> Option<f64> {
 const INSIGNIFICANT: f64 = 1.0 / (1u64 << 40) as f64;
 
 /// The geometric tail of a series from its last six terms, carried by their
-/// observed decay where that is slower than `ratio`: of the largest of the
-/// last three over the largest of the three before; where those are
-/// insignificant next to it (below [`INSIGNIFICANT`] of it), the smallest
-/// decay to it from a significant term before them, at their separation; and
-/// where the last three vanish, the same for the three before them. `None` where that decay
-/// exceeds [`OBSERVED_DECAY_LIMIT`], where no earlier term is significant, and
-/// where the last significant term of the last six rises above every
-/// significant one before it there carried by that limit (growth that the
-/// largest terms of two blocks miss). NaN where a term is.
+/// observed decay where that is slower than `ratio`. That is the decay of the
+/// block of three whose largest term is the last nonzero one of the last six
+/// (the last three, or the three before where those vanish): where the last
+/// three are no larger than the three before, the cube root of the ratio of
+/// their largest terms; otherwise the smallest decay to the block's largest
+/// term from a significant earlier term (not below [`INSIGNIFICANT`] of it),
+/// at their separation. That is the decay from the previous burst of a
+/// lacunary series, and of a slower mode whose burst rises above the trough
+/// of a faster one (`(2 + x) r` with `r^2 = 1 + x^4`). `None` where that decay
+/// exceeds [`OBSERVED_DECAY_LIMIT`] or no earlier term is significant, where
+/// the last significant term of the last six rises above every significant
+/// earlier term carried to it by that limit per term, and where the last
+/// three significant terms of the last six are consecutive and each exceeds
+/// that limit times the one before (growth after a decay or a gap). NaN where
+/// a term is.
 fn last_tail(terms: &[f64], ratio: f64) -> Option<f64> {
     let n = terms.len();
     let mut decay = ratio;
     if n >= 7 && !terms.iter().any(|term| term.is_nan()) {
         let largest = |range: Range<usize>| terms[range].iter().copied().fold(0.0, f64::max);
         let (last, before) = (largest(n - 3..n), largest(n - 6..n - 3));
-        // The block of three whose largest term is the last nonzero one of
-        // the last six, and that term.
         let (end, top) = if last > 0.0 {
             (n - 3, last)
         } else {
@@ -121,16 +125,9 @@ fn last_tail(terms: &[f64], ratio: f64) -> Option<f64> {
         };
         if top > 0.0 {
             let significant = |term: f64| term > 0.0 && term >= top * INSIGNIFICANT;
-            let observed = if end == n - 3 && significant(before) {
+            let observed = if end == n - 3 && before >= last {
                 (last / before).cbrt()
             } else {
-                // A lacunary series whose terms nearly vanish in the block
-                // before, as between the bursts of `(x/4)^9` in a logarithm:
-                // the smallest decay to the largest term of the block from an
-                // earlier significant term, at their separation, which is
-                // that from the previous burst rather than from the smaller
-                // terms that follow it. A series whose last terms rise from
-                // insignificant ones has none.
                 let position = (end..end + 3)
                     .max_by(|&i, &j| terms[i].total_cmp(&terms[j]))
                     .unwrap_or(end + 2);
@@ -141,12 +138,23 @@ fn last_tail(terms: &[f64], ratio: f64) -> Option<f64> {
                     .map(|(index, &earlier)| (top / earlier).powf(1.0 / (position - index) as f64))
                     .reduce(f64::min)?
             };
-            if let Some(latest) = (n - 6..n).rev().find(|&j| significant(terms[j])) {
-                let envelope = (n - 6..latest)
+            let recent = (n - 6..n)
+                .filter(|&j| significant(terms[j]))
+                .collect::<Vec<_>>();
+            if let Some(&latest) = recent.last() {
+                let envelope = (0..latest)
                     .filter(|&i| significant(terms[i]))
                     .map(|i| terms[i] * OBSERVED_DECAY_LIMIT.powi((latest - i) as i32))
                     .reduce(f64::max);
                 if envelope.is_some_and(|envelope| terms[latest] > envelope) {
+                    return None;
+                }
+                if let [.., a, b, c] = recent[..]
+                    && b == a + 1
+                    && c == b + 1
+                    && terms[b] > OBSERVED_DECAY_LIMIT * terms[a]
+                    && terms[c] > OBSERVED_DECAY_LIMIT * terms[b]
+                {
                     return None;
                 }
             }
