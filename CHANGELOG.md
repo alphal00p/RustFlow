@@ -6,28 +6,36 @@
 - Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
   transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR,
   with shared-reference calls for concurrent use; the checked `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
-  - Exact: whether a singular polynomial vanishes on the closed segment (closed forms up to degree two, quadratic zeros from
-    the exact discriminant, Descartes' rule and Sturm's theorem beyond); the chart centers; the restrictions of root-free
-    radicands and letter parts to the segment, Taylor-shifted to each chart center before rounding; letter parts `P + Q m`
-    whose terms cancel, from the exact restrictions of `P`, `Q` and the norm `P^2 - Q^2 m^2`; every radicand with its
-    constant content; the root sheets at both ends of the segment, from the exact radicand values there. Each chart is
-    expanded in its own step.
+  - Exact: whether a singular polynomial vanishes on the closed segment (closed forms up to degree two, quadratic zeros
+    from the exact discriminant, Descartes' rule and Sturm's theorem beyond); linear zeros, real or complex; lower
+    bounds of the distances of the zeros from the chart centers (the zeros of a polynomial with a zero next to the
+    segment with inclusion radii from their Weierstrass corrections and the bounds of their rounding, computed again at
+    up to 2048 bits where those are not small next to their distance from the segment; distances below the binary64
+    resolution from the exact center, rounded down); the chart centers; the restrictions of root-free radicands and
+    letter parts to the segment, Taylor-shifted to each chart center before rounding; letter parts `P + Q m` whose terms
+    cancel, from the exact restrictions of `P`, `Q` and the norm `P^2 - Q^2 m^2`; every radicand with its constant
+    content; the root sheets at both ends of the segment, from the exact radicand values there. Each chart is expanded
+    in its own step.
   - Error estimate per step from a bound of the truncation over the whole step by moduli: the products that the
     recurrence leaves out, and the tails of the letters' series beyond the order, which letters that are polynomials
-    along the segment bound through their exact remainder `L' - L S` and their zeros, with every coefficient tested
-    against the double-double domain and tiny quotients scaled in MPFR (even powers of roots with polynomial radicands
-    reduced to such polynomials and restricted exactly; roots constant along the segment, also as proportional
-    quotients). Letters with roots that vary there: an estimate from all their terms, expanded past a bound of their
-    order of vanishing from their norm (`2^rank D` from the restricted degrees, a stationary variable adding nothing),
-    and a shorter step where the last terms still fall more slowly than one half. The differential defect at the end and
-    the middle of the step and the solution's Taylor tail as further checks; and the rounding (letter parts by the
-    cancellation of the terms of their value and of their derivative coefficients, each term with its count of rounded
-    factors). A chart whose first step is rejected while a polynomial letter has a higher degree than the order is
-    expanded to that degree. Propagated by a weighted Dyson bound and componentwise through the sparse connection, the
-    rounding and the tails of its entries included; the smaller bound is reported. The binary64 accounts never vanish
-    below its range (rounding units by exponent arithmetic, letter estimates, constants' moduli and products of moduli
-    below the normal range with a wide exponent, positive floors, floors of supplied evidence rounded upward beyond 307
-    digits), and a weighted bound that overflows loses the minimum.
+    along the segment bound through their exact remainder `L' - L S` and their zeros, with the largest coefficient of
+    the whole restriction tested against the double-double domain and tiny quotients scaled in MPFR, and beyond the
+    degree 1024 through their zeros alone (even powers of roots with polynomial radicands reduced to such polynomials
+    and restricted exactly; radicands polynomial along the segment where the restricted denominator divides the
+    numerator exactly; groups whose polynomial factor vanishes along the segment left out where the degrees of the
+    moving variables make a part long). Letters with roots that vary there: an estimate from all their terms, expanded
+    past a bound of their order of vanishing from their norm (`2^rank D` from the degrees of the restricted factors),
+    and a shorter step where the last terms still fall more slowly than one half (for a lacunary series from its
+    previous burst), or rise within the last six; on a step whose powers leave the binary64 range the terms are formed
+    with wide exponents. The differential defect at the end and the middle of the step and the solution's Taylor tail as
+    further checks; and the rounding (letter parts by the cancellation of the terms of their value and of their
+    derivative coefficients, each term with its count of rounded factors). A chart whose first step is rejected while a
+    polynomial letter has a higher degree than the order is expanded to that degree. Propagated by a weighted Dyson
+    bound and componentwise through the sparse connection, the rounding and the tails of its entries included; the
+    smaller bound is reported. The binary64 accounts never vanish below its range (rounding units by exponent
+    arithmetic, letter estimates, constants' moduli and products of moduli below the normal range with a wide exponent,
+    positive floors, floors of supplied evidence rounded upward beyond 307 digits), a whole-step bound or integral
+    beyond that range shortens the step, and a weighted bound that overflows loses the minimum.
   - Double-double arithmetic only inside one domain: each component of every imported or formed number zero or of a modulus
     in `[2^-400, 2^400]`, and components of coefficients of the solution also below it when their error bound lies in it;
     MPFR otherwise, from the start or after the double-double run. A double-double run whose rounding exceeds its budget is
