@@ -1357,7 +1357,7 @@ fn tiny_boundary_errors_survive() {
             .unwrap();
             let grown = errors[0][0].clone() * Float::with_val(120, 10_000);
             assert!(solution.errors[0][0] >= grown, "{value} {error}");
-            let moved = vec![vec![P.add(&values[0][0], &real(error))]];
+            let moved = [vec![P.add(&values[0][0], &real(error))]];
             check(
                 &solution,
                 &[vec![P.scale(&moved[0][0], 10_000, 1)]],

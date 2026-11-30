@@ -988,7 +988,7 @@ mod fixed {
             let high = remainder << HALF | value >> HALF;
             let low = (high % divisor) << HALF | value & ((1 << HALF) - 1);
             remainder = low % divisor;
-            *digit = i128::from((high / divisor) << HALF | low / divisor);
+            *digit = i128::from(((high / divisor) << HALF) | (low / divisor));
         }
         let Some(top) = digits.iter().rposition(|&digit| digit != 0) else {
             return;
@@ -1010,7 +1010,7 @@ mod fixed {
         // starts at bit `offset + 58 d` of the sum.
         let offset = scale - sum_scale + i64::from(DIGIT) * (1 + count as i64);
         let mut result = [0_i64; MOST_DIGITS];
-        for index in 0..count {
+        for (index, target) in result.iter_mut().take(count).enumerate() {
             let bit = offset + i64::from(DIGIT) * index as i64;
             let limb = bit.div_euclid(i64::from(DIGIT));
             let shift = bit.rem_euclid(i64::from(DIGIT)) as u32;
@@ -1027,7 +1027,7 @@ mod fixed {
                 (at(limb) >> shift | at(limb + 1) << (DIGIT - shift)) & MASK
             };
             let value = value as i64;
-            result[index] = if negative { -value } else { value };
+            *target = if negative { -value } else { value };
         }
         table.set(series, power, &result[..count]);
     }
@@ -1058,13 +1058,17 @@ mod tests {
                     _ => self.next(),
                 };
                 value = &(&value << 64_usize) + &Integer::from(piece);
-                if self.next() % 8 == 0 && value.is_zero() {
+                if self.next().is_multiple_of(8) && value.is_zero() {
                     return value;
                 }
             }
             let surplus = value.significant_bits() as usize - bits;
             value = &value >> surplus;
-            if self.next() % 2 == 0 { -value } else { value }
+            if self.next().is_multiple_of(2) {
+                -value
+            } else {
+                value
+            }
         }
     }
 
@@ -1113,7 +1117,7 @@ mod tests {
         let zero = RealArithmetic::zero(Q);
         for _ in 0..300 {
             let (a, mut b) = (number(random), number(random));
-            if random.next() % 3 == 0 {
+            if random.next().is_multiple_of(3) {
                 // Close to a: cancellation.
                 let bits = 1 + (random.next() % 40) as usize;
                 b = (&a.0 + &random.integer(bits), a.1);
@@ -1196,19 +1200,19 @@ mod tests {
                 let start = couplings.len();
                 for coupling_order in 0..count {
                     for column in 0..dimension {
-                        if random.next() % 3 == 0 {
+                        if random.next().is_multiple_of(3) {
                             continue;
                         }
                         couplings.push(Coupling {
                             order: coupling_order,
                             column,
-                            imaginary: random.next() % 2 == 0,
+                            imaginary: random.next().is_multiple_of(2),
                             position: couplings.len(),
                         });
                         // Entries of very different size, some of them zero.
                         let size = (random.next() % 300) as i64 - 150;
                         let decay = (random.next() % 4) as i64;
-                        let vanishing = random.next() % 7 == 0;
+                        let vanishing = random.next().is_multiple_of(7);
                         matrix.extend((0..order).map(|l| {
                             if vanishing {
                                 Limbs::ZERO
@@ -1223,7 +1227,7 @@ mod tests {
             let values = (0..dimension * count)
                 .map(|_| {
                     let size = (random.next() % 100) as i64 - 50;
-                    let imaginary = if random.next() % 4 == 0 {
+                    let imaginary = if random.next().is_multiple_of(4) {
                         Limbs::ZERO
                     } else {
                         number(random, size)
@@ -1232,7 +1236,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let active = (0..dimension * count)
-                .map(|_| random.next() % 9 != 0)
+                .map(|_| !random.next().is_multiple_of(9))
                 .collect::<Vec<_>>();
             let layout = Layout {
                 dimension,
@@ -1415,7 +1419,7 @@ mod tests {
         let layout = Layout {
             dimension: 1,
             count: 1,
-            rows: &[0..1],
+            rows: std::slice::from_ref(&(0..1)),
             couplings: &couplings,
             active: &[true],
         };

@@ -185,18 +185,13 @@ pub(super) trait RealArithmetic: Copy {
         context: &RunContext,
     ) -> Result<SolutionSeries<Self::Number>> {
         let n = layout.dimension;
-        let start = |part: fn(&(Self::Number, Self::Number)) -> &Self::Number| {
-            values
-                .iter()
-                .map(|value| {
-                    let mut series = Vec::with_capacity(order + 1);
-                    series.push(part(value).clone());
-                    series
-                })
-                .collect::<Vec<_>>()
+        let start = |value: &Self::Number| {
+            let mut series = Vec::with_capacity(order + 1);
+            series.push(value.clone());
+            series
         };
-        let mut real = start(|value| &value.0);
-        let mut imaginary = start(|value| &value.1);
+        let mut real = values.iter().map(|(x, _)| start(x)).collect::<Vec<_>>();
+        let mut imaginary = values.iter().map(|(_, y)| start(y)).collect::<Vec<_>>();
         for k in 0..order {
             context.cancellation.check()?;
             let divisor = self.small(k + 1);
@@ -934,13 +929,13 @@ mod tests {
                 let start = couplings.len();
                 for coupling_order in 0..count {
                     for column in 0..dimension {
-                        if random.next() % 3 != 0 {
+                        if !random.next().is_multiple_of(3) {
                             continue;
                         }
                         couplings.push(Coupling {
                             order: coupling_order,
                             column,
-                            imaginary: random.next() % 2 == 0,
+                            imaginary: random.next().is_multiple_of(2),
                             position: couplings.len(),
                         });
                         matrix.extend((0..order).map(|l| random.number(-(l as i32))));
@@ -1027,7 +1022,7 @@ mod tests {
                 }
                 let surplus = (value.significant_bits() as usize).saturating_sub(bits);
                 value = &value >> surplus;
-                if random.next() % 2 == 0 {
+                if random.next().is_multiple_of(2) {
                     value = -value;
                 }
                 let scaled = DoubleDouble.scaled(&value);

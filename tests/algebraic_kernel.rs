@@ -696,7 +696,7 @@ fn inverse(matrix: &[Vec<Atom>]) -> Vec<Vec<Atom>> {
 #[test]
 fn random_gauge_transformed_systems_lie_within_their_errors() {
     let cases = cases(40);
-    let mut random = Random(0x5EED_0F_A1_6E_B2_A1);
+    let mut random = Random(0x005E_ED0F_A16E_B2A1);
     let (mut completed, mut refused, mut largest) = (0, 0, 0.0_f64);
     let (mut inaccurate, mut turned) = (0, 0);
     for case in 0..cases {
@@ -2351,9 +2351,12 @@ fn canonical_systems_agree_with_the_canonical_kernel() {
     }
 }
 
+/// A line of the banana and the fractions of it between which a segment runs.
+type BananaSegment<'a> = (&'a str, (i64, i64), (i64, i64));
+
 /// The three-loop banana with unequal masses on its recorded lines, 15 masters
 /// with a coupled `A_0`, against the general transport of the compiled lines.
-fn banana_segments(segments: &[(&str, (i64, i64), (i64, i64))], digits: u32) {
+fn banana_segments(segments: &[BananaSegment<'_>], digits: u32) {
     use std::time::Instant;
     use symbolica_amflow::diffexp::{EpsilonBoundary, EpsilonSystem};
     let fixture: serde_json::Value =

@@ -789,6 +789,7 @@ fn binary64_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)>> {
         let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
         let distance = (re - re.clamp(0.0, 1.0)).hypot(im);
         // Also when any of them is not a number.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(radius <= DISTANCE_ACCURACY * distance) {
             return None;
         }

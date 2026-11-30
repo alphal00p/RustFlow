@@ -61,6 +61,9 @@ pub(crate) struct LineNumerator {
     pub(crate) power: i64,
 }
 
+/// Real and imaginary part of a polynomial along a segment, and its degree there.
+type LineRadicand = (Vec<Integer>, Vec<Integer>, usize);
+
 /// An [`ExactConnection`] restricted to a segment.
 ///
 /// The `dl` component of one term is
@@ -85,7 +88,7 @@ pub(crate) struct Segment<'a> {
     pub(crate) singular: Vec<(Vec<Integer>, Vec<Integer>)>,
     /// Real and imaginary parts of the numerator `q^degree (A + i B)` of every
     /// complex radicand with its degree, in the order of the roots.
-    pub(crate) radicands: Vec<Option<(Vec<Integer>, Vec<Integer>, usize)>>,
+    pub(crate) radicands: Vec<Option<LineRadicand>>,
 }
 
 /// Integer polynomials in the segment parameter of every needed monomial.

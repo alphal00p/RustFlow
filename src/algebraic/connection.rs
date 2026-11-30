@@ -210,6 +210,9 @@ pub(crate) enum Radicand<P> {
     },
 }
 
+/// A constant and the powers of factors, by their indices.
+type Factorization = (Integer, Vec<(usize, u32)>);
+
 /// One contribution `dx_variable * multiplier * numerator * prod
 /// factor^complement` to the numerator of a [`Term`].
 #[derive(Clone, Debug)]
@@ -729,7 +732,7 @@ impl Factors {
 
     /// `constant * prod factor^power` of a polynomial all of whose factors
     /// are known.
-    fn divided(&self, poly: &Poly) -> Result<Option<(Integer, Vec<(usize, u32)>)>> {
+    fn divided(&self, poly: &Poly) -> Result<Option<Factorization>> {
         let (rest, powers) = self.division(poly);
         if !rest.is_constant() {
             return Ok(None);
@@ -740,7 +743,7 @@ impl Factors {
 
     /// `constant * prod factor^power` of a nonzero polynomial: exact division
     /// by the known factors first, a factorization of what remains.
-    fn factorization(&mut self, poly: &Poly) -> Result<(Integer, Vec<(usize, u32)>)> {
+    fn factorization(&mut self, poly: &Poly) -> Result<Factorization> {
         let (rest, mut powers) = self.division(poly);
         let mut constant = Integer::one();
         if rest.is_constant() {
@@ -765,7 +768,7 @@ impl Factors {
         poly: &Poly,
         constant: Integer,
         powers: BTreeMap<usize, u32>,
-    ) -> Result<(Integer, Vec<(usize, u32)>)> {
+    ) -> Result<Factorization> {
         let mut product = poly.constant(constant.clone());
         for (&index, &power) in &powers {
             product = &product * &self.polynomials[index].pow(power as usize);

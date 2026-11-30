@@ -30,6 +30,8 @@
 //! (see [`growth`]), and one by signed propagators of the whole connection (see
 //! [`propagator`]). `docs/algebraic-kernel.md` records the method, its scope and
 //! its tests.
+// Error bounds are compared so that a NaN fails the test: `!(bound <= limit)`.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
 use super::super::connection::{ExactConnection, Radicand};
 use super::super::segment::{Segment, real_coordinates, shifted};
 use super::super::{AlgebraicKinematicSystem, PreparedAlgebraicConnection};
@@ -1093,7 +1095,8 @@ impl AlgebraicKernel {
                 options.digits, inherited, diagnostics.truncation_error, diagnostics.rounding_error,
             )));
         }
-        let arithmetic_cap = ((f64::from(ar.bits()) * 0.30103) as u32).saturating_sub(4);
+        let arithmetic_cap =
+            ((f64::from(ar.bits()) * std::f64::consts::LOG10_2) as u32).saturating_sub(4);
         let mut cap = request.verified_digits.min(arithmetic_cap).max(1);
         while cap > 1 && Precision::decimal(cap)?.bits > bits {
             cap -= 1;

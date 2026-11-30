@@ -955,7 +955,7 @@ impl Propagator {
         let size = self.size;
         let operation = <DoubleFloat as Number>::operation;
         let product = |a: &[f64], b: &[f64]| nonnegative_product(a, b, size);
-        let moduli = earlier.iter().map(|x| modulus(x)).collect::<Vec<_>>();
+        let moduli = earlier.iter().map(modulus).collect::<Vec<_>>();
         let operations = (8 * size * self.series.len() + 32) as f64;
         let deviation = product(&self.error, &moduli)
             .iter()
@@ -970,7 +970,7 @@ impl Propagator {
         }
         let end = matrix_product(size, &self.whole, earlier);
         Carried {
-            ends: end.iter().map(|x| modulus(x)).collect(),
+            ends: end.iter().map(modulus).collect(),
             end,
             deviation,
             suprema,
@@ -1500,6 +1500,7 @@ impl ErrorState {
         // With and without the inherited errors, and the errors of this step
         // alone, which start from zero.
         let mut fresh = vec![0.0; size_of_bounds];
+        #[allow(clippy::needless_range_loop)] // It indexes more than what enters.
         for version in 0..3 {
             // Suprema of the bounds over the step, for the couplings.
             let mut suprema = vec![0.0; size_of_bounds];
