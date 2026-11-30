@@ -122,13 +122,15 @@ recomputed from rounded coefficients cancels for complex zeros next to the
 segment), and higher degrees from the checked MPFR root finder that compiled
 systems use, applied to the exact square-free part when the restriction has
 repeated zeros that the root finder refuses (a line tangent to a singular
-surface). Every zero of such a polynomial lies within an inclusion radius of
-one of its approximations `z_i`: `n |W_i|` for the degree `n` and the
-Weierstrass corrections `W_i = p(z_i) / (a_n prod_{j != i} (z_i - z_j))`,
-evaluated with 64 bits more than the approximations and bounded with the a
-priori bounds of their rounding. Where a radius exceeds `2^-30` of the
-distance of its approximation from the segment, the zeros are computed again
-at twice the precision, up to 2048 bits. Because both ends are tested exactly
+surface). Where an approximation lies within `2^-20 max(1, |z|)` of the
+segment, every zero of its polynomial lies within an inclusion radius of one
+of the approximations `z_i`: `n |W_i|` for the degree `n` and the Weierstrass
+corrections `W_i = p(z_i) / (a_n prod_{j != i} (z_i - z_j))`, evaluated with
+64 bits more than the approximations and bounded with the a priori bounds of
+their rounding. Where a radius exceeds `2^-30` of the distance of its
+approximation from the segment, the zeros are computed again at twice the
+precision, up to 2048 bits. The others keep their binary64 distance, which
+never falls below the binary64 resolution. Because both ends are tested exactly
 against every singular polynomial, the exact domain test of the destination is
 not repeated when the identity carries no caller-supplied conditions.
 Caller-supplied conditions are unknown to the kernel: `transport_from` tests
@@ -423,20 +425,26 @@ constant where that polynomial is.
   smallest geometric series of `ratio` above every term, which keeps a
   lacunary series whose terms vanish for a while and return from looking
   finished, or the geometric continuation of its last six terms with their
-  observed decay where that is slower than `ratio`: the largest of the last
-  three over the largest of the three before, or, where those are below
-  `2^-40` of it, the smallest decay to it from a term before them that is
-  not, at their separation: that from the previous burst of a lacunary series
-  (the bursts of `(x/4)^9` in `r` with `r^2 = 1 + 2^-100 x + (x/4)^9` are nine
-  terms apart, with terms of about `2^-500` between them, and with
-  `2^-48 x` a term `2^-48` times a burst follows it), and where the last three
-  vanish, the same for the three before them. Where
-  that decay is slower than `1/2`, where no earlier term is significant, or
-  where the last significant one of the last six terms rises above every
-  significant one before it there, carried by `1/2` per term (growth after a
-  decay, which the largest terms of two blocks miss), the terms have not
-  reached the decay of the nearest singular point, which the step keeps below
-  `1/4`, and the step is shortened instead (with a decay of `0.9` assumed,
+  observed decay where that is slower than `ratio`. Where the last three are
+  no larger than the three before, that is the cube root of the ratio of
+  their largest terms; where they rise above them, the smallest decay to the
+  largest of them from an earlier term that is not below `2^-40` of it, at
+  their separation, which is that from the previous burst: of a lacunary
+  series (the bursts of `(x/4)^9` in `r` with `r^2 = 1 + 2^-100 x + (x/4)^9`
+  are nine terms apart, with terms of about `2^-500` between them, and with
+  `2^-48 x` a term `2^-48` times a burst follows it), and of a slower mode
+  whose burst rises above the trough of a faster one (`(2 + x) r` with
+  `r^2 = 1 + x^4`, whose bursts every four terms fall by `1/4` per term and
+  the pole of `2 + x` by `1/8` on a step of `1/4`; the ratio of the blocks
+  refused it after every halving, where main completes it in one step).
+  Where the last three vanish, the same holds for the three before them.
+  Where that decay is slower than `1/2`, where no earlier term is
+  significant, where the last significant one of the last six terms rises
+  above every significant earlier one carried to it by `1/2` per term, or
+  where the last three significant ones are consecutive and each exceeds half
+  the one before (growth after a decay or a gap), the terms have not reached
+  the decay of the nearest singular point, which the step keeps below `1/4`,
+  and the step is shortened instead (with a decay of `0.9` assumed,
   `1 - r^192`, `1 - r^204` and `1 - r^240` with `r^2 = 1/(4 - x)`, whose terms
   grow up to about the twentieth, were returned with 2.2 times their reported
   error). On a step short enough for a power of it to leave the binary64
@@ -641,7 +649,8 @@ to `10^300`) lies within its reported errors:
   MPFR constant of `2^1184`, whose products with the letters stay in the
   binary64 range, was an infinite account that refused every transport, and
   one of `2^-1184` was raised to `2^-1022`, which lifted the tails of its
-  entry by `2^162` (23 steps instead of one). A whole-step bound or an
+  entry by `2^162` (the 23 steps of its test transport at 30 + 10 and order 24
+  are those that order allows, on main too). A whole-step bound or an
   integral of the connection beyond the binary64 range, which the entries'
   tails can bring, misses the budget like any other, so the order is raised or
   the step halved (a cancelling pair with constants `+-2^550` from `2^550`
