@@ -587,3 +587,35 @@ are Taylor order and working bits. The example verifies the cache key and payloa
 checksum, times exact preparation and numerical recurrence separately, and hashes
 every exponent and complex series coefficient for comparisons between builds.
 Its timings exclude cache input, digest calculation, transport and boundary matching.
+
+### Native exact coefficient sums
+
+Native forward and backward substitution share a coefficient sum. The
+coefficient cache converts each distinct rule expression once to a rational
+polynomial over the integers and factors its denominator. The resulting
+coefficient records whether the remaining denominator bases are known to be
+primitive, distinct primes with positive leading coefficients and coprime to
+the numerator in its ordered polynomial ring.
+
+With two such coefficients in the same variable order, the sum lifts both
+numerators to the common denominator. For any prime with different powers
+(including power zero), the lift of the lower-pole summand contains that prime.
+The lift of the higher-pole summand is nonzero modulo the prime. Scalar rational
+content is a unit over the rationals, and division by any other denominator
+prime preserves the valuation. The sum can therefore skip the divisibility
+test for that prime. Equal powers still use exact division until the factor
+fails to divide or the denominator power is exhausted.
+
+The locked Symbolica constructor factors the input denominator, reduces each
+base against the numerator by polynomial GCD, extracts constant content and
+normalizes and merges equal bases. Native coefficients take this certificate
+from an input denominator with at most one active variable, for which the
+integer factorization completes, or from an output containing only primitive
+linear bases. A univariate prime remains prime when adjoining independent
+variables. Multivariate factorization can keep composite bases in some modes,
+so any other multivariate output uses ordinary Symbolica arithmetic. The
+existing product's cross-cancellation preserves the certificate when both
+inputs have it and share the variable order. Uncertified inputs or different
+variable orders use the ordinary operation, including its variable-unification
+behavior. The certificate lives on each coefficient and adds no factorization
+or factor cache.

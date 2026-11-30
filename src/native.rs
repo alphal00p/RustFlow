@@ -1,6 +1,7 @@
 //! Runtime orchestration of RustRed's native exact sector solver with a
 //! factorized coefficient field. Source derivation, zero certificates, seed
 //! search and exact replay remain entirely in RustRed.
+mod coefficient;
 mod parametric;
 mod symmetry;
 
@@ -1308,13 +1309,9 @@ fn prune_zero_leaves<const N: usize>(
     }
     Ok(())
 }
+use coefficient::{Coefficient, CoefficientField};
 use std::sync::Arc;
-use symbolica::domains::factorized_rational_polynomial::{
-    FactorizedRationalPolynomial, FactorizedRationalPolynomialField,
-    FromNumeratorAndFactorizedDenominator,
-};
 use symbolica::poly::PolyVariable;
-type Coefficient = FactorizedRationalPolynomial<IntegerRing, u16>;
 type Terms = BTreeMap<Integral, Coefficient>;
 
 /// Exact expansions at one fixed sector threshold. A skipped exact-expansion
@@ -1358,11 +1355,7 @@ struct CoefficientSum {
     bins: Vec<Option<Coefficient>>,
 }
 impl CoefficientSum {
-    fn push(
-        &mut self,
-        mut value: Coefficient,
-        field: &FactorizedRationalPolynomialField<IntegerRing, u16>,
-    ) {
+    fn push(&mut self, mut value: Coefficient, field: &CoefficientField) {
         // A binary carry tree adds comparable numbers of contributions. This
         // avoids repeatedly expanding a large running denominator for each
         // small contribution, and keeps only logarithmically many partial sums.
@@ -1381,7 +1374,7 @@ impl CoefficientSum {
             self.bins.push(Some(value));
         }
     }
-    fn finish(self, field: &FactorizedRationalPolynomialField<IntegerRing, u16>) -> Coefficient {
+    fn finish(self, field: &CoefficientField) -> Coefficient {
         self.bins
             .into_iter()
             .flatten()
@@ -1392,7 +1385,7 @@ struct Expander<'a> {
     reduction: &'a Reduction,
     context: &'a RunContext,
     variables: Arc<Vec<PolyVariable>>,
-    field: FactorizedRationalPolynomialField<IntegerRing, u16>,
+    field: CoefficientField,
     coefficients: ahash::HashMap<Atom, Arc<Coefficient>>,
     max_backward_frontier: usize,
 }
@@ -1414,7 +1407,7 @@ impl<'a> Expander<'a> {
         Ok(Self {
             reduction,
             context,
-            field: FactorizedRationalPolynomialField::new(Z, variables.clone()),
+            field: CoefficientField::new(variables.clone()),
             variables,
             coefficients: Default::default(),
             max_backward_frontier: 128,
@@ -1433,9 +1426,7 @@ impl<'a> Expander<'a> {
             .map_err(|e| Error::Reduction(e.to_string()))?;
         let c = Arc::new(Coefficient::from_num_den(
             polynomial.numerator,
-            vec![(polynomial.denominator, 1)],
-            &Z,
-            true,
+            polynomial.denominator,
         ));
         self.coefficients.insert(a.clone(), c.clone());
         Ok(c)
@@ -1726,6 +1717,7 @@ impl<'a> Expander<'a> {
     }
 }
 fn coefficient_atom(c: &Coefficient) -> Atom {
+    let c = c.as_rational();
     let mut a = c.numerator.to_expression() * Atom::num(c.numer_coeff.clone())
         / Atom::num(c.denom_coeff.clone());
     for (denominator, power) in &c.denominators {
@@ -1850,7 +1842,7 @@ mod tests {
             );
             for (integral, coefficient) in terms {
                 assert!(
-                    (coefficient - &other[integral]).is_zero(),
+                    (coefficient.as_rational() - other[integral].as_rational()).is_zero(),
                     "different expansion of {root:?} into {integral:?}"
                 );
             }
