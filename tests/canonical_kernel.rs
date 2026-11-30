@@ -5648,8 +5648,9 @@ fn truncation_options(digits: u32, guard: u32) -> FlowOptions {
 }
 
 /// What one call returned: the largest ratio of a true to a reported error,
-/// whether a coefficient lies outside its reported error, the working bits,
-/// the accepted and rejected steps and the largest series order.
+/// whether a coefficient lies outside its reported error or misses the
+/// verified digits advertised, the working bits, the accepted and rejected
+/// steps and the largest series order.
 #[derive(Clone, Debug)]
 struct Checked {
     ratio: f64,
@@ -5658,6 +5659,25 @@ struct Checked {
     steps: usize,
     rejected: usize,
     order: usize,
+}
+
+/// Whether every coefficient lies within `10^-digits max(1, |expected|)` of
+/// its expected value, as advertised verified digits claim.
+fn digits_hold(
+    p: Precision,
+    values: &[Vec<ComplexFloat>],
+    expected: &[Vec<ComplexFloat>],
+    digits: u32,
+) -> bool {
+    let one = Float::with_val(p.bits, 1);
+    let allowed = 10f64.powi(-(digits.min(307) as i32));
+    values.iter().zip(expected).all(|(values, expected)| {
+        values.iter().zip(expected).all(|(value, expected)| {
+            let modulus = p.norm(expected);
+            let scale = if modulus > one { modulus } else { one.clone() };
+            error_quotient(p, &p.norm(&p.sub(value, expected)), &scale) <= allowed
+        })
+    })
 }
 
 /// `a / b` in binary64, also where either leaves its range.
@@ -5737,9 +5757,11 @@ fn scalar_calls(
                 &solution.errors,
                 expected,
             );
+            let digits = solution.verified_digits;
             Checked {
                 ratio,
-                wrong,
+                wrong: wrong
+                    || !digits_hold(reference, &solution.coefficients, &column(expected), digits),
                 bits: solution.working_bits,
                 steps: solution.diagnostics.steps,
                 rejected: solution.diagnostics.rejected_steps,
@@ -5759,11 +5781,18 @@ fn scalar_calls(
         .map(|result| {
             let errors = result.boundary.accuracy.comparison_errors();
             let (ratio, wrong) =
-                against_expected(reference, &result.boundary.coefficients, &errors, expected);
+                against_expected(reference, &result.boundary.coefficients, errors, expected);
+            let digits = result.boundary.accuracy.verified_digits();
             let diagnostics = result.diagnostics.unwrap_or_default();
             Checked {
                 ratio,
-                wrong,
+                wrong: wrong
+                    || !digits_hold(
+                        reference,
+                        &result.boundary.coefficients,
+                        &column(expected),
+                        digits,
+                    ),
                 bits: diagnostics.working_bits,
                 steps: diagnostics.steps,
                 rejected: diagnostics.rejected_steps,
@@ -5999,7 +6028,7 @@ impl SweepCounts {
                 self.steps += checked.steps;
                 self.rejected += checked.rejected;
                 self.order = self.order.max(checked.order);
-                if checked.bits == 106 {
+                if checked.bits <= 107 {
                     self.double_double += 1;
                 }
                 if checked.wrong {
@@ -6175,11 +6204,12 @@ fn adversarial_truncation_sweep_stays_within_reported_errors() -> Result<()> {
                     (vec![ScalarLetter::new(letter, constant)], h, label)
                 } else {
                     // (x^2 - 2 a x + a^2 + b^2)^m: zeros of multiplicity m
-                    // at a +- i b. Beyond a multiplicity of about seven the
-                    // recurrence of the logarithmic derivative amplifies its
-                    // rounding by about k^(m-1) / (m-1)! at order k, which the
-                    // letters' rounding estimate does not cover (on the
-                    // kernel before this test too): not a truncation.
+                    // at a +- i b. At high multiplicities the recurrence of
+                    // the logarithmic derivative amplifies its rounding by up
+                    // to about k^(m-1) / (m-1)! at order k, which the letters'
+                    // rounding estimate does not cover and the defect usually
+                    // sees (m = 27 on [0, 5/8] is the documented exception,
+                    // on the kernel before this test too): not a truncation.
                     let m = random.range(2, 6) as usize;
                     let a = &h * &dyadic(&mut random, -8, 24, 8);
                     let b = &h * &dyadic(&mut random, 2, 12, 8);
@@ -6283,7 +6313,7 @@ fn adversarial_truncation_sweep_stays_within_reported_errors() -> Result<()> {
             let q = [(3, 2), (2, 1), (5, 4), (7, 4), (5, 2)]
                 .into_iter()
                 .map(Rational::from)
-                .find(|q| &(q * q) == &target)
+                .find(|q| q * q == target)
                 .expect("1 + h is a square");
             let value = &Rational::one() + &(&letter.polynomial.value(&x1) * &q);
             let lambda = reference.mul(
@@ -6367,5 +6397,1464 @@ fn adversarial_truncation_sweep_stays_within_reported_errors() -> Result<()> {
         println!("wrong: {line}");
     }
     assert!(wrong.is_empty(), "{} wrong results", wrong.len());
+    Ok(())
+}
+
+/// `dY = eps sum_a M_a dlog(letter_a) Y` with constant matrices `M_a` in the
+/// given variables, with registered roots.
+fn matrix_flow(
+    variables: &[&str],
+    letters: &[&str],
+    matrices: &[Vec<Vec<&str>>],
+    roots: &[(&str, &str)],
+) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    let matrices = matrices
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|row| row.iter().map(|value| atom(value)).collect())
+                .collect()
+        })
+        .collect::<Vec<Vec<Vec<Atom>>>>();
+    let dimension = matrices[0].len();
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &variables.iter().map(|v| symbol(v)).collect::<Vec<_>>(),
+            &letters.iter().map(|l| atom(l)).collect::<Vec<_>>(),
+            &matrices,
+            roots
+                .iter()
+                .map(|(root, radicand)| SquareRoot {
+                    symbol: symbol(root),
+                    radicand: atom(radicand),
+                })
+                .collect(),
+        )?,
+        &(0..dimension)
+            .map(|i| atom(&format!("M{i}")))
+            .collect::<Vec<_>>(),
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real segment; explicit root germ",
+    )
+}
+
+/// The largest ratio of the true to the reported error over all
+/// coefficients (epsilon order, then component), and whether one lies
+/// outside its reported error.
+fn rows_against_expected(
+    p: Precision,
+    values: &[Vec<ComplexFloat>],
+    errors: &[Vec<Float>],
+    expected: &[Vec<ComplexFloat>],
+) -> (f64, bool) {
+    let mut ratio = 0.0_f64;
+    let mut wrong = false;
+    for ((values, errors), expected) in values.iter().zip(errors).zip(expected) {
+        for ((value, error), expected) in values.iter().zip(errors).zip(expected) {
+            let difference = p.norm(&p.sub(value, expected));
+            wrong |= difference > *error;
+            ratio = ratio.max(error_quotient(p, &difference, error));
+        }
+    }
+    (ratio, wrong)
+}
+
+/// [`scalar_calls`] for several components: `start` and `expected` are
+/// indexed by epsilon order and then by component, and the boundary of
+/// `transport_from` claims `claim` digits.
+#[allow(clippy::too_many_arguments)]
+fn rows_calls(
+    reference: Precision,
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    from: &BTreeMap<Symbol, Atom>,
+    to: &BTreeMap<Symbol, Atom>,
+    sheets: Option<RootGerm>,
+    start: &[Vec<ComplexFloat>],
+    expected: &[Vec<ComplexFloat>],
+    settings: &FlowOptions,
+    claim: u32,
+) -> Result<[std::result::Result<Checked, Error>; 2]> {
+    let kernel = flow.system().kernel()?;
+    let rows = start
+        .iter()
+        .map(|row| row.iter().map(|value| reference.round(value)).collect())
+        .collect::<Vec<Vec<_>>>();
+    let zero_errors = start
+        .iter()
+        .map(|row| vec![Float::with_val(reference.bits, 0); row.len()])
+        .collect::<Vec<_>>();
+    let direct = kernel
+        .transport(
+            &KernelRequest::new(from, to, sheets.as_ref(), &rows, &zero_errors, 600)
+                .with_complete_errors(true),
+            settings,
+            &RunContext::default(),
+        )
+        .map(|solution| {
+            let (ratio, wrong) = rows_against_expected(
+                reference,
+                &solution.coefficients,
+                &solution.errors,
+                expected,
+            );
+            let digits = solution.verified_digits;
+            Checked {
+                ratio,
+                wrong: wrong || !digits_hold(reference, &solution.coefficients, expected, digits),
+                bits: solution.working_bits,
+                steps: solution.diagnostics.steps,
+                rejected: solution.diagnostics.rejected_steps,
+                order: solution.diagnostics.series_order,
+            }
+        });
+    let point = CachedPoint::Exact(from.clone());
+    let seed = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: match sheets.clone() {
+            Some(sheets) => point.with_root_germ(sheets)?,
+            None => point,
+        },
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, start.len() as i32 - 1)?,
+        coefficients: rows,
+        accuracy: BoundaryAccuracy::supplied(
+            claim,
+            reference.bits,
+            zero_errors,
+            "supplied test boundary",
+        )?,
+    };
+    let through_flow = flow
+        .transport_from(
+            &seed,
+            to,
+            sheets.as_ref(),
+            EpsilonRange::new(0, start.len() as i32 - 1)?,
+            settings,
+            &RunContext::default(),
+        )
+        .map(|result| {
+            let errors = result.boundary.accuracy.comparison_errors();
+            let (ratio, wrong) =
+                rows_against_expected(reference, &result.boundary.coefficients, errors, expected);
+            let digits = result.boundary.accuracy.verified_digits();
+            let diagnostics = result.diagnostics.unwrap_or_default();
+            Checked {
+                ratio,
+                wrong: wrong
+                    || !digits_hold(reference, &result.boundary.coefficients, expected, digits),
+                bits: diagnostics.working_bits,
+                steps: diagnostics.steps,
+                rejected: diagnostics.rejected_steps,
+                order: diagnostics.series_order,
+            }
+        });
+    Ok([direct, through_flow])
+}
+
+/// Both calls of [`rows_calls`] or [`scalar_calls`] completed within their
+/// reported errors; their outcomes are printed.
+fn both_covered(label: &str, calls: [std::result::Result<Checked, Error>; 2]) -> [Checked; 2] {
+    let [direct, through_flow] = calls;
+    let check = |call: &str, outcome: std::result::Result<Checked, Error>| {
+        let label = format!("{label}, {call}");
+        let checked = outcome.unwrap_or_else(|error| panic!("{label}: {error}"));
+        println!("{label}: {checked:?}");
+        assert!(!checked.wrong, "{label}: {checked:?}");
+        checked
+    };
+    [
+        check("CanonicalKernel::transport", direct),
+        check("transport_from", through_flow),
+    ]
+}
+
+/// Each call of [`rows_calls`] or [`scalar_calls`] was refused or completed
+/// within its reported errors; the outcomes are printed.
+fn covered_or_refused(label: &str, calls: [std::result::Result<Checked, Error>; 2]) {
+    for (call, outcome) in ["CanonicalKernel::transport", "transport_from"]
+        .into_iter()
+        .zip(calls)
+    {
+        let label = format!("{label}, {call}");
+        match outcome {
+            Ok(checked) => {
+                println!("{label}: {checked:?}");
+                assert!(!checked.wrong, "{label}: {checked:?}");
+            }
+            Err(error) => println!("{label}: refused: {error}"),
+        }
+    }
+}
+
+/// The principal sheet of every named root.
+fn principal(roots: &[&str]) -> RootGerm {
+    germ(
+        &roots
+            .iter()
+            .map(|root| (*root, RootSheet::Principal))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// `p(m) = m^40 (2 m - 1)^2 (44 m - 45)` and `int_0^1 p(m) / (9 + m) dm`,
+/// from the exact quotient of `p` by `m + 9` and its remainder `p(-9)`.
+fn hidden_chain_integral(p: Precision) -> ComplexFloat {
+    let quadratic = Exact(vec![Rational::one(), Rational::from(-4), Rational::from(4)]);
+    let polynomial = Exact::power(40)
+        .times(&quadratic)
+        .times(&Exact(vec![Rational::from(-45), Rational::from(44)]));
+    // Synthetic division by m + 9: p = (m + 9) q + p(-9).
+    let n = polynomial.0.len() - 1;
+    let mut quotient = vec![Rational::zero(); n];
+    let mut carry = Rational::zero();
+    for k in (1..=n).rev() {
+        let value = &polynomial.0[k] + &carry;
+        carry = &value * &Rational::from(-9);
+        quotient[k - 1] = value;
+    }
+    let remainder = &polynomial.0[0] + &carry;
+    assert_eq!(remainder, polynomial.value(&Rational::from(-9)));
+    let integral = quotient
+        .iter()
+        .enumerate()
+        .fold(Rational::zero(), |sum, (k, c)| {
+            &sum + &(c / &Rational::from(k as i64 + 1))
+        });
+    p.add(
+        &p.rational(&integral),
+        &p.mul(
+            &p.rational(&remainder),
+            &p.log(&p.rational(&Rational::from((10, 9)))),
+        ),
+    )
+}
+
+#[test]
+fn tail_coefficients_below_the_double_double_range_are_not_lost() -> Result<()> {
+    // Astra's first finding on PR #37 and B1 of its independent
+    // verification: the coefficients of a root-free letter beyond the series
+    // order, which bound its tail, were rounded without the double-double
+    // domain test. With h = 2^-28 and m = x / h, the letter
+    // L1 = 1 + x^40 (2 m - 1)^2 (44 m - 45) on [0, h] adds 2^-1120 p(m) to
+    // one: in double-double arithmetic its coefficients beyond the order
+    // vanished, the letter looked constant, and the chain
+    // A -> B -> C with the constants 2^399 (L1 for B <- A, L2 = 9 + m for
+    // C <- B) and A^(0) = 2^398 returned C^(2) = 0 +- 0 with 25 verified
+    // digits at 16 + 4 against 2^76 int_0^1 p(m) / (9 + m) dm = -3.281893e20.
+    // The coefficients now restart the transport in MPFR arithmetic, where
+    // the remainder of the tail is formed from the quotients scaled to one:
+    // with the binary64 underflow slack in their place, 2^1196 of
+    // constants and boundary turned it into an estimate of 1.4e29, and the
+    // run at 30 + 30 that main completes was refused (the verification's
+    // m4).
+    let reference = Precision { bits: 2048 };
+    let flow = matrix_flow(
+        &["x"],
+        &["1 + x^40*(2*x*2^28 - 1)^2*(44*x*2^28 - 45)", "9 + x*2^28"],
+        &[
+            vec![
+                vec!["0", "0", "0"],
+                vec!["2^399", "0", "0"],
+                vec!["0", "0", "0"],
+            ],
+            vec![
+                vec!["0", "0", "0"],
+                vec!["0", "0", "0"],
+                vec!["0", "2^399", "0"],
+            ],
+        ],
+        &[],
+    )?;
+    let zero = reference.zero();
+    let a = reference.powi(&reference.i(2), 398);
+    // B^(1)(h) = 2^797 log(1 - 2^-1120); C^(2)(h) = 2^1196 int log(L1) dlog(L2),
+    // whose terms beyond the first in log(1 + u) are 2^-1114 smaller.
+    let b = reference.mul(
+        &reference.powi(&reference.i(2), 797),
+        &reference.log(&reference.sub(&reference.i(1), &reference.rational(&half_to(1120)))),
+    );
+    let c = reference.mul(
+        &reference.powi(&reference.i(2), 76),
+        &hidden_chain_integral(reference),
+    );
+    let recorded = reference.parse("-3.281893e20", "0")?;
+    assert!(within(
+        reference,
+        &c,
+        &recorded,
+        &Float::with_val(reference.bits, 1e15)
+    ));
+    let start = vec![
+        vec![a.clone(), zero.clone(), zero.clone()],
+        vec![zero.clone(); 3],
+        vec![zero.clone(); 3],
+    ];
+    let expected = vec![
+        vec![a, zero.clone(), zero.clone()],
+        vec![zero.clone(), b, zero.clone()],
+        vec![zero.clone(), zero, c],
+    ];
+    let (from, to) = (point(&[("x", "0")]), point(&[("x", "1/2^28")]));
+    // Below 30 + 30 the bound of B's truncation, multiplied by 2^399 in C,
+    // misses the requested digits: those transports are refused. The source
+    // of `transport_from` claims 300 digits, whose floor, carried by the
+    // constants, leaves 30.
+    for (digits, guard) in [(16, 4), (16, 8), (30, 10), (30, 30)] {
+        let calls = rows_calls(
+            reference,
+            &flow,
+            &from,
+            &to,
+            None,
+            &start,
+            &expected,
+            &truncation_options(digits, guard),
+            300,
+        )?;
+        let label = format!("hidden chain, {digits}/{guard}");
+        if (digits, guard) == (30, 30) {
+            for checked in both_covered(&label, calls) {
+                assert!(checked.bits > 106, "{checked:?}");
+            }
+        } else {
+            covered_or_refused(&label, calls);
+        }
+    }
+    // The verification's scalar form: L = 1 + x^40 (2^31 x - 1)^2
+    // (44 2^30 x - 45) on [0, 2^-30], whose value at the end is 1 - 2^-1200,
+    // with the constant and the boundary value 10^120, and with both one.
+    let middle = half_to(31);
+    let end = &half_to(30) * &Rational::from((45, 44));
+    let letter = Exact::constant(Rational::one()).plus(
+        &Exact::power(40)
+            .times(&Exact::root(&middle))
+            .times(&Exact::root(&middle))
+            .times(&Exact::root(&end))
+            .scaled(&Rational::from(2).pow(62))
+            .scaled(&Rational::from(44 * (1_i64 << 30))),
+    );
+    assert_eq!(
+        letter.value(&half_to(30)),
+        &Rational::one() - &half_to(1200)
+    );
+    for scale in [120, 0] {
+        let letters = [ScalarLetter::new(letter.clone(), ten_to(scale))];
+        let flow = scalar_letters_flow(&letters, &[])?;
+        let (x0, x1) = (Rational::zero(), half_to(30));
+        let lambda = letters_logarithm(reference, &letters, &x0, &x1);
+        let start = [reference.rational(&ten_to(scale)), reference.zero()];
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        for (digits, guard) in [(16, 4), (16, 8)] {
+            let calls = scalar_calls(
+                reference,
+                &flow,
+                &x0,
+                &x1,
+                None,
+                &start,
+                &expected,
+                &truncation_options(digits, guard),
+            )?;
+            covered_or_refused(
+                &format!("hidden on [0, 2^-30], 10^{scale}, {digits}/{guard}"),
+                calls,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `sqrt(value)` on the principal branch.
+fn principal_sqrt(p: Precision, value: &ComplexFloat) -> ComplexFloat {
+    p.pow(value, &p.rational(&Rational::from((1, 2))))
+}
+
+#[test]
+fn varying_roots_are_expanded_beyond_their_order_of_vanishing() -> Result<()> {
+    // Astra's second finding on PR #37: with r^2 = 1 + 2^-95 x^36
+    // (2 x - 1)^2 (40 x - 41) on the principal sheet over [0, 1], the letter
+    // L = 1 + (r - 1)^2 differs from one by about (r^2 - 1)^2 / 4, from the
+    // degree 72 on, and its derivative vanishes at both points where the
+    // defect is tested. Expanded to the chart's order 64 at 30 + 10, the
+    // part showed only zeros: Y_1 = 0 with 79 verified digits, reported
+    // 4.59e-82, against 10^55 log(L(1)) = 0.00159309191. With the exponents
+    // 22 and 62, the factor 26 x - 27 and Y_0 = 10^28 the same happened at
+    // 16 + 4. The norm of L - L(0) bounds its order of vanishing by twice
+    // the degree of r^2 (78 and 50), and the part is expanded beyond it.
+    let reference = Precision { bits: 2048 };
+    for (k, e, factor, boundary, digits, guard) in [
+        (36, 95, "(40*x - 41)", 55, 30, 10),
+        (22, 62, "(26*x - 27)", 28, 16, 4),
+    ] {
+        let radicand = format!("1 + x^{k}*(2*x - 1)^2*{factor}/2^{e}");
+        let flow = scalar_flow(&["x"], &[("1 + (r - 1)^2", "1")], &[("r", &radicand)])?;
+        // L(0) = 1, and r(1) = sqrt(1 - 2^-e) on the principal sheet.
+        let root = principal_sqrt(
+            reference,
+            &reference.sub(&reference.i(1), &reference.rational(&half_to(e))),
+        );
+        let shifted = reference.sub(&root, &reference.i(1));
+        let lambda =
+            reference.log(&reference.add(&reference.i(1), &reference.mul(&shifted, &shifted)));
+        let start = [reference.rational(&ten_to(boundary)), reference.zero()];
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        if k == 36 {
+            let recorded = reference.parse("0.00159309191", "0")?;
+            assert!(within(
+                reference,
+                &expected[1],
+                &recorded,
+                &Float::with_val(reference.bits, 1e-11)
+            ));
+        }
+        let calls = scalar_calls(
+            reference,
+            &flow,
+            &Rational::zero(),
+            &Rational::one(),
+            Some(principal(&["r"])),
+            &start,
+            &expected,
+            &truncation_options(digits, guard),
+        )?;
+        both_covered(
+            &format!("1 + (r - 1)^2 with x^{k} / 2^{e}, {digits}/{guard}"),
+            calls,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn constant_roots_written_as_quotients_give_polynomial_letters() -> Result<()> {
+    // Astra's fourth finding: along z = 0 the radicand (5 + x)/(5 + x + z)
+    // is the constant one, which the lengths of its restrictions did not
+    // show, so 5 + (1 + x) r took the estimated tail of a letter with a
+    // varying root; its endpoint, log(7/6), was right. The exact ratio of
+    // the restrictions now makes it a polynomial of degree one there (the
+    // unit test `letter_parts_take_their_shapes_from_their_restricted_factors`
+    // asserts the shape). Along x = z the root varies.
+    let reference = Precision { bits: 704 };
+    let flow = scalar_flow(
+        &["x", "z"],
+        &[("5 + (1 + x)*r", "1")],
+        &[("r", "(5 + x)/(5 + x + z)")],
+    )?;
+    let six_sevenths = principal_sqrt(reference, &reference.rational(&Rational::from((6, 7))));
+    for (to, lambda) in [
+        (
+            [("x", "1"), ("z", "0")],
+            reference.log(&reference.rational(&Rational::from((7, 6)))),
+        ),
+        (
+            [("x", "1"), ("z", "1")],
+            reference.log(&reference.div(
+                &reference.add(
+                    &reference.i(5),
+                    &reference.mul(&reference.i(2), &six_sevenths),
+                ),
+                &reference.i(6),
+            )),
+        ),
+    ] {
+        let start = [reference.i(1), reference.zero()];
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        for (digits, guard) in [(16, 4), (30, 10)] {
+            let calls = rows_calls(
+                reference,
+                &flow,
+                &point(&[("x", "0"), ("z", "0")]),
+                &point(&to),
+                Some(principal(&["r"])),
+                &start
+                    .iter()
+                    .map(|value| vec![value.clone()])
+                    .collect::<Vec<_>>(),
+                &expected
+                    .iter()
+                    .map(|value| vec![value.clone()])
+                    .collect::<Vec<_>>(),
+                &truncation_options(digits, guard),
+                60,
+            )?;
+            both_covered(&format!("5 + (1 + x) r to {to:?}, {digits}/{guard}"), calls);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stationary_variables_do_not_lengthen_the_expansion_of_a_root() -> Result<()> {
+    // Astra's fifth finding: L = 2 + (1 + z^4096) r with r^2 = 1 + x/4, from
+    // (0, 0) to (1, 0) at 16 + 4 with a unit boundary. The first version of
+    // this PR expanded the root to the total degree of the letter, 4096 in
+    // z, which does not move: one step of order 38, 31.0 million
+    // instructions on main and 3.05 billion with it. The lengths now come
+    // from the restricted factors (asserted by the unit test
+    // `letter_parts_take_their_shapes_from_their_restricted_factors`).
+    let reference = Precision { bits: 704 };
+    let flow = scalar_flow(
+        &["x", "z"],
+        &[("2 + (1 + z^4096)*r", "1")],
+        &[("r", "1 + x/4")],
+    )?;
+    let root = principal_sqrt(reference, &reference.rational(&Rational::from((5, 4))));
+    let lambda =
+        reference.log(&reference.div(&reference.add(&reference.i(2), &root), &reference.i(3)));
+    let start = [reference.i(1), reference.zero()];
+    let expected = scalar_logarithm(reference, &lambda, &start);
+    for (digits, guard) in [(16, 4), (30, 10)] {
+        let started = std::time::Instant::now();
+        let calls = rows_calls(
+            reference,
+            &flow,
+            &point(&[("x", "0"), ("z", "0")]),
+            &point(&[("x", "1"), ("z", "0")]),
+            Some(principal(&["r"])),
+            &start
+                .iter()
+                .map(|value| vec![value.clone()])
+                .collect::<Vec<_>>(),
+            &expected
+                .iter()
+                .map(|value| vec![value.clone()])
+                .collect::<Vec<_>>(),
+            &truncation_options(digits, guard),
+            60,
+        )?;
+        for checked in both_covered(&format!("2 + (1 + z^4096) r, {digits}/{guard}"), calls) {
+            assert_eq!(checked.steps, 1, "{checked:?}");
+        }
+        println!("{digits}/{guard}: {:.2} s", started.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+/// Number of cases of
+/// `adversarial_root_and_range_sweep_stays_within_reported_errors`, 25
+/// unless `RUSTFLOW_ROOT_SWEEP_CASES` is set.
+fn root_sweep_cases() -> usize {
+    std::env::var("RUSTFLOW_ROOT_SWEEP_CASES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(25)
+}
+
+/// `log10 |value|` of a nonzero number, also beyond the binary64 range.
+fn decimal_exponent(p: Precision, value: &ComplexFloat) -> f64 {
+    let modulus = p.norm(value);
+    let (mantissa, exponent) = (
+        modulus.to_f64(),
+        modulus.as_raw().get_exp().map_or(0, i64::from),
+    );
+    if mantissa.is_normal() {
+        mantissa.log10()
+    } else {
+        // `modulus = m 2^exponent` with `m` in [1/2, 1).
+        exponent as f64 * 2f64.log10()
+    }
+}
+
+#[test]
+fn adversarial_root_and_range_sweep_stays_within_reported_errors() -> Result<()> {
+    // The families of the reviews of PR #37 (Astra, the independent
+    // verification and Gemini), randomized with a fixed seed. Every case is
+    // transported through both entry points and compared with its exact value
+    // at 2,048 bits:
+    //   0. letters 1 + x^k (2 x / h - 1)^2 (c x / h - c - 1) on [0, h],
+    //      h = 2^-a with a from 20 to 34 and k from 24 to 48: the added part,
+    //      -2^-ak at the end, lies below the binary64 range, and constants
+    //      and boundary values, in the double-double domain or beyond it,
+    //      bring the result to 10^-18 to 10^2;
+    //   1. letters 1 + beta (r - 1)^n, n = 2 or 3, with r^2 = 1 + 2^-e x^k
+    //      (2 x - 1)^2 ((k + 4) x - k - 5): the logarithmic derivative
+    //      vanishes to the order n k - 1 at zero and at the middle and the end
+    //      of [0, 1];
+    //   2. letters 1 + ((P + 10) - P x) r^P / 2^e with r^2 = 1 + x/4 and even
+    //      or odd powers P from 8 to 64, whose derivative vanishes at one;
+    //   3. letters c0 + (c1 + x) r with r^2 = (a + x)/(a + x + z), along z = 0,
+    //      where the root is constant, and along segments where z moves;
+    //   4. letters 3 + (1 + z^K) r with r^2 = 1 + x/4 along a constant z, K
+    //      from 64 to 1024;
+    //   5. letters y (2^a + x^k (x - 1/2)^2 (x - (k + 5)/(k + 4))) along
+    //      y = 2^-(a + b), a from 600 to 900 and b from 350 to 410: a value in or
+    //      below the double-double domain and the rest of the letter far below
+    //      the binary64 range;
+    //   6. the chain of Gemini's second finding (see `underflow_chain`) with
+    //      the exponents p, p + 4, p + 8 from 72, s = 2^960 to 2^1010 and
+    //      constants down to 2^-680, at 40 + 10 digits;
+    //   7. letters 1 - r^(2q) with r^2 = 1/(4 - x), three exponents q from 8
+    //      to 40, and constants that make the connection's remainder beyond
+    //      the order 8, 12 or 16 vanish at 47/128 and 47/64 (see
+    //      `rational_root_flow`);
+    //   8. constants 2^m beyond the binary64 range, m from 1030 to 1300, with
+    //      letters 2^a + 2048 x (x - 1/16)(x - 1/32) whose logarithmic
+    //      derivative they lift to at most 2^1000.
+    // Two or three epsilon orders, settings from double-double 16 + 4 to
+    // MPFR 50 + 10. More cases: RUSTFLOW_ROOT_SWEEP_CASES=500 cargo test
+    // --release --test canonical_kernel adversarial_root -- --nocapture;
+    // RUSTFLOW_ROOT_SWEEP_CASE=<n> transports case n alone, and
+    // RUSTFLOW_TRUNCATION_VERBOSE prints every outcome.
+    let reference = Precision { bits: 2048 };
+    let mut random = SplitMix(0x2e7e_a57a_5eed_0037);
+    let cases = root_sweep_cases();
+    let only = std::env::var("RUSTFLOW_ROOT_SWEEP_CASE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok());
+    let mut families: [SweepCounts; 9] = Default::default();
+    let settings_list = [(16, 4), (16, 8), (20, 6), (30, 10), (50, 10)];
+    let at = |x: &Rational| point(&[("x", &format!("{x}"))]);
+    let five_fourths = principal_sqrt(reference, &reference.rational(&Rational::from((5, 4))));
+    for case in 0..cases {
+        let family = case % 9;
+        let orders = random.range(2, 3) as usize;
+        let target = random.range(-18, 2);
+        if family == 6 {
+            let p = random.range(72, 84) as u64;
+            let top = random.range(960, 1010);
+            let scale = random.range(600, 680) as u64;
+            if only.is_some_and(|only| only != case) {
+                continue;
+            }
+            let (flow, start, expected) =
+                underflow_chain(reference, [p, p + 4, p + 8], top, scale)?;
+            let settings = FlowOptions {
+                digits: 40,
+                guard_digits: 10,
+                arithmetic_guard_digits: 320,
+                series_order: 90,
+                ..Default::default()
+            };
+            let calls = rows_calls(
+                reference,
+                &flow,
+                &at(&Rational::zero()),
+                &at(&Rational::from((1, 2))),
+                None,
+                &start,
+                &expected,
+                &settings,
+                120,
+            )?;
+            for (call, outcome) in ["kernel", "transport_from"].into_iter().zip(calls) {
+                families[family].record(
+                    &format!("case {case}: chain p = {p}, s = 2^{top}, 2^-{scale}, 40/10, {call}"),
+                    outcome,
+                );
+            }
+            continue;
+        }
+        // The flow, the ends of the segment, the sheets, the exact logarithm
+        // of the connection along it (constants included) and a label; the
+        // boundary value follows from `target`.
+        let (flow, from, to, sheets, lambda, label) = match family {
+            0 => {
+                let a = random.range(20, 34);
+                let k = random.range(24, 48) as usize;
+                let c = random.range(2, 50);
+                let h = half_to(a as u64);
+                let middle = &h * &Rational::from((1, 2));
+                let end = &h * &Rational::from((c + 1, c));
+                let factor = &Rational::from(4 * c) / &h.pow(3);
+                let letter = Exact::constant(Rational::one()).plus(
+                    &Exact::power(k)
+                        .times(&Exact::root(&middle))
+                        .times(&Exact::root(&middle))
+                        .times(&Exact::root(&end))
+                        .scaled(&factor),
+                );
+                assert_eq!(letter.value(&h), &Rational::one() - &h.pow(k as u64));
+                // Half of the scale goes into the constant.
+                let hidden = (a * k as i64) as f64 * 2f64.log10();
+                let mut constant = ten_to(((target as f64 + hidden) / 2.0).round() as i64);
+                if random.chance(1, 2) {
+                    constant = -constant;
+                }
+                let letters = [ScalarLetter {
+                    polynomial: letter,
+                    inverted: random.chance(1, 3),
+                    constant,
+                }];
+                let flow = scalar_letters_flow(&letters, &[])?;
+                let lambda = letters_logarithm(reference, &letters, &Rational::zero(), &h);
+                let label = format!("hidden on [0, 2^-{a}], k = {k}, c = {c}");
+                (flow, at(&Rational::zero()), at(&h), None, lambda, label)
+            }
+            1 => {
+                let k = random.range(4, 30);
+                let e = random.range(20, 120) as u64;
+                let beta = Rational::from((random.range(1, 8), random.range(1, 4)));
+                let power = random.range(2, 3);
+                let radicand = format!("1 + x^{k}*(2*x - 1)^2*({}*x - {})/2^{e}", k + 4, k + 5);
+                let letter = format!("1 + ({beta})*(r - 1)^{power}");
+                let flow = scalar_flow(&["x"], &[(&letter, "1")], &[("r", &radicand)])?;
+                let root = principal_sqrt(
+                    reference,
+                    &reference.sub(&reference.i(1), &reference.rational(&half_to(e))),
+                );
+                let shifted = reference.sub(&root, &reference.i(1));
+                let lambda = reference.log(&reference.add(
+                    &reference.i(1),
+                    &reference.mul(&reference.rational(&beta), &reference.powi(&shifted, power)),
+                ));
+                let label = format!("1 + {beta} (r - 1)^{power}, x^{k} / 2^{e}");
+                let sheets = Some(principal(&["r"]));
+                (
+                    flow,
+                    at(&Rational::zero()),
+                    at(&Rational::one()),
+                    sheets,
+                    lambda,
+                    label,
+                )
+            }
+            2 => {
+                let power = random.range(8, 64);
+                let e = (power / 2 + random.range(4, 16)) as u64;
+                let letter = format!("1 + ({} - {power}*x)*r^{power}/2^{e}", power + 10);
+                let flow = scalar_flow(&["x"], &[(&letter, "1")], &[("r", "1 + x/4")])?;
+                let kappa = reference.rational(&half_to(e));
+                let end = reference.add(
+                    &reference.i(1),
+                    &reference.mul(
+                        &reference.mul(&kappa, &reference.i(10)),
+                        &reference.powi(&five_fourths, power),
+                    ),
+                );
+                let start = reference.add(
+                    &reference.i(1),
+                    &reference.mul(&kappa, &reference.i(power + 10)),
+                );
+                let lambda = reference.log(&reference.div(&end, &start));
+                let label = format!("r^{power} / 2^{e}");
+                let sheets = Some(principal(&["r"]));
+                (
+                    flow,
+                    at(&Rational::zero()),
+                    at(&Rational::one()),
+                    sheets,
+                    lambda,
+                    label,
+                )
+            }
+            3 => {
+                let a = random.range(2, 9);
+                let (c0, c1) = (random.range(1, 9), random.range(1, 9));
+                let letter = format!("{c0} + ({c1} + x)*r");
+                let radicand = format!("({a} + x)/({a} + x + z)");
+                let flow = scalar_flow(&["x", "z"], &[(&letter, "1")], &[("r", &radicand)])?;
+                let (z0, z1) = if random.chance(1, 2) {
+                    (0, 0)
+                } else {
+                    (random.range(0, 2), random.range(0, 2))
+                };
+                let (z0, z1) = (Rational::from((z0, 2)), Rational::from((z1, 2)));
+                let root = |x: i64, z: &Rational| {
+                    let x = Rational::from(x);
+                    let a = &Rational::from(a) + &x;
+                    principal_sqrt(reference, &reference.rational(&(&a / &(&a + z))))
+                };
+                let value = |x: i64, z: &Rational| {
+                    reference.add(
+                        &reference.i(c0),
+                        &reference.mul(&reference.i(c1 + x), &root(x, z)),
+                    )
+                };
+                let lambda = reference.log(&reference.div(&value(1, &z1), &value(0, &z0)));
+                let label = format!("{letter}, r^2 = {radicand}, z from {z0} to {z1}");
+                (
+                    flow,
+                    point(&[("x", "0"), ("z", &format!("{z0}"))]),
+                    point(&[("x", "1"), ("z", &format!("{z1}"))]),
+                    Some(principal(&["r"])),
+                    lambda,
+                    label,
+                )
+            }
+            5 => {
+                let k = random.range(8, 24);
+                let a = random.range(600, 900) as u64;
+                let b = random.range(350, 410) as u64;
+                let letter = format!("y*(2^{a} + x^{k}*(x - 1/2)^2*(x - {}/{}))", k + 5, k + 4);
+                // L(1) / L(0) = 1 - 2^-a / (4 (k + 4)).
+                let ratio = &Rational::one() - &(&half_to(a) / &Rational::from(4 * (k + 4)));
+                let hidden = a as f64 * 2f64.log10() + ((4 * (k + 4)) as f64).log10();
+                let mut constant = ten_to(((target as f64 + hidden) / 2.0).round() as i64);
+                if random.chance(1, 2) {
+                    constant = -constant;
+                }
+                let flow = scalar_flow(&["x", "y"], &[(&letter, &format!("{constant}"))], &[])?;
+                let lambda = reference.mul(
+                    &reference.rational(&constant),
+                    &reference.log(&reference.rational(&ratio)),
+                );
+                let y = format!("{}", half_to(a + b));
+                let label = format!("y-scaled, k = {k}, 2^{a}, y = 2^-{}", a + b);
+                (
+                    flow,
+                    point(&[("x", "0"), ("y", &y)]),
+                    point(&[("x", "1"), ("y", &y)]),
+                    None,
+                    lambda,
+                    label,
+                )
+            }
+            7 => {
+                let first = random.range(8, 24) as u64;
+                let second = first + random.range(1, 8) as u64;
+                let third = second + random.range(1, 8) as u64;
+                let order = [8, 12, 16][random.range(0, 2) as usize];
+                let end = Rational::from((47, 64));
+                let sign = if random.chance(1, 2) { -1.0 } else { 1.0 };
+                let (flow, lambda) = rational_root_flow(
+                    reference,
+                    [first, second, third],
+                    order,
+                    &Rational::from((47, 128)),
+                    &end,
+                    sign * 10f64.powi(target as i32),
+                )?;
+                let label = format!("1 - r^(2q), q = {first}, {second}, {third}, order {order}");
+                let sheets = Some(principal(&["r"]));
+                (flow, at(&Rational::zero()), at(&end), sheets, lambda, label)
+            }
+            8 => {
+                let a = random.range(100, 300);
+                let m = random.range(1030, 1300).min(a + 980);
+                let letter = format!("2^{a} + 2048*x*(x - 1/16)*(x - 1/32)");
+                let flow = scalar_flow(&["x"], &[(&letter, &format!("2^{m}"))], &[])?;
+                // L(1/8) / L(0) = 1 + (3/2) 2^-a.
+                let ratio = &Rational::one() + &(&Rational::from((3, 2)) * &half_to(a as u64));
+                let lambda = reference.mul(
+                    &reference.powi(&reference.i(2), m),
+                    &reference.log(&reference.rational(&ratio)),
+                );
+                let label = format!("constant 2^{m}, letter 2^{a} + ...");
+                let end = Rational::from((1, 8));
+                (flow, at(&Rational::zero()), at(&end), None, lambda, label)
+            }
+            _ => {
+                let power = random.range(64, 1024) as u64;
+                let z = [(0, 1), (1, 2), (1, 1), (-1, 1), (3, 4)][random.range(0, 4) as usize];
+                let z = Rational::from(z);
+                let letter = format!("3 + (1 + z^{power})*r");
+                let flow = scalar_flow(&["x", "z"], &[(&letter, "1")], &[("r", "1 + x/4")])?;
+                let factor = reference.rational(&(&Rational::one() + &z.pow(power)));
+                let end = reference.add(&reference.i(3), &reference.mul(&factor, &five_fourths));
+                let start = reference.add(&reference.i(3), &factor);
+                let lambda = reference.log(&reference.div(&end, &start));
+                let label = format!("3 + (1 + z^{power}) r along z = {z}");
+                let z = format!("{z}");
+                (
+                    flow,
+                    point(&[("x", "0"), ("z", &z)]),
+                    point(&[("x", "1"), ("z", &z)]),
+                    Some(principal(&["r"])),
+                    lambda,
+                    label,
+                )
+            }
+        };
+        // A boundary value that brings the first order to about 10^target.
+        let boundary = if family == 8 {
+            // A boundary of one: the logarithm itself is up to 2^1000, and a
+            // boundary that brought it to 10^target would lie below 10^-280.
+            reference.i(1)
+        } else if family == 0 || lambda == reference.zero() {
+            let scale = if family == 0 {
+                let hidden = decimal_exponent(reference, &lambda);
+                (target as f64 - hidden).round() as i64
+            } else {
+                0
+            };
+            reference.rational(&ten_to(scale))
+        } else {
+            let size = decimal_exponent(reference, &lambda);
+            reference.rational(&ten_to((target as f64 - size).round() as i64))
+        };
+        let mut start = vec![boundary];
+        start.resize(orders, reference.zero());
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        let rows = |values: &[ComplexFloat]| {
+            values
+                .iter()
+                .map(|value| vec![value.clone()])
+                .collect::<Vec<_>>()
+        };
+        let count = 1 + usize::from(random.chance(1, 3));
+        for _ in 0..count {
+            let (digits, guard) = settings_list[random.range(0, 4) as usize];
+            if only.is_some_and(|only| only != case) {
+                continue;
+            }
+            let calls = rows_calls(
+                reference,
+                &flow,
+                &from,
+                &to,
+                sheets.clone(),
+                &rows(&start),
+                &rows(&expected),
+                &truncation_options(digits, guard),
+                60,
+            )?;
+            for (call, outcome) in ["kernel", "transport_from"].into_iter().zip(calls) {
+                families[family].record(
+                    &format!("case {case}: {label}, {orders} orders, {digits}/{guard}, {call}"),
+                    outcome,
+                );
+            }
+        }
+    }
+    let names = [
+        "below the binary64 range",
+        "roots of high contact",
+        "powers of roots",
+        "constant quotients",
+        "stationary high powers",
+        "scaled by a second variable",
+        "products below the binary64 range",
+        "powers of roots with rational radicands",
+        "constants beyond the binary64 range",
+    ];
+    let mut wrong = Vec::new();
+    for (name, counts) in names.iter().zip(&families) {
+        println!(
+            "{name}: {} transports, {} completed ({} in double-double, {} charts, {} rejected steps, orders up to {}), refused {:?}, {} wrong, largest true/reported {:.3e} ({})",
+            counts.transports,
+            counts.completed,
+            counts.double_double,
+            counts.steps,
+            counts.rejected,
+            counts.order,
+            counts.refused,
+            counts.wrong.len(),
+            counts.worst,
+            counts.worst_label
+        );
+        wrong.extend(counts.wrong.iter().cloned());
+    }
+    for line in wrong.iter().take(40) {
+        println!("wrong: {line}");
+    }
+    assert!(wrong.is_empty(), "{} wrong results", wrong.len());
+    Ok(())
+}
+
+#[test]
+fn powers_of_roots_are_reduced_or_expanded_beyond_their_order_of_vanishing() -> Result<()> {
+    // Astra's third finding on PR #37 and B2 of its independent
+    // verification: a letter with a high power of a registered root was
+    // expanded to the chart's order only, where its terms still grow, and
+    // the observed tail continued them with a decay capped at 0.9. With
+    // r^2 = 1 + x/4 on the principal sheet, L = 1 + 2^-111 (21 - 20 x) r^200,
+    // whose derivative vanishes at one, and Y_0 = 10^22, the kernel returned
+    // 0.000234920035 +- 0.00247064548 at 2 + 0 (order 8) against
+    // 0.0189091401, 7.56 times its reported error; the verification found
+    // the same for r^240 to r^640. An even power is now reduced to a
+    // polynomial and restricted exactly (an odd one is expanded beyond the
+    // bound of its order of vanishing, see the unit test
+    // `letter_parts_take_their_shapes_from_their_restricted_factors` and the
+    // powers of roots of
+    // `adversarial_root_and_range_sweep_stays_within_reported_errors`). Most
+    // of the time of each transport, about a minute, goes to the zeros of the
+    // letter's singular polynomial, of degree 101.
+    let reference = Precision { bits: 2048 };
+    let five_fourths = principal_sqrt(reference, &reference.rational(&Rational::from((5, 4))));
+    let (power, (a, b), e) = (200, (21, 20), 111);
+    let letter = format!("1 + ({a} - {b}*x)*r^{power}/2^{e}");
+    let flow = scalar_flow(&["x"], &[(&letter, "1")], &[("r", "1 + x/4")])?;
+    let kappa = reference.rational(&half_to(e));
+    let end = reference.add(
+        &reference.i(1),
+        &reference.mul(
+            &reference.mul(&kappa, &reference.i(a - b)),
+            &reference.powi(&five_fourths, power),
+        ),
+    );
+    let start = reference.add(&reference.i(1), &reference.mul(&kappa, &reference.i(a)));
+    let lambda = reference.log(&reference.div(&end, &start));
+    let start = [reference.rational(&ten_to(22)), reference.zero()];
+    let expected = scalar_logarithm(reference, &lambda, &start);
+    let recorded = reference.parse("0.0189091401", "0")?;
+    assert!(within(
+        reference,
+        &expected[1],
+        &recorded,
+        &Float::with_val(reference.bits, 1e-10)
+    ));
+    let calls = scalar_calls(
+        reference,
+        &flow,
+        &Rational::zero(),
+        &Rational::one(),
+        Some(principal(&["r"])),
+        &start,
+        &expected,
+        &truncation_options(2, 0),
+    )?;
+    both_covered(&format!("{letter}, 2/0"), calls);
+    Ok(())
+}
+
+/// One component per epsilon order.
+fn column(values: &[ComplexFloat]) -> Vec<Vec<ComplexFloat>> {
+    values.iter().map(|value| vec![value.clone()]).collect()
+}
+
+/// A binary64 number as an exact dyadic rational.
+fn dyadic_of(value: f64) -> Rational {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i64;
+    let fraction = (bits & ((1 << 52) - 1)) as i64;
+    let (mantissa, exponent) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1 << 52), exponent - 1075)
+    };
+    let mantissa = Rational::from(if value < 0.0 { -mantissa } else { mantissa });
+    if exponent < 0 {
+        &mantissa * &half_to(exponent.unsigned_abs())
+    } else {
+        &mantissa * &Rational::from(2).pow(exponent as u64)
+    }
+}
+
+#[test]
+fn letters_scaled_below_the_double_double_range_by_a_second_variable() -> Result<()> {
+    // Gemini's first finding on PR #37 (Astra's first, the verification's
+    // B1): L = y (76 2^750 + 76 x^15 (x - 1/2)^2 (x - 20/19)) along
+    // y = 2^-1149 / 76 from x = 0 to 1 restricts to 2^-399 plus terms of about
+    // 2^-1149 beyond the order 8. In double-double arithmetic those vanished,
+    // and with the constant 2^390 and Y_0 = 2^390 the kernel returned Y_1 = 0
+    // with 25 verified digits at 16 + 4 and 20 + 6 against
+    // 2^780 log(1 - 2^-750 / 76) = -1.412818e7. They now restart the
+    // transport in MPFR arithmetic.
+    let reference = Precision { bits: 2048 };
+    let flow = scalar_flow(
+        &["x", "y"],
+        &[("y*(76*2^750 + 76*x^15*(x - 1/2)^2*(x - 20/19))", "2^390")],
+        &[],
+    )?;
+    let two_390 = reference.powi(&reference.i(2), 390);
+    let ratio = &Rational::one() - &(&half_to(750) / &Rational::from(76));
+    let lambda = reference.mul(&two_390, &reference.log(&reference.rational(&ratio)));
+    let start = [two_390, reference.zero()];
+    let expected = scalar_logarithm(reference, &lambda, &start);
+    let recorded = reference.parse("-1.412818e7", "0")?;
+    assert!(within(
+        reference,
+        &expected[1],
+        &recorded,
+        &Float::with_val(reference.bits, 1e2)
+    ));
+    let y = format!("{}", &half_to(1149) / &Rational::from(76));
+    for (digits, guard) in [(16, 4), (20, 6), (30, 10)] {
+        let calls = rows_calls(
+            reference,
+            &flow,
+            &point(&[("x", "0"), ("y", &y)]),
+            &point(&[("x", "1"), ("y", &y)]),
+            None,
+            &column(&start),
+            &column(&expected),
+            &truncation_options(digits, guard),
+            60,
+        )?;
+        for checked in both_covered(&format!("y-scaled letter, {digits}/{guard}"), calls) {
+            assert!(checked.bits > 107, "{checked:?}");
+        }
+    }
+    Ok(())
+}
+
+/// `d/dx log(1 - (x/8)^p)` at `x`.
+fn power_letter_derivative(p: u64, x: &Rational) -> Rational {
+    let t = x / &Rational::from(8);
+    let numerator = &(&Rational::from(-(p as i64)) / &Rational::from(8)) * &t.pow(p - 1);
+    &numerator / &(&Rational::one() - &t.pow(p))
+}
+
+/// The four-component chain of Gemini's second finding on PR #37 (see
+/// `products_of_moduli_below_the_binary64_range_are_formed_with_wide_exponents`)
+/// with the letters `1 - (x/8)^p` of `exponents` for `u -> v`, `s = 2^top`
+/// at the start and the last of those constants `2^-scale`: the flow, the
+/// boundary at zero and the exact values at one half.
+#[allow(clippy::type_complexity)]
+fn underflow_chain(
+    reference: Precision,
+    exponents: [u64; 3],
+    top: i64,
+    scale: u64,
+) -> Result<(
+    RustFlow<CanonicalAlgebraicSystem>,
+    Vec<Vec<ComplexFloat>>,
+    Vec<Vec<ComplexFloat>>,
+)> {
+    let at = |x: Rational| exponents.map(|p| power_letter_derivative(p, &x));
+    let (a, b) = (at(Rational::from((1, 8))), at(Rational::from((1, 4))));
+    let cross = [
+        &(&a[1] * &b[2]) - &(&a[2] * &b[1]),
+        &(&a[2] * &b[0]) - &(&a[0] * &b[2]),
+        &(&a[0] * &b[1]) - &(&a[1] * &b[0]),
+    ];
+    let normalization = &half_to(scale) / &cross[2];
+    let constants = cross
+        .iter()
+        .map(|c| format!("{}", c * &normalization))
+        .collect::<Vec<_>>();
+    let empty = || vec![vec!["0"; 4]; 4];
+    let mut matrices = vec![empty(), empty()];
+    matrices[0][3][3] = "2^50";
+    matrices[1][1][0] = "2^54";
+    for constant in &constants {
+        let mut matrix = empty();
+        matrix[2][1] = constant;
+        matrices.push(matrix);
+    }
+    let flow = matrix_flow(
+        &["x"],
+        &[
+            "1 - (x/2)^96",
+            "1 + (x/8)^9",
+            &format!("1 - (x/8)^{}", exponents[0]),
+            &format!("1 - (x/8)^{}", exponents[1]),
+            &format!("1 - (x/8)^{}", exponents[2]),
+        ],
+        &matrices,
+        &[],
+    )?;
+    // u = 2^1054 log(1 + (x/8)^9) at the first order, w = 2^50 log(L_w) and
+    // its square over two; v at the second order is the integral of the
+    // u -> v entry times u, termwise from the series of both: with t = x/8,
+    // dlog(1 - t^p)/dx = -(p/8) sum_j t^(pj-1), log(1 + t^9) =
+    // sum_k (-1)^(k+1) t^(9k) / k, and int_0^(1/2) t^n dx = 8 16^-(n+1) / (n + 1).
+    let sixteenth = Rational::from((1, 16));
+    let mut v = Rational::zero();
+    for (p, constant) in exponents.iter().zip(&cross) {
+        let constant = constant * &normalization;
+        for j in 1..=2_u64 {
+            for k in 1..=16_u64 {
+                let n = p * j + 9 * k;
+                let term = &(&sixteenth.pow(n) / &Rational::from((k * n) as i64))
+                    * &Rational::from(*p as i64);
+                let term = if k % 2 == 1 { -term } else { term };
+                v = &v + &(&constant * &term);
+            }
+        }
+    }
+    let two = |k: i64| reference.powi(&reference.i(2), k);
+    let v = reference.mul(&reference.rational(&v), &two(top + 54));
+    let u = reference.mul(
+        &two(top + 54),
+        &reference.log(&reference.rational(&(&Rational::one() + &sixteenth.pow(9)))),
+    );
+    let w = reference.mul(
+        &two(50),
+        &reference.log(&reference.rational(&(&Rational::one() - &Rational::from((1, 4)).pow(96)))),
+    );
+    let ww = reference.div(&reference.mul(&w, &w), &reference.i(2));
+    let zero = reference.zero();
+    let start = vec![
+        vec![two(top), zero.clone(), zero.clone(), reference.i(1)],
+        vec![zero.clone(); 4],
+        vec![zero.clone(); 4],
+    ];
+    let expected = vec![
+        vec![two(top), zero.clone(), zero.clone(), reference.i(1)],
+        vec![zero.clone(), u, zero.clone(), w],
+        vec![zero.clone(), zero.clone(), v, ww],
+    ];
+    Ok((flow, start, expected))
+}
+
+#[test]
+fn products_of_moduli_below_the_binary64_range_are_formed_with_wide_exponents() -> Result<()> {
+    // Gemini's second finding on PR #37: on a halved step every modulus of
+    // the connection and of the solution lay in the binary64 range, but the
+    // plain products |a_l| (1/2)^l of the connection's moduli with the powers
+    // of the step, about 10^-326, vanished before suffixes of the solution
+    // of up to 10^300 multiplied them. The chain s -> u -> v, w on [0, 1/2]:
+    // L_w = 1 - (x/2)^96 (w -> w, 2^50) rejects the first proposed step from
+    // x = 0; L_1 = 1 + (x/8)^9 (s -> u, 2^54); the letters 1 - (x/8)^p,
+    // p = 80, 84, 88 (u -> v) with constants that make that entry vanish at
+    // 1/8 and 1/4, the middle and the end of the halved step; s = 2^1000 and
+    // w = 1 at 40 + 10 digits with 320 arithmetic guard digits and series
+    // order 90. v at 1/2 came back with a reported error of 4.739e-44
+    // against a true one of 2.406e-25, 47 verified digits of which 30 held.
+    let reference = Precision { bits: 2048 };
+    let (flow, start, expected) = underflow_chain(reference, [80, 84, 88], 1000, 646)?;
+    let recorded = reference.parse("-8.856502e5", "0")?;
+    assert!(within(
+        reference,
+        &expected[2][2],
+        &recorded,
+        &Float::with_val(reference.bits, 1.0)
+    ));
+    let settings = FlowOptions {
+        digits: 40,
+        guard_digits: 10,
+        arithmetic_guard_digits: 320,
+        series_order: 90,
+        ..Default::default()
+    };
+    let calls = rows_calls(
+        reference,
+        &flow,
+        &point(&[("x", "0")]),
+        &point(&[("x", "1/2")]),
+        None,
+        &start,
+        &expected,
+        &settings,
+        120,
+    )?;
+    covered_or_refused("underflowing products, 40/10", calls);
+    Ok(())
+}
+
+#[test]
+fn powers_of_differences_of_roots_are_expanded_beyond_their_order_of_vanishing() -> Result<()> {
+    // Gemini's third finding on PR #37 (Astra's second): on the principal
+    // sheet over [0, 1], dY = eps M dlog(L) Y from Y_0 = 1, with
+    //   r^2 = 1 + x^20 (x - 1/2)^2 (x - 25/24) / 2^50 and L = 2 - 2 r + r^2
+    //   = 1 + (r - 1)^2, whose logarithmic derivative starts at x^39:
+    //   M = 2^60 at 16 + 4 in double-double (Y_1 = 0 reported against
+    //   2.467162e-17, 8.865e9 times the error) and M = 2^90 in MPFR
+    //   (1.560e23 times);
+    //   r^2 = 1 + x^25 (x - 1/2)^2 (x - 30/29) / 2^65 and L = r^3 - 3 r^2 + 3 r
+    //   = 1 + (r - 1)^3, starting at x^74, M = 2^180, at 16 + 4 and 30 + 10
+    //   (1.430e47 and 1.288e63 times).
+    let reference = Precision { bits: 2048 };
+    for (k, e, end, letter, power, constants) in [
+        (
+            20,
+            50,
+            (25, 24),
+            "2 - 2*r + r^2",
+            2_i64,
+            [60, 90].as_slice(),
+        ),
+        (25, 65, (30, 29), "r^3 - 3*r^2 + 3*r", 3, [180].as_slice()),
+    ] {
+        let radicand = format!("1 + x^{k}*(x - 1/2)^2*(x - {}/{})/2^{e}", end.0, end.1);
+        // r(1)^2 = 1 + (1/4) (1 - end) / 2^e.
+        let at_one = &Rational::one()
+            + &(&(&(&Rational::one() - &Rational::from(end)) / &Rational::from(4)) * &half_to(e));
+        let root = principal_sqrt(reference, &reference.rational(&at_one));
+        let difference = reference.powi(&reference.sub(&root, &reference.i(1)), power);
+        let logarithm = reference.log(&reference.add(&reference.i(1), &difference));
+        for &m in constants {
+            let constant = format!("2^{m}");
+            let flow = scalar_flow(&["x"], &[(letter, &constant)], &[("r", &radicand)])?;
+            let lambda = reference.mul(&reference.powi(&reference.i(2), m), &logarithm);
+            if m == 60 {
+                let recorded = reference.parse("2.467162e-17", "0")?;
+                assert!(within(
+                    reference,
+                    &lambda,
+                    &recorded,
+                    &Float::with_val(reference.bits, 1e-23)
+                ));
+            }
+            let start = [reference.i(1), reference.zero()];
+            let expected = scalar_logarithm(reference, &lambda, &start);
+            for (digits, guard) in [(16, 4), (30, 10)] {
+                let calls = scalar_calls(
+                    reference,
+                    &flow,
+                    &Rational::zero(),
+                    &Rational::one(),
+                    Some(principal(&["r"])),
+                    &start,
+                    &expected,
+                    &truncation_options(digits, guard),
+                )?;
+                both_covered(&format!("{letter}, 2^{m}, {digits}/{guard}"), calls);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Taylor coefficients at zero, to `n` terms, and the value at `x` of
+/// `d/dx log(1 - (4 - x)^-q)`, the logarithmic derivative of `1 - r^(2q)`
+/// with `r^2 = 1/(4 - x)`.
+fn rational_root_letter(q: u64, n: usize, x: &Rational) -> (Vec<Rational>, Rational) {
+    // (4 - x)^-s = 4^-s sum_m binomial(s + m - 1, m) (x/4)^m.
+    let power_series = |s: u64, length: usize| {
+        let mut coefficients = Vec::with_capacity(length);
+        let mut binomial = Rational::one();
+        let base = &Rational::from(4).pow(s).inv();
+        for m in 0..length as u64 {
+            if m > 0 {
+                binomial =
+                    &(&binomial * &Rational::from((s + m - 1) as i64)) / &Rational::from(m as i64);
+            }
+            coefficients.push(&(&binomial * base) / &Rational::from(4).pow(m));
+        }
+        coefficients
+    };
+    let q_rational = Rational::from(q as i64);
+    let numerator = power_series(q + 1, n)
+        .into_iter()
+        .map(|c| &-q_rational.clone() * &c)
+        .collect::<Vec<_>>();
+    let mut denominator = power_series(q, n)
+        .into_iter()
+        .map(|c| -c)
+        .collect::<Vec<_>>();
+    denominator[0] = &denominator[0] + &Rational::one();
+    let mut series: Vec<Rational> = Vec::with_capacity(n);
+    for m in 0..n {
+        let mut value = numerator[m].clone();
+        for j in 1..=m {
+            value = &value - &(&denominator[j] * &series[m - j]);
+        }
+        series.push(&value / &denominator[0]);
+    }
+    let base = &Rational::from(4) - x;
+    let value = &(&-q_rational * &base.pow(q + 1).inv()) / &(&Rational::one() - &base.pow(q).inv());
+    (series, value)
+}
+
+/// Gemini's fourth construction on PR #37 (see
+/// `growing_terms_of_powers_of_roots_with_rational_radicands_are_not_continued`):
+/// the letters `1 - r^(2q)` for `q` in `exponents` with `r^2 = 1/(4 - x)`, and
+/// constants that make the remainder of the connection beyond the order
+/// `order` vanish at `middle` and `end`, scaled so that `Y_1(end)` is about
+/// `target` from `Y_0 = 1`: the flow and `Y_1(end)`.
+fn rational_root_flow(
+    reference: Precision,
+    exponents: [u64; 3],
+    order: usize,
+    middle: &Rational,
+    end: &Rational,
+    target: f64,
+) -> Result<(RustFlow<CanonicalAlgebraicSystem>, ComplexFloat)> {
+    let remainder = |q: u64, x: &Rational| {
+        let (series, value) = rational_root_letter(q, order, x);
+        let truncated = series
+            .iter()
+            .rev()
+            .fold(Rational::zero(), |sum, c| &(&sum * x) + c);
+        &value - &truncated
+    };
+    let (a, b) = (
+        exponents.map(|q| remainder(q, middle)),
+        exponents.map(|q| remainder(q, end)),
+    );
+    let cross = [
+        &(&a[1] * &b[2]) - &(&a[2] * &b[1]),
+        &(&a[2] * &b[0]) - &(&a[0] * &b[2]),
+        &(&a[0] * &b[1]) - &(&a[1] * &b[0]),
+    ];
+    // Scaled to Y_1 of about `target` by a binary64 factor.
+    let logarithm = |q: u64| {
+        let at = |x: &Rational| &Rational::one() - &(&Rational::from(4) - x).pow(q).inv();
+        reference.log(&reference.rational(&(&at(end) / &at(&Rational::zero()))))
+    };
+    let unscaled = exponents
+        .iter()
+        .zip(&cross)
+        .fold(reference.zero(), |sum, (&q, c)| {
+            reference.add(&sum, &reference.mul(&reference.rational(c), &logarithm(q)))
+        });
+    let factor = dyadic_of(target / unscaled.re.to_f64());
+    let constants = cross.map(|c| &c * &factor);
+    let lambda = exponents
+        .iter()
+        .zip(&constants)
+        .fold(reference.zero(), |sum, (&q, c)| {
+            reference.add(&sum, &reference.mul(&reference.rational(c), &logarithm(q)))
+        });
+    let texts = constants.map(|c| format!("{c}"));
+    let flow = scalar_flow(
+        &["x"],
+        &[
+            (&format!("1 - r^{}", 2 * exponents[0]), &texts[0]),
+            (&format!("1 - r^{}", 2 * exponents[1]), &texts[1]),
+            (&format!("1 - r^{}", 2 * exponents[2]), &texts[2]),
+        ],
+        &[("r", "1/(4 - x)")],
+    )?;
+    Ok((flow, lambda))
+}
+
+#[test]
+fn growing_terms_of_powers_of_roots_with_rational_radicands_are_not_continued() -> Result<()> {
+    // Gemini's fourth finding on PR #37 (Astra's third, B2 of the
+    // verification), on the kernel's own observed tail: with r^2 = 1/(4 - x)
+    // on the principal sheet, the letters 1 - r^192, 1 - r^204 and 1 - r^240
+    // have poles of the orders 97 to 121 at x = 4, so that their terms on
+    // [0, 47/64] (ratio 0.245) grow up to about the twentieth; with
+    // constants that make the connection's remainder beyond the order 8
+    // vanish at 47/128 and 47/64 and Y_1 = -7.3107e-4, the kernel returned
+    // 3.5850e-6 at 2 + 0 with 3.305e-4 reported, 2.2 times too little. The
+    // parts are now expanded beyond the bound of their order of vanishing.
+    let reference = Precision { bits: 2048 };
+    let end = Rational::from((47, 64));
+    let (flow, lambda) = rational_root_flow(
+        reference,
+        [96, 102, 120],
+        8,
+        &Rational::from((47, 128)),
+        &end,
+        -7.3107e-4,
+    )?;
+    let start = [reference.i(1), reference.zero()];
+    let expected = scalar_logarithm(reference, &lambda, &start);
+    let calls = scalar_calls(
+        reference,
+        &flow,
+        &Rational::zero(),
+        &end,
+        Some(principal(&["r"])),
+        &start,
+        &expected,
+        &truncation_options(2, 0),
+    )?;
+    covered_or_refused("1 - r^(2q), r^2 = 1/(4 - x), 2/0", calls);
+    Ok(())
+}
+
+#[test]
+fn constants_beyond_the_binary64_range_keep_their_moduli() -> Result<()> {
+    // Gemini's fifth finding on PR #37: the constants' moduli were binary64
+    // numbers, so that in MPFR arithmetic the constant 2^1184 had an infinite
+    // modulus, and every transport aborted with a nonfinite error account,
+    // although 2^1184 dlog(L) with L = 2^180 + 2048 x (x - 1/16)(x - 1/32)
+    // stays below 2^1015. A bound beyond the binary64 range also aborted
+    // instead of shortening the step.
+    let reference = Precision { bits: 2048 };
+    let flow = scalar_flow(
+        &["x"],
+        &[("2^180 + 2048*x*(x - 1/16)*(x - 1/32)", "2^1184")],
+        &[],
+    )?;
+    // L(1/8) / L(0) = 1 + (3/2) 2^-180.
+    let ratio = &Rational::one() + &(&Rational::from((3, 2)) * &half_to(180));
+    let lambda = reference.mul(
+        &reference.powi(&reference.i(2), 1184),
+        &reference.log(&reference.rational(&ratio)),
+    );
+    let start = [reference.i(1), reference.zero()];
+    let expected = scalar_logarithm(reference, &lambda, &start);
+    for (digits, guard) in [(16, 4), (30, 10)] {
+        let calls = scalar_calls(
+            reference,
+            &flow,
+            &Rational::zero(),
+            &Rational::from((1, 8)),
+            None,
+            &start,
+            &expected,
+            &truncation_options(digits, guard),
+        )?;
+        both_covered(&format!("constant 2^1184, {digits}/{guard}"), calls);
+    }
     Ok(())
 }

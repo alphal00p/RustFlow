@@ -517,6 +517,12 @@ impl Wide {
         scaled_up(self.mantissa, self.exponent)
     }
 
+    /// The binary exponent of a positive finite account: it lies in
+    /// `[2^exponent, 2^(exponent + 1))`. `None` for zero, NaN and infinity.
+    pub(super) fn exponent(self) -> Option<i64> {
+        (self.mantissa.is_finite() && self.mantissa != 0.0).then_some(self.exponent)
+    }
+
     /// The value, if it lies in the binary64 normal range or is zero.
     pub(super) fn normal(self) -> Option<f64> {
         if self.mantissa == 0.0 {

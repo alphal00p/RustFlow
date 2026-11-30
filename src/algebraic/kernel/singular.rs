@@ -4,8 +4,11 @@
 //! exactly: both ends by evaluation, the interior by Sturm's theorem applied to
 //! the square-free part of the greatest common divisor of the real and
 //! imaginary parts of the restricted polynomial, all over the rationals. The
-//! zeros themselves are needed only to choose steps. They are computed from
-//! the square-free part over the Gaussian rationals in multiprecision and kept
+//! zeros themselves choose the steps, and the distance of the nearest one
+//! bounds the tails of the letters that are polynomials along the segment
+//! (`PartTail::bound`, with a margin for its relative accuracy `1e-6`). They
+//! are computed from the square-free part over the Gaussian rationals in
+//! multiprecision and kept
 //! at `ZERO_BITS` next to their binary64 images: a distance from a chart
 //! center that binary64 cannot resolve, for a zero next to an end of the
 //! segment or next to the real line, is recomputed from the exact center and

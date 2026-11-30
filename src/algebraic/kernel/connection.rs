@@ -363,14 +363,21 @@ impl CanonicalKernel {
         rounding_limit: f64,
         tails: bool,
     ) -> Result<Connection<A>> {
-        // With tails, the parts with registered roots, and the powers, roots
-        // and radicands they are formed from, are expanded to the order
-        // `Tables::root_order` where that is higher (see `PartTail`); their
-        // series are truncated to `order` afterwards.
+        // With tails, every part with registered roots is expanded to its
+        // own length where that is higher (see `PartShape::length`), and the
+        // powers, roots and radicands they are formed from to the largest;
+        // their series are truncated to `order` afterwards.
         let extended = if tails {
-            order.max(tables.root_order)
+            order.max(exact.tail_length)
         } else {
             order
+        };
+        let length = |shape: PartShape| {
+            if tails {
+                order.max(shape.length().min(MAX_TAIL_LENGTH))
+            } else {
+                order
+            }
         };
         let (powers, center_moduli, coordinates) = if exact.numerical {
             let center_moduli = center
@@ -482,28 +489,27 @@ impl CanonicalKernel {
         let logarithm = |series: Vec<A::Number>, scale: f64, spread: f64, length: usize| {
             logarithm(ar, series, scale, spread, length)
         };
-        // A part that is a polynomial along the segment, with every
-        // coefficient of it in `series`: the remainder of its tail. Any
-        // other part: the moduli of its logarithmic derivative.
-        let tail_of = |series: &[A::Number], derivative: &[A::Number], polynomial: bool| {
-            if polynomial {
-                polynomial_tail(ar, series, derivative, order)
-            } else {
-                let moduli = derivative
-                    .iter()
-                    .map(|value| ar.wide_magnitude(value))
-                    .collect::<Vec<_>>();
-                let scale = moduli.iter().fold(Wide::ZERO, |scale, &m| scale.larger(m));
-                PartTail::Observed {
-                    scale,
-                    normalized: moduli.iter().map(|m| m.ratio(scale)).collect(),
-                }
+        // The moduli of the logarithmic derivative of a part that is not a
+        // polynomial along the segment; `complete` where they reach beyond
+        // the bound of its order of vanishing (see `PartShape::Algebraic`).
+        let observed = |derivative: &[A::Number], complete: bool| {
+            let moduli = derivative
+                .iter()
+                .map(|value| ar.wide_magnitude(value))
+                .collect::<Vec<_>>();
+            let scale = moduli.iter().fold(Wide::ZERO, |scale, &m| scale.larger(m));
+            PartTail::Observed {
+                scale,
+                normalized: moduli.iter().map(|m| m.ratio(scale)).collect(),
+                complete,
             }
         };
         // A root-free polynomial, from its exact restriction: correctly
         // rounded, so there is no cancellation to account for. With tails,
         // every coefficient beyond the order is rounded too, for the
-        // remainder.
+        // remainder; in double-double arithmetic these coefficients are
+        // checked with the others (see `rounded_series`), since one that
+        // left the domain would take its part of the tail with it.
         let exact_part = |line: &LinePolynomial| -> Result<(Logarithm<A::Number>, Vec<PartTail>)> {
             if !tails {
                 let series = round(line, order + 1)?;
@@ -511,46 +517,44 @@ impl CanonicalKernel {
                 return Ok((logarithm(series, scale, 0.0, order)?, Vec::new()));
             }
             let all = line.shifted(parameter, unit, usize::MAX);
-            let length = all.len().min(order + 1);
-            let mut series = rounded_series(
+            let series = rounded_series(
                 ar,
-                &all[..length],
-                order + 1,
+                &all,
+                all.len().max(order + 1),
                 "a letter restricted to the segment",
             )?;
             let scale = ar.magnitude(&series[0]);
-            let result = logarithm(series.clone(), scale, 0.0, order)?;
-            series.extend(all[length..].iter().map(|(re, im)| ar.rational(re, im)));
-            let tail = tail_of(&series, &result.derivative, true);
+            let result = logarithm(series[..=order].to_vec(), scale, 0.0, order)?;
+            let tail = polynomial_tail(ar, &series, &result.derivative, order);
             Ok((result, vec![tail]))
         };
-        // Whether every root of a part is constant along the segment: then
-        // the part is a polynomial there, of a degree below `extended`.
-        let constant_roots = |polynomial: &NumericPolynomial<A::Number>| {
-            polynomial.groups.iter().all(|group| {
-                self.patterns[group.pattern]
-                    .iter()
-                    .all(|&(root, _)| exact.constant_roots[root])
-            })
-        };
-        // The logarithmic derivative of a part with roots to `extended`,
-        // truncated to `order`, and with tails the tail of its series.
-        let root_part = |series: Vec<A::Number>,
+        // The logarithmic derivative of a part with roots from `length`
+        // coefficients of its series, truncated to `order`, and with tails
+        // the tail of its series.
+        let root_part = |mut series: Vec<A::Number>,
                          scale: f64,
                          spread: f64,
-                         polynomial: bool|
+                         shape: PartShape,
+                         length: usize|
          -> Result<(Logarithm<A::Number>, Vec<PartTail>)> {
             if !tails {
                 return Ok((logarithm(series, scale, spread, order)?, Vec::new()));
             }
-            let (mut result, tail) = if polynomial {
-                let result = logarithm(series.clone(), scale, spread, extended)?;
-                let tail = tail_of(&series, &result.derivative, true);
-                (result, tail)
-            } else {
-                let result = logarithm(series, scale, spread, extended)?;
-                let tail = tail_of(&[], &result.derivative, false);
-                (result, tail)
+            let (mut result, tail) = match shape {
+                PartShape::Polynomial(degree) if degree <= length => {
+                    // Its coefficients beyond the degree vanish: what the
+                    // evaluation leaves there is rounding. Its remainder
+                    // needs the logarithmic derivative to the order only.
+                    series.truncate(degree + 1);
+                    let result = logarithm(series.clone(), scale, spread, order)?;
+                    let tail = polynomial_tail(ar, &series, &result.derivative, order);
+                    (result, tail)
+                }
+                _ => {
+                    let result = logarithm(series, scale, spread, length)?;
+                    let tail = observed(&result.derivative, shape.length() <= length);
+                    (result, tail)
+                }
             };
             result.derivative.truncate(order);
             Ok((result, vec![tail]))
@@ -558,26 +562,29 @@ impl CanonicalKernel {
         let part = |polynomial: &NumericPolynomial<A::Number>,
                     line: &LinePart<'_>|
          -> Result<(Logarithm<A::Number>, Vec<PartTail>)> {
-            let (p, q, pattern, lines) = match line {
+            let (p, q, pattern, lines, shape) = match line {
                 LinePart::Exact(line) => return exact_part(line),
-                LinePart::Numerical => {
+                LinePart::Numerical(shape) => {
+                    let length = length(*shape);
                     let Evaluated {
                         series,
                         scale,
                         spread,
-                    } = self.polynomial_series(ar, polynomial, &numerical, extended)?;
-                    return root_part(series, scale, spread, constant_roots(polynomial));
+                    } = self.polynomial_series(ar, polynomial, &numerical, length)?;
+                    return root_part(series, scale, spread, *shape, length);
                 }
                 LinePart::Conjugate {
                     p,
                     q,
                     pattern,
                     lines,
-                } => (p, q, *pattern, lines),
+                    shape,
+                } => (p, q, *pattern, lines, *shape),
             };
-            let constant = constant_roots(polynomial);
-            if let Ok(value) = self.polynomial_series(ar, polynomial, &numerical, extended)
-                && let Ok(result) = root_part(value.series, value.scale, value.spread, constant)
+            let length = length(shape);
+            if let Ok(value) = self.polynomial_series(ar, polynomial, &numerical, length)
+                && let Ok(result) =
+                    root_part(value.series, value.scale, value.spread, shape, length)
                 && result.0.error.value() <= rounding_limit
             {
                 return Ok(result);
@@ -590,9 +597,9 @@ impl CanonicalKernel {
             // dlog(P + Q m) = dlog(P^2 - Q^2 m^2) - dlog(P - Q m)
             // with the norm exact and P - Q m free of cancellation.
             let lines = exact.conjugate(self, p, q, pattern, lines);
-            let p = round(&lines.p, extended + 1)?;
-            let q = round(&lines.q, extended + 1)?;
-            let q_m = series_product(ar, &q, &numerical.patterns[pattern], extended + 1);
+            let p = round(&lines.p, length + 1)?;
+            let q = round(&lines.q, length + 1)?;
+            let q_m = series_product(ar, &q, &numerical.patterns[pattern], length + 1);
             // P and Q are rounded once from exact numbers; Q m carries the
             // rounding of every root of m, as in `polynomial_series`.
             let roots = self.patterns[pattern].len().max(1) as f64;
@@ -613,10 +620,10 @@ impl CanonicalKernel {
                 .map(|(a, b)| ar.sub(a, b))
                 .collect::<Vec<_>>();
             if ar.magnitude(&sum[0]) >= ar.magnitude(&difference[0]) {
-                return root_part(sum, scale, spread, constant);
+                return root_part(sum, scale, spread, shape, length);
             }
             let (mut norm, mut tails) = exact_part(&lines.norm)?;
-            let (conjugate, conjugate_tails) = root_part(difference, scale, spread, constant)?;
+            let (conjugate, conjugate_tails) = root_part(difference, scale, spread, shape, length)?;
             for (value, subtrahend) in norm.derivative.iter_mut().zip(&conjugate.derivative) {
                 *value = ar.sub(value, subtrahend);
             }
@@ -698,6 +705,14 @@ fn binary64<A: Arithmetic>(ar: A, value: &A::Number) -> (f64, f64) {
 /// bounded with the rounding of the conversions, products and sums. Their
 /// sums cancel to about the cancellation of the zeros' contributions; the
 /// rounding of `S` itself is part of the letters' rounding estimate.
+///
+/// In multiprecision arithmetic the quotients `L_k / L_0` of a letter that
+/// is constant to hundreds of digits along a short step can lie below the
+/// binary64 range, where the underflow slack would replace them: the
+/// remainder is then formed from the quotients times a power of two that
+/// brings the largest to about one, and carries its inverse as a wide scale.
+/// `S`, which such quotients make as small, enters unscaled: its products
+/// with them are then below the slack in the scaled units.
 pub(super) fn polynomial_tail<A: Arithmetic>(
     ar: A,
     series: &[A::Number],
@@ -712,13 +727,36 @@ pub(super) fn polynomial_tail<A: Arithmetic>(
         return PartTail::Polynomial {
             normalized: Vec::new(),
             remainder: Vec::new(),
+            scale: Wide::from(1.0),
         };
     }
     let leading = &series[0];
-    let normalized = series[1..=degree]
+    let quotients = series[1..=degree]
         .iter()
-        .map(|value| binary64(ar, &ar.div(value, leading)))
+        .map(|value| ar.div(value, leading))
         .collect::<Vec<_>>();
+    let largest = quotients.iter().fold(Wide::ZERO, |largest, quotient| {
+        largest.larger(ar.wide_magnitude(quotient))
+    });
+    let shift = match largest.exponent() {
+        Some(exponent) if !ar.bounded() && exponent < -REMAINDER_SCALE_EXPONENT => exponent,
+        _ => 0,
+    };
+    let normalized = if shift == 0 {
+        quotients
+            .iter()
+            .map(|quotient| binary64(ar, quotient))
+            .collect::<Vec<_>>()
+    } else {
+        let factor = ar.rational(
+            &Rational::from(2).pow(shift.unsigned_abs()),
+            &Rational::zero(),
+        );
+        quotients
+            .iter()
+            .map(|quotient| binary64(ar, &ar.mul(quotient, &factor)))
+            .collect::<Vec<_>>()
+    };
     // The last coefficients of the logarithmic derivative that the remainder
     // involves.
     let first = order.saturating_sub(degree);
@@ -748,17 +786,36 @@ pub(super) fn polynomial_tail<A: Arithmetic>(
             terms += 1;
         }
         // Four units of the conversions, products and sums per term, and
-        // what products below the binary64 range lose.
+        // what products below the binary64 range lose, the conversion of
+        // `L_{j+1}` times `j + 1` included.
+        let converted = if j < degree { j + 1 } else { 0 };
         let bound = re.hypot(im)
             + (terms + 4) as f64 * 4.0 * f64::EPSILON * size
-            + underflow_slack(2 * terms, true);
+            + underflow_slack(2 * terms + converted, true);
         remainder.push(if bound.is_nan() { f64::NAN } else { bound });
     }
     PartTail::Polynomial {
-        normalized: normalized.iter().map(|&(x, y)| f64::hypot(x, y)).collect(),
+        normalized: if shift == 0 {
+            normalized.iter().map(|&(x, y)| f64::hypot(x, y)).collect()
+        } else {
+            quotients
+                .iter()
+                .map(|quotient| {
+                    let (x, y) = binary64(ar, quotient);
+                    f64::hypot(x, y)
+                })
+                .collect()
+        },
         remainder,
+        scale: Wide::from(1.0).scaled(shift),
     }
 }
+
+/// The binary exponent below which, in multiprecision arithmetic, the
+/// largest quotient `L_k / L_0` of a polynomial part scales its remainder
+/// (see [`polynomial_tail`]): far enough from the binary64 range that the
+/// quotients and their products with the logarithmic derivative stay in it.
+const REMAINDER_SCALE_EXPONENT: i64 = 500;
 
 /// `sum_k series[k] * h^k` and the same for the derivative, by Horner's rule.
 pub(super) fn horner<A: Arithmetic>(
