@@ -12,12 +12,14 @@ application or sibling checkout. The community manifest and lock select its
 RustFlow runtime revision.
 
 The standalone root and community host each own their Cargo patch tables;
-Cargo ignores a dependency's patch table. Both source HEPKit, Linnet, Spenso,
-Idenso and the lean Typst components from the canonical
-`https://github.com/alphal00p/gammaloop` repository, branch `main`, into which
-the former `feynkit` branch was merged before its deletion. The current
-standalone lock records `cd79757a5285b44dbe29feed37040a731ace795e`; the former
-fork-based package overrides have been removed. Historical validation reports
+Cargo ignores a dependency's patch table. Both source HEPKit, Linnet, Spenso
+and Idenso from the canonical `https://github.com/alphal00p/gammaloop`
+repository. The standalone manifest pins every GammaLoop crate by revision to
+`main` commit `cd79757a5285b44dbe29feed37040a731ace795e`; the former `feynkit`
+branch was merged into `main` before its deletion. An embedding workspace must
+declare the same `rev`: Cargo treats `branch = "main"` and a `rev` as different
+sources of the same crates. The former fork-based package overrides have been
+removed. Historical validation reports
 retain their original owner revisions.
 
 The current lock selects Symbolica 3.0.2, Numerica 3.0.2 and Graphica 3.0.1

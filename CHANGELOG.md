@@ -67,8 +67,8 @@
   tool's sample on the five target masters, 0.57x its CPU time; thread-count and kill/resume identity controls.
 
 ### Changed
-- Dependencies: the HEPKit, Linnet, Spenso and Idenso crates come from GammaLoop branch `main` (locked to `cd79757a`), into which
-  the deleted `feynkit` branch was merged; Spenso's `shadowing` feature is now `symbolica`, Linnet no longer has
+- Dependencies: the HEPKit, Linnet, Spenso and Idenso crates come from GammaLoop `main` commit `cd79757a`, pinned by `rev`; the
+  deleted `feynkit` branch was merged into `main`; Spenso's `shadowing` feature is now `symbolica`, Linnet no longer has
   `nodestore-vec`, and `python_stubgen` enables `feynkit-py/python-stubs`. Symbolica, Numerica and Graphica stay on community
   commit `4b15efef`, now pinned by `rev` because the community branch was rewritten after it. RustRed stays on `7142e80e`, now
   pinned by `rev`: later RustRed main uses Symbolica sparse-solver APIs that are not in `4b15efef`.

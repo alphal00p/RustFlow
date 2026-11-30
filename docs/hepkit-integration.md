@@ -3,11 +3,11 @@
 RustFlow accepts HEPKit's model JSON and native compact or serialized DOT directly through `FeynmanDiagram::from_dot`. HEPKit/Linnet own parsing, edge identities, graph validation, routing, denominator construction and partial fractions. Spenso/Idenso own scalar numerator contraction. This crate translates the resulting complete denominator basis into `IntegralFamily` and exact `LinearCombination` values. The application owns one loaded UFO model at a time and shares its `Arc<Model>` with all graph inputs; RustFlow does not maintain a competing model registry. Python bindings are optional modules in this crate, registered by the shared community extension under `symbolica.community.hep.integration`; the library and CLI remain usable without Python. See [dependency-embedding.md](dependency-embedding.md) for the current shared dependency graph and source fingerprint configuration.
 
 The standalone build takes HEPKit, Linnet, Spenso and Idenso from GammaLoop
-branch `main`, locked to
+`main` commit
 [`cd79757a5285b44dbe29feed37040a731ace795e`](https://github.com/alphal00p/gammaloop/commit/cd79757a5285b44dbe29feed37040a731ace795e),
 and Symbolica/Numerica/Graphica from community commit
 [`4b15efef7baa286e41eddf02f72b1088eed0a26b`](https://github.com/symbolica-dev/symbolica/commit/4b15efef7baa286e41eddf02f72b1088eed0a26b),
-pinned by revision. RustRed is pinned by revision to
+both pinned by revision. RustRed is pinned by revision to
 [`7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa`](https://github.com/alphal00p/rustred/commit/7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa).
 [Dependency embedding](dependency-embedding.md) gives the reasons for these pins.
 The standalone and community manifests each own their shared-owner patch tables.

@@ -76,8 +76,8 @@ representation limits still apply.
 Basis refinement also retains symbolic epsilon, taking precedence over sampled
 reduction so that dimension-dependent denominator factors can be identified.
 
-The manifest fetches the public HEPKit/Linnet/Spenso/Idenso owner from GammaLoop
-`main`, locked to
+The manifest pins the public HEPKit/Linnet/Spenso/Idenso owner by revision to
+GammaLoop `main` commit
 [`cd79757a5285b44dbe29feed37040a731ace795e`](https://github.com/alphal00p/gammaloop/commit/cd79757a5285b44dbe29feed37040a731ace795e),
 including its native rendering components. Normal builds need no sibling checkout
 or local patch configuration. The community host keeps Vakint at its separate

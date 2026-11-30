@@ -37,7 +37,7 @@ of the loop scalar products. No partially accumulated result escapes an error.
 
 This support was introduced in HEPKit owner revision
 [`b96600b`](https://github.com/ValentinHirschi/gammaloop/commit/b96600b0085d9ddfa9e6acbc11fa72ec6163253c);
-the current standalone source is GammaLoop `main` (see
+the current standalone source is GammaLoop `main` commit `cd79757a` (see
 [dependency embedding](dependency-embedding.md)). The owner revision extends
 exact affine extraction and native matrix operations to Gaussian rationals,
 preserving original row denominators. The earlier extraction fix

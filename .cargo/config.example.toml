@@ -1,8 +1,8 @@
 # OPTIONAL: standalone RustFlow development against a local GammaLoop checkout.
-# Normal builds use the public GammaLoop `main` source in Cargo.toml; no config
-# copy is needed. Start the checkout at the GammaLoop commit recorded in
-# Cargo.lock (currently cd79757a5285b44dbe29feed37040a731ace795e) and replace all
-# paths. The table lists every package Cargo.lock takes from GammaLoop.
+# Normal builds use the GammaLoop revision pinned in Cargo.toml; no config copy
+# is needed. Start the checkout at that revision
+# (cd79757a5285b44dbe29feed37040a731ace795e) and replace all paths. The table
+# lists every package Cargo.lock takes from GammaLoop.
 # Keep this machine-local file out of Git and deliberately update the local lock.
 # Do not copy it over a community host's fingerprint configuration: that host
 # owns its direct dependencies and its separate Vakint pin.
