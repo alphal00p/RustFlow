@@ -36,7 +36,7 @@ pub enum Stage {
     /// Numerical specialization at one working precision, including poles.
     Compilation,
     /// Series of registered roots and connection coefficients at one chart
-    /// center.
+    /// center, or their numerical equivalents in the canonical kernel.
     KernelSeries,
     /// Taylor recurrence of the solution in one chart.
     Recurrence,

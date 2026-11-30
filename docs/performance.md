@@ -537,6 +537,24 @@ Both populated nearby queries select the newly computed first endpoint. Both rou
 
 This characterizes canonical master-integral transport, not complete matrix-element runtime. It uses the generic canonical representation, shared numerical engine and persistent RustFlow cache. Future improvements should reuse preparation, validation and persistence work within those shared APIs, preserving the same checks rather than introducing family-specific solvers. Other scientific jobs ran on separate CPUs, so these three observations are a small characterization rather than a controlled hardware benchmark.
 
+### Single-pass canonical kernel on the same systems
+
+The [Higgs+jet transport benchmark](gg-hg-transport-benchmark.md) repeats this
+characterization on all sixteen records, at several distances, and adds the
+[canonical kernel](canonical-kernel.md). On one core of the same, busy host the
+checked call took 1.52 s (planar) and 4.45 s (nonplanar) at 16 digits, guard 8
+and starting order 16, of which 0.68 s and 2.37 s are exact work that is
+repeated for every path. One pass of the kernel took 0.0026 s and 0.0041 s in
+double-double arithmetic and agreed with the checked call within 0.23 of its
+own transport-only error estimate on all 468 compared measurements. Fourteen
+transports of one phase-space point, each 0.001 long, took 0.049 s against
+104 s for the checked call at 20 digits, guard 40 and order 64; from the
+nearest neighbour in a bank of old-grid records a point took 0.11 to 0.16 s at
+16 digits and guard 4 ([Monte Carlo scenarios](gg-hg-transport-benchmark.md#monte-carlo-scenarios)). The
+[report](../reports/performance/2026-11-27-gg-hg-canonical-kernel/README.md)
+keeps the raw records. The kernel is a separate opt-in route with estimated
+evidence; the checked call itself is not faster than above.
+
 ### Why fewer rejected steps did not improve the measured segment
 
 A shared step-growth proposal was tested on one saved, expensive segment of the 75-master ZMZ system, using the identical 375 starting coefficients, root sheets and endpoint at 60 working digits/order 56. Both modes used one frozen instrumented binary based on revision `4ff74ea` on CPU 35, with unchanged pole bounds and numerical acceptance checks. The candidate capped each proposal at twice the previous accepted step.

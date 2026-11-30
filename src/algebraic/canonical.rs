@@ -8,7 +8,7 @@ use crate::family::{imaginary_parameter, substitute};
 use crate::kinematics::KinematicPath;
 use crate::{DifferentialSystem, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use symbolica::prelude::*;
 
 /// A canonical form `dY = epsilon sum M_a dlog(L_a) Y` in physical invariants.
@@ -31,6 +31,8 @@ struct CanonicalData {
     matrices: Vec<Vec<Vec<Atom>>>,
     roots: Vec<SquareRoot>,
     nonzero_conditions: Vec<Atom>,
+    /// Path-independent numerical data, built on first use.
+    kernel: OnceLock<Arc<super::CanonicalKernel>>,
 }
 
 struct RestrictedPath {
@@ -150,8 +152,21 @@ impl CanonicalAlgebraicSystem {
                 matrices: matrices.to_vec(),
                 roots,
                 nonzero_conditions: guards,
+                kernel: OnceLock::new(),
             }),
         })
+    }
+
+    /// The path-independent numerical kernel of this connection. It is built
+    /// on first use and then shared by every clone of this system and by
+    /// every thread; see [`super::CanonicalKernel`].
+    pub fn kernel(&self) -> Result<Arc<super::CanonicalKernel>> {
+        if let Some(kernel) = self.data.kernel.get() {
+            return Ok(kernel.clone());
+        }
+        // Concurrent first uses may both build the kernel; one is kept.
+        let kernel = Arc::new(super::CanonicalKernel::new(self)?);
+        Ok(self.data.kernel.get_or_init(|| kernel).clone())
     }
 
     pub fn epsilon(&self) -> Symbol {

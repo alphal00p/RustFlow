@@ -1,0 +1,5486 @@
+//! Single-pass transport through the path-independent canonical kernel.
+//!
+//! Every kernel result is compared with an analytic solution or with the
+//! checked interface, and the difference must lie within the error the kernel
+//! itself reports.
+use std::collections::BTreeMap;
+use symbolica::domains::float::RealLike;
+use symbolica::prelude::*;
+use symbolica_amflow::algebraic::{CanonicalAlgebraicSystem, KernelRequest, SquareRoot};
+use symbolica_amflow::transport_cache::*;
+use symbolica_amflow::{
+    ComplexFloat, Error, FlowOptions, Precision, Prescription, Result, RunContext, RustFlow,
+};
+
+const NAMESPACE: &str = "canonical_kernel";
+
+fn atom(text: &str) -> Atom {
+    Atom::parse(text, NAMESPACE, Default::default()).unwrap()
+}
+fn symbol(text: &str) -> Symbol {
+    match atom(text).as_view() {
+        AtomView::Var(v) => v.get_symbol(),
+        _ => unreachable!(),
+    }
+}
+fn point(values: &[(&str, &str)]) -> BTreeMap<Symbol, Atom> {
+    values
+        .iter()
+        .map(|(name, value)| (symbol(name), atom(value)))
+        .collect()
+}
+fn germ(sheets: &[(&str, RootSheet)]) -> RootGerm {
+    RootGerm {
+        sheets: sheets.iter().map(|(name, s)| (symbol(name), *s)).collect(),
+    }
+}
+fn policy() -> impl TransportCost {
+    ScaledDistance {
+        scales: BTreeMap::new(),
+        admissible: |_: &CachedBoundary, _: &CachedPoint| Ok(true),
+    }
+}
+fn options(digits: u32, guard: u32) -> FlowOptions {
+    FlowOptions {
+        digits,
+        guard_digits: guard,
+        series_order: 64,
+        ..Default::default()
+    }
+}
+
+/// `dY = eps dlog(s + r + 1) Y` with `r^2 = s`: `Y = (L(s)/L(s0))^eps`.
+fn logarithm_flow() -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("s + r + 1")],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom("s"),
+            }],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "positive real s; no additional monodromy",
+    )
+}
+
+fn unit_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    coordinates: BTreeMap<Symbol, Atom>,
+    sheets: Option<RootGerm>,
+    digits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision::decimal(80)?;
+    let point = CachedPoint::Exact(coordinates);
+    let point = match sheets {
+        Some(sheets) => point.with_root_germ(sheets)?,
+        None => point,
+    };
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0)]; 4],
+            "exact independent normalization Y(source)=1",
+        )?,
+    })
+}
+
+/// `|a - b| <= allowed`, with both sides evaluated at high precision.
+fn within(p: Precision, a: &ComplexFloat, b: &ComplexFloat, allowed: &Float) -> bool {
+    p.norm(&p.sub(a, b)) <= *allowed
+}
+
+#[test]
+fn kernel_reproduces_the_analytic_logarithm_series_in_both_arithmetics() -> Result<()> {
+    let flow = logarithm_flow()?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    for (sheet, ratio) in [
+        // L(9)/L(1) on the principal sheet is 13/3; with r -> -r it is 7/1.
+        (RootSheet::Principal, (13, 3)),
+        (RootSheet::Opposite, (7, 1)),
+    ] {
+        let sheets = germ(&[("r", sheet)]);
+        let source = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 45)?;
+        let logarithm = p.log(&p.div(&p.i(ratio.0), &p.i(ratio.1)));
+        let expected = [
+            p.i(1),
+            logarithm.clone(),
+            p.div(&p.powi(&logarithm, 2), &p.i(2)),
+            p.div(&p.powi(&logarithm, 3), &p.i(6)),
+        ];
+        // 20 + 5 digits fit double-double arithmetic; 30 + 15 need MPFR.
+        for (digits, guard, bits) in [(20, 5, 106), (30, 15, 0)] {
+            let result = flow.transport_from(
+                &source,
+                &point(&[("s", "9")]),
+                Some(&sheets),
+                range,
+                &options(digits, guard),
+                &RunContext::default(),
+            )?;
+            let diagnostics = result.diagnostics.as_ref().unwrap();
+            // The radicand vanishes at s = 0, one unit from the start, so
+            // eight units of path cannot be one chart.
+            assert!(diagnostics.steps > 1, "{diagnostics:?}");
+            assert_eq!(diagnostics.precision_escalations, 0);
+            if bits != 0 {
+                assert_eq!(diagnostics.working_bits, bits);
+            } else {
+                assert!(diagnostics.working_bits > 106);
+            }
+            assert!(result.boundary.accuracy.verified_digits() >= digits);
+            assert!(
+                result
+                    .boundary
+                    .accuracy
+                    .provenance()
+                    .contains("single numerical pass")
+            );
+            for (order, expected) in expected.iter().enumerate() {
+                let value = &result.boundary.coefficients[order][0];
+                let reported = &result.transport_errors[order][0];
+                assert!(
+                    within(p, value, expected, reported),
+                    "{sheet:?} digits {digits} order {order}: {value} vs {expected}, reported {reported}"
+                );
+                // The estimate is useful, not merely safe.
+                assert!(reported.to_f64() < 10.0_f64.powi(-(digits as i32)));
+                assert!(
+                    result.boundary.accuracy.comparison_errors()[order][0] >= *reported,
+                    "total error must include the transport error"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two variables, an imaginary and a real root, a phase letter, a quadratic
+/// letter and noncommuting constant matrices.
+fn mixed_flow() -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    let matrix = |rows: [[&str; 3]; 3]| {
+        rows.iter()
+            .map(|row| row.iter().map(|a| atom(a)).collect())
+            .collect::<Vec<Vec<Atom>>>()
+    };
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x"), symbol("y")],
+            &[
+                atom("x"),
+                atom("y - x"),
+                atom("(1 + u)/(1 - u)"),
+                atom("v + 1"),
+                atom("x^2 + y^2 + 1"),
+            ],
+            &[
+                matrix([["1", "0", "0"], ["2", "-1", "0"], ["0", "0", "1/2"]]),
+                matrix([["0", "1", "0"], ["0", "2", "0"], ["1", "0", "-1"]]),
+                matrix([["0", "0", "1"], ["0", "0", "0"], ["3", "0", "0"]]),
+                matrix([["1", "0", "0"], ["0", "1", "1"], ["0", "0", "0"]]),
+                matrix([["0", "0", "0"], ["1/3", "0", "0"], ["0", "2", "0"]]),
+            ],
+            vec![
+                SquareRoot {
+                    symbol: symbol("u"),
+                    radicand: atom("-x"),
+                },
+                SquareRoot {
+                    symbol: symbol("v"),
+                    radicand: atom("1 + x*y"),
+                },
+            ],
+        )?,
+        &[atom("J1"), atom("J2"), atom("J3")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "x, y > 0 with y > x; explicit root germ",
+    )
+}
+
+fn mixed_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    sheets: &RootGerm,
+    digits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision::decimal(80)?;
+    let value = |re: (i64, i64), im: (i64, i64)| {
+        p.add(
+            &p.scale(&p.i(re.0), 1, re.1),
+            &p.scale(&p.complex(0, im.0), 1, im.1),
+        )
+    };
+    let coefficients = vec![
+        vec![
+            value((1, 1), (0, 1)),
+            value((1, 2), (1, 3)),
+            value((-2, 1), (0, 1)),
+        ],
+        vec![
+            value((1, 4), (0, 1)),
+            value((0, 1), (-1, 1)),
+            value((3, 1), (1, 7)),
+        ],
+        vec![
+            value((2, 3), (5, 1)),
+            value((-1, 9), (0, 1)),
+            value((0, 1), (2, 1)),
+        ],
+        vec![
+            value((7, 1), (-3, 2)),
+            value((1, 1), (1, 1)),
+            value((-5, 4), (1, 8)),
+        ],
+    ];
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "1/2"), ("y", "3/2")]))
+            .with_root_germ(sheets.clone())?,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients,
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0); 3]; 4],
+            "exact synthetic boundary of the mixed test system",
+        )?,
+    })
+}
+
+#[test]
+fn kernel_matches_checked_transport_within_reported_errors() -> Result<()> {
+    let flow = mixed_flow()?;
+    let p = Precision::decimal(120)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let destination = point(&[("x", "3/4"), ("y", "2")]);
+    for sheets in [
+        germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]),
+        germ(&[("u", RootSheet::Opposite), ("v", RootSheet::Principal)]),
+        germ(&[("u", RootSheet::Principal), ("v", RootSheet::Opposite)]),
+    ] {
+        let source = mixed_seed(&flow, &sheets, 50)?;
+        let mut bank = RustFlowCache::default();
+        bank.insert(source.clone())?;
+        let checked = flow.evaluate_to(
+            &mut bank,
+            &destination,
+            Some(&sheets),
+            range,
+            &FlowOptions {
+                digits: 32,
+                guard_digits: 30,
+                series_order: 64,
+                ..Default::default()
+            },
+            &RunContext::default(),
+            &policy(),
+        )?;
+        for (digits, guard) in [(16, 8), (20, 5), (30, 12)] {
+            let result = flow.transport_from(
+                &source,
+                &destination,
+                Some(&sheets),
+                range,
+                &options(digits, guard),
+                &RunContext::default(),
+            )?;
+            let diagnostics = result.diagnostics.as_ref().unwrap();
+            assert_eq!(
+                diagnostics.working_bits == 106,
+                digits + guard <= 27,
+                "{diagnostics:?}"
+            );
+            assert!(result.boundary.accuracy.verified_digits() >= digits);
+            assert_eq!(result.boundary.point.root_germ(), Some(&sheets));
+            for order in 0..4 {
+                for component in 0..3 {
+                    // Both routes start from the same exact boundary, so only
+                    // the two transport errors separate them.
+                    let allowed = result.transport_errors[order][component].clone()
+                        + &checked.boundary.accuracy.comparison_errors()[order][component];
+                    assert!(
+                        within(
+                            p,
+                            &result.boundary.coefficients[order][component],
+                            &checked.boundary.coefficients[order][component],
+                            &allowed
+                        ),
+                        "{sheets:?} digits {digits} order {order} component {component}"
+                    );
+                    assert!(
+                        result.transport_errors[order][component].to_f64()
+                            < 10.0_f64.powi(-(digits as i32)) * 100.0
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inherited_boundary_uncertainty_is_propagated_and_can_fail_the_request() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let destination = point(&[("x", "3/4"), ("y", "2")]);
+    let run = |digits: u32, source: &CachedBoundary| {
+        flow.transport_from(
+            source,
+            &destination,
+            Some(&sheets),
+            range,
+            &options(digits, 6),
+            &RunContext::default(),
+        )
+    };
+    let precise = run(16, &mixed_seed(&flow, &sheets, 50)?)?;
+    let coarse = run(16, &mixed_seed(&flow, &sheets, 22)?)?;
+    // Identical values, hence identical transports; only the evidence differs.
+    assert_eq!(precise.boundary.coefficients, coarse.boundary.coefficients);
+    assert_eq!(precise.transport_errors, coarse.transport_errors);
+    let diagnostics = coarse.diagnostics.as_ref().unwrap();
+    assert!(diagnostics.amplification >= 1.0);
+    assert!((diagnostics.inherited_error - 1e-22).abs() < 1e-30);
+    for (order, row) in coarse
+        .boundary
+        .accuracy
+        .comparison_errors()
+        .iter()
+        .enumerate()
+    {
+        for (component, error) in row.iter().enumerate() {
+            assert!(*error > precise.boundary.accuracy.comparison_errors()[order][component]);
+            // Never below the boundary's own floor of 10^-22, and at least
+            // the transport error alone.
+            assert!(error.to_f64() >= 0.99e-22);
+            assert!(*error >= coarse.transport_errors[order][component]);
+        }
+    }
+    assert!(coarse.boundary.accuracy.verified_digits() <= 22);
+    assert!(coarse.boundary.accuracy.verified_digits() >= 16);
+    assert_eq!(coarse.boundary.accuracy.input_verified_digits(), 22);
+    // A boundary that does not support the request is refused before any
+    // work, and one that loses it to error growth after the transport.
+    assert!(matches!(
+        run(20, &mixed_seed(&flow, &sheets, 18)?),
+        Err(Error::Accuracy(_))
+    ));
+    assert!(matches!(
+        run(22, &mixed_seed(&flow, &sheets, 22)?),
+        Err(Error::Accuracy(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn kernel_rejects_singular_paths_wrong_sheets_and_foreign_boundaries() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let run = |destination: &[(&str, &str)], sheets: Option<&RootGerm>| {
+        flow.transport_from(
+            &source,
+            &point(destination),
+            sheets,
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    // The segment crosses x = 0, the zero of a letter and of a radicand.
+    assert!(matches!(
+        run(&[("x", "-1/2"), ("y", "3/2")], Some(&sheets)),
+        Err(Error::Unsupported(_))
+    ));
+    // The destination lies exactly on the letter y - x.
+    assert!(matches!(
+        run(&[("x", "1"), ("y", "1")], Some(&sheets)),
+        Err(Error::Unsupported(_))
+    ));
+    // The segment crosses y = 0, where the norm x y of the letter v + 1
+    // vanishes although the letter itself does not on this sheet.
+    assert!(matches!(
+        run(&[("x", "1/2"), ("y", "-7/2")], Some(&sheets)),
+        Err(Error::Unsupported(_))
+    ));
+    // A real straight path cannot change a sheet.
+    assert!(matches!(
+        run(
+            &[("x", "3/4"), ("y", "2")],
+            Some(&germ(&[
+                ("u", RootSheet::Opposite),
+                ("v", RootSheet::Principal)
+            ]))
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        run(&[("x", "3/4"), ("y", "2")], None),
+        Err(Error::InvalidInput(_))
+    ));
+    // A germ that does not name exactly the registered roots is reported as
+    // such, not as a change of sheet along the path.
+    match run(
+        &[("x", "3/4"), ("y", "2")],
+        Some(&germ(&[
+            ("u", RootSheet::Principal),
+            ("w", RootSheet::Principal),
+        ])),
+    ) {
+        Err(Error::InvalidInput(message)) => assert!(
+            message.contains("must name exactly the registered roots"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // A boundary of another identity is refused.
+    let other = logarithm_flow()?;
+    assert!(matches!(
+        other.transport_from(
+            &source,
+            &point(&[("s", "2")]),
+            Some(&germ(&[("r", RootSheet::Principal)])),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    // An exact-coordinate request returns the boundary itself.
+    let hit = run(&[("x", "1/2"), ("y", "3/2")], Some(&sheets))?;
+    assert!(hit.diagnostics.is_none());
+    assert_eq!(hit.boundary.coefficients, source.coefficients);
+    // Cancellation is honoured.
+    let context = RunContext::default();
+    context.cancellation.cancel();
+    assert!(matches!(
+        flow.transport_from(
+            &source,
+            &point(&[("x", "3/4"), ("y", "2")]),
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &context,
+        ),
+        Err(Error::Cancelled)
+    ));
+    Ok(())
+}
+
+#[test]
+fn shared_flow_transports_concurrently_and_deterministically() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let destinations = [
+        point(&[("x", "3/4"), ("y", "2")]),
+        point(&[("x", "5/8"), ("y", "7/4")]),
+        point(&[("x", "1/3"), ("y", "5/3")]),
+        point(&[("x", "9/16"), ("y", "25/16")]),
+    ];
+    let run = |destination: &BTreeMap<Symbol, Atom>| {
+        flow.transport_from(
+            &source,
+            destination,
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    let sequential = destinations.iter().map(run).collect::<Result<Vec<_>>>()?;
+    // One flow and one boundary by shared reference; no bank and no lock.
+    let concurrent = std::thread::scope(|scope| {
+        let handles = destinations
+            .iter()
+            .map(|destination| scope.spawn(move || run(destination)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
+    for (a, b) in sequential.iter().zip(&concurrent) {
+        assert_eq!(a.boundary.coefficients, b.boundary.coefficients);
+        assert_eq!(
+            a.boundary.accuracy.comparison_errors(),
+            b.boundary.accuracy.comparison_errors()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn single_pass_evaluation_selects_from_a_shared_bank_and_falls_back() -> Result<()> {
+    let flow = logarithm_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let p = Precision::decimal(80)?;
+    // An exact but poorly attested boundary next to the destination, and a
+    // well attested one farther away. Both are Y = (L(s)/3)^eps.
+    let boundary = |s: &str, ratio: (i64, i64), digits: u32| -> Result<CachedBoundary> {
+        let logarithm = p.log(&p.div(&p.i(ratio.0), &p.i(ratio.1)));
+        let mut seed = unit_seed(&flow, point(&[("s", s)]), Some(sheets.clone()), digits)?;
+        seed.coefficients = vec![
+            vec![p.i(1)],
+            vec![logarithm.clone()],
+            vec![p.div(&p.powi(&logarithm, 2), &p.i(2))],
+            vec![p.div(&p.powi(&logarithm, 3), &p.i(6))],
+        ];
+        Ok(seed)
+    };
+    let mut bank = RustFlowCache::default();
+    bank.insert(boundary("4", (7, 3), 20)?)?;
+    bank.insert(boundary("1", (3, 3), 45)?)?;
+    let entries = bank.len();
+    let evaluate = |digits: u32| {
+        flow.evaluate_single_pass(
+            &bank,
+            &point(&[("s", "25/4")]),
+            Some(&sheets),
+            range,
+            &options(digits, 5),
+            &RunContext::default(),
+            &policy(),
+        )
+    };
+    // L(25/4) = 25/4 + 5/2 + 1 = 39/4, so the ratio to L(1) = 3 is 13/4.
+    let logarithm = p.log(&p.div(&p.i(13), &p.i(4)));
+    let near = evaluate(16)?;
+    assert_eq!(near.boundary_attempts.len(), 1);
+    assert_eq!(
+        near.starting_point.restart_coordinates()?,
+        point(&[("s", "4")])
+    );
+    // At 20 digits the near boundary's own 20 digits do not survive the
+    // growth of its uncertainty; the far boundary is tried next and accepted.
+    let far = evaluate(20)?;
+    assert_eq!(far.boundary_attempts.len(), 2);
+    assert!(matches!(
+        far.boundary_attempts[0].outcome,
+        symbolica_amflow::physical_transport::BoundaryAttemptOutcome::AccuracyRejected { .. }
+    ));
+    assert_eq!(
+        far.starting_point.restart_coordinates()?,
+        point(&[("s", "1")])
+    );
+    for result in [&near, &far] {
+        assert!(within(
+            p,
+            &result.boundary.coefficients[1][0],
+            &logarithm,
+            &result.boundary.accuracy.comparison_errors()[1][0]
+        ));
+    }
+    // The shared bank is only read.
+    assert_eq!(bank.len(), entries);
+    // No compatible boundary at all is the usual typed error.
+    assert!(matches!(
+        flow.evaluate_single_pass(
+            &RustFlowCache::default(),
+            &point(&[("s", "25/4")]),
+            Some(&sheets),
+            range,
+            &options(16, 5),
+            &RunContext::default(),
+            &policy(),
+        ),
+        Err(Error::IncompleteReduction(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejected_steps_are_halved_inside_their_chart() -> Result<()> {
+    // dY = 4 eps dlog(s) Y: at epsilon order 8 the solution is
+    // (4 log(s/s0))^8 / 8!. One step from the start its value is far below
+    // one, while its Taylor coefficients, measured on the distance to the
+    // logarithmic point s = 0, are of order 10^3. The order chosen from the
+    // step ratio alone is then too small: the first proposal fails the local
+    // budget and is halved inside the same chart. The system has no roots.
+    let flow = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("s")],
+            &[vec![vec![atom("4")]]],
+            vec![],
+        )?,
+        &[atom("K")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "positive real s",
+    )?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 8)?;
+    let mut coefficients = vec![vec![p.zero()]; 9];
+    coefficients[0][0] = p.i(1);
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("s", "1")])),
+        kind: PointKind::Physical,
+        range,
+        coefficients,
+        accuracy: BoundaryAccuracy::supplied(
+            45,
+            p.bits,
+            vec![vec![p.real(0)]; 9],
+            "exact independent normalization Y(source)=1",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("s", "9")]),
+        None,
+        range,
+        &options(16, 8),
+        &RunContext::default(),
+    )?;
+    let diagnostics = result.diagnostics.as_ref().unwrap();
+    assert!(diagnostics.rejected_steps > 0, "{diagnostics:?}");
+    assert!(result.boundary.point.root_germ().is_none());
+    let logarithm = p.mul(&p.i(4), &p.log(&p.i(9)));
+    let mut expected = p.i(1);
+    for order in 0..9 {
+        if order > 0 {
+            expected = p.div(&p.mul(&expected, &logarithm), &p.i(order as i64));
+        }
+        assert!(
+            within(
+                p,
+                &result.boundary.coefficients[order][0],
+                &expected,
+                &result.transport_errors[order][0]
+            ),
+            "order {order}: {} vs {expected}, reported {}",
+            result.boundary.coefficients[order][0],
+            result.transport_errors[order][0]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn kernel_boundaries_chain_and_enter_a_checked_bank() -> Result<()> {
+    let flow = mixed_flow()?;
+    let p = Precision::decimal(120)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let middle = point(&[("x", "5/8"), ("y", "7/4")]);
+    let destination = point(&[("x", "3/4"), ("y", "2")]);
+    let run = |from: &CachedBoundary, to: &BTreeMap<Symbol, Atom>| {
+        flow.transport_from(
+            from,
+            to,
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    let direct = run(&source, &destination)?;
+    let first = run(&source, &middle)?;
+    let second = run(&first.boundary, &destination)?;
+    // The second hop inherits the first hop's estimate and its accuracy cap.
+    assert!(
+        second.boundary.accuracy.verified_digits() <= first.boundary.accuracy.verified_digits()
+    );
+    assert_eq!(
+        second.boundary.accuracy.input_verified_digits(),
+        first.boundary.accuracy.verified_digits()
+    );
+    for order in 0..4 {
+        for component in 0..3 {
+            // The middle point lies on the direct segment, so both routes
+            // integrate the same equation.
+            let allowed = second.boundary.accuracy.comparison_errors()[order][component].clone()
+                + &direct.boundary.accuracy.comparison_errors()[order][component];
+            assert!(within(
+                p,
+                &second.boundary.coefficients[order][component],
+                &direct.boundary.coefficients[order][component],
+                &allowed
+            ));
+        }
+    }
+    // A bank accepts the estimated boundary, and the checked interface can
+    // start from it; the estimate's provenance stays visible downstream.
+    let mut bank = RustFlowCache::default();
+    bank.insert(first.boundary.clone())?;
+    let checked = flow.evaluate_to(
+        &mut bank,
+        &destination,
+        Some(&sheets),
+        range,
+        &FlowOptions {
+            digits: 16,
+            guard_digits: 20,
+            series_order: 48,
+            ..Default::default()
+        },
+        &RunContext::default(),
+        &policy(),
+    )?;
+    assert!(
+        checked
+            .boundary
+            .accuracy
+            .provenance()
+            .contains("single numerical pass of the canonical kernel")
+    );
+    assert!(
+        checked.boundary.accuracy.verified_digits() <= first.boundary.accuracy.verified_digits()
+    );
+    for order in 0..4 {
+        for component in 0..3 {
+            let allowed = checked.boundary.accuracy.comparison_errors()[order][component].clone()
+                + &direct.boundary.accuracy.comparison_errors()[order][component];
+            assert!(within(
+                p,
+                &checked.boundary.coefficients[order][component],
+                &direct.boundary.coefficients[order][component],
+                &allowed
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One letter `1000 - x - y` with `x` fixed: `Y = (u / u0)^eps` for
+/// `u = 1000 - x - y`, so the coefficients are `log(u / u0)^k / k!`.
+fn cancelling_flow(root: bool) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    // With `root`, the letter is multiplied by `1 + r + w`, `r^2 = x`,
+    // `w^2 = x + 1`, which is constant along the paths below. That letter is
+    // not of the shape `P + Q m` with one root monomial `m`, so its value is
+    // evaluated in the working arithmetic, with the cancellation of
+    // `1000 - x - y` estimated.
+    let (letter, roots) = if root {
+        (
+            "(1000 - x - y)*(1 + r + w)",
+            vec![
+                SquareRoot {
+                    symbol: symbol("r"),
+                    radicand: atom("x"),
+                },
+                SquareRoot {
+                    symbol: symbol("w"),
+                    radicand: atom("x + 1"),
+                },
+            ],
+        )
+    } else {
+        ("1000 - x - y", vec![])
+    };
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x"), symbol("y")],
+            &[atom(letter)],
+            &[vec![vec![Atom::one()]]],
+            roots,
+        )?,
+        &[atom("U")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "x > 1 and x + y < 1000; explicit root germ",
+    )
+}
+
+fn check_logarithm_series(
+    p: Precision,
+    result: &symbolica_amflow::physical_transport::KernelTransport,
+    ratio: &ComplexFloat,
+) {
+    let logarithm = p.log(ratio);
+    let mut expected = p.i(1);
+    for order in 0..4 {
+        if order > 0 {
+            expected = p.div(&p.mul(&expected, &logarithm), &p.i(order as i64));
+        }
+        let value = &result.boundary.coefficients[order][0];
+        let reported = &result.transport_errors[order][0];
+        assert!(
+            within(p, value, &expected, reported),
+            "order {order}: {value} vs {expected}, reported {reported}"
+        );
+    }
+}
+
+#[test]
+fn exact_letter_values_keep_near_singular_destinations_in_double_double() -> Result<()> {
+    // u = 1000 - x - y falls from 1 to 10^-8 at x = 600: the letter value is
+    // a difference of numbers of order 10^3 that is ten orders of magnitude
+    // smaller. Evaluated in double-double arithmetic its rounding would
+    // exceed a 10^-24 budget long before the destination. The kernel restricts
+    // root-free letters exactly to the segment and rounds their values and
+    // derivatives at each exact chart center once, so it stays in
+    // double-double arithmetic without relaxing its budget.
+    let flow = cancelling_flow(false)?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let source = unit_seed(&flow, point(&[("x", "600"), ("y", "399")]), None, 45)?;
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "600"), ("y", "400 - 1/100000000")]),
+        None,
+        range,
+        &options(16, 8),
+        &RunContext::default(),
+    )?;
+    let diagnostics = result.diagnostics.as_ref().unwrap();
+    assert_eq!(diagnostics.working_bits, 106, "{diagnostics:?}");
+    assert_eq!(diagnostics.precision_escalations, 0);
+    assert_eq!(diagnostics.budget_relaxations, 0);
+    assert_eq!(diagnostics.budget_digits, 24);
+    // About eight charts per decade of approach.
+    assert!(diagnostics.steps > 40, "{diagnostics:?}");
+    assert!(result.boundary.accuracy.verified_digits() >= 16);
+    check_logarithm_series(p, &result, &p.div(&p.i(1), &p.i(100_000_000)));
+    Ok(())
+}
+
+#[test]
+fn rounding_beyond_the_budget_relaxes_it_in_double_double_or_escalates() -> Result<()> {
+    // The same approach, u from 1 to 10^-4, with the letter multiplied by
+    // 1 + r + w: its value contains registered roots and is evaluated in the
+    // working arithmetic, where the cancellation of 1000 - x - y costs up to
+    // seven digits of the 30 that double-double arithmetic holds.
+    let flow = cancelling_flow(true)?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+    let source = unit_seed(
+        &flow,
+        point(&[("x", "600"), ("y", "399")]),
+        Some(sheets.clone()),
+        45,
+    )?;
+    let destination = point(&[("x", "600"), ("y", "400 - 1/10000")]);
+    let run = |digits: u32, guard: u32| {
+        flow.transport_from(
+            &source,
+            &destination,
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        )
+    };
+    let ratio = p.div(&p.i(1), &p.i(10_000));
+    // At 16 + 8 digits rounding exceeds the 10^-24 budget, but 16 digits
+    // stay reachable: the run is repeated in double-double arithmetic with a
+    // budget one digit above the rounding estimate.
+    let relaxed = run(16, 8)?;
+    let diagnostics = relaxed.diagnostics.as_ref().unwrap();
+    assert_eq!(diagnostics.working_bits, 106, "{diagnostics:?}");
+    assert_eq!(diagnostics.precision_escalations, 0, "{diagnostics:?}");
+    assert!(diagnostics.budget_relaxations >= 1, "{diagnostics:?}");
+    assert!(diagnostics.budget_digits < 24 && diagnostics.budget_digits >= 17);
+    assert!(relaxed.boundary.accuracy.verified_digits() >= 16);
+    check_logarithm_series(p, &relaxed, &ratio);
+    // At 24 + 3 digits no relaxed double-double budget keeps 24 digits
+    // reachable, so the arithmetic is escalated to MPFR as before.
+    let escalated = run(24, 3)?;
+    let diagnostics = escalated.diagnostics.as_ref().unwrap();
+    assert!(diagnostics.working_bits > 106, "{diagnostics:?}");
+    assert_eq!(diagnostics.precision_escalations, 1, "{diagnostics:?}");
+    assert_eq!(diagnostics.budget_digits, 27);
+    assert!(escalated.boundary.accuracy.verified_digits() >= 24);
+    check_logarithm_series(p, &escalated, &ratio);
+    Ok(())
+}
+
+/// `dY = eps dlog(letter) Y` with `r^2 = x` on the principal sheet.
+fn conjugate_flow(letter: &str) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom(letter)],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom("x"),
+            }],
+        )?,
+        &[atom("C")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "0 < x < 1 on the principal sheet; explicit root germ",
+    )
+}
+
+#[test]
+fn cancelling_root_letters_are_evaluated_through_their_exact_norm() -> Result<()> {
+    // 1 - r falls from 1/2 at x = 1/4 to 10^-12 at x = (1 - 10^-12)^2: its
+    // value is a difference of numbers of order one that is twelve orders of
+    // magnitude smaller. Evaluated in the working arithmetic, its rounding
+    // would exceed the budget of a 16-digit request near the destination. The
+    // kernel uses dlog(1 - r) = dlog(1 - x) - dlog(1 + r) there, with 1 - x
+    // restricted exactly to the segment, in the numerator and in the
+    // denominator of a letter alike.
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let destination = point(&[("x", "(1 - 1/1000000000000)^2")]);
+    // L(x1) / L(x0) = 10^-12 / (1/2).
+    let ratio = p.div(&p.i(2), &p.i(1_000_000_000_000));
+    for (letter, ratio) in [
+        ("1 - r", ratio.clone()),
+        ("1/(1 - r)", p.div(&p.i(1), &ratio)),
+    ] {
+        let flow = conjugate_flow(letter)?;
+        let source = unit_seed(&flow, point(&[("x", "1/4")]), Some(sheets.clone()), 45)?;
+        for (digits, guard) in [(16, 4), (16, 8)] {
+            let result = flow.transport_from(
+                &source,
+                &destination,
+                Some(&sheets),
+                range,
+                &options(digits, guard),
+                &RunContext::default(),
+            )?;
+            let diagnostics = result.diagnostics.as_ref().unwrap();
+            assert_eq!(diagnostics.working_bits, 106, "{letter}: {diagnostics:?}");
+            assert_eq!(diagnostics.precision_escalations, 0, "{diagnostics:?}");
+            assert_eq!(diagnostics.budget_relaxations, 0, "{diagnostics:?}");
+            assert_eq!(diagnostics.budget_digits, digits + guard);
+            // About eight charts per decade of approach.
+            assert!(diagnostics.steps > 80, "{diagnostics:?}");
+            assert!(result.boundary.accuracy.verified_digits() >= digits);
+            check_logarithm_series(p, &result, &ratio);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn destinations_very_close_to_a_branch_point_keep_finite_error_accounts() -> Result<()> {
+    // L = s + r + 1 with r^2 = s, transported from s = 1 to s = 10^-10: every
+    // chart is a disk around a center at distance R from the branch point
+    // s = 0, and R falls to 10^-10. Expanded in the segment parameter the
+    // Taylor coefficients of a chart grow like R^-k and leave the binary64
+    // range at about order 36; each chart is therefore expanded in its own
+    // step, and the transport stays in double-double arithmetic.
+    let flow = logarithm_flow()?;
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let source = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 45)?;
+    for (digits, guard) in [(16, 4), (16, 8), (20, 6)] {
+        let result = flow.transport_from(
+            &source,
+            &point(&[("s", "1/10000000000")]),
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        )?;
+        let diagnostics = result.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.working_bits, 106, "{diagnostics:?}");
+        assert_eq!(diagnostics.precision_escalations, 0, "{diagnostics:?}");
+        assert!(diagnostics.series_order > 36, "{diagnostics:?}");
+        assert!(result.boundary.accuracy.verified_digits() >= digits);
+        // L(10^-10) = 1 + 10^-5 + 10^-10 and L(1) = 3.
+        let ratio = p.div(
+            &p.add(&p.i(1), &p.scale(&p.i(100_001), 1, 10_000_000_000)),
+            &p.i(3),
+        );
+        check_logarithm_series(p, &result, &ratio);
+    }
+    Ok(())
+}
+
+#[test]
+fn kernel_boundaries_are_chained_without_the_uniform_floor() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let run = |from: &CachedBoundary, to: &[(&str, &str)]| {
+        flow.transport_from(
+            from,
+            &point(to),
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )
+    };
+    let first = run(&source, &[("x", "5/8"), ("y", "7/4")])?;
+    assert_eq!(source.accuracy.evidence(), EvidenceKind::Supplied);
+    assert_eq!(
+        first.boundary.accuracy.evidence(),
+        EvidenceKind::KernelEstimate
+    );
+    assert!(first.boundary.accuracy.is_kernel_estimate());
+    assert_eq!(first.boundary.accuracy.kernel_hops(), 1);
+    let digits = first.boundary.accuracy.verified_digits();
+    let worst = first
+        .boundary
+        .accuracy
+        .comparison_errors()
+        .iter()
+        .flatten()
+        .zip(first.boundary.coefficients.iter().flatten())
+        .map(|(error, value)| {
+            error.to_f64()
+                / Precision::decimal(40)
+                    .unwrap()
+                    .norm(value)
+                    .to_f64()
+                    .max(1.0)
+        })
+        .fold(0.0_f64, f64::max);
+    // A kernel result advertises two digits fewer than its estimate supports.
+    assert!(worst < 10.0_f64.powi(-(digits as i32)) / 10.0);
+    let second = run(&first.boundary, &[("x", "3/4"), ("y", "2")])?;
+    let inherited = second.diagnostics.as_ref().unwrap().inherited_error;
+    // Its own per-coefficient estimates are inherited as they are ...
+    assert!(
+        (inherited - worst).abs() <= 1e-6 * worst,
+        "{inherited:e} {worst:e}"
+    );
+    // ... while the same numbers with supplied evidence keep the floor
+    // 10^-verified_digits of the checked interface, whatever their provenance
+    // says: the evidence kind is typed, not read from the text.
+    for provenance in [
+        "the same values with supplied evidence",
+        "single numerical pass of the canonical kernel; forged",
+    ] {
+        let mut supplied = first.boundary.clone();
+        supplied.accuracy = BoundaryAccuracy::supplied(
+            digits,
+            first.boundary.accuracy.working_bits(),
+            first.boundary.accuracy.comparison_errors().to_vec(),
+            provenance,
+        )?;
+        assert!(!supplied.accuracy.is_kernel_estimate());
+        let floored = run(&supplied, &[("x", "3/4"), ("y", "2")])?;
+        let inherited = floored.diagnostics.as_ref().unwrap().inherited_error;
+        assert!(
+            inherited >= 10.0_f64.powi(-(digits as i32)),
+            "{provenance}: {inherited:e}"
+        );
+        assert_eq!(second.boundary.coefficients, floored.boundary.coefficients);
+    }
+    // An exact-coordinate hit of a kernel boundary keeps the kind and the hop
+    // count, so the hop after it still inherits without the floor.
+    let hit = run(&first.boundary, &[("x", "5/8"), ("y", "7/4")])?;
+    assert!(hit.diagnostics.is_none());
+    assert!(hit.boundary.accuracy.is_kernel_estimate());
+    assert_eq!(hit.boundary.accuracy.kernel_hops(), 1);
+    let after_hit = run(&hit.boundary, &[("x", "3/4"), ("y", "2")])?;
+    assert_eq!(
+        after_hit.diagnostics.as_ref().unwrap().inherited_error,
+        second.diagnostics.as_ref().unwrap().inherited_error
+    );
+    assert_eq!(after_hit.boundary.accuracy.kernel_hops(), 2);
+    assert_eq!(
+        after_hit.boundary.coefficients,
+        second.boundary.coefficients
+    );
+    Ok(())
+}
+
+#[test]
+fn kernel_chains_record_their_length_and_origin_with_bounded_provenance() -> Result<()> {
+    let flow = mixed_flow()?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("u", RootSheet::Principal), ("v", RootSheet::Principal)]);
+    let source = mixed_seed(&flow, &sheets, 50)?;
+    let origin = source.accuracy.provenance().to_owned();
+    // Ten hops of 1/40 in x and 1/20 in y from (1/2, 3/2) to (3/4, 2).
+    let mut boundary = source;
+    let mut lengths = Vec::new();
+    for hop in 1..=10_u32 {
+        let x = format!("{}/40", 20 + hop);
+        let y = format!("{}/20", 30 + hop);
+        let result = flow.transport_from(
+            &boundary,
+            &point(&[("x", &x), ("y", &y)]),
+            Some(&sheets),
+            range,
+            &options(16, 8),
+            &RunContext::default(),
+        )?;
+        boundary = result.boundary;
+        let accuracy = &boundary.accuracy;
+        assert!(accuracy.is_kernel_estimate());
+        assert_eq!(accuracy.kernel_hops(), hop);
+        assert!(accuracy.verified_digits() >= 16);
+        let provenance = accuracy.provenance();
+        assert!(provenance.starts_with("single numerical pass of the canonical kernel"));
+        assert!(provenance.contains(&format!("kernel hop {hop} from the origin")));
+        assert!(provenance.ends_with(&format!("origin: {origin}")));
+        // The origin appears once: intermediate provenances are not nested.
+        assert_eq!(provenance.matches(origin.as_str()).count(), 1);
+        lengths.push(provenance.len());
+    }
+    // Only the hop number grows: from one digit to two at the tenth hop.
+    assert!(
+        lengths.iter().all(|&length| length <= lengths[0] + 1),
+        "{lengths:?}"
+    );
+    // A checked transport records recomputed evidence, and a kernel hop from
+    // it starts a new chain with the checked provenance as its origin.
+    let mut bank = RustFlowCache::default();
+    bank.insert(mixed_seed(&flow, &sheets, 50)?)?;
+    let checked = flow.evaluate_to(
+        &mut bank,
+        &point(&[("x", "4/5"), ("y", "41/20")]),
+        Some(&sheets),
+        range,
+        &FlowOptions {
+            digits: 16,
+            guard_digits: 20,
+            series_order: 48,
+            ..Default::default()
+        },
+        &RunContext::default(),
+        &policy(),
+    )?;
+    assert_eq!(
+        checked.boundary.accuracy.evidence(),
+        EvidenceKind::Recomputed
+    );
+    let restarted = flow.transport_from(
+        &checked.boundary,
+        &point(&[("x", "33/40"), ("y", "21/10")]),
+        Some(&sheets),
+        range,
+        &options(16, 8),
+        &RunContext::default(),
+    )?;
+    assert_eq!(restarted.boundary.accuracy.kernel_hops(), 1);
+    assert!(restarted.boundary.accuracy.provenance().ends_with(&format!(
+        "origin: {}",
+        checked.boundary.accuracy.provenance()
+    )));
+    Ok(())
+}
+
+#[test]
+fn hopeless_inherited_errors_fail_without_multiprecision_after_a_relaxed_run() -> Result<()> {
+    // The relaxed double-double approach of the rounding test above, from a
+    // boundary whose own 16 digits, amplified along the path, cannot give 16
+    // digits at the destination. Multiprecision arithmetic changes nothing in
+    // that share, so the request fails after the double-double runs instead
+    // of repeating the whole path in MPFR.
+    let flow = cancelling_flow(true)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+    let destination = point(&[("x", "600"), ("y", "400 - 1/10000")]);
+    let seed = |digits: u32| {
+        unit_seed(
+            &flow,
+            point(&[("x", "600"), ("y", "399")]),
+            Some(sheets.clone()),
+            digits,
+        )
+    };
+    let run = |source: &CachedBoundary, digits: u32, guard: u32| {
+        let started = std::time::Instant::now();
+        let result = flow.transport_from(
+            source,
+            &destination,
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        );
+        (result, started.elapsed().as_secs_f64())
+    };
+    // Errors of 10^-16 plus the floor of 16 claimed digits: the inherited
+    // error alone is 2 10^-16 at the start.
+    let mut coarse = seed(16)?;
+    coarse.accuracy = BoundaryAccuracy::supplied(
+        16,
+        coarse.accuracy.working_bits(),
+        vec![vec![Float::with_val(coarse.accuracy.working_bits(), 1e-16)]; 4],
+        "unit boundary known to 16 digits",
+    )?;
+    // Fastest of three calls each, against noise on a loaded host.
+    let mut hopeless_seconds = f64::INFINITY;
+    for _ in 0..3 {
+        let (hopeless, seconds) = run(&coarse, 16, 8);
+        hopeless_seconds = hopeless_seconds.min(seconds);
+        let Err(Error::Accuracy(message)) = hopeless else {
+            panic!("expected an accuracy failure, got {hopeless:?}");
+        };
+        assert!(
+            message.contains("multiprecision arithmetic was not tried"),
+            "{message}"
+        );
+    }
+    // The same path in MPFR, as the hopeless request ran before this check.
+    let mut mpfr_seconds = f64::INFINITY;
+    let precise = seed(45)?;
+    for _ in 0..3 {
+        let (escalated, seconds) = run(&precise, 24, 3);
+        mpfr_seconds = mpfr_seconds.min(seconds);
+        let diagnostics = escalated?.diagnostics.unwrap();
+        assert!(diagnostics.working_bits > 106, "{diagnostics:?}");
+    }
+    // The relaxed double-double runs cost a fraction of one MPFR run; the
+    // times are printed, not compared, since wall-clock comparisons on a
+    // shared host can fail spuriously. The message above shows that no
+    // multiprecision run was made.
+    println!("hopeless request {hopeless_seconds:.4} s, MPFR transport {mpfr_seconds:.4} s");
+    // A boundary that supports the request still succeeds on the relaxed run.
+    let (relaxed, _) = run(&precise, 16, 8);
+    assert!(relaxed?.diagnostics.unwrap().budget_relaxations >= 1);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Review follow-up (PR #34)
+// ---------------------------------------------------------------------------
+
+/// A flow without roots on one variable `x`.
+fn plain_flow(
+    letters: &[&str],
+    matrices: &[Vec<Vec<&str>>],
+    conditions: &[&str],
+) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    let matrices = matrices
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|row| row.iter().map(|value| atom(value)).collect())
+                .collect()
+        })
+        .collect::<Vec<Vec<Vec<Atom>>>>();
+    let dimension = matrices[0].len();
+    RustFlow::with_canonical_conditions(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &letters.iter().map(|l| atom(l)).collect::<Vec<_>>(),
+            &matrices,
+            vec![],
+        )?,
+        &(0..dimension)
+            .map(|i| atom(&format!("J{i}")))
+            .collect::<Vec<_>>(),
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real x on the segment",
+        &conditions.iter().map(|c| atom(c)).collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn reported_errors_cover_the_growth_of_rows_peaking_in_different_parts() -> Result<()> {
+    // Review finding 1: dY = eps (M1 dlog(1 - x) + M2 dlog(1 - x^2)) Y on
+    // [0, 1/4] with (M1)_21 = -35 and (M2)_12 = -155. Both entries integrate
+    // to about 10, but row 0 peaks at the end and row 1 at the start, so an
+    // error grows by 76.14 at the second epsilon order (by quadrature
+    // below), more than the 61.76 of a Dyson bound from the larger integral.
+    let flow = plain_flow(
+        &["1 - x", "1 - x^2"],
+        &[
+            vec![vec!["0", "0"], vec!["-35", "0"]],
+            vec![vec!["0", "-155"], vec!["0", "0"]],
+        ],
+        &[],
+    )?;
+    let kernel = flow.system().kernel()?;
+    let p = Precision::decimal(40)?;
+    let steps = 200_000;
+    let h = 0.25 / steps as f64;
+    let (mut ia, mut ib, mut iiab, mut iiba) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for k in 0..steps {
+        let x = (k as f64 + 0.5) * h;
+        let (a, b) = (310.0 * x / (1.0 - x * x), 35.0 / (1.0 - x));
+        iiab += a * (ib + b * h / 2.0) * h;
+        iiba += b * (ia + a * h / 2.0) * h;
+        ia += a * h;
+        ib += b * h;
+    }
+    let growth = (1.0 + ia + iiab).max(1.0 + ib + iiba);
+    assert!((growth - 76.14).abs() < 0.01, "{growth}");
+    // Unit boundary values with complete errors delta on every coefficient.
+    let delta = 1e-14;
+    let values = vec![vec![p.i(1), p.i(1)], vec![p.zero(); 2], vec![p.zero(); 2]];
+    let errors = vec![vec![Float::with_val(p.bits, delta); 2]; 3];
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1/4")]);
+    let options = options(10, 6);
+    let solution = kernel.transport(
+        &KernelRequest::new(&source, &destination, None, &values, &errors, 20)
+            .with_complete_errors(true),
+        &options,
+        &RunContext::default(),
+    )?;
+    let diagnostics = &solution.diagnostics;
+    assert!(diagnostics.amplification >= growth, "{diagnostics:?}");
+    // The same boundary shifted by +delta everywhere: by linearity the
+    // difference is the propagated perturbation, with all signs aligned.
+    let step = ComplexFloat::new(Float::with_val(p.bits, delta), p.real(0));
+    let shifted = values
+        .iter()
+        .map(|row| row.iter().map(|v| p.add(v, &step)).collect())
+        .collect::<Vec<Vec<ComplexFloat>>>();
+    let zero_errors = vec![vec![p.tolerance(60); 2]; 3];
+    let other = kernel.transport(
+        &KernelRequest::new(&source, &destination, None, &shifted, &zero_errors, 20)
+            .with_complete_errors(true),
+        &options,
+        &RunContext::default(),
+    )?;
+    let difference = p
+        .norm(&p.sub(&other.coefficients[2][0], &solution.coefficients[2][0]))
+        .to_f64();
+    assert!(
+        (difference / delta - growth).abs() < 0.05 * growth,
+        "{difference:e}"
+    );
+    for (order, row) in solution.errors.iter().enumerate() {
+        for (component, error) in row.iter().enumerate() {
+            let difference = p
+                .norm(&p.sub(
+                    &other.coefficients[order][component],
+                    &solution.coefficients[order][component],
+                ))
+                .to_f64();
+            assert!(
+                difference <= error.to_f64(),
+                "({order}, {component}): {difference:e} > {:e}",
+                error.to_f64()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn destinations_next_to_a_singular_point_beyond_the_end_are_reached() -> Result<()> {
+    // Review finding 2: the letter x - c with c = 1 + 2^-60 vanishes beyond
+    // the destination x = 1, closer to it than binary64 resolves near 1.
+    let flow = plain_flow(&["x - 1 - 1/1152921504606846976"], &[vec![vec!["1"]]], &[])?;
+    let p = Precision::decimal(60)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &FlowOptions {
+            max_steps: 2000,
+            ..options(16, 4)
+        },
+        &RunContext::default(),
+    )?;
+    // Y_1 = log((x - c)/(0 - c)) = log(2^-60 / (1 + 2^-60)).
+    let c = p.add(&p.i(1), &p.powi(&p.i(2), -60));
+    let expected = p.log(&p.div(&p.sub(&c, &p.i(1)), &c));
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &expected,
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    assert!(result.diagnostics.unwrap().steps > 100);
+    Ok(())
+}
+
+#[test]
+fn segments_tangent_to_a_cubic_surface_are_transported() -> Result<()> {
+    // Review finding 3: y - x^3 restricted to the tangent line y = 12 x - 16
+    // between x = -1 and x = 0 is -(l - 3)^2 (l + 3), with a double zero
+    // outside the segment.
+    let flow = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x"), symbol("y")],
+            &[atom("y - x^3")],
+            &[vec![vec![Atom::one()]]],
+            vec![],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real x, y",
+    )?;
+    let p = Precision::decimal(60)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "-1"), ("y", "-28")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "0"), ("y", "-16")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    let expected = p.log(&p.div(&p.i(16), &p.i(27)));
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &expected,
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    Ok(())
+}
+
+#[test]
+fn malformed_boundaries_and_errors_are_rejected_before_any_transport() -> Result<()> {
+    // Review finding 4: the fields of a cached boundary are public, and the
+    // kernel must not accept NaN or negative errors.
+    let flow = logarithm_flow()?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let range = EpsilonRange::new(0, 3)?;
+    let good = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 40)?;
+    let transport = |source: &CachedBoundary| {
+        flow.transport_from(
+            source,
+            &point(&[("s", "2")]),
+            Some(&sheets),
+            range,
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    assert!(transport(&good).is_ok());
+    // Fewer coefficients than the range declares.
+    let mut short = good.clone();
+    short.coefficients.truncate(2);
+    assert!(matches!(transport(&short), Err(Error::InvalidInput(_))));
+    // A coefficient row of the wrong dimension.
+    let mut wide = good.clone();
+    let extra = wide.coefficients[1][0].clone();
+    wide.coefficients[1].push(extra);
+    assert!(matches!(transport(&wide), Err(Error::InvalidInput(_))));
+    // A NaN coefficient.
+    let p = Precision::decimal(80)?;
+    let mut nan = good.clone();
+    nan.coefficients[1][0] = ComplexFloat::new(Float::with_val(p.bits, f64::NAN), p.real(0));
+    assert!(matches!(transport(&nan), Err(Error::InvalidInput(_))));
+    // An exact-coordinate hit validates the boundary as well.
+    let hit = flow.transport_from(
+        &short,
+        &point(&[("s", "1")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(hit, Err(Error::InvalidInput(_))));
+    // Second review follow-up: an exact hit runs no kernel, so the evidence
+    // of the boundary it returns is validated per coefficient. A NaN
+    // coefficient, errors far beyond the claimed digits and a coefficient
+    // stored below the declared working precision are rejected there too.
+    let exact_hit = |source: &CachedBoundary| {
+        flow.transport_from(
+            source,
+            &point(&[("s", "1")]),
+            Some(&sheets),
+            range,
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    let returned = exact_hit(&good)?;
+    assert!(returned.diagnostics.is_none());
+    returned.boundary.validate()?;
+    assert!(matches!(exact_hit(&nan), Err(Error::InvalidInput(_))));
+    let mut loose = good.clone();
+    loose.accuracy = BoundaryAccuracy::supplied(
+        40,
+        p.bits,
+        vec![vec![Float::with_val(p.bits, 1e-5)]; 4],
+        "errors far beyond the claimed digits",
+    )?;
+    assert!(matches!(exact_hit(&loose), Err(Error::Accuracy(_))));
+    let mut coarse = good.clone();
+    coarse.coefficients[1][0] = ComplexFloat::new(Float::with_val(53, 0.5), Float::with_val(53, 0));
+    assert!(matches!(exact_hit(&coarse), Err(Error::InvalidInput(_))));
+    // Third review follow-up: the kernel path enforces the same invariants.
+    // It used to accept these sources and export boundaries that passed
+    // CachedBoundary::validate, with the source's claimed digits: a
+    // coefficient stored at 53 bits, the review's 10-bit approximation of
+    // 1/3 (at 16/4 and 30/10), and errors of 1e-5 against 40 claimed digits
+    // at a request of 3 digits, which those errors meet.
+    assert!(matches!(transport(&coarse), Err(Error::InvalidInput(_))));
+    let mut third = good.clone();
+    third.coefficients[0][0] =
+        ComplexFloat::new(Float::with_val(10, 1) / 3_u32, Float::with_val(10, 0));
+    for (digits, guard) in [(16, 4), (30, 10)] {
+        let result = flow.transport_from(
+            &third,
+            &point(&[("s", "2")]),
+            Some(&sheets),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        );
+        assert!(
+            matches!(result, Err(Error::InvalidInput(_))),
+            "{digits}/{guard}: {result:?}"
+        );
+    }
+    let result = flow.transport_from(
+        &loose,
+        &point(&[("s", "2")]),
+        Some(&sheets),
+        range,
+        &options(3, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(result, Err(Error::Accuracy(_))), "{result:?}");
+    // Only the requested orders are read: a coarse coefficient beyond them
+    // does not reject the source.
+    let mut beyond = good.clone();
+    beyond.coefficients[3][0] = ComplexFloat::new(Float::with_val(53, 0), Float::with_val(53, 0));
+    flow.transport_from(
+        &beyond,
+        &point(&[("s", "2")]),
+        Some(&sheets),
+        EpsilonRange::new(0, 2)?,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    assert!(matches!(transport(&beyond), Err(Error::InvalidInput(_))));
+    // The kernel itself: negative and NaN errors, NaN coefficients.
+    let kernel = flow.system().kernel()?;
+    let values = vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]];
+    let source = point(&[("s", "1")]);
+    let destination = point(&[("s", "2")]);
+    let request = |values: &[Vec<ComplexFloat>], errors: &[Vec<Float>]| {
+        kernel.transport(
+            &KernelRequest::new(&source, &destination, Some(&sheets), values, errors, 40)
+                .with_complete_errors(true),
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    let mut errors = vec![vec![p.real(0)]; 4];
+    assert!(request(&values, &errors).is_ok());
+    errors[2][0] = Float::with_val(p.bits, -1e-30);
+    assert!(matches!(
+        request(&values, &errors),
+        Err(Error::InvalidInput(_))
+    ));
+    errors[2][0] = Float::with_val(p.bits, f64::NAN);
+    assert!(matches!(
+        request(&values, &errors),
+        Err(Error::InvalidInput(_))
+    ));
+    let mut bad = values.clone();
+    bad[3][0] = ComplexFloat::new(p.real(0), Float::with_val(p.bits, f64::NAN));
+    assert!(matches!(
+        request(&bad, &vec![vec![p.real(0)]; 4]),
+        Err(Error::InvalidInput(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn exact_hits_on_singular_points_are_refused() -> Result<()> {
+    // Third review follow-up: an exact-coordinate hit runs no kernel, so the
+    // domain test of the point runs there. A source on a letter zero, on a
+    // zero of the norm of a root letter or on a branch point is refused, as
+    // the kernel path refuses it.
+    let range = EpsilonRange::new(0, 3)?;
+    let hit = |flow: &RustFlow<CanonicalAlgebraicSystem>,
+               at: &str,
+               sheets: Option<RootGerm>|
+     -> Result<Result<symbolica_amflow::physical_transport::KernelTransport>> {
+        let source = unit_seed(flow, point(&[("s", at)]), sheets.clone(), 40)?;
+        Ok(flow.transport_from(
+            &source,
+            &point(&[("s", at)]),
+            sheets.as_ref(),
+            range,
+            &options(16, 4),
+            &RunContext::default(),
+        ))
+    };
+    let linear = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("s - 1"), atom("s + 3")],
+            &[vec![vec![Atom::one()]], vec![vec![Atom::one()]]],
+            vec![],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real s",
+    )?;
+    hit(&linear, "2", None)??.boundary.validate()?;
+    assert!(matches!(
+        hit(&linear, "1", None)?,
+        Err(Error::InvalidInput(_))
+    ));
+    let root = RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("s")],
+            &[atom("2 + r")],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom("s - 4"),
+            }],
+        )?,
+        &[atom("I")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real s above the branch point",
+    )?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    hit(&root, "5", Some(sheets.clone()))??
+        .boundary
+        .validate()?;
+    // s = 8 is a zero of the norm 8 - s of the letter 2 + r; s = 4 is the
+    // branch point.
+    for at in ["8", "4"] {
+        assert!(matches!(
+            hit(&root, at, Some(sheets.clone()))?,
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn caller_conditions_are_tested_along_the_whole_segment() -> Result<()> {
+    // Review finding 8: x - 1/2 is a condition of the identity only, not a
+    // letter, so the kernel itself does not know it.
+    let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &["x - 1/2"])?;
+    let p = Precision::decimal(60)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let to = |x: &str| {
+        flow.transport_from(
+            &source,
+            &point(&[("x", x)]),
+            None,
+            EpsilonRange::new(0, 1)?,
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    assert!(to("1/4").is_ok());
+    // Both ends satisfy the condition, the segment crosses x = 1/2.
+    assert!(matches!(to("1"), Err(Error::Unsupported(_))));
+    // A destination on the condition's surface.
+    assert!(to("1/2").is_err());
+    Ok(())
+}
+
+#[test]
+fn single_pass_evaluation_skips_sources_off_the_real_line() -> Result<()> {
+    // Review finding 8: a bank may hold sources that the real straight
+    // kernel cannot start from; they are skipped, not fatal.
+    let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &[])?;
+    let p = Precision::decimal(60)?;
+    let seed = |coordinates: CachedPoint| -> Result<CachedBoundary> {
+        Ok(CachedBoundary {
+            identity: flow.identity().clone(),
+            point: coordinates,
+            kind: PointKind::Physical,
+            range: EpsilonRange::new(0, 1)?,
+            coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+            accuracy: BoundaryAccuracy::supplied(
+                30,
+                p.bits,
+                vec![vec![p.real(0)]; 2],
+                "exact normalization",
+            )?,
+        })
+    };
+    let mut bank = RustFlowCache::default();
+    // A complex source next to the destination, a real one farther away.
+    bank.insert(seed(CachedPoint::Exact(point(&[("x", "1 + 1/100 𝑖")])))?)?;
+    bank.insert(seed(CachedPoint::Exact(point(&[("x", "0")])))?)?;
+    let result = flow.evaluate_single_pass(
+        &bank,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &options(16, 4),
+        &RunContext::default(),
+        &policy(),
+    )?;
+    assert_eq!(result.boundary_attempts.len(), 1);
+    assert_eq!(
+        result.starting_point.restart_coordinates()?,
+        point(&[("x", "0")])
+    );
+    // Y_1 = log(2).
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &p.log(&p.i(2)),
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    Ok(())
+}
+
+#[test]
+fn kernel_evidence_survives_the_binary_cache_and_old_json_reads_as_supplied() -> Result<()> {
+    // Review finding 9: version 9 of the binary bank keeps the evidence kind,
+    // the hop count and the origin; evidence serialized before the field
+    // existed reads as supplied and keeps the uniform floor.
+    let flow = logarithm_flow()?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let range = EpsilonRange::new(0, 3)?;
+    let source = unit_seed(&flow, point(&[("s", "1")]), Some(sheets.clone()), 40)?;
+    let origin = source.accuracy.provenance().to_owned();
+    let first = flow.transport_from(
+        &source,
+        &point(&[("s", "2")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    let mut bank = RustFlowCache::default();
+    bank.insert(first.boundary.clone())?;
+    let directory = std::env::temp_dir().join(format!(
+        "canonical-kernel-evidence-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    bank.save(&directory)?;
+    let loaded = RustFlowCache::load(&directory);
+    std::fs::remove_dir_all(&directory).unwrap();
+    let loaded = loaded?;
+    assert_eq!(loaded.len(), 1);
+    let stored = &loaded.entries()[0];
+    assert_eq!(stored.accuracy.evidence(), EvidenceKind::KernelEstimate);
+    assert_eq!(stored.accuracy.kernel_hops(), 1);
+    assert_eq!(
+        stored.accuracy.provenance(),
+        first.boundary.accuracy.provenance()
+    );
+    // The next hop continues the chain from the stored origin.
+    let second = flow.transport_from(
+        stored,
+        &point(&[("s", "3")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    assert_eq!(second.boundary.accuracy.kernel_hops(), 2);
+    assert!(
+        second
+            .boundary
+            .accuracy
+            .provenance()
+            .ends_with(&format!("origin: {origin}"))
+    );
+    // The kernel's errors are complete: no floor on the next hop.
+    let inherited = second.diagnostics.as_ref().unwrap().inherited_error;
+    assert!(
+        inherited < 10f64.powi(-(stored.accuracy.verified_digits() as i32)),
+        "{inherited:e}"
+    );
+    // JSON written before the evidence field existed.
+    let mut json = serde_json::to_value(&first.boundary.accuracy).unwrap();
+    assert_eq!(json["evidence"]["KernelEstimate"]["hops"], 1);
+    json.as_object_mut().unwrap().remove("evidence");
+    let old: BoundaryAccuracy = serde_json::from_value(json).unwrap();
+    assert_eq!(old.evidence(), EvidenceKind::Supplied);
+    assert_eq!(old.kernel_hops(), 0);
+    let mut supplied = first.boundary.clone();
+    supplied.accuracy = old;
+    let floored = flow.transport_from(
+        &supplied,
+        &point(&[("s", "3")]),
+        Some(&sheets),
+        range,
+        &options(16, 4),
+        &RunContext::default(),
+    )?;
+    let inherited = floored.diagnostics.as_ref().unwrap().inherited_error;
+    assert!(
+        inherited >= 10f64.powi(-(supplied.accuracy.verified_digits() as i32)),
+        "{inherited:e}"
+    );
+    assert_eq!(floored.boundary.accuracy.kernel_hops(), 1);
+    Ok(())
+}
+
+#[test]
+fn complex_zeros_next_to_the_segment_do_not_obstruct_it() -> Result<()> {
+    // Review finding 3: the irreducible cubic
+    // 10^61 ((2x - 1)^2 + 4 10^-60)(x + 5) + 1 has its complex zeros at
+    // 1/2 +- 1.002e-30 i. No real zero lies on the segment from 0 to 1, which
+    // Sturm's theorem decides exactly; the former numerical test, an imaginary
+    // part below 10^-(digits + 8) = 10^-24, refused the path.
+    let letter = "4*10^61 x^3 + 16*10^61 x^2 + (40 - 19*10^61) x + 5*10^61 + 201";
+    let flow = plain_flow(&[letter], &[vec![vec!["1"]]], &[])?;
+    let p = Precision::decimal(80)?;
+    let source = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            30,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &FlowOptions {
+            max_steps: 5000,
+            ..options(16, 4)
+        },
+        &RunContext::default(),
+    )?;
+    // Y_1 = log(P(1) / P(0)) with P(1) = 6 10^61 + 241, P(0) = 5 10^61 + 201.
+    let ten = p.powi(&p.i(10), 61);
+    let expected = p.log(&p.div(
+        &p.add(&p.mul(&p.i(6), &ten), &p.i(241)),
+        &p.add(&p.mul(&p.i(5), &ten), &p.i(201)),
+    ));
+    assert!(within(
+        p,
+        &result.boundary.coefficients[1][0],
+        &expected,
+        &result.boundary.accuracy.comparison_errors()[1][0]
+    ));
+    // The path passes within 10^-30 of the zeros, in many short charts.
+    assert!(result.diagnostics.unwrap().steps > 200);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Second review follow-up (PR #34): the constant content of radicands
+// ---------------------------------------------------------------------------
+
+/// `dY = eps dlog(letter) Y` on one variable `x` with one registered root
+/// `r^2 = radicand`.
+fn root_letter_flow(letter: &str, radicand: &str) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom(letter)],
+            &[vec![vec![Atom::one()]]],
+            vec![SquareRoot {
+                symbol: symbol("r"),
+                radicand: atom(radicand),
+            }],
+        )?,
+        &[atom("R")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real x on the segment; explicit root germ",
+    )
+}
+
+/// A Gaussian rational `n_re / d_re + i n_im / d_im`.
+type Gaussian = ((i64, i64), (i64, i64));
+
+fn real(n: i64, d: i64) -> Gaussian {
+    ((n, d), (0, 1))
+}
+
+fn gaussian_value(p: Precision, ((n, d), (m, e)): Gaussian) -> ComplexFloat {
+    p.add(
+        &p.scale(&p.i(n), 1, d),
+        &p.mul(&p.complex(0, 1), &p.scale(&p.i(m), 1, e)),
+    )
+}
+
+/// `sum_k coefficients[k] x^k`.
+fn polynomial_value(p: Precision, coefficients: &[ComplexFloat], x: &ComplexFloat) -> ComplexFloat {
+    coefficients
+        .iter()
+        .rev()
+        .fold(p.zero(), |sum, c| p.add(&p.mul(&sum, x), c))
+}
+
+/// Exact solution of `dY = eps dlog(L) Y`, `Y(x0) = 1`, with `r^2 = R(x)`
+/// and `L = a(x) + b(x) r`, along the real segment from `x0` to `x1`:
+/// `Y_1(x1) = log(L(x1) / L(x0))` on the branch that follows the path, and
+/// `Y_k = Y_1^k / k!`.
+struct ContinuedLogarithm {
+    /// `Y_1(x1)`.
+    logarithm: ComplexFloat,
+    /// Sheet of the continued root at `x1`.
+    sheet: RootSheet,
+    /// Smallest of `|R|`, `|L|` and `|a - b r|` at the visited points, each
+    /// relative to its largest value there: small when the path passes
+    /// close to a zero of the radicand or of the letter on either sheet.
+    nearness: f64,
+}
+
+/// The reference of `ContinuedLogarithm` in 80-digit arithmetic. The root
+/// starts on `sheet` and is continued over 256 pieces of the segment, each
+/// time on the sign of the principal root nearest to the previous value; the
+/// logarithm is the sum of the principal logarithms of the ratios of
+/// consecutive letter values. A piece on which either choice is not clear
+/// (the root changes by more than a quarter of its size, or the letter's
+/// argument by more than 1/2) is bisected, up to 2^-40 of the segment.
+/// Returns `None` when that does not resolve it: a zero of `R` or `L` on the
+/// path. `radicand` evaluates `R`, a polynomial or a rational function.
+fn continued_logarithm(
+    p: Precision,
+    radicand: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+    a: &[ComplexFloat],
+    b: &[ComplexFloat],
+    (x0, x1): (&ComplexFloat, &ComplexFloat),
+    sheet: RootSheet,
+) -> Option<ContinuedLogarithm> {
+    struct State {
+        x: ComplexFloat,
+        r: ComplexFloat,
+        letter: ComplexFloat,
+    }
+    let half = p.scale(&p.i(1), 1, 2);
+    let sqrt = |value: &ComplexFloat| p.pow(value, &half);
+    let mut moduli = [(f64::INFINITY, 0.0_f64); 3];
+    // Values at `x` on the sheet of `r`, recorded for the nearness measure.
+    let mut visit = |x: &ComplexFloat, r: &ComplexFloat| -> ComplexFloat {
+        let (av, bv) = (polynomial_value(p, a, x), polynomial_value(p, b, x));
+        let letter = p.add(&av, &p.mul(&bv, r));
+        let other = p.sub(&av, &p.mul(&bv, r));
+        for (modulus, value) in moduli.iter_mut().zip([&radicand(x), &letter, &other]) {
+            let size = p.norm(value).to_f64();
+            *modulus = (modulus.0.min(size), modulus.1.max(size));
+        }
+        letter
+    };
+    // Continue from `from` to `x`, bisecting while the step is unclear.
+    fn advance(
+        p: Precision,
+        radicand: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+        sqrt: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+        visit: &mut dyn FnMut(&ComplexFloat, &ComplexFloat) -> ComplexFloat,
+        from: State,
+        x: ComplexFloat,
+        depth: u32,
+        logarithm: &mut ComplexFloat,
+    ) -> Option<State> {
+        let principal = sqrt(&radicand(&x));
+        let near = p.norm(&p.sub(&principal, &from.r)).to_f64();
+        let far = p.norm(&p.add(&principal, &from.r)).to_f64();
+        let clear_root = near.min(far) * 4.0 < near.max(far);
+        let r = if near < far {
+            principal
+        } else {
+            p.neg(&principal)
+        };
+        if clear_root {
+            let letter = visit(&x, &r);
+            let step = p.log(&p.div(&letter, &from.letter));
+            if p.finite(&step) && step.im.to_f64().abs() <= 0.5 {
+                *logarithm = p.add(logarithm, &step);
+                return Some(State { x, r, letter });
+            }
+        }
+        if depth == 0 {
+            return None;
+        }
+        let middle = p.scale(&p.add(&from.x, &x), 1, 2);
+        let middle = advance(p, radicand, sqrt, visit, from, middle, depth - 1, logarithm)?;
+        advance(p, radicand, sqrt, visit, middle, x, depth - 1, logarithm)
+    }
+    let mut r = sqrt(&radicand(x0));
+    if sheet == RootSheet::Opposite {
+        r = p.neg(&r);
+    }
+    let letter = visit(x0, &r);
+    let mut state = State {
+        x: x0.clone(),
+        r,
+        letter,
+    };
+    let mut logarithm = p.zero();
+    const PIECES: i64 = 256;
+    for k in 1..=PIECES {
+        let x = p.add(x0, &p.scale(&p.sub(x1, x0), k, PIECES));
+        state = advance(p, radicand, &sqrt, &mut visit, state, x, 40, &mut logarithm)?;
+    }
+    let principal = sqrt(&radicand(x1));
+    let sheet = if p.norm(&p.sub(&principal, &state.r)) < p.norm(&p.add(&principal, &state.r)) {
+        RootSheet::Principal
+    } else {
+        RootSheet::Opposite
+    };
+    let nearness = moduli
+        .iter()
+        .map(|(smallest, largest)| smallest / largest)
+        .fold(f64::INFINITY, f64::min);
+    Some(ContinuedLogarithm {
+        logarithm,
+        sheet,
+        nearness,
+    })
+}
+
+/// `|value - Y_1^order / order!| <= allowed` for every order of a scalar
+/// result, with the largest ratio of the actual to the allowed error.
+fn logarithm_series_error(
+    p: Precision,
+    coefficients: &[Vec<ComplexFloat>],
+    allowed: &[Vec<Float>],
+    logarithm: &ComplexFloat,
+) -> std::result::Result<f64, String> {
+    let mut expected = p.i(1);
+    let mut worst = 0.0_f64;
+    for (order, (row, allowed)) in coefficients.iter().zip(allowed).enumerate() {
+        if order > 0 {
+            expected = p.div(&p.mul(&expected, logarithm), &p.i(order as i64));
+        }
+        let error = p.norm(&p.sub(&row[0], &expected));
+        if error > allowed[0] {
+            return Err(format!(
+                "order {order}: {} vs exact {expected}, error {error:.3e} above the reported {:.3e}",
+                row[0], allowed[0]
+            ));
+        }
+        worst = worst.max(error.to_f64() / allowed[0].to_f64());
+    }
+    Ok(worst)
+}
+
+#[test]
+fn radicands_with_constant_denominators_keep_their_constant_factor() -> Result<()> {
+    // Second review follow-up, found by the verifier's randomized search
+    // against exact references: the kernel stored every radicand without
+    // its constant denominator and continued r = sqrt(4 x + 1) for
+    // r^2 = x + 1/4. For 3 + r from x = 0 to 1 it returned 0.26928 with an
+    // error estimate of 4e-25, against the exact log((3 + sqrt(5)/2) / (7/2))
+    // = 0.16261. With 2 r - x - 3 and r^2 = x + 2^-7 the rescaled letter had
+    // a zero on the segment that the singular polynomials, built from the
+    // registered radicand, did not contain, and the transport failed.
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let cases: [(&str, &str, Vec<Gaussian>, [Gaussian; 2], [Gaussian; 1]); 8] = [
+        (
+            "3 + r",
+            "x + 1/4",
+            vec![real(1, 4), real(1, 1)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "3 + r",
+            "(4*x + 1)/4",
+            vec![real(1, 4), real(1, 1)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "3 + r",
+            "x/9 + 1",
+            vec![real(1, 1), real(1, 9)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "3 + r",
+            "1 - x/2",
+            vec![real(1, 1), real(-1, 2)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        // A negative radicand: r = i sqrt(1 - x/2) on the principal sheet.
+        (
+            "3 + r",
+            "(2 - x)/(-2)",
+            vec![real(-1, 1), real(1, 2)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        (
+            "2*r - x - 3",
+            "x + 2^-7",
+            vec![real(1, 128), real(1, 1)],
+            [real(-3, 1), real(-1, 1)],
+            [real(2, 1)],
+        ),
+        // A Gaussian constant content.
+        (
+            "3 + r",
+            "(x + 𝑖)/4",
+            vec![((0, 1), (1, 4)), real(1, 4)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+        // An integer radicand, as in the Higgs+jet systems, was never
+        // affected.
+        (
+            "3 + r",
+            "4*x + 1",
+            vec![real(1, 1), real(4, 1)],
+            [real(3, 1), real(0, 1)],
+            [real(1, 1)],
+        ),
+    ];
+    let checked_options = FlowOptions {
+        digits: 16,
+        guard_digits: 14,
+        series_order: 64,
+        ..Default::default()
+    };
+    for (letter, radicand, coefficients, a, b) in cases {
+        let flow = root_letter_flow(letter, radicand)?;
+        let coefficients = coefficients
+            .into_iter()
+            .map(|c| gaussian_value(p, c))
+            .collect::<Vec<_>>();
+        let a = a.map(|c| gaussian_value(p, c));
+        let b = b.map(|c| gaussian_value(p, c));
+        let destination = point(&[("x", "1")]);
+        for sheet in [RootSheet::Principal, RootSheet::Opposite] {
+            let case = format!("{letter}, r^2 = {radicand}, {sheet:?}");
+            let ContinuedLogarithm {
+                logarithm,
+                sheet: destination_sheet,
+                ..
+            } = continued_logarithm(
+                p,
+                &|x| polynomial_value(p, &coefficients, x),
+                &a,
+                &b,
+                (&p.i(0), &p.i(1)),
+                sheet,
+            )
+            .expect("a path without zeros");
+            let source_germ = germ(&[("r", sheet)]);
+            let target_germ = germ(&[("r", destination_sheet)]);
+            let source = unit_seed(&flow, point(&[("x", "0")]), Some(source_germ), 45)?;
+            for (digits, guard) in [(16, 4), (30, 10)] {
+                let result = flow.transport_from(
+                    &source,
+                    &destination,
+                    Some(&target_germ),
+                    range,
+                    &options(digits, guard),
+                    &RunContext::default(),
+                )?;
+                assert!(result.boundary.accuracy.verified_digits() >= digits);
+                logarithm_series_error(
+                    p,
+                    &result.boundary.coefficients,
+                    &result.transport_errors,
+                    &logarithm,
+                )
+                .unwrap_or_else(|message| panic!("{case}, {digits}/{guard}: {message}"));
+            }
+            // The bank route of the kernel and the checked interface agree.
+            let mut bank = RustFlowCache::default();
+            bank.insert(source.clone())?;
+            let single = flow.evaluate_single_pass(
+                &bank,
+                &destination,
+                Some(&target_germ),
+                range,
+                &options(16, 4),
+                &RunContext::default(),
+                &policy(),
+            )?;
+            logarithm_series_error(
+                p,
+                &single.boundary.coefficients,
+                &single.transport_errors,
+                &logarithm,
+            )
+            .unwrap_or_else(|message| panic!("{case}, single pass: {message}"));
+            let checked = flow.evaluate_to(
+                &mut bank,
+                &destination,
+                Some(&target_germ),
+                range,
+                &checked_options,
+                &RunContext::default(),
+                &policy(),
+            )?;
+            logarithm_series_error(
+                p,
+                &checked.boundary.coefficients,
+                checked.boundary.accuracy.comparison_errors(),
+                &logarithm,
+            )
+            .unwrap_or_else(|message| panic!("{case}, checked: {message}"));
+            for order in 0..4 {
+                let allowed = single.transport_errors[order][0].clone()
+                    + &checked.boundary.accuracy.comparison_errors()[order][0];
+                assert!(
+                    within(
+                        p,
+                        &single.boundary.coefficients[order][0],
+                        &checked.boundary.coefficients[order][0],
+                        &allowed
+                    ),
+                    "{case}: kernel and checked transport differ at order {order}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic SplitMix64 generator for the randomized test.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    /// Uniform in `low..=high`.
+    fn range(&mut self, low: i64, high: i64) -> i64 {
+        low + (self.next() % (high - low + 1) as u64) as i64
+    }
+    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        self.next() % denominator < numerator
+    }
+    /// A rational with a small numerator and a denominator that is often
+    /// not one.
+    fn fraction(&mut self, nonzero: bool) -> (i64, i64) {
+        const DENOMINATORS: [i64; 11] = [1, 1, 2, 3, 4, 5, 7, 9, 16, 27, 128];
+        let numerator = loop {
+            let n = self.range(-9, 9);
+            if n != 0 || !nonzero {
+                break n;
+            }
+        };
+        let d = DENOMINATORS[self.range(0, DENOMINATORS.len() as i64 - 1) as usize];
+        (numerator, d)
+    }
+}
+
+fn fraction_text((n, d): (i64, i64)) -> String {
+    format!("({n}/{d})")
+}
+
+fn gaussian_text(((n, d), (m, e)): Gaussian) -> String {
+    format!("({} + {}*𝑖)", fraction_text((n, d)), fraction_text((m, e)))
+}
+
+/// Number of cases of `random_root_letters_stay_within_their_reported_errors`,
+/// 300 unless `RUSTFLOW_RANDOM_RADICAND_CASES` is set.
+fn random_cases() -> usize {
+    std::env::var("RUSTFLOW_RANDOM_RADICAND_CASES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(300)
+}
+
+#[test]
+fn random_root_letters_stay_within_their_reported_errors() -> Result<()> {
+    // Second review follow-up: a property test over rational and Gaussian
+    // rational radicands of degree one and two with small denominators,
+    // letters a(x) + b(x) r linear in the root, random real segments and
+    // both start sheets, at 16/4 and 16/8 (double-double) and 30/10 (MPFR).
+    // Every completed transport must lie within its reported transport
+    // error of the exact continued logarithm (the boundary is exact). More
+    // cases: RUSTFLOW_RANDOM_RADICAND_CASES=2000 cargo test --release
+    // --test canonical_kernel random_root_letters -- --nocapture.
+    let p = Precision::decimal(80)?;
+    let range = EpsilonRange::new(0, 2)?;
+    let mut random = SplitMix(0x5eed_0f_ad1c_a2d5);
+    let cases = random_cases();
+    let (mut completed, mut crossing, mut near, mut accuracy, mut starts_on_zero) = (0, 0, 0, 0, 0);
+    let logarithm_of = |reference: &ContinuedLogarithm| reference.logarithm.clone();
+    let mut worst = 0.0_f64;
+    for case in 0..cases {
+        let gaussian = random.chance(1, 2);
+        let degree = random.range(1, 2) as usize;
+        let mut radicand = (0..=degree)
+            .map(|k| {
+                let re = random.fraction(k == degree && !gaussian);
+                let im = if gaussian && random.chance(1, 2) {
+                    random.fraction(false)
+                } else {
+                    (0, 1)
+                };
+                (re, im)
+            })
+            .collect::<Vec<Gaussian>>();
+        if gaussian && radicand.iter().all(|(_, (m, _))| *m == 0) {
+            radicand[0].1 = random.fraction(true);
+        }
+        let ((n, _), (m, _)) = radicand[degree];
+        if n == 0 && m == 0 {
+            radicand[degree].0 = random.fraction(true);
+        }
+        let optional = |random: &mut SplitMix, chance: u64| {
+            if random.chance(1, chance) {
+                random.fraction(false)
+            } else {
+                (0, 1)
+            }
+        };
+        let a = [random.fraction(false), optional(&mut random, 2)];
+        let b = [random.fraction(true), optional(&mut random, 3)];
+        let x0 = random.range(-8, 16);
+        let x1 = loop {
+            let x1 = random.range(-8, 16);
+            if (x1 - x0).abs() >= 2 {
+                break x1;
+            }
+        };
+        let sheet = if random.chance(1, 2) {
+            RootSheet::Principal
+        } else {
+            RootSheet::Opposite
+        };
+        let (digits, guard) = [(16, 4), (16, 8), (30, 10)][random.range(0, 2) as usize];
+        let radicand_text = radicand
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| format!("{} * x^{k}", gaussian_text(c)))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let letter_text = format!(
+            "{} + {} * x + ({} + {} * x) * r",
+            fraction_text(a[0]),
+            fraction_text(a[1]),
+            fraction_text(b[0]),
+            fraction_text(b[1])
+        );
+        let label = format!(
+            "case {case}: L = {letter_text}, r^2 = {radicand_text}, x {}/8 -> {}/8, {sheet:?}, {digits}/{guard}",
+            x0, x1
+        );
+        let coefficients = radicand
+            .iter()
+            .map(|&c| gaussian_value(p, c))
+            .collect::<Vec<_>>();
+        let a_values = a.map(|(n, d)| p.scale(&p.i(n), 1, d));
+        let b_values = b.map(|(n, d)| p.scale(&p.i(n), 1, d));
+        let x0_value = p.scale(&p.i(x0), 1, 8);
+        // A start on a zero of the radicand or of the letter on either sheet
+        // is not a valid boundary point.
+        let norm_at_start = {
+            let (av, bv) = (
+                polynomial_value(p, &a_values, &x0_value),
+                polynomial_value(p, &b_values, &x0_value),
+            );
+            let rv = polynomial_value(p, &coefficients, &x0_value);
+            [
+                rv.clone(),
+                p.sub(&p.mul(&av, &av), &p.mul(&p.mul(&bv, &bv), &rv)),
+            ]
+        };
+        if norm_at_start
+            .iter()
+            .any(|value| p.norm(value).to_f64() < 1e-60)
+        {
+            starts_on_zero += 1;
+            continue;
+        }
+        let reference = continued_logarithm(
+            p,
+            &|x| polynomial_value(p, &coefficients, x),
+            &a_values,
+            &b_values,
+            (&x0_value, &p.scale(&p.i(x1), 1, 8)),
+            sheet,
+        );
+        let flow = root_letter_flow(&letter_text, &radicand_text)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let source = CachedBoundary {
+            identity: flow.identity().clone(),
+            point: CachedPoint::Exact(point(&[("x", &format!("{x0}/8"))]))
+                .with_root_germ(germ(&[("r", sheet)]))?,
+            kind: PointKind::Physical,
+            range,
+            coefficients: vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()]],
+            accuracy: BoundaryAccuracy::supplied(
+                45,
+                p.bits,
+                vec![vec![p.real(0)]; 3],
+                "exact normalization",
+            )?,
+        };
+        let destination_sheet = reference.as_ref().map_or(sheet, |r| r.sheet);
+        let result = flow.transport_from(
+            &source,
+            &point(&[("x", &format!("{x1}/8"))]),
+            Some(&germ(&[("r", destination_sheet)])),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        );
+        let Some(reference) = reference else {
+            // The reference meets a zero of the radicand or of the letter on
+            // the path, which the kernel must refuse.
+            match result {
+                Err(Error::Unsupported(_) | Error::Accuracy(_)) => crossing += 1,
+                Ok(_) => panic!("{label}: transported through a zero of the radicand or letter"),
+                Err(error) => panic!("{label}: {error}"),
+            }
+            continue;
+        };
+        match result {
+            Ok(result) => {
+                completed += 1;
+                let ratio = logarithm_series_error(
+                    p,
+                    &result.boundary.coefficients,
+                    &result.transport_errors,
+                    &logarithm_of(&reference),
+                )
+                .unwrap_or_else(|message| panic!("{label}: {message}"));
+                worst = worst.max(ratio);
+            }
+            // The segment meets a zero on the other sheet: the letter's
+            // conjugate a - b r, or its norm, vanishes there.
+            Err(Error::Unsupported(_)) if reference.nearness < 1e-2 => near += 1,
+            Err(Error::Accuracy(_)) => accuracy += 1,
+            // A wrong sheet, a refused regular path or any other error.
+            Err(error) => panic!(
+                "{label}: {error} (nearness of a zero {:.2e})",
+                reference.nearness
+            ),
+        }
+    }
+    eprintln!(
+        "{cases} cases: {completed} completed within their reported errors (largest true/reported error {worst:.3e}); refused: {crossing} crossing a zero of R or L, {near} meeting a zero of a - b r, {accuracy} accuracy; {starts_on_zero} starting on a zero"
+    );
+    assert!(completed * 10 >= cases * 6, "too few completed cases");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Third review follow-up (PR #34)
+// ---------------------------------------------------------------------------
+
+/// The unit boundary `Y = (1, 0)` at `x = 0` of a scalar `plain_flow`.
+fn plain_seed(flow: &RustFlow<CanonicalAlgebraicSystem>, digits: u32) -> Result<CachedBoundary> {
+    let p = Precision::decimal(digits + 20)?;
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 1)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0)]; 2],
+            "exact normalization",
+        )?,
+    })
+}
+
+#[test]
+fn steps_below_the_binary64_normal_range_are_errors_not_panics() -> Result<()> {
+    // Finding 2: a singular point at a subnormal distance from the start
+    // (x + 10^-323 at 16/4), or a step limit below the binary64 range (x +
+    // 10^-280 at 200/80 with series order 8, where the step is 10^-327),
+    // made the first proposed step round to zero, and the chart divided by
+    // it. A distance of 10^-310 is subnormal too.
+    for (letter, digits, guard, order) in [
+        ("x + 1/10^323", 16, 4, 64),
+        ("x + 1/10^280", 200, 80, 8),
+        ("x + 1/10^310", 16, 4, 64),
+    ] {
+        let flow = plain_flow(&[letter], &[vec![vec!["1"]]], &[])?;
+        let source = plain_seed(&flow, digits + guard)?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flow.transport_from(
+                &source,
+                &point(&[("x", "1")]),
+                None,
+                EpsilonRange::new(0, 1)?,
+                &FlowOptions {
+                    series_order: order,
+                    ..options(digits, guard)
+                },
+                &RunContext::default(),
+            )
+        }));
+        assert!(
+            matches!(result, Ok(Err(Error::Numerical(_)))),
+            "{letter} at {digits}/{guard}: {result:?}"
+        );
+    }
+    // A singular point 10^-303 before the start: the first steps, about
+    // 2.5 10^-304, are normal but lie below 2^-1000, where the step rounding
+    // used to return NaN (a conversion error). They grow by a quarter per
+    // chart, about 3,100 charts to x = 1.
+    let flow = plain_flow(&["x + 1/10^303"], &[vec![vec!["1"]]], &[])?;
+    let result = flow.transport_from(
+        &plain_seed(&flow, 30)?,
+        &point(&[("x", "1")]),
+        None,
+        EpsilonRange::new(0, 1)?,
+        &FlowOptions {
+            max_steps: 5000,
+            ..options(16, 4)
+        },
+        &RunContext::default(),
+    )?;
+    // Y_1 = log((1 + 10^-303) / 10^-303).
+    let p = Precision::decimal(320)?;
+    let tiny = p.powi(&p.i(10), -303);
+    let expected = p.log(&p.div(&p.add(&p.i(1), &tiny), &tiny));
+    assert!(
+        within(
+            p,
+            &result.boundary.coefficients[1][0],
+            &expected,
+            &result.boundary.accuracy.comparison_errors()[1][0]
+        ),
+        "{} vs {expected}",
+        result.boundary.coefficients[1][0]
+    );
+    assert!(result.diagnostics.unwrap().steps > 3000);
+    Ok(())
+}
+
+#[test]
+fn complex_zeros_within_the_quadratic_rounding_of_the_segment_do_not_obstruct_it() -> Result<()> {
+    // Finding 3: the complex zeros of (2x - 1)^2 + 4 10^-80 (1/2 +- 10^-40 i)
+    // and of (3x - 1)^2 + 10^-78 ((1 +- 10^-39 i)/3) were computed from a
+    // discriminant rounded at 256 bits, which cancelled to a double real
+    // zero on the segment.
+    let p = Precision::decimal(120)?;
+    let ten = |k: i64| p.powi(&p.i(10), k);
+    for (letter, destination, value) in [
+        (
+            "(2*x - 1)^2 + 4/10^80",
+            "3/4",
+            Box::new(|x: &ComplexFloat| {
+                let u = p.sub(&p.mul(&p.i(2), x), &p.i(1));
+                p.add(&p.mul(&u, &u), &p.mul(&p.i(4), &ten(-80)))
+            }) as Box<dyn Fn(&ComplexFloat) -> ComplexFloat>,
+        ),
+        (
+            "(3*x - 1)^2 + 1/10^78",
+            "1",
+            Box::new(|x: &ComplexFloat| {
+                let u = p.sub(&p.mul(&p.i(3), x), &p.i(1));
+                p.add(&p.mul(&u, &u), &ten(-78))
+            }),
+        ),
+    ] {
+        let flow = plain_flow(&[letter], &[vec![vec!["1"]]], &[])?;
+        let result = flow.transport_from(
+            &plain_seed(&flow, 30)?,
+            &point(&[("x", destination)]),
+            None,
+            EpsilonRange::new(0, 1)?,
+            &FlowOptions {
+                max_steps: 5000,
+                ..options(16, 4)
+            },
+            &RunContext::default(),
+        )?;
+        // The letter is positive on the segment: Y_1 = log(L(x1) / L(0)).
+        let x1 = match destination {
+            "1" => p.i(1),
+            _ => p.scale(&p.i(3), 1, 4),
+        };
+        let expected = p.log(&p.div(&value(&x1), &value(&p.i(0))));
+        assert!(
+            within(
+                p,
+                &result.boundary.coefficients[1][0],
+                &expected,
+                &result.boundary.accuracy.comparison_errors()[1][0]
+            ),
+            "{letter}: {} vs {expected}",
+            result.boundary.coefficients[1][0]
+        );
+        // The path passes within 10^-39 of the zeros, in many short charts.
+        assert!(result.diagnostics.unwrap().steps > 200, "{letter}");
+    }
+    Ok(())
+}
+
+/// Transports `Y = 1` at `x0` along `x0 -> x1` for the letter `a + b r` with
+/// `r^2 = radicand`, from `sheet`, at 16/4 and 30/10, and compares every
+/// order with the exact continued logarithm. Returns the destination sheet.
+#[allow(clippy::too_many_arguments)]
+fn check_root_letter(
+    p: Precision,
+    letter: &str,
+    radicand: &str,
+    value: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+    a: &[ComplexFloat],
+    b: &[ComplexFloat],
+    (x0, x1): (&str, &str),
+    sheet: RootSheet,
+) -> Result<RootSheet> {
+    let flow = root_letter_flow(letter, radicand)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let at = |text: &str| -> ComplexFloat {
+        let (n, d) = text.split_once('/').unwrap_or((text, "1"));
+        p.scale(&p.i(n.parse().unwrap()), 1, d.parse().unwrap())
+    };
+    let case = format!("{letter}, r^2 = {radicand}, {x0} -> {x1}, {sheet:?}");
+    let reference = continued_logarithm(p, value, a, b, (&at(x0), &at(x1)), sheet)
+        .unwrap_or_else(|| panic!("{case}: a path without zeros"));
+    let source = unit_seed(&flow, point(&[("x", x0)]), Some(germ(&[("r", sheet)])), 45)?;
+    for (digits, guard) in [(16, 4), (30, 10)] {
+        let result = flow.transport_from(
+            &source,
+            &point(&[("x", x1)]),
+            Some(&germ(&[("r", reference.sheet)])),
+            range,
+            &options(digits, guard),
+            &RunContext::default(),
+        )?;
+        assert!(result.boundary.accuracy.verified_digits() >= digits);
+        let worst = logarithm_series_error(
+            p,
+            &result.boundary.coefficients,
+            &result.transport_errors,
+            &reference.logarithm,
+        )
+        .unwrap_or_else(|message| panic!("{case}, {digits}/{guard}: {message}"));
+        eprintln!("{case}, {digits}/{guard}: largest true/reported error {worst:.3e}");
+    }
+    Ok(reference.sheet)
+}
+
+#[test]
+fn radicands_with_polynomial_denominators_follow_the_exact_logarithm() -> Result<()> {
+    // Finding 5: radicands that are rational functions, real and Gaussian,
+    // on both sheets, against the exact logarithm of the continued letter.
+    let p = Precision::decimal(80)?;
+    let i = p.complex(0, 1);
+    let quarter = p.scale(&p.i(1), 1, 4);
+    let real = |x: &ComplexFloat| p.div(&p.add(x, &quarter), &p.add(&p.mul(&p.i(4), x), &p.i(4)));
+    let gaussian = |x: &ComplexFloat| {
+        p.div(
+            &p.add(x, &p.scale(&i, 1, 2)),
+            &p.add(&p.add(&p.mul(&p.i(3), x), &p.i(2)), &i),
+        )
+    };
+    for sheet in [RootSheet::Principal, RootSheet::Opposite] {
+        for (letter, a, b) in [
+            ("3 + r", vec![p.i(3)], vec![p.i(1)]),
+            ("2*r - x - 3", vec![p.i(-3), p.i(-1)], vec![p.i(2)]),
+        ] {
+            check_root_letter(
+                p,
+                letter,
+                "(x + 1/4)/(4*x + 4)",
+                &real,
+                &a,
+                &b,
+                ("0", "1"),
+                sheet,
+            )?;
+            check_root_letter(
+                p,
+                letter,
+                "(x + 𝑖/2)/(3*x + 2 + 𝑖)",
+                &gaussian,
+                &a,
+                &b,
+                ("0", "1"),
+                sheet,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn complex_radicand_germs_flip_across_the_negative_real_axis() -> Result<()> {
+    // Finding 5: r^2 = -1/4 + (1/2 - x) i crosses the negative real axis at
+    // x = 1/2, where the principal root jumps; the continued root ends on
+    // the opposite sheet, and the destination germ must say so.
+    let p = Precision::decimal(80)?;
+    let i = p.complex(0, 1);
+    let value = |x: &ComplexFloat| {
+        p.add(
+            &p.scale(&p.i(-1), 1, 4),
+            &p.mul(&i, &p.sub(&p.scale(&p.i(1), 1, 2), x)),
+        )
+    };
+    for (sheet, flipped) in [
+        (RootSheet::Principal, RootSheet::Opposite),
+        (RootSheet::Opposite, RootSheet::Principal),
+    ] {
+        let reached = check_root_letter(
+            p,
+            "3 + r",
+            "-1/4 + (1/2 - x)*𝑖",
+            &value,
+            &[p.i(3)],
+            &[p.i(1)],
+            ("0", "1"),
+            sheet,
+        )?;
+        assert_eq!(reached, flipped);
+    }
+    // Requesting the unflipped germ is refused.
+    let flow = root_letter_flow("3 + r", "-1/4 + (1/2 - x)*𝑖")?;
+    let source = unit_seed(
+        &flow,
+        point(&[("x", "0")]),
+        Some(germ(&[("r", RootSheet::Principal)])),
+        45,
+    )?;
+    let result = flow.transport_from(
+        &source,
+        &point(&[("x", "1")]),
+        Some(&germ(&[("r", RootSheet::Principal)])),
+        EpsilonRange::new(0, 3)?,
+        &options(16, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fourth review follow-up (PR #34)
+// ---------------------------------------------------------------------------
+
+/// A scalar boundary at `x = 0` with one coefficient per epsilon order, its
+/// errors and its claimed digits, stored at `bits`.
+fn scalar_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    values: &[ComplexFloat],
+    errors: &[Float],
+    digits: u32,
+    bits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision { bits };
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])),
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, values.len() as i32 - 1)?,
+        coefficients: values.iter().map(|value| vec![p.round(value)]).collect(),
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            bits,
+            errors
+                .iter()
+                .map(|error| vec![Float::with_val(bits, error.as_raw())])
+                .collect(),
+            "supplied test boundary",
+        )?,
+    })
+}
+
+/// `Y(x1)` of `dY = eps dlog(x + c) Y` from `Y(0)`: with
+/// `lambda = log((x1 + c) / c)`, `Y_k(x1) = sum_j lambda^j / j! Y_{k-j}(0)`.
+fn shifted_logarithm(
+    p: Precision,
+    c: &ComplexFloat,
+    x1: &ComplexFloat,
+    start: &[ComplexFloat],
+) -> Vec<ComplexFloat> {
+    let lambda = p.log(&p.div(&p.add(x1, c), c));
+    (0..start.len())
+        .map(|k| {
+            let mut term = p.i(1);
+            let mut sum = p.zero();
+            for j in 0..=k {
+                if j > 0 {
+                    term = p.div(&p.mul(&term, &lambda), &p.i(j as i64));
+                }
+                sum = p.add(&sum, &p.mul(&term, &start[k - j]));
+            }
+            sum
+        })
+        .collect()
+}
+
+/// Every coefficient of a scalar result lies within its reported error of
+/// `expected`; the largest ratio of true to reported error.
+fn covered(
+    p: Precision,
+    label: &str,
+    values: &[Vec<ComplexFloat>],
+    errors: &[Vec<Float>],
+    expected: &[ComplexFloat],
+) -> f64 {
+    let mut worst = 0.0_f64;
+    for (order, ((value, error), expected)) in values.iter().zip(errors).zip(expected).enumerate() {
+        let difference = p.norm(&p.sub(&value[0], expected));
+        assert!(
+            difference <= error[0],
+            "{label}, order {order}: true error {:e} exceeds the reported {:e}",
+            difference.to_f64(),
+            error[0].to_f64()
+        );
+        let (difference, error) = (difference.to_f64(), error[0].to_f64());
+        if difference.is_normal() && error.is_normal() {
+            worst = worst.max(difference / error);
+        }
+    }
+    worst
+}
+
+/// `dY = eps dlog(1/10^20 + r - w) Y` with `r^2 = x`, `w^2 = x + 10^-15`: the
+/// letter is a difference of two roots that agree to about 15 digits, so its
+/// value is evaluated in the working arithmetic with that cancellation.
+fn cancelling_roots_flow() -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &[symbol("x")],
+            &[atom("1/10^20 + r - w")],
+            &[vec![vec![Atom::one()]]],
+            vec![
+                SquareRoot {
+                    symbol: symbol("r"),
+                    radicand: atom("x"),
+                },
+                SquareRoot {
+                    symbol: symbol("w"),
+                    radicand: atom("x + 1/10^15"),
+                },
+            ],
+        )?,
+        &[atom("U")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "1 <= x <= 2 on the principal sheets; explicit root germ",
+    )
+}
+
+#[test]
+fn rounding_estimates_survive_working_precisions_beyond_1023_bits() -> Result<()> {
+    // Finding 1: the relative rounding unit 2^(1 - bits) was computed with
+    // powi, which returns zero from 1024 bits on (and 2^(1 - bits) is below
+    // the binary64 range from 1076 bits on), so every rounding estimate
+    // vanished and the exact norm of a root letter was never used.
+    let reference = Precision::decimal(1000)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let third = reference.scale(&reference.i(1), 1, 3);
+    let stored = Precision::decimal(700)?;
+    let zero_errors = |count: usize| vec![Float::with_val(stored.bits, 0); count];
+    let one = point(&[("x", "1")]);
+    // (a) L = x + 10^50, Y = (1, 10^305 + 1/3) with 600 claimed digits, at
+    // 50/10 with 250 arithmetic guard digits (1073 bits). The second
+    // coefficient carries a rounding error of about 10^305 2^-1073.
+    let flow = plain_flow(&["x + 10^50"], &[vec![vec!["1"]]], &[])?;
+    let values = vec![stored.i(1), stored.round(&reference.add(&ten(305), &third))];
+    let expected = shifted_logarithm(reference, &ten(50), &reference.i(1), &values);
+    let wide = FlowOptions {
+        arithmetic_guard_digits: 250,
+        ..options(50, 10)
+    };
+    let result = flow.transport_from(
+        &scalar_seed(&flow, &values, &zero_errors(2), 600, stored.bits)?,
+        &one,
+        None,
+        EpsilonRange::new(0, 1)?,
+        &wide,
+        &RunContext::default(),
+    )?;
+    assert_eq!(result.diagnostics.as_ref().unwrap().working_bits, 1073);
+    covered(
+        reference,
+        "x + 10^50 from a supplied source at 1073 bits",
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        &expected,
+    );
+    // The same through the kernel with complete zero errors (no floor).
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let errors = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    let source = point(&[("x", "0")]);
+    let kernel = flow.system().kernel()?;
+    let solution = kernel.transport(
+        &KernelRequest::new(&source, &one, None, &rows, &errors, 600).with_complete_errors(true),
+        &wide,
+        &RunContext::default(),
+    )?;
+    covered(
+        reference,
+        "x + 10^50 with complete errors at 1073 bits",
+        &solution.coefficients,
+        &solution.errors,
+        &expected,
+    );
+    // (b) An O(1) boundary: Y = (1/3, 0) for L = x + 10000 at 200/80 with
+    // 20 arithmetic guard digits (1040 bits); the rounding of 1/3 there is
+    // about 1.4e-314, below the binary64 normal range.
+    let flow = plain_flow(&["x + 10000"], &[vec![vec!["1"]]], &[])?;
+    let values = vec![stored.round(&third), stored.zero()];
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let expected = shifted_logarithm(reference, &ten(4), &reference.i(1), &values);
+    let narrow = FlowOptions {
+        arithmetic_guard_digits: 20,
+        ..options(200, 80)
+    };
+    let solution = flow.system().kernel()?.transport(
+        &KernelRequest::new(&source, &one, None, &rows, &errors, 600).with_complete_errors(true),
+        &narrow,
+        &RunContext::default(),
+    )?;
+    assert_eq!(solution.diagnostics.working_bits, 1040);
+    covered(
+        reference,
+        "x + 10000 at 1040 bits",
+        &solution.coefficients,
+        &solution.errors,
+        &expected,
+    );
+    // (c) The escalation of the arithmetic leaves 1023 bits: at 150/10 the
+    // cancellation of 1/10^20 + r - w exceeds the budget at 575 bits, and the
+    // retry runs at 1173 bits, where U = (10^250 + 1/3, 10^250 + 1/7) is
+    // rounded by about 10^250 2^-1173 (3.7e-104 in U_0, reported as zero
+    // before). With U_1 = 0 the weights of the two orders differ by 10^250,
+    // the weighted growth bound overflows, and the componentwise bound alone
+    // is reported (before: a nonfinite error account).
+    let flow = cancelling_roots_flow()?;
+    let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+    let two = point(&[("x", "2")]);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let letter = |x: i64| {
+        let x = reference.i(x);
+        reference.sub(
+            &reference.add(&ten(-20), &reference.pow(&x, &half)),
+            &reference.pow(&reference.add(&x, &ten(-15)), &half),
+        )
+    };
+    let lambda = reference.log(&reference.div(&letter(2), &letter(1)));
+    let seventh = reference.scale(&reference.i(1), 1, 7);
+    for second in [reference.add(&ten(250), &seventh), reference.zero()] {
+        let values = vec![
+            stored.round(&reference.add(&ten(250), &third)),
+            stored.round(&second),
+        ];
+        let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+        let solution = flow.system().kernel()?.transport(
+            &KernelRequest::new(&one, &two, Some(&sheets), &rows, &errors, 600)
+                .with_complete_errors(true),
+            &options(150, 10),
+            &RunContext::default(),
+        )?;
+        assert!(
+            solution.diagnostics.working_bits > 1100
+                && solution.diagnostics.precision_escalations >= 1,
+            "{:?}",
+            solution.diagnostics
+        );
+        let expected = vec![
+            values[0].clone(),
+            reference.add(&values[1], &reference.mul(&lambda, &values[0])),
+        ];
+        covered(
+            reference,
+            "cancelling roots after an escalation",
+            &solution.coefficients,
+            &solution.errors,
+            &expected,
+        );
+    }
+    // (d) The exact norm of a root letter above 1023 bits: 1 - r with
+    // r^2 = x from 1 - 10^-250 to 1 - 10^-251 at 200/80 with 20 arithmetic
+    // guard digits needs dlog(1 - r) = dlog(1 - x) - dlog(1 + r).
+    let flow = conjugate_flow("1 - r")?;
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let start = point(&[("x", "1 - 1/10^250")]);
+    let s = Precision::decimal(300)?;
+    let seed = CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(start).with_root_germ(sheets.clone())?,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients: vec![vec![s.i(1)], vec![s.zero()], vec![s.zero()], vec![s.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            280,
+            s.bits,
+            vec![vec![s.real(0)]; 4],
+            "exact normalization",
+        )?,
+    };
+    let result = flow.transport_from(
+        &seed,
+        &point(&[("x", "1 - 1/10^251")]),
+        Some(&sheets),
+        EpsilonRange::new(0, 3)?,
+        &FlowOptions {
+            arithmetic_guard_digits: 20,
+            series_order: 500,
+            ..options(200, 80)
+        },
+        &RunContext::default(),
+    )?;
+    assert_eq!(result.diagnostics.as_ref().unwrap().working_bits, 1040);
+    let value = |x: &ComplexFloat| reference.sub(&reference.i(1), &reference.pow(x, &half));
+    let ratio = reference.div(
+        &value(&reference.sub(&reference.i(1), &ten(-251))),
+        &value(&reference.sub(&reference.i(1), &ten(-250))),
+    );
+    let logarithm = reference.log(&ratio);
+    let mut expected = vec![reference.i(1)];
+    for order in 1..4 {
+        let next = reference.div(
+            &reference.mul(&expected[order - 1], &logarithm),
+            &reference.i(order as i64),
+        );
+        expected.push(next);
+    }
+    covered(
+        reference,
+        "1 - r through its exact norm at 1040 bits",
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        &expected,
+    );
+    Ok(())
+}
+
+#[test]
+fn supplied_floors_and_tiny_errors_survive_binary64_underflow() -> Result<()> {
+    // Finding 2: the floor 10^-verified_digits of supplied evidence was
+    // computed with powi (zero from 309 digits on, and -(digits as i32)
+    // overflows above i32::MAX), tiny errors were converted to binary64
+    // without a lower bound, and the quotients error / weight underflowed, so
+    // that the weighted bound won the minimum with an erased error.
+    let reference = Precision::decimal(1000)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let stored = Precision::decimal(700)?;
+    let flow = plain_flow(&["x + 10^50"], &[vec![vec!["1"]]], &[])?;
+    let lambda = reference.log(&reference.add(&reference.i(1), &ten(-50)));
+    let one = point(&[("x", "1")]);
+    // 100 and 60 digits, each with 350 arithmetic guard digits (1571 and
+    // 1438 bits).
+    let wide = |digits: u32| FlowOptions {
+        arithmetic_guard_digits: 350,
+        ..options(digits, 10)
+    };
+    let run = |values: &[ComplexFloat], errors: &[Float], claim: u32, digits: u32| {
+        flow.transport_from(
+            &scalar_seed(&flow, values, errors, claim, stored.bits)?,
+            &one,
+            None,
+            EpsilonRange::new(0, 1)?,
+            &wide(digits),
+            &RunContext::default(),
+        )
+    };
+    // (a) A 309-digit source Y = (10^290, -10^290 lambda + 5e-70): the second
+    // coefficient lies 5e-70 from the true -10^290 lambda, within its claim
+    // 10^-309 10^240, and the true transported Y_1 is zero. Its floor,
+    // propagated, misses 100 digits on the scale one of the destination
+    // (before: an Ok with zero errors); 60 digits are met, with errors that
+    // cover the 5e-70.
+    let tiny = reference.mul(&reference.i(5), &ten(-70));
+    let values = vec![
+        stored.round(&ten(290)),
+        stored.round(&reference.add(&reference.neg(&reference.mul(&ten(290), &lambda)), &tiny)),
+    ];
+    let zero_errors = vec![Float::with_val(stored.bits, 0); 2];
+    let refused = run(&values, &zero_errors, 309, 100);
+    assert!(matches!(refused, Err(Error::Accuracy(_))), "{refused:?}");
+    let result = run(&values, &zero_errors, 309, 60)?;
+    covered(
+        reference,
+        "309-digit source",
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        &[ten(290), reference.zero()],
+    );
+    // (b) A 325-digit source Y = (10^290 + 10^-35, Y_1) with the error
+    // 10^-35 of its first coefficient: the true boundary may be (10^290,
+    // Y_1). With Y_1 = -10^290 lambda both weights are large and the
+    // weighted bound won the minimum with the erased error (before: an Ok
+    // at 100 digits with zero errors, true errors 1e-35 and 1e-85); with
+    // Y_1 = 0 the weights differ by 10^290 and the weighted bound overflows
+    // (before: a nonfinite error account).
+    let errors = vec![
+        Float::with_val(stored.bits, ten(-35).re.as_raw()),
+        Float::with_val(stored.bits, 0),
+    ];
+    let leading = stored.round(&reference.add(&ten(290), &ten(-35)));
+    for (second, digits) in [
+        (reference.neg(&reference.mul(&ten(290), &lambda)), 60),
+        (reference.zero(), 100),
+    ] {
+        let values = vec![leading.clone(), stored.round(&second)];
+        let result = run(&values, &errors, 325, digits)?;
+        covered(
+            reference,
+            "325-digit source with an explicit error",
+            &result.boundary.coefficients,
+            result.boundary.accuracy.comparison_errors(),
+            &[
+                ten(290),
+                reference.add(&values[1], &reference.mul(&lambda, &ten(290))),
+            ],
+        );
+    }
+    let values = vec![
+        leading,
+        stored.round(&reference.neg(&reference.mul(&ten(290), &lambda))),
+    ];
+    let refused = run(&values, &errors, 325, 100);
+    assert!(matches!(refused, Err(Error::Accuracy(_))), "{refused:?}");
+    // (c) A zero boundary whose first coefficient may be 10^-330 (complete
+    // errors, so no floor), in double-double and multiprecision arithmetic.
+    let kernel = flow.system().kernel()?;
+    let source = point(&[("x", "0")]);
+    let rows = vec![vec![stored.zero()], vec![stored.zero()]];
+    let errors = vec![
+        vec![Float::with_val(stored.bits, ten(-330).re.as_raw())],
+        vec![Float::with_val(stored.bits, 0)],
+    ];
+    for settings in [options(16, 4), options(100, 10)] {
+        let solution = kernel.transport(
+            &KernelRequest::new(&source, &one, None, &rows, &errors, 320)
+                .with_complete_errors(true),
+            &settings,
+            &RunContext::default(),
+        )?;
+        covered(
+            reference,
+            "zero boundary with an error of 10^-330",
+            &solution.coefficients,
+            &solution.errors,
+            &[ten(-330), reference.mul(&lambda, &ten(-330))],
+        );
+    }
+    // (d) Claimed digits beyond i32::MAX, through the kernel directly: the
+    // floor is the binary64 resolution of the error accounts, not zero
+    // (2^31 digits, before) and not ten (u32::MAX digits, whose negation
+    // wrapped to one).
+    let third = reference.scale(&reference.i(1), 1, 3);
+    let values = vec![stored.round(&third), stored.zero()];
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let zero_rows = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    let expected = shifted_logarithm(reference, &ten(50), &reference.i(1), &values);
+    for digits in [309, 1 << 31, u32::MAX] {
+        let solution = kernel.transport(
+            &KernelRequest::new(&source, &one, None, &rows, &zero_rows, digits),
+            &wide(100),
+            &RunContext::default(),
+        )?;
+        covered(
+            reference,
+            &format!("{digits} claimed digits"),
+            &solution.coefficients,
+            &solution.errors,
+            &expected,
+        );
+    }
+    Ok(())
+}
+
+/// A boundary at `at` with one coefficient per epsilon order, zero errors
+/// and `claim` digits, stored at `bits`.
+fn seed_at(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    at: &BTreeMap<Symbol, Atom>,
+    sheets: Option<RootGerm>,
+    values: &[ComplexFloat],
+    claim: u32,
+    bits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision { bits };
+    let point = CachedPoint::Exact(at.clone());
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: match sheets {
+            Some(sheets) => point.with_root_germ(sheets)?,
+            None => point,
+        },
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, values.len() as i32 - 1)?,
+        coefficients: values.iter().map(|value| vec![p.round(value)]).collect(),
+        accuracy: BoundaryAccuracy::supplied(
+            claim,
+            bits,
+            vec![vec![Float::with_val(bits, 0)]; values.len()],
+            "supplied test boundary",
+        )?,
+    })
+}
+
+/// A scalar two-order transport from `from` to `to` through
+/// `CanonicalKernel::transport` (complete zero errors) and through
+/// `transport_from` (a claim of the requested digits plus five), each within
+/// its reported errors of `expected`; the working bits and escalations of
+/// both.
+#[allow(clippy::too_many_arguments)]
+fn covered_both_ways(
+    reference: Precision,
+    label: &str,
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    from: &BTreeMap<Symbol, Atom>,
+    to: &BTreeMap<Symbol, Atom>,
+    sheets: Option<RootGerm>,
+    values: &[ComplexFloat],
+    expected: &[ComplexFloat],
+    settings: &FlowOptions,
+) -> Result<[(u32, usize); 2]> {
+    let stored = Precision::decimal(700)?;
+    let kernel = flow.system().kernel()?;
+    let rows = values
+        .iter()
+        .map(|v| vec![stored.round(v)])
+        .collect::<Vec<_>>();
+    let errors = vec![vec![Float::with_val(stored.bits, 0)]; values.len()];
+    let solution = kernel.transport(
+        &KernelRequest::new(from, to, sheets.as_ref(), &rows, &errors, 600)
+            .with_complete_errors(true),
+        settings,
+        &RunContext::default(),
+    )?;
+    covered(
+        reference,
+        &format!("{label}, kernel"),
+        &solution.coefficients,
+        &solution.errors,
+        expected,
+    );
+    let result = flow.transport_from(
+        &seed_at(
+            flow,
+            from,
+            sheets.clone(),
+            values,
+            settings.digits + 5,
+            stored.bits,
+        )?,
+        to,
+        sheets.as_ref(),
+        EpsilonRange::new(0, values.len() as i32 - 1)?,
+        settings,
+        &RunContext::default(),
+    )?;
+    covered(
+        reference,
+        &format!("{label}, transport_from"),
+        &result.boundary.coefficients,
+        result.boundary.accuracy.comparison_errors(),
+        expected,
+    );
+    let diagnostics = result.diagnostics.as_ref().unwrap();
+    Ok([
+        (
+            solution.diagnostics.working_bits,
+            solution.diagnostics.precision_escalations,
+        ),
+        (diagnostics.working_bits, diagnostics.precision_escalations),
+    ])
+}
+
+/// Both entry points of [`covered_both_ways`] ran in MPFR arithmetic: from
+/// the start when `from_start`, after a double-double run otherwise.
+fn ran_in_multiprecision(label: &str, outcome: [(u32, usize); 2], from_start: bool) {
+    for (bits, escalations) in outcome {
+        assert!(
+            bits > 106 && (escalations == 0) == from_start,
+            "{label}: {bits} bits after {escalations} escalations"
+        );
+    }
+}
+
+#[test]
+fn constants_outside_the_double_double_range_start_in_multiprecision() -> Result<()> {
+    // Verification of the fourth follow-up: double-double numbers hold a
+    // constant below 2^-969 with a subnormal low part and a constant below
+    // 2^-1075 as zero; the error model does not see that rounding, and the
+    // differential defect, recomputed from the same rounded constants,
+    // cannot see it either. With a large boundary coefficient the previous
+    // head returned Ok with errors far below the true ones (first case:
+    // reported 5.4e-29 against 6.9e-16, beyond the 16 requested digits;
+    // then 2.8e-19 against 4.5e-19, 4.0e-24 against 7.0e-24, and 5.4e-33
+    // against 6.9e-26). These kernels start in MPFR arithmetic, where every
+    // case is covered.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1")]);
+    for (letter, shift, constant, magnitude, digits, guard) in [
+        ("x + 1/1000", (1, 1000), 324, 308, 16, 4),
+        ("x + 1", (1, 1), 305, 305, 16, 4),
+        ("x + 1", (1, 1), 321, 300, 20, 5),
+        ("x + 1", (1, 1), 330, 305, 24, 3),
+    ] {
+        let label = format!("{letter}, constant 10^-{constant}, Y_0 = 10^{magnitude}");
+        let flow = plain_flow(
+            &[letter],
+            &[vec![vec![format!("1/10^{constant}").as_str()]]],
+            &[],
+        )?;
+        let shift = reference.scale(&reference.i(shift.0), 1, shift.1);
+        let lambda = reference.log(&reference.div(&reference.add(&shift, &reference.i(1)), &shift));
+        let values = [stored.round(&ten(magnitude)), stored.zero()];
+        let expected = [
+            values[0].clone(),
+            reference.mul(&reference.mul(&ten(-constant), &lambda), &values[0]),
+        ];
+        for (bits, escalations) in covered_both_ways(
+            reference,
+            &label,
+            &flow,
+            &source,
+            &destination,
+            None,
+            &values,
+            &expected,
+            &options(digits, guard),
+        )? {
+            assert!(bits > 106 && escalations == 0, "{label}: {bits} bits");
+        }
+    }
+    // A constant beyond the binary64 range has no binary64 error account in
+    // either arithmetic: refused, as before.
+    let flow = plain_flow(&["x + 1"], &[vec![vec!["10^310"]]], &[])?;
+    let rows = vec![vec![stored.i(1)], vec![stored.zero()]];
+    let errors = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    let refused = flow.system().kernel()?.transport(
+        &KernelRequest::new(&source, &destination, None, &rows, &errors, 600)
+            .with_complete_errors(true),
+        &options(16, 4),
+        &RunContext::default(),
+    );
+    assert!(matches!(refused, Err(Error::Numerical(_))), "{refused:?}");
+    Ok(())
+}
+
+#[test]
+fn double_double_runs_restart_in_multiprecision_below_its_range() -> Result<()> {
+    // Audit of the fifth follow-up: every other number that double-double
+    // arithmetic imports or forms where the error model relies on its
+    // relative precision. Each case below returned Ok on the head before the
+    // fifth follow-up with errors below the true ones (true against
+    // reported): a segment of length 10^-300, whose letter restriction has
+    // derivative coefficients below 2^-969 (5.7e-25 against 5.3e-30); a
+    // letter x + 10^299, whose logarithmic derivative lies below 2^-969
+    // (7.7e-25 against 5.3e-29); a constant of 10^-200 times the logarithmic
+    // derivative 10^-100 of x + 10^100 (5.7e-17 against 5.3e-22 on a
+    // coefficient of 3.3e7); and the root letter 10^290 x + r at x =
+    // 10^-300, whose rounded coordinate and direction carry no relative
+    // precision (5.0e-25 against 1.1e-29). Since the sixth follow-up the
+    // boundary values, constant and coefficient of these cases lie outside
+    // the double-double domain [2^-400, 2^400], so they run in MPFR
+    // arithmetic from the start; with the boundary value 1/3 the first two
+    // restart in MPFR at the first chart, where the restriction's derivative
+    // coefficients and the letter value leave the domain.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let third = |k: i64| reference.scale(&ten(k), 1, 3);
+    let zero = point(&[("x", "0")]);
+    let one = point(&[("x", "1")]);
+    let log1p = |k: i64| reference.log(&reference.add(&reference.i(1), &ten(-k)));
+    for settings in [options(16, 4), options(24, 3)] {
+        for magnitude in [300, 0] {
+            // A short segment.
+            let flow = plain_flow(&["x + 1"], &[vec![vec!["1"]]], &[])?;
+            let values = [third(magnitude), reference.zero()];
+            let expected = [values[0].clone(), reference.mul(&log1p(300), &values[0])];
+            let to = point(&[("x", "1/10^300")]);
+            let label = format!("segment of length 10^-300, Y_0 = 10^{magnitude}/3");
+            ran_in_multiprecision(
+                &label,
+                covered_both_ways(
+                    reference, &label, &flow, &zero, &to, None, &values, &expected, &settings,
+                )?,
+                magnitude > 0,
+            );
+            // A letter with a huge constant term.
+            let flow = plain_flow(&["x + 10^299"], &[vec![vec!["1"]]], &[])?;
+            let expected = [values[0].clone(), reference.mul(&log1p(299), &values[0])];
+            let label = format!("x + 10^299, Y_0 = 10^{magnitude}/3");
+            ran_in_multiprecision(
+                &label,
+                covered_both_ways(
+                    reference, &label, &flow, &zero, &one, None, &values, &expected, &settings,
+                )?,
+                magnitude > 0,
+            );
+        }
+        // A small constant times a small logarithmic derivative.
+        let flow = plain_flow(&["x + 10^100"], &[vec![vec!["1/10^200"]]], &[])?;
+        let values = [third(308), reference.zero()];
+        let expected = [
+            values[0].clone(),
+            reference.mul(&reference.mul(&ten(-200), &log1p(100)), &values[0]),
+        ];
+        ran_in_multiprecision(
+            "10^-200 dlog(x + 10^100)",
+            covered_both_ways(
+                reference,
+                "10^-200 dlog(x + 10^100)",
+                &flow,
+                &zero,
+                &one,
+                None,
+                &values,
+                &expected,
+                &settings,
+            )?,
+            true,
+        );
+        // A root letter at a coordinate below the double-double range.
+        let flow = root_letter_flow("10^290*x + r", "x + 1")?;
+        let sheets = germ(&[("r", RootSheet::Principal)]);
+        let half = reference.scale(&reference.i(1), 1, 2);
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(&ten(290), x),
+                &reference.pow(&reference.add(x, &reference.i(1)), &half),
+            )
+        };
+        let lambda = reference.log(&reference.div(
+            &letter(&reference.scale(&ten(-300), 3, 1)),
+            &letter(&ten(-300)),
+        ));
+        let values = [third(10), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        ran_in_multiprecision(
+            "10^290 x + r at x = 10^-300",
+            covered_both_ways(
+                reference,
+                "10^290 x + r at x = 10^-300",
+                &flow,
+                &point(&[("x", "1/10^300")]),
+                &point(&[("x", "3/10^300")]),
+                Some(sheets),
+                &values,
+                &expected,
+                &settings,
+            )?,
+            true,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn letter_values_that_cancel_to_zero_are_resolved_with_more_precision() -> Result<()> {
+    // Verification of the fourth follow-up (nit): a letter value that cancels
+    // to exactly zero in the working arithmetic was refused as a chart center
+    // on a singular point of a letter, although the exact segment decision
+    // excludes every letter zero from the segment. It now repeats the run
+    // with more precision: 1/10^200 + r - w with w^2 = x + 10^-150 in
+    // double-double arithmetic, and 1/10^300 + r - w with w^2 = x + 10^-250
+    // from 150 digits on.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    for (constant, shift, settings) in [
+        (200_i64, 150_i64, options(16, 4)),
+        (300, 250, options(150, 10)),
+    ] {
+        let flow = RustFlow::new_canonical(
+            CanonicalAlgebraicSystem::new(
+                symbol("eps"),
+                &[symbol("x")],
+                &[atom(&format!("1/10^{constant} + r - w"))],
+                &[vec![vec![Atom::one()]]],
+                vec![
+                    SquareRoot {
+                        symbol: symbol("r"),
+                        radicand: atom("x"),
+                    },
+                    SquareRoot {
+                        symbol: symbol("w"),
+                        radicand: atom(&format!("x + 1/10^{shift}")),
+                    },
+                ],
+            )?,
+            &[atom("U")],
+            &Atom::one(),
+            Prescription::PlusI0,
+            "1 <= x <= 2 on the principal sheets; explicit root germ",
+        )?;
+        let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+        let letter = |x: i64| {
+            let x = reference.i(x);
+            reference.sub(
+                &reference.add(&ten(-constant), &reference.pow(&x, &half)),
+                &reference.pow(&reference.add(&x, &ten(-shift)), &half),
+            )
+        };
+        let lambda = reference.log(&reference.div(&letter(2), &letter(1)));
+        let values = [reference.scale(&reference.i(1), 1, 3), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        let label = format!("1/10^{constant} + r - w, w^2 = x + 10^-{shift}");
+        for (_, escalations) in covered_both_ways(
+            reference,
+            &label,
+            &flow,
+            &point(&[("x", "1")]),
+            &point(&[("x", "2")]),
+            Some(sheets),
+            &values,
+            &expected,
+            &settings,
+        )? {
+            assert!(escalations >= 1, "{label}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn supplied_floors_beyond_307_digits_are_rounded_upward() -> Result<()> {
+    // Verification of the fourth follow-up: beyond 307 digits the absolute
+    // floor 10^-digits max(1, |c|) was formed by round-to-nearest decimal
+    // steps, up to 6.5e-16 relative below the exact floor; where the floor
+    // dominates, the reported error fell below the true one (claim 330:
+    // true 3.333e-91 above the reported 3.333e-91; claim 400: true
+    // 3.333e-111 above the reported value). The floor is now the exact
+    // product rounded upward. x + 10^50 on [0, 1], Y = (10^290 / 3, -2/7),
+    // the truth moved by the full claimed floor.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let flow = plain_flow(&["x + 10^50"], &[vec![vec!["1"]]], &[])?;
+    let kernel = flow.system().kernel()?;
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1")]);
+    let values = [
+        stored.round(&reference.scale(&ten(290), 1, 3)),
+        stored.round(&reference.scale(&reference.i(-2), 1, 7)),
+    ];
+    let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+    let zero_errors = vec![vec![Float::with_val(stored.bits, 0)]; 2];
+    for claim in [330_u32, 400, 500] {
+        let shift = |value: &ComplexFloat| {
+            let norm = reference.norm(value);
+            let scale = if norm > reference.real(1) {
+                norm
+            } else {
+                reference.real(1)
+            };
+            reference.add(
+                value,
+                &ComplexFloat::new(scale * ten(-i64::from(claim)).re, reference.real(0)),
+            )
+        };
+        let truth = values.iter().map(shift).collect::<Vec<_>>();
+        let expected = shifted_logarithm(reference, &ten(50), &reference.i(1), &truth);
+        for (digits, arithmetic) in [(100, 350), (270, 400)] {
+            let settings = FlowOptions {
+                arithmetic_guard_digits: arithmetic,
+                series_order: 160,
+                ..options(digits, 10)
+            };
+            let label = format!("claim {claim}, {digits}/10+{arithmetic}");
+            let solution = kernel.transport(
+                &KernelRequest::new(&source, &destination, None, &rows, &zero_errors, claim),
+                &settings,
+                &RunContext::default(),
+            )?;
+            covered(
+                reference,
+                &format!("{label}, kernel"),
+                &solution.coefficients,
+                &solution.errors,
+                &expected,
+            );
+            let result = flow.transport_from(
+                &scalar_seed(
+                    &flow,
+                    &values,
+                    &[
+                        Float::with_val(stored.bits, 0),
+                        Float::with_val(stored.bits, 0),
+                    ],
+                    claim,
+                    stored.bits,
+                )?,
+                &destination,
+                None,
+                EpsilonRange::new(0, 1)?,
+                &settings,
+                &RunContext::default(),
+            )?;
+            covered(
+                reference,
+                &format!("{label}, transport_from"),
+                &result.boundary.coefficients,
+                result.boundary.accuracy.comparison_errors(),
+                &expected,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Cases of the precision and magnitude sweep; all of them with
+/// `RUSTFLOW_PRECISION_SWEEP=full`.
+fn full_sweep() -> bool {
+    std::env::var("RUSTFLOW_PRECISION_SWEEP").is_ok_and(|value| value == "full")
+}
+
+/// Whether a number is zero or lies in the double-double domain
+/// `[2^-400, 2^400]`, measured as the kernel measures a boundary coefficient:
+/// by its larger component in binary64.
+fn inside_domain(value: &ComplexFloat) -> bool {
+    let size = value.re.to_f64().abs().max(value.im.to_f64().abs());
+    (value.re.is_zero() && value.im.is_zero())
+        || (2.0_f64.powi(-400)..=2.0_f64.powi(400)).contains(&size)
+}
+
+#[test]
+fn reported_errors_cover_true_errors_across_precisions_and_magnitudes() -> Result<()> {
+    // dY = eps c dlog(x + 7/3) Y from x = 0 to 1/8, four orders, from double-
+    // double to 2,300 bits (digits plus guard digits up to the kernel's 280,
+    // arithmetic guard digits up to 400) and coefficients from 10^-300 to
+    // 10^300, with three kinds of evidence: complete errors of 10^-330
+    // relative (below the binary64 range of a quotient by the weight), a
+    // supplied claim of the requested digits plus five with zero errors, and
+    // a supplied claim of 600 digits with zero errors (a floor below the
+    // binary64 range). The constant c is one, and in the fifth follow-up also
+    // 10^-330 and 10^-305 (below the double-double range: MPFR from the
+    // start), 10^-150, 10^100 and 10^300 (whose higher orders mostly leave
+    // the binary64 range: refused); in the sixth follow-up also 2^-395 and
+    // 2^-401, just inside and just outside the double-double domain
+    // [2^-400, 2^400], and coefficients of 10^-121, 10^-120, 10^120 and
+    // 10^121 at its edges. The true boundary is the stored one moved by its
+    // full error or floor; every completed transport must lie within its
+    // reported errors of the exact transport of that boundary. A request
+    // that fits double-double arithmetic runs in MPFR from the start when a
+    // constant or an error lies outside the domain, or a boundary
+    // coefficient that is not below the domain with an error in it, and
+    // otherwise in double-double arithmetic or, after a double-double run,
+    // in MPFR.
+    let reference = Precision::decimal(1300)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let c = reference.scale(&reference.i(7), 1, 3);
+    let x1 = reference.scale(&reference.i(1), 1, 8);
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1/8")]);
+    let settings: [(u32, u32, u32); 12] = [
+        (16, 4, 0),
+        (16, 8, 0),
+        (24, 3, 0),
+        (30, 10, 0),
+        (60, 20, 0),
+        (100, 20, 0),
+        (150, 50, 0),
+        (200, 80, 0),
+        (200, 80, 20),
+        (270, 10, 0),
+        (100, 10, 350),
+        (270, 10, 400),
+    ];
+    let magnitudes = [-300_i64, -150, -121, -120, -30, 0, 30, 120, 121, 150, 300];
+    let bases = [(1, 3), (-2, 7), (5, 11), (1, 13)];
+    // (constant, its value, inside the double-double domain)
+    let constants: [(&str, ComplexFloat, bool); 8] = [
+        ("1", reference.i(1), true),
+        ("1/10^330", ten(-330), false),
+        ("1/10^305", ten(-305), false),
+        ("1/10^150", ten(-150), false),
+        ("10^100", ten(100), true),
+        ("10^300", ten(300), false),
+        ("1/2^395", reference.powi(&reference.i(2), -395), true),
+        ("1/2^401", reference.powi(&reference.i(2), -401), false),
+    ];
+    let mut summary = Vec::new();
+    for (k, (constant, factor, constant_inside)) in constants.iter().enumerate() {
+        let flow = plain_flow(&["x + 7/3"], &[vec![vec![*constant]]], &[])?;
+        let kernel = flow.system().kernel()?;
+        let (mut completed, mut refused, mut worst) = (0, Vec::new(), 0.0_f64);
+        for (i, &(digits, guard, arithmetic)) in settings.iter().enumerate() {
+            let options = FlowOptions {
+                arithmetic_guard_digits: arithmetic,
+                series_order: if digits + guard > 100 { 400 } else { 160 },
+                ..options(digits, guard)
+            };
+            for (j, &magnitude) in magnitudes.iter().enumerate() {
+                // By default one constant besides one per setting and
+                // magnitude, and one shape and kind of evidence.
+                if !full_sweep() && k > 0 && k != 1 + (i + 3 * j) % (constants.len() - 1) {
+                    continue;
+                }
+                for shape in 0..3 {
+                    for evidence in 0..4 {
+                        if !full_sweep() && (shape != (i + j) % 3 || evidence != (i + 2 * j) % 4) {
+                            continue;
+                        }
+                        // Shape 0 scales every order, 1 the leading order only,
+                        // 2 every order but the leading one.
+                        let values = bases
+                            .iter()
+                            .enumerate()
+                            .map(|(order, &(n, d))| {
+                                let base = reference.scale(&reference.i(n), 1, d);
+                                let scaled = match shape {
+                                    0 => true,
+                                    1 => order == 0,
+                                    _ => order > 0,
+                                };
+                                let value = if scaled {
+                                    reference.mul(&base, &ten(magnitude))
+                                } else {
+                                    base
+                                };
+                                stored.round(&value)
+                            })
+                            .collect::<Vec<_>>();
+                        let scale = |value: &ComplexFloat| {
+                            let norm = reference.norm(value);
+                            if norm > reference.real(1) {
+                                norm
+                            } else {
+                                reference.real(1)
+                            }
+                        };
+                        // Complete errors of 10^-330, claims of the request's
+                        // digits plus five and of 600 digits, and complete
+                        // errors of the request's digits plus five.
+                        let complete = evidence == 0 || evidence == 3;
+                        let (claim, relative) = match evidence {
+                            0 => (330, 330),
+                            1 => (digits + 5, digits + 5),
+                            2 => (600, 600),
+                            _ => (600, digits + 5),
+                        };
+                        // The full error or floor, with one sign everywhere.
+                        let shifts = values
+                            .iter()
+                            .map(|value| scale(value) * ten(-i64::from(relative)).re)
+                            .collect::<Vec<_>>();
+                        let truth = values
+                            .iter()
+                            .zip(&shifts)
+                            .map(|(value, shift)| {
+                                reference.add(
+                                    value,
+                                    &ComplexFloat::new(shift.clone(), reference.real(0)),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let expected = scaled_logarithm(reference, factor, &c, &x1, &truth);
+                        let label = format!(
+                            "c = {constant}, {digits}/{guard}+{arithmetic}, 10^{magnitude}, shape {shape}, evidence {evidence}"
+                        );
+                        let outcome = if complete {
+                            let rows = values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+                            let errors = shifts
+                                .iter()
+                                .map(|shift| vec![Float::with_val(stored.bits, shift.as_raw())])
+                                .collect::<Vec<_>>();
+                            kernel
+                                .transport(
+                                    &KernelRequest::new(
+                                        &source,
+                                        &destination,
+                                        None,
+                                        &rows,
+                                        &errors,
+                                        claim,
+                                    )
+                                    .with_complete_errors(true),
+                                    &options,
+                                    &RunContext::default(),
+                                )
+                                .map(|solution| {
+                                    let bits = solution.diagnostics.working_bits;
+                                    let escalations = solution.diagnostics.precision_escalations;
+                                    (solution.coefficients, solution.errors, bits, escalations)
+                                })
+                        } else {
+                            let zero_errors = vec![Float::with_val(stored.bits, 0); 4];
+                            flow.transport_from(
+                                &scalar_seed(&flow, &values, &zero_errors, claim, stored.bits)?,
+                                &destination,
+                                None,
+                                EpsilonRange::new(0, 3)?,
+                                &options,
+                                &RunContext::default(),
+                            )
+                            .map(|result| {
+                                let errors = result.boundary.accuracy.comparison_errors().to_vec();
+                                let diagnostics = result.diagnostics.unwrap();
+                                (
+                                    result.boundary.coefficients,
+                                    errors,
+                                    diagnostics.working_bits,
+                                    diagnostics.precision_escalations,
+                                )
+                            })
+                        };
+                        match outcome {
+                            Ok((coefficients, errors, bits, escalations)) => {
+                                completed += 1;
+                                worst = worst.max(covered(
+                                    reference,
+                                    &label,
+                                    &coefficients,
+                                    &errors,
+                                    &expected,
+                                ));
+                                // The arithmetic of a request that fits
+                                // double-double arithmetic: a coefficient
+                                // below the domain is admitted when its own
+                                // error, or the floor of its claim, lies in
+                                // the domain.
+                                let in_domain = |size: f64| {
+                                    (2.0_f64.powi(-400)..=2.0_f64.powi(400)).contains(&size)
+                                };
+                                let inside = *constant_inside
+                                    && values.iter().zip(&shifts).all(|(value, shift)| {
+                                        inside_domain(value)
+                                            || reference.norm(value).to_f64() < 1.0
+                                                && in_domain(shift.to_f64())
+                                    })
+                                    && (!complete
+                                        || shifts.iter().all(|shift| in_domain(shift.to_f64())));
+                                if digits + guard + arithmetic <= 27 {
+                                    assert!(
+                                        if inside {
+                                            bits == 106 || escalations > 0
+                                        } else {
+                                            bits > 106 && escalations == 0
+                                        },
+                                        "{label}: {bits} bits after {escalations} escalations"
+                                    );
+                                }
+                            }
+                            Err(
+                                error @ (Error::Accuracy(_)
+                                | Error::Numerical(_)
+                                | Error::InsufficientPrecision { .. }),
+                            ) => refused.push(format!("{label}: {error}")),
+                            Err(error) => panic!("{label}: {error:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "c = {constant}: {completed} completed, {} refused, largest true/reported error {worst:.3e}",
+            refused.len()
+        );
+        for line in &refused {
+            eprintln!("  refused: {line}");
+        }
+        summary.push((constant, completed, refused.len()));
+    }
+    // With c = 1 as before, and with the small constants, at least eight
+    // completions per refusal.
+    for &(constant, completed, refused) in summary[..4].iter().chain(&summary[6..]) {
+        assert!(
+            completed >= 8 * refused,
+            "c = {constant}: {completed} {refused}"
+        );
+    }
+    Ok(())
+}
+
+/// `Y(x1)` of `dY = eps factor dlog(x + c) Y` from `Y(0)`: with
+/// `lambda = factor log((x1 + c) / c)`,
+/// `Y_k(x1) = sum_j lambda^j / j! Y_{k-j}(0)`.
+fn scaled_logarithm(
+    p: Precision,
+    factor: &ComplexFloat,
+    c: &ComplexFloat,
+    x1: &ComplexFloat,
+    start: &[ComplexFloat],
+) -> Vec<ComplexFloat> {
+    let lambda = p.mul(factor, &p.log(&p.div(&p.add(x1, c), c)));
+    (0..start.len())
+        .map(|k| {
+            let mut term = p.i(1);
+            let mut sum = p.zero();
+            for j in 0..=k {
+                if j > 0 {
+                    term = p.div(&p.mul(&term, &lambda), &p.i(j as i64));
+                }
+                sum = p.add(&sum, &p.mul(&term, &start[k - j]));
+            }
+            sum
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Sixth review follow-up (PR #34): one double-double domain
+// ---------------------------------------------------------------------------
+
+/// `Y(x1)` of `dY = eps M dlog(L) Y` for a constant matrix `M` from `Y(x0)`:
+/// with `lambda = log(L(x1) / L(x0))`,
+/// `Y_k(x1) = sum_j lambda^j / j! M^j Y_{k-j}(x0)`.
+fn matrix_logarithm(
+    p: Precision,
+    m: &[Vec<ComplexFloat>],
+    lambda: &ComplexFloat,
+    start: &[Vec<ComplexFloat>],
+) -> Vec<Vec<ComplexFloat>> {
+    let n = m.len();
+    let apply = |v: &[ComplexFloat]| -> Vec<ComplexFloat> {
+        (0..n)
+            .map(|i| (0..n).fold(p.zero(), |sum, j| p.add(&sum, &p.mul(&m[i][j], &v[j]))))
+            .collect()
+    };
+    (0..start.len())
+        .map(|k| {
+            let mut total = vec![p.zero(); n];
+            for j in 0..=k {
+                let mut v = start[k - j].clone();
+                let mut factor = p.i(1);
+                for t in 0..j {
+                    v = apply(&v);
+                    factor = p.div(&p.mul(&factor, lambda), &p.i(t as i64 + 1));
+                }
+                for (total, v) in total.iter_mut().zip(&v) {
+                    *total = p.add(total, &p.mul(&factor, v));
+                }
+            }
+            total
+        })
+        .collect()
+}
+
+/// Every coefficient of a result lies within its reported error of
+/// `expected`.
+fn covered_matrix(
+    p: Precision,
+    label: &str,
+    values: &[Vec<ComplexFloat>],
+    errors: &[Vec<Float>],
+    expected: &[Vec<ComplexFloat>],
+) {
+    for (order, ((row, error_row), expected_row)) in
+        values.iter().zip(errors).zip(expected).enumerate()
+    {
+        for (i, ((value, error), expected)) in
+            row.iter().zip(error_row).zip(expected_row).enumerate()
+        {
+            let difference = p.norm(&p.sub(value, expected));
+            assert!(
+                difference <= *error,
+                "{label}, order {order}, component {i}: true error {:.4e} exceeds the reported {:.4e}",
+                difference.as_raw(),
+                error.as_raw()
+            );
+        }
+    }
+}
+
+#[test]
+fn powers_lifted_by_large_letter_coefficients_run_in_multiprecision() -> Result<()> {
+    // Verification of the fifth follow-up, first blocker: in double-double
+    // arithmetic the powers of an accurate coordinate were formed below
+    // 2^-969 (subnormal low part) or 2^-1075 (zero) and then multiplied by a
+    // large letter coefficient, so that a term which had lost its precision,
+    // or vanished, entered the letter value. L = 10^290 x^2 + r with r^2 = x
+    // on [1, 2] 10^-190 returned Ok with a reported error of 1.4e-24 against
+    // a true one of 0.347; on [1, 2] 10^-195 and 10^-200, and 10^300 x^3 + r
+    // on [1, 2] 10^-125, the true errors were 1.9e-3, 6.1e-11 and 4.9e-13
+    // against 1.3e-24. These letter coefficients lie outside the double-
+    // double domain, so the kernels run in MPFR arithmetic from the start.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    for (coefficient, power, start, magnitude) in [
+        (290_i64, 2_i64, 190_i64, 0_i64),
+        (290, 2, 195, 0),
+        (290, 2, 200, 0),
+        (300, 3, 125, 0),
+        (300, 3, 125, 200),
+    ] {
+        let flow = root_letter_flow(&format!("10^{coefficient}*x^{power} + r"), "x")?;
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(&ten(coefficient), &reference.powi(x, power)),
+                &reference.pow(x, &half),
+            )
+        };
+        let (a, b) = (ten(-start), reference.mul(&reference.i(2), &ten(-start)));
+        let lambda = reference.log(&reference.div(&letter(&b), &letter(&a)));
+        let values = [reference.scale(&ten(magnitude), 1, 3), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        for settings in [options(16, 4), options(24, 3)] {
+            let label = format!(
+                "10^{coefficient} x^{power} + r on [1, 2] 10^-{start}, Y_0 = 10^{magnitude}/3, {}/{}",
+                settings.digits, settings.guard_digits
+            );
+            let outcome = covered_both_ways(
+                reference,
+                &label,
+                &flow,
+                &point(&[("x", &format!("1/10^{start}"))]),
+                &point(&[("x", &format!("2/10^{start}"))]),
+                Some(sheets.clone()),
+                &values,
+                &expected,
+                &settings,
+            )?;
+            ran_in_multiprecision(&label, outcome, true);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn divisions_by_letter_values_beyond_the_domain_run_in_multiprecision() -> Result<()> {
+    // Verification of the fifth follow-up, second blocker: double-double
+    // division multiplies the dividend by the reciprocal of the divisor, and
+    // for a letter value above 2^969 that reciprocal has a subnormal low
+    // part. L = 10^300 x + r with r^2 = x on [1, 1 + 10^-280] at 24 + 3
+    // digits, Y = (10^300 / 3, 0), returned Ok with a reported error of
+    // 5.3e-10 against a true one of 5.7e-5, beyond the requested digits; the
+    // root-free 10^300 x + 1 on [1, 1 + 10^-291] at 16 + 4 digits gave
+    // 5.7e-16 against 5.3e-21, and likewise on [1, 1 + 10^-285] and
+    // [1, 1 + 10^-290]. Such letter values, and the root letter's
+    // coefficient and the boundary value 10^300 / 3, lie outside the
+    // double-double domain: MPFR arithmetic from the start, or after the
+    // first chart for the root-free letter with the boundary value 1/3.
+    let reference = Precision::decimal(1400)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    for (root, gap, magnitude, digits, guard) in [
+        (true, 280_i64, 300_i64, 24, 3),
+        (true, 280, 300, 16, 4),
+        (false, 291, 300, 16, 4),
+        (false, 285, 300, 16, 4),
+        (false, 290, 300, 16, 4),
+        (false, 291, 300, 24, 3),
+        (false, 291, 0, 16, 4),
+        (false, 285, 0, 24, 3),
+    ] {
+        let (flow, sheets) = if root {
+            (root_letter_flow("10^300*x + r", "x")?, Some(sheets.clone()))
+        } else {
+            (
+                plain_flow(&["10^300*x + 1"], &[vec![vec!["1"]]], &[])?,
+                None,
+            )
+        };
+        let letter = |x: &ComplexFloat| {
+            let tail = if root {
+                reference.pow(x, &half)
+            } else {
+                reference.i(1)
+            };
+            reference.add(&reference.mul(&ten(300), x), &tail)
+        };
+        let b = reference.add(&reference.i(1), &ten(-gap));
+        let lambda = reference.log(&reference.div(&letter(&b), &letter(&reference.i(1))));
+        let values = [reference.scale(&ten(magnitude), 1, 3), reference.zero()];
+        let expected = [values[0].clone(), reference.mul(&lambda, &values[0])];
+        let label = format!(
+            "10^300 x + {} on [1, 1 + 10^-{gap}], Y_0 = 10^{magnitude}/3, {digits}/{guard}",
+            if root { "r" } else { "1" }
+        );
+        let outcome = covered_both_ways(
+            reference,
+            &label,
+            &flow,
+            &point(&[("x", "1")]),
+            &point(&[("x", &format!("1 + 1/10^{gap}"))]),
+            sheets,
+            &values,
+            &expected,
+            &options(digits, guard),
+        )?;
+        ran_in_multiprecision(&label, outcome, root || magnitude > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn boundary_coefficients_beyond_the_domain_run_in_multiprecision() -> Result<()> {
+    // Verification of the fifth follow-up, third blocker: a boundary
+    // coefficient below 2^-1075 was imported into double-double arithmetic
+    // as zero, its series and local estimate were zero, and with complete
+    // zero errors nothing carried the lost value. dY = eps 10^300 dlog(x +
+    // 1/1000) Y with Y = (10^-330, 0, 0) from 0 to 1 at 16 + 4 digits
+    // returned Y(1) = 0 with errors 0 (true values 1e-330, 6.9e-30 and
+    // 2.4e271); the 2-D M = [[1, 10^305], [0, 1]] with Y = ((1/3, 10^-325),
+    // (0, 0)) reported 2.7e-23 against a true error of 6.9e-20. Boundary
+    // values outside the double-double domain select MPFR arithmetic from
+    // the start. There, the coefficient of 10^-330 carries the binary64 floor
+    // of the error accounts, 2.2e-308, which the constant 10^300 (or 10^305)
+    // amplifies beyond the requested digits: both reproducers are refused
+    // with Error::Accuracy instead of the wrong Ok. With the constant 10^100
+    // the same boundary value is transported in MPFR and covered, and a
+    // value just inside the domain stays in double-double arithmetic.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let source = point(&[("x", "0")]);
+    let destination = point(&[("x", "1")]);
+    let lambda = reference.log(&reference.i(1001));
+    let run = |flow: &RustFlow<CanonicalAlgebraicSystem>, values: &[Vec<ComplexFloat>]| {
+        let rows = values
+            .iter()
+            .map(|row| row.iter().map(|v| stored.round(v)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let errors = vec![vec![Float::with_val(stored.bits, 0); rows[0].len()]; rows.len()];
+        flow.system().kernel()?.transport(
+            &KernelRequest::new(&source, &destination, None, &rows, &errors, 600)
+                .with_complete_errors(true),
+            &options(16, 4),
+            &RunContext::default(),
+        )
+    };
+    // (constant, its exponent, Y_0 exponent, the expected arithmetic, or
+    // None for a refusal)
+    for (constant, exponent, value, double_double) in [
+        ("10^300", 300_i64, -330_i64, None),
+        ("10^100", 100, -330, Some(false)),
+        ("10^100", 100, -121, Some(false)),
+        ("10^100", 100, -120, Some(true)),
+    ] {
+        let flow = plain_flow(&["x + 1/1000"], &[vec![vec![constant]]], &[])?;
+        let values = vec![
+            vec![ten(value)],
+            vec![reference.zero()],
+            vec![reference.zero()],
+        ];
+        let expected = matrix_logarithm(reference, &[vec![ten(exponent)]], &lambda, &values);
+        let label = format!("{constant} dlog(x + 1/1000), Y_0 = 10^{value}");
+        match (run(&flow, &values), double_double) {
+            (Ok(solution), Some(double_double)) => {
+                covered_matrix(
+                    reference,
+                    &label,
+                    &solution.coefficients,
+                    &solution.errors,
+                    &expected,
+                );
+                let diagnostics = &solution.diagnostics;
+                assert!(
+                    (diagnostics.working_bits == 106) == double_double
+                        && diagnostics.precision_escalations == 0,
+                    "{label}: {diagnostics:?}"
+                );
+            }
+            (Err(Error::Accuracy(_)), None) => {}
+            (outcome, _) => panic!("{label}: {outcome:?}"),
+        }
+    }
+    let flow = plain_flow(
+        &["x + 1/1000"],
+        &[vec![vec!["1", "10^305"], vec!["0", "1"]]],
+        &[],
+    )?;
+    let values = vec![
+        vec![reference.scale(&reference.i(1), 1, 3), ten(-325)],
+        vec![reference.zero(), reference.zero()],
+    ];
+    let outcome = run(&flow, &values);
+    assert!(matches!(outcome, Err(Error::Accuracy(_))), "{outcome:?}");
+    Ok(())
+}
+
+/// `sum_j lambda^j / j! start_{k-j}` for every epsilon order `k`: the transport
+/// of a scalar `dY = eps c dlog(L) Y` with `lambda = c log(L(x1) / L(x0))`.
+fn scalar_logarithm(
+    p: Precision,
+    lambda: &ComplexFloat,
+    start: &[ComplexFloat],
+) -> Vec<ComplexFloat> {
+    matrix_logarithm(
+        p,
+        &[vec![p.i(1)]],
+        lambda,
+        &start.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .map(|mut row| row.remove(0))
+    .collect()
+}
+
+/// Where a transport of the domain test runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Run {
+    /// In double-double arithmetic throughout.
+    DoubleDouble,
+    /// In MPFR arithmetic, chosen before any double-double run.
+    FromTheStart,
+    /// In MPFR arithmetic after a double-double run met a number outside the
+    /// domain at a chart.
+    Restarted,
+}
+
+#[test]
+fn double_double_domain_edges_choose_the_arithmetic_within_reported_errors() -> Result<()> {
+    // Sixth follow-up: double-double arithmetic keeps every number it
+    // imports or forms in the domain [2^-400, 2^400] (or exactly zero). For
+    // every kind of number, a case just inside the domain, which runs in
+    // double-double arithmetic, and cases just outside, which run in MPFR
+    // arithmetic from the start (numbers of the system and of the request)
+    // or after the first chart that forms them; at 16 + 4 and 24 + 3 digits,
+    // through `CanonicalKernel::transport` with complete zero errors and
+    // through `transport_from` with a claim of the requested digits plus
+    // five. A coefficient of the solution below the domain selects MPFR
+    // arithmetic with zero errors, while the claim's floor, which lies in
+    // the domain and above it, keeps it in double-double arithmetic. Every
+    // result lies within its reported errors of the exact transport.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let two = |k: i64| reference.powi(&reference.i(2), k);
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sqrt = |x: &ComplexFloat| reference.pow(x, &half);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let log_ratio = |a: &ComplexFloat, b: &ComplexFloat| reference.log(&reference.div(b, a));
+    let third = rational(1, 3);
+    let minus_two_sevenths = rational(-2, 7);
+    // log((1/8 + 7/3) / (7/3)) of the letter x + 7/3 from 0 to 1/8.
+    let shifted = reference.log(&rational(59, 56));
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    // Every case with the arithmetic of both entry points.
+    let mut cases = Vec::new();
+    let both = |run: Run| [run, run];
+    let plain = |letter: &str, constant: &str| plain_flow(&[letter], &[vec![vec![constant]]], &[]);
+    // Constants: c dlog(x + 7/3) on [0, 1/8], whose logarithmic derivative
+    // has size 3/56 (2^-4.2); 2^-400 is inside, but its product with that
+    // size is not.
+    for (constant, value, run) in [
+        ("1/2^395", two(-395), Run::DoubleDouble),
+        ("1/2^400", two(-400), Run::Restarted),
+        ("1/2^401", two(-401), Run::FromTheStart),
+        ("2^398", two(398), Run::DoubleDouble),
+        ("2^401", two(401), Run::FromTheStart),
+    ] {
+        cases.push((
+            format!("constant {constant}"),
+            plain("x + 7/3", constant)?,
+            ("0".to_string(), "1/8".to_string()),
+            None,
+            vec![third.clone(), minus_two_sevenths.clone()],
+            reference.mul(&value, &shifted),
+            both(run),
+        ));
+    }
+    // Boundary values.
+    for (label, values, run) in [
+        (
+            "2^-400",
+            vec![two(-400), minus_two_sevenths.clone()],
+            both(Run::DoubleDouble),
+        ),
+        (
+            "2^-401",
+            vec![two(-401), minus_two_sevenths.clone()],
+            [Run::FromTheStart, Run::DoubleDouble],
+        ),
+        (
+            "2^400",
+            vec![two(400), minus_two_sevenths.clone()],
+            both(Run::DoubleDouble),
+        ),
+        (
+            "2^401",
+            vec![two(401), minus_two_sevenths.clone()],
+            both(Run::FromTheStart),
+        ),
+        (
+            "0",
+            vec![reference.zero(), minus_two_sevenths.clone()],
+            both(Run::DoubleDouble),
+        ),
+        (
+            "second order 2^-401",
+            vec![third.clone(), two(-401)],
+            [Run::FromTheStart, Run::DoubleDouble],
+        ),
+        (
+            "second order 2^-1080",
+            vec![third.clone(), two(-1080)],
+            [Run::FromTheStart, Run::DoubleDouble],
+        ),
+        (
+            "second order -2^401",
+            vec![third.clone(), reference.neg(&two(401))],
+            both(Run::FromTheStart),
+        ),
+    ] {
+        cases.push((
+            format!("boundary value {label}"),
+            plain("x + 7/3", "1")?,
+            ("0".to_string(), "1/8".to_string()),
+            None,
+            values,
+            shifted.clone(),
+            run,
+        ));
+    }
+    // Coefficients at the end of a chart: 2^-390 and 2^399 dlog-transported
+    // stay inside, 2^-399 times the chart's 0.052 falls below the domain and
+    // 2^399 times 64 times it rises above.
+    for (constant, factor, magnitude, run) in [
+        ("1", 1, -390, both(Run::DoubleDouble)),
+        ("1", 1, -399, [Run::Restarted, Run::DoubleDouble]),
+        ("8", 8, 399, both(Run::DoubleDouble)),
+        ("64", 64, 399, both(Run::Restarted)),
+    ] {
+        cases.push((
+            format!("chart end, constant {constant}, Y_0 = 2^{magnitude}"),
+            plain("x + 7/3", constant)?,
+            ("0".to_string(), "1/8".to_string()),
+            None,
+            vec![two(magnitude), reference.zero()],
+            reference.mul(&reference.i(factor), &shifted),
+            run,
+        ));
+    }
+    // Coordinates of a letter with a root: x + r with r^2 = x on
+    // [1, 2] 2^-k, whose chart direction is a quarter of the segment's
+    // (the branch point at zero limits the step).
+    for (k, run) in [
+        (390, Run::DoubleDouble),
+        (399, Run::Restarted),
+        (401, Run::FromTheStart),
+    ] {
+        let (a, b) = (two(-k), reference.mul(&reference.i(2), &two(-k)));
+        let letter = |x: &ComplexFloat| reference.add(x, &sqrt(x));
+        cases.push((
+            format!("coordinates of x + r, r^2 = x, on [1, 2] 2^-{k}"),
+            root_letter_flow("x + r", "x")?,
+            (format!("1/2^{k}"), format!("2/2^{k}")),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&a), &letter(&b)),
+            both(run),
+        ));
+    }
+    // Powers of a coordinate: x^2 + r with r^2 = x + 1 on [1, 2] 2^-k.
+    for (k, run) in [(199, Run::DoubleDouble), (201, Run::Restarted)] {
+        let (a, b) = (two(-k), reference.mul(&reference.i(2), &two(-k)));
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(x, x),
+                &sqrt(&reference.add(x, &reference.i(1))),
+            )
+        };
+        cases.push((
+            format!("powers in x^2 + r, r^2 = x + 1, on [1, 2] 2^-{k}"),
+            root_letter_flow("x^2 + r", "x + 1")?,
+            (format!("1/2^{k}"), format!("2/2^{k}")),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&a), &letter(&b)),
+            both(run),
+        ));
+    }
+    // Letter coefficients: a x + r with r^2 = x + 1 on [1, 2]; with
+    // a = 2^400 the letter value leaves the domain after the first chart.
+    for (k, run) in [
+        (398, Run::DoubleDouble),
+        (400, Run::Restarted),
+        (401, Run::FromTheStart),
+    ] {
+        let letter = |x: &ComplexFloat| {
+            reference.add(
+                &reference.mul(&two(k), x),
+                &sqrt(&reference.add(x, &reference.i(1))),
+            )
+        };
+        cases.push((
+            format!("coefficient 2^{k} in 2^{k} x + r, r^2 = x + 1"),
+            root_letter_flow(&format!("2^{k}*x + r"), "x + 1")?,
+            ("1".to_string(), "2".to_string()),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
+            both(run),
+        ));
+    }
+    // Letter values and their reciprocals: x + K on [1, 2], and x on
+    // [1, 2] 2^-k.
+    for (k, run) in [(398, Run::DoubleDouble), (401, Run::Restarted)] {
+        let letter = |x: &ComplexFloat| reference.add(x, &two(k));
+        cases.push((
+            format!("letter value x + 2^{k}"),
+            plain(&format!("x + 2^{k}"), "1")?,
+            ("1".to_string(), "2".to_string()),
+            None,
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
+            both(run),
+        ));
+    }
+    for (k, run) in [(390, Run::DoubleDouble), (401, Run::Restarted)] {
+        cases.push((
+            format!("letter value x on [1, 2] 2^-{k}"),
+            plain("x", "1")?,
+            (format!("1/2^{k}"), format!("2/2^{k}")),
+            None,
+            vec![third.clone(), minus_two_sevenths.clone()],
+            reference.log(&reference.i(2)),
+            both(run),
+        ));
+    }
+    // Radicands: the letter r with r^2 = x + K on [1, 2].
+    for (k, run) in [(398, Run::DoubleDouble), (401, Run::Restarted)] {
+        let letter = |x: &ComplexFloat| sqrt(&reference.add(x, &two(k)));
+        cases.push((
+            format!("radicand x + 2^{k} of the letter r"),
+            root_letter_flow("r", &format!("x + 2^{k}"))?,
+            ("1".to_string(), "2".to_string()),
+            Some(sheets.clone()),
+            vec![third.clone(), minus_two_sevenths.clone()],
+            log_ratio(&letter(&reference.i(1)), &letter(&reference.i(2))),
+            both(run),
+        ));
+    }
+    let mut counts = BTreeMap::new();
+    for (label, flow, (from, to), sheets, values, lambda, runs) in &cases {
+        let expected = scalar_logarithm(reference, lambda, values);
+        for settings in [options(16, 4), options(24, 3)] {
+            let label = format!("{label}, {}/{}", settings.digits, settings.guard_digits);
+            let outcomes = covered_both_ways(
+                reference,
+                &label,
+                flow,
+                &point(&[("x", from.as_str())]),
+                &point(&[("x", to.as_str())]),
+                sheets.clone(),
+                values,
+                &expected,
+                &settings,
+            )?;
+            for ((bits, escalations), run) in outcomes.into_iter().zip(runs) {
+                let observed = match (bits, escalations) {
+                    (106, 0) => Run::DoubleDouble,
+                    (_, 0) => Run::FromTheStart,
+                    _ => Run::Restarted,
+                };
+                assert!(
+                    observed == *run && (bits > 106) == (*run != Run::DoubleDouble),
+                    "{label}: {bits} bits after {escalations} escalations, expected {run:?}"
+                );
+                *counts.entry(format!("{run:?}")).or_insert(0) += 1;
+            }
+        }
+    }
+    // Errors of the boundary coefficients, through the kernel with complete
+    // errors: the true boundary is moved by the full error.
+    let flow = plain("x + 7/3", "1")?;
+    let kernel = flow.system().kernel()?;
+    for (value, error, run) in [
+        (third.clone(), two(-400), Run::DoubleDouble),
+        (third.clone(), two(-401), Run::FromTheStart),
+        (third.clone(), reference.zero(), Run::DoubleDouble),
+        (two(-401), two(-400), Run::DoubleDouble),
+        (two(-401), two(-401), Run::FromTheStart),
+        (two(-700), two(-100), Run::DoubleDouble),
+        (two(-1080), two(-400), Run::DoubleDouble),
+        (two(-1080), two(-401), Run::FromTheStart),
+        (two(401), two(300), Run::FromTheStart),
+    ] {
+        let rows = vec![
+            vec![stored.round(&value)],
+            vec![stored.round(&minus_two_sevenths)],
+        ];
+        let errors = vec![
+            vec![Float::with_val(stored.bits, error.re.as_raw())],
+            vec![Float::with_val(stored.bits, 0)],
+        ];
+        let truth = [reference.add(&value, &error), minus_two_sevenths.clone()];
+        let expected = scalar_logarithm(reference, &shifted, &truth);
+        for settings in [options(16, 4), options(24, 3)] {
+            let label = format!(
+                "value {:e}, error {:e}, {}/{}",
+                value.re.to_f64(),
+                error.re.to_f64(),
+                settings.digits,
+                settings.guard_digits
+            );
+            let solution = kernel.transport(
+                &KernelRequest::new(
+                    &point(&[("x", "0")]),
+                    &point(&[("x", "1/8")]),
+                    None,
+                    &rows,
+                    &errors,
+                    600,
+                )
+                .with_complete_errors(true),
+                &settings,
+                &RunContext::default(),
+            )?;
+            covered(
+                reference,
+                &label,
+                &solution.coefficients,
+                &solution.errors,
+                &expected,
+            );
+            let diagnostics = &solution.diagnostics;
+            assert!(
+                (diagnostics.working_bits == 106) == (run == Run::DoubleDouble)
+                    && diagnostics.precision_escalations == 0,
+                "{label}: {diagnostics:?}"
+            );
+            *counts.entry(format!("{run:?}")).or_insert(0) += 1;
+        }
+    }
+    eprintln!("double-double domain edges: {counts:?}");
+    Ok(())
+}
+
+#[test]
+fn solution_coefficients_below_their_errors_stay_in_double_double() -> Result<()> {
+    // Sixth follow-up: stored boundaries hold numerical zeros (those of the
+    // Higgs+jet grids are about 10^-200, known to 10^-26), and numbers of
+    // true value zero are formed from them. A coefficient of the solution
+    // below the double-double domain keeps the run in double-double
+    // arithmetic when its own error bound lies in the domain, where it
+    // dwarfs the absolute losses of such numbers; the true boundary is the
+    // stored one moved by the full error. dY = eps c dlog(x + 7/3) Y on
+    // [0, 1/8] with Y = (10^-k, 0, 0), known to 10^-26: for c = 10^-60 every
+    // order is below the domain, but the error bound of the second order
+    // (10^-86) is in it and that of the third (10^-146) is not.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let shifted = reference.log(&reference.scale(&reference.i(1), 59, 56));
+    for (constant, exponent, value, orders, double_double) in [
+        ("1", 0_i64, 200_i64, 3_usize, true),
+        ("1", 0, 330, 3, true),
+        ("1/10^60", -60, 200, 2, true),
+        ("1/10^60", -60, 200, 3, false),
+        ("10^60", 60, 200, 2, true),
+        ("1/10^110", -110, 200, 2, false),
+    ] {
+        let flow = plain_flow(&["x + 7/3"], &[vec![vec![constant]]], &[])?;
+        let mut truth = vec![reference.zero(); orders];
+        truth[0] = reference.add(&ten(-value), &ten(-26));
+        let rows = (0..orders)
+            .map(|k| {
+                vec![if k == 0 {
+                    stored.round(&ten(-value))
+                } else {
+                    stored.zero()
+                }]
+            })
+            .collect::<Vec<_>>();
+        let errors = (0..orders)
+            .map(|k| {
+                vec![if k == 0 {
+                    Float::with_val(stored.bits, ten(-26).re.as_raw())
+                } else {
+                    Float::with_val(stored.bits, 0)
+                }]
+            })
+            .collect::<Vec<_>>();
+        let lambda = reference.mul(&ten(exponent), &shifted);
+        let expected = scalar_logarithm(reference, &lambda, &truth);
+        // The error of the constant 10^60 misses any digits of the request.
+        for settings in [options(16, 4), options(24, 1)] {
+            let outcome = flow.system().kernel()?.transport(
+                &KernelRequest::new(
+                    &point(&[("x", "0")]),
+                    &point(&[("x", "1/8")]),
+                    None,
+                    &rows,
+                    &errors,
+                    600,
+                )
+                .with_complete_errors(true),
+                &settings,
+                &RunContext::default(),
+            );
+            let label = format!(
+                "c = {constant}, Y_0 = 10^-{value}, {orders} orders, {}/{}",
+                settings.digits, settings.guard_digits
+            );
+            match outcome {
+                Ok(solution) => {
+                    covered(
+                        reference,
+                        &label,
+                        &solution.coefficients,
+                        &solution.errors,
+                        &expected,
+                    );
+                    let diagnostics = &solution.diagnostics;
+                    assert!(
+                        (diagnostics.working_bits == 106) == double_double
+                            && (diagnostics.precision_escalations == 0) == double_double,
+                        "{label}: {diagnostics:?}"
+                    );
+                }
+                Err(Error::Accuracy(_)) if constant == "10^60" => {}
+                Err(error) => panic!("{label}: {error:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A scalar `dY = eps sum_a c_a dlog(L_a) Y` on several variables with
+/// registered roots.
+fn scalar_flow(
+    variables: &[&str],
+    letters: &[(&str, &str)],
+    roots: &[(&str, &str)],
+) -> Result<RustFlow<CanonicalAlgebraicSystem>> {
+    RustFlow::new_canonical(
+        CanonicalAlgebraicSystem::new(
+            symbol("eps"),
+            &variables.iter().map(|v| symbol(v)).collect::<Vec<_>>(),
+            &letters.iter().map(|(l, _)| atom(l)).collect::<Vec<_>>(),
+            &letters
+                .iter()
+                .map(|(_, c)| vec![vec![atom(c)]])
+                .collect::<Vec<_>>(),
+            roots
+                .iter()
+                .map(|(root, radicand)| SquareRoot {
+                    symbol: symbol(root),
+                    radicand: atom(radicand),
+                })
+                .collect(),
+        )?,
+        &[atom("Z")],
+        &Atom::one(),
+        Prescription::PlusI0,
+        "real segment; explicit root germ",
+    )
+}
+
+#[test]
+fn products_that_vanish_by_truncation_stay_in_double_double() -> Result<()> {
+    // Sixth follow-up: the connection is recomputed at the ends and middles
+    // of the steps to first order only, where a product x y at x = y = 0 is
+    // exactly zero by truncation. Such a product is no number outside the
+    // domain: the transport of x y - x^2 + r + s (r^2 = x + 5, s^2 = y + 7;
+    // two roots, so evaluated numerically) to the origin, along which the
+    // letter is r + s, stays in double-double arithmetic.
+    let reference = Precision::decimal(1400)?;
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sqrt = |n: i64| reference.pow(&reference.i(n), &half);
+    let sheets = germ(&[("r", RootSheet::Principal), ("s", RootSheet::Principal)]);
+    let flow = scalar_flow(
+        &["x", "y"],
+        &[("x*y - x^2 + r + s", "1")],
+        &[("r", "x + 5"), ("s", "y + 7")],
+    )?;
+    let lambda = reference.log(&reference.div(
+        &reference.add(&sqrt(5), &sqrt(7)),
+        &reference.add(&sqrt(6), &sqrt(8)),
+    ));
+    let values = [
+        reference.scale(&reference.i(1), 1, 3),
+        reference.scale(&reference.i(1), -2, 7),
+    ];
+    let expected = scalar_logarithm(reference, &lambda, &values);
+    for settings in [options(16, 4), options(24, 3)] {
+        for (bits, escalations) in covered_both_ways(
+            reference,
+            "x y - x^2 + r + s to the origin",
+            &flow,
+            &point(&[("x", "1"), ("y", "1")]),
+            &point(&[("x", "0"), ("y", "0")]),
+            Some(sheets.clone()),
+            &values,
+            &expected,
+            &settings,
+        )? {
+            assert!(bits == 106 && escalations == 0, "{bits} {escalations}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn derivative_terms_that_cancel_enter_the_letter_rounding() -> Result<()> {
+    // Sixth follow-up: the rounding estimate of a letter part with roots was
+    // the cancellation of the terms of its value times the size of its
+    // computed derivative. Where the terms of the derivative cancel and
+    // those of the value do not, the computed derivative is noise, or zero
+    // although the exact one is not, and the estimate followed it. Letters
+    // K + roots + 10^b x - 10^b y along x = l / 3, y = l / 3 (1 + 10^-b),
+    // whose exact derivative is -1/3, returned Ok at 16 + 4 digits with true
+    // errors of 4.3e-7 (b = 30) and, the connection being zero to all digits,
+    // 1.4e-2 (b = 40) against reported 9.0e-31, and at 40 + 10 digits in MPFR
+    // arithmetic of 1.4e-2 (b = 70) against 5.6e-63. So did a root whose
+    // radicand is the quotient of two nearly equal polynomials. The estimate
+    // now includes the rounding of every term of the derivative
+    // coefficients.
+    let reference = Precision::decimal(1400)?;
+    let half = reference.scale(&reference.i(1), 1, 2);
+    let sqrt = |x: &ComplexFloat| reference.pow(x, &half);
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let log_ratio = |a: &ComplexFloat, b: &ComplexFloat| reference.log(&reference.div(b, a));
+    let values = [rational(1, 3), rational(-2, 7)];
+    let check = |label: &str,
+                 flow: &RustFlow<CanonicalAlgebraicSystem>,
+                 from: &BTreeMap<Symbol, Atom>,
+                 to: &BTreeMap<Symbol, Atom>,
+                 sheets: &RootGerm,
+                 lambda: &ComplexFloat|
+     -> Result<()> {
+        for start in [values.clone(), [rational(1, 3), reference.zero()]] {
+            let expected = scalar_logarithm(reference, lambda, &start);
+            for settings in [options(16, 4), options(24, 3), options(40, 10)] {
+                covered_both_ways(
+                    reference,
+                    &format!("{label}, {}/{}", settings.digits, settings.guard_digits),
+                    flow,
+                    from,
+                    to,
+                    Some(sheets.clone()),
+                    &start,
+                    &expected,
+                    &settings,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    // Roots constant and varying along the segment; conjugate-shaped with one
+    // root, and not with two.
+    for b in [5_i64, 10, 20, 30, 33, 40, 60, 119] {
+        let end = [
+            rational(1, 3),
+            reference.add(&rational(1, 3), &reference.scale(&ten(-b), 1, 3)),
+        ];
+        for (constant, roots) in [
+            (1000_i64, &[("r", "z + 10"), ("s", "z + 12")][..]),
+            (5, &[("r", "z + 10")][..]),
+            (500, &[("r", "x + 1000"), ("s", "y + 1200")][..]),
+        ] {
+            let names = roots.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            let letter = format!("{constant} + {} + 10^{b}*x - 10^{b}*y", names.join(" + "));
+            let flow = scalar_flow(&["x", "y", "z"], &[(&letter, "1")], roots)?;
+            let value = |x: &ComplexFloat, y: &ComplexFloat, drop: &ComplexFloat| {
+                roots.iter().fold(
+                    reference.sub(&reference.i(constant), drop),
+                    |sum, (_, radicand)| {
+                        let root = match *radicand {
+                            "z + 10" => sqrt(&reference.i(11)),
+                            "z + 12" => sqrt(&reference.i(13)),
+                            "x + 1000" => sqrt(&reference.add(x, &reference.i(1000))),
+                            _ => sqrt(&reference.add(y, &reference.i(1200))),
+                        };
+                        reference.add(&sum, &root)
+                    },
+                )
+            };
+            let zero = reference.zero();
+            let lambda = log_ratio(
+                &value(&zero, &zero, &zero),
+                &value(&end[0], &end[1], &rational(1, 3)),
+            );
+            let sheets = germ(
+                &names
+                    .iter()
+                    .map(|name| (*name, RootSheet::Principal))
+                    .collect::<Vec<_>>(),
+            );
+            check(
+                &letter,
+                &flow,
+                &point(&[("x", "0"), ("y", "0"), ("z", "1")]),
+                &point(&[
+                    ("x", "1/3"),
+                    ("y", &format!("1/3 + 1/(3*10^{b})")),
+                    ("z", "1"),
+                ]),
+                &sheets,
+                &lambda,
+            )?;
+        }
+    }
+    // A product whose first-order terms cancel: 500 + x y + r + s on x =
+    // 1 + d, y = 1 - d with d = 10^-10 l / 3: the letter changes by -d^2.
+    let d = reference.scale(&ten(-10), 1, 3);
+    let flow = scalar_flow(
+        &["x", "y", "z"],
+        &[("500 + x*y + r + s", "1")],
+        &[("r", "z + 10"), ("s", "z + 12")],
+    )?;
+    let start = reference.add(
+        &reference.i(501),
+        &reference.add(&sqrt(&reference.i(11)), &sqrt(&reference.i(13))),
+    );
+    let sheets = germ(&[("r", RootSheet::Principal), ("s", RootSheet::Principal)]);
+    check(
+        "500 + x y + r + s at its stationary point",
+        &flow,
+        &point(&[("x", "1"), ("y", "1"), ("z", "1")]),
+        &point(&[
+            ("x", "1 + 1/(3*10^10)"),
+            ("y", "1 - 1/(3*10^10)"),
+            ("z", "1"),
+        ]),
+        &sheets,
+        &log_ratio(&start, &reference.sub(&start, &reference.mul(&d, &d))),
+    )?;
+    // r^2 = (x + 1) / (x + 1 + 10^-b).
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    for b in [20_i64, 33, 60, 100] {
+        let radicand = format!("(x + 1)/(x + 1 + 1/10^{b})");
+        for (letter, shift) in [("r", 0_i64), ("r + 2", 2)] {
+            let flow = root_letter_flow(letter, &radicand)?;
+            let value = |x: &ComplexFloat| {
+                let x = reference.add(x, &reference.i(1));
+                reference.add(
+                    &sqrt(&reference.div(&x, &reference.add(&x, &ten(-b)))),
+                    &reference.i(shift),
+                )
+            };
+            for (from, to) in [((0, 1), (1, 1)), ((1, 3), (4, 3))] {
+                check(
+                    &format!("{letter}, r^2 = {radicand}, from {from:?}"),
+                    &flow,
+                    &point(&[("x", &format!("{}/{}", from.0, from.1))]),
+                    &point(&[("x", &format!("{}/{}", to.0, to.1))]),
+                    &sheets,
+                    &log_ratio(
+                        &value(&rational(from.0, from.1)),
+                        &value(&rational(to.0, to.1)),
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn errors_are_propagated_by_the_rounding_of_cancelling_entries() -> Result<()> {
+    // Sixth follow-up: an entry of the connection whose letters cancel below
+    // the working precision, dlog(x + 1 + 2^-b) - dlog(x + 1) from 1/3 to
+    // 4/3, is zero in the working arithmetic. Its rounding estimate entered
+    // the first order, but not the propagation of errors to the next ones,
+    // which used the computed connection alone: a second order of 10^-74 and
+    // the first order of an inherited error of 10^-22 (10^-59) returned with
+    // reported errors of exactly zero.
+    let reference = Precision::decimal(1400)?;
+    let stored = Precision::decimal(700)?;
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    for b in [100_i64, 120, 200, 260, 390] {
+        let flow = plain_flow(
+            &[&format!("2^{b}*x + 2^{b} + 1"), "x + 1"],
+            &[vec![vec!["1"]], vec![vec!["-1"]]],
+            &[],
+        )?;
+        let shift = reference.powi(&reference.i(2), -b);
+        let ratio = |x: &ComplexFloat| {
+            let x = reference.add(x, &reference.i(1));
+            reference.div(&reference.add(&x, &shift), &x)
+        };
+        let lambda =
+            reference.log(&reference.div(&ratio(&rational(4, 3)), &ratio(&rational(1, 3))));
+        for settings in [options(16, 4), options(24, 3), options(40, 10)] {
+            // (Y_0, its error)
+            for (value, error) in [
+                (rational(1, 3), reference.zero()),
+                (reference.zero(), ten(-i64::from(settings.digits) - 6)),
+            ] {
+                let mut rows = vec![vec![stored.zero()]; 4];
+                rows[0][0] = stored.round(&value);
+                let mut errors = vec![vec![Float::with_val(stored.bits, 0)]; 4];
+                errors[0][0] = Float::with_val(stored.bits, error.re.as_raw());
+                let mut truth = vec![reference.zero(); 4];
+                truth[0] = reference.add(&stored.round(&value), &error);
+                let solution = flow.system().kernel()?.transport(
+                    &KernelRequest::new(
+                        &point(&[("x", "1/3")]),
+                        &point(&[("x", "4/3")]),
+                        None,
+                        &rows,
+                        &errors,
+                        600,
+                    )
+                    .with_complete_errors(true),
+                    &settings,
+                    &RunContext::default(),
+                )?;
+                covered(
+                    reference,
+                    &format!(
+                        "shift 2^-{b}, {}/{}, error {:e}",
+                        settings.digits,
+                        settings.guard_digits,
+                        error.re.to_f64()
+                    ),
+                    &solution.coefficients,
+                    &solution.errors,
+                    &scalar_logarithm(reference, &lambda, &truth),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Seventh review follow-up (PR #34): exact sheets at the ends of the segment,
+// factor counts in the letter rounding, wide zeros
+// ---------------------------------------------------------------------------
+
+/// The unit boundary `Y = (1, 0, 0, 0)` at `x = 0` on the root sheet `sheet`,
+/// stored at `digits + 20` digits with a claim of `digits`.
+fn deep_unit_seed(
+    flow: &RustFlow<CanonicalAlgebraicSystem>,
+    sheet: RootSheet,
+    digits: u32,
+) -> Result<CachedBoundary> {
+    let p = Precision::decimal(digits + 20)?;
+    Ok(CachedBoundary {
+        identity: flow.identity().clone(),
+        point: CachedPoint::Exact(point(&[("x", "0")])).with_root_germ(germ(&[("r", sheet)]))?,
+        kind: PointKind::Physical,
+        range: EpsilonRange::new(0, 3)?,
+        coefficients: vec![vec![p.i(1)], vec![p.zero()], vec![p.zero()], vec![p.zero()]],
+        accuracy: BoundaryAccuracy::supplied(
+            digits,
+            p.bits,
+            vec![vec![p.real(0)]; 4],
+            "exact independent normalization Y(source)=1",
+        )?,
+    })
+}
+
+/// `dY = eps dlog(a + b r) Y` with `r^2 = radicand`, `Y(0) = 1`, from `x = 0`
+/// on `sheet` to `x = 1`, at every `(digits, guard)` of `settings`: through
+/// `transport_from` (supplied evidence of 15 more digits) and through
+/// `CanonicalKernel::transport` (complete zero errors), each reaching the
+/// sheet of the continued root and lying within its reported errors of the
+/// continued logarithm. Returns that sheet and the working bits of the
+/// kernel transports.
+#[allow(clippy::too_many_arguments)]
+fn check_root_letter_ends(
+    p: Precision,
+    letter: &str,
+    radicand: &str,
+    value: &dyn Fn(&ComplexFloat) -> ComplexFloat,
+    a: &[ComplexFloat],
+    b: &[ComplexFloat],
+    sheet: RootSheet,
+    settings: &[(u32, u32)],
+) -> Result<(RootSheet, Vec<u32>)> {
+    let flow = root_letter_flow(letter, radicand)?;
+    let range = EpsilonRange::new(0, 3)?;
+    let case = format!("{letter}, r^2 = {radicand}, {sheet:?}");
+    let reference = continued_logarithm(p, value, a, b, (&p.zero(), &p.i(1)), sheet)
+        .unwrap_or_else(|| panic!("{case}: a path without zeros"));
+    let reached = germ(&[("r", reference.sheet)]);
+    let (from, to) = (point(&[("x", "0")]), point(&[("x", "1")]));
+    let stored = Precision::decimal(200)?;
+    let rows = (0..4)
+        .map(|k| vec![if k == 0 { stored.i(1) } else { stored.zero() }])
+        .collect::<Vec<_>>();
+    let zeros = vec![vec![Float::with_val(stored.bits, 0)]; 4];
+    let kernel = flow.system().kernel()?;
+    let mut bits = Vec::new();
+    for &(digits, guard) in settings {
+        let settings = options(digits, guard);
+        let label = format!("{case}, {digits}/{guard}");
+        let result = flow.transport_from(
+            &deep_unit_seed(&flow, sheet, digits + 15)?,
+            &to,
+            Some(&reached),
+            range,
+            &settings,
+            &RunContext::default(),
+        )?;
+        assert!(
+            result.boundary.accuracy.verified_digits() >= digits,
+            "{label}"
+        );
+        let worst = logarithm_series_error(
+            p,
+            &result.boundary.coefficients,
+            &result.transport_errors,
+            &reference.logarithm,
+        )
+        .unwrap_or_else(|message| panic!("{label}, transport_from: {message}"));
+        let solution = kernel.transport(
+            &KernelRequest::new(&from, &to, Some(&germ(&[("r", sheet)])), &rows, &zeros, 600)
+                .with_complete_errors(true),
+            &settings,
+            &RunContext::default(),
+        )?;
+        assert_eq!(solution.germ.as_ref(), Some(&reached), "{label}, kernel");
+        let kernel_worst = logarithm_series_error(
+            p,
+            &solution.coefficients,
+            &solution.errors,
+            &reference.logarithm,
+        )
+        .unwrap_or_else(|message| panic!("{label}, kernel: {message}"));
+        eprintln!(
+            "{label}: {} bits, largest true/reported error {worst:.3e} and {kernel_worst:.3e}",
+            solution.diagnostics.working_bits
+        );
+        bits.push(solution.diagnostics.working_bits);
+    }
+    Ok((reference.sheet, bits))
+}
+
+#[test]
+fn root_sheets_at_the_ends_follow_the_exact_radicand_values() -> Result<()> {
+    // Seventh follow-up (fourth review, blocker): the sheet of every root at
+    // the source and the germ at the destination were decided by the
+    // principal square root of the radicand rounded to the working
+    // arithmetic, and for a rational radicand divided there. The principal
+    // root jumps across the negative real axis, so a radicand next to it, or
+    // on it, rounded to the other side: an imaginary part of -2^-1080 that
+    // vanishes in double-double arithmetic, the rounding noise of a complex
+    // division whose exact value is negative real, or an imaginary part of
+    // 2^-121 relative that the division at 106 or 176 bits loses. The
+    // transport then ran on the other sheet, and the differential defect,
+    // recomputed on that sheet, did not see it: `Ok` with true errors of 0.07
+    // to 0.3 against reported 1e-24 to 1e-44, or the wrong destination germ.
+    // The sheets at both ends now come from the exact Gaussian rational
+    // values of the radicands; a double-double run whose rounded value loses
+    // a component (each component must be zero or in the domain) restarts in
+    // MPFR arithmetic.
+    let p = Precision::decimal(120)?;
+    let i = p.complex(0, 1);
+    let two = |k: i64| p.powi(&p.i(2), k);
+    // n / d with a positive zero imaginary part: the references' logarithm
+    // takes the side of the negative real axis from the sign of a zero.
+    let rational = |n: i64, d: i64| p.div(&p.i(n), &p.i(d));
+    let (a, b) = ([p.i(2)], [p.i(1)]);
+    let both = [RootSheet::Principal, RootSheet::Opposite];
+    let other = |sheet: RootSheet| match sheet {
+        RootSheet::Principal => RootSheet::Opposite,
+        RootSheet::Opposite => RootSheet::Principal,
+    };
+    // r^2 = -1 - x - i/2^1080 stays just below the negative real axis.
+    let below = |x: &ComplexFloat| p.sub(&p.sub(&p.i(-1), x), &p.mul(&i, &two(-1080)));
+    for sheet in both {
+        let (reached, bits) = check_root_letter_ends(
+            p,
+            "2 + r",
+            "-1 - x - 𝑖/2^1080",
+            &below,
+            &a,
+            &b,
+            sheet,
+            &[(16, 4), (30, 10)],
+        )?;
+        assert_eq!(reached, sheet);
+        // Double-double arithmetic cannot hold the imaginary part.
+        assert!(bits.iter().all(|&bits| bits > 106), "{bits:?}");
+    }
+    // r^2 = -1 + (1 - x - x/2^1080) i crosses the negative real axis 2^-1080
+    // before the destination, so the continued root ends on the other sheet.
+    let crossing = |x: &ComplexFloat| {
+        p.add(
+            &p.i(-1),
+            &p.mul(&i, &p.sub(&p.sub(&p.i(1), x), &p.mul(x, &two(-1080)))),
+        )
+    };
+    for sheet in both {
+        let (reached, _) = check_root_letter_ends(
+            p,
+            "2 + r",
+            "-1 + (1 - x - x/2^1080)*𝑖",
+            &crossing,
+            &a,
+            &b,
+            sheet,
+            &[(16, 4), (30, 10)],
+        )?;
+        assert_eq!(reached, other(sheet));
+    }
+    // Rational radicands c (1 + x) / (d (1 + 2x) + x (x - 1)) with c / d
+    // negative real, so that both ends lie exactly on the negative real
+    // axis, where the principal root is +i sqrt|r^2|. The references divide
+    // by the real 1 + 2x at both ends, exactly as the radicands are.
+    for (radicand, ratio, d) in [
+        (
+            "((-1/7 + 𝑖/5)*(1 + x))/((1 - 7*𝑖/5)*(1 + 2*x) + x*(x - 1))",
+            rational(-1, 7),
+            p.sub(&p.i(1), &p.scale(&i, 7, 5)),
+        ),
+        (
+            "((-1/5 - 𝑖/7)*(1 + x))/((1 + 5*𝑖/7)*(1 + 2*x) + x*(x - 1))",
+            rational(-1, 5),
+            p.add(&p.i(1), &p.scale(&i, 5, 7)),
+        ),
+    ] {
+        let value = |x: &ComplexFloat| {
+            let shifted = p.add(
+                &p.add(&p.i(1), &p.scale(x, 2, 1)),
+                &p.div(&p.mul(x, &p.sub(x, &p.i(1))), &d),
+            );
+            p.div(&p.mul(&ratio, &p.add(&p.i(1), x)), &shifted)
+        };
+        for sheet in both {
+            let (reached, _) = check_root_letter_ends(
+                p,
+                "2 + r",
+                radicand,
+                &value,
+                &a,
+                &b,
+                sheet,
+                &[(16, 4), (30, 10)],
+            )?;
+            assert_eq!(reached, sheet, "{radicand}");
+        }
+    }
+    // r^2 = (-1 + i)(1 + x) / ((1 - i)(1 + 2x) - i/2^b) = -(1 + x) / (1 + 2x
+    // + 2^-(b+1) - i 2^-(b+1)) lies below the negative real axis, by 2^-(b+1)
+    // relative, on the whole segment.
+    for (power, settings) in [(120_i64, [(16, 4), (50, 10)]), (200, [(30, 10), (80, 10)])] {
+        let epsilon = two(-power - 1);
+        let value = |x: &ComplexFloat| {
+            let denominator = p.sub(
+                &p.add(&p.add(&p.i(1), &p.scale(x, 2, 1)), &epsilon),
+                &p.mul(&i, &epsilon),
+            );
+            p.div(&p.neg(&p.add(&p.i(1), x)), &denominator)
+        };
+        for sheet in both {
+            let (reached, _) = check_root_letter_ends(
+                p,
+                "2 + r",
+                &format!("((-1 + 𝑖)*(1 + x))/((1 - 𝑖)*(1 + 2*x) - 𝑖/2^{power})"),
+                &value,
+                &a,
+                &b,
+                sheet,
+                &settings,
+            )?;
+            assert_eq!(reached, sheet, "2^-{power}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn letter_rounding_counts_the_rounded_factors_of_every_term() -> Result<()> {
+    // Seventh follow-up (fourth review, finding 2): the rounding estimate of
+    // a letter part with roots scaled the moduli of its terms by a fixed
+    // number of rounding units, whatever the number of rounded factors of a
+    // term. The rounding of each coordinate moves x^P by P times that, and
+    // the derivative coefficients of x^P - y^P by up to P - 1 times more.
+    // Where x and y round to the same number, x^P - y^P is zero in the
+    // working arithmetic at every point, and the defect cannot see its true
+    // value and slope: the reported error of Y = (1, 0) transported along
+    // the review's segments fell short by (P - 1)/8 in MPFR and (P - 1)/32 in
+    // double-double arithmetic (true/reported 1.9 at P = 16 in MPFR, 1.1 at
+    // P = 36 in double-double). The terms now enter the estimate with their
+    // factor counts. Along the review's segments the exact restriction of the
+    // letter's norm has a degree up to 2P: with x moving alone its zeros are
+    // not resolved by the root finder from P = 40 on (Error::Numerical), and
+    // its exact segment decision takes tens of seconds from P = 36 on; with x
+    // and y moving together the transports complete within their errors up to
+    // P = 64 in double-double and P = 80 in MPFR. Segments along which x and y stay
+    // fixed, and the letter moves through u or w, reach P = 64 at the cost of
+    // a quadratic norm: x^P - y^P
+    // times a moving u (its derivative coefficients) and x^P - y^P plus a
+    // moving w (its value). Letter parts evaluated numerically (a radicand
+    // with a denominator) and of the shape P + Q m (a polynomial radicand).
+    let reference = Precision::decimal(1400)?;
+    let two = |k: i64| reference.powi(&reference.i(2), k);
+    let ten = |k: i64| reference.powi(&reference.i(10), k);
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let half = rational(1, 2);
+    let sqrt = |x: &ComplexFloat| reference.pow(x, &half);
+    let sheets = germ(&[("r", RootSheet::Principal)]);
+    let values = [reference.i(1), reference.zero()];
+    // Coordinates x0 = c + o and y0 = c - o that round to the same number:
+    // at 209 bits (MPFR at 40 + 10 digits) and at 106 bits.
+    let pair = |center: (&str, ComplexFloat), offset: (&str, ComplexFloat)| {
+        [
+            (
+                format!("{} + {}", center.0, offset.0),
+                reference.add(&center.1, &offset.1),
+            ),
+            (
+                format!("{} - {}", center.0, offset.0),
+                reference.sub(&center.1, &offset.1),
+            ),
+        ]
+    };
+    let mpfr_offset = reference.mul(&reference.i(511), &two(-218));
+    let dd_offset = reference.mul(&reference.i(511), &two(-116));
+    let mpfr_one = pair(
+        ("1 + 1/2^200", reference.add(&reference.i(1), &two(-200))),
+        ("511/2^218", mpfr_offset.clone()),
+    );
+    let dd_one = pair(
+        (
+            "1 + 9/2^56",
+            reference.add(&reference.i(1), &reference.mul(&reference.i(9), &two(-56))),
+        ),
+        ("511/2^116", dd_offset.clone()),
+    );
+    let mpfr_three_halves = pair(("3/2", rational(3, 2)), ("511/2^218", mpfr_offset));
+    let dd_three_halves = pair(("3/2", rational(3, 2)), ("511/2^116", dd_offset));
+    let z = ("1".to_owned(), reference.i(1));
+    let moved = |p: &(String, ComplexFloat), text: &str, value: &ComplexFloat| {
+        (format!("{} + {text}", p.0), reference.add(&p.1, value))
+    };
+    for (radicand, root, part) in [
+        ("(z + 10)/(z + 11)", sqrt(&rational(11, 12)), "numerical"),
+        ("z + 10", sqrt(&reference.i(11)), "P + Q m"),
+    ] {
+        for power in [16_i64, 24, 36, 48, 64] {
+            // (label, letter, its variables, start, end, settings, the
+            // letter's value at a point)
+            type Value<'a> = Box<dyn Fn(&[(String, ComplexFloat)]) -> ComplexFloat + 'a>;
+            let difference = move |point: &[(String, ComplexFloat)]| {
+                reference.sub(
+                    &reference.powi(&point[0].1, power),
+                    &reference.powi(&point[1].1, power),
+                )
+            };
+            let plus_root =
+                |term: ComplexFloat| reference.add(&reference.add(&reference.i(1), &root), &term);
+            let mut cases: Vec<(
+                String,
+                String,
+                Vec<&str>,
+                Vec<(String, ComplexFloat)>,
+                Vec<(String, ComplexFloat)>,
+                FlowOptions,
+                Value,
+            )> = Vec::new();
+            if power <= 36 {
+                let scaled: Value =
+                    Box::new(|point| plus_root(reference.mul(&ten(-10), &difference(point))));
+                let plain: Value = Box::new(|point| plus_root(difference(point)));
+                cases.push((
+                    "x and y moving, MPFR".into(),
+                    format!("1 + r + (x^{power} - y^{power})/10^10"),
+                    vec!["x", "y", "z"],
+                    vec![mpfr_one[0].clone(), mpfr_one[1].clone(), z.clone()],
+                    vec![
+                        moved(&mpfr_one[0], "1/2^40", &two(-40)),
+                        moved(&mpfr_one[1], "1/2^40", &two(-40)),
+                        z.clone(),
+                    ],
+                    options(40, 10),
+                    scaled,
+                ));
+                cases.push((
+                    "x and y moving, double-double".into(),
+                    format!("1 + r + x^{power} - y^{power}"),
+                    vec!["x", "y", "z"],
+                    vec![dd_one[0].clone(), dd_one[1].clone(), z.clone()],
+                    vec![
+                        moved(&dd_one[0], "1/10^12", &ten(-12)),
+                        moved(&dd_one[1], "1/10^12", &ten(-12)),
+                        z.clone(),
+                    ],
+                    options(16, 4),
+                    plain,
+                ));
+            }
+            if power <= 24 {
+                let scaled: Value =
+                    Box::new(|point| plus_root(reference.mul(&ten(-10), &difference(point))));
+                cases.push((
+                    "x moving, MPFR".into(),
+                    format!("1 + r + (x^{power} - y^{power})/10^10"),
+                    vec!["x", "y", "z"],
+                    vec![
+                        mpfr_three_halves[0].clone(),
+                        mpfr_three_halves[1].clone(),
+                        z.clone(),
+                    ],
+                    vec![
+                        moved(&mpfr_three_halves[0], "1/2^40", &two(-40)),
+                        mpfr_three_halves[1].clone(),
+                        z.clone(),
+                    ],
+                    options(40, 10),
+                    scaled,
+                ));
+            }
+            for (label, start, settings, letter, scale) in [
+                (
+                    "u moving, MPFR",
+                    &mpfr_one,
+                    options(40, 10),
+                    format!("1 + r + (x^{power} - y^{power})*u/10^10"),
+                    ten(-10),
+                ),
+                (
+                    "u moving, double-double",
+                    &dd_one,
+                    options(16, 4),
+                    format!("1 + r + (x^{power} - y^{power})*u"),
+                    reference.i(1),
+                ),
+            ] {
+                let value: Value = Box::new(move |point| {
+                    plus_root(
+                        reference.mul(&scale, &reference.mul(&difference(point), &point[3].1)),
+                    )
+                });
+                cases.push((
+                    label.into(),
+                    letter,
+                    vec!["x", "y", "z", "u"],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("1".into(), reference.i(1)),
+                    ],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("2".into(), reference.i(2)),
+                    ],
+                    settings,
+                    value,
+                ));
+            }
+            for (label, start, settings) in [
+                ("w moving, MPFR", &mpfr_three_halves, options(40, 10)),
+                ("w moving, double-double", &dd_three_halves, options(16, 4)),
+            ] {
+                let value: Value =
+                    Box::new(|point| plus_root(reference.add(&difference(point), &point[3].1)));
+                cases.push((
+                    label.into(),
+                    format!("1 + r + x^{power} - y^{power} + w"),
+                    vec!["x", "y", "z", "w"],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("0".into(), reference.zero()),
+                    ],
+                    vec![
+                        start[0].clone(),
+                        start[1].clone(),
+                        z.clone(),
+                        ("1".into(), reference.i(1)),
+                    ],
+                    settings,
+                    value,
+                ));
+            }
+            for (label, letter, variables, start, end, settings, value) in cases {
+                let at = |point: &[(String, ComplexFloat)]| {
+                    variables
+                        .iter()
+                        .zip(point)
+                        .map(|(variable, (text, _))| (symbol(variable), atom(text)))
+                        .collect::<BTreeMap<_, _>>()
+                };
+                let lambda = reference.log(&reference.div(&value(&end), &value(&start)));
+                covered_both_ways(
+                    reference,
+                    &format!("{label}, P = {power}, {part}"),
+                    &scalar_flow(&variables, &[(&letter, "1")], &[("r", radicand)])?,
+                    &at(&start),
+                    &at(&end),
+                    Some(sheets.clone()),
+                    &values,
+                    &scalar_logarithm(reference, &lambda, &values),
+                    &settings,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn letter_estimates_that_vanish_with_wide_exponents_stay_zero() -> Result<()> {
+    // Seventh follow-up (fourth review, finding 3): the transport of
+    // dY = eps (dlog(w + 1) + dlog(10^200 x - 10^200 y + (r + s)/10^200)) Y,
+    // r^2 = z + 1, s^2 = z + 2, along w, a plain logarithm of 2, failed with a
+    // nonfinite error account. The second letter, constant along the segment,
+    // is stored as 10^400 x - 10^400 y + r + s: the sizes of its terms exceed
+    // binary64, and infinity times the zero sizes of its constant factors was
+    // a NaN; a zero rounding estimate also kept the exponents of its factors,
+    // which beyond 2^1023 made its binary64 value zero times infinity. Both
+    // are zero now.
+    let reference = Precision::decimal(1400)?;
+    let rational = |n: i64, d: i64| reference.scale(&reference.i(1), n, d);
+    let flow = scalar_flow(
+        &["w", "x", "y", "z"],
+        &[
+            ("w + 1", "1"),
+            ("10^200*x - 10^200*y + (r + s)/10^200", "1"),
+        ],
+        &[("r", "z + 1"), ("s", "z + 2")],
+    )?;
+    let sheets = germ(&[("r", RootSheet::Principal), ("s", RootSheet::Principal)]);
+    let values = [rational(1, 3), rational(-2, 7)];
+    let expected = scalar_logarithm(reference, &reference.log(&reference.i(2)), &values);
+    for settings in [options(16, 4), options(30, 10)] {
+        covered_both_ways(
+            reference,
+            &format!(
+                "constant letter cancelling to 10^-200, {}/{}",
+                settings.digits, settings.guard_digits
+            ),
+            &flow,
+            &point(&[("w", "0"), ("x", "1"), ("y", "1"), ("z", "1")]),
+            &point(&[("w", "1"), ("x", "1"), ("y", "1"), ("z", "1")]),
+            Some(sheets.clone()),
+            &values,
+            &expected,
+            &settings,
+        )?;
+    }
+    Ok(())
+}

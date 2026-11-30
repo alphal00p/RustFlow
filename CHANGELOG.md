@@ -3,8 +3,47 @@
 ## Unreleased
 
 ### Added
+- Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
+  transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR,
+  with shared-reference calls for concurrent use; the checked `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
+  - Exact: whether a singular polynomial vanishes on the closed segment (closed forms up to degree two, quadratic zeros from
+    the exact discriminant, Descartes' rule and Sturm's theorem beyond); the chart centers; the restrictions of root-free
+    radicands and letter parts to the segment, Taylor-shifted to each chart center before rounding; letter parts `P + Q m`
+    whose terms cancel, from the exact restrictions of `P`, `Q` and the norm `P^2 - Q^2 m^2`; every radicand with its
+    constant content; the root sheets at both ends of the segment, from the exact radicand values there. Each chart is
+    expanded in its own step.
+  - Error estimate from the differential defect at the end and the middle of every step, the Taylor tail and the rounding
+    (letter parts by the cancellation of the terms of their value and of their derivative coefficients, each term with its
+    count of rounded factors), propagated by a weighted Dyson bound and componentwise through the sparse connection, the
+    rounding of its entries included; the smaller bound is reported. The binary64 accounts never vanish below its range
+    (rounding units by exponent arithmetic, letter estimates with a wide exponent, positive floors, floors of supplied
+    evidence rounded upward beyond 307 digits), and a weighted bound that overflows loses the minimum.
+  - Double-double arithmetic only inside one domain: each component of every imported or formed number zero or of a modulus
+    in `[2^-400, 2^400]`, and components of coefficients of the solution also below it when their error bound lies in it;
+    MPFR otherwise, from the start or after the double-double run. A double-double run whose rounding exceeds its budget is
+    first repeated with a relaxed budget while the requested digits stay reachable, and not escalated when the inherited
+    boundary error alone already misses them.
+  - `transport_from` checks the source's dimensions, stored precision, claimed accuracy and point domain on the kernel path
+    and on exact-coordinate hits, and caller conditions along the whole segment; non-finite values and accounts, and steps
+    or distances below the binary64 range, are `Error::Numerical`. `KernelRequest::new`, `with_complete_errors`,
+    `KernelDiagnostics::{budget_digits, budget_relaxations}`; `KernelDiagnostics`, `KernelSolution`, `KernelTransport` and
+    `KernelRequest` are `#[non_exhaustive]`; a root germ that does not name exactly the registered roots is reported as such.
+- Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
+  `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
+  inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not
+  fail on it; their advertised digits still fall by up to two per hop down to the requested digits. The kind is kept by
+  exact-coordinate hits and reindexing, never read from the provenance, and defaults to `Supplied` when deserialized without
+  it. A kernel boundary's provenance records its hop count and its origin instead of nesting every hop. The binary boundary
+  cache format is version 9.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
+- `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one
+  fixed integration and the canonical kernel on the supplied Higgs+jet boundary records. See `docs/gg-hg-transport-benchmark.md`.
+  Monte Carlo scenarios: near-singular destinations (`--distances collinear1:K,collinear2:K,soft:K`), random binary64
+  destinations transported from their nearest bank entry (`--bank`, `--bank-check`), and `evaluate_single_pass` on a bank
+  (`--modes single-pass`); measurements on neighbouring old-grid records in
+  `reports/performance/2026-11-28-gg-hg-kernel-monte-carlo` and, after the review fixes, in
+  `reports/performance/2026-11-28-gg-hg-kernel-review`.
 - Dispersive mode (`src/dispersive`, `examples/dispersive.rs`): values at fixed `D` from the discontinuity of one line's
   auxiliary-mass equation (exact e-block from a RustRed DE; mod-p structure and MPFR Frobenius families at zero and infinity; soft
   boundary from lower-loop samples with a full-rank and consistency gate; optional native four-loop prism-lane stage; matching at `S`

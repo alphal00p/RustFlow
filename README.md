@@ -172,6 +172,13 @@ supports persistent transport caches across processes.
   data across queries in the same physical boundary cache. The
   [13-master cache validation](docs/full13-canonical-cache.md) checks nearby reuse
   and restart against original DiffExp, preserving supplied-boundary accuracy.
+- [`algebraic::CanonicalKernel`](docs/canonical-kernel.md) transports a canonical
+  system along a real segment in one numerical pass, without exact path algebra,
+  in double-double or MPFR arithmetic. `RustFlow::transport_from` and
+  `RustFlow::evaluate_single_pass` use it through shared references and return
+  an error estimate from the differential defect of that pass. The checked
+  `evaluate_to` is unchanged. The [Higgs+jet benchmark](docs/gg-hg-transport-benchmark.md)
+  records times and the agreement with the checked interface.
 - [`contour::PrescribedContour`](docs/prescribed-contours.md) constructs real-axis
   detours from explicit polynomial prescriptions, retaining exact root identities
   and certified isolation disks from Symbolica.

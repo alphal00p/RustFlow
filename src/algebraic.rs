@@ -9,6 +9,7 @@
 mod analytic_origin;
 mod canonical;
 mod frobenius;
+mod kernel;
 mod prepared;
 mod quotient;
 mod residual;
@@ -32,6 +33,8 @@ use crate::{
     Prescription, Result, RunContext,
 };
 pub use canonical::CanonicalAlgebraicSystem;
+pub(crate) use kernel::KERNEL_PROVENANCE;
+pub use kernel::{CanonicalKernel, KernelDiagnostics, KernelRequest, KernelSolution};
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 

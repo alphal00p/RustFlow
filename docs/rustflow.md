@@ -26,6 +26,12 @@ and integrates its coefficient hierarchy directly. The recurrence clears
 denominators once per physical row and shares those finite polynomials between
 epsilon orders; it does not construct a dense augmented matrix.
 
+For canonical d-log systems, `RustFlow::transport_from` and
+`RustFlow::evaluate_single_pass` offer a second, opt-in route: one numerical
+pass of the [canonical kernel](canonical-kernel.md) through shared references,
+with an error estimate from that pass instead of an independent profile and
+without writing to a bank. `evaluate_to` remains the checked interface.
+
 `KinematicDerivative` derives invariant derivatives from an integral family,
 including the change of the external Gram matrix. The older
 `parameter_derivative` deliberately keeps scalar products fixed for auxiliary
