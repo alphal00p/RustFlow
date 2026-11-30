@@ -5221,10 +5221,11 @@ fn letter_rounding_counts_the_rounded_factors_of_every_term() -> Result<()> {
     // double-double arithmetic (true/reported 1.9 at P = 16 in MPFR, 1.1 at
     // P = 36 in double-double). The terms now enter the estimate with their
     // factor counts. Along the review's segments the exact restriction of the
-    // letter's norm has a degree up to 2P: with x and y moving together its
-    // zeros are not resolved by the root finder from P = 48 on
-    // (Error::Numerical), and with x moving alone its exact segment decision
-    // takes tens of seconds from P = 36 on. Segments along which x and y stay
+    // letter's norm has a degree up to 2P: with x moving alone its zeros are
+    // not resolved by the root finder from P = 40 on (Error::Numerical), and
+    // its exact segment decision takes tens of seconds from P = 36 on; with x
+    // and y moving together the transports complete within their errors up to
+    // P = 64 in double-double and P = 80 in MPFR. Segments along which x and y stay
     // fixed, and the letter moves through u or w, reach P = 64 at the cost of
     // a quadratic norm: x^P - y^P
     // times a moving u (its derivative coefficients) and x^P - y^P plus a

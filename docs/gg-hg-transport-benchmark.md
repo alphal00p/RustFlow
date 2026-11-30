@@ -765,12 +765,13 @@ Measured in one session at a load of 135 to 570 (one-minute load average)
 against the kernel before (`fe757fb0`), on the 1,236 grid transports per
 setting and two process runs of the bank scenario per kernel: the exact sheets
 with the per-component domain (`944bf95d`), and the wide accounts with the
-other fixes of the estimates (`cf537003` against `789b5108`), leave every field
+other fixes of the estimates (`efc28912` against `73c34b07`), leave every field
 of all 2,472 grid records and of all 800 bank records except the times
-identical. The factor counts (`789b5108`) change error fields, and where the
+identical. The factor counts (`73c34b07`) change error fields, and where the
 larger estimate of a `P + Q m` part sends it to its exact restrictions, values
 far below their errors. In the grid: the rounding share of 1,758 records
-(median factor 1.05, at most 2.96, down to 0.007 where exact restrictions take
+(median factor 1.43 over the records that change, 1.05 over all 2,428, at most 2.96,
+down to 0.007 where exact restrictions take
 over), the truncation share of 219, and the largest reported error of 2,137,
 by at most `1e-3` relative in all but five nonplanar records and by 42 percent
 at most (a nonplanar collinear record at 16/4 whose largest error comes from
