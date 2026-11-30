@@ -1,7 +1,7 @@
 use feynkit_graph::{
-    DiagramCut, DiagramCutSide, DiagramEdge, DiagramEndpoint, DiagramHalfEdge,
-    DiagramSpectatorCut, DiagramVertex, EdgeId, ExternalLeg, ExternalState, FeynmanDiagram,
-    FeynmanDiagramBuilder, symbols,
+    DiagramCut, DiagramCutSide, DiagramEdge, DiagramEndpoint, DiagramHalfEdge, DiagramSpectatorCut,
+    DiagramVertex, EdgeId, ExternalLeg, ExternalState, FeynmanDiagram, FeynmanDiagramBuilder,
+    symbols,
 };
 use feynkit_kinematics::Kinematics;
 use feynkit_model::Model;
