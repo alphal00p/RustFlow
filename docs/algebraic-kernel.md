@@ -181,7 +181,8 @@ modulus in `[2^-400, 2^400]`; the same domain, checked for the boundary, its
 errors, the constants and entries of the connection, the radicands of complex
 roots, the Taylor coefficients of the solution and its values at the end of
 every chart. Where a number leaves it, the call is repeated in multiprecision
-arithmetic, whose exponents have no limit.
+arithmetic, whose exponents have no limit. Products of roots carry their binary
+exponent: only the complete ones have to lie in the domain.
 
 Multiprecision numbers have a fixed size of 3 to 8 limbs of 64 bits, kept in
 place; beyond 508 bits, and for boundary numbers with binary exponents above
@@ -595,7 +596,8 @@ estimate could make:
 - entries of nearby roots that cancel by up to 30 digits;
 - complex roots turning around the origin, products of them, radicands `10^-1100`
   from the negative real axis on either side, dependent roots and roots of
-  squares, constant radicands;
+  squares, constant radicands, and products of twelve complex roots whose partial
+  products leave the binary64 range;
 - coordinates of `10^400`, segments of length `10^-2000`, compensating constants of
   `10^700`, and components of one block that differ by `10^100`;
 - boundary errors down to `10^-5000`, precisions up to 190 digits, rational

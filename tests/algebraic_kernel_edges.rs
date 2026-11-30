@@ -1797,6 +1797,46 @@ fn dependent_and_reducible_roots() {
     }
 }
 
+/// Products of many complex roots whose partial products leave the binary64 range, in
+/// either direction: the complete ones do not.
+#[test]
+fn partial_products_of_roots_have_any_size() {
+    let names = (0..12).map(|i| format!("r{i}")).collect::<Vec<_>>();
+    let product = names.join("*");
+    let sheets = names
+        .iter()
+        .map(|name| (name.as_str(), RootSheet::Principal))
+        .collect::<Vec<_>>();
+    let (start, end) = (point(&[("x", "0")]), point(&[("x", "1")]));
+    let (small, large) = ("𝑖/2^380", "𝑖*2^380");
+    let varying = [small, large].map(|radicand| format!("(x+1)*{radicand}"));
+    for (what, first, last, integral) in [
+        ("small ones first", small, large, (-1, 1)),
+        ("large ones first", large, small, (-1, 1)),
+        ("varying ones", &varying[0], &varying[1], (-127, 7)),
+    ] {
+        let roots = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), if i < 6 { first } else { last }))
+            .collect::<Vec<_>>();
+        let s = system(&[("x", &[&["0", "0"], &[&product, "0"]])], &roots);
+        let kernel = kernel(&s, 1);
+        for (digits, guard) in [(16, 4), (20, 6), (26, 0), (30, 10), (60, 20)] {
+            exact_case(
+                &kernel,
+                &start,
+                &end,
+                Some(&germ(&sheets)),
+                &[vec![P.i(1), P.zero()]],
+                &[vec![P.i(1), ratio(integral.0, integral.1)]],
+                &options(digits, guard),
+                &format!("{what}, {digits}+{guard}"),
+            );
+        }
+    }
+}
+
 /// Connections that are not of the expected form are refused, not expanded.
 #[test]
 fn unsupported_connections_are_refused() {

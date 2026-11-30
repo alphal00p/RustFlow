@@ -67,7 +67,10 @@ enum RootValue<N> {
     },
 }
 
-/// `i^phase * modulus * complex` of a product of registered roots.
+/// `i^phase * modulus * complex` of a product of registered roots. The exponent of the
+/// modulus also holds that of the complex number, whose larger part is
+/// [near one](balanced): a product of many roots can leave the range of the arithmetic
+/// that its last factors bring it back to.
 struct MonomialValue<N> {
     phase: u8,
     modulus: Scaled<N>,
@@ -928,10 +931,13 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                             value.modulus = ar.scaled_mul(&value.modulus, modulus);
                         }
                         RootValue::Complex { real, imaginary } => {
-                            value.complex = Some(match value.complex {
+                            let product = match value.complex {
                                 None => (real.clone(), imaginary.clone()),
                                 Some((x, y)) => complex_product(ar, (&x, &y), (real, imaginary)),
-                            });
+                            };
+                            let (product, exponent) = balanced(ar, product);
+                            value.modulus.exponent += exponent;
+                            value.complex = Some(product);
                         }
                     }
                 }
@@ -1429,6 +1435,33 @@ fn complex_product<A: RealArithmetic>(
     (
         ar.sub(&ar.mul(a, c), &ar.mul(b, d)),
         ar.add(&ar.mul(a, d), &ar.mul(b, c)),
+    )
+}
+
+/// A complex number over the power of two that brings its larger part near one, where the
+/// range of the arithmetic is limited, and the exponent of that power.
+fn balanced<A: RealArithmetic>(
+    ar: A,
+    (x, y): (A::Number, A::Number),
+) -> ((A::Number, A::Number), i64) {
+    let exponent = [&x, &y]
+        .into_iter()
+        .filter(|part| !ar.is_zero(part))
+        .map(|part| {
+            let part = Scaled {
+                value: part.clone(),
+                exponent: 0,
+            };
+            ar.normalized(part).exponent
+        })
+        .max()
+        .unwrap_or(0);
+    if exponent == 0 {
+        return ((x, y), 0);
+    }
+    (
+        (ar.shifted(&x, -exponent), ar.shifted(&y, -exponent)),
+        exponent,
     )
 }
 
