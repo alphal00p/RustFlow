@@ -991,9 +991,28 @@ impl BoundaryIdentity {
         Ok(())
     }
 
-    pub(crate) fn validate_point(&self, point: &CachedPoint) -> Result<()> {
+    /// Check that `point` can carry a boundary of this identity before any
+    /// work is spent on it, in this order:
+    ///
+    /// - the point itself is well formed ([`CachedPoint::validate`]);
+    /// - its coordinates name exactly the system variables
+    ///   ([`Error::InvalidInput`] otherwise, also for symbols of another
+    ///   namespace). Exact and derived coordinates are used as they are,
+    ///   finite numerical ones as the exact values of their rounded
+    ///   components;
+    /// - with registered roots, the point carries a germ that names exactly
+    ///   those roots and is no branch point of them;
+    /// - the identity's nonzero conditions hold at the point;
+    /// - for a dense system, the point is no pole or algebraic branch point
+    ///   of its matrix.
+    ///
+    /// This is the point check of [`CachedBoundary::validate`], so a target
+    /// that passes it is accepted as the point of a transported boundary;
+    /// whether a path reaches it is decided by the transport.
+    pub fn validate_point(&self, point: &CachedPoint) -> Result<()> {
         point.validate()?;
-        self.validate_root_point(point)?;
+        // The coordinate names first: a missing or foreign variable would
+        // otherwise surface as a radicand that is not a constant.
         let coordinates = point.rounded_coordinates_as_exact()?;
         if coordinates
             .keys()
@@ -1005,6 +1024,7 @@ impl BoundaryIdentity {
                 "cached point coordinates do not match the system".into(),
             ));
         }
+        self.validate_root_point(point)?;
         crate::physical_conditions::validate_conditions_at(
             &self.0.conditions,
             self.0.system.epsilon(),

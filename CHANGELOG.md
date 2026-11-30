@@ -35,6 +35,16 @@
   exact-coordinate hits and reindexing, never read from the provenance, and defaults to `Supplied` when deserialized without
   it. A kernel boundary's provenance records its hop count and its origin instead of nesting every hop. The binary boundary
   cache format is version 9.
+- Higgs+jet physical helpers (`docs/gg-hg-physical-helpers.md`): `PluginFamilyKind::physical_root_sheets` and
+  `HiggsJetIntegralSystem::physical_root_germ` (the `+i0` root-sheet rule of the form-factor projector, which now uses them);
+  `HiggsJetChamber`, `PluginFamilyKind::chamber` and `HiggsJetIntegralSystem::chamber` (signs of `s`, `t`, `u` and of every
+  linear radicand, including `s - b` and `4 - b + s` for the nonplanar family; a necessary, not sufficient, test for straight paths,
+  meant for callers' own banks; `HiggsJetIntegralSystem::evaluate` now admits only sources of the destination's chamber, with
+  unchanged results and cost, since its exact straight-path admission runs first and already rejects sources across those
+  surfaces); `PLANAR_MATHEMATICAL_FINGERPRINT`, `NONPLANAR_MATHEMATICAL_FINGERPRINT` and
+  `PluginFamilyKind::mathematical_fingerprint`; `PluginFamilyKind::registered_roots`, `HiggsJetIntegralSystem::roots` and a public
+  `gg_hg::data::get`; a public `BoundaryIdentity::validate_point`; `HiggsJetFormFactors::from_systems` (no second load of both
+  systems) and `evaluate` with the three nonplanar boundaries that carry weight (`uses_first_nonplanar_crossing`).
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one

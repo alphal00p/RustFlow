@@ -1,7 +1,7 @@
 //! Native canonical boundary generation and physical transport for Higgs + jet.
 //! The embedded inputs contain exact mathematics and coordinates only. Numerical
 //! reference values are deliberately held in a different, unlinked fixture.
-use super::{PluginBasisMap, PluginFamilyKind};
+use super::{HiggsJetChamber, PluginBasisMap, PluginFamilyKind};
 use crate::algebraic::{CanonicalAlgebraicSystem, SquareRoot};
 use crate::transport_cache::{
     CachedBoundary, CachedPoint, EpsilonRange, RootGerm, RootSheet, ScaledDistance,
@@ -127,6 +127,75 @@ impl HiggsJetIntegralSystem {
 
     pub fn canonical_system(&self) -> &CanonicalAlgebraicSystem {
         &self.canonical
+    }
+
+    /// The registered square roots of this system, in the order of its root
+    /// generators, as symbols of the namespace it was loaded in with their
+    /// exact radicands. [`PluginFamilyKind::registered_roots`] gives the same
+    /// roots as text without loading a system.
+    pub fn roots(&self) -> &[SquareRoot] {
+        self.canonical.roots()
+    }
+
+    /// The exact real coordinates `(s, t, b)` of `point`.
+    fn exact_coordinates(&self, point: &BTreeMap<Symbol, Atom>) -> Result<[Rational; 3]> {
+        if point.len() != 3 {
+            return Err(Error::InvalidInput(
+                "a Higgs-jet point gives exactly s, t and b".into(),
+            ));
+        }
+        let mut values = Vec::with_capacity(3);
+        for symbol in self.map.coordinates {
+            let value = point
+                .get(&symbol)
+                .ok_or_else(|| Error::InvalidInput("missing physical coordinate".into()))?
+                .together()
+                .cancel();
+            if let AtomView::Num(n) = value.as_view()
+                && let symbolica::coefficient::Coefficient::Complex(c) =
+                    n.get_coeff_view().to_owned()
+                && c.im.is_zero()
+            {
+                values.push(c.re);
+            } else {
+                return Err(Error::Unsupported(
+                    "Higgs-jet coordinates must be exact real rationals".into(),
+                ));
+            }
+        }
+        let [s, t, b]: [Rational; 3] = values.try_into().expect("three coordinates");
+        Ok([s, t, b])
+    }
+
+    /// The physical (`+i0`) root germ of this system at the exact real point
+    /// `(s, t, b)`, with the rule of
+    /// [`PluginFamilyKind::physical_root_sheets`]. Fails with
+    /// [`Error::Unsupported`] at a branch point of a registered root.
+    pub fn physical_root_germ(&self, point: &BTreeMap<Symbol, Atom>) -> Result<RootGerm> {
+        let [s, t, b] = self.exact_coordinates(point)?;
+        let sheets = self.map.kind.physical_root_sheets(&s, &t, &b)?;
+        if sheets.len() != self.map.roots.len() {
+            return Err(Error::InvalidInput(
+                "physical root sheets disagree with the registered roots".into(),
+            ));
+        }
+        Ok(RootGerm {
+            sheets: self
+                .map
+                .roots
+                .iter()
+                .map(|root| root.symbol)
+                .zip(sheets)
+                .collect(),
+        })
+    }
+
+    /// The chamber of the exact real point `(s, t, b)`; see
+    /// [`HiggsJetChamber`]. [`Self::evaluate`] admits only sources in the
+    /// chamber of the destination.
+    pub fn chamber(&self, point: &BTreeMap<Symbol, Atom>) -> Result<HiggsJetChamber> {
+        let [s, t, b] = self.exact_coordinates(point)?;
+        HiggsJetChamber::of(self.map.kind, &s, &t, &b)
     }
 
     /// Certificate of immutable equations, ordered basis maps and conventions.
@@ -492,8 +561,11 @@ impl HiggsJetIntegralSystem {
         Ok(boundary)
     }
 
-    /// Straight regular transport within the same real invariant-sign chamber.
-    /// Root-domain and sheet checks remain those of the shared continuation engine.
+    /// Straight regular transport within the same real invariant-sign chamber
+    /// ([`Self::chamber`]: the signs of `s`, `t`, `u` and of every linear
+    /// radicand, which for the nonplanar family include `s - b` and
+    /// `4 - b + s`). Root-domain and sheet checks remain those of the shared
+    /// continuation engine.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &self,
@@ -521,24 +593,6 @@ impl HiggsJetIntegralSystem {
             &policy,
         )
     }
-
-    fn chamber(&self, point: &BTreeMap<Symbol, Atom>) -> Result<Vec<std::cmp::Ordering>> {
-        let [s, t, b] = self.map.coordinates.map(|s| {
-            point
-                .get(&s)
-                .cloned()
-                .ok_or_else(|| Error::InvalidInput("missing physical coordinate".into()))
-        });
-        let (s, t, b) = (s?, t?, b?);
-        [s.clone(),t.clone(),&b-&s-&t,b.clone(),Atom::num(4)-b].into_iter().map(|a| {
-            let a = a.together().cancel();
-            if let AtomView::Num(n) = a.as_view()
-                && let symbolica::coefficient::Coefficient::Complex(c) = n.get_coeff_view().to_owned()
-                && c.im.is_zero() && !c.re.is_zero()
-            { return Ok(c.re.cmp(&Rational::from(0))); }
-            Err(Error::Unsupported("the Higgs-jet straight-path policy requires nonzero exact real invariants away from b=4".into()))
-        }).collect()
-    }
 }
 
 #[cfg(test)]
@@ -546,12 +600,20 @@ mod tests {
     use super::*;
     #[test]
     fn portable_mathematics_certificate_matches_independent_protocol() {
+        // The pinned public constants are the certificates of the
+        // authenticated data of this build.
+        for kind in [PluginFamilyKind::Planar, PluginFamilyKind::Nonplanar] {
+            assert_eq!(
+                mathematical_fingerprint(kind),
+                kind.mathematical_fingerprint()
+            );
+        }
         assert_eq!(
-            mathematical_fingerprint(PluginFamilyKind::Planar),
+            super::super::PLANAR_MATHEMATICAL_FINGERPRINT,
             "b77f8d97fadc07001ebf3cd87e68ed5338b40a4b0d58fb06a8636956fbd87dc8"
         );
         assert_eq!(
-            mathematical_fingerprint(PluginFamilyKind::Nonplanar),
+            super::super::NONPLANAR_MATHEMATICAL_FINGERPRINT,
             "ab5364501a91e2e7c0960f2f8b84fe14f039321153145e62e55c75ecc4521958"
         );
     }
