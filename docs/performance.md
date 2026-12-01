@@ -555,6 +555,23 @@ nearest neighbour in a bank of old-grid records a point took 0.11 to 0.16 s at
 keeps the raw records. The kernel is a separate opt-in route with estimated
 evidence; the checked call itself is not faster than above.
 
+### Single-pass transport of a general algebraic system
+
+The [algebraic kernel](algebraic-kernel.md) transports systems that are not in
+canonical form. On the two-loop QCD Higgs+jet system with a massive quark (447
+masters, 35 roots, elliptic blocks in `A_0`), one thread of a busy host took 0.3 to
+1.3 s for a segment between a boundary record and a point next to it in
+double-double arithmetic, and 0.7 to 6.1 s at 30 + 10 digits; 2 to 8 s and 10 to 39 s
+for the segments of 5 to 15 charts around thresholds and in soft and collinear
+corners. The general route takes 360 to 640 s for the first kind, 1100 s to more
+than two hours for the second, of which the exact preparation of the segment is
+about 300 s; `prepare_connection` and `prepare_segment` reduce that part to 4 s,
+after 10 to 15 s once per system. The kernel's construction takes 8 to 44 s once.
+Both routes agree to 41 to 71 digits on nine segments, and double-double results
+lie within 0.039 of their reported errors of 316-bit transports at every coefficient of
+42 segments. [Cost](algebraic-kernel.md#cost),
+[report](../reports/performance/2026-11-30-algebraic-kernel/README.md).
+
 ### Why fewer rejected steps did not improve the measured segment
 
 A shared step-growth proposal was tested on one saved, expensive segment of the 75-master ZMZ system, using the identical 375 starting coefficients, root sheets and endpoint at 60 working digits/order 56. Both modes used one frozen instrumented binary based on revision `4ff74ea` on CPU 35, with unchanged pole bounds and numerical acceptance checks. The candidate capped each proposal at twice the previous accepted step.

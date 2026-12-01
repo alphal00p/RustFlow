@@ -17,3 +17,13 @@ DiffExp source is GPL-3.0-or-later and is not copied or translated into this
 MIT implementation. Numerical reference fixtures identify their upstream
 source, settings, recorded precision and validation evidence. This project's
 MIT license does not relicense the upstream package.
+
+The data in fixtures/qcd-hj are differential equations and values of the master
+integrals of Higgs-plus-jet production through a massive quark loop. The equations
+come from the DiffExp sessions of the plugin linlo_pp_hj, the values from the
+dataset "LINLO_pp_hj_boundary_conditions", V. Hirschi, UCLouvain Dataverse,
+version 1.0, 2022, doi:10.14428/DVN/046TAO. Their author grants both under the BSD
+Zero Clause License (0BSD): see fixtures/qcd-hj/LICENSE.md. As a courtesy, and not
+as a condition of the license, please cite the dataset and R. Bonciani,
+V. Del Duca, H. Frellesvig, M. Hidding, V. Hirschi, F. Moriello, G. Salvatori,
+G. Somogyi and F. Tramontano, arXiv:2206.10490.

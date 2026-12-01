@@ -48,6 +48,7 @@ use symbolica::prelude::*;
 mod arithmetic;
 mod chart;
 mod connection;
+mod general;
 mod series;
 mod singular;
 #[cfg(test)]
@@ -58,6 +59,7 @@ use arithmetic::*;
 use arithmetic::Ring;
 use chart::*;
 use connection::*;
+pub use general::AlgebraicKernel;
 use series::*;
 use singular::*;
 
@@ -86,6 +88,9 @@ const CONJUGATE_SHARE: f64 = 1e-3;
 /// [`crate::RustFlow::transport_from`]. Text for people only: the evidence
 /// kind is the typed [`crate::transport_cache::EvidenceKind`].
 pub(crate) const KERNEL_PROVENANCE: &str = "single numerical pass of the canonical kernel";
+/// The same for the [`AlgebraicKernel`].
+pub(crate) const ALGEBRAIC_KERNEL_PROVENANCE: &str =
+    "single numerical pass of the algebraic kernel";
 
 // ---------------------------------------------------------------------------
 // Exact data
@@ -671,7 +676,8 @@ pub struct KernelDiagnostics {
     pub working_bits: u32,
     /// Decimal digits of the local error budget of the accepted run:
     /// `digits + guard_digits`, or fewer after a double-double run was
-    /// repeated with a relaxed budget.
+    /// repeated with a relaxed budget. The algebraic kernel takes more for a path
+    /// that amplifies local errors by more than the guard digits.
     pub budget_digits: u32,
     /// Largest Taylor order of any chart.
     pub series_order: usize,
@@ -680,11 +686,15 @@ pub struct KernelDiagnostics {
     /// Upper bound of the integral along the path of the weighted operator
     /// norm `max_{e,i} sum_j |A_ij| w_{e-1,j} / w_{e,i}` of the connection,
     /// with `w = max(1, |boundary|)`, from the suprema of the connection
-    /// entries on quarters of every chart.
+    /// entries on quarters of every chart. For the algebraic kernel, the
+    /// logarithm of `amplification`.
     pub integrated_norm: f64,
     /// Weighted bound on the growth of an error along the path, from that
     /// norm: `sum_{k < orders} integrated_norm^k / k!`. The reported errors
-    /// use the componentwise bound where it is smaller.
+    /// use the componentwise bound where it is smaller. For the algebraic
+    /// kernel, the product over the charts of the largest growth bound of a
+    /// strongly connected block of `A_0`, a measure of the conditioning that
+    /// its reported errors do not use.
     pub amplification: f64,
     /// Inherited boundary error on the weighted scale, before amplification.
     pub inherited_error: f64,
@@ -695,7 +705,8 @@ pub struct KernelDiagnostics {
     /// Arithmetics abandoned for insufficient precision before this run.
     pub precision_escalations: usize,
     /// Double-double runs repeated with a relaxed local budget, because
-    /// rounding alone exceeded the requested budget, before this run.
+    /// rounding alone exceeded the requested budget, before this run. The
+    /// algebraic kernel continues a run with the relaxed budget.
     pub budget_relaxations: usize,
 }
 

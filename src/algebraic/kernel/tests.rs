@@ -2532,3 +2532,128 @@ fn principal_roots_at_the_ends_take_their_sheets_from_the_exact_values() {
         assert!(matches!(refusal, Some(Error::Numerical(_))), "{refusal:?}");
     }
 }
+
+/// The binary64 zeros that select the steps of general connections against the
+/// exact ones: distances from the segment agree to `DISTANCE_ACCURACY`.
+#[test]
+fn approximate_zeros_keep_their_distances_from_the_segment() {
+    use super::singular::approximate_zeros;
+    let rational = |n: i64, d: i64| Rational::from((n, d));
+    // The product of (x - re)^2 + im^2, or of x - re.
+    let product = |zeros: &[(Rational, Rational)], leading: &Rational| {
+        let mut result = vec![leading.clone()];
+        for (re, im) in zeros {
+            let factor = if im.is_zero() {
+                vec![-re.clone(), Rational::one()]
+            } else {
+                vec![
+                    &(re * re) + &(im * im),
+                    &Rational::from(-2) * re,
+                    Rational::one(),
+                ]
+            };
+            let mut next = vec![Rational::zero(); result.len() + factor.len() - 1];
+            for (i, a) in result.iter().enumerate() {
+                for (j, b) in factor.iter().enumerate() {
+                    next[i + j] = &next[i + j] + &(a * b);
+                }
+            }
+            result = next;
+        }
+        result
+            .into_iter()
+            .map(|c| (c, Rational::zero()))
+            .collect::<Vec<_>>()
+    };
+    let check = |zeros: &[(Rational, Rational)], leading: Rational, expected: bool, what: &str| {
+        let Some(found) = approximate_zeros(&product(zeros, &leading)) else {
+            assert!(!expected, "{what}: not found");
+            return;
+        };
+        let p = Precision { bits: 256 };
+        let exact = zeros
+            .iter()
+            .flat_map(|(re, im)| [(re.clone(), im.clone()), (re.clone(), -im.clone())])
+            .map(|(re, im)| Ring::rational(p, &re, &im))
+            .collect::<Vec<_>>();
+        let (found, radii): (Vec<_>, Vec<_>) = found
+            .iter()
+            .map(|((re, im), radius)| (Ring::rational(p, re, im), *radius))
+            .unzip();
+        for zero in &exact {
+            let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
+            let distance = (re - re.clamp(0.0, 1.0)).hypot(im);
+            let distances = found
+                .iter()
+                .map(|other| p.norm(&Arithmetic::sub(p, zero, other)).to_f64())
+                .collect::<Vec<_>>();
+            let nearest = distances.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(nearest <= 1e-6 * distance, "{what}: {re} {im} {nearest:e}");
+            let mut included = distances.iter().zip(&radii);
+            assert!(included.any(|(distance, radius)| distance <= radius));
+        }
+        for zero in &found {
+            let nearest = exact
+                .iter()
+                .map(|other| p.norm(&Arithmetic::sub(p, zero, other)).to_f64())
+                .fold(f64::INFINITY, f64::min);
+            let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
+            let distance = (re - re.clamp(0.0, 1.0)).hypot(im);
+            assert!(nearest <= 1e-6 * distance, "{what}: {re} {im} {nearest:e}");
+        }
+    };
+    let mut state = 0x0123_4567_89AB_CDEF_u64;
+    let mut random = |size: i64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % (2 * size as u64 + 1)) as i64 - size
+    };
+    for case in 0..60 {
+        let count = 2 + case % 6;
+        let zeros = (0..count)
+            .map(|_| {
+                let re = rational(random(900), 37);
+                let im = rational(random(700), 53);
+                if im.is_zero() && re >= Rational::zero() && re <= Rational::one() {
+                    (rational(7, 5), im)
+                } else {
+                    (re, im)
+                }
+            })
+            .collect::<Vec<_>>();
+        check(
+            &zeros,
+            rational(1 + random(50).abs(), 7),
+            false,
+            &format!("random {case}"),
+        );
+    }
+    // A cluster far from the segment, and the scales of a two-loop system.
+    let cluster = (0..5)
+        .map(|k| (rational(-100_000_000 + k, 1), rational(k * k, 3)))
+        .collect::<Vec<_>>();
+    check(&cluster, rational(3, 1), true, "cluster");
+    // Zeros of very different size, and repeated ones.
+    let spread = [1, 40, 1_000, 1_000_000]
+        .map(|k| (rational(-k, 1), rational(k, 7)))
+        .to_vec();
+    check(&spread, rational(1, 1), false, "spread");
+    let repeated = vec![
+        (rational(3, 1), Rational::zero()),
+        (rational(3, 1), Rational::zero()),
+        (rational(-2, 1), rational(1, 1)),
+        (rational(-2, 1), rational(1, 1)),
+        (rational(9, 2), Rational::zero()),
+    ];
+    check(&repeated, rational(5, 3), true, "repeated");
+    let power = vec![(rational(17, 5), Rational::zero()); 6];
+    check(&power, rational(1, 9), true, "power");
+    // A pair that binary64 cannot keep apart from the segment is left to the
+    // refined zeros.
+    let near = vec![
+        (rational(1, 2), rational(1, 1_000_000_000_000)),
+        (rational(-5, 1), Rational::zero()),
+    ];
+    check(&near, rational(1, 1), false, "near");
+}
