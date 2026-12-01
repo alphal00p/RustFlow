@@ -4,6 +4,7 @@
 mod coefficient;
 mod parametric;
 mod substitution;
+mod support_probe;
 mod symmetry;
 
 use crate::family::{ConvertedFamily, substitute};
@@ -20,6 +21,7 @@ use rustred::solver::{
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use substitution::ExactSubstitution;
 use substitution::{AdaptivePlan, Direction, ForwardReason};
+use support_probe::{ProbeBudget, ProofBudget, Witness};
 use symbolica::prelude::*;
 
 pub(crate) fn reduce(
@@ -540,6 +542,8 @@ fn solve<const N: usize>(
         }
         restart = Some((bank, done, remaining));
     }
+    let mut support_budget = (restart.is_none() && substitution == ExactSubstitution::Adaptive)
+        .then(ProbeBudget::default);
     if let Some((mut restored, done, remaining)) = restart {
         let array = |i: Integral| {
             i.0.as_slice()
@@ -1089,14 +1093,19 @@ fn solve<const N: usize>(
                     last_saved = std::time::Instant::now();
                 }
                 let mut expander = Expander::new(&result, context)?.with_substitution(substitution);
-                frontier = BTreeSet::new();
                 let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
-                let filtered = if let Some(previous) = &frontier_cache.targets {
-                    expander.expand_weighted(previous, active_lines)?
+                let has_lower = structural.iter().any(|i| line_count(i) < active_lines);
+                let (support, filtered) = if let Some(previous) = &frontier_cache.targets {
+                    supported_rows(expander.expand_weighted(previous, active_lines)?)
                 } else {
-                    expander.expand_many(&roots, active_lines)?
+                    expander.expand_frontier(
+                        &roots,
+                        active_lines,
+                        support_budget.as_mut(),
+                        |support| !has_lower && support.iter().all(|i| !unsearched(i)),
+                    )?
                 };
-                frontier.extend(filtered.values().flat_map(|terms| terms.keys()).cloned());
+                frontier = support;
                 let unfinished = frontier
                     .iter()
                     .any(|i| line_count(i) == active_lines && unsearched(i));
@@ -1110,21 +1119,25 @@ fn solve<const N: usize>(
                             .filter(|i| line_count(i) < active_lines)
                             .collect();
                     } else {
-                        frontier.clear();
-                        let full = if structural.iter().all(|i| line_count(i) >= active_lines) {
-                            filtered
+                        let (support, full) = if has_lower {
+                            expander.expand_frontier(
+                                &roots,
+                                0,
+                                support_budget.as_mut(),
+                                |support| support.iter().all(|i| !unsearched(i)),
+                            )?
                         } else {
-                            expander.expand_many(&roots, 0)?
+                            (frontier, filtered)
                         };
-                        frontier.extend(full.values().flat_map(|terms| terms.keys()).cloned());
+                        frontier = support;
                         if frontier.iter().all(|i| !unsearched(i)) {
-                            completed_expansions = Some(full);
+                            completed_expansions = full;
                         }
                     }
                 } else {
                     // Preserve searched residuals too: their coefficients are
                     // needed even though they do not drive another search.
-                    frontier_cache.targets = Some(filtered);
+                    frontier_cache.targets = filtered;
                 }
             }
             pending = frontier
@@ -1317,6 +1330,41 @@ use coefficient::{Coefficient, CoefficientField};
 use std::sync::Arc;
 use symbolica::poly::PolyVariable;
 type Terms = BTreeMap<Integral, Coefficient>;
+type Expansions = BTreeMap<Integral, Terms>;
+type FrontierExpansion = (BTreeSet<Integral>, Option<Expansions>);
+
+fn supported_rows(rows: Expansions) -> FrontierExpansion {
+    let support = rows
+        .values()
+        .flat_map(|terms| terms.keys())
+        .cloned()
+        .collect();
+    (support, Some(rows))
+}
+
+struct ExactPlan {
+    order: Vec<Integral>,
+    retained: BTreeSet<Integral>,
+    terminals: usize,
+    direction: Direction,
+}
+
+enum ForwardError {
+    Exact(Error),
+    Budget,
+}
+
+impl ForwardError {
+    fn budget(_reason: &'static str) -> Self {
+        Self::Budget
+    }
+}
+
+impl From<Error> for ForwardError {
+    fn from(error: Error) -> Self {
+        Self::Exact(error)
+    }
+}
 
 /// Exact expansions at one fixed sector threshold. A skipped exact-expansion
 /// round may append rules without invalidating these weighted seeds. Replacing
@@ -1359,31 +1407,66 @@ struct CoefficientSum {
     bins: Vec<Option<Coefficient>>,
 }
 impl CoefficientSum {
-    fn push(&mut self, mut value: Coefficient, field: &CoefficientField) {
+    fn push(&mut self, value: Coefficient, field: &CoefficientField) {
+        self.push_checked(value, field, &mut None)
+            .expect("unbounded sum");
+    }
+    fn push_checked(
+        &mut self,
+        mut value: Coefficient,
+        field: &CoefficientField,
+        proof: &mut Option<&mut ProofBudget>,
+    ) -> std::result::Result<(), &'static str> {
         // A binary carry tree adds comparable numbers of contributions. This
         // avoids repeatedly expanding a large running denominator for each
         // small contribution, and keeps only logarithmically many partial sums.
         for bin in &mut self.bins {
             if value.is_zero() {
-                return;
+                return Ok(());
             }
             if let Some(previous) = bin.take() {
-                value = field.add(&previous, &value);
+                value = add_checked(field, &previous, &value, proof)?;
             } else {
                 *bin = Some(value);
-                return;
+                return Ok(());
             }
         }
         if !value.is_zero() {
             self.bins.push(Some(value));
         }
+        Ok(())
     }
     fn finish(self, field: &CoefficientField) -> Coefficient {
+        self.finish_checked(field, &mut None)
+            .expect("unbounded sum")
+    }
+    fn finish_checked(
+        self,
+        field: &CoefficientField,
+        proof: &mut Option<&mut ProofBudget>,
+    ) -> std::result::Result<Coefficient, &'static str> {
         self.bins
             .into_iter()
             .flatten()
-            .fold(field.zero(), |sum, term| field.add(&sum, &term))
+            .try_fold(field.zero(), |sum, term| {
+                add_checked(field, &sum, &term, proof)
+            })
     }
+}
+
+fn add_checked(
+    field: &CoefficientField,
+    a: &Coefficient,
+    b: &Coefficient,
+    proof: &mut Option<&mut ProofBudget>,
+) -> std::result::Result<Coefficient, &'static str> {
+    if let Some(proof) = proof
+        && !a.is_zero()
+        && !b.is_zero()
+    {
+        proof.check_operation(a.as_rational(), b.as_rational(), true)?;
+    }
+    Ok(field.add(a, b))
 }
 struct Expander<'a> {
     reduction: &'a Reduction,
@@ -1478,29 +1561,71 @@ impl<'a> Expander<'a> {
             .remove(integral)
             .unwrap_or_default())
     }
-    fn expand_many(
-        &mut self,
-        integrals: &[Integral],
-        minimum_lines: usize,
-    ) -> Result<BTreeMap<Integral, Terms>> {
+    fn expand_many(&mut self, integrals: &[Integral], minimum_lines: usize) -> Result<Expansions> {
+        let plan = self.fresh_plan(integrals, minimum_lines)?;
+        self.expand_plan(integrals, plan)
+    }
+
+    fn fresh_plan(&self, integrals: &[Integral], minimum_lines: usize) -> Result<ExactPlan> {
         let (order, retained) = self.plan(integrals, minimum_lines)?;
         let terminals = retained
             .iter()
             .filter(|node| !self.reduction.rules.contains_key(*node))
             .count();
-        let backward = self
-            .substitution_direction(integrals, &order, &retained, terminals, None)?
-            .is_backward();
-        self.context.emit(Progress::SubstitutionPlan {
-            roots: integrals.len(),
-            retained_nodes: retained.len(),
+        let direction =
+            self.substitution_direction(integrals, &order, &retained, terminals, None)?;
+        self.emit_plan(
+            integrals,
+            retained.len(),
             terminals,
             minimum_lines,
-            backward,
+            direction,
+        )?;
+        Ok(ExactPlan {
+            order,
+            retained,
+            terminals,
+            direction,
+        })
+    }
+
+    fn emit_plan(
+        &self,
+        integrals: &[Integral],
+        retained_nodes: usize,
+        terminals: usize,
+        minimum_lines: usize,
+        direction: Direction,
+    ) -> Result<()> {
+        self.context.emit(Progress::SubstitutionPlan {
+            roots: integrals.len(),
+            retained_nodes,
+            terminals,
+            minimum_lines,
+            backward: direction.is_backward(),
             weighted: false,
-        })?;
-        if backward {
-            return self.expand_backward(integrals, &order, &retained);
+        })
+    }
+
+    fn expand_plan(&mut self, integrals: &[Integral], plan: ExactPlan) -> Result<Expansions> {
+        let ExactPlan {
+            order,
+            retained,
+            direction,
+            ..
+        } = plan;
+        self.expand_fresh_rows(integrals, &order, &retained, direction)
+    }
+
+    fn expand_fresh_rows(
+        &mut self,
+        integrals: &[Integral],
+        order: &[Integral],
+        retained: &BTreeSet<Integral>,
+        direction: Direction,
+    ) -> Result<Expansions> {
+        if direction.is_backward() {
+            return self.expand_backward(integrals, order, retained);
         }
         integrals
             .iter()
@@ -1509,12 +1634,141 @@ impl<'a> Expander<'a> {
                     integral.clone(),
                     self.expand_forward(
                         &BTreeMap::from([(integral.clone(), self.field.one())]),
-                        &order,
-                        &retained,
+                        order,
+                        retained,
                     )?,
                 ))
             })
             .collect()
+    }
+
+    fn expand_frontier(
+        &mut self,
+        roots: &[Integral],
+        minimum_lines: usize,
+        budget: Option<&mut ProbeBudget>,
+        needs_rows: impl FnOnce(&BTreeSet<Integral>) -> bool,
+    ) -> Result<FrontierExpansion> {
+        let plan = self.fresh_plan(roots, minimum_lines)?;
+        if let Some(budget) = budget
+            && matches!(
+                plan.direction,
+                Direction::Forward(ForwardReason::LiveEntries(_))
+            )
+            && let Some(certified) =
+                self.certify_frontier(roots, minimum_lines, &plan, budget, needs_rows)?
+        {
+            return Ok(certified);
+        }
+        self.expand_plan(roots, plan).map(supported_rows)
+    }
+
+    fn certify_frontier(
+        &mut self,
+        roots: &[Integral],
+        minimum_lines: usize,
+        plan: &ExactPlan,
+        budget: &mut ProbeBudget,
+        needs_rows: impl FnOnce(&BTreeSet<Integral>) -> bool,
+    ) -> Result<Option<FrontierExpansion>> {
+        let reduction = self.reduction;
+        let cancellation = &self.context.cancellation;
+        let Some(witness) = Witness::probe(
+            &reduction.rules,
+            &reduction.nonzero_conditions,
+            roots,
+            &plan.order,
+            &plan.retained,
+            budget,
+            cancellation,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut support = witness.support();
+        let Some(proof) = witness.proof_cone(self.variables.len(), budget, cancellation)? else {
+            return Ok(None);
+        };
+        // The optional proof owns its conversion cache. Declining it releases
+        // the exact coefficients before the ordinary traversal starts.
+        if !self.prove_frontier(roots, &proof, budget.proof(), &mut support)? {
+            return Ok(None);
+        }
+        drop(proof);
+        cancellation.check()?;
+        if !needs_rows(&support) {
+            return Ok(Some((support, None)));
+        }
+
+        let projected = if plan.terminals - support.len() >= plan.terminals.div_ceil(8) {
+            witness.output_cone(&support, budget, cancellation)?
+        } else {
+            None
+        };
+        drop(witness);
+        let rows = if let Some(cone) = projected {
+            let direction = self.substitution_direction(
+                roots,
+                &cone.order,
+                &cone.retained,
+                support.len(),
+                None,
+            )?;
+            self.emit_plan(
+                roots,
+                cone.retained.len(),
+                support.len(),
+                minimum_lines,
+                direction,
+            )?;
+            self.expand_fresh_rows(roots, &cone.order, &cone.retained, direction)?
+        } else {
+            self.expand_fresh_rows(roots, &plan.order, &plan.retained, plan.direction)?
+        };
+        let (actual, rows) = supported_rows(rows);
+        if actual != support {
+            return Err(Error::IncompleteReduction(
+                "certified native support differs from the exact rows".into(),
+            ));
+        }
+        Ok(Some((support, rows)))
+    }
+
+    fn prove_frontier(
+        &self,
+        roots: &[Integral],
+        cone: &support_probe::Projection,
+        budget: &mut ProofBudget,
+        support: &mut BTreeSet<Integral>,
+    ) -> Result<bool> {
+        if cone.order.is_empty() {
+            return Ok(true);
+        }
+        let mut proof_expander = Self {
+            reduction: self.reduction,
+            context: self.context,
+            variables: self.variables.clone(),
+            field: CoefficientField::new(self.variables.clone()),
+            coefficients: Default::default(),
+            substitution: self.substitution,
+        };
+        for root in roots {
+            self.context.cancellation.check()?;
+            if cone.retained.contains(root) {
+                let seed = BTreeMap::from([(root.clone(), self.field.one())]);
+                match proof_expander.expand_forward_checked(
+                    &seed,
+                    &cone.order,
+                    &cone.retained,
+                    Some(&mut *budget),
+                ) {
+                    Ok(row) => support.extend(row.into_keys()),
+                    Err(ForwardError::Exact(error)) => return Err(error),
+                    Err(ForwardError::Budget) => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
     }
     fn plan(
         &self,
@@ -1716,12 +1970,27 @@ impl<'a> Expander<'a> {
         order: &[Integral],
         retained: &BTreeSet<Integral>,
     ) -> Result<Terms> {
+        match self.expand_forward_checked(seeds, order, retained, None) {
+            Ok(terms) => Ok(terms),
+            Err(ForwardError::Exact(error)) => Err(error),
+            Err(ForwardError::Budget) => unreachable!("unbounded substitution"),
+        }
+    }
+
+    fn expand_forward_checked(
+        &mut self,
+        seeds: &Terms,
+        order: &[Integral],
+        retained: &BTreeSet<Integral>,
+        mut proof: Option<&mut ProofBudget>,
+    ) -> std::result::Result<Terms, ForwardError> {
         let mut out = BTreeMap::<Integral, CoefficientSum>::new();
         for (integral, coefficient) in seeds {
             if retained.contains(integral) {
                 out.entry(integral.clone())
                     .or_default()
-                    .push(coefficient.clone(), &self.field);
+                    .push_checked(coefficient.clone(), &self.field, &mut proof)
+                    .map_err(ForwardError::budget)?;
             }
         }
         for node in order.iter().rev() {
@@ -1732,30 +2001,47 @@ impl<'a> Expander<'a> {
             let Some(value) = out.remove(node) else {
                 continue;
             };
-            let value = value.finish(&self.field);
+            let value = value
+                .finish_checked(&self.field, &mut proof)
+                .map_err(ForwardError::budget)?;
             if value.is_zero() {
                 continue;
             }
-            for (child, coefficient) in terms {
+            for (index, (child, coefficient)) in terms.iter().enumerate() {
+                if proof.is_some() && index & 255 == 255 {
+                    self.context.cancellation.check()?;
+                }
                 if !retained.contains(child) {
                     continue;
                 }
                 let coefficient = self.coefficient(coefficient)?;
+                if let Some(proof) = &mut proof {
+                    proof
+                        .check_operation(value.as_rational(), coefficient.as_rational(), false)
+                        .map_err(ForwardError::budget)?;
+                }
                 let product = self.field.mul(&value, coefficient.as_ref());
                 if !product.is_zero() {
                     out.entry(child.clone())
                         .or_default()
-                        .push(product, &self.field);
+                        .push_checked(product, &self.field, &mut proof)
+                        .map_err(ForwardError::budget)?;
                 }
             }
         }
-        Ok(out
-            .into_iter()
-            .filter_map(|(integral, terms)| {
-                let coefficient = terms.finish(&self.field);
-                (!coefficient.is_zero()).then_some((integral, coefficient))
-            })
-            .collect())
+        let mut row = BTreeMap::new();
+        for (integral, terms) in out {
+            if proof.is_some() {
+                self.context.cancellation.check()?;
+            }
+            let coefficient = terms
+                .finish_checked(&self.field, &mut proof)
+                .map_err(ForwardError::budget)?;
+            if !coefficient.is_zero() {
+                row.insert(integral, coefficient);
+            }
+        }
+        Ok(row)
     }
 }
 fn coefficient_atom(c: &Coefficient) -> Atom {
@@ -1771,6 +2057,153 @@ fn coefficient_atom(c: &Coefficient) -> Atom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certified_frontier_recovers_unwitnessed_rows_and_lower_sectors() {
+        let i = |n| Integral(vec![n, 1]);
+        let [first, second, zero, identity, positive, negative] =
+            [100, 101, 102, 103, 104, 105].map(i);
+        let hidden = i(40);
+        let mixed = i(41);
+        let lower = Integral(vec![1, 0]);
+        let vanished = Atom::num(
+            Integer::from(2_147_483_647u64)
+                * Integer::from(1_000_000_007u64)
+                * Integer::from(1_000_000_009u64),
+        );
+        let a = (1..=24)
+            .map(|n| (i(n), Atom::num(1)))
+            .chain([
+                (hidden.clone(), vanished),
+                (mixed.clone(), Atom::num(-2)),
+                (positive.clone(), Atom::num(1)),
+                (negative.clone(), Atom::num(1)),
+                (lower.clone(), Atom::num(7)),
+            ])
+            .collect();
+        let b = (1..=24)
+            .map(|n| (i(n), Atom::num(2)))
+            .chain([(mixed.clone(), Atom::num(1))])
+            .collect();
+        let reduction = Reduction {
+            rules: BTreeMap::from([
+                (first.clone(), a),
+                (second.clone(), b),
+                (zero.clone(), BTreeMap::new()),
+                (positive, (50..54).map(|n| (i(n), Atom::num(1))).collect()),
+                (negative, (50..54).map(|n| (i(n), Atom::num(-1))).collect()),
+            ]),
+            ..Reduction::default()
+        };
+        let roots = [
+            first.clone(),
+            second.clone(),
+            zero.clone(),
+            identity.clone(),
+        ];
+        let context = RunContext::default();
+        let mut budget = ProbeBudget::default();
+        for limit in [0, usize::MAX] {
+            let mut expander = Expander::new(&reduction, &context)
+                .unwrap()
+                .with_max_backward_frontier(limit);
+            let filtered = expander.fresh_plan(&roots, 2).unwrap();
+            let (frontier, rows) = expander
+                .certify_frontier(&roots, 2, &filtered, &mut budget, |_| false)
+                .unwrap()
+                .unwrap();
+            assert!(rows.is_none());
+            assert!(frontier.contains(&hidden) && frontier.contains(&mixed));
+            assert!(frontier.contains(&identity) && !frontier.contains(&lower));
+            assert!((50..54).all(|n| !frontier.contains(&i(n))));
+            let full = expander.fresh_plan(&roots, 0).unwrap();
+            let (support, rows) = expander
+                .certify_frontier(&roots, 0, &full, &mut budget, |_| true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                support,
+                frontier.into_iter().chain([lower.clone()]).collect()
+            );
+            let rows = rows.unwrap();
+            assert_eq!(rows, expander.expand_many(&roots, 0).unwrap());
+            assert_eq!(coefficient_atom(&rows[&first][&mixed]), Atom::num(-2));
+            assert_eq!(coefficient_atom(&rows[&second][&mixed]), Atom::num(1));
+            assert!(rows[&zero].is_empty());
+        }
+    }
+
+    #[test]
+    fn a_partial_support_proof_falls_back_to_complete_exact_rows() {
+        let i = |n| Integral(vec![n]);
+        let roots = [i(1000), i(1001)];
+        let hidden = i(700);
+        let vanished = Atom::num(
+            Integer::from(2_147_483_647u64)
+                * Integer::from(1_000_000_007u64)
+                * Integer::from(1_000_000_009u64),
+        );
+        let wide: LinearCombination = (1..=320).map(|n| (i(n), Atom::num(1))).collect();
+        let mut reduction = Reduction::default();
+        for n in 400..640 {
+            reduction.rules.insert(i(n), wide.clone());
+        }
+        reduction.rules.insert(
+            roots[0].clone(),
+            (400..640)
+                .map(|n| (i(n), Atom::num(1)))
+                .chain([(hidden.clone(), vanished.clone())])
+                .collect(),
+        );
+        reduction.rules.insert(
+            roots[1].clone(),
+            (701..749).map(|n| (i(n), vanished.clone())).collect(),
+        );
+        let context = RunContext::default();
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let plan = expander.fresh_plan(&roots, 0).unwrap();
+        assert!(matches!(
+            plan.direction,
+            Direction::Forward(ForwardReason::LiveEntries(_))
+        ));
+
+        let mut budget = ProbeBudget::default();
+        let witness = Witness::probe(
+            &reduction.rules,
+            &[],
+            &roots,
+            &plan.order,
+            &plan.retained,
+            &mut budget,
+            &context.cancellation,
+        )
+        .unwrap()
+        .unwrap();
+        let cone = witness
+            .proof_cone(0, &mut budget, &context.cancellation)
+            .unwrap()
+            .unwrap();
+        let mut partial = witness.support();
+        assert!(!partial.contains(&hidden));
+        assert!(
+            expander
+                .prove_frontier(&roots[..1], &cone, budget.proof(), &mut partial)
+                .unwrap()
+        );
+        assert!(partial.contains(&hidden) && !partial.contains(&i(701)));
+        let mut limited = ProbeBudget::default();
+        limited.limit_proof_work(budget.usage().2);
+        let actual = expander
+            .expand_frontier(&roots, 0, Some(&mut limited), |_| {
+                panic!("the incomplete certificate must decline");
+            })
+            .unwrap();
+        let expected = supported_rows(expander.expand_many(&roots, 0).unwrap());
+        assert!(actual.0.contains(&i(701)) && actual.0.contains(&hidden));
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn family_bank_prunes_unreachable_equations_preserves_guards_and_validates_the_dag() {
