@@ -444,3 +444,26 @@ region coefficients individually; it is separate from the successful first
 sample above, whose closed-system planner selected nine leading boundary
 coefficients. Its timeout does not negate that sample result or establish the
 the later four-target Laurent acceptance.
+
+## Reachability in adaptive exact substitution
+
+The native graph preset first checks the retained dependency graph's live-entry
+and product estimates. When the full estimate admits backward substitution,
+it can refine the forward product bound by counting the retained edges
+reachable from each requested output. Separate outputs use separate bits.
+All starting integrals of one weighted output share a bit, so overlapping
+dependencies count once for that output. A cancelled coefficient can reduce
+the actual forward work further.
+
+The refinement reuses one word per node in batches of at most 64 outputs.
+It stops as soon as remaining forward work cannot change the choice and uses
+the original decision when the planner's work allowance cannot cover the
+refinement. It preserves earlier live-entry refusals that can trigger exact
+support certification. Numeric terminal limits continue to select their
+requested traversal. The adaptive complete-cache identity is versioned
+separately from the native raw search checkpoint keys.
+
+These estimates count coefficients and products. The storage and work of
+individual rational polynomial operations can still grow with polynomial
+degree and integer height, including on dense plans that admit backward
+substitution.

@@ -2989,6 +2989,111 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_substitution_counts_reachable_outputs_and_weighted_starts() {
+        let i = |n| Integral(vec![n]);
+        let output = i(500);
+        let hub = i(400);
+        let x = parse!("reachable_outputs::x");
+        let mut reduction = Reduction::default();
+        reduction.nonzero_conditions.push(x.clone());
+        reduction.rules.insert(
+            hub.clone(),
+            (1..=48)
+                .map(|n| (i(n), (&x + Atom::num(n)) / (&x * &x + Atom::num(n))))
+                .collect(),
+        );
+        reduction.rules.insert(
+            output.clone(),
+            (200..212).map(|n| (i(n), Atom::num(1))).collect(),
+        );
+        for n in 200..212 {
+            reduction.rules.insert(
+                i(n),
+                BTreeMap::from([(hub.clone(), Atom::num(if n % 2 == 0 { 1 } else { -1 }))]),
+            );
+        }
+        let mut targets = (600..670).map(i).collect::<Vec<_>>();
+        targets.extend([output.clone(), output.clone()]);
+        let context = RunContext::default();
+        let mut adaptive = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let mut forced = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_max_backward_frontier(usize::MAX);
+
+        let plan = adaptive.fresh_plan(&targets, 1).unwrap();
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = plan.direction else {
+            panic!("unexpected direction: {:?}", plan.direction);
+        };
+        // Both fresh copies reach 48 hub edges and 24 branch edges.
+        assert_eq!(work.forward_products_bound, 2 * 72);
+        let fresh = adaptive.expand_plan(&targets, plan).unwrap();
+        assert_expansions_equal(&fresh, &forced.expand_many(&targets, 1).unwrap());
+        assert!(fresh[&output].is_empty());
+
+        let one = adaptive.field.one();
+        let mut weighted: BTreeMap<_, _> = targets
+            .iter()
+            .map(|target| {
+                (
+                    target.clone(),
+                    BTreeMap::from([(target.clone(), one.clone())]),
+                )
+            })
+            .collect();
+        // A start can also be a dependency of another start for the same
+        // weighted output. Count its reachable edges only once.
+        weighted.get_mut(&output).unwrap().insert(hub, one);
+        let original = weighted.clone();
+        let roots = weighted
+            .values()
+            .flat_map(Terms::keys)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let (order, retained) = adaptive.plan(&roots, 1).unwrap();
+        let direction = adaptive
+            .substitution_direction(&roots, &order, &retained, 118, Some(&weighted))
+            .unwrap();
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.forward_products_bound, 72);
+        let rows = adaptive.expand_weighted(&weighted, 1).unwrap();
+        assert_expansions_equal(&rows, &forced.expand_weighted(&weighted, 1).unwrap());
+        assert_eq!(rows[&output].len(), 48);
+        assert_eq!(weighted, original);
+        assert_eq!(reduction.nonzero_conditions, [x]);
+
+        let cancellation = context.cancellation.clone();
+        let interrupted = RunContext {
+            cancellation: cancellation.clone(),
+            progress: Some(Arc::new(move |event| {
+                if matches!(
+                    event,
+                    Progress::SubstitutionPlan {
+                        backward: false,
+                        weighted: true,
+                        ..
+                    }
+                ) {
+                    cancellation.cancel();
+                }
+            })),
+        };
+        let mut expander = Expander::new(&reduction, &interrupted)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        assert!(matches!(
+            expander.expand_weighted(&weighted, 1),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(weighted, original);
+    }
+
+    #[test]
     fn adaptive_weighted_substitution_counts_seed_and_final_output_lifetimes() {
         let i = |n| Integral(vec![n]);
         let shared = i(300);

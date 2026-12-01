@@ -220,7 +220,100 @@ impl AdaptivePlan<'_> {
                 live_entries += width;
             }
         }
+        // Refine the forward bound only when it can change the result.
+        // Each retained edge is reachable from at least one output.
+        // Keep the earlier refusal reasons, including the live-entry
+        // refusal used by the optional exact support proof.
+        let minimum_forward_products = estimate.backward_products.div_ceil(2);
+        if minimum_forward_products > retained_edges {
+            let planning_work = edges.saturating_add(rows_to_scan).saturating_mul(words);
+            if let Some(bound) = self.cheaper_forward_bound(
+                edges,
+                MAX_WORD_OPERATIONS - planning_work,
+                minimum_forward_products,
+            )? {
+                estimate.forward_products_bound = bound;
+                return Ok(Direction::Forward(ForwardReason::RelativeProducts(
+                    estimate,
+                )));
+            }
+        }
         Ok(Direction::Backward)
+    }
+
+    fn cheaper_forward_bound(
+        &self,
+        edges: usize,
+        remaining_work: usize,
+        minimum_products: usize,
+    ) -> Result<Option<usize>> {
+        let output_count = self.weighted.map_or(self.roots.len(), BTreeMap::len);
+        let lanes = u64::BITS as usize;
+        let batches = output_count.div_ceil(lanes);
+        let scan = self.order.len().saturating_add(edges);
+        let work = scan
+            .saturating_mul(batches)
+            .saturating_add(self.order.len());
+        if work > remaining_work {
+            // The original bound and decision still apply.
+            return Ok(None);
+        }
+
+        // A bit represents an output row. All starts of a weighted row use
+        // the same bit, including starts that are also reached from above.
+        // Reuse one word per node for each batch to bound scratch space.
+        let mut indices = ahash::HashMap::default();
+        for (index, node) in self.order.iter().enumerate() {
+            self.check_edge(index)?;
+            if self.retained.contains(node) {
+                indices.insert(node, index);
+            }
+        }
+        let mut reach = vec![0u64; self.order.len()];
+        let mut weighted = self.weighted.into_iter().flat_map(BTreeMap::values);
+        let mut roots = self.roots.chunks(lanes);
+        let mut products = 0usize;
+        for _ in 0..batches {
+            self.cancellation.check()?;
+            reach.fill(0);
+            if self.weighted.is_some() {
+                for (bit, seeds) in weighted.by_ref().take(lanes).enumerate() {
+                    for (seed_index, seed) in seeds.keys().enumerate() {
+                        self.check_edge(seed_index)?;
+                        if let Some(&index) = indices.get(seed) {
+                            reach[index] |= 1 << bit;
+                        }
+                    }
+                }
+            } else {
+                for (bit, root) in roots.next().expect("one root batch").iter().enumerate() {
+                    if let Some(&index) = indices.get(root) {
+                        reach[index] |= 1 << bit;
+                    }
+                }
+            }
+            for (index, node) in self.order.iter().enumerate().rev() {
+                self.check_edge(index)?;
+                let mask = reach[index];
+                if mask == 0 {
+                    continue;
+                }
+                if let Some(terms) = self.rules.get(node) {
+                    let copies = mask.count_ones() as usize;
+                    for (edge, child) in terms.keys().enumerate() {
+                        self.check_edge(edge)?;
+                        if let Some(&child_index) = indices.get(child) {
+                            reach[child_index] |= mask;
+                            products += copies;
+                        }
+                    }
+                    if products >= minimum_products {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(products))
     }
 
     fn check_edge(&self, index: usize) -> Result<()> {
