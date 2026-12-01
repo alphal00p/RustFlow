@@ -1095,6 +1095,7 @@ fn solve<const N: usize>(
                 let mut expander = Expander::new(&result, context)?.with_substitution(substitution);
                 let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
                 let has_lower = structural.iter().any(|i| line_count(i) < active_lines);
+                let continue_proof = std::mem::take(&mut frontier_cache.continue_proof);
                 let (support, filtered) = if let Some(previous) = &frontier_cache.targets {
                     supported_rows(expander.expand_weighted(previous, active_lines)?)
                 } else {
@@ -1102,6 +1103,7 @@ fn solve<const N: usize>(
                         &roots,
                         active_lines,
                         support_budget.as_mut(),
+                        continue_proof,
                         |support| !has_lower && support.iter().all(|i| !unsearched(i)),
                     )?
                 };
@@ -1124,6 +1126,7 @@ fn solve<const N: usize>(
                                 &roots,
                                 0,
                                 support_budget.as_mut(),
+                                false,
                                 |support| support.iter().all(|i| !unsearched(i)),
                             )?
                         } else {
@@ -1137,7 +1140,7 @@ fn solve<const N: usize>(
                 } else {
                     // Preserve searched residuals too: their coefficients are
                     // needed even though they do not drive another search.
-                    frontier_cache.targets = filtered;
+                    frontier_cache.remember_frontier(filtered);
                 }
             }
             pending = frontier
@@ -1372,12 +1375,20 @@ impl From<Error> for ForwardError {
 #[derive(Default)]
 struct FrontierCache {
     minimum_lines: usize,
+    // A support-only proof leaves no weighted rows for the next exact round.
+    continue_proof: bool,
     targets: Option<BTreeMap<Integral, Terms>>,
 }
 impl FrontierCache {
+    fn remember_frontier(&mut self, rows: Option<Expansions>) {
+        self.continue_proof = rows.is_none();
+        self.targets = rows;
+    }
+
     fn enter_sector(&mut self, minimum_lines: usize) {
         if self.minimum_lines != minimum_lines {
             self.targets = None;
+            self.continue_proof = false;
             self.minimum_lines = minimum_lines;
         }
     }
@@ -1647,14 +1658,16 @@ impl<'a> Expander<'a> {
         roots: &[Integral],
         minimum_lines: usize,
         budget: Option<&mut ProbeBudget>,
+        continue_proof: bool,
         needs_rows: impl FnOnce(&BTreeSet<Integral>) -> bool,
     ) -> Result<FrontierExpansion> {
         let plan = self.fresh_plan(roots, minimum_lines)?;
         if let Some(budget) = budget
-            && matches!(
-                plan.direction,
-                Direction::Forward(ForwardReason::LiveEntries(_))
-            )
+            && (continue_proof
+                || matches!(
+                    plan.direction,
+                    Direction::Forward(ForwardReason::LiveEntries(_))
+                ))
             && let Some(certified) =
                 self.certify_frontier(roots, minimum_lines, &plan, budget, needs_rows)?
         {
@@ -2196,13 +2209,85 @@ mod tests {
         let mut limited = ProbeBudget::default();
         limited.limit_proof_work(budget.usage().2);
         let actual = expander
-            .expand_frontier(&roots, 0, Some(&mut limited), |_| {
+            .expand_frontier(&roots, 0, Some(&mut limited), false, |_| {
                 panic!("the incomplete certificate must decline");
             })
             .unwrap();
         let expected = supported_rows(expander.expand_many(&roots, 0).unwrap());
         assert!(actual.0.contains(&i(701)) && actual.0.contains(&hidden));
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn continued_support_rechecks_current_rules_and_returns_to_weighted_rows() {
+        let i = |n| Integral(vec![n]);
+        let roots = [i(5)];
+        let mut reduction = Reduction {
+            rules: BTreeMap::from([(i(5), BTreeMap::from([(i(4), Atom::num(2))]))]),
+            ..Reduction::default()
+        };
+        let context = RunContext::default();
+        let mut budget = ProbeBudget::default();
+        let mut cache = FrontierCache::default();
+        cache.enter_sector(1);
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let plan = expander.fresh_plan(&roots, 1).unwrap();
+        let (support, rows) = expander
+            .certify_frontier(&roots, 1, &plan, &mut budget, |_| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(support, BTreeSet::from([i(4)]));
+        cache.remember_frontier(rows);
+        assert!(cache.continue_proof && cache.targets.is_none());
+        cache.insert_rules(
+            &mut reduction,
+            [(i(4), BTreeMap::from([(i(3), Atom::num(-3))]))],
+        );
+
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        assert!(
+            expander
+                .fresh_plan(&roots, 1)
+                .unwrap()
+                .direction
+                .is_backward()
+        );
+        let continued = std::mem::take(&mut cache.continue_proof);
+        let (support, rows) = expander
+            .expand_frontier(&roots, 1, Some(&mut budget), continued, |_| false)
+            .unwrap();
+        assert_eq!(support, BTreeSet::from([i(3)]));
+        cache.remember_frontier(rows);
+        assert!(cache.continue_proof && cache.targets.is_none());
+
+        budget.limit_probe_work(0);
+        let continued = std::mem::take(&mut cache.continue_proof);
+        let (support, rows) = expander
+            .expand_frontier(&roots, 1, Some(&mut budget), continued, |_| false)
+            .unwrap();
+        assert_eq!(support, BTreeSet::from([i(3)]));
+        cache.remember_frontier(rows);
+        assert!(!cache.continue_proof);
+        let seeds = cache.targets.as_ref().unwrap();
+        assert_eq!(coefficient_atom(&seeds[&i(5)][&i(3)]), Atom::num(-6));
+        cache.insert_rules(
+            &mut reduction,
+            [(i(3), BTreeMap::from([(i(2), Atom::num(7))]))],
+        );
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let weighted = expander
+            .expand_weighted(cache.targets.as_ref().unwrap(), 1)
+            .unwrap();
+        assert_eq!(weighted, expander.expand_many(&roots, 1).unwrap());
+        assert_eq!(coefficient_atom(&weighted[&i(5)][&i(2)]), Atom::num(-42));
+        cache.enter_sector(0);
+        assert!(cache.targets.is_none() && !cache.continue_proof);
     }
 
     #[test]

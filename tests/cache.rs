@@ -116,7 +116,7 @@ fn backward_strategy_changes_complete_cache_identity_but_reuses_native_work() {
     };
     assert_eq!(
         adaptive.identity(),
-        format!("{default_identity}:backward-live-v1:exact-support-v1")
+        format!("{default_identity}:backward-live-v1:exact-support-v2")
     );
     let cancellation = CancellationToken::default();
     let observed = cancellation.clone();

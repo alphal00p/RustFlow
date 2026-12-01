@@ -100,6 +100,11 @@ impl ProbeBudget {
     pub(super) fn limit_proof_work(&mut self, work: usize) {
         self.proof.remaining_work = work;
     }
+
+    #[cfg(test)]
+    pub(super) fn limit_probe_work(&mut self, work: usize) {
+        self.remaining = work;
+    }
 }
 
 fn charge_invocation(remaining: &mut usize, units: usize) -> Option<usize> {
