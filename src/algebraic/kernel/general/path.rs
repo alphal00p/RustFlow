@@ -79,8 +79,8 @@ pub struct PlannedCrossing {
     /// (binary64 approximation of the middle of [`Self::interval`]).
     pub parameter: f64,
     /// An interval of the segment parameter that holds the crossing and no other zero of
-    /// its polynomial, inside the bridge's base; both ends equal where the crossing is a
-    /// rational number.
+    /// its polynomial, inside the bridge's base. It is an isolating interval, even where
+    /// the crossing is rational (for `x = 1/10` on `0 -> 1`, e.g. `[3/32, 13/128]`).
     pub interval: (Rational, Rational),
     /// The sign of the polynomial's imaginary part where the path passes it.
     pub side: Prescription,
