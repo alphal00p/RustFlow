@@ -1,8 +1,8 @@
 //! Numerical kernel of a general algebraic connection.
 //!
 //! [`CanonicalKernel`](super::CanonicalKernel) requires a connection in
-//! canonical d-log form. [`AlgebraicKernel`] transports along straight real
-//! segments in one numerical pass as well, for connections
+//! canonical d-log form. [`AlgebraicKernel`] transports along straight segments,
+//! real or complex, in one numerical pass as well, for connections
 //! `A = sum_j epsilon^j A_j` with entries rational in the variables and registered
 //! square roots, including `A_0 != 0`.
 //!

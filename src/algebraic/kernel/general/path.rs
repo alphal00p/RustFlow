@@ -76,20 +76,27 @@ pub struct PlannedCrossing {
     /// The singular polynomial, as text in the variables.
     pub polynomial: String,
     /// Where the straight segment crosses it, in its parameter from 0 to 1
-    /// (binary64 approximation).
+    /// (binary64 approximation of the middle of [`Self::interval`]).
     pub parameter: f64,
+    /// An interval of the segment parameter that holds the crossing and no other zero of
+    /// its polynomial, inside the bridge's base; both ends equal where the crossing is a
+    /// rational number.
+    pub interval: (Rational, Rational),
     /// The sign of the polynomial's imaginary part where the path passes it.
     pub side: Prescription,
     /// The index of the rule of the prescription that decided the side.
     pub rule: usize,
-    /// The roots whose radicands vanish on the locus there.
+    /// The roots whose radicands vanish or have a pole on the locus there: a factor of the
+    /// radicand, of any power, or of its denominator, or the numerator of a complex
+    /// radicand, vanishes at the crossing.
     pub roots: Vec<Symbol>,
     /// The bridge in the segment parameter: its real ends and the imaginary part of
     /// its vertex.
     pub bridge: (Rational, Rational, Rational),
 }
 
-/// A path through complex kinematics from a real source to a real destination.
+/// A path from a source to a destination: across the real loci of the straight segment
+/// between real ends, or the straight segment itself where an end is complex.
 #[derive(Clone, Debug)]
 pub struct PlannedPath {
     /// The points after the source: the waypoints, then the destination.
@@ -104,7 +111,9 @@ pub struct PlannedPath {
 impl PlannedPath {
     /// The waypoints of [`AlgebraicKernel::transport_path`].
     pub fn waypoints(&self) -> &[BTreeMap<Symbol, Atom>] {
-        &self.points[..self.points.len() - 1]
+        self.points
+            .split_last()
+            .map_or(&[], |(_, waypoints)| waypoints)
     }
 }
 
@@ -230,6 +239,48 @@ fn square_free(p: &[Rational]) -> Poly {
     } else {
         normalized(quotient(&p, &g))
     }
+}
+
+/// The product of the square-free factors of odd multiplicity of a nonzero `p` (Yun's
+/// decomposition `p = c prod a_k^k`): its zeros are those where `p` changes sign.
+fn odd_part(p: &[Rational]) -> Poly {
+    let p = trim(p.to_vec());
+    if p.len() <= 1 {
+        return vec![Rational::one()];
+    }
+    let difference = |x: &[Rational], y: &[Rational]| -> Poly {
+        trim(
+            (0..x.len().max(y.len()))
+                .map(|k| {
+                    let a = x.get(k).cloned().unwrap_or_else(Rational::zero);
+                    let b = y.get(k).cloned().unwrap_or_else(Rational::zero);
+                    &a - &b
+                })
+                .collect(),
+        )
+    };
+    let derivative_p = derivative(&p);
+    let a = gcd(&p, &derivative_p);
+    let mut b = quotient(&p, &a);
+    let mut d = difference(&quotient(&derivative_p, &a), &derivative(&b));
+    let mut odd = vec![Rational::one()];
+    let mut multiplicity = 1;
+    while b.len() > 1 {
+        // The factor of this multiplicity, and what remains of higher ones.
+        let factor = if d.is_empty() { b.clone() } else { gcd(&b, &d) };
+        if multiplicity % 2 == 1 && factor.len() > 1 {
+            odd = product(&odd, &factor);
+        }
+        b = quotient(&b, &factor);
+        let c = if d.is_empty() {
+            Vec::new()
+        } else {
+            quotient(&d, &factor)
+        };
+        d = difference(&c, &derivative(&b));
+        multiplicity += 1;
+    }
+    normalized(odd)
 }
 
 /// The generalized Sturm sequence `s0, s1, -rem(s0, s1), ...`.
@@ -603,14 +654,11 @@ fn cut_crossings(u: &[Rational], v: &[Rational]) -> Result<usize> {
             flips += 1;
         }
     }
-    let free = square_free(v);
-    if free.len() <= 1 {
-        return Ok(flips % 2);
-    }
-    // Zeros of v strictly inside, away from the ends.
-    let mut inner = free.clone();
+    // Inside, v changes sign exactly at the zeros of its factors of odd multiplicity: those
+    // are decided exactly, without separating any zero from the ends.
+    let mut inner = odd_part(v);
     for end in [&zero, &one] {
-        while eval(&inner, end).is_zero() {
+        while inner.len() > 1 && eval(&inner, end).is_zero() {
             let linear = vec![-end.clone(), Rational::one()];
             inner = quotient(&inner, &linear);
         }
@@ -619,47 +667,16 @@ fn cut_crossings(u: &[Rational], v: &[Rational]) -> Result<usize> {
         return Ok(flips % 2);
     }
     for zero_of_v in isolate(&inner) {
-        // A sign change of v there, where u < 0.
-        let (lo, hi) = match &zero_of_v {
-            Zero::Exact(x) => {
-                // Exact rational zero: compare the signs of v on both sides.
-                let shifted = compose(&real_poly(v), &g_real(x), &g_real(&one));
-                let (re, _) = parts(&shifted);
-                let multiplicity = re.iter().position(|c| !c.is_zero()).unwrap_or(0);
-                if multiplicity % 2 == 1 && sign(&eval(u, x)) < 0 {
-                    flips += 1;
-                }
-                continue;
+        // A sign change of v there; a crossing of the cut where u < 0.
+        match sign_at_zero(&inner, &zero_of_v, u)? {
+            0 => {
+                return Err(Error::Accuracy(
+                    "the sheet of a root along a planned path is undecided: its radicand vanishes on the path"
+                        .into(),
+                ));
             }
-            Zero::Interval(..) => {
-                // Ends strictly inside, where v does not vanish.
-                let mut zero = zero_of_v.clone();
-                for _ in 0..MAX_BISECTIONS {
-                    if let Zero::Interval(lo, hi) = &zero
-                        && (lo.is_zero() || hi.is_one())
-                    {
-                        zero.bisect(&inner);
-                    } else {
-                        break;
-                    }
-                }
-                match zero {
-                    Zero::Interval(lo, hi) => (lo, hi),
-                    Zero::Exact(x) => {
-                        let shifted = compose(&real_poly(v), &g_real(&x), &g_real(&one));
-                        let (re, _) = parts(&shifted);
-                        let multiplicity = re.iter().position(|c| !c.is_zero()).unwrap_or(0);
-                        if multiplicity % 2 == 1 && sign(&eval(u, &x)) < 0 {
-                            flips += 1;
-                        }
-                        continue;
-                    }
-                }
-            }
-        };
-        let changes = sign(&eval(v, &lo)) != sign(&eval(v, &hi));
-        if changes && sign_at_zero(&inner, &Zero::Interval(lo, hi), u)? < 0 {
-            flips += 1;
+            s if s < 0 => flips += 1,
+            _ => {}
         }
     }
     Ok(flips % 2)
@@ -955,6 +972,28 @@ impl AlgebraicKernel {
         context.cancellation.check()?;
         let connection = &*self.connection;
         let variables = &connection.variables;
+        // Sheets name exactly the registered roots; physical sheets at the destination can
+        // only be checked from the sheets at the source.
+        self.validate_germ(germ, "source")?;
+        self.validate_germ(physical, "physical")?;
+        if physical.is_some() && germ.is_none() {
+            return Err(Error::InvalidInput(
+                "physical sheets at the destination of a planned path need the sheets at its source"
+                    .into(),
+            ));
+        }
+        for rule in &prescription.rules {
+            if let SideRule::Direction(direction) = rule {
+                for name in direction.constant.keys().chain(direction.scaling.keys()) {
+                    if !variables.contains(name) {
+                        return Err(Error::InvalidInput(format!(
+                            "a prescribed direction names {}, which is not a variable of the system",
+                            name.get_stripped_name()
+                        )));
+                    }
+                }
+            }
+        }
         let start = gaussian_coordinates(variables, source)?;
         let end = gaussian_coordinates(variables, destination)?;
         let orders = connection.orders;
@@ -991,7 +1030,15 @@ impl AlgebraicKernel {
         let refuse = |why: String| Error::Unsupported(format!("no prescribed path: {why}"));
         let text = |index: usize| {
             let polynomial = &connection.singular[index];
-            polynomial_text(&polynomial.real, &exponents, variables)
+            let real = polynomial_text(&polynomial.real, &exponents, variables);
+            if polynomial.imaginary.terms.is_empty() {
+                real
+            } else {
+                format!(
+                    "{real} + i ({})",
+                    polynomial_text(&polynomial.imaginary, &exponents, variables)
+                )
+            }
         };
         // The singular polynomials on the chord, and their crossings.
         let mut lines = Vec::new();
@@ -1117,27 +1164,25 @@ impl AlgebraicKernel {
             .iter()
             .map(|rule| -> Result<RuleLine> {
                 Ok(match rule {
-                    SideRule::Direction(direction) => {
-                        for name in direction.constant.keys().chain(direction.scaling.keys()) {
-                            if !variables.contains(name) {
-                                return Err(Error::InvalidInput(format!(
-                                    "a prescribed direction names {}, which is not a variable of the system",
-                                    name.get_stripped_name()
-                                )));
-                            }
-                        }
-                        RuleLine::Direction(
-                            variables
-                                .iter()
-                                .map(|v| {
-                                    (
-                                        direction.constant.get(v).cloned().unwrap_or_else(Rational::zero),
-                                        direction.scaling.get(v).cloned().unwrap_or_else(Rational::zero),
-                                    )
-                                })
-                                .collect(),
-                        )
-                    }
+                    SideRule::Direction(direction) => RuleLine::Direction(
+                        variables
+                            .iter()
+                            .map(|v| {
+                                (
+                                    direction
+                                        .constant
+                                        .get(v)
+                                        .cloned()
+                                        .unwrap_or_else(Rational::zero),
+                                    direction
+                                        .scaling
+                                        .get(v)
+                                        .cloned()
+                                        .unwrap_or_else(Rational::zero),
+                                )
+                            })
+                            .collect(),
+                    ),
                     SideRule::Polynomial {
                         polynomial,
                         prescription,
@@ -1196,27 +1241,50 @@ impl AlgebraicKernel {
                     text(crossing.polynomial)
                 )));
             };
-            sides.push((rule, upward));
+            sides.push((rule, upward, slope));
         }
         // The bridges.
         let mut planned = Vec::with_capacity(crossings.len());
         let half = Rational::from((1, 2));
         let quarter = Rational::from((1, 4));
+        // Every bridge stays in its own cell: between the middles of the gaps to the
+        // neighbouring crossings, so that bridges neither overlap nor turn back.
+        let cell_ends = (0..=crossings.len())
+            .map(|k| {
+                if k == 0 {
+                    zero.clone()
+                } else if k == crossings.len() {
+                    one.clone()
+                } else {
+                    &(crossings[k - 1].zero.upper() + crossings[k].zero.lower()) * &half
+                }
+            })
+            .collect::<Vec<_>>();
         for (i, crossing) in crossings.iter().enumerate() {
-            let (rule, upward) = sides[i];
-            let left = if i == 0 {
-                zero.clone()
-            } else {
-                crossings[i - 1].zero.upper().clone()
-            };
-            let right = crossings
-                .get(i + 1)
-                .map_or_else(|| one.clone(), |next| next.zero.lower().clone());
+            let (rule, upward, slope) = sides[i];
+            let (left, right) = (cell_ends[i].clone(), cell_ends[i + 1].clone());
+            // The crossing's interval, small against its clearance from both ends of its cell.
             let mut zero_of = crossing.zero.clone();
+            let mut clear_of_ends = false;
+            for _ in 0..MAX_BISECTIONS {
+                let clearance = (zero_of.lower() - &left).min(&right - zero_of.upper());
+                if clearance > Rational::zero()
+                    && &(zero_of.upper() - zero_of.lower()) * &Rational::from(8) < clearance
+                {
+                    clear_of_ends = true;
+                    break;
+                }
+                zero_of.bisect(&crossing.line);
+            }
+            if !clear_of_ends {
+                return Err(Error::Accuracy(format!(
+                    "the crossing of {} = 0 could not be separated from the ends of its bridge",
+                    text(crossing.polynomial)
+                )));
+            }
             let mut length: Option<Rational> = None;
             let mut found = None;
             'lengths: for _ in 0..BRIDGE_LENGTHS {
-                // The interval of the crossing well inside the base.
                 let room = |zero: &Zero| {
                     let middle = &(zero.lower() + zero.upper()) * &half;
                     let room = (&middle - &left).min(&right - &middle);
@@ -1287,14 +1355,9 @@ impl AlgebraicKernel {
             planned.push((
                 PlannedCrossing {
                     polynomial: text(crossing.polynomial),
-                    parameter: crossing.zero.approximation(),
-                    side: if (sign_at_zero(
-                        &crossing.line,
-                        &crossing.zero,
-                        &derivative(&crossing.line),
-                    )? > 0)
-                        == upward
-                    {
+                    parameter: zero_of.approximation(),
+                    interval: (zero_of.lower().clone(), zero_of.upper().clone()),
+                    side: if (slope > 0) == upward {
                         Prescription::PlusI0
                     } else {
                         Prescription::MinusI0
@@ -1306,11 +1369,13 @@ impl AlgebraicKernel {
                 [g_real(&a), apex, g_real(&b)],
             ));
         }
-        let mut path_parameters = Vec::new();
+        let mut path_parameters: Vec<G> = Vec::new();
         for (_, bridge) in &planned {
             path_parameters.extend(bridge.iter().cloned());
         }
         path_parameters.push(g_real(&one));
+        // No segment of length zero.
+        path_parameters.dedup();
         let points = path_parameters
             .iter()
             .map(|at| chord_point(variables, &start, &step, at))
@@ -1327,7 +1392,27 @@ impl AlgebraicKernel {
         Ok(planned)
     }
 
-    /// The roots whose radicands vanish at a crossing.
+    /// A germ names exactly the registered roots; a system without roots has none.
+    fn validate_germ(&self, germ: Option<&RootGerm>, what: &str) -> Result<()> {
+        let roots = &self.connection.roots;
+        match germ {
+            None => Ok(()),
+            Some(germ)
+                if !roots.is_empty()
+                    && germ.sheets.len() == roots.len()
+                    && roots
+                        .iter()
+                        .all(|root| germ.sheets.contains_key(&root.symbol)) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(Error::InvalidInput(format!(
+                "the {what} sheets of a planned path must name exactly the registered roots"
+            ))),
+        }
+    }
+
+    /// The roots whose radicands vanish or have a pole at a crossing.
     fn vanishing_roots(
         &self,
         crossing: &Crossing,
@@ -1337,29 +1422,28 @@ impl AlgebraicKernel {
         let connection = &*self.connection;
         let mut result = Vec::new();
         for root in &connection.roots {
-            let polynomials: Vec<&ExactPolynomial> = match &root.radicand {
-                Radicand::Real { factors, .. } => factors
-                    .iter()
-                    .filter(|(_, power)| power.rem_euclid(2) == 1)
-                    .map(|&(factor, _)| &connection.factors[factor])
-                    .collect(),
-                Radicand::Complex {
-                    real, imaginary, ..
-                } => vec![real, imaginary],
+            let at_crossing = |polynomial: &ExactPolynomial| -> Result<bool> {
+                let line = on_chord(polynomial, exponents, chord);
+                Ok(sign_at_zero(&crossing.line, &crossing.zero, &line)? == 0)
             };
+            // A factor of any power, of the radicand or of its denominator, or the numerator
+            // of a complex radicand.
             let mut vanishes = false;
-            if let Radicand::Complex { .. } = &root.radicand {
-                let (re, im) = (
-                    on_chord(polynomials[0], exponents, chord),
-                    on_chord(polynomials[1], exponents, chord),
-                );
-                vanishes = sign_at_zero(&crossing.line, &crossing.zero, &re)? == 0
-                    && sign_at_zero(&crossing.line, &crossing.zero, &im)? == 0;
-            } else {
-                for polynomial in polynomials {
-                    let line = on_chord(polynomial, exponents, chord);
-                    if sign_at_zero(&crossing.line, &crossing.zero, &line)? == 0 {
-                        vanishes = true;
+            match &root.radicand {
+                Radicand::Real { factors, .. } => {
+                    for &(factor, _) in factors {
+                        vanishes |= at_crossing(&connection.factors[factor])?;
+                    }
+                }
+                Radicand::Complex {
+                    real,
+                    imaginary,
+                    denominator,
+                    ..
+                } => {
+                    vanishes = at_crossing(real)? && at_crossing(imaginary)?;
+                    for &(factor, _) in denominator {
+                        vanishes |= at_crossing(&connection.factors[factor])?;
                     }
                 }
             }
@@ -1633,9 +1717,17 @@ impl AlgebraicKernel {
 }
 
 fn check_physical(planned: &PlannedPath, physical: Option<&RootGerm>) -> Result<()> {
-    let (Some(physical), Some(germ)) = (physical, &planned.germ) else {
+    let Some(physical) = physical else {
         return Ok(());
     };
+    let Some(germ) = &planned.germ else {
+        return Err(Error::InvalidInput(
+            "physical sheets at the destination of a planned path could not be checked".into(),
+        ));
+    };
+    if germ == physical {
+        return Ok(());
+    }
     for (symbol, sheet) in &germ.sheets {
         if physical.sheets.get(symbol) != Some(sheet) {
             return Err(Error::Unsupported(format!(
@@ -1649,7 +1741,9 @@ fn check_physical(planned: &PlannedPath, physical: Option<&RootGerm>) -> Result<
             )));
         }
     }
-    Ok(())
+    Err(Error::InvalidInput(
+        "physical sheets must name exactly the registered roots".into(),
+    ))
 }
 
 #[cfg(test)]

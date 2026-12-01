@@ -30,7 +30,7 @@ let prescription = PathPrescription::new(vec![
 let plan = kernel.plan_path(&source, &destination, &prescription,
     Some(&germ_at_source), Some(&physical_germ_at_destination), &context)?;
 plan.points;      // the waypoints and the destination
-plan.crossings;   // every bridged locus: polynomial, side, rule, roots, bridge
+plan.crossings;   // every bridged locus: polynomial, its interval, side, rule, roots, bridge
 plan.germ;        // the sheets at the destination, decided exactly
 
 // Plan, transport and check the sheets in one call.
@@ -86,8 +86,8 @@ around its branch point arrives on the other sheet, and the solution reports it.
 between two real points (rational coefficients in the segment parameter `l`):
 
 1. **Crossings.** Real zeros in `0 < l < 1`, isolated with Sturm sequences. An end on a
-   locus, a locus that the segment touches without crossing it (a zero of even order),
-   two loci at one point, a complex singular polynomial that vanishes on the segment and
+   locus, a multiple zero (of order two or more: a locus that the segment touches, or
+   crosses with a higher contact), two loci at one point, a complex singular polynomial that vanishes on the segment and
    more than `max_crossings` crossings are refused.
 2. **Side.** At a crossing `l_c` of `P`, `Im P = P'(l_c) Im lambda` in the complex line
    `x0 + lambda (x1 - x0)`. A direction rule gives `Im P` the sign of
@@ -101,14 +101,23 @@ between two real points (rational coefficients in the segment parameter `l`):
    around a polygon that also dips a little below `[a, b]`, the number of zeros of every
    restricted polynomial is half the sum of the Cauchy indices of its real over its
    imaginary part along the edges, each from a Sturm sequence. The crossing's polynomial
-   must count one zero, every other none. Heights and bases are reduced by quarters until
-   it holds.
+   must count one zero, every other none. Every bridge stays in its own cell, between the
+   middles of the gaps to the neighbouring crossings, so bridges neither overlap nor turn
+   back. The crossing's isolating interval is first made small against its distance from
+   both ends of the cell; the base starts at half that clearance, and heights and bases
+   are reduced by quarters until the certificate holds. The crossing is reported with
+   that interval (`PlannedCrossing::interval`, inside the bridge's base), and with the
+   roots whose radicands vanish or have a pole there.
 4. **Sheets.** The sheet of every root at the destination follows exactly from the
    crossings of its radicand with the cut of the principal square root along the path
-   (signs of the radicand's imaginary part on the edges, where its real part is negative).
-   With physical sheets for the destination, a path that brings a root elsewhere is
-   refused; `transport_prescribed` also requires the transport to report the predicted
-   sheets.
+   (the zeros of odd multiplicity of the radicand's imaginary part on every edge, where
+   its real part is negative; at an end on the cut, the side it leaves to or arrives
+   from). The principal root of a negative radicand is that of `R + i0`, so a radicand
+   that touches the cut from above keeps its sheet and one that leaves it downwards
+   changes it. A sheet that cannot be decided is an error. Sheets name exactly the
+   registered roots; physical sheets for the destination need sheets at the source, and
+   a path that brings a root elsewhere is refused. `transport_prescribed` also requires
+   the transport to report the predicted sheets.
 
 The bridge and an infinitesimally shifted chord `x(l) + i eta v` pass every crossing on
 the same side and enclose no other singular point between them, so they continue the
@@ -130,6 +139,16 @@ mass a variable: from a real value with its boundary, where the prescription `m^
 selects the physical sheet, along a complex segment to `m^2 - i m Gamma`; the segment
 must avoid every singular point, which the kernel decides exactly.
 
+**Conjugate poles of fixed Gaussian denominators.** A denominator `F` with Gaussian
+coefficients, such as `x - (1 + i)` at a fixed complex mass, is made real when the kernel
+is built: its factor is `|F|^2 = F conj(F)`, with `conj(F)` the polynomial of conjugate
+coefficients. On real segments `|F|^2` vanishes only where `F` does. On complex segments
+it also vanishes where `conj(F)` does, at the mirror image of the pole (`1 - i`
+here), which is a regular point of the system: a complex segment through it is refused,
+and one next to it takes short steps there. `y' = y/(x + i)` from `x = i/2` to `x = 2i`
+is refused at `x = i`, although its only pole is `-i`. Where a path must pass such a
+point, make the parameter a variable: its denominators are then real polynomials.
+
 ## Cost
 
 On the two-loop Higgs+jet system of [the kernel's cost table](algebraic-kernel.md#cost)
@@ -140,6 +159,12 @@ On the two-loop Higgs+jet system of [the kernel's cost table](algebraic-kernel.m
 - a chart costs 0.5 to 0.6 s, against 0.3 s on a real segment: complex numerators give
   two series;
 - the planner's exact work takes 0.04 s for a crossing of the top threshold.
+
+End to end, the bridges matter: an application's two-loop evaluation at one point next to
+the collinear edge (all pieces and subprocesses, eight threads) took 371 s along this
+planner's bridges, whose base is a part of the straight segment from the source, and 48 s
+on the same kernel along the application's own bridges, short bases along one coordinate
+with few digits.
 
 Building a kernel for every complex segment instead, from the system restricted to it,
 takes 20 to 45 s per segment.
@@ -155,13 +180,18 @@ at one point and of tangent directions; a bridge that avoids nearby complex zero
 one-loop Higgs+jet system across the top threshold with `m^2 - i0` against the stored
 records on the other side; three loci whose first isolating intervals overlap; random
 gauge transforms with a root along random complex triangles to real and complex ends
-(forty cases by default, `RUSTFLOW_ALGEBRAIC_CASES` sets more). Unit tests of the planner
+(forty cases by default, `RUSTFLOW_ALGEBRAIC_CASES` sets more); radicands that touch the
+cut from above and from below, in both directions; physical sheets without sheets at the
+source and sheets with other roots, refused; lone poles next to either end, nearby
+crossings whose bridges stay ordered, and crossings reported in their intervals inside
+their bridges; the roots reported at a crossing for even powers and complex radicands with
+denominators. Unit tests of the planner
 check the argument principle, the crossings of the cut and the exact signs at algebraic
 points.
 
 Outside the repository the kernel and the planner were also checked against SeaSyde
-(arXiv:2205.03345) on its one-loop box with a W mass and its two-loop Drell-Yan masters,
-against a Frobenius expansion at a threshold, against the complete two-loop Higgs+jet
+(arXiv:2205.03345) on its one-loop box with a W mass, against a Frobenius expansion at a
+threshold, against the complete two-loop Higgs+jet
 system's records across the top threshold, and inside an application against an
 independent implementation (a kernel per complex segment) and a reference code.
 
@@ -173,3 +203,5 @@ independent implementation (a kernel per complex segment) and a reference code.
   a locus that clusters many zeros next to a crossing makes the bridge small and its
   segments long in charts.
 - Singular end points are not supported, as on real segments.
+- Fixed Gaussian denominators also exclude their conjugate poles on complex segments
+  (above).

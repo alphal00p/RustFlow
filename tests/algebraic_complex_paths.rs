@@ -811,3 +811,221 @@ fn crossings_are_separated_whatever_their_first_intervals() {
         check(&solution, &value((5, 1)), "three crossings");
     }
 }
+
+/// Review fix round 1. A radicand that touches the cut of the principal root without
+/// crossing it, `-1 +- i x (x - 2^-4100)^2` on `[0, 1]`: the sheet at the destination is
+/// decided exactly, in both directions, and a request for the other sheet is refused.
+#[test]
+fn a_radicand_touching_the_cut_keeps_its_sheet() {
+    let context = RunContext::default();
+    let plus = PathPrescription::new(vec![direction(&[("x", 1)], &[])]);
+    let principal = germ(&[("r", RootSheet::Principal)]);
+    let opposite = germ(&[("r", RootSheet::Opposite)]);
+    for (radicand, at_end) in [
+        ("-1+𝑖*x*(x-2^(-4100))^2", RootSheet::Principal),
+        // Below the cut the continuation leaves the principal sheet at once.
+        ("-1-𝑖*x*(x-2^(-4100))^2", RootSheet::Opposite),
+    ] {
+        let s = system(&[("x", &[&["r"]])], &[("r", radicand)]);
+        let kernel = kernel(&s, 1);
+        let other = if at_end == RootSheet::Principal {
+            &opposite
+        } else {
+            &principal
+        };
+        let wanted = germ(&[("r", at_end)]);
+        let (zero, one) = (point(&[("x", "0")]), point(&[("x", "1")]));
+        let plan = kernel
+            .plan_path(
+                &zero,
+                &one,
+                &plus,
+                Some(&principal),
+                Some(&wanted),
+                &context,
+            )
+            .unwrap_or_else(|e| panic!("{radicand}: {e}"));
+        assert_eq!(plan.germ, Some(wanted.clone()), "{radicand}");
+        assert!(
+            kernel
+                .plan_path(&zero, &one, &plus, Some(&principal), Some(other), &context)
+                .is_err(),
+            "{radicand}: the other sheet"
+        );
+        // Backwards from the sheet reached, to the principal one at x = 0.
+        let back = kernel
+            .plan_path(
+                &one,
+                &zero,
+                &plus,
+                Some(&wanted),
+                Some(&principal),
+                &context,
+            )
+            .unwrap_or_else(|e| panic!("{radicand} backwards: {e}"));
+        assert_eq!(back.germ, Some(principal.clone()), "{radicand} backwards");
+    }
+}
+
+/// Review fix round 1. Physical sheets need the sheets at the source, and both name
+/// exactly the registered roots.
+#[test]
+fn physical_sheets_are_checked_or_refused() {
+    let context = RunContext::default();
+    let s = system(&[("x", &[&["1/(2*r)"]])], &[("r", "x")]);
+    let kernel = kernel(&s, 1);
+    let plus = PathPrescription::new(vec![direction(&[("x", 1)], &[])]);
+    let (one, two) = (point(&[("x", "1")]), point(&[("x", "2")]));
+    let principal = germ(&[("r", RootSheet::Principal)]);
+    let opposite = germ(&[("r", RootSheet::Opposite)]);
+    let extra = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+    let refused = |result: Result<(), Error>| matches!(result, Err(Error::InvalidInput(_)));
+    assert!(refused(
+        kernel
+            .plan_path(&one, &two, &plus, None, Some(&opposite), &context)
+            .map(|_| ())
+    ));
+    assert!(refused(
+        kernel
+            .plan_path(&one, &two, &plus, Some(&extra), None, &context)
+            .map(|_| ())
+    ));
+    assert!(refused(
+        kernel
+            .plan_path(&one, &two, &plus, Some(&principal), Some(&extra), &context)
+            .map(|_| ())
+    ));
+    assert!(
+        kernel
+            .plan_path(
+                &one,
+                &two,
+                &plus,
+                Some(&principal),
+                Some(&opposite),
+                &context
+            )
+            .is_err()
+    );
+    let plan = kernel
+        .plan_path(
+            &one,
+            &two,
+            &plus,
+            Some(&principal),
+            Some(&principal),
+            &context,
+        )
+        .unwrap();
+    assert_eq!(plan.germ, Some(principal.clone()));
+    // The same for the transport.
+    let start = vec![vec![P.exp(&P.i(1))]];
+    let errors = zero_errors(&start);
+    let request = KernelRequest::new(&one, &two, Some(&principal), &start, &errors, 200)
+        .with_complete_errors(true);
+    assert!(refused(
+        kernel
+            .transport_prescribed(&request, &plus, Some(&extra), &options(16, 4), &context)
+            .map(|_| ())
+    ));
+    // A system without roots takes no sheets.
+    let rootless = kernel_of_rootless();
+    assert!(refused(
+        rootless
+            .plan_path(&one, &two, &plus, Some(&principal), None, &context)
+            .map(|_| ())
+    ));
+}
+
+fn kernel_of_rootless() -> AlgebraicKernel {
+    kernel(&system(&[("x", &[&["1/x"]])], &[]), 1)
+}
+
+/// Review fix round 1. The reported crossing lies in its certified interval inside its
+/// bridge; a lone pole next to an end is bridged; bridges of nearby crossings neither
+/// overlap nor repeat a point; and every path reproduces its closed form.
+#[test]
+fn bridges_are_local_ordered_and_report_their_crossings() {
+    let context = RunContext::default();
+    let plus = PathPrescription::new(vec![direction(&[("x", 1)], &[])]);
+    let tiny = P.parse("0", "1e-400").unwrap();
+    // y = prod (x - c_k)^(1/3) with x + i0.
+    let closed = |poles: &[(i64, i64)], x: (i64, i64)| -> Vec<Vec<C>> {
+        let x = ratio(x.0, x.1);
+        let mut value = P.i(1);
+        for &(n, d) in poles {
+            let base = P.add(&P.sub(&x, &ratio(n, d)), &tiny);
+            value = P.mul(&value, &P.exp(&P.mul(&ratio(1, 3), &P.log(&base))));
+        }
+        vec![vec![value]]
+    };
+    for poles in [
+        vec![(1, 10)],
+        vec![(1, 100000)],
+        vec![(99999, 100000)],
+        vec![(37, 100), (1, 2)],
+        vec![(1, 4), (1, 2)],
+    ] {
+        let entry = poles
+            .iter()
+            .map(|(n, d)| format!("(1/3)/(x-{n}/{d})"))
+            .collect::<Vec<_>>()
+            .join("+");
+        let s = system(&[("x", &[&[&entry]])], &[]);
+        let kernel = kernel(&s, 1);
+        let (zero, one) = (point(&[("x", "0")]), point(&[("x", "1")]));
+        let start = closed(&poles, (0, 1));
+        let errors = zero_errors(&start);
+        let request =
+            KernelRequest::new(&zero, &one, None, &start, &errors, 200).with_complete_errors(true);
+        let (solution, plan) = kernel
+            .transport_prescribed(&request, &plus, None, &options(16, 4), &context)
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        check(&solution, &closed(&poles, (1, 1)), &entry);
+        assert_eq!(plan.crossings.len(), poles.len(), "{entry}");
+        let mut last = Rational::zero();
+        for (crossing, &(n, d)) in plan.crossings.iter().zip(&poles) {
+            let (a, b, _) = &crossing.bridge;
+            let (lo, hi) = &crossing.interval;
+            let exact = Rational::from((n, d));
+            assert!(
+                &last < a && a < lo && lo <= &exact && &exact <= hi && hi < b,
+                "{entry}: {crossing:?}"
+            );
+            assert!(
+                (crossing.parameter - n as f64 / d as f64).abs() <= (hi - lo).to_f64() + 1e-15,
+                "{entry}"
+            );
+            last = b.clone();
+        }
+        assert!(last < Rational::one());
+        assert!(
+            plan.points.windows(2).all(|pair| pair[0] != pair[1]),
+            "{entry}: repeated point"
+        );
+    }
+}
+
+/// Review fix round 1. The roots reported at a crossing include even powers of a
+/// radicand's factors and the denominators of complex radicands.
+#[test]
+fn crossings_report_every_root_with_a_zero_or_pole_there() {
+    let context = RunContext::default();
+    for (radicand, from, to, sign) in [("x^2", "-1", "1", 1), ("(x+𝑖)/(x-1)", "0", "2", -1)] {
+        let s = system(&[("x", &[&["r"]])], &[("r", radicand)]);
+        let kernel = kernel(&s, 1);
+        let prescription = PathPrescription::new(vec![direction(&[("x", sign)], &[])]);
+        let plan = kernel
+            .plan_path(
+                &point(&[("x", from)]),
+                &point(&[("x", to)]),
+                &prescription,
+                None,
+                None,
+                &context,
+            )
+            .unwrap_or_else(|e| panic!("{radicand}: {e}"));
+        assert_eq!(plan.crossings.len(), 1, "{radicand}");
+        assert_eq!(plan.crossings[0].roots, vec![symbol("r")], "{radicand}");
+    }
+}
