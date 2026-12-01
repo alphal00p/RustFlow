@@ -8690,3 +8690,165 @@ fn root_letters_with_a_burst_above_a_faster_mode_complete() -> Result<()> {
     both_covered("1 + x/1000 + (x/4)^9 + z r along z = 0, 16/4", calls);
     Ok(())
 }
+
+#[test]
+fn root_letters_with_three_modes_on_consecutive_terms_complete() -> Result<()> {
+    // Gemini's confirmation review of PR #37 (fourth round): letters whose
+    // logarithmic derivative has three modes falling at different rates, the
+    // pole of 2 + x and two root factors, whose terms at the end of an
+    // expansion can rise over three consecutive indices while an earlier term
+    // of the last six, carried by one half per term, still reaches the last.
+    // The refusal of such a rise, added in the fourth round for growth after a
+    // decay or a gap, refused every halving; main completes them in one to six
+    // steps. It now applies only where the rise ends the block and no earlier
+    // term of the last six covers it. Unit boundary, principal sheets, both
+    // entry points.
+    let reference = Precision { bits: 2048 };
+    let q = |n: i64, d: i64| Rational::from((n, d));
+    let root = |value: &Rational| principal_sqrt(reference, &reference.rational(value));
+    let times = |a: &Rational, b: &ComplexFloat| reference.mul(&reference.rational(a), b);
+    let quarter = q(1, 4);
+    let power = |k: u64| quarter.pow(k);
+    // r^2 = (9 + 4 x^2)(1 + x^5) at 1/4 and at 1.
+    let first = &q(37, 4) * &(&q(1, 1) + &power(5));
+    // (letter, roots, end, L(0), L(end), digits, guard, series order)
+    let cases = vec![
+        (
+            "(2 + x)*r",
+            vec![("r", "(9 + 4*x^2)*(1 + x^5)")],
+            quarter.clone(),
+            reference.i(6),
+            times(&q(9, 4), &root(&first)),
+            12,
+            6,
+            48,
+        ),
+        (
+            "(2 + x)*r",
+            vec![("r", "(9 + 4*x^2)*(1 + x^5)")],
+            q(1, 1),
+            reference.i(6),
+            times(&q(3, 1), &root(&q(26, 1))),
+            12,
+            6,
+            48,
+        ),
+        (
+            "r",
+            vec![("r", "(2 + x)*(9 + 4*x^2)*(1 + x^5)")],
+            quarter.clone(),
+            root(&q(18, 1)),
+            root(&(&q(9, 4) * &first)),
+            12,
+            6,
+            48,
+        ),
+        (
+            "r",
+            vec![("r", "(2 + x)*(9 + 4*x^2)*(1 + x^5)")],
+            q(1, 1),
+            root(&q(18, 1)),
+            root(&q(78, 1)),
+            12,
+            6,
+            48,
+        ),
+        (
+            "(2 + x)*r1*r2",
+            vec![("r1", "9 + 4*x^2"), ("r2", "1 + x^5")],
+            quarter.clone(),
+            reference.i(6),
+            times(&q(9, 4), &root(&first)),
+            12,
+            6,
+            48,
+        ),
+        (
+            "(2 + x)*r",
+            vec![("r", "(81 + 16*x^4)*(1 + x^3)")],
+            quarter.clone(),
+            reference.i(18),
+            times(&q(9, 4), &root(&(&q(1297, 16) * &q(65, 64)))),
+            16,
+            8,
+            80,
+        ),
+        (
+            "(2 + x)*r",
+            vec![("r", "(9 + 4*x^2)*(1 + x^7)")],
+            quarter.clone(),
+            reference.i(6),
+            times(&q(9, 4), &root(&(&q(37, 4) * &(&q(1, 1) + &power(7))))),
+            12,
+            6,
+            48,
+        ),
+        (
+            "(3 + x)*r",
+            vec![("r", "(1 + x^6)*(4 + x^2)*(2187 + 128*x^7)")],
+            quarter.clone(),
+            times(&q(3, 1), &root(&q(4 * 2187, 1))),
+            times(
+                &q(13, 4),
+                &root(
+                    &(&(&(&q(1, 1) + &power(6)) * &q(65, 16))
+                        * &(&q(2187, 1) + &(&q(128, 1) * &power(7)))),
+                ),
+            ),
+            12,
+            6,
+            48,
+        ),
+        (
+            "(2 + x)*r",
+            vec![("r", "(243 + 32*x^5)*(1 + x^6)")],
+            quarter.clone(),
+            times(&q(2, 1), &root(&q(243, 1))),
+            times(
+                &q(9, 4),
+                &root(&(&(&q(243, 1) + &q(1, 32)) * &(&q(1, 1) + &power(6)))),
+            ),
+            16,
+            4,
+            80,
+        ),
+        (
+            "(9 + 4*x)*r",
+            vec![("r", "(243 + 32*x^5)*(1 + x^4)")],
+            quarter.clone(),
+            times(&q(9, 1), &root(&q(243, 1))),
+            times(
+                &q(10, 1),
+                &root(&(&(&q(243, 1) + &q(1, 32)) * &q(257, 256))),
+            ),
+            16,
+            4,
+            80,
+        ),
+    ];
+    let start = [reference.i(1), reference.zero()];
+    for (letter, roots, end, initial, value, digits, guard, order) in cases {
+        let flow = scalar_flow(&["x"], &[(letter, "1")], &roots)?;
+        let names = roots.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        let lambda = reference.log(&reference.div(&value, &initial));
+        let expected = scalar_logarithm(reference, &lambda, &start);
+        let calls = scalar_calls(
+            reference,
+            &flow,
+            &Rational::zero(),
+            &end,
+            Some(principal(&names)),
+            &start,
+            &expected,
+            &FlowOptions {
+                series_order: order,
+                ..truncation_options(digits, guard)
+            },
+        )?;
+        both_covered(
+            &format!("{letter}, {roots:?} to {end}, {digits}/{guard}, order {order}"),
+            calls,
+        );
+    }
+    Ok(())
+}

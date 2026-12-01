@@ -996,6 +996,16 @@ fn observed_tails_scale_with_the_step_and_see_growth_in_their_last_terms() {
             .bound(38, 1.0, &span_powers(1.0, 39), 0.25)
             .is_some()
     );
+    // A rise over the last three terms that a term of the last six still
+    // reaches, falling by one half per term: three modes falling at different
+    // rates on consecutive terms, continued.
+    assert!(
+        observed(vec![
+            1.0, 0.3, 0.1, 0.03, 1e-2, 1e-9, 1e-8, 1e-6, 2e-5, 1e-4
+        ])
+        .bound(10, 1.0, &span_powers(1.0, 11), 0.25)
+        .is_some()
+    );
     // The same blocks falling are continued.
     for terms in [
         vec![1.0, 0.0, 0.0, 0.0, 0.0, 1e-6, 0.0, 0.0, 0.0],

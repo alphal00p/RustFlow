@@ -441,8 +441,11 @@ constant where that polynomial is.
   Where that decay is slower than `1/2`, where no earlier term is
   significant, where the last significant one of the last six terms rises
   above every significant earlier one carried to it by `1/2` per term, or
-  where the last three significant ones are consecutive and each exceeds half
-  the one before (growth after a decay or a gap), the terms have not reached
+  where the last three significant ones are consecutive, end the block and
+  each exceeds half the one before while no earlier one of the last six,
+  carried by `1/2` per term, reaches the last (growth after a decay or a gap,
+  not three modes falling at different rates on consecutive terms, as in
+  `(2 + x) r` with `r^2 = (9 + 4x^2)(1 + x^5)`), the terms have not reached
   the decay of the nearest singular point, which the step keeps below `1/4`,
   and the step is shortened instead (with a decay of `0.9` assumed,
   `1 - r^192`, `1 - r^204` and `1 - r^240` with `r^2 = 1/(4 - x)`, whose terms

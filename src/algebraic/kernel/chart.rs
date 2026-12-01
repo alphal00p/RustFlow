@@ -109,9 +109,11 @@ const INSIGNIFICANT: f64 = 1.0 / (1u64 << 40) as f64;
 /// exceeds [`OBSERVED_DECAY_LIMIT`] or no earlier term is significant, where
 /// the last significant term of the last six rises above every significant
 /// earlier term carried to it by that limit per term, and where the last
-/// three significant terms of the last six are consecutive and each exceeds
-/// that limit times the one before (growth after a decay or a gap). NaN where
-/// a term is.
+/// three significant terms of the last six are consecutive, end the block and
+/// each exceeds that limit times the one before, unless an earlier
+/// significant term of the last six carried by that limit reaches the last
+/// (growth after a decay or a gap, not three modes falling at different rates
+/// on consecutive terms). NaN where a term is.
 fn last_tail(terms: &[f64], ratio: f64) -> Option<f64> {
     let n = terms.len();
     let mut decay = ratio;
@@ -150,10 +152,15 @@ fn last_tail(terms: &[f64], ratio: f64) -> Option<f64> {
                     return None;
                 }
                 if let [.., a, b, c] = recent[..]
+                    && c == end + 2
                     && b == a + 1
                     && c == b + 1
                     && terms[b] > OBSERVED_DECAY_LIMIT * terms[a]
                     && terms[c] > OBSERVED_DECAY_LIMIT * terms[b]
+                    && !(n - 6..a).any(|i| {
+                        significant(terms[i])
+                            && terms[c] <= terms[i] * OBSERVED_DECAY_LIMIT.powi((c - i) as i32)
+                    })
                 {
                     return None;
                 }
