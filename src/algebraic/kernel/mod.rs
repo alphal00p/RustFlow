@@ -59,7 +59,9 @@ use arithmetic::*;
 use arithmetic::Ring;
 use chart::*;
 use connection::*;
-pub use general::AlgebraicKernel;
+pub use general::{
+    AlgebraicKernel, ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath, SideRule,
+};
 use series::*;
 use singular::*;
 
@@ -599,9 +601,10 @@ impl CanonicalKernel {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct KernelRequest<'a> {
-    /// Exact real rational coordinates of the boundary point.
+    /// Exact rational coordinates of the boundary point: real for the canonical
+    /// kernel, real or Gaussian for the algebraic kernel.
     pub source: &'a BTreeMap<Symbol, Atom>,
-    /// Exact real rational coordinates of the destination.
+    /// Exact rational coordinates of the destination, as for the source.
     pub destination: &'a BTreeMap<Symbol, Atom>,
     /// Sheet of every registered root at the boundary point; `None` exactly
     /// when the system registers no roots.

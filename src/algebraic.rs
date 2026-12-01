@@ -38,7 +38,8 @@ pub use canonical::CanonicalAlgebraicSystem;
 pub(crate) use connection::check_orders;
 pub(crate) use kernel::{ALGEBRAIC_KERNEL_PROVENANCE, KERNEL_PROVENANCE};
 pub use kernel::{
-    AlgebraicKernel, CanonicalKernel, KernelDiagnostics, KernelRequest, KernelSolution,
+    AlgebraicKernel, CanonicalKernel, ImaginaryDirection, KernelDiagnostics, KernelRequest,
+    KernelSolution, PathPrescription, PlannedCrossing, PlannedPath, SideRule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;

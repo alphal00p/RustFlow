@@ -57,6 +57,17 @@
   The canonical kernel and the checked `evaluate_to` are unchanged. See `docs/algebraic-kernel.md` and
   `examples/algebraic_kernel_benchmark.rs`. Its test data in `fixtures/qcd-hj` are licensed under 0BSD, see
   `fixtures/qcd-hj/LICENSE.md`.
+- Complex paths in the algebraic kernel (`docs/complex-paths.md`): `AlgebraicKernel::transport_path` takes points with
+  Gaussian rational coordinates. A complex segment is restricted exactly (Gaussian integer polynomials in the segment
+  parameter); a factor that is complex there enters the charts as `|q^d F|^2` with the conjugates of its powers in the
+  numerators, which become complex; every root is followed by its value and its sheet is reported; whether a singular
+  polynomial vanishes on the segment is decided exactly. Real segments are restricted and transported as before, to the
+  last bit. `AlgebraicKernel::{plan_path, transport_prescribed}` with `PathPrescription`, `SideRule` and
+  `ImaginaryDirection`: paths across the real loci of the singular polynomials on the side of a `+i0` prescription
+  (directions such as `m^2 - i0`, `s + i0`, or declared polynomials), with exact crossings and sides, bridges whose
+  triangles are certified free of other singular points by the argument principle (Cauchy indices from Sturm sequences),
+  and the sheets at the destination decided exactly; paths that bring roots to non-physical sheets are refused. Complex
+  parameters as Gaussian coefficients or as variables moved into the complex plane.
 - `AlgebraicKinematicSystem::prepare_connection` and `PreparedAlgebraicConnection::prepare_segment`: one exact preparation of an
   algebraic system for any number of straight segments, instead of a pullback and a preparation for each. Exact pole factors
   whose roots do not converge at the working precision are solved with more bits. See `docs/algebraic-preparation.md`.

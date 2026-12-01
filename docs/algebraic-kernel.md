@@ -1,7 +1,7 @@
 # Single-pass transport of general algebraic systems
 
-`algebraic::AlgebraicKernel` transports along straight real segments in one
-numerical pass, for connections `dY = A Y` with
+`algebraic::AlgebraicKernel` transports along straight segments, real or
+[complex](complex-paths.md), in one numerical pass, for connections `dY = A Y` with
 `A = sum_j epsilon^j A_j(x)` whose entries are rational in the variables and in
 registered square roots. Unlike the [canonical kernel](canonical-kernel.md) it
 needs no d-log form and no epsilon factorization: `A_0` may couple components,
@@ -463,8 +463,11 @@ segments above, where the general route alone costs 280 to 410 s.
 
 ## Scope and limits
 
-- Straight real segments between exact real rational points. Prescribed
-  contours, complex segments and singular end points are not supported.
+- Straight segments between exact real or Gaussian rational points. Complex
+  segments, paths that cross real singular loci on the side of a `+i0`
+  prescription (`plan_path`, `transport_prescribed`) and complex parameters are
+  described in [complex-paths.md](complex-paths.md). Singular end points are not
+  supported.
 - Entries rational in the variables, registered square roots and epsilon, with
   rational or Gaussian rational coefficients, regular in epsilon at zero. Exponents
   beyond 16383 in an entry or a radicand, and degrees beyond 65535 of what is formed

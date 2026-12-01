@@ -597,7 +597,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             .iter()
             .zip(&segment.numerators)
             .map(|(term, line)| {
-                (!line.coefficients.is_empty())
+                (!line.coefficients.is_empty() || !line.imaginary.is_empty())
                     .then(|| ar.scaled_mul(&ar.scaled_rational(&term.constant), &power(line.power)))
             })
             .collect();
@@ -605,8 +605,18 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             .roots
             .iter()
             .zip(&segment.radicands)
-            .map(|(root, line)| {
+            .enumerate()
+            .map(|(index, (root, line))| {
                 let degree = |factor: usize| connection.factors[factor].degree as i64;
+                let constant = match &root.radicand {
+                    Radicand::Real { constant, .. } | Radicand::Complex { constant, .. } => {
+                        constant
+                    }
+                };
+                if let Some(complex) = &segment.complex {
+                    let exponent = complex.roots[index].exponent;
+                    return ar.scaled_mul(&ar.scaled_rational(constant), &power(exponent));
+                }
                 let (constant, exponent) = match (&root.radicand, line) {
                     (Radicand::Real { constant, factors }, _) => (
                         constant,
@@ -693,10 +703,34 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
     ) -> Result<RootValue<A::Number>> {
         let ar = self.ar;
         let root = &self.segment.connection.roots[index];
-        match &root.radicand {
-            Radicand::Real {
-                factors: powers, ..
-            } => {
+        match (&root.radicand, self.root_line(index)) {
+            (_, Some((real, imaginary, denominator))) => {
+                let part = |coefficients: &[Integer]| {
+                    let exact = line_value(coefficients, at);
+                    let degree = coefficients.len().saturating_sub(1);
+                    let mut value = ar.scaled(&exact);
+                    value.exponent -= (at.bits * degree) as i64;
+                    value = ar.scaled_mul(&value, &self.radicands[index]);
+                    for &(factor, power) in denominator {
+                        for _ in 0..power {
+                            value = ar.scaled_div(&value, &factors[factor]);
+                        }
+                    }
+                    self.plain(&value, "the value of a registered radicand")
+                };
+                let (x, y) = (part(real)?, part(imaginary)?);
+                let (real, imaginary) = self.complex_sqrt(&x, &y)?;
+                Ok(RootValue::Complex { real, imaginary })
+            }
+            (Radicand::Complex { .. }, None) => {
+                Err(Error::Numerical("missing complex radicand".into()))
+            }
+            (
+                Radicand::Real {
+                    factors: powers, ..
+                },
+                None,
+            ) => {
                 let mut value = self.radicands[index].clone();
                 for &(factor, power) in powers {
                     for _ in 0..power.unsigned_abs() {
@@ -716,27 +750,35 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                     modulus: ar.scaled_sqrt(&value),
                 })
             }
-            Radicand::Complex { denominator, .. } => {
-                let (real, imaginary, _) = self.segment.radicands[index]
-                    .as_ref()
-                    .ok_or_else(|| Error::Numerical("missing complex radicand".into()))?;
-                let part = |coefficients: &[Integer]| {
-                    let exact = line_value(coefficients, at);
-                    let degree = coefficients.len().saturating_sub(1);
-                    let mut value = ar.scaled(&exact);
-                    value.exponent -= (at.bits * degree) as i64;
-                    value = ar.scaled_mul(&value, &self.radicands[index]);
-                    for &(factor, power) in denominator {
-                        for _ in 0..power {
-                            value = ar.scaled_div(&value, &factors[factor]);
-                        }
-                    }
-                    self.plain(&value, "the value of a registered radicand")
-                };
-                let (x, y) = (part(real)?, part(imaginary)?);
-                let (real, imaginary) = self.complex_sqrt(&x, &y)?;
-                Ok(RootValue::Complex { real, imaginary })
+        }
+    }
+
+    /// The radicand of a root that is followed by its value, `constant * q^exponent *
+    /// (real + i imaginary) / prod factor^power` with the restricted factors: every root
+    /// on a complex segment, and the roots of complex radicands on a real one.
+    #[allow(clippy::type_complexity)]
+    fn root_line(&self, index: usize) -> Option<(&[Integer], &[Integer], &[(usize, u32)])> {
+        if let Some(complex) = &self.segment.complex {
+            let root = &complex.roots[index];
+            return Some((&root.real, &root.imaginary, &root.denominator));
+        }
+        match (
+            &self.segment.connection.roots[index].radicand,
+            &self.segment.radicands[index],
+        ) {
+            (Radicand::Complex { denominator, .. }, Some((real, imaginary, _))) => {
+                Some((real, imaginary, denominator))
             }
+            _ => None,
+        }
+    }
+
+    /// How products of roots and denominators become series on this segment.
+    fn plan(&self) -> &'a Plan {
+        if self.segment.complex.is_some() {
+            &self.kernel.complex_plan
+        } else {
+            &self.kernel.real_plan
         }
     }
 
@@ -986,19 +1028,44 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                     let Some(constant) = self.term_constant(index, point) else {
                         continue;
                     };
-                    let coefficients = &self.segment.numerators[index].coefficients;
-                    let mut numerator = ar.scaled(&line_value(coefficients, at));
-                    numerator.exponent -= (at.bits * (coefficients.len() - 1)) as i64;
-                    if ar.is_zero(&numerator.value) {
-                        continue;
-                    }
-                    let value = ar.scaled_mul(&ar.scaled_mul(&constant, &numerator), unit);
-                    let value = self.plain(&value, "an entry of the connection")?;
+                    let line = &self.segment.numerators[index];
                     let term = &connection.terms[index];
                     let monomial = &point.monomials[term.monomial];
-                    let (x, y) = match &monomial.complex {
-                        None => (value, ar.zero()),
-                        Some((x, y)) => (ar.mul(&value, x), ar.mul(&value, y)),
+                    let (x, y) = if line.imaginary.is_empty() {
+                        let coefficients = &line.coefficients;
+                        let mut numerator = ar.scaled(&line_value(coefficients, at));
+                        numerator.exponent -= (at.bits * (coefficients.len() - 1)) as i64;
+                        if ar.is_zero(&numerator.value) {
+                            continue;
+                        }
+                        let value = ar.scaled_mul(&ar.scaled_mul(&constant, &numerator), unit);
+                        let value = self.plain(&value, "an entry of the connection")?;
+                        match &monomial.complex {
+                            None => (value, ar.zero()),
+                            Some((x, y)) => (ar.mul(&value, x), ar.mul(&value, y)),
+                        }
+                    } else {
+                        // A complex numerator, on a complex segment.
+                        let part = |coefficients: &[Integer]| -> Result<A::Number> {
+                            if coefficients.is_empty() {
+                                return Ok(ar.zero());
+                            }
+                            let mut numerator = ar.scaled(&line_value(coefficients, at));
+                            numerator.exponent -= (at.bits * (coefficients.len() - 1)) as i64;
+                            if ar.is_zero(&numerator.value) {
+                                return Ok(ar.zero());
+                            }
+                            let value = ar.scaled_mul(&ar.scaled_mul(&constant, &numerator), unit);
+                            self.plain(&value, "an entry of the connection")
+                        };
+                        let (u, v) = (part(&line.coefficients)?, part(&line.imaginary)?);
+                        if ar.is_zero(&u) && ar.is_zero(&v) {
+                            continue;
+                        }
+                        match &monomial.complex {
+                            None => (u, v),
+                            Some((x, y)) => complex_product(ar, (&u, &v), (x, y)),
+                        }
                     };
                     let (x, y) = rotated(ar, monomial.phase + u8::from(term.imaginary), x, y);
                     sums = (ar.add(&sums.0, &x), ar.add(&sums.1, &y));
@@ -1019,15 +1086,9 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
         order: usize,
     ) -> Result<Vec<Option<RootSeries<A::Number>>>> {
         let ar = self.ar;
-        self.segment
-            .connection
-            .roots
-            .iter()
-            .zip(&self.segment.radicands)
-            .map(|(root, line)| {
-                let (Radicand::Complex { denominator, .. }, Some((real, imaginary, _))) =
-                    (&root.radicand, line)
-                else {
+        (0..self.segment.connection.roots.len())
+            .map(|index| {
+                let Some((real, imaginary, denominator)) = self.root_line(index) else {
                     return Ok(None);
                 };
                 let degree = real.len().max(imaginary.len()) - 1;
@@ -1090,7 +1151,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             .segment
             .factors
             .iter()
-            .zip(&self.kernel.used_factors)
+            .zip(&self.plan().used_factors)
             .map(|(coefficients, &used)| {
                 used.then(|| FactorSeries::new(ar, &shifted(coefficients, &center, &unit, bits)))
             })
@@ -1100,7 +1161,14 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
         let mut products: Vec<Tracked<A::Number>> =
             Vec::with_capacity(self.kernel.root_products.len());
         let mut square_roots = BTreeMap::<usize, Tracked<A::Number>>::new();
-        for &(previous, factor) in &self.kernel.root_products {
+        // A complex segment has no products of square roots of factors: all its roots
+        // are followed by their values.
+        let root_products: &[(Option<usize>, usize)] = if self.segment.complex.is_some() {
+            &[]
+        } else {
+            &self.kernel.root_products
+        };
+        for &(previous, factor) in root_products {
             let root = match square_roots.get(&factor) {
                 Some(root) => root,
                 None => {
@@ -1119,7 +1187,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             products.push(product);
         }
         let monomials = self
-            .kernel
+            .plan()
             .monomials
             .iter()
             .map(|monomial| {
@@ -1162,12 +1230,9 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
         let mut matrix = Vec::new();
         let mut errors = Vec::new();
         let mut rests = Vec::new();
-        let mut beyond = self
-            .segment
-            .radicands
-            .iter()
-            .flatten()
-            .any(|line| line.0.len().max(line.1.len()) > order);
+        let mut beyond = (0..connection.roots.len())
+            .filter_map(|index| self.root_line(index))
+            .any(|(real, imaginary, _)| real.len().max(imaginary.len()) > order);
         let mut bounded = complex_roots
             .iter()
             .flatten()
@@ -1192,26 +1257,49 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                         continue;
                     };
                     let term = &connection.terms[index];
-                    let exact = shifted(
-                        &self.segment.numerators[index].coefficients,
-                        &center,
-                        &unit,
-                        bits,
-                    );
-                    let exponent = exact.iter().map(|c| ar.scale_of(c)).max().unwrap_or(0);
+                    let line = &self.segment.numerators[index];
+                    // Both parts of a complex numerator at one degree, over one power of
+                    // two; a real one as it is.
+                    let length = line.coefficients.len().max(line.imaginary.len());
+                    let exact_parts = [&line.coefficients, &line.imaginary]
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, part)| !part.is_empty())
+                        .map(|(turns, part)| {
+                            let exact = if line.imaginary.is_empty() {
+                                shifted(part, &center, &unit, bits)
+                            } else {
+                                let mut padded = part.clone();
+                                padded.resize(length, Integer::zero());
+                                shifted(&padded, &center, &unit, bits)
+                            };
+                            (turns as u8, exact)
+                        })
+                        .collect::<Vec<_>>();
+                    let exponent = exact_parts
+                        .iter()
+                        .flat_map(|(_, exact)| exact.iter().map(|c| ar.scale_of(c)))
+                        .max()
+                        .unwrap_or(0);
                     let mut constant = ar.scaled_mul(&constant, &scaled_unit);
-                    constant.exponent += exponent - (bits * (exact.len() - 1)) as i64;
+                    constant.exponent += exponent - (bits * (exact_parts[0].1.len() - 1)) as i64;
                     let constant = self.plain(&constant, "a constant of the connection")?;
-                    let numerator = {
-                        let series = exact
-                            .iter()
-                            .map(|c| ar.integer(c, -exponent))
-                            .collect::<Vec<_>>();
-                        let error = ar.operation(norm(ar, &series));
-                        Polynomial::new(ar, series, error)
-                    };
-                    beyond |= numerator.double.len() > order;
-                    let phase = point.monomials[term.monomial].phase + u8::from(term.imaginary);
+                    let numerators = exact_parts
+                        .iter()
+                        .map(|(turns, exact)| {
+                            let series = exact
+                                .iter()
+                                .map(|c| ar.integer(c, -exponent))
+                                .collect::<Vec<_>>();
+                            let error = ar.operation(norm(ar, &series));
+                            (*turns, Polynomial::new(ar, series, error))
+                        })
+                        .collect::<Vec<_>>();
+                    for (_, numerator) in &numerators {
+                        beyond |= numerator.double.len() > order;
+                    }
+                    let base_phase =
+                        point.monomials[term.monomial].phase + u8::from(term.imaginary);
                     // `weight` is the modulus of the whole constant, of which
                     // `factor` is the real or imaginary part.
                     let mut contribution = |part: usize,
@@ -1230,7 +1318,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                             return Err(outside_double_double("an entry of the connection"));
                         }
                         sum_errors[part] += mul_up(weight, series.error)
-                            + ar.operation(self.kernel.operations[index] * size);
+                            + ar.operation(self.plan().operations[index] * size);
                         let rest = mul_up(weight, series.rest);
                         bounded &= rest.is_finite() || !weight.is_finite();
                         sum_rests[part] += rest;
@@ -1246,7 +1334,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                         Ok(())
                     };
                     let reduce = |mut series: Tracked<A::Number>| {
-                        for &(factor, power) in &self.kernel.term_powers[index] {
+                        for &(factor, power) in &self.plan().term_powers[index] {
                             let Some(factor) = &factors[factor] else {
                                 continue;
                             };
@@ -1260,67 +1348,70 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                         }
                         series
                     };
-                    match &monomials[term.monomial] {
-                        MonomialSeries::One => {
-                            let series = reduce(numerator.truncated(ar, order));
-                            contribution(
-                                usize::from(phase % 2),
-                                phase % 4 >= 2,
-                                &series,
-                                &constant,
-                                ar.magnitude(&constant),
-                            )?;
-                        }
-                        MonomialSeries::Real(product) => {
-                            let series = reduce(numerator.times(ar, &products[*product]));
-                            contribution(
-                                usize::from(phase % 2),
-                                phase % 4 >= 2,
-                                &series,
-                                &constant,
-                                ar.magnitude(&constant),
-                            )?;
-                        }
-                        MonomialSeries::Complex {
-                            real,
-                            imaginary,
-                            size,
-                            error,
-                            rest,
-                        } => {
-                            let (x, y) = point.monomials[term.monomial]
-                                .complex
-                                .as_ref()
-                                .ok_or_else(|| Error::Numerical("missing complex root".into()))?;
-                            let part = |series: &[A::Number]| Tracked {
-                                series: series.to_vec(),
-                                size: *size,
-                                error: *error,
-                                rest: *rest,
-                            };
-                            let re = reduce(numerator.times(ar, &part(real)));
-                            let im = reduce(numerator.times(ar, &part(imaginary)));
-                            let (cx, cy) = (ar.mul(&constant, x), ar.mul(&constant, y));
-                            let weight = ar.magnitude(&cx).hypot(ar.magnitude(&cy));
-                            // i^phase (cx + i cy) (re + i im)
-                            let quarter = phase % 4;
-                            for (factor, series, turns) in [
-                                (&cx, &re, 0_u8),
-                                (&cy, &re, 1),
-                                (&cx, &im, 1),
-                                (&cy, &im, 2),
-                            ] {
-                                if ar.is_zero(factor) {
-                                    continue;
-                                }
-                                let turns = (quarter + turns) % 4;
+                    for (turns, numerator) in &numerators {
+                        let phase = base_phase + turns;
+                        match &monomials[term.monomial] {
+                            MonomialSeries::One => {
+                                let series = reduce(numerator.truncated(ar, order));
                                 contribution(
-                                    usize::from(turns % 2),
-                                    turns >= 2,
-                                    series,
-                                    factor,
-                                    weight,
+                                    usize::from(phase % 2),
+                                    phase % 4 >= 2,
+                                    &series,
+                                    &constant,
+                                    ar.magnitude(&constant),
                                 )?;
+                            }
+                            MonomialSeries::Real(product) => {
+                                let series = reduce(numerator.times(ar, &products[*product]));
+                                contribution(
+                                    usize::from(phase % 2),
+                                    phase % 4 >= 2,
+                                    &series,
+                                    &constant,
+                                    ar.magnitude(&constant),
+                                )?;
+                            }
+                            MonomialSeries::Complex {
+                                real,
+                                imaginary,
+                                size,
+                                error,
+                                rest,
+                            } => {
+                                let (x, y) =
+                                    point.monomials[term.monomial].complex.as_ref().ok_or_else(
+                                        || Error::Numerical("missing complex root".into()),
+                                    )?;
+                                let part = |series: &[A::Number]| Tracked {
+                                    series: series.to_vec(),
+                                    size: *size,
+                                    error: *error,
+                                    rest: *rest,
+                                };
+                                let re = reduce(numerator.times(ar, &part(real)));
+                                let im = reduce(numerator.times(ar, &part(imaginary)));
+                                let (cx, cy) = (ar.mul(&constant, x), ar.mul(&constant, y));
+                                let weight = ar.magnitude(&cx).hypot(ar.magnitude(&cy));
+                                // i^phase (cx + i cy) (re + i im)
+                                let quarter = phase % 4;
+                                for (factor, series, turns) in [
+                                    (&cx, &re, 0_u8),
+                                    (&cy, &re, 1),
+                                    (&cx, &im, 1),
+                                    (&cy, &im, 2),
+                                ] {
+                                    if ar.is_zero(factor) {
+                                        continue;
+                                    }
+                                    let turns = (quarter + turns) % 4;
+                                    contribution(
+                                        usize::from(turns % 2),
+                                        turns >= 2,
+                                        series,
+                                        factor,
+                                        weight,
+                                    )?;
+                                }
                             }
                         }
                     }
