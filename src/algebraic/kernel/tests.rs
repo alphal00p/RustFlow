@@ -332,6 +332,7 @@ fn conjugate_letter_parts_get_exact_norms_on_a_segment() {
         q,
         pattern,
         lines,
+        ..
     } = &line.letters[0].0
     else {
         panic!("x - y v has the shape P + Q m");
@@ -342,14 +343,15 @@ fn conjugate_letter_parts_get_exact_norms_on_a_segment() {
     assert_eq!(conjugate.norm.0, [r(-3, 1), r(2, 1), r(4, 1), r(-1, 1)]);
     // Two root monomials, and a monomial with a repeated root, are
     // evaluated numerically; a product of distinct roots is conjugate.
-    assert!(matches!(line.letters[1].0, LinePart::Numerical));
+    assert!(matches!(line.letters[1].0, LinePart::Numerical(_)));
     assert!(matches!(line.letters[2].0, LinePart::Conjugate { .. }));
-    assert!(matches!(line.letters[2].1, Some(LinePart::Numerical)));
+    assert!(matches!(line.letters[2].1, Some(LinePart::Numerical(_))));
     let LinePart::Conjugate {
         p,
         q,
         pattern,
         lines,
+        ..
     } = &line.letters[2].0
     else {
         unreachable!()
@@ -370,6 +372,674 @@ fn conjugate_letter_parts_get_exact_norms_on_a_segment() {
         ]
     );
     assert_eq!(a.difference(&a).0, [r(0, 1)]);
+}
+
+#[test]
+fn letter_parts_take_their_shapes_from_their_restricted_factors() {
+    // The review of PR #37: what a letter part with registered roots must
+    // expand for its tail is decided on each segment from the degrees of its
+    // restricted factors (`PartShape`).
+    let r = |n: i64, d: i64| (Rational::from((n, d)), Rational::zero());
+    let system = CanonicalAlgebraicSystem::new(
+        symbol("eps"),
+        &[symbol("x"), symbol("z")],
+        &[
+            atom("5 + (1 + x)*a"),
+            atom("1 + (21 - 20*x)*b^200/2^111"),
+            atom("1 + (c - 1)^2"),
+            atom("2 + (1 + z^64)*b"),
+            atom("1 + (1 - x)*b^241"),
+        ],
+        &vec![vec![vec![atom("1")]]; 5],
+        vec![
+            SquareRoot {
+                symbol: symbol("a"),
+                radicand: atom("(5 + x)/(5 + x + z)"),
+            },
+            SquareRoot {
+                symbol: symbol("b"),
+                radicand: atom("1 + x/4"),
+            },
+            SquareRoot {
+                symbol: symbol("c"),
+                radicand: atom("1 + x^36*(2*x - 1)^2*(40*x - 41)/2^95"),
+            },
+        ],
+    )
+    .unwrap();
+    let kernel = CanonicalKernel::new(&system).unwrap();
+    let line = |start: [(i64, i64); 2], direction: [(i64, i64); 2]| {
+        let gaussian = |values: [(i64, i64); 2]| values.map(|(n, d)| r(n, d)).to_vec();
+        ExactLine::new(
+            &kernel,
+            linear_powers(
+                Exact,
+                &gaussian(start),
+                &gaussian(direction),
+                &kernel.max_exponents,
+                usize::MAX - 1,
+            ),
+        )
+    };
+    // The segment z = 0, x = l.
+    let along_x = line([(0, 1), (0, 1)], [(1, 1), (0, 1)]);
+    // Astra's fourth finding: (5 + x)/(5 + x + z) is the constant one where
+    // z = 0, which the lengths of its restrictions did not show; with it
+    // 5 + (1 + x) a is a polynomial of degree one there.
+    assert!(matches!(
+        along_x.letters[0].0,
+        LinePart::Numerical(PartShape::Polynomial(1))
+    ));
+    // The third finding: b^200 = (1 + x/4)^100 makes the second letter, kept
+    // as 2^111 + (21 - 20 x) b^200 without its constant denominator, a
+    // root-free polynomial of degree 101, restricted exactly.
+    let LinePart::Exact(reduced) = &along_x.letters[1].0 else {
+        panic!("an even power of a root with a polynomial radicand is reduced");
+    };
+    assert_eq!(reduced.0.len(), 102);
+    let constant = &Rational::from(2).pow(111) + &Rational::from(21);
+    assert_eq!(reduced.0[0], (constant, Rational::zero()));
+    // The second finding: 1 + (c - 1)^2 = 2 + c^2 - 2 c vanishes to the
+    // order 72 at zero; its norm bounds that by 2 deg(c^2) = 78.
+    assert!(matches!(
+        along_x.letters[2].0,
+        LinePart::Numerical(PartShape::Algebraic(78))
+    ));
+    // The fifth finding (z^4096 there, z^64 here, whose restriction along
+    // the second segment stays small): z does not move, so it adds nothing.
+    assert!(matches!(
+        along_x.letters[3].0,
+        LinePart::Conjugate {
+            shape: PartShape::Algebraic(1),
+            ..
+        }
+    ));
+    // An odd power: b^241 = (1 + x/4)^120 b, of weighted degree 121 + 1/2
+    // with the factor 1 - x, so the bound is 2 (122 + 1/2) = 243.
+    assert!(matches!(
+        along_x.letters[4].0,
+        LinePart::Numerical(PartShape::Algebraic(243))
+    ));
+    assert_eq!(along_x.tail_length, 243 + 6);
+    // The segment x = 1/2, z = l/8: b is constant there, so the parts with b
+    // are polynomials, and a varies with a rational radicand of degree
+    // (0, 1): 5 + (3/2) a times (11/2 + l/8) clears to a polynomial in s with
+    // s^2 = 11/2 (11/2 + l/8), of weighted degree one, and 2^1 = 2.
+    let along_z = line([(1, 2), (0, 1)], [(0, 1), (1, 8)]);
+    assert!(matches!(
+        along_z.letters[0].0,
+        LinePart::Numerical(PartShape::Algebraic(2))
+    ));
+    let LinePart::Exact(constant) = &along_z.letters[1].0 else {
+        panic!("an even power of a constant root is reduced");
+    };
+    assert_eq!(constant.0.len(), 1);
+    assert!(matches!(
+        along_z.letters[3].0,
+        LinePart::Conjugate {
+            shape: PartShape::Polynomial(64),
+            ..
+        }
+    ));
+    assert!(matches!(
+        along_z.letters[4].0,
+        LinePart::Numerical(PartShape::Polynomial(0))
+    ));
+    // The bound counts the sign patterns of the root monomials, `2^rank` for
+    // the rank over GF(2) of their parities: one pattern for `1 + x u v`
+    // (`2 D = 2 * 2`), however many roots `m = u v` has, and two independent
+    // ones for `1 + u + v` and `1 + u + v + u v` (`4 D`, `D = 1/2` and `1`).
+    let system = CanonicalAlgebraicSystem::new(
+        symbol("eps"),
+        &[symbol("x")],
+        &[
+            atom("1 + x*u*v"),
+            atom("1 + u + v"),
+            atom("1 + u + v + u*v"),
+        ],
+        &vec![vec![vec![atom("1")]]; 3],
+        vec![
+            SquareRoot {
+                symbol: symbol("u"),
+                radicand: atom("1 + x"),
+            },
+            SquareRoot {
+                symbol: symbol("v"),
+                radicand: atom("2 + x"),
+            },
+        ],
+    )
+    .unwrap();
+    let kernel = CanonicalKernel::new(&system).unwrap();
+    let line = ExactLine::new(
+        &kernel,
+        linear_powers(
+            Exact,
+            &[r(0, 1)],
+            &[r(1, 1)],
+            &kernel.max_exponents,
+            usize::MAX - 1,
+        ),
+    );
+    assert!(matches!(
+        line.letters[0].0,
+        LinePart::Conjugate {
+            shape: PartShape::Algebraic(4),
+            ..
+        }
+    ));
+    assert!(matches!(
+        line.letters[1].0,
+        LinePart::Numerical(PartShape::Algebraic(2))
+    ));
+    assert!(matches!(
+        line.letters[2].0,
+        LinePart::Numerical(PartShape::Algebraic(4))
+    ));
+}
+
+#[test]
+fn part_tails_bound_polynomial_letters_and_estimate_the_others() {
+    // Review of PR #37 (Gemini, finding 7): the tails of the letters' series
+    // beyond the order. L = 1 - m/2 has the logarithmic derivative
+    // -(1/2) sum_k (m/2)^k, whose tail beyond four terms is at most
+    // (1/2) (1/4)^4 / (1 - 1/4) = 1/384 on |m| <= 1/2, where its only zero
+    // makes the ratio 1/4; the zero gives that bound exactly.
+    let ar = DoubleDouble;
+    let r = |n: i64, d: i64| ar.rational(&Rational::from((n, d)), &Rational::zero());
+    let series = [r(1, 1), r(-1, 2)];
+    let derivative = logarithmic_derivative(ar, &series, 4);
+    let tail = polynomial_tail(ar, &series, &derivative, 4);
+    assert_eq!(tail.polynomial_degree(), 1);
+    let bound = tail
+        .bound(4, 0.5, &span_powers(0.5, 5), 0.25)
+        .unwrap()
+        .value();
+    let exact = 1.0 / 384.0;
+    assert!(bound >= exact && bound <= 1.001 * exact, "{bound}");
+    // A constant part has no tail.
+    let constant = polynomial_tail(ar, &[r(3, 1)], &[], 4);
+    assert_eq!(
+        constant
+            .bound(4, 0.5, &span_powers(0.5, 5), 0.25)
+            .unwrap()
+            .value(),
+        0.0
+    );
+    // Any other part, from the moduli of its terms: terms falling like the
+    // ratio give at least the sum beyond the order.
+    let observed = |normalized: Vec<f64>, complete: bool| PartTail::Observed {
+        scale: Wide::from(1.0),
+        normalized,
+        complete,
+    };
+    let powers = span_powers(1.0, 11);
+    let falling = (0..20).map(|k| 0.25_f64.powi(k)).collect::<Vec<_>>();
+    let estimate = observed(falling, true)
+        .bound(10, 1.0, &powers, 0.25)
+        .unwrap()
+        .value();
+    let sum = 0.25_f64.powi(10) * 4.0 / 3.0;
+    assert!(estimate >= sum && estimate <= 4.0 * sum, "{estimate}");
+    // Terms that still grow, or fall more slowly than 1/2, ask for a
+    // shorter step instead of a geometric continuation (the cap at 0.9).
+    let growing = (0..20).map(|k| 1.5_f64.powi(k)).collect::<Vec<_>>();
+    assert!(
+        observed(growing, true)
+            .bound(10, 1.0, &powers, 0.25)
+            .is_none()
+    );
+    let slow = (0..20).map(|k| 0.6_f64.powi(k)).collect::<Vec<_>>();
+    assert!(observed(slow, true).bound(10, 1.0, &powers, 0.25).is_none());
+    // A lacunary series whose block before the last three vanishes: the
+    // decay comes from its last earlier term, here (10^-9)^(1/18), below one
+    // half; a burst above that term grows.
+    let mut lacunary = vec![0.0; 20];
+    lacunary[0] = 1.0;
+    lacunary[18] = 1e-9;
+    assert!(
+        observed(lacunary.clone(), true)
+            .bound(10, 1.0, &powers, 0.25)
+            .is_some()
+    );
+    lacunary[18] = 2.0;
+    assert!(
+        observed(lacunary, true)
+            .bound(10, 1.0, &powers, 0.25)
+            .is_none()
+    );
+    // An expansion that stopped short of the bound of the part's order of
+    // vanishing and shows no term beyond the order tells a constant part
+    // from one that is not constant there by nothing: no estimate.
+    let mut leading = vec![0.0; 20];
+    leading[0] = 1.0;
+    assert!(
+        observed(leading.clone(), false)
+            .bound(10, 1.0, &powers, 0.25)
+            .is_none()
+    );
+    assert!(
+        observed(leading, true)
+            .bound(10, 1.0, &powers, 0.25)
+            .is_some()
+    );
+}
+
+#[test]
+fn wide_accounts_and_polynomial_tails_keep_exponents_beyond_the_binary64_range() {
+    // Review of PR #37 (Gemini, findings 5 and 7; Astra's first finding): the
+    // accounts that carry the tails and the constants.
+    let tiny = Wide::from(1.0).scaled(-2000);
+    let huge = Wide::from(1.0).scaled(1500);
+    assert_eq!(tiny.product(huge).value(), 2.0_f64.powi(-500));
+    assert_eq!(tiny.exponent(), Some(-2000));
+    assert_eq!(Wide::ZERO.exponent(), None);
+    assert_eq!(huge.value(), f64::INFINITY);
+    assert_eq!(tiny.value(), f64::MIN_POSITIVE);
+    assert_eq!(tiny.smaller(huge).exponent(), Some(-2000));
+    assert_eq!(tiny.larger(huge).exponent(), Some(1500));
+    assert_eq!(huge.ratio(huge.scaled(10)), 2.0_f64.powi(-10));
+    // A constant beyond the binary64 range keeps its modulus (an infinite
+    // one aborted the transport), one inside it is the binary64 modulus.
+    let big = Rational::from(2).pow(1184);
+    assert_eq!(wide_modulus(&big, &Rational::zero()).exponent(), Some(1184));
+    assert_eq!(
+        wide_modulus(&Rational::from(3), &Rational::from(4)).value(),
+        5.0
+    );
+    let p = Precision { bits: 128 };
+    let small = Ring::rational(p, &Rational::from(2).pow(2000).inv(), &Rational::zero());
+    assert_eq!(
+        Arithmetic::wide_magnitude(p, &small).exponent(),
+        Some(-2000)
+    );
+    // In MPFR arithmetic the quotients of a nearly constant letter below the
+    // binary64 range form its remainder scaled: 1 + 2^-1120 m^40 (m - 2) has
+    // a tail of about 2^-1114 on |m| <= 1/2, which the underflow slack, about
+    // 2^-1065, would replace.
+    let mut series = vec![Ring::rational(p, &Rational::one(), &Rational::zero())];
+    series.resize(42, Ring::zero(p));
+    let coefficient = Rational::from(2).pow(1120).inv();
+    series[40] = Ring::rational(p, &-(&coefficient * &Rational::from(2)), &Rational::zero());
+    series[41] = Ring::rational(p, &coefficient, &Rational::zero());
+    let derivative = logarithmic_derivative(p, &series, 8);
+    let tail = polynomial_tail(p, &series, &derivative, 8);
+    assert_eq!(tail.polynomial_degree(), 41);
+    let bound = tail.bound(8, 0.5, &span_powers(0.5, 9), 0.125).unwrap();
+    let exponent = bound.exponent().unwrap();
+    assert!((-1200..-1100).contains(&exponent), "{exponent}");
+}
+
+#[test]
+fn distances_to_singular_points_are_lower_bounds() {
+    // Astra's first finding on the second round of PR #37: a linear zero
+    // rounded to 256 bits, 1 + 9 2^-259, lay 24 2^-259 from the chart center
+    // 1 - 2^-256 instead of 17 2^-259, and the bound of the tail of a
+    // polynomial letter relies on that distance (23 times too small at the
+    // step 2^-258 and order 8). Linear zeros are now exact, and the others
+    // come with inclusion radii, computed again at a higher precision where
+    // they are not small next to the distance of the zero from the segment.
+    let zeros_of = |letter: &str| {
+        CanonicalKernel::new(
+            &CanonicalAlgebraicSystem::new(
+                symbol("eps"),
+                &[symbol("x")],
+                &[atom(letter)],
+                &[vec![vec![Atom::one()]]],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .singularities(
+            &[Rational::zero()],
+            &[Rational::one()],
+            &RunContext::default(),
+        )
+        .unwrap()
+    };
+    let half_to = |k: u64| &Rational::one() / &Rational::from(2).pow(k);
+    let below = |radius: f64, exact: f64, accuracy: f64| {
+        radius <= exact && radius >= exact * (1.0 - accuracy)
+    };
+    let center = &Rational::one() - &half_to(256);
+    // The linear zero: 17 2^-259 from the center.
+    let radius = zeros_of("x - 1 - 9/2^259").radius(&center);
+    assert!(
+        below(radius, 17.0 * 2.0_f64.powi(-259), 1e-15),
+        "{radius:e}"
+    );
+    // An irreducible cubic, (x - 1)(x^2 + 1) - 2^-255, whose real zero
+    // 1 + 2^-256 - 2^-512 + ... rounds to 1 or 1 + 2^-255 at 256 bits:
+    // 2^-255 - 2^-512 + ... from the center.
+    let radius = zeros_of("(x - 1)*(x^2 + 1) - 1/2^255").radius(&center);
+    assert!(below(radius, 2.0_f64.powi(-255), 1e-9), "{radius:e}");
+    // The complex zeros a +- i b with a = 1 - 22 2^-262 and b = 2^-266 of
+    // the letter of Astra's transport, (x - a + i b)/(x - a - i b), and of
+    // the real quadratic (x - a)^2 + b^2, whose zeros at 256 bits are 1 +- i b:
+    // b from a, exactly for the linear zero, and for the quadratic ones less
+    // an inclusion radius below 2^-30 of their distance from the segment.
+    let a = &Rational::one() - &(&Rational::from(22) * &half_to(262));
+    let b = 2.0_f64.powi(-266);
+    for (letter, accuracy) in [
+        ("x - 1 + 22/2^262 + 𝑖/2^266", 1e-15),
+        ("(x - 1 + 22/2^262)^2 + 1/2^532", 1e-9),
+    ] {
+        let radius = zeros_of(letter).radius(&a);
+        assert!(below(radius, b, accuracy), "{letter}: {radius:e}");
+    }
+    // Far from the segment the binary64 distance stands, less the inclusion
+    // radius.
+    let radius = zeros_of("x^3 - 2").radius(&Rational::zero());
+    assert!((radius - 2.0_f64.cbrt()).abs() <= 1e-14, "{radius:e}");
+}
+
+#[test]
+fn letter_parts_leave_out_vanishing_groups_and_divide_their_radicands() {
+    // Astra's fourth and fifth findings on the second round of PR #37. Along
+    // z = 0, L = 2 + z x^512 a with a^2 = 1 + x/4 is the constant two: its
+    // group with the root kept the degree 512 of x^512 and the bound 1025,
+    // and the series of the constant showed no term to tell it from a part
+    // that is not constant, so every step was refused. And the radicand
+    // b^2 = ((8 + x)(1 + 2^-100 x + (x/4)^9) + z)/(8 + x) is the polynomial
+    // 1 + 2^-100 x + (x/4)^9 there, which the test for a constant quotient
+    // missed: L = b^2 took the estimated tail of an algebraic part.
+    let system = CanonicalAlgebraicSystem::new(
+        symbol("eps"),
+        &[symbol("x"), symbol("z")],
+        &[
+            atom("2 + z*x^512*a"),
+            atom("b^2"),
+            atom("b"),
+            atom("2 + (1 + z)*x^512*a"),
+        ],
+        &vec![vec![vec![atom("1")]]; 4],
+        vec![
+            SquareRoot {
+                symbol: symbol("a"),
+                radicand: atom("1 + x/4"),
+            },
+            SquareRoot {
+                symbol: symbol("b"),
+                radicand: atom("((8 + x)*(1 + x/2^100 + (x/4)^9) + z)/(8 + x)"),
+            },
+        ],
+    )
+    .unwrap();
+    let kernel = CanonicalKernel::new(&system).unwrap();
+    let r = |n: i64, d: i64| (Rational::from((n, d)), Rational::zero());
+    let exact = ExactLine::new(
+        &kernel,
+        linear_powers(
+            Exact,
+            &[r(0, 1), r(0, 1)],
+            &[r(1, 1), r(0, 1)],
+            &kernel.max_exponents,
+            usize::MAX - 1,
+        ),
+    );
+    let LinePart::Exact(constant) = &exact.letters[0].0 else {
+        panic!("the group with the root vanishes along z = 0");
+    };
+    assert_eq!(constant.0, vec![r(2, 1)]);
+    let LinePart::Exact(square) = &exact.letters[1].0 else {
+        panic!("the radicand of b is a polynomial along z = 0");
+    };
+    assert_eq!(square.0.len(), 10);
+    let quotient = |k: usize| &square.0[k].0 / &square.0[0].0;
+    assert_eq!(quotient(1), &Rational::one() / &Rational::from(2).pow(100));
+    assert_eq!(quotient(9), &Rational::one() / &Rational::from(4).pow(9));
+    assert!((2..9).all(|k| Exact.is_zero(&square.0[k])));
+    // b itself: s = b with s^2 of degree nine and the rank one, so
+    // 2^1 9/2 = 9.
+    assert!(matches!(
+        exact.letters[2].0,
+        LinePart::Numerical(PartShape::Algebraic(9))
+    ));
+    // Where the factor of the root does not vanish, its degree counts:
+    // (1 + z) x^512 a = x^512 a along z = 0, of weighted degree 512 + 1/2,
+    // and 2 (512 + 1/2) = 1025 for P + Q m.
+    assert!(matches!(
+        exact.letters[3].0,
+        LinePart::Conjugate {
+            shape: PartShape::Algebraic(1025),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn polynomial_letters_beyond_the_expansion_cap_are_bounded_by_their_zeros() {
+    // Astra's second finding on the second round of PR #37: with r^2 = 1024 y
+    // on the principal sheet and y = 1/1024, L = 1 + r (y^230 x^9 + y^206
+    // x^1025) is 1 + 2^-2300 x^9 + 2^-2060 x^1025 along x. Its degree beyond
+    // MAX_TAIL_LENGTH made it an algebraic part with an incomplete expansion,
+    // whose estimate from the term of degree nine was 5.1e-72 units of
+    // 2^-2060 at order 8 on a unit step from x = 0, against more than 1024 at
+    // x = 1. Its tail now comes from its degree and the distance of its
+    // zeros, at least four away (2^-2300 4^9 + 2^-2060 4^1025 < 1), and it is
+    // expanded to the order only.
+    let system = CanonicalAlgebraicSystem::new(
+        symbol("eps"),
+        &[symbol("x"), symbol("y")],
+        &[atom("1 + r*(y^230*x^9 + y^206*x^1025)")],
+        &[vec![vec![atom("1")]]],
+        vec![SquareRoot {
+            symbol: symbol("r"),
+            radicand: atom("1024*y"),
+        }],
+    )
+    .unwrap();
+    let kernel = CanonicalKernel::new(&system).unwrap();
+    let y = Rational::from((1, 1024));
+    let gaussian = |values: [&Rational; 2]| {
+        values
+            .map(|value| (value.clone(), Rational::zero()))
+            .to_vec()
+    };
+    let exact = ExactLine::new(
+        &kernel,
+        linear_powers(
+            Exact,
+            &gaussian([&Rational::zero(), &y]),
+            &gaussian([&Rational::one(), &Rational::zero()]),
+            &kernel.max_exponents,
+            usize::MAX - 1,
+        ),
+    );
+    let shape = match &exact.letters[0].0 {
+        LinePart::Conjugate { shape, .. } | LinePart::Numerical(shape) => *shape,
+        LinePart::Exact(_) => panic!("a letter part with a constant root"),
+    };
+    assert_eq!(shape, PartShape::Polynomial(1025));
+    assert_eq!((shape.expansion(), exact.tail_length), (0, 0));
+    let p = Precision { bits: 3000 };
+    let tables = Tables::new(p, &kernel);
+    let number = |value: &Rational| Ring::rational(p, value, &Rational::zero());
+    let connection = kernel
+        .connection(
+            p,
+            &tables,
+            &exact,
+            &Rational::zero(),
+            &Rational::one(),
+            &[number(&Rational::zero()), number(&y)],
+            &[number(&Rational::one()), number(&Rational::zero())],
+            &[number(&Rational::one())],
+            8,
+            f64::INFINITY,
+            true,
+        )
+        .unwrap();
+    let [PartTail::Zeros(degree)] = connection.tails[0][..] else {
+        panic!("the tail of a polynomial beyond the cap comes from its zeros");
+    };
+    assert_eq!(degree, 1025);
+    // On the unit step, zeros at least four away give the ratio 1/4.
+    let bound = connection.tails[0][0]
+        .bound(8, 1.0, &span_powers(1.0, 9), 0.25)
+        .unwrap()
+        .value();
+    let expected = 1025.0 * 0.25_f64.powi(9) / 0.75;
+    assert!(bound >= expected && bound <= 1.001 * expected, "{bound:e}");
+}
+
+#[test]
+fn observed_decay_compares_the_last_terms_with_significant_ones() {
+    // Astra's third finding on the second round of PR #37: dlog(r) for
+    // r^2 = 1 + 2^-100 x + (x/4)^9 falls by bursts nine apart, by 4^-9 each,
+    // with terms far below them in between. Compared with those, the burst
+    // at index 35 of the order-38 expansion grew by more than 2^400 over
+    // three terms, and every halving was refused. The burst at index 26 is
+    // now the last earlier significant term, and the decay over the nine
+    // indices between them is 1/4.
+    let observed = |normalized: Vec<f64>| PartTail::Observed {
+        scale: Wide::from(1.0),
+        normalized,
+        complete: true,
+    };
+    let powers = span_powers(1.0, 39);
+    let mut bursts = vec![1e-150; 38];
+    for (k, burst) in [8, 17, 26, 35].into_iter().enumerate() {
+        bursts[burst] = 0.25_f64.powi(9 * (k as i32 + 1));
+    }
+    let estimate = observed(bursts)
+        .bound(38, 1.0, &powers, 0.25)
+        .unwrap()
+        .value();
+    assert!(estimate > 0.0 && estimate < 1e-20, "{estimate:e}");
+    // Last terms that rise from insignificant ones, with no significant one
+    // before them, still grow.
+    let rising = (0..38)
+        .map(|k| if k < 35 { 1e-150 } else { 1e-20 })
+        .collect::<Vec<_>>();
+    assert!(observed(rising).bound(38, 1.0, &powers, 0.25).is_none());
+    // A significant block before them keeps the comparison of the blocks.
+    let slow = (0..38).map(|k| 0.6_f64.powi(k)).collect::<Vec<_>>();
+    assert!(observed(slow).bound(38, 1.0, &powers, 0.25).is_none());
+}
+
+#[test]
+fn observed_tails_scale_with_the_step_and_see_growth_in_their_last_terms() {
+    // Gemini's third and fifth findings on the second round of PR #37.
+    let observed = |normalized: Vec<f64>| PartTail::Observed {
+        scale: Wide::from(1.0),
+        normalized,
+        complete: true,
+    };
+    // Terms falling like 0.6^k fall like 0.6 / 256 on a step of 2^-8, where
+    // the powers of the step leave the binary64 range from the index 128 on:
+    // raised to its floor, they stopped falling, and the observed decay was
+    // 0.6 at every halving.
+    let span = 2.0_f64.powi(-8);
+    let falling = (0..140).map(|k| 0.6_f64.powi(k)).collect::<Vec<_>>();
+    let estimate = observed(falling)
+        .bound(38, span, &span_powers(span, 39), 0.25 * span)
+        .unwrap()
+        .value();
+    let beyond = (38..140)
+        .map(|k| 0.6_f64.powi(k) * span.powi(k))
+        .sum::<f64>();
+    assert!(
+        estimate >= 0.999 * beyond && estimate <= 4.0 * beyond,
+        "{estimate:e}"
+    );
+    // Growth that the largest terms of two blocks miss: a burst whose last
+    // three terms vanish, a burst after a gap that still grows, and growth
+    // after a decay within the last six terms.
+    let order = |terms: &Vec<f64>| terms.len();
+    for terms in [
+        vec![1.0, 0.0, 0.0, 0.0, 0.0, 1e6, 0.0, 0.0, 0.0],
+        vec![
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e-10, 1e-9, 1e-8,
+        ],
+        vec![1.0, 1.0, 0.1, 0.01, 0.001, 0.01, 0.1],
+    ] {
+        let n = order(&terms);
+        assert!(
+            observed(terms.clone())
+                .bound(n, 1.0, &span_powers(1.0, n + 1), 0.25)
+                .is_none(),
+            "{terms:?}"
+        );
+    }
+    // Bursts twelve apart, each followed by a term 3e-15 times it (the
+    // logarithm of r^2 = 1 + 2^-48 x + (x/6)^12 at the step 1/2, from the
+    // second round of the review sweep): the last burst falls from the
+    // previous one, not from the small term that follows it.
+    let mut bursts = vec![1e-130; 38];
+    for (burst, value) in [(11, 1e-12), (23, 1e-25), (35, 1e-38)] {
+        bursts[burst] = value;
+        bursts[burst + 1] = 3e-15 * value;
+    }
+    assert!(
+        observed(bursts)
+            .bound(38, 1.0, &span_powers(1.0, 39), 0.25)
+            .is_some()
+    );
+    // A burst of a lacunary mode, every four terms and falling by 1/4 per
+    // term, above the trough of a faster one falling by 1/8 (the logarithm
+    // of (2 + x) r with r^2 = 1 + x^4 on a step of 1/4): it falls from the
+    // previous burst, not from the trough before it.
+    let two_modes = (0..38)
+        .map(|k| {
+            0.125_f64.powi(k) / 2.0
+                + if k % 4 == 3 {
+                    2.0 * 0.25_f64.powi(k)
+                } else {
+                    0.0
+                }
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        observed(two_modes)
+            .bound(38, 1.0, &span_powers(1.0, 39), 0.25)
+            .is_some()
+    );
+    // A rise over the last three terms that a term of the last six still
+    // reaches, falling by one half per term: three modes falling at different
+    // rates on consecutive terms, continued.
+    assert!(
+        observed(vec![
+            1.0, 0.3, 0.1, 0.03, 1e-2, 1e-9, 1e-8, 1e-6, 2e-5, 1e-4
+        ])
+        .bound(10, 1.0, &span_powers(1.0, 11), 0.25)
+        .is_some()
+    );
+    // The same blocks falling are continued.
+    for terms in [
+        vec![1.0, 0.0, 0.0, 0.0, 0.0, 1e-6, 0.0, 0.0, 0.0],
+        vec![1.0, 0.5, 0.2, 0.1, 0.04, 0.02, 0.008],
+        vec![1.0, 0.0, 0.1, 0.0, 0.01, 0.0, 0.001, 0.0, 0.0001],
+    ] {
+        let n = order(&terms);
+        assert!(
+            observed(terms.clone())
+                .bound(n, 1.0, &span_powers(1.0, n + 1), 0.25)
+                .is_some(),
+            "{terms:?}"
+        );
+    }
+}
+
+#[test]
+fn constant_moduli_keep_exponents_below_the_binary64_range() {
+    // Gemini's sixth finding on the second round of PR #37: a constant of
+    // 2^-1184 had the modulus 2^-1022.
+    let tiny = Rational::from(2).pow(1184).inv();
+    assert_eq!(
+        wide_modulus(&tiny, &Rational::zero()).exponent(),
+        Some(-1184)
+    );
+    assert_eq!(
+        wide_modulus(&Rational::zero(), &Rational::zero()).value(),
+        0.0
+    );
+    let smallest = Rational::try_from(f64::MIN_POSITIVE).unwrap();
+    assert_eq!(
+        wide_modulus(&smallest, &Rational::zero()).exponent(),
+        Some(-1022)
+    );
 }
 
 #[test]
@@ -461,6 +1131,7 @@ fn radicands_keep_their_constant_content() {
         q,
         pattern,
         lines,
+        ..
     } = &line.letters[0].0
     else {
         panic!("1 + a has the shape P + Q m");
@@ -473,7 +1144,7 @@ fn radicands_keep_their_constant_content() {
     // whose radicand has a polynomial denominator is evaluated numerically.
     assert!(matches!(line.letters[1].0, LinePart::Conjugate { .. }));
     assert!(matches!(line.letters[2].0, LinePart::Conjugate { .. }));
-    assert!(matches!(line.letters[3].0, LinePart::Numerical));
+    assert!(matches!(line.letters[3].0, LinePart::Numerical(_)));
 }
 
 #[test]
@@ -960,8 +1631,14 @@ fn every_higgs_jet_root_letter_part_of_shape_p_plus_q_m_is_recognised() {
                 "{kind:?}"
             );
         }
-        let start = vec![Rational::from((1, 3)); kernel.variables.len()];
-        let direction = vec![Rational::from((1, 7)); kernel.variables.len()];
+        // A generic line: on the diagonal, where every coordinate is the
+        // same, some `Q` vanish and their parts are free of roots there.
+        let start = (0..kernel.variables.len())
+            .map(|k| Rational::from((k as i64 + 1, k as i64 + 3)))
+            .collect::<Vec<_>>();
+        let direction = (0..kernel.variables.len())
+            .map(|k| Rational::from((1, 2 * k as i64 + 7)))
+            .collect::<Vec<_>>();
         let gaussian = |values: &[Rational]| {
             values
                 .iter()
@@ -989,7 +1666,7 @@ fn every_higgs_jet_root_letter_part_of_shape_p_plus_q_m_is_recognised() {
             rooted += 1;
             if parts
                 .iter()
-                .all(|part| !matches!(part, LinePart::Numerical))
+                .all(|part| !matches!(part, LinePart::Numerical(_)))
             {
                 shaped += 1;
             }
@@ -1706,7 +2383,10 @@ fn wide_zeros_and_infinities_keep_their_values() {
     };
     assert_eq!(term.times(constant).rest, 0.0);
     // Entry estimates of zero letters stay plain zeros.
-    let constants = vec![vec![(0_usize, (), 1e300)], vec![(0, (), 1e-300)]];
+    let constants = vec![
+        vec![(0_usize, (), Wide::from(1e300))],
+        vec![(0, (), Wide::from(1e-300))],
+    ];
     match entry_rounding(&constants, &[huge.times(0.0)]) {
         EntryRounding::Plain(errors) => assert_eq!(errors, vec![0.0, 0.0]),
         EntryRounding::Wide(_) => panic!("zero estimates are plain"),

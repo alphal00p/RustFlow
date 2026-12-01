@@ -64,6 +64,309 @@ fn carried_term(terms: &[f64], ratio: f64) -> f64 {
     carried
 }
 
+/// The largest observed decay of the last terms of a letter's series (see
+/// [`observed_tail`]) that a geometric continuation is trusted with. Terms
+/// that fall more slowly, or grow, have not reached the decay of the nearest
+/// singular point, which the step keeps below `STEP_FRACTION`: the step is
+/// shortened instead, which scales the decay by the same factor.
+const OBSERVED_DECAY_LIMIT: f64 = 0.5;
+
+/// Estimate of `sum_{l >= n} t_l` for the moduli `t_0, ..., t_{n-1}` of the
+/// terms of a series that only its terms describe: the larger of the
+/// geometric tail of the last six terms (see [`geometric_tail`]), carried by
+/// their observed decay where that is slower than `ratio`, and twice the
+/// smallest geometric series of `ratio` above all terms. The latter keeps a
+/// lacunary series, whose terms vanish for a while and return, from looking
+/// finished. `None` where the last terms decay more slowly than
+/// [`OBSERVED_DECAY_LIMIT`]. Callers add an [`underflow_slack`].
+///
+/// Private to this module: the general kernel has an estimate of its own of
+/// the same name.
+fn observed_tail(terms: &[f64], ratio: f64) -> Option<f64> {
+    let next = terms
+        .iter()
+        .fold(0.0, |reach, &term| nan_max(reach, term) * ratio);
+    Some(nan_max(
+        2.0 * next / (1.0 - ratio),
+        last_tail(terms, ratio)?,
+    ))
+}
+
+/// Terms below this fraction of the largest of the last three terms of a
+/// series are insignificant for its observed decay (see [`last_tail`]).
+const INSIGNIFICANT: f64 = 1.0 / (1u64 << 40) as f64;
+
+/// The geometric tail of a series from its last six terms, carried by their
+/// observed decay where that is slower than `ratio`. That is the decay of the
+/// block of three whose largest term is the last nonzero one of the last six
+/// (the last three, or the three before where those vanish): where the last
+/// three are no larger than the three before, the cube root of the ratio of
+/// their largest terms; otherwise the smallest decay to the block's largest
+/// term from a significant earlier term (not below [`INSIGNIFICANT`] of it),
+/// at their separation. That is the decay from the previous burst of a
+/// lacunary series, and of a slower mode whose burst rises above the trough
+/// of a faster one (`(2 + x) r` with `r^2 = 1 + x^4`). `None` where that decay
+/// exceeds [`OBSERVED_DECAY_LIMIT`] or no earlier term is significant, where
+/// the last significant term of the last six rises above every significant
+/// earlier term carried to it by that limit per term, and where the last
+/// three significant terms of the last six are consecutive, end the block and
+/// each exceeds that limit times the one before, unless an earlier
+/// significant term of the last six carried by that limit reaches the last
+/// (growth after a decay or a gap, not three modes falling at different rates
+/// on consecutive terms). NaN where a term is.
+fn last_tail(terms: &[f64], ratio: f64) -> Option<f64> {
+    let n = terms.len();
+    let mut decay = ratio;
+    if n >= 7 && !terms.iter().any(|term| term.is_nan()) {
+        let largest = |range: Range<usize>| terms[range].iter().copied().fold(0.0, f64::max);
+        let (last, before) = (largest(n - 3..n), largest(n - 6..n - 3));
+        let (end, top) = if last > 0.0 {
+            (n - 3, last)
+        } else {
+            (n - 6, before)
+        };
+        if top > 0.0 {
+            let significant = |term: f64| term > 0.0 && term >= top * INSIGNIFICANT;
+            let observed = if end == n - 3 && before >= last {
+                (last / before).cbrt()
+            } else {
+                let position = (end..end + 3)
+                    .max_by(|&i, &j| terms[i].total_cmp(&terms[j]))
+                    .unwrap_or(end + 2);
+                terms[..end]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &term)| significant(term))
+                    .map(|(index, &earlier)| (top / earlier).powf(1.0 / (position - index) as f64))
+                    .reduce(f64::min)?
+            };
+            let recent = (n - 6..n)
+                .filter(|&j| significant(terms[j]))
+                .collect::<Vec<_>>();
+            if let Some(&latest) = recent.last() {
+                let envelope = (0..latest)
+                    .filter(|&i| significant(terms[i]))
+                    .map(|i| terms[i] * OBSERVED_DECAY_LIMIT.powi((latest - i) as i32))
+                    .reduce(f64::max);
+                if envelope.is_some_and(|envelope| terms[latest] > envelope) {
+                    return None;
+                }
+                if let [.., a, b, c] = recent[..]
+                    && c == end + 2
+                    && b == a + 1
+                    && c == b + 1
+                    && terms[b] > OBSERVED_DECAY_LIMIT * terms[a]
+                    && terms[c] > OBSERVED_DECAY_LIMIT * terms[b]
+                    && !(n - 6..a).any(|i| {
+                        significant(terms[i])
+                            && terms[c] <= terms[i] * OBSERVED_DECAY_LIMIT.powi((c - i) as i32)
+                    })
+                {
+                    return None;
+                }
+            }
+            if observed.is_nan() || observed > OBSERVED_DECAY_LIMIT {
+                return None;
+            }
+            decay = decay.max(observed);
+        }
+    }
+    Some(geometric_tail(terms, decay))
+}
+
+/// What bounds, over a step, the tail beyond the series order `N` of the
+/// logarithmic derivative of one letter part (a numerator or denominator, or
+/// the norm or the conjugate of a part evaluated through its norm). The
+/// connection entries are sums of constants times these series, so their
+/// tails are bounded by the sums of the moduli of the constants times these
+/// bounds.
+pub(super) enum PartTail {
+    /// A part that is a polynomial `L` along the segment: root-free, or with
+    /// each root constant there or entering with even powers only and with a
+    /// polynomial radicand there (see `PartShape::Polynomial`). With `S` its
+    /// logarithmic derivative to `N` coefficients, `R = L' - L S` is a
+    /// polynomial whose terms have the degrees `N` to `N + degree - 1`, and
+    /// the tail is `R / L` exactly (see [`polynomial_tail`]).
+    Polynomial {
+        /// `|L_k / L_0|`, `k = 1..=degree`; empty for a constant part.
+        normalized: Vec<f64>,
+        /// Upper bounds of `|R_{N+t} / L_0|`, `t = 0..degree`, in units of
+        /// `scale`.
+        remainder: Vec<f64>,
+        /// One, or a power of two far below the binary64 range for the
+        /// quotients of a nearly constant part (see `polynomial_tail`).
+        scale: Wide,
+    },
+    /// Any other part: the moduli of the coefficients of its logarithmic
+    /// derivative, as `scale` times binary64 numbers of at most one, to the
+    /// length of its shape where that exceeds `N` (see `PartShape::length`):
+    /// beyond the bound of its order of vanishing, so that a part that is not
+    /// constant shows a nonzero coefficient among them, and six more.
+    /// `complete` unless that length exceeded `MAX_TAIL_LENGTH`.
+    Observed {
+        scale: Wide,
+        normalized: Vec<f64>,
+        complete: bool,
+    },
+    /// A part that is a polynomial along the segment of a degree beyond
+    /// `MAX_TAIL_LENGTH`, expanded to the order only: its tail from this
+    /// degree and the distance of its zeros (see [`zeros_bound`]).
+    Zeros(usize),
+}
+
+/// Upper bound of the tail beyond the order `N` of the logarithmic
+/// derivative of a polynomial of degree `degree` on the disk `|m| <= span`,
+/// whose zeros `z_j` are singular points, at least `R = span / ratio` away:
+/// the tail is `-sum_j (m / z_j)^N / (z_j - m)`, so it is at most
+/// `degree ratio^(N+1) / (span (1 - ratio))`; tight where the zeros cluster.
+/// The distance of the nearest singular point is a lower bound up to the
+/// relative accuracy `1e-6` of its binary64 evaluation (see
+/// `Singularities::radius`), which the margin covers. The power has a wide
+/// exponent: a far singular point gives a tail far below the binary64 range,
+/// which a large coefficient of the solution may multiply.
+fn zeros_bound(degree: usize, order: usize, span: f64, ratio: f64) -> Wide {
+    let ratio = ratio * (1.0 + 1e-5);
+    if ratio.is_nan() || ratio >= 1.0 {
+        return Wide::from(if ratio.is_nan() {
+            f64::NAN
+        } else {
+            f64::INFINITY
+        });
+    }
+    (0..=order)
+        .fold(Wide::from(degree as f64), |power, _| power.times(ratio))
+        .over(span * (1.0 - ratio))
+        .times(1.0 + 1e-12)
+}
+
+impl PartTail {
+    /// The degree along the segment of a part that is a polynomial there;
+    /// zero otherwise.
+    pub(super) fn polynomial_degree(&self) -> usize {
+        match self {
+            Self::Polynomial { normalized, .. } => normalized.len(),
+            Self::Zeros(degree) => *degree,
+            Self::Observed { .. } => 0,
+        }
+    }
+
+    /// Upper bound of the modulus of the tail on the disk `|m| <= span` of
+    /// the chart variable, `span <= 1`, where `ratio` bounds `span` over the
+    /// distance of the nearest singular point and `powers` are the powers of
+    /// `span` to `order`, with a wide exponent.
+    ///
+    /// For a polynomial of degree `d`, the smaller of two bounds: that of its
+    /// zeros (see [`zeros_bound`]), and `sup |R| / inf |L|` with
+    /// `|L(m) / L_0| >= (1 - ratio)^d` and
+    /// `|L(m) / L_0| >= 1 - sum_k |L_k / L_0| span^k`; tight where the zeros'
+    /// contributions cancel, as for a nearly constant letter of high degree.
+    /// Beyond `MAX_TAIL_LENGTH`, that of its zeros alone.
+    /// Otherwise the terms of the series beyond `N` and the estimate of the
+    /// rest from all its terms ([`observed_tail`]): an estimate, not a bound,
+    /// for letters with roots that vary along the segment. `None` asks for a
+    /// shorter step: where the last terms still grow or decay slowly, and
+    /// where an expansion that stopped short of the bound of the part's order
+    /// of vanishing shows no term beyond `N`, which a constant part and one
+    /// that is not constant there both do.
+    pub(super) fn bound(
+        &self,
+        order: usize,
+        span: f64,
+        powers: &[f64],
+        ratio: f64,
+    ) -> Option<Wide> {
+        match self {
+            Self::Polynomial {
+                normalized,
+                remainder,
+                scale,
+            } => {
+                if remainder.is_empty() {
+                    return Some(Wide::ZERO);
+                }
+                let zeros = zeros_bound(normalized.len(), order, span, ratio);
+                // With the margin of `zeros_bound` for the accuracy of the
+                // distance of the nearest singular point.
+                let ratio = ratio * (1.0 + 1e-5);
+                if ratio.is_nan() || ratio >= 1.0 {
+                    return Some(zeros);
+                }
+                let degree = normalized.len() as f64;
+                let sum = remainder.iter().rev().fold(0.0, |sum, &r| sum * span + r);
+                let numerator = mul_up(powers[order], sum);
+                let below = nan_max(
+                    (degree * (-ratio).ln_1p()).exp(),
+                    1.0 - normalized
+                        .iter()
+                        .rev()
+                        .fold(0.0, |sum, &l| (sum + l) * span),
+                ) * (1.0 - 1e-12);
+                let quotient = if below > 0.0 || numerator.is_nan() || below.is_nan() {
+                    Wide::from(numerator).product(*scale).over(below)
+                } else {
+                    Wide::from(f64::INFINITY)
+                };
+                Some(quotient.smaller(zeros))
+            }
+            Self::Zeros(degree) => Some(zeros_bound(*degree, order, span, ratio)),
+            Self::Observed {
+                scale,
+                normalized,
+                complete,
+            } => {
+                if !complete
+                    && !normalized
+                        .iter()
+                        .skip(order)
+                        .any(|&m| m > 0.0 || m.is_nan())
+                {
+                    return None;
+                }
+                let length = normalized.len();
+                let slack = underflow_slack(length, normalized.iter().any(|&m| m > 0.0));
+                if (length.max(1) - 1) as f64 * span.log2() > -1000.0 {
+                    // Every power of the span lies in the binary64 normal
+                    // range.
+                    let mut terms = Vec::with_capacity(length);
+                    let mut power = 1.0;
+                    for &modulus in normalized {
+                        terms.push(modulus * power);
+                        power = mul_up(power, span);
+                    }
+                    let beyond = terms.iter().skip(order).sum::<f64>();
+                    return Some(scale.times(beyond + observed_tail(&terms, ratio)? + slack));
+                }
+                // On a step short enough for a power of the span to leave
+                // the binary64 range, the terms relative to the largest one,
+                // formed with wide exponents: a power raised to the floor of
+                // that range would stop decaying with the step, and with it
+                // the decay that a shorter step brings.
+                let mut power = Wide::from(1.0);
+                let wide = normalized
+                    .iter()
+                    .map(|&modulus| {
+                        let term = power.times(modulus);
+                        power = power.times(span);
+                        term
+                    })
+                    .collect::<Vec<_>>();
+                let top = wide.iter().fold(Wide::ZERO, |top, &term| top.larger(term));
+                if top.exponent().is_none() {
+                    // Zero, or NaN.
+                    return Some(scale.product(top));
+                }
+                let terms = wide.iter().map(|term| term.ratio(top)).collect::<Vec<_>>();
+                let beyond = terms.iter().skip(order).sum::<f64>();
+                Some(
+                    scale
+                        .product(top)
+                        .times(beyond + observed_tail(&terms, ratio)? + slack),
+                )
+            }
+        }
+    }
+}
+
 /// Upper bounds over one step of length `span` (in the chart variable) for a
 /// connection given by the moduli of its series coefficients.
 ///
@@ -174,6 +477,23 @@ pub(super) fn connection_bounds(
     (integrals, integrated_norm)
 }
 
+/// The moduli of the connection series and of the solution series as wide
+/// accounts.
+#[allow(clippy::type_complexity)]
+fn wide_series<A: Arithmetic>(
+    ar: A,
+    matrix: &[Vec<A::Number>],
+    solution: &[Vec<A::Number>],
+) -> (Vec<Vec<Wide>>, Vec<Vec<Wide>>) {
+    let wide = |series: &[Vec<A::Number>]| {
+        series
+            .iter()
+            .map(|series| series.iter().map(|a| ar.wide_magnitude(a)).collect())
+            .collect()
+    };
+    (wide(matrix), wide(solution))
+}
+
 pub(super) struct Run<'a, A: Arithmetic> {
     pub(super) kernel: &'a CanonicalKernel,
     pub(super) ar: A,
@@ -221,7 +541,7 @@ impl EntryRounding {
 
 /// `sum modulus * letter estimate` for every entry.
 pub(super) fn entry_rounding<N>(
-    constants: &[Vec<(usize, N, f64)>],
+    constants: &[Vec<(usize, N, Wide)>],
     letters: &[Wide],
 ) -> EntryRounding {
     if let Some(normal) = letters
@@ -230,18 +550,23 @@ pub(super) fn entry_rounding<N>(
         .collect::<Option<Vec<_>>>()
     {
         let mut plain = Vec::with_capacity(constants.len());
-        let mut underflow = false;
+        // A constant beyond the binary64 range, or a product below it.
+        let mut outside = false;
         for entry in constants {
             let mut error = 0.0;
             for (letter, _, modulus) in entry {
+                let Some(modulus) = modulus.normal() else {
+                    outside = true;
+                    break;
+                };
                 let product = modulus * normal[*letter];
-                underflow |=
-                    (product < f64::MIN_POSITIVE) & (*modulus > 0.0) & (normal[*letter] > 0.0);
+                outside |=
+                    (product < f64::MIN_POSITIVE) & (modulus > 0.0) & (normal[*letter] > 0.0);
                 error += product;
             }
             plain.push(error);
         }
-        if !underflow {
+        if !outside {
             return EntryRounding::Plain(plain);
         }
     }
@@ -250,7 +575,7 @@ pub(super) fn entry_rounding<N>(
             .iter()
             .map(|entry| {
                 entry.iter().fold(Wide::ZERO, |sum, (letter, _, modulus)| {
-                    sum.plus(letters[*letter].times(*modulus))
+                    sum.plus(letters[*letter].product(*modulus))
                 })
             })
             .collect(),
@@ -340,6 +665,7 @@ impl<A: Arithmetic> Run<'_, A> {
             signs,
             1,
             self.budget * CONJUGATE_SHARE,
+            false,
         )?;
         self.check_products(&connection)?;
         Ok(self
@@ -364,9 +690,6 @@ impl<A: Arithmetic> Run<'_, A> {
         diagnostics: &mut KernelDiagnostics,
         context: &RunContext,
     ) -> Result<(Rational, Accepted<A>)> {
-        let ar = self.ar;
-        let n = self.kernel.dimension;
-        let size = n * self.count;
         let one = Rational::one();
         let remaining_exact = &one - center;
         let remaining = remaining_exact.to_f64();
@@ -389,7 +712,7 @@ impl<A: Arithmetic> Run<'_, A> {
         let digits = -self.budget.log10();
         let floor = 10.0_f64.powf(-(digits + 1.5) / (self.max_order.max(8) as f64 - 2.0));
         let limit = radius * STEP_FRACTION.min(floor);
-        let (mut step_exact, mut step) = if remaining <= limit {
+        let (step_exact, step) = if remaining <= limit {
             (remaining_exact.clone(), remaining)
         } else {
             let rounded = round_step(limit);
@@ -404,8 +727,47 @@ impl<A: Arithmetic> Run<'_, A> {
         let ratio = div_up(step, radius);
         let order =
             (((digits + 1.5) / -ratio.log10()).ceil() as usize + 2).clamp(8, self.max_order.max(8));
-        diagnostics.series_order = diagnostics.series_order.max(order);
         diagnostics.largest_step_ratio = diagnostics.largest_step_ratio.max(ratio);
+        self.expand(
+            center,
+            values,
+            signs,
+            diagnostics,
+            context,
+            radius,
+            (step_exact, step),
+            order,
+            true,
+        )
+    }
+
+    /// One chart from `center` at the Taylor order `order`, with the first
+    /// proposed step `first` (exact and rounded), and the largest accepted
+    /// step inside it. With `may_raise`, a chart whose first proposed step
+    /// misses its budget while a letter part that is a polynomial along the
+    /// segment has a higher degree than `order` is expanded once more, to that
+    /// degree: the remainder of that part's tail then holds only products of
+    /// its coefficients with those of its logarithmic derivative (see
+    /// `PartTail`), which a nearly constant letter of high degree keeps small
+    /// where shorter steps would not.
+    #[allow(clippy::too_many_arguments)]
+    fn expand(
+        &self,
+        center: &Rational,
+        values: &[A::Number],
+        signs: &[A::Number],
+        diagnostics: &mut KernelDiagnostics,
+        context: &RunContext,
+        radius: f64,
+        first: (Rational, f64),
+        order: usize,
+        may_raise: bool,
+    ) -> Result<(Rational, Accepted<A>)> {
+        diagnostics.series_order = diagnostics.series_order.max(order);
+        let ar = self.ar;
+        let n = self.kernel.dimension;
+        let size = n * self.count;
+        let (mut step_exact, mut step) = first.clone();
         // Every series of this chart is expanded in m = (l - center) / unit,
         // with the first proposed step as unit. Its coefficients then fall
         // like (step / radius)^k instead of growing like radius^-k, so no
@@ -425,6 +787,7 @@ impl<A: Arithmetic> Run<'_, A> {
             signs,
             order,
             self.budget * CONJUGATE_SHARE,
+            true,
         )?;
         self.check_products(&connection)?;
         // Connection series position by position, with binary64 moduli for
@@ -486,6 +849,41 @@ impl<A: Arithmetic> Run<'_, A> {
             .iter()
             .map(|series| series.iter().map(|a| ar.magnitude(a)).collect::<Vec<_>>())
             .collect::<Vec<_>>();
+        // The moduli of the connection and of the solution with wide
+        // exponents, where one of them lies below the binary64 range (for the
+        // whole-step bound).
+        let mut wide_moduli = matrix_moduli
+            .iter()
+            .chain(&solution_moduli)
+            .flatten()
+            .any(|&modulus| modulus == f64::MIN_POSITIVE)
+            .then(|| wide_series(ar, &matrix, &solution));
+        // The smallest nonzero modulus of a coefficient of the connection or
+        // of the solution. Where its product with the power of the step at the
+        // order leaves the binary64 normal range, a plain product of a modulus
+        // and a power below may have lost its relative precision or vanished,
+        // and a large factor of the other series would multiply that loss (on
+        // a halved step, connection coefficients of `10^-302` against
+        // solution sums of `10^300`): the whole-step bound is then formed with
+        // wide exponents too.
+        let smallest_modulus = matrix_moduli
+            .iter()
+            .chain(&solution_moduli)
+            .flatten()
+            .copied()
+            .filter(|&modulus| modulus > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        // With `may_raise`, the degree to which the chart is expanded once
+        // more when its first proposed step is rejected, for whatever reason:
+        // that of a letter part that is a polynomial along the segment, where
+        // it exceeds the order (see `PartTail`).
+        let raised = connection
+            .tails
+            .iter()
+            .flatten()
+            .map(PartTail::polynomial_degree)
+            .max()
+            .filter(|&degree| may_raise && degree > order && degree <= self.max_order.max(8));
         // The largest modulus of every component's series, NaN if one is. In
         // double-double arithmetic none lies above the domain (an overflow
         // is infinite) or is NaN.
@@ -506,6 +904,19 @@ impl<A: Arithmetic> Run<'_, A> {
             context.cancellation.check()?;
             if attempt > 0 {
                 diagnostics.rejected_steps += 1;
+                if let (1, Some(degree)) = (attempt, raised) {
+                    return self.expand(
+                        center,
+                        values,
+                        signs,
+                        diagnostics,
+                        context,
+                        radius,
+                        first,
+                        degree,
+                        false,
+                    );
+                }
                 step = round_step(step / 2.0);
                 if !(step >= f64::MIN_POSITIVE) {
                     return Err(step_underflow());
@@ -529,6 +940,9 @@ impl<A: Arithmetic> Run<'_, A> {
             let mut tails = Vec::with_capacity(size);
             let mut sums = Vec::with_capacity(size);
             let mut terms = Vec::with_capacity(order + 1);
+            // `sum_{k >= order - t} |y_k| span^k`, `t < order`, of every
+            // component, for the products that the recurrence leaves out.
+            let mut suffixes = Vec::with_capacity(size * order);
             let powers = span_powers(span, order + 1);
             for (series, moduli) in solution.iter().zip(&solution_moduli) {
                 let (value, derivative) = horner(ar, series, &h);
@@ -555,6 +969,11 @@ impl<A: Arithmetic> Run<'_, A> {
                     underflow_slack(moduli.len(), moduli.iter().any(|&modulus| modulus > 0.0));
                 tails.push(geometric_tail(&terms, ratio) + slack);
                 sums.push(terms.iter().sum::<f64>() + slack);
+                let mut suffix = 0.0;
+                for term in terms[1..].iter().rev() {
+                    suffix += term;
+                    suffixes.push(suffix);
+                }
             }
             // Roots at the end and the middle, continued by their series.
             let roots_at = |h: &A::Number| -> Vec<A::Number> {
@@ -611,18 +1030,169 @@ impl<A: Arithmetic> Run<'_, A> {
             };
             let (end_defect, end_scale) = defect(&end_matrix, &end, &end_derivative);
             let (middle_defect, middle_scale) = defect(&middle_matrix, &middle, &middle_derivative);
+            // The tail of every letter's series beyond the order over the
+            // step, and of every entry: the moduli of its constants times
+            // those of its letters (see `PartTail`). A letter whose tail
+            // cannot be estimated over this step, and a bound beyond the
+            // binary64 range, ask for a shorter step.
+            let Some(letter_tails) = connection
+                .tails
+                .iter()
+                .map(|parts| {
+                    parts.iter().try_fold(Wide::ZERO, |sum, part| {
+                        Some(sum.plus(part.bound(order, span, &powers, ratio)?))
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let entry_tails = self
+                .tables
+                .constants
+                .iter()
+                .map(|letters| {
+                    letters
+                        .iter()
+                        .fold(Wide::ZERO, |sum, (letter, _, modulus)| {
+                            sum.plus(letter_tails[*letter].product(*modulus))
+                        })
+                })
+                .collect::<Vec<_>>();
+            if entry_tails.iter().any(|tail| tail.value().is_nan()) {
+                return Err(nonfinite_account());
+            }
+            // Beyond the binary64 range the value is infinite.
+            if entry_tails.iter().any(|tail| tail.value() > 1e300) {
+                continue;
+            }
             // Bounds of the integrated connection over the step, entry by
-            // entry and in the weighted operator norm.
+            // entry and in the weighted operator norm. The entries' tails,
+            // like their rounding, are parts of them that their series lack.
+            let uncertain = match &matrix_errors {
+                EntryRounding::Plain(errors) => EntryRounding::Plain(
+                    errors
+                        .iter()
+                        .zip(&entry_tails)
+                        .map(|(error, tail)| error + tail.value())
+                        .collect(),
+                ),
+                EntryRounding::Wide(errors) => EntryRounding::Wide(
+                    errors
+                        .iter()
+                        .zip(&entry_tails)
+                        .map(|(error, &tail)| error.plus(tail))
+                        .collect(),
+                ),
+            };
             let (entry_integrals, integrated_norm) = connection_bounds(
                 self.kernel,
                 self.count,
                 self.weights,
                 &matrix_moduli,
-                &matrix_errors,
+                &uncertain,
                 span,
                 &powers,
                 ratio,
             );
+            // The truncation over the whole step. The defect of the Taylor
+            // polynomials, `D_e = P_e' - A P_{e-1}`, consists of the products
+            // `A_l y_k`, `l < order <= l + k`, that the recurrence leaves
+            // out, and of the entries' tails times `P_{e-1}`; both are bounded
+            // on the step by moduli. Every term of `D` has a degree of at
+            // least `order` in the chart variable, so its integral over the
+            // step is at most `span / (order + 1)` times that bound.
+            let mut entry_terms = Vec::with_capacity(matrix_moduli.len() * order);
+            for moduli in &matrix_moduli {
+                entry_terms.extend(
+                    moduli
+                        .iter()
+                        .zip(&powers)
+                        .map(|(modulus, power)| modulus * power),
+                );
+            }
+            let integral = span / (order + 1) as f64;
+            let mut whole = vec![0.0_f64; size];
+            // A modulus or a power of the step below the binary64 range is
+            // raised to its floor, which a coefficient of the other factor
+            // may multiply far beyond the true product (a constant of
+            // `10^-150` against solution coefficients of `10^148`). The
+            // products are then formed with wide exponents.
+            if wide_moduli.is_some()
+                || powers[order] <= f64::MIN_POSITIVE
+                || smallest_modulus * powers[order] <= f64::MIN_POSITIVE
+            {
+                let (matrix_wide, solution_wide) =
+                    wide_moduli.get_or_insert_with(|| wide_series(ar, &matrix, &solution));
+                let mut power = Wide::from(1.0);
+                let wide_powers = (0..=order)
+                    .map(|_| {
+                        let current = power;
+                        power = power.times(span);
+                        current
+                    })
+                    .collect::<Vec<_>>();
+                // Every component's terms summed from the end: `[k]` holds
+                // `sum_{j >= k} |y_j| span^j`.
+                let suffixes = solution_wide
+                    .iter()
+                    .map(|moduli| {
+                        let mut sums = vec![Wide::ZERO; order + 2];
+                        for k in (0..moduli.len().min(order + 1)).rev() {
+                            sums[k] = sums[k + 1].plus(moduli[k].product(wide_powers[k]));
+                        }
+                        sums
+                    })
+                    .collect::<Vec<_>>();
+                for e in 1..self.count {
+                    for row in 0..n {
+                        let mut bound = Wide::ZERO;
+                        for index in self.kernel.rows[row].clone() {
+                            let source = (e - 1) * n + self.kernel.entries[index].column;
+                            bound = bound.plus(entry_tails[index].product(suffixes[source][0]));
+                            if e > 1 {
+                                for (l, modulus) in matrix_wide[index].iter().enumerate() {
+                                    bound = bound.plus(
+                                        modulus
+                                            .product(wide_powers[l])
+                                            .product(suffixes[source][order - l]),
+                                    );
+                                }
+                            }
+                        }
+                        whole[e * n + row] = bound.times(integral).value();
+                    }
+                }
+            } else {
+                for e in 1..self.count {
+                    for row in 0..n {
+                        // By moduli: `sum_l |a_l| span^l sum_{k >= order - l} |y_k| span^k`.
+                        let mut moduli = 0.0;
+                        let mut tail = Wide::ZERO;
+                        for index in self.kernel.rows[row].clone() {
+                            let source = (e - 1) * n + self.kernel.entries[index].column;
+                            tail = tail.plus(entry_tails[index].times(sums[source]));
+                            // The leading epsilon order is constant along the
+                            // path: it leaves no products out.
+                            if e > 1 {
+                                let a = &entry_terms[index * order..(index + 1) * order];
+                                let y = &suffixes[source * order..(source + 1) * order];
+                                moduli += a.iter().zip(y).map(|(a, y)| a * y).sum::<f64>()
+                                    + underflow_slack(
+                                        order,
+                                        matrix_moduli[index].iter().any(|&m| m > 0.0)
+                                            && solution_moduli[source][1..]
+                                                .iter()
+                                                .any(|&m| m > 0.0),
+                                    );
+                            }
+                        }
+                        let products = mul_up(moduli, integral);
+                        whole[e * n + row] =
+                            tail.times(integral).plus(Wide::from(products)).value();
+                    }
+                }
+            }
             // The letter rounding carried by the solution, see
             // `entry_rounding`.
             let mut kernel_rounding = vec![0.0_f64; size];
@@ -642,8 +1212,20 @@ impl<A: Arithmetic> Run<'_, A> {
                     };
                 }
             }
+            // Integrals beyond the binary64 range ask for the raised order or
+            // a shorter step, like a truncation bound beyond it, where the
+            // entries' tails bring them; a coefficient of the connection or of
+            // the solution beyond that range (a constant of `10^310`, a value
+            // of `10^400`) has no binary64 account at any step.
             if !integrated_norm.is_finite() || entry_integrals.iter().any(|x| !x.is_finite()) {
-                return Err(nonfinite_account());
+                if integrated_norm.is_nan()
+                    || entry_integrals.iter().any(|x| x.is_nan())
+                    || matrix_moduli.iter().flatten().any(|m| m.is_infinite())
+                    || solution_scales.iter().any(|scale| !scale.is_finite())
+                {
+                    return Err(nonfinite_account());
+                }
+                continue;
             }
             let mut truncation = 0.0_f64;
             let mut rounding = 0.0_f64;
@@ -664,9 +1246,14 @@ impl<A: Arithmetic> Run<'_, A> {
                     });
                 }
                 let scale = magnitude.max(1.0);
+                // The whole-step bound, and as further safeguards the defect
+                // at the end and the middle and the solution's Taylor tail.
                 let local_truncation = nan_max(
-                    mul_up(span, nan_max(end_defect[i], middle_defect[i])),
-                    tails[i],
+                    nan_max(
+                        mul_up(span, nan_max(end_defect[i], middle_defect[i])),
+                        tails[i],
+                    ),
+                    whole[i],
                 );
                 // Rounding of the recurrence and of the defect evaluation
                 // itself, of the letters, and of the final evaluation, each
@@ -675,7 +1262,10 @@ impl<A: Arithmetic> Run<'_, A> {
                 let noise = 4.0 * ar.rounding(mul_up(span, nan_max(end_scale[i], middle_scale[i])));
                 let horner_rounding = 4.0 * ar.rounding(sums[i]);
                 let local_rounding = noise + kernel_rounding[i] + horner_rounding;
-                if !local_truncation.is_finite() || !local_rounding.is_finite() {
+                // A truncation bound beyond the binary64 range misses the
+                // budget like any other: the order is raised or the step
+                // halved. NaN, or rounding beyond that range, ends the run.
+                if local_truncation.is_nan() || !local_rounding.is_finite() {
                     return Err(nonfinite_account());
                 }
                 if local_truncation + local_rounding > self.budget * scale {
