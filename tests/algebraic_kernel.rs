@@ -2119,11 +2119,12 @@ fn invalid_requests_are_rejected() {
         run(&one, &zero, &options(250, 100)),
         Err(Error::Unsupported(_))
     ));
-    // Wrong points.
+    // Wrong points. Complex ones are points like any other (tests/algebraic_complex_paths.rs);
+    // a coordinate that is not a number is not.
     for wrong in [
         point(&[("y", "1")]),
         point(&[("x", "1"), ("y", "1")]),
-        point(&[("x", "1+𝑖")]),
+        point(&[("x", "1+a")]),
     ] {
         assert!(
             kernel

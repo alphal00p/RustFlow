@@ -33,7 +33,7 @@
 // Error bounds are compared so that a NaN fails the test: `!(bound <= limit)`.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use super::super::connection::{ExactConnection, Radicand};
-use super::super::segment::{Segment, real_coordinates, shifted};
+use super::super::segment::{Segment, gaussian_coordinates, shifted};
 use super::super::{AlgebraicKinematicSystem, PreparedAlgebraicConnection};
 use super::*;
 use crate::Progress;
@@ -43,6 +43,7 @@ use symbolica::domains::float::RoundingDirection::Nearest;
 mod chart;
 mod growth;
 mod limbs;
+mod path;
 mod propagator;
 mod real;
 mod series;
@@ -50,6 +51,7 @@ mod series;
 use chart::{ORDER_RESERVE_DIGITS, Run, Steps};
 use growth::{Blocks, ErrorState};
 use limbs::LimbArithmetic;
+pub use path::{ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath, SideRule};
 use propagator::{Closure, SignedState, smaller};
 use real::RealArithmetic;
 use series::{Dyadic, Numbers};
@@ -192,6 +194,19 @@ pub struct AlgebraicKernel {
     closures: Vec<OnceLock<Option<Closure>>>,
     /// Largest power of every factor in the denominator of a term.
     largest_powers: Vec<u32>,
+    /// Series of the entries on real segments.
+    real_plan: Plan,
+    /// Series of the entries on complex segments, where every root is followed
+    /// by its value.
+    complex_plan: Plan,
+    /// Products of square roots of factors: an earlier product, if any, times
+    /// the square root of one factor.
+    root_products: Vec<(Option<usize>, usize)>,
+}
+
+/// How the terms of the connection become series in a chart.
+#[derive(Debug)]
+struct Plan {
     /// Factors whose series a chart needs.
     used_factors: Vec<bool>,
     /// Powers of the factors in the denominator of every term after its root
@@ -201,9 +216,6 @@ pub struct AlgebraicKernel {
     /// number, the values of the factors and roots, and their products.
     operations: Vec<f64>,
     monomials: Vec<MonomialPlan>,
-    /// Products of square roots of factors: an earlier product, if any, times
-    /// the square root of one factor.
-    root_products: Vec<(Option<usize>, usize)>,
 }
 
 impl AlgebraicKernel {
@@ -354,16 +366,73 @@ impl AlgebraicKernel {
                     .sum::<u64>();
                 (16 + roots + 3 * powers).max(128) as f64
             })
+            .collect::<Vec<f64>>();
+        // On a complex segment every root is followed by its value, and every
+        // factor of a denominator or of a radicand's denominator has a series.
+        let mut complex_used = vec![false; connection.factors.len()];
+        let complex_term_powers = connection
+            .terms
+            .iter()
+            .map(|term| {
+                term.denominator
+                    .iter()
+                    .map(|&(factor, power)| {
+                        complex_used[factor] = true;
+                        (factor, power as i32)
+                    })
+                    .collect()
+            })
             .collect();
+        for root in &connection.roots {
+            match &root.radicand {
+                Radicand::Real { factors, .. } => {
+                    for &(factor, power) in factors {
+                        if power < 0 {
+                            complex_used[factor] = true;
+                        }
+                    }
+                }
+                Radicand::Complex { denominator, .. } => {
+                    for &(factor, _) in denominator {
+                        complex_used[factor] = true;
+                    }
+                }
+            }
+        }
+        // The value of a root and its complex products cost a few operations more.
+        let complex_operations = connection
+            .terms
+            .iter()
+            .zip(&operations)
+            .map(|(term, operations)| {
+                operations + 16.0 * connection.monomials[term.monomial].len() as f64
+            })
+            .collect();
+        let complex_plan = Plan {
+            used_factors: complex_used,
+            term_powers: complex_term_powers,
+            operations: complex_operations,
+            monomials: connection
+                .monomials
+                .iter()
+                .map(|monomial| MonomialPlan {
+                    complex: monomial.clone(),
+                    product: None,
+                })
+                .collect(),
+        };
         let kernel = Self {
             blocks: Blocks::new(&depends),
             closures: (0..connection.orders).map(|_| OnceLock::new()).collect(),
             rows,
             largest_powers,
-            used_factors,
-            term_powers,
-            operations,
-            monomials,
+            real_plan: Plan {
+                used_factors,
+                term_powers,
+                operations,
+                monomials,
+            },
+            complex_plan,
             root_products,
             connection,
         };
@@ -555,14 +624,14 @@ impl AlgebraicKernel {
         let points = std::iter::once(request.source)
             .chain(waypoints)
             .chain(std::iter::once(request.destination))
-            .map(|point| real_coordinates(&connection.variables, point))
+            .map(|point| gaussian_coordinates(&connection.variables, point))
             .collect::<Result<Vec<_>>>()?;
         let lines = points
             .windows(2)
             .map(|ends| {
                 let segment = {
                     let _stage = stage(Stage::Pullback);
-                    Segment::new(connection, &ends[0], &ends[1], count, context)?
+                    Segment::new_gaussian(connection, &ends[0], &ends[1], count, context)?
                 };
                 let _stage = stage(Stage::Compilation);
                 let singularities = singularities_of(&segment, context)?;
