@@ -79,6 +79,22 @@ impl ExactSpecialization {
     }
 }
 
+/// Binary exponent of a finite nonzero stored value. MPFR exponents can be
+/// wider than Rug's i32-returning get_exp() when callers widen the range.
+pub(super) fn stored_exponent(value: &Float) -> Option<i64> {
+    #[cfg(feature = "native")]
+    {
+        let raw = value.as_raw();
+        if !raw.is_normal() {
+            return None;
+        }
+        // SAFETY: Rug owns this initialized, immutable, regular MPFR number.
+        Some(unsafe { (*raw.as_raw()).exp } as i64)
+    }
+    #[cfg(not(feature = "native"))]
+    value.as_raw().get_exp().map(i64::from)
+}
+
 pub(crate) fn dyadic_ball(p: Precision, value: &C) -> ComplexBall {
     let mut ball = ComplexBall::new(
         RealBall::exact(value.re.clone()),

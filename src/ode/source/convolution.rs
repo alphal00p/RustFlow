@@ -217,12 +217,27 @@ pub(super) fn construct(
 ) -> Result<ExactSourceResidual> {
     let min_exp = rug::float::exp_min();
     let max_exp = rug::float::exp_max();
+    // Rug saturates its public range getters at i32 limits. In that rare case
+    // the exponents of MPFR's smallest/largest finite positive values give the
+    // actual limits, without creating an integer proportional to the exponent.
+    let min_exp = if min_exp == i32::MIN {
+        let mut tiny = Mpfr::new(2);
+        tiny.next_up();
+        stored_exponent(&Float::from_raw(tiny)).unwrap()
+    } else {
+        i64::from(min_exp)
+    };
+    let max_exp = if max_exp == i32::MAX {
+        let mut huge = Mpfr::with_val(2, f64::INFINITY);
+        huge.next_down();
+        stored_exponent(&Float::from_raw(huge)).unwrap()
+    } else {
+        i64::from(max_exp)
+    };
     let in_range = |value: &C| {
-        [&value.re, &value.im].into_iter().all(|v| {
-            v.as_raw()
-                .get_exp()
-                .is_none_or(|e| (min_exp..=max_exp).contains(&e))
-        })
+        [&value.re, &value.im]
+            .into_iter()
+            .all(|v| stored_exponent(v).is_none_or(|e| (min_exp..=max_exp).contains(&e)))
     };
     if !in_range(center) {
         return Err(range_error(p));

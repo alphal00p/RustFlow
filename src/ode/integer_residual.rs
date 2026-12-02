@@ -68,7 +68,7 @@ fn polynomial_height(a: &ExactPolynomial) -> u64 {
     a.coefficients().iter().map(height).max().unwrap_or(0)
 }
 fn float_height(a: &Float) -> u64 {
-    u64::from(a.prec()).saturating_add(u64::from(a.as_raw().get_exp().unwrap_or(0).unsigned_abs()))
+    u64::from(a.prec()).saturating_add(source::stored_exponent(a).unwrap_or(0).unsigned_abs())
 }
 fn gaussian(a: &C) -> Gaussian {
     Gaussian::new(a.re.to_rational(), a.im.to_rational())
