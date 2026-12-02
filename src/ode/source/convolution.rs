@@ -1,0 +1,437 @@
+//! Directed convolution of shifted source intervals with exact Taylor dyadics.
+
+use super::*;
+use rug::{Float as Mpfr, float::Round, ops::AddAssignRound};
+use std::cmp::Ordering;
+
+fn range_error(p: Precision) -> Error {
+    Error::InsufficientPrecision {
+        minimum_bits: p.bits.saturating_mul(2),
+        context: "exact-source residual exceeds the native floating-point range".into(),
+    }
+}
+
+struct Interval {
+    lower: Mpfr,
+    upper: Mpfr,
+}
+
+impl Interval {
+    fn zero(bits: u32) -> Self {
+        Self {
+            lower: Mpfr::with_val(bits, 0),
+            upper: Mpfr::with_val(bits, 0),
+        }
+    }
+
+    fn source(value: &RealBall, negate: bool, p: Precision) -> Result<Option<Self>> {
+        if value.is_exact_zero() {
+            return Ok(None);
+        }
+        let lower = value.lower_bound().into_raw();
+        let upper = value.upper_bound().into_raw();
+        if !lower.is_finite() || !upper.is_finite() || lower > upper {
+            return Err(range_error(p));
+        }
+        Ok(Some(if negate {
+            Self {
+                lower: -upper,
+                upper: -lower,
+            }
+        } else {
+            Self { lower, upper }
+        }))
+    }
+
+    #[inline]
+    fn add_product(&mut self, source: &Self, point: &Mpfr) {
+        let (lower, upper) = if point.is_sign_negative() {
+            (&source.upper, &source.lower)
+        } else {
+            (&source.lower, &source.upper)
+        };
+        self.lower.add_assign_round(lower * point, Round::Down);
+        self.upper.add_assign_round(upper * point, Round::Up);
+    }
+
+    fn pack(self, p: Precision) -> Result<RealBall> {
+        if !self.lower.is_finite() || !self.upper.is_finite() || self.lower > self.upper {
+            return Err(range_error(p));
+        }
+        let lower = Float::from_raw(self.lower);
+        if lower.as_raw() == &self.upper {
+            return Ok(RealBall::exact(lower));
+        }
+        let ball = ball::from_bounds(lower, Float::from_raw(self.upper));
+        if !ball.center.is_finite() || !ball.radius.is_finite() {
+            return Err(range_error(p));
+        }
+        Ok(ball)
+    }
+}
+
+struct SourceTerm {
+    degree: usize,
+    re: Option<Interval>,
+    im: Option<Interval>,
+}
+
+struct ShiftedSource {
+    len: usize,
+    terms: Vec<SourceTerm>,
+}
+
+impl ShiftedSource {
+    fn new(polynomial: &BallPolynomial, negate: bool, p: Precision) -> Result<Self> {
+        let mut terms = Vec::new();
+        for (degree, value) in polynomial.coefficients().iter().enumerate() {
+            let re = Interval::source(&value.re, negate, p)?;
+            let im = Interval::source(&value.im, negate, p)?;
+            if re.is_some() || im.is_some() {
+                terms.push(SourceTerm { degree, re, im });
+            }
+        }
+        Ok(Self {
+            len: polynomial.coefficients().len(),
+            terms,
+        })
+    }
+}
+
+struct Accumulator {
+    re: Interval,
+    im: Interval,
+}
+
+impl Accumulator {
+    #[inline]
+    fn add_product(&mut self, source: &SourceTerm, re: &Mpfr, im: &Mpfr) {
+        if !re.is_zero() {
+            if let Some(value) = &source.re {
+                self.re.add_product(value, re);
+            }
+            if let Some(value) = &source.im {
+                self.im.add_product(value, re);
+            }
+        }
+        if !im.is_zero() {
+            if let Some(value) = &source.re {
+                self.im.add_product(value, im);
+            }
+            if let Some(value) = &source.im {
+                self.re.add_product(value, &im.as_neg());
+            }
+        }
+    }
+
+    fn pack(self, p: Precision) -> Result<ComplexBall> {
+        Ok(ComplexBall::new(self.re.pack(p)?, self.im.pack(p)?))
+    }
+}
+
+/// Preserve every stored bit and give multiplication room for the full
+/// integer factor. Check the ternary result as well as finiteness, since
+/// excess precision alone cannot prevent a range error.
+fn derivative(value: &Float, factor: usize, factor_bits: u32, p: Precision) -> Result<Mpfr> {
+    let bits = value
+        .prec()
+        .checked_add(factor_bits)
+        .ok_or_else(|| Error::Limit("exact-source derivative precision overflow".into()))?;
+    let (value, rounded) = Mpfr::with_val_round(bits, value.as_raw() * factor, Round::Nearest);
+    if rounded != Ordering::Equal || !value.is_finite() {
+        return Err(range_error(p));
+    }
+    Ok(value)
+}
+
+fn product_len(left: usize, right: usize) -> Result<usize> {
+    if left == 0 || right == 0 {
+        return Ok(0);
+    }
+    (left - 1)
+        .checked_add(right)
+        .ok_or_else(|| Error::Limit("exact-source residual degree overflow".into()))
+}
+
+pub(super) fn construct(
+    p: Precision,
+    rows: &[ExactPolynomialRow],
+    center: &C,
+    coefficients: &[Vec<C>],
+    channels: usize,
+) -> Result<ExactSourceResidual> {
+    let min_exp = rug::float::exp_min();
+    let max_exp = rug::float::exp_max();
+    let in_range = |value: &C| {
+        [&value.re, &value.im].into_iter().all(|v| {
+            v.as_raw()
+                .get_exp()
+                .is_none_or(|e| (min_exp..=max_exp).contains(&e))
+        })
+    };
+    if !in_range(center) {
+        return Err(range_error(p));
+    }
+    let n = rows.len();
+    let mut solution_lengths = vec![0; n * channels];
+    for (degree, values) in coefficients.iter().enumerate() {
+        for (value, len) in values.iter().zip(&mut solution_lengths) {
+            if !in_range(value) {
+                return Err(range_error(p));
+            }
+            if !value.is_zero() {
+                *len = degree + 1;
+            }
+        }
+    }
+
+    let all_real = polynomials::all_real(rows, center, coefficients);
+    let variable = Arc::new(PolyVariable::Temporary(0));
+    let complex_ring = FloatField::from_rep(dyadic_ball(p, &p.zero()));
+    let real_ring = FloatField::from_rep(RealBall::exact(p.real(0)));
+    let complex_center = dyadic_ball(p, center);
+    let mut real_center = RealBall::exact(center.re.clone());
+    real_center.set_precision(p.bits);
+    let polynomial =
+        |values| BallPolynomial::from_coefficients(&complex_ring, values, variable.clone());
+    let shift = |source: &[Gaussian]| {
+        if all_real {
+            let real = UnivariatePolynomial::from_coefficients(
+                &real_ring,
+                source
+                    .iter()
+                    .map(|a| RealBall::from_rational_ball(&a.re, &Rational::zero(), p.bits))
+                    .collect(),
+                variable.clone(),
+            );
+            polynomials::promote(p, real.shift_var(&real_center))
+        } else {
+            polynomials::shift_complex_source(
+                polynomial(source.iter().map(|a| exact_ball(a, p)).collect()),
+                &complex_center,
+                &variable,
+            )
+        }
+    };
+
+    let mut residuals = vec![polynomial(Vec::new()); n * channels];
+    let mut denominators = Vec::with_capacity(n);
+    let mut entries = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let expanded = shift(&row.denominator);
+        let denominator = ShiftedSource::new(&expanded, false, p)?;
+        let factors = row
+            .denominator_factors
+            .iter()
+            .map(|(a, k)| {
+                let a = shift(a);
+                for value in a.coefficients() {
+                    for part in [&value.re, &value.im] {
+                        if !part.lower_bound().is_finite() || !part.upper_bound().is_finite() {
+                            return Err(range_error(p));
+                        }
+                    }
+                }
+                Ok((a, *k))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (column, a) in &row.entries {
+            entries.push((*column, ShiftedSource::new(&shift(a), true, p)?));
+        }
+        for channel in 0..channels {
+            let index = channel * n + i;
+            let active_entries = entries
+                .iter()
+                .filter(|(column, _)| column / n <= channel)
+                .map(|(column, source)| ((channel - column / n) * n + column % n, source));
+            let derivative_len = solution_lengths[index].saturating_sub(1);
+            let mut len = product_len(denominator.len, derivative_len)?;
+            for (solution, source) in active_entries.clone() {
+                len = len.max(product_len(source.len, solution_lengths[solution])?);
+            }
+            let mut residual: Vec<_> = (0..len)
+                .map(|_| Accumulator {
+                    re: Interval::zero(p.bits),
+                    im: Interval::zero(p.bits),
+                })
+                .collect();
+            if !denominator.terms.is_empty() {
+                for (k, values) in coefficients
+                    .iter()
+                    .enumerate()
+                    .take(derivative_len + 1)
+                    .skip(1)
+                {
+                    let value = &values[index];
+                    let factor_bits = usize::BITS - k.leading_zeros();
+                    let re = derivative(&value.re, k, factor_bits, p)?;
+                    let im = derivative(&value.im, k, factor_bits, p)?;
+                    for term in &denominator.terms {
+                        residual[term.degree + k - 1].add_product(term, &re, &im);
+                    }
+                }
+            }
+            for (solution, source) in active_entries {
+                let values = &coefficients[..solution_lengths[solution]];
+                if values.is_empty() {
+                    continue;
+                }
+                for term in &source.terms {
+                    for (sum, values) in residual[term.degree..].iter_mut().zip(values) {
+                        let value = &values[solution];
+                        sum.add_product(term, value.re.as_raw(), value.im.as_raw());
+                    }
+                }
+            }
+            residuals[index] = polynomial(
+                residual
+                    .into_iter()
+                    .map(|sum| sum.pack(p))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+        }
+        entries.clear();
+        denominators.push(DenominatorEnclosure { expanded, factors });
+    }
+    Ok(ExactSourceResidual::from_polynomials(
+        p,
+        residuals,
+        denominators,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gaussian(re: (i64, i64), im: (i64, i64)) -> Gaussian {
+        Gaussian::new(Rational::from(re), Rational::from(im))
+    }
+
+    fn contains(ball: &ComplexBall, exact: &Gaussian) {
+        for (part, value) in [(&ball.re, &exact.re), (&ball.im, &exact.im)] {
+            assert!(part.lower_bound().to_rational() <= *value);
+            assert!(part.upper_bound().to_rational() >= *value);
+        }
+    }
+
+    #[test]
+    fn directed_complex_convolution_contains_full_sparse_multichannel_defect() {
+        let p = Precision { bits: 53 };
+        let point = |bits, re, im| C::new(Float::with_val(bits, re), Float::with_val(bits, im));
+        let zero = gaussian((0, 1), (0, 1));
+        let unit = gaussian((1, 1), (0, 1));
+        let a = gaussian((1, 3), (-2, 7));
+        let b = gaussian((-3, 11), (2, 13));
+        let mut sparse = vec![zero.clone(); 19];
+        sparse[0] = a.clone();
+        sparse[18] = b.clone();
+        let rows = [
+            ExactPolynomialRow {
+                denominator: vec![a.clone(), b.clone()],
+                denominator_factors: vec![(vec![a.clone(), b.clone()], 1)],
+                entries: vec![(0, sparse), (3, vec![b.clone()]), (4, vec![a.clone()])],
+            },
+            ExactPolynomialRow {
+                denominator: vec![unit],
+                denominator_factors: Vec::new(),
+                entries: vec![(1, vec![a]), (2, vec![b])],
+            },
+        ];
+        let center = point(93, 0.125, -0.25);
+        let coefficients = (0..7)
+            .map(|k| {
+                (0..6)
+                    .map(|i| {
+                        let bits = if i % 2 == 0 { 19 } else { 113 };
+                        let v = |a| Float::from_raw(Mpfr::with_val(bits, Mpfr::with_val(5, a) / 3));
+                        C::new(v(k - 2 * i), v(2 * k - i - 7))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let dyadic = |value: &C| Gaussian::new(value.re.to_rational(), value.im.to_rational());
+        let (expected, _) = polynomials::construct(
+            FloatField::from_rep(zero.clone()),
+            &rows,
+            dyadic(&center),
+            &coefficients,
+            3,
+            dyadic,
+            Clone::clone,
+            |poly, center, _| poly.shift_var(center),
+            |left, right, _| left * right,
+        );
+        let actual = ExactSourceResidual::new(p, &rows, &center, &coefficients, 3).unwrap();
+        let portable = ExactSourceResidual::polynomial_balls(p, &rows, &center, &coefficients, 3);
+        for residuals in [&actual.residuals, &portable.residuals] {
+            for (row, exact) in residuals.iter().zip(&expected) {
+                assert_eq!(row.coefficients().len(), exact.coefficients().len());
+                for (ball, exact) in row.coefficients().iter().zip(exact.coefficients()) {
+                    contains(ball, exact);
+                }
+            }
+        }
+        assert_eq!(actual.residuals[0].degree(), 24);
+    }
+
+    #[test]
+    fn directed_convolution_preserves_derivative_cancellation_and_constant_charts() {
+        let p = Precision { bits: 53 };
+        let row = ExactPolynomialRow {
+            denominator: vec![gaussian((1, 1), (0, 1))],
+            denominator_factors: Vec::new(),
+            entries: vec![(0, vec![gaussian((1, 1), (0, 1))])],
+        };
+        // The constant term of P'-P cancels exactly. The higher stored
+        // coefficients only approximately satisfy the same recurrence.
+        let value = Float::with_val(113, 0.375);
+        let point = C::new(value.clone(), -value);
+        let coefficients = vec![
+            vec![point.clone()],
+            vec![point.clone()],
+            vec![C::new(Float::with_val(19, 0.2), Float::with_val(19, -0.2))],
+        ];
+        let chart =
+            ExactSourceResidual::new(p, std::slice::from_ref(&row), &p.zero(), &coefficients, 1)
+                .unwrap();
+        let a = chart.residuals[0].coefficients();
+        assert_eq!(a.len(), 3);
+        assert!(a[0].is_exact_zero());
+        for (k, ball) in a.iter().enumerate().skip(1) {
+            let exact = |value: &C| Gaussian::new(value.re.to_rational(), value.im.to_rational());
+            let mut value = -exact(&coefficients[k][0]);
+            if let Some(next) = coefficients.get(k + 1) {
+                value += &exact(&next[0]) * gaussian(((k + 1) as i64, 1), (0, 1));
+            }
+            contains(ball, &value);
+            assert!(!ball.is_exact_zero());
+        }
+        let constant = ExactSourceResidual::new(p, &[row], &p.zero(), &[vec![p.i(3)]], 1).unwrap();
+        contains(
+            &constant.residuals[0].get_constant(),
+            &gaussian((-3, 1), (0, 1)),
+        );
+        assert_eq!(constant.residuals[0].degree(), 0);
+    }
+
+    #[test]
+    fn directed_convolution_rejects_unrepresentable_native_derivative() {
+        let p = Precision { bits: 53 };
+        let rows = [ExactPolynomialRow {
+            denominator: vec![gaussian((1, 1), (0, 1))],
+            denominator_factors: Vec::new(),
+            entries: Vec::new(),
+        }];
+        let huge = Float::from_raw(Mpfr::with_val(p.bits, 1) << (rug::float::exp_max() - 1));
+        let coefficients = vec![
+            vec![p.zero()],
+            vec![p.zero()],
+            vec![C::new(huge, p.real(0))],
+        ];
+        assert!(matches!(
+            ExactSourceResidual::new(p, &rows, &p.zero(), &coefficients, 1),
+            Err(Error::InsufficientPrecision { .. })
+        ));
+    }
+}

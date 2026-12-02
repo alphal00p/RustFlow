@@ -3,6 +3,7 @@ use super::*;
 
 type Polynomial<T> = UnivariatePolynomial<FloatField<T>>;
 
+#[cfg(any(not(feature = "native"), test))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // One recurrence, with either coefficient field.
 pub(super) fn construct<T>(
     ring: FloatField<T>,
@@ -134,6 +135,7 @@ pub(super) fn shift_complex_source(
     )
 }
 
+#[cfg(any(not(feature = "native"), test))]
 pub(super) fn multiply_complex_solution(
     left: &BallPolynomial,
     right: &BallPolynomial,

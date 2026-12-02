@@ -1,8 +1,8 @@
 //! Exact-source coefficient enclosures for ordinary rational Taylor charts.
 //!
 //! The stored Taylor coefficients define an exact dyadic polynomial. Native
-//! ball polynomial arithmetic encloses its differential defect against the
-//! original rational source; it does not duplicate the Taylor recurrence.
+//! directed arithmetic encloses its differential defect against the original
+//! rational source without duplicating the Taylor recurrence.
 //! The resulting local defect bound does not include global amplification,
 //! boundary uncertainty, coordinate evaluation or singular matching errors.
 use crate::{ComplexFloat as C, Error, Precision, Result};
@@ -13,6 +13,9 @@ use symbolica::prelude::*;
 
 #[path = "source/ball.rs"]
 mod ball;
+#[cfg(feature = "native")]
+#[path = "source/convolution.rs"]
+mod convolution;
 #[path = "source/polynomials.rs"]
 mod polynomials;
 
@@ -230,6 +233,30 @@ impl ExactSourceResidual {
         channels: usize,
     ) -> Result<Self> {
         validate_inputs(p, rows, center, coefficients, channels)?;
+        #[cfg(feature = "native")]
+        {
+            convolution::construct(p, rows, center, coefficients, channels)
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            Ok(Self::polynomial_balls(
+                p,
+                rows,
+                center,
+                coefficients,
+                channels,
+            ))
+        }
+    }
+
+    #[cfg(any(not(feature = "native"), test))]
+    fn polynomial_balls(
+        p: Precision,
+        rows: &[ExactPolynomialRow],
+        center: &C,
+        coefficients: &[Vec<C>],
+        channels: usize,
+    ) -> Self {
         let (residuals, denominators) = if polynomials::all_real(rows, center, coefficients) {
             // This field is valid only when every stored source, coordinate,
             // and solution coefficient has exactly zero imaginary part.
@@ -284,7 +311,7 @@ impl ExactSourceResidual {
             .into_iter()
             .map(|(expanded, factors)| DenominatorEnclosure { expanded, factors })
             .collect();
-        Ok(Self::from_polynomials(p, residuals, denominators))
+        Self::from_polynomials(p, residuals, denominators)
     }
 
     /// Bound |h| sup |P'-AP| on a disk containing the entire straight step.
