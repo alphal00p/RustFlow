@@ -12,9 +12,12 @@ use conditioning::ConditioningChart;
 pub(crate) mod integer_residual;
 #[path = "ode/pade.rs"]
 pub mod pade;
+#[cfg(feature = "native")]
+#[path = "ode/recurrence.rs"]
+mod recurrence;
 #[path = "ode/source.rs"]
 pub(crate) mod source;
-use residual::RationalResidualChart;
+use residual::{OrdinaryResidualChart, RationalResidualChart};
 #[path = "ode/compression.rs"]
 mod compression;
 #[path = "ode/fundamental.rs"]
@@ -345,6 +348,20 @@ pub(crate) struct PolynomialRow {
     pub(crate) entries: Vec<(usize, Vec<C>)>,
 }
 
+struct NormalizedTaylorRow {
+    polynomials: PolynomialRow,
+    #[cfg(feature = "native")]
+    divisor: C,
+}
+
+struct TaylorRecurrence {
+    coefficients: Vec<Vec<C>>,
+    #[cfg(feature = "native")]
+    derivative: Vec<Vec<C>>,
+    #[cfg(feature = "native")]
+    rows: Vec<NormalizedTaylorRow>,
+}
+
 #[derive(Clone, Debug)]
 struct ExactRows {
     variable: Symbol,
@@ -583,6 +600,18 @@ impl CompiledSystem {
         order: usize,
         channels: usize,
     ) -> Result<Vec<Vec<C>>> {
+        Ok(self
+            .taylor_recurrence(center, values, order, channels)?
+            .coefficients)
+    }
+
+    fn taylor_recurrence(
+        &self,
+        center: &C,
+        values: &[C],
+        order: usize,
+        channels: usize,
+    ) -> Result<TaylorRecurrence> {
         let p = self.p;
         let n = self.dimension();
         let size = n
@@ -632,9 +661,13 @@ impl CompiledSystem {
                         (*j, shifted)
                     })
                     .collect::<Vec<_>>();
-                Ok(PolynomialRow {
-                    denominator,
-                    entries,
+                Ok(NormalizedTaylorRow {
+                    polynomials: PolynomialRow {
+                        denominator,
+                        entries,
+                    },
+                    #[cfg(feature = "native")]
+                    divisor,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -647,6 +680,7 @@ impl CompiledSystem {
         for k in 0..order {
             for e in 0..channels {
                 for (i, row) in rows.iter().enumerate() {
+                    let row = &row.polynomials;
                     let index = e * n + i;
                     let mut sum = zero.clone();
                     for (column, coefficients) in &row.entries {
@@ -671,7 +705,13 @@ impl CompiledSystem {
                 }
             }
         }
-        Ok(y)
+        Ok(TaylorRecurrence {
+            coefficients: y,
+            #[cfg(feature = "native")]
+            derivative,
+            #[cfg(feature = "native")]
+            rows,
+        })
     }
     /// Plan a polygonal contour around disjoint pole disks. `side` is +1
     /// for a counterclockwise detour relative to the segment, or -1 for the
@@ -738,6 +778,7 @@ impl TaylorSegment {
 }
 
 pub(crate) type MappedTaylorChart<Chart> = (Vec<Vec<C>>, Chart, Vec<C>);
+type TransportTaylorChart<Chart> = (Arc<Vec<Vec<C>>>, Chart);
 
 pub(crate) trait SeriesSystem {
     type State;
@@ -792,6 +833,19 @@ pub(crate) trait SeriesSystem {
         context.cancellation.check()?;
         Ok(chart)
     }
+    fn identity_transport_chart(
+        &self,
+        center: &C,
+        values: &[C],
+        order: usize,
+        state: &Self::State,
+        options: &FlowOptions,
+        context: &RunContext,
+    ) -> Result<TransportTaylorChart<Self::Chart>> {
+        let (coefficients, chart) =
+            self.local_chart_with_options(center, values, order, state, options, context)?;
+        Ok((Arc::new(coefficients), chart))
+    }
     #[allow(clippy::too_many_arguments)] // Shared source options and cancellation context.
     fn mapped_chart_with_options(
         &self,
@@ -844,14 +898,14 @@ pub(crate) trait SeriesSystem {
 }
 impl SeriesSystem for CompiledSystem {
     type State = ();
-    type Chart = RationalResidualChart;
+    type Chart = OrdinaryResidualChart;
     fn exact_taylor_source(&self) -> Option<(&CompiledSystem, usize)> {
         Some((self, 1))
     }
     fn initial_state(&self, _: &BoundaryData) -> Result<()> {
         Ok(())
     }
-    fn accepted_state(&self, _: &RationalResidualChart, _: &C, _: &Float) -> Result<Option<()>> {
+    fn accepted_state(&self, _: &Self::Chart, _: &C, _: &Float) -> Result<Option<()>> {
         Ok(Some(()))
     }
     fn precision(&self) -> Precision {
@@ -902,6 +956,55 @@ impl SeriesSystem for CompiledSystem {
             options,
             context,
         )?;
+        Ok((coefficients, OrdinaryResidualChart::Complete(chart)))
+    }
+    #[cfg(feature = "native")]
+    fn identity_transport_chart(
+        &self,
+        center: &C,
+        values: &[C],
+        order: usize,
+        state: &(),
+        options: &FlowOptions,
+        context: &RunContext,
+    ) -> Result<TransportTaylorChart<Self::Chart>> {
+        if options.residual_arithmetic != crate::ResidualArithmetic::AdaptiveInteger
+            || options.local_coordinate != LocalCoordinate::Identity
+            || options.pade.is_some()
+        {
+            let (coefficients, chart) =
+                self.local_chart_with_options(center, values, order, state, options, context)?;
+            return Ok((Arc::new(coefficients), chart));
+        }
+        context.cancellation.check()?;
+        let generated = self.taylor_recurrence(center, values, order, 1)?;
+        let proof = recurrence::Certificate::new(
+            self.p,
+            &self.exact_source_rows,
+            center,
+            &generated,
+            &context.cancellation,
+        )?;
+        let TaylorRecurrence {
+            coefficients,
+            derivative,
+            rows,
+        } = generated;
+        drop((derivative, rows));
+        let coefficients = Arc::new(coefficients);
+        let chart = if let Some(proof) = proof {
+            OrdinaryResidualChart::from_recurrence(proof, center, &coefficients, context)
+        } else {
+            OrdinaryResidualChart::Complete(RationalResidualChart::new_with_options(
+                self.p,
+                &self.exact_source_rows,
+                center,
+                &coefficients,
+                1,
+                options,
+                context,
+            )?)
+        };
         Ok((coefficients, chart))
     }
     fn mapped_chart(
@@ -945,7 +1048,11 @@ impl SeriesSystem for CompiledSystem {
             options,
             context,
         )?;
-        Ok((coefficients, chart, mapped.poles))
+        Ok((
+            coefficients,
+            OrdinaryResidualChart::Complete(chart),
+            mapped.poles,
+        ))
     }
     fn pade_candidate(
         &self,
@@ -974,20 +1081,20 @@ impl SeriesSystem for CompiledSystem {
         .map(Some)
     }
     fn whole_segment_residual(&self, chart: &Self::Chart, step: &C) -> Result<Option<Vec<Float>>> {
-        chart.defect_bounds(self.p, step).map(Some)
+        chart.defect_bounds(self, step, None).map(Some)
     }
     fn whole_segment_residual_with_budget(
         &self,
-        chart: &RationalResidualChart,
+        chart: &Self::Chart,
         step: &C,
         values: &[C],
         tolerance: &Float,
     ) -> Result<Option<Vec<Float>>> {
         chart
-            .defect_bounds_with_budget(self.p, step, values, tolerance)
+            .defect_bounds(self, step, Some((values, tolerance)))
             .map(Some)
     }
-    fn rhs(&self, point: &C, values: &[C], _: &RationalResidualChart) -> Result<Vec<C>> {
+    fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
         self.matrix
             .iter()
             .map(|row| {
@@ -1490,7 +1597,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                         );
                     }
                 }
-                system.local_chart_with_options(
+                system.identity_transport_chart(
                     &center,
                     &values,
                     options.series_order,
@@ -1527,7 +1634,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                         step = candidate;
                     }
                 }
-                (coefficients, chart)
+                (Arc::new(coefficients), chart)
             };
             // Regulator fitting and endpoint matching consume guard digits too.
             // Keep the same truncation target under either proposal policy.
@@ -1645,7 +1752,9 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             values = next_values;
             state = next_state;
             observe(&chart, &state);
+            drop(chart);
             if let Some(segments) = saved.as_deref_mut() {
+                let coefficients = Arc::unwrap_or_clone(coefficients);
                 retained_bytes = retained_bytes.saturating_add(
                     (coefficients.iter().map(Vec::len).sum::<usize>() as u128)
                         .saturating_mul(crate::series_limits::complex_bytes(p)),

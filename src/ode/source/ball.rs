@@ -52,7 +52,7 @@ pub(super) fn add(left: &RealBall, right: &RealBall) -> RealBall {
     }
 }
 
-pub(super) fn sub(left: &RealBall, right: &RealBall) -> RealBall {
+pub(in crate::ode) fn sub(left: &RealBall, right: &RealBall) -> RealBall {
     #[cfg(feature = "native")]
     {
         let bits = left.get_precision().min(right.get_precision());
@@ -68,7 +68,7 @@ pub(super) fn sub(left: &RealBall, right: &RealBall) -> RealBall {
     }
 }
 
-pub(super) fn add_complex(left: &ComplexBall, right: &ComplexBall) -> ComplexBall {
+pub(in crate::ode) fn add_complex(left: &ComplexBall, right: &ComplexBall) -> ComplexBall {
     ComplexBall::new(add(&left.re, &right.re), add(&left.im, &right.im))
 }
 

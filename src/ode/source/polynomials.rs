@@ -91,7 +91,7 @@ fn multiply_by_point(interval: &RealBall, point: &RealBall) -> RealBall {
     )
 }
 
-fn multiply_coefficient(left: &ComplexBall, right: &ComplexBall) -> ComplexBall {
+pub(in crate::ode) fn multiply_coefficient(left: &ComplexBall, right: &ComplexBall) -> ComplexBall {
     if left.im.is_exact_zero() && right.im.is_exact_zero() {
         // The field handles the real-axis case, including signed zeros.
         return left * right;
@@ -108,7 +108,7 @@ fn multiply_coefficient(left: &ComplexBall, right: &ComplexBall) -> ComplexBall 
     ComplexBall::new(real, imaginary)
 }
 
-pub(super) fn shift_complex_source(
+pub(in crate::ode) fn shift_complex_source(
     polynomial: BallPolynomial,
     center: &ComplexBall,
     variable: &Arc<PolyVariable>,

@@ -14,6 +14,98 @@ use std::sync::Arc;
 use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::prelude::*;
 
+pub(crate) enum OrdinaryResidualChart {
+    Complete(RationalResidualChart),
+    #[cfg(feature = "native")]
+    Recurrence(Box<RecurrenceResidual>),
+}
+
+#[cfg(feature = "native")]
+pub(crate) struct RecurrenceResidual {
+    proof: std::cell::RefCell<Option<super::recurrence::Certificate>>,
+    center: C,
+    coefficients: Arc<Vec<Vec<C>>>,
+    cancellation: crate::CancellationToken,
+    complete: std::cell::OnceCell<super::integer_residual::AdaptiveResidual>,
+}
+
+impl OrdinaryResidualChart {
+    #[cfg(feature = "native")]
+    pub(super) fn from_recurrence(
+        proof: super::recurrence::Certificate,
+        center: &C,
+        coefficients: &Arc<Vec<Vec<C>>>,
+        context: &crate::RunContext,
+    ) -> Self {
+        Self::Recurrence(Box::new(RecurrenceResidual {
+            proof: std::cell::RefCell::new(Some(proof)),
+            center: center.clone(),
+            coefficients: Arc::clone(coefficients),
+            cancellation: context.cancellation.clone(),
+            complete: std::cell::OnceCell::new(),
+        }))
+    }
+
+    pub(super) fn defect_bounds(
+        &self,
+        system: &super::CompiledSystem,
+        step: &C,
+        budget: Option<(&[C], &Float)>,
+    ) -> Result<Vec<Float>> {
+        let p = system.p;
+        match self {
+            Self::Complete(chart) => match budget {
+                Some((values, tolerance)) => {
+                    chart.defect_bounds_with_budget(p, step, values, tolerance)
+                }
+                None => chart.defect_bounds(p, step),
+            },
+            #[cfg(feature = "native")]
+            Self::Recurrence(chart) => {
+                chart.cancellation.check()?;
+                let complete = if let Some(complete) = chart.complete.get() {
+                    complete
+                } else {
+                    if let Some((values, tolerance)) = budget {
+                        if let Some(bounds) = chart
+                            .proof
+                            .borrow()
+                            .as_ref()
+                            .and_then(|proof| proof.certify(p, step, values, tolerance))
+                        {
+                            chart.cancellation.check()?;
+                            return Ok(bounds);
+                        }
+                    }
+                    // The proof is intentionally one-sided. An overestimate,
+                    // invalid budget or inconclusive denominator goes through
+                    // the complete residual and its usual error/recertification path.
+                    drop(chart.proof.take());
+                    let complete = super::integer_residual::AdaptiveResidual::new(
+                        p,
+                        &system.exact_source_rows,
+                        &chart.center,
+                        &chart.coefficients,
+                        1,
+                        &chart.cancellation,
+                    )?;
+                    chart.complete.get_or_init(|| complete)
+                };
+                complete.defect_bounds(p, step, budget)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_arithmetic(&self) -> Option<crate::ResidualArithmetic> {
+        match self {
+            Self::Complete(chart) => chart.selected_arithmetic(),
+            #[cfg(feature = "native")]
+            Self::Recurrence(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RationalResidualChart {
     residuals: Vec<NumericRational>,
@@ -189,5 +281,119 @@ impl RationalResidualChart {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod recurrence_tests {
+    use super::*;
+    use crate::ode::{DifferentialSystem, SeriesSystem};
+    use crate::{FlowOptions, ResidualArithmetic, RunContext};
+
+    #[test]
+    fn complete_residual_is_built_only_after_a_miss_and_shared_by_later_trials() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let system = DifferentialSystem {
+            variable: symbol!("recurrence_fallback::x"),
+            matrix: vec![vec![Atom::num(1)]],
+        }
+        .compile(p, &Default::default())?;
+        let initial = [p.i(1)];
+        let center = p.zero();
+        let options = FlowOptions {
+            residual_arithmetic: ResidualArithmetic::AdaptiveInteger,
+            ..Default::default()
+        };
+        let context = RunContext::default();
+        let (coefficients, chart) =
+            system.identity_transport_chart(&center, &initial, 1, &(), &options, &context)?;
+        let OrdinaryResidualChart::Recurrence(deferred) = &chart else {
+            panic!("the recurrence proof should be admitted");
+        };
+        assert!(Arc::ptr_eq(&coefficients, &deferred.coefficients));
+        let radius = p.powi(&p.i(2), -80);
+        let lenient = p.real(1);
+        let tight = p.powi(&p.i(2), -159).re;
+        assert!(deferred.complete.get().is_none());
+        assert!(
+            system
+                .whole_segment_residual_with_budget(&chart, &radius, &initial, &lenient)?
+                .is_some()
+        );
+        assert!(deferred.complete.get().is_none());
+        assert!(
+            deferred
+                .proof
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .certify(p, &radius, &initial, &tight)
+                .is_none()
+        );
+
+        let expected = p.powi(&p.i(2), -160).re;
+        assert_eq!(
+            system.whole_segment_residual_with_budget(&chart, &radius, &initial, &tight)?,
+            Some(vec![expected.clone()])
+        );
+        assert!(deferred.proof.borrow().is_none());
+        let complete = deferred.complete.get().unwrap();
+        assert_eq!(
+            system.whole_segment_residual_with_budget(&chart, &radius, &initial, &tight)?,
+            Some(vec![expected])
+        );
+        assert!(std::ptr::eq(complete, deferred.complete.get().unwrap()));
+
+        context.cancellation.cancel();
+        assert!(matches!(
+            system.whole_segment_residual_with_budget(&chart, &radius, &initial, &tight),
+            Err(Error::Cancelled)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_precision_exponent_and_explicit_ball_use_the_complete_chart() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let options = FlowOptions {
+            residual_arithmetic: ResidualArithmetic::AdaptiveInteger,
+            ..Default::default()
+        };
+        let system = DifferentialSystem {
+            variable: symbol!("recurrence_admission::x"),
+            matrix: vec![vec![Atom::num(0)]],
+        }
+        .compile(p, &Default::default())?;
+        let context = RunContext::default();
+        let wide = Precision { bits: 4097 };
+        let large = C::new(
+            Float::from_raw(rug::Float::with_val(p.bits, 1) << 1_000_001i32),
+            p.real(0),
+        );
+        for (value, arithmetic) in [
+            (wide.i(1), ResidualArithmetic::AdaptiveInteger),
+            (large, ResidualArithmetic::AdaptiveInteger),
+            (p.i(1), ResidualArithmetic::Ball),
+        ] {
+            let options = FlowOptions {
+                residual_arithmetic: arithmetic,
+                ..options.clone()
+            };
+            let (_, chart) =
+                system.identity_transport_chart(&p.zero(), &[value], 1, &(), &options, &context)?;
+            assert!(matches!(chart, OrdinaryResidualChart::Complete(_)));
+            assert_eq!(
+                system.whole_segment_residual(&chart, &p.i(1))?,
+                Some(vec![p.real(0)])
+            );
+        }
+        let (_, chart) =
+            system.identity_transport_chart(&p.zero(), &[p.i(1)], 1, &(), &options, &context)?;
+        context.cancellation.cancel();
+        assert!(matches!(
+            system.whole_segment_residual_with_budget(&chart, &p.i(1), &[p.i(1)], &p.real(1)),
+            Err(Error::Cancelled)
+        ));
+        Ok(())
     }
 }

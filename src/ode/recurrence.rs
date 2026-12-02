@@ -1,0 +1,695 @@
+//! Whole-disk defect bounds for the stored output of the native Taylor recurrence.
+//!
+//! Let P be that polynomial, Q the stored pre-division derivative, and N the
+//! Taylor order. Write the exact translated row as D P' - sum A_j P_j, and
+//! denote the rounded normalized row by d, a_j, with d_0 = 1. The stored
+//! denominator divisor is λ. Below degree N the defect is the truncation of
+//!
+//!   λ(d Q - sum a_j P_j) + λ d(P' - Q)
+//!       + (D - λ d)P' - sum (A_j - λ a_j)P_j.
+//!
+//! The first two terms use the rounding bounds of the actual recurrence.
+//! Outward translation encloses the exact source discrepancies in the last
+//! two terms. The weighted coefficient one-norm makes these bounds
+//! submultiplicative and bounds the modulus throughout the disk. At and above
+//! degree N, directly convolve the full exact source with the suffix of P
+//! and its exact derivative. The complete source is needed there even when
+//! the recurrence truncated the normalized rows.
+
+use super::TaylorRecurrence;
+use super::source::{
+    self, BallPolynomial, DenominatorEnclosure, ExactPolynomialRow, Gaussian, ball, complex_upper,
+    dyadic_ball, exact_ball, polynomials,
+};
+use crate::{CancellationToken, ComplexFloat as C, Precision, Result};
+use std::sync::Arc;
+use symbolica::domains::float::{
+    ComplexBall, FloatField,
+    RoundingDirection::{Down, Up},
+};
+use symbolica::poly::univariate::UnivariatePolynomial;
+use symbolica::prelude::*;
+
+const MAJORANT_BITS: u32 = 96;
+const MAX_BITS: u32 = 4096;
+const MAX_ORDER: usize = 256;
+const MAX_SOURCE_LEN: usize = 25;
+const MAX_OPERAND_EXP: i32 = 1_000_000;
+const MAX_COORDINATE_EXP: i32 = 32_768;
+const REQUIRED_EXP_RANGE: i32 = 32_000_000;
+const MAX_WORD_WORK: usize = 4_000_000;
+const MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
+
+fn constant(value: i64) -> Float {
+    Float::with_val(MAJORANT_BITS, value)
+}
+
+fn add(a: &Float, b: &Float) -> Float {
+    a.add_round(b, MAJORANT_BITS, Up)
+}
+
+fn mul(a: &Float, b: &Float) -> Float {
+    a.mul_round(b, MAJORANT_BITS, Up)
+}
+
+fn norm(value: &C) -> Float {
+    add(&value.re.norm(), &value.im.norm())
+}
+
+fn polynomial_norm(coefficients: &[Float], radius: &Float) -> Float {
+    coefficients
+        .iter()
+        .rev()
+        .fold(constant(0), |sum, a| add(&mul(&sum, radius), a))
+}
+
+fn bounded(value: &C, exponent: i32) -> bool {
+    [&value.re, &value.im].into_iter().all(|x| {
+        x.is_finite()
+            && x.as_raw().prec_64() <= u64::from(MAX_BITS)
+            && source::stored_exponent(x).is_none_or(|e| e.unsigned_abs() <= exponent as u64)
+    })
+}
+
+fn ball_is_finite(value: &ComplexBall) -> bool {
+    [&value.re, &value.im].into_iter().all(|x| {
+        x.center.is_finite()
+            && x.radius.is_finite()
+            && (!x.radius.is_sign_negative() || x.radius.is_zero())
+            && x.lower_bound().is_finite()
+            && x.upper_bound().is_finite()
+    })
+}
+
+fn exponent_range_is_safe() -> bool {
+    // A scalar recurrence operand (including a mixed-precision seed) is
+    // < 2^1,000,000 in magnitude and a multiple of 2^(-1,000,000 - 4096).
+    // Products and all sums of rounded products preserve the product lattice.
+    // Their magnitudes grow by at most twice the term count, including the
+    // internal complex addition. The exact integer divisor is at most 256.
+    //
+    // Translation needs a wider range. A source rational starts within 4096
+    // magnitude bits in either direction. At most 24 translation products
+    // use a center with exponent bounded by 32768. Allow two full mantissas
+    // per level for directed endpoint arithmetic and ball packing. The tail
+    // adds at most one solution operand and small integer derivative weight.
+    // For disk evaluation, at most N + 24 powers use the same coordinate
+    // limit. The most extreme factor product is a product of translated
+    // factors whose degrees sum to at most 24, with a total multiplicity
+    // bounded below. The remaining range covers Horner rounding and the
+    // final division by a positive lower bound.
+    rug::float::exp_min() <= -REQUIRED_EXP_RANGE && rug::float::exp_max() >= REQUIRED_EXP_RANGE
+}
+
+fn source_length(a: &[Gaussian]) -> Option<usize> {
+    if a.is_empty() || a.len() > MAX_SOURCE_LEN {
+        return None;
+    }
+    a.iter()
+        .flat_map(|value| [&value.re, &value.im])
+        .all(|value| {
+            value.numerator_ref().significant_bits() <= u64::from(MAX_BITS)
+                && value.denominator_ref().significant_bits() <= u64::from(MAX_BITS)
+        })
+        .then_some(a.len())
+}
+
+fn admitted(
+    p: Precision,
+    exact: &[ExactPolynomialRow],
+    center: &C,
+    generated: &TaylorRecurrence,
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    let n = exact.len();
+    let order = generated.derivative.len();
+    if !(32..=MAX_BITS).contains(&p.bits)
+        || !(1..=MAX_ORDER).contains(&order)
+        || !exponent_range_is_safe()
+        || !bounded(center, MAX_COORDINATE_EXP)
+        || generated.coefficients.len() != order + 1
+        || generated.rows.len() != n
+        || n == 0
+    {
+        return Ok(false);
+    }
+
+    // Price scans, retained magnitudes, translations and suffix convolutions
+    // by the actual topology and working limb width. Test the budget before
+    // scanning the arrays of Taylor coefficients or allocating proof storage.
+    // Charge each unit for a full ball plus overhead as a conservative
+    // storage bound. Suffixes and source rows coexist with the recurrence
+    // only while constructing the proof. The proof is released before fallback.
+    let unit_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
+    let work_limit =
+        (MAX_WORD_WORK / p.bits.div_ceil(64) as usize).min(MAX_ESTIMATED_BYTES / unit_bytes);
+    let mut work = n.saturating_mul(2 * order + 1);
+    for (exact, rounded) in exact.iter().zip(&generated.rows) {
+        cancellation.check()?;
+        let rounded_polynomials = &rounded.polynomials;
+        if work > work_limit
+            || !bounded(&rounded.divisor, MAX_OPERAND_EXP)
+            || rounded_polynomials.entries.len() != exact.entries.len()
+            || exact.entries.len() > work_limit - work
+            || exact.denominator_factors.len() > MAX_SOURCE_LEN
+            || exact
+                .entries
+                .iter()
+                .zip(&rounded_polynomials.entries)
+                .any(|((j, _), (k, _))| j != k)
+        {
+            return Ok(false);
+        }
+        let mut factor_degree = 0usize;
+        let mut multiplicities = 0usize;
+        for (factor, multiplicity) in &exact.denominator_factors {
+            let Some(length) = source_length(factor) else {
+                return Ok(false);
+            };
+            if !(1..=MAX_SOURCE_LEN).contains(multiplicity) {
+                return Ok(false);
+            }
+            factor_degree += (length - 1) * multiplicity;
+            multiplicities += multiplicity;
+            work = work.saturating_add(length * length + multiplicity);
+        }
+        if factor_degree >= MAX_SOURCE_LEN || multiplicities > MAX_SOURCE_LEN {
+            return Ok(false);
+        }
+
+        for (exact, rounded) in
+            std::iter::once((&exact.denominator, &rounded_polynomials.denominator)).chain(
+                exact
+                    .entries
+                    .iter()
+                    .zip(&rounded_polynomials.entries)
+                    .map(|((_, a), (_, b))| (a, b)),
+            )
+        {
+            let Some(length) = source_length(exact) else {
+                return Ok(false);
+            };
+            if rounded.is_empty()
+                || rounded.len() > MAX_SOURCE_LEN
+                || !rounded.iter().all(|a| bounded(a, MAX_OPERAND_EXP))
+            {
+                return Ok(false);
+            }
+            work = work
+                .saturating_add(length * length + length * length.min(order + 1) + rounded.len());
+            if work > work_limit {
+                return Ok(false);
+            }
+        }
+    }
+    if source::validate_inputs(p, exact, center, &generated.coefficients, 1).is_err() {
+        return Ok(false);
+    }
+    for power in generated.coefficients.iter().chain(&generated.derivative) {
+        cancellation.check()?;
+        if power.len() != n || !power.iter().all(|a| bounded(a, MAX_OPERAND_EXP)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+struct Term {
+    normalized: Vec<Float>,
+    discrepancy: Vec<Float>,
+}
+
+impl Term {
+    fn new(
+        p: Precision,
+        exact: &BallPolynomial,
+        rounded: &[C],
+        divisor: &ComplexBall,
+    ) -> Option<Self> {
+        let zero = dyadic_ball(p, &p.zero());
+        let coefficients = exact.coefficients();
+        let length = coefficients.len().max(rounded.len());
+        let mut discrepancy = Vec::with_capacity(length);
+        for i in 0..length {
+            let a = coefficients.get(i).unwrap_or(&zero);
+            let scaled = rounded.get(i).map_or_else(
+                || zero.clone(),
+                |x| polynomials::multiply_coefficient(divisor, &dyadic_ball(p, x)),
+            );
+            let difference =
+                ComplexBall::new(ball::sub(&a.re, &scaled.re), ball::sub(&a.im, &scaled.im));
+            if !ball_is_finite(&difference) {
+                return None;
+            }
+            discrepancy.push(add(&complex_upper(&difference, p), &constant(0)));
+        }
+        Some(Self {
+            normalized: rounded.iter().map(norm).collect(),
+            discrepancy,
+        })
+    }
+}
+
+struct Row {
+    scale: Float,
+    gamma: Float,
+    denominator: Term,
+    enclosure: DenominatorEnclosure,
+    entries: Vec<(usize, Term)>,
+    tail: Vec<Float>,
+}
+
+pub(super) struct Certificate {
+    order: usize,
+    division_roundoff: Float,
+    rows: Vec<Row>,
+    solution_norms: Vec<Vec<Float>>,
+    derivative_norms: Vec<Vec<Float>>,
+}
+
+fn accumulate_tail(
+    tail: &mut [ComplexBall],
+    order: usize,
+    source: &BallPolynomial,
+    solution: &[ComplexBall],
+    start: usize,
+    subtract: bool,
+) {
+    for (i, a) in source.coefficients().iter().enumerate() {
+        if a.is_exact_zero() {
+            continue;
+        }
+        let first = start.max(order.saturating_sub(i));
+        for (j, b) in (first..).zip(solution.iter().skip(first - start)) {
+            if b.is_exact_zero() {
+                continue;
+            }
+            let product = polynomials::multiply_coefficient(a, b);
+            let slot = &mut tail[i + j - order];
+            *slot = if subtract {
+                ComplexBall::new(
+                    ball::sub(&slot.re, &product.re),
+                    ball::sub(&slot.im, &product.im),
+                )
+            } else {
+                ball::add_complex(slot, &product)
+            };
+        }
+    }
+}
+
+impl Certificate {
+    /// This constructor accepts only the private result of the Taylor solve.
+    /// The rounded derivative is the witness for P, including canceled terms.
+    pub(super) fn new(
+        p: Precision,
+        exact: &[ExactPolynomialRow],
+        center: &C,
+        generated: &TaylorRecurrence,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Self>> {
+        if !admitted(p, exact, center, generated, cancellation)? {
+            return Ok(None);
+        }
+        let order = generated.derivative.len();
+        let n = exact.len();
+        let u = Float::from_raw(rug::Float::with_val(MAJORANT_BITS, 1) >> p.bits);
+        let division_roundoff = mul(&constant(2), &u);
+        let zero = dyadic_ball(p, &p.zero());
+        let center = dyadic_ball(p, center);
+        let ring = FloatField::from_rep(zero.clone());
+        let variable = Arc::new(PolyVariable::Temporary(0));
+        let shift = |a: &[Gaussian]| {
+            let shifted = polynomials::shift_complex_source(
+                UnivariatePolynomial::from_coefficients(
+                    &ring,
+                    a.iter().map(|x| exact_ball(x, p)).collect(),
+                    variable.clone(),
+                ),
+                &center,
+                &variable,
+            );
+            shifted
+                .coefficients()
+                .iter()
+                .all(ball_is_finite)
+                .then_some(shifted)
+        };
+
+        let y_start = order.saturating_sub(MAX_SOURCE_LEN - 1);
+        let q_start = y_start;
+        let suffix = |i| {
+            generated.coefficients[y_start..]
+                .iter()
+                .map(|power| dyadic_ball(p, &power[i]))
+                .collect::<Vec<_>>()
+        };
+        // Only the suffix can contribute at powers N or higher. The
+        // derivative here comes from P itself, since the stored Q is rounded.
+        let suffixes = (0..n).map(suffix).collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(n);
+        for (i, (exact, rounded)) in exact.iter().zip(&generated.rows).enumerate() {
+            cancellation.check()?;
+            let Some(expanded) = shift(&exact.denominator) else {
+                return Ok(None);
+            };
+            let Some(factors) = exact
+                .denominator_factors
+                .iter()
+                .map(|(a, k)| Some((shift(a)?, *k)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            let rounded_row = &rounded.polynomials;
+            let divisor = dyadic_ball(p, &rounded.divisor);
+            let mut normalized_denominator = rounded_row.denominator.clone();
+            normalized_denominator[0] = p.i(1);
+            let Some(denominator) = Term::new(p, &expanded, &normalized_denominator, &divisor)
+            else {
+                return Ok(None);
+            };
+            let mut tail = vec![zero.clone(); MAX_SOURCE_LEN];
+            let derivative_suffix = suffixes[i]
+                .iter()
+                .skip(1)
+                .enumerate()
+                .map(|(k, value)| {
+                    let weight = dyadic_ball(p, &p.i((q_start + k + 1) as i64));
+                    polynomials::multiply_coefficient(value, &weight)
+                })
+                .collect::<Vec<_>>();
+            accumulate_tail(
+                &mut tail,
+                order,
+                &expanded,
+                &derivative_suffix,
+                q_start,
+                false,
+            );
+
+            // Each scalar monomial contribution sees a product rounding, at
+            // most one complex component combination and at most M summation
+            // roundings. For (M+2)u <= 1/2, (1+u)^(M+2)-1 <= 2(M+2)u.
+            let mut operations = normalized_denominator.len() - 1;
+            let mut entries = Vec::with_capacity(exact.entries.len());
+            let mut tail_len = expanded.coefficients().len();
+            for ((j, polynomial), (_, numeric)) in exact.entries.iter().zip(&rounded_row.entries) {
+                cancellation.check()?;
+                let Some(polynomial) = shift(polynomial) else {
+                    return Ok(None);
+                };
+                let Some(term) = Term::new(p, &polynomial, numeric, &divisor) else {
+                    return Ok(None);
+                };
+                operations += numeric.len();
+                tail_len = tail_len.max(polynomial.coefficients().len());
+                accumulate_tail(&mut tail, order, &polynomial, &suffixes[*j], y_start, true);
+                entries.push((*j, term));
+            }
+            let gamma = mul(&constant(2 * (operations as i64 + 2)), &u);
+            if gamma > constant(1) || !tail.iter().all(ball_is_finite) {
+                return Ok(None);
+            }
+            rows.push(Row {
+                scale: norm(&rounded.divisor),
+                gamma,
+                denominator,
+                enclosure: DenominatorEnclosure { expanded, factors },
+                entries,
+                tail: tail[..tail_len]
+                    .iter()
+                    .map(|a| complex_upper(a, p))
+                    .collect(),
+            });
+        }
+        cancellation.check()?;
+        let magnitudes = |coefficients: &[Vec<C>]| {
+            (0..n)
+                .map(|i| coefficients.iter().map(|power| norm(&power[i])).collect())
+                .collect()
+        };
+        Ok(Some(Self {
+            order,
+            division_roundoff,
+            rows,
+            solution_norms: magnitudes(&generated.coefficients),
+            derivative_norms: magnitudes(&generated.derivative),
+        }))
+    }
+
+    fn bounds(&self, p: Precision, step: &C) -> Option<Vec<Float>> {
+        if !bounded(step, MAX_COORDINATE_EXP) || !exponent_range_is_safe() {
+            return None;
+        }
+        let radius = step.re.norm().add_round(&step.im.norm(), p.bits, Up);
+        let y = self
+            .solution_norms
+            .iter()
+            .map(|a| polynomial_norm(a, &radius))
+            .collect::<Vec<_>>();
+        let q = self
+            .derivative_norms
+            .iter()
+            .map(|a| polynomial_norm(a, &radius))
+            .collect::<Vec<_>>();
+        let tail_scale = (0..self.order).fold(constant(1), |a, _| mul(&a, &radius));
+        self.rows
+            .iter()
+            .zip(q)
+            .map(|(row, q)| {
+                let lower = row.enclosure.lower(&radius, p);
+                if !lower.is_finite() || lower <= constant(0) {
+                    return None;
+                }
+                let d = polynomial_norm(&row.denominator.normalized, &radius);
+                let d_diff = polynomial_norm(&row.denominator.discrepancy, &radius);
+                // The division uses the exact positive integer k+1 and
+                // nearest rounding, so ||P'-Q|| <= 2u ||Q||.
+                let division_error = mul(&self.division_roundoff, &q);
+                let mut normalized = mul(&d, &q);
+                let mut discrepancy = mul(&d_diff, &add(&q, &division_error));
+                for (j, a) in &row.entries {
+                    normalized = add(
+                        &normalized,
+                        &mul(&polynomial_norm(&a.normalized, &radius), &y[*j]),
+                    );
+                    discrepancy = add(
+                        &discrepancy,
+                        &mul(&polynomial_norm(&a.discrepancy, &radius), &y[*j]),
+                    );
+                }
+                let roundoff = add(&mul(&row.gamma, &normalized), &mul(&d, &division_error));
+                let low = add(&discrepancy, &mul(&row.scale, &roundoff));
+                let high = mul(&tail_scale, &polynomial_norm(&row.tail, &radius));
+                let bound = add(&low, &high)
+                    .div_round(&lower, p.bits, Up)
+                    .mul_round(&radius, p.bits, Up);
+                (bound.is_finite() && bound >= constant(0)).then_some(bound)
+            })
+            .collect()
+    }
+
+    pub(super) fn certify(
+        &self,
+        p: Precision,
+        step: &C,
+        values: &[C],
+        tolerance: &Float,
+    ) -> Option<Vec<Float>> {
+        if values.len() != self.rows.len()
+            || values.iter().any(|a| !p.finite(a))
+            || !tolerance.is_finite()
+            || *tolerance <= p.real(0)
+            // The full certificate treats a zero downward-rounded budget as
+            // insufficient precision, even for a zero defect.
+            || tolerance.mul_round(&p.real(1), p.bits, Down).is_zero()
+        {
+            return None;
+        }
+        let bounds = self.bounds(p, step)?;
+        source::bounds_fit_budget(p, &bounds, values, tolerance).then_some(bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ode::{CompiledSystem, DifferentialSystem};
+
+    fn compile(p: Precision, x: Symbol, matrix: Vec<Vec<Atom>>) -> Result<CompiledSystem> {
+        DifferentialSystem {
+            variable: x,
+            matrix,
+        }
+        .compile(p, &Default::default())
+    }
+
+    fn proof(
+        system: &CompiledSystem,
+        center: &C,
+        values: &[C],
+        order: usize,
+    ) -> Result<(TaylorRecurrence, Certificate)> {
+        let generated = system.taylor_recurrence(center, values, order, 1)?;
+        let certificate = Certificate::new(
+            system.p,
+            &system.exact_source_rows,
+            center,
+            &generated,
+            &CancellationToken::default(),
+        )?
+        .expect("fixture must be admissible");
+        Ok((generated, certificate))
+    }
+
+    #[test]
+    fn rounded_cancellation_leaves_a_low_degree_defect() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let x = symbol!("recurrence_cancellation::x");
+        let big = Atom::num(2).pow(80);
+        let zero = Atom::num(0);
+        let system = compile(
+            p,
+            x,
+            vec![
+                vec![big.clone(), Atom::num(1), -big],
+                vec![zero.clone(); 3],
+                vec![zero; 3],
+            ],
+        )?;
+        let (generated, certificate) = proof(&system, &p.zero(), &vec![p.i(1); 3], 1)?;
+        assert_eq!(generated.derivative[0][0], p.zero());
+        assert!(certificate.bounds(p, &p.i(1)).unwrap()[0] >= p.real(1));
+        Ok(())
+    }
+
+    #[test]
+    fn discrepancy_covers_a_missing_numeric_source_coefficient() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let x = symbol!("recurrence_discrepancy::x");
+        let mut system = compile(p, x, vec![vec![Atom::num(Rational::from((1, 3)))]])?;
+        // Model a rounded zero in the stored source. The exact numerator
+        // remains 1/3 and the derivative comes from the real recurrence.
+        system.polynomial_rows[0].entries[0].1[0] = p.zero();
+        let (generated, certificate) = proof(&system, &p.zero(), &[p.i(1)], 1)?;
+        assert_eq!(generated.derivative[0][0], p.zero());
+        assert!(certificate.bounds(p, &p.i(1)).unwrap()[0].to_rational() >= Rational::from((1, 3)));
+        Ok(())
+    }
+
+    #[test]
+    fn final_integer_division_is_included_in_the_low_defect() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let x = symbol!("recurrence_division::x");
+        let z = Atom::var(x);
+        let zero = Atom::num(0);
+        let system = compile(p, x, vec![vec![zero.clone(), z.pow(2)], vec![zero; 2]])?;
+        let (generated, certificate) = proof(&system, &p.zero(), &[p.i(0), p.i(1)], 3)?;
+        assert_eq!(generated.derivative[2][0], p.i(1));
+        let defect =
+            generated.coefficients[3][0].re.to_rational() * Rational::from(3) - Rational::one();
+        assert!(!defect.is_zero());
+        assert!(certificate.bounds(p, &p.i(1)).unwrap()[0].to_rational() >= defect.abs());
+        Ok(())
+    }
+
+    #[test]
+    fn tail_uses_the_full_source_degree() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let x = symbol!("recurrence_tail::x");
+        let system = compile(p, x, vec![vec![Atom::var(x).pow(5)]])?;
+        let (generated, certificate) = proof(&system, &p.zero(), &[p.i(1)], 1)?;
+        assert_eq!(generated.rows[0].polynomials.entries[0].1, vec![p.zero()]);
+        assert!(certificate.bounds(p, &p.i(1)).unwrap()[0] >= p.real(1));
+        Ok(())
+    }
+
+    #[test]
+    fn factored_denominator_can_certify_before_a_pole() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let x = symbol!("recurrence_factors::x");
+        let denominator = (Atom::num(1) - Atom::var(x)).pow(2);
+        let system = compile(p, x, vec![vec![Atom::num(1) / denominator]])?;
+        let (_, certificate) = proof(&system, &p.zero(), &[p.i(1)], 1)?;
+        let half = p.scale(&p.i(1), 1, 2);
+        assert!(
+            source::polynomial_lower(&certificate.rows[0].enclosure.expanded, &half.re, p)
+                .is_zero()
+        );
+        assert!(certificate.bounds(p, &half).is_some());
+        assert!(certificate.bounds(p, &p.i(1)).is_none());
+        assert!(certificate.bounds(p, &p.i(2)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn complex_proof_bounds_the_exact_rational_defect_with_mixed_precision() -> Result<()> {
+        let p = Precision { bits: 112 };
+        let wide = Precision { bits: 156 };
+        let x = symbol!("recurrence_complex::x");
+        let z = Atom::var(x);
+        let i = Atom::var(crate::family::imaginary_parameter());
+        let one = Atom::num(1);
+        let system = compile(
+            p,
+            x,
+            vec![
+                vec![
+                    (one.clone() + &i * &z) / (one.clone() - Atom::num(2) * &z),
+                    z.pow(5) / Atom::num(3),
+                ],
+                vec![
+                    (Atom::num(2) * &z - i) / Atom::num(7),
+                    one / (Atom::num(2) - z),
+                ],
+            ],
+        )?;
+        let center = wide.scale(&wide.complex(1, -1), 1, 31);
+        let initial = [wide.scale(&wide.complex(2, 1), 1, 7), p.complex(-3, 2)];
+        let (generated, certificate) = proof(&system, &center, &initial, 7)?;
+        let step = p.scale(&p.complex(1, -1), 1, 16);
+        let bounds = certificate.bounds(p, &step).unwrap();
+
+        // Evaluate the complete defect over Gaussian rationals. The grid
+        // includes the center, axis boundary points and complex interior.
+        let dyadic = |a: &C| Gaussian::new(a.re.to_rational(), a.im.to_rational());
+        let zero = Gaussian::new(Rational::zero(), Rational::zero());
+        let ring = FloatField::from_rep(zero);
+        let variable = Arc::new(PolyVariable::Temporary(0));
+        let polynomial = |a| UnivariatePolynomial::from_coefficients(&ring, a, variable.clone());
+        let solutions = (0..2)
+            .map(|j| {
+                polynomial(
+                    generated
+                        .coefficients
+                        .iter()
+                        .map(|v| dyadic(&v[j]))
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let modulus_squared = |a: &Gaussian| &a.re * &a.re + &a.im * &a.im;
+        let radius_squared = Rational::from((1, 64));
+        for (index, row) in system.exact_source_rows.iter().enumerate() {
+            for a in -4_i32..=4 {
+                for b in -4_i32..=4 {
+                    if a * a + b * b > 16 {
+                        continue;
+                    }
+                    let h = Gaussian::new(Rational::from((a, 32)), Rational::from((b, 32)));
+                    let x = dyadic(&center) + &h;
+                    let denominator = polynomial(row.denominator.clone()).evaluate(&x);
+                    let mut defect = solutions[index].derivative().evaluate(&h);
+                    for (j, a) in &row.entries {
+                        let numerator = polynomial(a.clone()).evaluate(&x);
+                        defect -= numerator / &denominator * solutions[*j].evaluate(&h);
+                    }
+                    let upper = bounds[index].to_rational();
+                    assert!(&upper * &upper >= modulus_squared(&defect) * &radius_squared);
+                }
+            }
+        }
+        Ok(())
+    }
+}
