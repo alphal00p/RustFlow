@@ -1,7 +1,7 @@
 //! Directed convolution of shifted source intervals with exact Taylor dyadics.
 
 use super::*;
-use rug::{Float as Mpfr, float::Round, ops::AddAssignRound};
+use rug::{Assign, Float as Mpfr, float::Round, ops::AddAssignRound};
 use std::cmp::Ordering;
 
 fn range_error(p: Precision) -> Error {
@@ -22,6 +22,16 @@ impl Interval {
             lower: Mpfr::with_val(bits, 0),
             upper: Mpfr::with_val(bits, 0),
         }
+    }
+
+    fn reset(&mut self) {
+        self.lower.assign(0);
+        self.upper.assign(0);
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.lower.add_assign_round(&other.lower, Round::Down);
+        self.upper.add_assign_round(&other.upper, Round::Up);
     }
 
     fn source(value: &RealBall, negate: bool, p: Precision) -> Result<Option<Self>> {
@@ -104,6 +114,51 @@ struct Accumulator {
 }
 
 impl Accumulator {
+    fn zero(bits: u32) -> Self {
+        Self {
+            re: Interval::zero(bits),
+            im: Interval::zero(bits),
+        }
+    }
+
+    /// Form each entry polynomial's coefficient before adding it to the row.
+    /// Its terms can cancel at a much smaller scale than the partial row sum.
+    fn add_convolution(
+        residual: &mut [Self],
+        source: &ShiftedSource,
+        values: &[Vec<C>],
+        column: usize,
+        bits: u32,
+    ) {
+        if values.is_empty() || source.terms.is_empty() {
+            return;
+        }
+        if let [term] = source.terms.as_slice() {
+            for (sum, row) in residual[term.degree..].iter_mut().zip(values) {
+                let y = &row[column];
+                sum.add_product(term, y.re.as_raw(), y.im.as_raw());
+            }
+            return;
+        }
+        let mut entry = Self::zero(bits);
+        let degree = source.terms.last().unwrap().degree;
+        for (k, sum) in residual.iter_mut().take(values.len() + degree).enumerate() {
+            entry.re.reset();
+            entry.im.reset();
+            for term in &source.terms {
+                if term.degree > k {
+                    break;
+                }
+                if let Some(row) = values.get(k - term.degree) {
+                    let y = &row[column];
+                    entry.add_product(term, y.re.as_raw(), y.im.as_raw());
+                }
+            }
+            sum.re.add(&entry.re);
+            sum.im.add(&entry.im);
+        }
+    }
+
     #[inline]
     fn add_product(&mut self, source: &SourceTerm, re: &Mpfr, im: &Mpfr) {
         if !re.is_zero() {
@@ -220,23 +275,27 @@ pub(super) fn construct(
     for (i, row) in rows.iter().enumerate() {
         let expanded = shift(&row.denominator);
         let denominator = ShiftedSource::new(&expanded, false, p)?;
-        let factors = row
-            .denominator_factors
-            .iter()
-            .map(|(a, k)| {
-                let a = shift(a);
-                for value in a.coefficients() {
-                    for part in [&value.re, &value.im] {
-                        if !part.lower_bound().is_finite() || !part.upper_bound().is_finite() {
-                            return Err(range_error(p));
-                        }
-                    }
-                }
-                Ok((a, *k))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut factors = Vec::with_capacity(row.denominator_factors.len());
+        for (factor, multiplicity) in &row.denominator_factors {
+            let shifted = shift(factor);
+            if shifted.coefficients().iter().any(|value| {
+                [&value.re, &value.im]
+                    .into_iter()
+                    .any(|part| !part.lower_bound().is_finite() || !part.upper_bound().is_finite())
+            }) {
+                // Only a complete factorization certifies a product. The expanded
+                // denominator can still give a positive lower bound on its own.
+                factors.clear();
+                break;
+            }
+            factors.push((shifted, *multiplicity));
+        }
         for (column, a) in &row.entries {
-            entries.push((*column, ShiftedSource::new(&shift(a), true, p)?));
+            let offset = column / n;
+            let component = column % n;
+            if (0..channels - offset).any(|c| solution_lengths[c * n + component] != 0) {
+                entries.push((*column, ShiftedSource::new(&shift(a), true, p)?));
+            }
         }
         for channel in 0..channels {
             let index = channel * n + i;
@@ -249,12 +308,7 @@ pub(super) fn construct(
             for (solution, source) in active_entries.clone() {
                 len = len.max(product_len(source.len, solution_lengths[solution])?);
             }
-            let mut residual: Vec<_> = (0..len)
-                .map(|_| Accumulator {
-                    re: Interval::zero(p.bits),
-                    im: Interval::zero(p.bits),
-                })
-                .collect();
+            let mut residual: Vec<_> = (0..len).map(|_| Accumulator::zero(p.bits)).collect();
             if !denominator.terms.is_empty() {
                 for (k, values) in coefficients
                     .iter()
@@ -273,15 +327,7 @@ pub(super) fn construct(
             }
             for (solution, source) in active_entries {
                 let values = &coefficients[..solution_lengths[solution]];
-                if values.is_empty() {
-                    continue;
-                }
-                for term in &source.terms {
-                    for (sum, values) in residual[term.degree..].iter_mut().zip(values) {
-                        let value = &values[solution];
-                        sum.add_product(term, value.re.as_raw(), value.im.as_raw());
-                    }
-                }
+                Accumulator::add_convolution(&mut residual, source, values, solution, p.bits);
             }
             residuals[index] = polynomial(
                 residual
@@ -413,6 +459,103 @@ mod tests {
             &gaussian((-3, 1), (0, 1)),
         );
         assert_eq!(constant.residuals[0].degree(), 0);
+    }
+
+    #[test]
+    fn entry_terms_cancel_before_combining_with_a_much_larger_row() {
+        let p = Precision { bits: 53 };
+        let unit = gaussian((1, 1), (0, 1));
+        let zero = gaussian((0, 1), (0, 1));
+        let scale = gaussian((1 << 40, 1), (0, 1));
+        let row = |entries| ExactPolynomialRow {
+            denominator: vec![unit.clone()],
+            denominator_factors: vec![],
+            entries,
+        };
+        let rows = [
+            row(vec![
+                (1, vec![unit.clone(), unit.clone()]),
+                (2, vec![zero, &scale * &scale]),
+            ]),
+            row(vec![(2, vec![-unit.clone()])]),
+            row(vec![]),
+        ];
+        let coefficients = [
+            vec![p.zero(), p.i(1), p.i(1)],
+            vec![p.zero(), p.i(-1), p.zero()],
+            vec![
+                C::new(Float::with_val(53, 2.0_f64.powi(79)), p.real(0)),
+                p.zero(),
+                p.zero(),
+            ],
+        ];
+        let step = p.rational(&Rational::from((1, 1024)));
+        let values = [
+            C::new(Float::with_val(53, 2.0_f64.powi(59)), p.real(0)),
+            p.rational(&Rational::from((1023, 1024))),
+            p.i(1),
+        ];
+        let tolerance = Float::with_val(53, 2.0_f64.powi(-62));
+        let chart = ExactSourceResidual::new(p, &rows, &p.zero(), &coefficients, 1).unwrap();
+        assert!(chart.residuals[0].coefficients()[1].is_exact_zero());
+        let bound = chart
+            .defect_bounds(p, &step, Some((&values, &tolerance)))
+            .unwrap();
+        assert!(super::super::bounds_fit_budget(
+            p, &bound, &values, &tolerance
+        ));
+    }
+
+    #[test]
+    fn zero_solution_does_not_require_an_unrepresentable_source_translation() {
+        let p = Precision { bits: 53 };
+        let unit = gaussian((1, 1), (0, 1));
+        let zero = gaussian((0, 1), (0, 1));
+        let row = ExactPolynomialRow {
+            denominator: vec![unit.clone()],
+            denominator_factors: vec![],
+            entries: vec![(0, vec![zero.clone(), zero, unit])],
+        };
+        let center = C::new(
+            Float::from_raw(Mpfr::with_val(53, 1) << (rug::float::exp_max() - 2)),
+            p.real(0),
+        );
+        let chart = ExactSourceResidual::new(p, &[row], &center, &[vec![p.zero()]], 1).unwrap();
+        assert!(chart.defect_bounds(p, &p.i(1), None).unwrap()[0].is_zero());
+    }
+
+    #[test]
+    fn valid_expanded_denominator_survives_an_unrepresentable_auxiliary_factor() {
+        let p = Precision { bits: 53 };
+        let s = gaussian((1, 1 << 40), (0, 1));
+        let f = vec![
+            gaussian((2, 1), (0, 1)),
+            gaussian((0, 1), (0, 1)),
+            gaussian((1, 1), (0, 1)),
+        ];
+        let row = ExactPolynomialRow {
+            denominator: f.iter().map(|x| x * &s).collect(),
+            denominator_factors: vec![(vec![s], 1), (f, 1)],
+            entries: vec![],
+        };
+        let center = C::new(
+            Float::from_raw(Mpfr::with_val(53, 1) << (rug::float::exp_max() / 2 + 3)),
+            p.real(0),
+        );
+        let chart = ExactSourceResidual::new(p, &[row], &center, &[vec![p.i(1)]], 1).unwrap();
+        assert!(chart.denominators[0].factors.is_empty());
+        assert!(chart.defect_bounds(p, &p.i(1), None).unwrap()[0].is_zero());
+
+        let small = gaussian((1, 17), (0, 1));
+        let row = ExactPolynomialRow {
+            denominator: vec![small.clone()],
+            denominator_factors: vec![(vec![small], 1)],
+            entries: vec![],
+        };
+        let mut chart = ExactSourceResidual::new(p, &[row], &p.zero(), &[vec![p.i(1)]], 1).unwrap();
+        chart.denominators[0].factors.clear();
+        let bound = chart.denominators[0].lower(&p.real(1), p);
+        assert!(bound > p.real(0) && bound.to_rational() <= Rational::from((1, 17)));
     }
 
     #[test]

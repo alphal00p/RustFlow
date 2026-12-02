@@ -12,12 +12,12 @@ use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::prelude::*;
 
 #[path = "source/ball.rs"]
-mod ball;
+pub(super) mod ball;
 #[cfg(feature = "native")]
 #[path = "source/convolution.rs"]
 mod convolution;
 #[path = "source/polynomials.rs"]
-mod polynomials;
+pub(super) mod polynomials;
 
 pub(crate) type Gaussian = Complex<Rational>;
 pub(crate) type BallPolynomial = UnivariatePolynomial<FloatField<ComplexBall>>;
@@ -128,8 +128,13 @@ pub(crate) fn polynomial_lower(a: &BallPolynomial, radius: &Float, p: Precision)
 }
 
 impl DenominatorEnclosure {
-    fn lower(&self, radius: &Float, p: Precision) -> Float {
+    pub(super) fn lower(&self, radius: &Float, p: Precision) -> Float {
         let expanded = polynomial_lower(&self.expanded, radius, p);
+        // No auxiliary factor bound is available when an individual translated
+        // factor exceeded the exponent range. Use the expanded polynomial.
+        if self.factors.is_empty() {
+            return expanded;
+        }
         let mut factored = p.real(1);
         for (factor, multiplicity) in &self.factors {
             let lower = polynomial_lower(factor, radius, p);
