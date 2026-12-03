@@ -8,6 +8,12 @@ use symbolica::domains::float::{
 };
 
 #[cfg(feature = "native")]
+use rug::{
+    float::Round,
+    ops::{SubAssignRound, SubFromRound},
+};
+
+#[cfg(feature = "native")]
 fn from_outward_bounds(lower: Float, upper: Float, bits: u32) -> RealBall {
     let sum = lower.add_round(&upper, bits, Nearest);
     // Preserve the rounded sum and both upward radius computations. Halving
@@ -19,8 +25,24 @@ fn from_outward_bounds(lower: Float, upper: Float, bits: u32) -> RealBall {
     } else {
         sum.clone() / sum.from_usize(2)
     };
-    let left = center.sub_round(&lower, bits, Up);
-    let right = upper.sub_round(&center, bits, Up);
+    // MPFR permits the destination to alias either input. Keep the original
+    // destination for a nonfinite midpoint because MPFR can retain the sign
+    // of a destination when an indeterminate subtraction produces NaN.
+    let finite_midpoint = center.is_finite();
+    let left = if finite_midpoint && lower.prec() == bits {
+        let mut lower = lower.into_raw();
+        lower.sub_from_round(center.as_raw(), Round::Up);
+        Float::from_raw(lower)
+    } else {
+        center.sub_round(&lower, bits, Up)
+    };
+    let right = if finite_midpoint && upper.prec() == bits {
+        let mut upper = upper.into_raw();
+        upper.sub_assign_round(center.as_raw(), Round::Up);
+        Float::from_raw(upper)
+    } else {
+        upper.sub_round(&center, bits, Up)
+    };
     let radius = if left >= right { left } else { right };
     RealBall { center, radius }
 }
