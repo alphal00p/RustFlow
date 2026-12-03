@@ -2136,7 +2136,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 support,
-                frontier.into_iter().chain([lower.clone()]).collect()
+                frontier.into_iter().chain([lower.clone()]).collect::<BTreeSet<_>>()
             );
             let rows = rows.unwrap();
             assert_eq!(rows, expander.expand_many(&roots, 0).unwrap());
