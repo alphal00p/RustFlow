@@ -21,6 +21,28 @@ pub(crate) struct ConditioningChart {
 }
 
 fn perturbation_real(p: Precision, value: &Float) -> RealBall {
+    #[cfg(feature = "native")]
+    {
+        use symbolica::domains::float::RoundingDirection::{Down, Up};
+
+        if value.is_zero() {
+            return RealBall::exact(p.real(0));
+        }
+        if let Some(exponent) = super::source::stored_exponent(value) {
+            let bits = p.bits.min(value.prec());
+            // The radius is the same stored dyadic scaled by a power of two.
+            // Keep it exact even when the value has more bits than this chart.
+            if exponent - i64::from(bits) >= i64::from(rug::float::exp_min())
+                && exponent <= i64::from(rug::float::exp_max())
+            {
+                let radius = Float::from_raw(value.to_raw().abs() >> bits);
+                return RealBall::from_bounds(
+                    value.sub_round(&radius, p.bits, Down),
+                    value.add_round(&radius, p.bits, Up),
+                );
+            }
+        }
+    }
     let bits = p.bits.min(value.prec());
     let epsilon = Rational::from((Integer::one(), Integer::from(2).pow(u64::from(bits))));
     let center = value.to_rational();
@@ -323,6 +345,100 @@ pub(crate) fn exact_waypoint_conditioning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    fn exact_perturbation(p: Precision, value: &Float) -> RealBall {
+        let center = value.to_rational();
+        let denominator = Integer::from(2).pow(u64::from(p.bits.min(value.prec())));
+        let radius = center.clone().abs() / Rational::from(denominator);
+        RealBall::from_rational_bounds(&(&center - &radius), &(&center + &radius), p.bits)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn dyadic_perturbations_match_exact_rational_bounds() {
+        for bits in [2, 53, 80, 1040, 4097] {
+            let p = Precision { bits };
+            for value_bits in [2, 31, bits, bits + 17] {
+                for value in [-1.75, -1.0, -0.0, 0.0, 0.75, 1.0, 1.5] {
+                    for exponent in [-16_384, -1, 0, 1, 16_384] {
+                        let value =
+                            Float::from_raw(rug::Float::with_val(value_bits, value) << exponent);
+                        let actual = perturbation_real(p, &value);
+                        let expected = exact_perturbation(p, &value);
+                        for (actual, expected) in [
+                            (&actual.center, &expected.center),
+                            (&actual.radius, &expected.radius),
+                        ] {
+                            assert_eq!(actual.prec(), expected.prec());
+                            assert_eq!(actual.as_raw(), expected.as_raw());
+                            assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn exact_dyadic_balls_preserve_conditioning_within_one_ulp_of_the_budget() {
+        let p = Precision { bits: 80 };
+        let step = p.scale(&p.i(2), 1, 3);
+        let front = C::new(
+            Float::from_raw(rug::Float::with_val(103, 1) << 36),
+            p.real(0),
+        );
+        let tail = p.neg(&p.div(&front, &step));
+        let coefficients = [vec![front], vec![tail]];
+        let expected = {
+            let argument = exact_perturbation(p, &step.re);
+            let ring = FloatField::from_rep(RealBall::exact(p.real(0)));
+            let variable = Arc::new(PolyVariable::Temporary(0));
+            RealPolynomial::from_coefficients(
+                &ring,
+                coefficients
+                    .iter()
+                    .map(|a| exact_perturbation(p, &a[0].re))
+                    .collect(),
+                variable,
+            )
+            .evaluate(&argument)
+        };
+        let chart = ConditioningChart::new(p, &coefficients).unwrap();
+        let digits = 10;
+        let mut offset = (p.tolerance(digits) - expected.radius.clone()).into_raw();
+        for _ in 0..8 {
+            offset.next_down();
+        }
+        let mut admitted = false;
+        let mut rejected = false;
+        for _ in 0..17 {
+            let values = [C::new(
+                expected.center.clone() - Float::from_raw(offset.clone()),
+                p.real(0),
+            )];
+            let expected_check = check_balls(
+                p,
+                std::iter::once(ComplexBall::new(
+                    expected.clone(),
+                    RealBall::exact(p.real(0)),
+                )),
+                &values,
+                digits,
+            );
+            admitted |= expected_check.is_ok();
+            rejected |= matches!(expected_check, Err(Error::InsufficientPrecision { .. }));
+            assert_eq!(
+                chart
+                    .check(p, &step, &values, digits)
+                    .map_err(|e| e.to_string()),
+                expected_check.map_err(|e| e.to_string()),
+            );
+            offset.next_up();
+        }
+        assert!(admitted && rejected);
+    }
 
     #[test]
     fn relative_perturbations_preserve_coordinate_scaling_and_exact_zero_tails() -> Result<()> {
