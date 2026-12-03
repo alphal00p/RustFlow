@@ -686,10 +686,9 @@ impl PreparedFrobenius {
                 for (l, row) in logs.iter().enumerate() {
                     for (i, j, shift, coefficient) in &terms {
                         let destination = &mut transformed[(k as i64 + shift - low) as usize];
-                        destination.resize(
-                            destination.len().max(l + 1),
-                            vec![domain.zero(); self.source.matrix.len()],
-                        );
+                        destination.resize_with(destination.len().max(l + 1), || {
+                            vec![domain.zero(); self.source.matrix.len()]
+                        });
                         destination[l][*i] =
                             domain.add(&destination[l][*i], &domain.mul(coefficient, &row[*j]));
                         domain.check_value(&destination[l][*i])?;
