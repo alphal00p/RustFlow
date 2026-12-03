@@ -1,7 +1,11 @@
 //! Directed convolution of shifted source intervals with exact Taylor dyadics.
 
 use super::*;
-use rug::{Assign, Float as Mpfr, float::Round, ops::AddAssignRound};
+use rug::{
+    Assign, Float as Mpfr,
+    float::Round,
+    ops::{AddAssignRound, AssignRound},
+};
 use std::cmp::Ordering;
 
 fn range_error(p: Precision) -> Error {
@@ -9,6 +13,50 @@ fn range_error(p: Precision) -> Error {
         minimum_bits: p.bits.saturating_mul(2),
         context: "exact-source residual exceeds the native floating-point range".into(),
     }
+}
+
+struct ProductScratch {
+    value: Mpfr,
+    min_exp: i64,
+    max_exp: i64,
+}
+
+impl ProductScratch {
+    fn new(bits: u32, min_exp: i64, max_exp: i64) -> Self {
+        // Bound the temporary even when a caller uses unusually high
+        // precision. The derivative may add the bits of an integer factor.
+        let precision = if (256..=4096).contains(&bits) {
+            2 * bits + usize::BITS
+        } else {
+            2
+        };
+        Self {
+            value: Mpfr::new(precision),
+            min_exp,
+            max_exp,
+        }
+    }
+
+    #[inline]
+    fn product(&mut self, source: &Mpfr, point: &Mpfr) -> Option<&Mpfr> {
+        if source.prec_64() + point.prec_64() > self.value.prec_64() {
+            return None;
+        }
+        // SAFETY: Rug owns the initialized MPFR operands. The caller
+        // supplies finite, nonzero values. The product's exponent is their
+        // exponent sum or one less. MPFR exponents leave room for this sum.
+        let exponent = unsafe { ((*source.as_raw()).exp as i64) + ((*point.as_raw()).exp as i64) };
+        if exponent <= self.min_exp || exponent > self.max_exp {
+            return None;
+        }
+        let rounding = self.value.assign_round(source * point, Round::Nearest);
+        (rounding == Ordering::Equal).then_some(&self.value)
+    }
+}
+
+struct SourceInterval {
+    bounds: Interval,
+    point: bool,
 }
 
 struct Interval {
@@ -34,7 +82,7 @@ impl Interval {
         self.upper.add_assign_round(&other.upper, Round::Up);
     }
 
-    fn source(value: &RealBall, negate: bool, p: Precision) -> Result<Option<Self>> {
+    fn source(value: &RealBall, negate: bool, p: Precision) -> Result<Option<SourceInterval>> {
         if value.is_exact_zero() {
             return Ok(None);
         }
@@ -43,18 +91,31 @@ impl Interval {
         if !lower.is_finite() || !upper.is_finite() || lower > upper {
             return Err(range_error(p));
         }
-        Ok(Some(if negate {
+        let point = lower.is_normal() && lower == upper;
+        let bounds = if negate {
             Self {
                 lower: -upper,
                 upper: -lower,
             }
         } else {
             Self { lower, upper }
-        }))
+        };
+        Ok(Some(SourceInterval { bounds, point }))
     }
 
     #[inline]
-    fn add_product(&mut self, source: &Self, point: &Mpfr) {
+    fn add_product(&mut self, source: &SourceInterval, point: &Mpfr, scratch: &mut ProductScratch) {
+        // The two FMAs for a point interval have the same exact product.
+        // Adding an exact, in-range product reproduces each directed FMA,
+        // including the sign of zero on exact cancellation.
+        if source.point
+            && let Some(product) = scratch.product(&source.bounds.lower, point)
+        {
+            self.lower.add_assign_round(product, Round::Down);
+            self.upper.add_assign_round(product, Round::Up);
+            return;
+        }
+        let source = &source.bounds;
         let (lower, upper) = if point.is_sign_negative() {
             (&source.upper, &source.lower)
         } else {
@@ -82,8 +143,8 @@ impl Interval {
 
 struct SourceTerm {
     degree: usize,
-    re: Option<Interval>,
-    im: Option<Interval>,
+    re: Option<SourceInterval>,
+    im: Option<SourceInterval>,
 }
 
 struct ShiftedSource {
@@ -129,6 +190,7 @@ impl Accumulator {
         values: &[Vec<C>],
         column: usize,
         bits: u32,
+        scratch: &mut ProductScratch,
     ) {
         if values.is_empty() || source.terms.is_empty() {
             return;
@@ -136,7 +198,7 @@ impl Accumulator {
         if let [term] = source.terms.as_slice() {
             for (sum, row) in residual[term.degree..].iter_mut().zip(values) {
                 let y = &row[column];
-                sum.add_product(term, y.re.as_raw(), y.im.as_raw());
+                sum.add_product(term, y.re.as_raw(), y.im.as_raw(), scratch);
             }
             return;
         }
@@ -151,7 +213,7 @@ impl Accumulator {
                 }
                 if let Some(row) = values.get(k - term.degree) {
                     let y = &row[column];
-                    entry.add_product(term, y.re.as_raw(), y.im.as_raw());
+                    entry.add_product(term, y.re.as_raw(), y.im.as_raw(), scratch);
                 }
             }
             sum.re.add(&entry.re);
@@ -160,21 +222,27 @@ impl Accumulator {
     }
 
     #[inline]
-    fn add_product(&mut self, source: &SourceTerm, re: &Mpfr, im: &Mpfr) {
+    fn add_product(
+        &mut self,
+        source: &SourceTerm,
+        re: &Mpfr,
+        im: &Mpfr,
+        scratch: &mut ProductScratch,
+    ) {
         if !re.is_zero() {
             if let Some(value) = &source.re {
-                self.re.add_product(value, re);
+                self.re.add_product(value, re, scratch);
             }
             if let Some(value) = &source.im {
-                self.im.add_product(value, re);
+                self.im.add_product(value, re, scratch);
             }
         }
         if !im.is_zero() {
             if let Some(value) = &source.re {
-                self.im.add_product(value, im);
+                self.im.add_product(value, im, scratch);
             }
             if let Some(value) = &source.im {
-                self.re.add_product(value, &im.as_neg());
+                self.re.add_product(value, &im.as_neg(), scratch);
             }
         }
     }
@@ -287,6 +355,7 @@ pub(super) fn construct(
     let mut residuals = vec![polynomial(Vec::new()); n * channels];
     let mut denominators = Vec::with_capacity(n);
     let mut entries = Vec::new();
+    let mut scratch = ProductScratch::new(p.bits, min_exp, max_exp);
     for (i, row) in rows.iter().enumerate() {
         let expanded = shift(&row.denominator);
         let denominator = ShiftedSource::new(&expanded, false, p)?;
@@ -336,13 +405,20 @@ pub(super) fn construct(
                     let re = derivative(&value.re, k, factor_bits, p)?;
                     let im = derivative(&value.im, k, factor_bits, p)?;
                     for term in &denominator.terms {
-                        residual[term.degree + k - 1].add_product(term, &re, &im);
+                        residual[term.degree + k - 1].add_product(term, &re, &im, &mut scratch);
                     }
                 }
             }
             for (solution, source) in active_entries {
                 let values = &coefficients[..solution_lengths[solution]];
-                Accumulator::add_convolution(&mut residual, source, values, solution, p.bits);
+                Accumulator::add_convolution(
+                    &mut residual,
+                    source,
+                    values,
+                    solution,
+                    p.bits,
+                    &mut scratch,
+                );
             }
             residuals[index] = polynomial(
                 residual
@@ -374,6 +450,157 @@ mod tests {
             assert!(part.lower_bound().to_rational() <= *value);
             assert!(part.upper_bound().to_rational() >= *value);
         }
+    }
+
+    fn assert_point_fma(
+        source: &Mpfr,
+        point: &Mpfr,
+        initial: &Mpfr,
+        expected_shared: bool,
+        scratch: &mut ProductScratch,
+    ) {
+        let mut low = initial.clone();
+        let mut high = initial.clone();
+        low.add_assign_round(source * point, Round::Down);
+        high.add_assign_round(source * point, Round::Up);
+        let source = SourceInterval {
+            bounds: Interval {
+                lower: source.clone(),
+                upper: source.clone(),
+            },
+            point: true,
+        };
+        assert_eq!(
+            scratch.product(&source.bounds.lower, point).is_some(),
+            expected_shared
+        );
+        let mut actual = Interval {
+            lower: initial.clone(),
+            upper: initial.clone(),
+        };
+        actual.add_product(&source, point, scratch);
+        for (actual, expected) in [(&actual.lower, &low), (&actual.upper, &high)] {
+            assert_eq!(actual.prec(), expected.prec());
+            assert_eq!(actual, expected);
+            assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+        }
+    }
+
+    #[test]
+    fn shared_point_product_matches_directed_fma_at_mixed_precision() {
+        let bits = 1040;
+        let mut scratch = ProductScratch::new(bits, -32_000_000, 32_000_000);
+        let source = Mpfr::with_val(bits, -0.75);
+        for point_bits in [31, bits, bits + 17, bits + 129] {
+            let use_shared_product = point_bits <= bits + usize::BITS;
+            let half = Mpfr::with_val(point_bits, 0.5);
+            for initial in [Mpfr::with_val(bits, 0.375), Mpfr::with_val(bits, -0.0)] {
+                assert_point_fma(&source, &half, &initial, use_shared_product, &mut scratch);
+            }
+            let third = Mpfr::with_val(point_bits, Mpfr::with_val(2, 1) / 3);
+            let large = Mpfr::with_val(bits, 1) << 2048i32;
+            assert_point_fma(&source, &third, &large, use_shared_product, &mut scratch);
+        }
+    }
+
+    #[test]
+    fn shared_point_product_preserves_fma_across_active_exponent_limits() {
+        use std::ffi::{c_int, c_long};
+        unsafe extern "C" {
+            fn mpfr_buildopt_tls_p() -> c_int;
+            fn mpfr_get_emin() -> c_long;
+            fn mpfr_get_emax() -> c_long;
+            fn mpfr_set_emin(exponent: c_long) -> c_int;
+            fn mpfr_set_emax(exponent: c_long) -> c_int;
+        }
+        struct RestoreRange(c_long, c_long);
+        impl Drop for RestoreRange {
+            fn drop(&mut self) {
+                // SAFETY: These limits were valid on entry on this thread.
+                unsafe {
+                    assert_eq!(mpfr_set_emin(self.0), 0);
+                    assert_eq!(mpfr_set_emax(self.1), 0);
+                }
+            }
+        }
+        // SAFETY: These functions take no pointers. Narrow the exponent
+        // range only when MPFR stores it in thread-local state.
+        let _restore = unsafe {
+            if mpfr_buildopt_tls_p() == 0 {
+                return;
+            }
+            let prior = RestoreRange(mpfr_get_emin(), mpfr_get_emax());
+            assert_eq!(mpfr_set_emin(-8), 0);
+            assert_eq!(mpfr_set_emax(8), 0);
+            prior
+        };
+        let bits = 1040;
+        let mut scratch = ProductScratch::new(bits, -8, 8);
+        for (a, b, initial, shared) in [
+            // The product overflows on its own, but cancellation in the FMA
+            // makes the result representable.
+            (64.0, 4.0, -128.0, false),
+            (0.0078125, 0.125, 1.0, false),
+            (2.0, 0.5, -1.0, true),
+        ] {
+            let source = Mpfr::with_val(bits, a);
+            let point = Mpfr::with_val(87, b);
+            let initial = Mpfr::with_val(bits, initial);
+            assert_point_fma(&source, &point, &initial, shared, &mut scratch);
+        }
+    }
+
+    #[test]
+    fn late_width_dominance_survives_an_earlier_defect_rejection() {
+        let p = Precision { bits: 1040 };
+        let unit = gaussian((1, 1), (0, 1));
+        let a = gaussian((1, 3), (0, 1));
+        let row = |entries| ExactPolynomialRow {
+            denominator: vec![unit.clone()],
+            denominator_factors: vec![],
+            entries,
+        };
+        let rows = [
+            row(vec![(0, vec![unit.clone()])]),
+            row(vec![]),
+            row(vec![(0, vec![a.clone()]), (1, vec![-a])]),
+        ];
+        let mixed = Precision { bits: 1200 };
+        let values = [mixed.i(1), p.i(1), p.i(1)];
+        let coefficients = [values.to_vec()];
+        let tolerance = Float::from_raw(Mpfr::with_val(p.bits, 1) >> 1200i32);
+        let budget = Some((values.as_slice(), &tolerance));
+        let ball = ExactSourceResidual::new(p, &rows, &p.zero(), &coefficients, 1).unwrap();
+        let bounds = ball.defect_bounds(p, &p.i(1), None).unwrap();
+        assert_eq!(bounds[0], p.real(1));
+        assert!(bounds[0] > tolerance);
+        let adaptive = crate::ode::integer_residual::AdaptiveResidual::new(
+            p,
+            &rows,
+            &p.zero(),
+            &coefficients,
+            1,
+            &crate::CancellationToken::default(),
+        )
+        .unwrap();
+        let hint = |result| match result {
+            Err(Error::InsufficientPrecision {
+                minimum_bits,
+                context,
+            }) => {
+                assert!(minimum_bits > p.bits + 32);
+                assert_eq!(
+                    context,
+                    "exact-source residual enclosure in component 2 exceeds the local error budget"
+                );
+                minimum_bits
+            }
+            other => panic!("expected a late-row precision hint, got {other:?}"),
+        };
+        assert_eq!(
+            hint(ball.defect_bounds(p, &p.i(1), budget)),
+            hint(adaptive.defect_bounds(p, &p.i(1), budget))
+        );
     }
 
     #[test]
