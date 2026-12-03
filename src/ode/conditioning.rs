@@ -25,7 +25,9 @@ fn perturbation_real(p: Precision, value: &Float) -> RealBall {
     {
         use symbolica::domains::float::RoundingDirection::{Down, Up};
 
-        if value.is_zero() {
+        // The original ball packing divides its midpoint sum by two.
+        // Preserve its range behavior even for a zero input.
+        if value.is_zero() && rug::float::exp_min() <= 2 && rug::float::exp_max() >= 2 {
             return RealBall::exact(p.real(0));
         }
         if let Some(exponent) = super::source::stored_exponent(value) {
@@ -352,6 +354,73 @@ mod tests {
         let denominator = Integer::from(2).pow(u64::from(p.bits.min(value.prec())));
         let radius = center.clone().abs() / Rational::from(denominator);
         RealBall::from_rational_bounds(&(&center - &radius), &(&center + &radius), p.bits)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn zero_perturbation_matches_rational_packing_when_two_is_out_of_range() {
+        use std::ffi::{c_int, c_long};
+
+        unsafe extern "C" {
+            fn mpfr_buildopt_tls_p() -> c_int;
+            fn mpfr_get_emin() -> c_long;
+            fn mpfr_get_emax() -> c_long;
+            fn mpfr_set_emin(exponent: c_long) -> c_int;
+            fn mpfr_set_emax(exponent: c_long) -> c_int;
+        }
+
+        struct RestoreRange(c_long, c_long);
+
+        impl Drop for RestoreRange {
+            fn drop(&mut self) {
+                // SAFETY: These were the valid limits at entry on this thread.
+                unsafe {
+                    assert_eq!(mpfr_set_emin(self.0), 0);
+                    assert_eq!(mpfr_set_emax(self.1), 0);
+                }
+            }
+        }
+
+        // SAFETY: These queries take no pointers. Adjust the range only when
+        // MPFR built it as thread-local state.
+        let limits = unsafe {
+            if mpfr_buildopt_tls_p() == 0 {
+                return;
+            }
+            (mpfr_get_emin(), mpfr_get_emax())
+        };
+        let p = Precision { bits: 80 };
+        for (minimum, maximum) in [(4, limits.1), (limits.0, 1)] {
+            let _restore = RestoreRange(limits.0, limits.1);
+            // SAFETY: Each pair is ordered and narrows one MPFR limit on
+            // this thread. The guard restores the previous range on exit.
+            unsafe {
+                assert_eq!(mpfr_set_emin(minimum), 0);
+                assert_eq!(mpfr_set_emax(maximum), 0);
+            }
+            let divisor = rug::Float::with_val(p.bits, 2);
+            if minimum == 4 {
+                assert!(divisor.is_zero());
+            } else {
+                assert!(divisor.is_infinite());
+            }
+
+            for input in [Float::with_val(103, -0.0), Float::with_val(103, 0.0)] {
+                let actual = perturbation_real(p, &input);
+                let expected = exact_perturbation(p, &input);
+                for (actual, expected) in [
+                    (&actual.center, &expected.center),
+                    (&actual.radius, &expected.radius),
+                ] {
+                    assert_eq!(actual.prec(), expected.prec());
+                    assert_eq!(actual.as_raw().is_nan(), expected.as_raw().is_nan());
+                    if !expected.as_raw().is_nan() {
+                        assert_eq!(actual.as_raw(), expected.as_raw());
+                        assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "native")]
