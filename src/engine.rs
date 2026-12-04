@@ -11,6 +11,8 @@ mod frobenius_cache;
 mod infinity_match;
 #[cfg(test)]
 mod sampled_infinity_tests;
+pub(crate) mod sampled_recovery;
+use sampled_recovery::{RecoveryGrid, SampleRetry};
 mod supplied;
 pub use supplied::SuppliedAuxiliarySystem;
 mod spectral;
@@ -721,18 +723,20 @@ pub fn solve_integrals(
         }
         let terminal = vacuum_terminal_plan(&specialized, targets, options)?;
         let boundary = crate::recursive::RecursiveBoundary::new(backend, options, context);
-        return fit_samples_refined(
+        let leading = -2 * (family.loops.len() as i32);
+        return fit_samples_with_attempt(
             targets.len(),
-            family.loops.len(),
+            leading,
             last,
             options,
-            |samples, refined| {
+            |samples, refined, attempt| {
+                let recovery = RecoveryGrid::new(options, leading, last, attempt);
                 let evaluate = |(index, epsilon): (usize, &Rational)| {
                     context.emit(Progress::Sample {
                         index,
                         total: samples.len(),
                     })?;
-                    evaluate_sampled_targets(
+                    Ok(evaluate_sampled_coordinate(
                         &specialized,
                         targets,
                         terminal.as_ref(),
@@ -741,17 +745,11 @@ pub fn solve_integrals(
                         backend,
                         &boundary,
                         context,
-                    )
+                        &mut recovery.sample(),
+                    )?
+                    .values)
                 };
-                if options.workers == 1 {
-                    samples.iter().enumerate().map(evaluate).collect()
-                } else {
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(options.workers)
-                        .build()
-                        .map_err(|e| Error::InvalidInput(e.to_string()))?
-                        .install(|| samples.par_iter().enumerate().map(evaluate).collect())
-                }
+                recovery.evaluate_samples(samples, refined.workers, context, evaluate)
             },
         );
     }
@@ -794,17 +792,13 @@ fn vacuum_terminal_plan(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_sampled_targets(
+fn evaluate_vacuum_terminal(
     family: &IntegralFamily,
-    targets: &[Integral],
     terminal: Option<&VacuumTerminal>,
     epsilon: &Rational,
     options: &FlowOptions,
-    backend: &dyn ReductionBackend,
-    boundary: &dyn BoundaryProvider,
     context: &RunContext,
-) -> Result<Vec<ComplexFloat>> {
+) -> Result<Option<Vec<ComplexFloat>>> {
     if let Some(plan) = terminal {
         let precision = Precision::decimal(options.digits + options.guard_digits)?;
         let (values, method) = match plan {
@@ -841,19 +835,68 @@ fn evaluate_sampled_targets(
             context.emit(Progress::Stage {
                 name: method.into(),
             })?;
-            return Ok(values);
+            return Ok(Some(values));
         }
     }
-    PreparedFlow::new_at_epsilon(
-        family,
-        targets,
-        &KinematicPoint::default(),
-        backend,
-        options,
-        context,
-        epsilon,
-    )?
-    .evaluate(epsilon, options, boundary, context)
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_sampled_coordinate(
+    family: &IntegralFamily,
+    targets: &[Integral],
+    terminal: Option<&VacuumTerminal>,
+    epsilon: &Rational,
+    nominal: &FlowOptions,
+    backend: &dyn ReductionBackend,
+    boundary: &crate::recursive::RecursiveBoundary<'_>,
+    context: &RunContext,
+    retry: &mut SampleRetry<'_>,
+) -> Result<crate::sample_checkpoint::SampleEvaluation> {
+    if let Some(values) = evaluate_vacuum_terminal(family, terminal, epsilon, nominal, context)? {
+        return Ok(values.into());
+    }
+    let compute = |options: &FlowOptions, boundary: &dyn BoundaryProvider| {
+        PreparedFlow::new_at_epsilon(
+            family,
+            targets,
+            &KinematicPoint::default(),
+            backend,
+            options,
+            context,
+            epsilon,
+        )?
+        .evaluate(epsilon, options, boundary, context)
+    };
+    match compute(nominal, boundary) {
+        Ok(values) => Ok(values.into()),
+        Err(error) => {
+            let (values, recovery) = retry.evaluate(
+                nominal,
+                epsilon,
+                targets.len(),
+                context,
+                |grid, root, boundary, working| {
+                    crate::sample_checkpoint::recovery_source_key(
+                        family, targets, epsilon, root, boundary, backend, working, grid,
+                    )
+                },
+                |higher| {
+                    let boundary = crate::recursive::RecursiveBoundary::new(
+                        backend,
+                        &higher.boundary,
+                        context,
+                    );
+                    compute(&higher.root, &boundary)
+                },
+                error,
+            )?;
+            Ok(crate::sample_checkpoint::SampleEvaluation {
+                values,
+                recovery: Some(recovery),
+            })
+        }
+    }
 }
 
 pub fn solve_prepared(
@@ -1069,77 +1112,106 @@ pub(crate) fn solve_integral_projections_with_preparer(
     }
     let boundary = crate::recursive::RecursiveBoundary::new(backend, options, context);
     let ft = crate::ft::FtEvaluator::new(backend, context);
-    fit_samples_refined_leading(outputs, leading, last, options, |samples, refined| {
-        let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-        let root_parameters = factors.parameters(p)?;
-        let evaluate = |(index, epsilon): (usize, &Rational)| {
-            context.emit(Progress::Sample {
-                index,
-                total: samples.len(),
-            })?;
-            let mut sums = vec![p.zero(); outputs];
-            for (family, integrals, coefficients, preparation) in &prepared {
-                let values = crate::sample_checkpoint::evaluate(
-                    family,
-                    integrals,
-                    epsilon,
-                    refined,
-                    backend,
-                    match preparation {
-                        Preparation::Amf(flow) => flow.source_identity(),
-                        _ => None,
-                    },
-                    || {
-                        Ok(match preparation {
-                            Preparation::Amf(flow) => {
-                                flow.evaluate(epsilon, refined, &boundary, context)?
-                            }
-                            Preparation::Linear(flow) => {
-                                flow.evaluate(epsilon, refined, backend, context)?.values
-                            }
-                            Preparation::Sampled(terminal) => evaluate_sampled_targets(
+    let sampled_fit = prepared
+        .iter()
+        .any(|(_, _, _, preparation)| matches!(preparation, Preparation::Sampled(_)));
+    fit_samples_with_attempt(
+        outputs,
+        leading,
+        last,
+        options,
+        |samples, refined, attempt| {
+            let recovery = RecoveryGrid::new(options, leading, last, attempt);
+            let p = Precision::decimal(refined.digits + refined.guard_digits)?;
+            let root_parameters = factors.parameters(p)?;
+            let evaluate = |(index, epsilon): (usize, &Rational)| {
+                context.emit(Progress::Sample {
+                    index,
+                    total: samples.len(),
+                })?;
+                let mut sums = vec![p.zero(); outputs];
+                let mut retry = recovery.sample();
+                for (family, integrals, coefficients, preparation) in &prepared {
+                    let values = match preparation {
+                        Preparation::Sampled(terminal) => {
+                            crate::sample_checkpoint::evaluate_sampled(
                                 family,
                                 integrals,
-                                terminal.as_ref(),
                                 epsilon,
                                 refined,
                                 backend,
-                                &boundary,
                                 context,
-                            )?,
-                            Preparation::Ft => integrals
-                                .iter()
-                                .map(|i| ft.evaluate(family, i, epsilon, refined))
-                                .collect::<Result<Vec<_>>>()?,
-                        })
-                    },
-                )?;
-                let mut parameters = root_parameters.clone();
-                parameters.insert(Atom::var(family.epsilon), p.rational(epsilon));
-                for (sum, row) in sums.iter_mut().zip(coefficients) {
-                    for (coefficient, value) in row.iter().zip(&values) {
-                        if !coefficient.is_zero() {
-                            *sum = p.add(sum, &p.mul(&p.eval(coefficient, &parameters)?, value));
+                                &recovery,
+                                || {
+                                    evaluate_sampled_coordinate(
+                                        family,
+                                        integrals,
+                                        terminal.as_ref(),
+                                        epsilon,
+                                        refined,
+                                        backend,
+                                        &boundary,
+                                        context,
+                                        &mut retry,
+                                    )
+                                },
+                            )?
+                        }
+                        _ => crate::sample_checkpoint::evaluate(
+                            family,
+                            integrals,
+                            epsilon,
+                            refined,
+                            backend,
+                            match preparation {
+                                Preparation::Amf(flow) => flow.source_identity(),
+                                _ => None,
+                            },
+                            || match preparation {
+                                Preparation::Amf(flow) => {
+                                    flow.evaluate(epsilon, refined, &boundary, context)
+                                }
+                                Preparation::Linear(flow) => {
+                                    Ok(flow.evaluate(epsilon, refined, backend, context)?.values)
+                                }
+                                Preparation::Ft => integrals
+                                    .iter()
+                                    .map(|i| ft.evaluate(family, i, epsilon, refined))
+                                    .collect::<Result<Vec<_>>>(),
+                                Preparation::Sampled(_) => unreachable!(),
+                            },
+                        )?,
+                    };
+                    let mut parameters = root_parameters.clone();
+                    parameters.insert(Atom::var(family.epsilon), p.rational(epsilon));
+                    for (sum, row) in sums.iter_mut().zip(coefficients) {
+                        for (coefficient, value) in row.iter().zip(&values) {
+                            if !coefficient.is_zero() {
+                                *sum =
+                                    p.add(sum, &p.mul(&p.eval(coefficient, &parameters)?, value));
+                            }
                         }
                     }
                 }
+                let normalization = factors.evaluate(epsilon, p)?;
+                Ok(sums
+                    .iter()
+                    .map(|value| p.mul(value, &normalization))
+                    .collect())
+            };
+            if sampled_fit {
+                recovery.evaluate_samples(samples, refined.workers, context, evaluate)
+            } else if refined.workers == 1 {
+                samples.iter().enumerate().map(evaluate).collect()
+            } else {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(refined.workers)
+                    .build()
+                    .map_err(|e| Error::InvalidInput(e.to_string()))?
+                    .install(|| samples.par_iter().enumerate().map(evaluate).collect())
             }
-            let normalization = factors.evaluate(epsilon, p)?;
-            Ok(sums
-                .iter()
-                .map(|value| p.mul(value, &normalization))
-                .collect())
-        };
-        if refined.workers == 1 {
-            samples.iter().enumerate().map(evaluate).collect()
-        } else {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(refined.workers)
-                .build()
-                .map_err(|e| Error::InvalidInput(e.to_string()))?
-                .install(|| samples.par_iter().enumerate().map(evaluate).collect())
-        }
-    })
+        },
+    )
 }
 
 /// Admit an exact specialized projection weight and retain its epsilon pole.
@@ -1200,6 +1272,26 @@ pub(crate) fn fit_samples_refined_leading(
     options: &FlowOptions,
     evaluate: impl Fn(&[Rational], &FlowOptions) -> Result<Vec<Vec<ComplexFloat>>>,
 ) -> Result<Vec<LaurentExpansion>> {
+    fit_samples_with_attempt(targets, leading, last, options, |samples, refined, _| {
+        evaluate(samples, refined)
+    })
+}
+
+const FIT_ORDER_INCREMENT: usize = 16;
+
+fn next_fit_digits(current: u32) -> Result<u32> {
+    current
+        .checked_add(32)
+        .ok_or_else(|| Error::Limit("epsilon fit precision overflow".into()))
+}
+
+fn fit_samples_with_attempt(
+    targets: usize,
+    leading: i32,
+    last: i32,
+    options: &FlowOptions,
+    evaluate: impl Fn(&[Rational], &FlowOptions, usize) -> Result<Vec<Vec<ComplexFloat>>>,
+) -> Result<Vec<LaurentExpansion>> {
     options.validate()?;
     if last < leading {
         return Err(Error::InvalidInput(
@@ -1220,7 +1312,7 @@ pub(crate) fn fit_samples_refined_leading(
         let current_digits = profile.working_digits.max(retry_digits);
         let mut refined = options.clone();
         refined.guard_digits = current_digits - options.digits;
-        refined.series_order += attempt * 16;
+        refined.series_order += attempt * FIT_ORDER_INCREMENT;
         refined.refine_rational_order(attempt);
         refined.validate()?;
         let samples = profile.samples;
@@ -1228,10 +1320,8 @@ pub(crate) fn fit_samples_refined_leading(
         // Numerical refinement is independent even after a precision hint has
         // overtaken the profile's baseline: increase the arithmetic precision,
         // shrink the exact radius and add nodes and transport terms.
-        retry_digits = current_digits
-            .checked_add(32)
-            .ok_or_else(|| Error::Limit("epsilon fit precision overflow".into()))?;
-        let values = match evaluate(&samples, &refined).and_then(|values| {
+        retry_digits = next_fit_digits(current_digits)?;
+        let values = match evaluate(&samples, &refined, attempt).and_then(|values| {
             if values.len() != samples.len() || values.iter().any(|row| row.len() != targets) {
                 return Err(Error::InvalidInput(
                     "epsilon evaluator returned inconsistent sample dimensions".into(),
