@@ -31,14 +31,14 @@ use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::prelude::*;
 
 const MAJORANT_BITS: u32 = 96;
-const MAX_BITS: u32 = 4096;
+pub(super) const MAX_BITS: u32 = 4096;
 const MAX_ORDER: usize = 256;
-const MAX_SOURCE_LEN: usize = 25;
+pub(super) const MAX_SOURCE_LEN: usize = 25;
 const MAX_OPERAND_EXP: i32 = 1_000_000;
 const MAX_COORDINATE_EXP: i32 = 32_768;
 const REQUIRED_EXP_RANGE: i32 = 32_000_000;
 const MAX_WORD_WORK: usize = 4_000_000;
-const MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
 
 fn constant(value: i64) -> Float {
     Float::with_val(MAJORANT_BITS, value)
@@ -257,10 +257,29 @@ struct Row {
     enclosure: DenominatorEnclosure,
     entries: Vec<(usize, Term)>,
     tail: Vec<Float>,
+    width_guard: Option<WidthGuard>,
+}
+
+struct WidthGuard {
+    gamma: Float,
+    tail_lower: Vec<Float>,
+    denominator_upper: Float,
+}
+
+pub(super) enum GuardDecision {
+    Reject {
+        bounds: Vec<Float>,
+        diagnostic_rows: Vec<usize>,
+        budgets: Vec<Float>,
+        witness: usize,
+    },
+    Accept(Vec<Float>),
+    Inconclusive,
 }
 
 pub(super) struct Certificate {
     order: usize,
+    guard_ranged: bool,
     division_roundoff: Float,
     rows: Vec<Row>,
     solution_norms: Vec<Vec<Float>>,
@@ -316,10 +335,15 @@ impl Certificate {
         let u = Float::from_raw(rug::Float::with_val(MAJORANT_BITS, 1) >> p.bits);
         let division_roundoff = mul(&constant(2), &u);
         let zero = dyadic_ball(p, &p.zero());
+        // A genuinely complex stored coefficient or center forces the same
+        // native shift even in a diagnostic chart with some source rows masked.
+        let complex_lane = !center.im.is_zero()
+            || generated.coefficients.iter().flatten().any(|a| !a.im.is_zero());
+        let mut guard_ranged = complex_lane;
         let center = dyadic_ball(p, center);
         let ring = FloatField::from_rep(zero.clone());
         let variable = Arc::new(PolyVariable::Temporary(0));
-        let shift = |a: &[Gaussian]| {
+        let mut shift = |a: &[Gaussian]| {
             let shifted = polynomials::shift_complex_source(
                 UnivariatePolynomial::from_coefficients(
                     &ring,
@@ -329,6 +353,16 @@ impl Certificate {
                 &center,
                 &variable,
             );
+            if guard_ranged {
+                guard_ranged = shifted.coefficients().iter().all(|z| {
+                    [&z.re, &z.im].into_iter().all(|part| {
+                        [&part.lower_bound(), &part.upper_bound()].into_iter().all(|x| {
+                            source::stored_exponent(x)
+                                .is_none_or(|e| e.unsigned_abs() <= MAX_OPERAND_EXP as u64)
+                        })
+                    })
+                });
+            }
             shifted
                 .coefficients()
                 .iter()
@@ -394,6 +428,7 @@ impl Certificate {
             let mut operations = normalized_denominator.len() - 1;
             let mut entries = Vec::with_capacity(exact.entries.len());
             let mut tail_len = expanded.coefficients().len();
+            let mut convolution_depth = 2 * tail_len + 4;
             for ((j, polynomial), (_, numeric)) in exact.entries.iter().zip(&rounded_row.entries) {
                 cancellation.check()?;
                 let Some(polynomial) = shift(polynomial) else {
@@ -403,7 +438,9 @@ impl Certificate {
                     return Ok(None);
                 };
                 operations += numeric.len();
-                tail_len = tail_len.max(polynomial.coefficients().len());
+                let source_len = polynomial.coefficients().len();
+                tail_len = tail_len.max(source_len);
+                convolution_depth += 2 * source_len + 1;
                 accumulate_tail(&mut tail, order, &polynomial, &suffixes[*j], y_start, true);
                 entries.push((*j, term));
             }
@@ -415,6 +452,20 @@ impl Certificate {
                 scale: norm(&rounded.divisor),
                 gamma,
                 denominator,
+                width_guard: complex_lane.then(|| WidthGuard {
+                    gamma: mul(&constant(2 * convolution_depth as i64), &division_roundoff),
+                    tail_lower: tail[..tail_len].iter().map(|part| {
+                        let abs_lower = |value: &symbolica::domains::float::RealBall| {
+                            let lower = value.lower_bound();
+                            let upper = value.upper_bound();
+                            if lower > constant(0) { lower }
+                            else if upper < constant(0) { -upper }
+                            else { constant(0) }
+                        };
+                        abs_lower(&part.re).add_round(&abs_lower(&part.im), MAJORANT_BITS, Down)
+                    }).collect(),
+                    denominator_upper: complex_upper(&expanded.get_constant(), p),
+                }),
                 enclosure: DenominatorEnclosure { expanded, factors },
                 entries,
                 tail: tail[..tail_len]
@@ -431,6 +482,7 @@ impl Certificate {
         };
         Ok(Some(Self {
             order,
+            guard_ranged,
             division_roundoff,
             rows,
             solution_norms: magnitudes(&generated.coefficients),
@@ -488,6 +540,160 @@ impl Certificate {
                 (bound.is_finite() && bound >= constant(0)).then_some(bound)
             })
             .collect()
+    }
+
+    pub(super) fn guard_legacy_arithmetic(
+        &self,
+        p: Precision,
+        step: &C,
+        values: &[C],
+        tolerance: &Float,
+        cancellation: &CancellationToken,
+    ) -> GuardDecision {
+        if !self.guard_ranged {
+            return GuardDecision::Inconclusive;
+        }
+        if !exponent_range_is_safe()
+            || !bounded(step, MAX_COORDINATE_EXP)
+            || values.len() != self.rows.len()
+            || values.iter().any(|a| !bounded(a, MAX_OPERAND_EXP))
+            || !tolerance.is_finite()
+            || *tolerance <= constant(0)
+            || source::stored_exponent(tolerance).is_some_and(|e| {
+                e.unsigned_abs() > MAX_OPERAND_EXP as u64
+            })
+        {
+            return GuardDecision::Inconclusive;
+        }
+        let radius = step.re.norm().add_round(&step.im.norm(), p.bits, Up);
+        let mut y = Vec::with_capacity(self.solution_norms.len());
+        let mut q = Vec::with_capacity(self.derivative_norms.len());
+        for (solution, derivative) in self.solution_norms.iter().zip(&self.derivative_norms) {
+            if cancellation.is_cancelled() {
+                return GuardDecision::Inconclusive;
+            }
+            y.push(polynomial_norm(solution, &radius));
+            q.push(polynomial_norm(derivative, &radius));
+        }
+        let tail_scale = (0..self.order).fold(constant(1), |a, _| mul(&a, &radius));
+        let tail_scale_down = (0..self.order).fold(constant(1), |a, _| {
+            a.mul_round(&radius, MAJORANT_BITS, Down)
+        });
+        let l = self.order + MAX_SOURCE_LEN;
+        // Two upward Horner operations per retained power, plus endpoint
+        // reconstruction, complex width summation and the final scaling.
+        let inflation = mul(&constant(2 * (2 * l + 8) as i64), &self.division_roundoff);
+        if inflation > constant(1) {
+            return GuardDecision::Inconclusive;
+        }
+        let k = add(&constant(1), &inflation);
+        let mut accepted = true;
+        let mut witness = None;
+        let mut recurrence_bounds = Vec::with_capacity(values.len());
+        let mut legacy_bounds = Vec::with_capacity(values.len());
+        let mut diagnostic_rows = Vec::new();
+        let mut budgets = Vec::with_capacity(values.len());
+        for (i, ((row, q), value)) in self.rows.iter().zip(q).zip(values).enumerate() {
+            if cancellation.is_cancelled() {
+                return GuardDecision::Inconclusive;
+            }
+            let guard = row.width_guard.as_ref().unwrap();
+            let lower = row.enclosure.lower(&radius, p);
+            if !lower.is_finite() || lower <= constant(0)
+                || source::stored_exponent(&lower).is_some_and(|e| {
+                    e.unsigned_abs() > MAX_OPERAND_EXP as u64
+                })
+            {
+                return GuardDecision::Inconclusive;
+            }
+            if guard.gamma > constant(1) {
+                return GuardDecision::Inconclusive;
+            }
+            let d = polynomial_norm(&row.denominator.normalized, &radius);
+            let d_diff = polynomial_norm(&row.denominator.discrepancy, &radius);
+            let division_error = mul(&self.division_roundoff, &q);
+            let mut normalized = mul(&d, &q);
+            let mut discrepancy = mul(&d_diff, &add(&q, &division_error));
+            for (j, a) in &row.entries {
+                normalized = add(
+                    &normalized,
+                    &mul(&polynomial_norm(&a.normalized, &radius), &y[*j]),
+                );
+                discrepancy = add(
+                    &discrepancy,
+                    &mul(&polynomial_norm(&a.discrepancy, &radius), &y[*j]),
+                );
+            }
+            let dq_error = mul(&d, &division_error);
+            let b = add(&mul(&row.scale, &add(&normalized, &dq_error)), &discrepancy);
+            // The source endpoint widths are at most twice the normalization
+            // discrepancy. Roundoff in the native convolution and packing
+            // adds an absolute allowance proportional to the endpoint mass.
+            let h = add(
+                &mul(&constant(4), &discrepancy),
+                &mul(&mul(&constant(8), &add(&guard.gamma, &self.division_roundoff)), &b),
+            );
+            let scale = |majorant: &Float| {
+                mul(&mul(&k, &radius), majorant).div_round(&lower, MAJORANT_BITS, Up)
+            };
+            let re = value.re.norm();
+            let im = value.im.norm();
+            let magnitude = if re >= im { re } else { im };
+            let allowed_scale = if magnitude > p.real(1) { magnitude } else { p.real(1) };
+            let threshold = tolerance.mul_round(&allowed_scale, p.bits, Down);
+            let width = scale(&h);
+            if !width.is_finite() || !threshold.is_finite() || threshold <= constant(0)
+                || width > threshold
+            {
+                return GuardDecision::Inconclusive;
+            }
+            let magnitude = p.norm(value);
+            let controller_scale = if magnitude > p.real(1) { magnitude } else { p.real(1) };
+            let budget = tolerance.clone() * controller_scale;
+            if !budget.is_finite() || budget <= constant(0) {
+                return GuardDecision::Inconclusive;
+            }
+            let roundoff = add(&mul(&row.gamma, &normalized), &dq_error);
+            let low = add(&discrepancy, &mul(&row.scale, &roundoff));
+            let high = mul(&tail_scale, &polynomial_norm(&row.tail, &radius));
+            let upper = add(&low, &high);
+            let recurrence = upper.div_round(&lower, p.bits, Up).mul_round(&radius, p.bits, Up);
+            let legacy = scale(&add(&upper, &h));
+            if !legacy.is_finite() || !recurrence.is_finite() {
+                return GuardDecision::Inconclusive;
+            }
+            // Integer arithmetic may return as soon as every local threshold is met.
+            // Its returned bound must also fit the controller budget on every row.
+            accepted &= threshold <= budget && recurrence <= threshold && legacy <= budget;
+            recurrence_bounds.push(recurrence);
+            if witness.is_none() && legacy > budget {
+                diagnostic_rows.push(i);
+            }
+            legacy_bounds.push(legacy);
+            if witness.is_none() && guard.denominator_upper.is_finite() && guard.denominator_upper > constant(0) {
+                let high = guard.tail_lower.iter().rev().fold(constant(0), |sum, a| {
+                    sum.mul_round(&radius, MAJORANT_BITS, Down).add_round(a, MAJORANT_BITS, Down)
+                });
+                let numerator = high.mul_round(&tail_scale_down, MAJORANT_BITS, Down)
+                    .mul_round(&radius, MAJORANT_BITS, Down);
+                let ball = numerator.div_round(&lower, MAJORANT_BITS, Down);
+                let integer = numerator.div_round(&guard.denominator_upper, MAJORANT_BITS, Down);
+                if ball.is_finite() && integer.is_finite() && ball > budget && integer > threshold {
+                    witness = Some(i);
+                }
+            }
+            budgets.push(budget);
+        }
+        if let Some(witness) = witness {
+            if diagnostic_rows.len() > 4 {
+                return GuardDecision::Inconclusive;
+            }
+            GuardDecision::Reject { bounds: legacy_bounds, diagnostic_rows, budgets, witness }
+        } else if accepted {
+            GuardDecision::Accept(recurrence_bounds)
+        } else {
+            GuardDecision::Inconclusive
+        }
     }
 
     pub(super) fn certify(
@@ -693,3 +899,4 @@ mod tests {
         Ok(())
     }
 }
+

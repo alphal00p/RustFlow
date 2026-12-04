@@ -26,7 +26,113 @@ pub(crate) struct RecurrenceResidual {
     center: C,
     coefficients: Arc<Vec<Vec<C>>>,
     cancellation: crate::CancellationToken,
+    guard_deferred: std::cell::Cell<bool>,
     complete: std::cell::OnceCell<super::integer_residual::AdaptiveResidual>,
+}
+
+#[cfg(feature = "native")]
+fn mask_workspace_bytes(
+    system: &super::CompiledSystem,
+    chart: &RecurrenceResidual,
+    wanted: &[usize],
+) -> u128 {
+    use super::recurrence::{MAX_BITS, MAX_ESTIMATED_BYTES, MAX_SOURCE_LEN};
+    let components = system.exact_source_rows.len() as u128;
+    let order = chart.coefficients.len() as u128;
+    let widest = crate::series_limits::complex_bytes(Precision { bits: MAX_BITS });
+    let working = crate::series_limits::complex_bytes(system.p);
+    // The full coefficients are externally retained, and the dummy rows
+    // still generate a derivative in every occupied column. Charge the full
+    // coefficient scan and chart arrays along with row and factor copies.
+    let coefficient_scan = order.saturating_mul(components).saturating_mul(widest);
+    let chart_slots = (order + MAX_SOURCE_LEN as u128 + 2).saturating_mul(components);
+    let chart_workspace = chart_slots.saturating_mul(12).saturating_mul(working);
+    let placeholder_rows = components.saturating_mul(4).saturating_mul(widest);
+    let copied_slots = wanted.iter().map(|&i| {
+        let row = &system.exact_source_rows[i];
+        row.denominator.len() as u128
+            + row.entries.iter().map(|(_, a)| a.len() as u128 + 1).sum::<u128>()
+            + row.denominator_factors.iter().map(|(a, _)| a.len() as u128 + 1).sum::<u128>()
+    }).sum::<u128>();
+    let copied_sources = copied_slots.saturating_mul(8).saturating_mul(widest);
+    // The recurrence admission already prices the original proof. Add the
+    // guard's retained lower-tail coefficients and scalar metadata explicitly.
+    let guard_values = components.saturating_mul(MAX_SOURCE_LEN as u128 + 4).saturating_mul(widest);
+    (MAX_ESTIMATED_BYTES as u128)
+        .saturating_add(guard_values)
+        .saturating_add(coefficient_scan)
+        .saturating_add(chart_workspace)
+        .saturating_add(placeholder_rows)
+        .saturating_add(copied_sources)
+}
+
+#[cfg(feature = "native")]
+fn certified_rejection(
+    system: &super::CompiledSystem,
+    chart: &RecurrenceResidual,
+    step: &C,
+    wanted: &[usize],
+    bounds: &mut [Float],
+    budgets: &[Float],
+    witness: usize,
+) -> Result<bool> {
+    let n = system.exact_source_rows.len();
+    let zero = system.p.real(0);
+    if bounds.len() != n
+        || budgets.len() != n
+        || !matches!(wanted.len(), 1..=4)
+        || wanted.iter().any(|&i| i >= n)
+        || wanted.windows(2).any(|w| w[0] >= w[1])
+        || wanted.last() != Some(&witness)
+        || bounds.iter().any(|bound| !bound.is_finite() || *bound < zero)
+        || budgets.iter().any(|budget| !budget.is_finite() || *budget <= zero)
+        || mask_workspace_bytes(system, chart, wanted) > crate::series_limits::MAX_ESTIMATED_BYTES
+    {
+        return Ok(false);
+    }
+    let result = diagnostic_bounds(system, chart, step, wanted, bounds);
+    chart.cancellation.check()?;
+    if result.is_err() || bounds[witness] <= budgets[witness] {
+        return Ok(false);
+    }
+    // Exact recomputation must identify the first genuine controller failure.
+    // A conservative upper from an unrequested row cannot supply its message.
+    Ok(bounds.iter().zip(budgets).position(|(a, budget)| a > budget)
+        .is_some_and(|i| wanted.binary_search(&i).is_ok()))
+}
+
+
+#[cfg(feature = "native")]
+fn diagnostic_bounds(
+    system: &super::CompiledSystem,
+    chart: &RecurrenceResidual,
+    step: &C,
+    wanted: &[usize],
+    bounds: &mut [Float],
+) -> Result<()> {
+    use super::source::{ExactPolynomialRow, ExactSourceResidual, Gaussian};
+    chart.cancellation.check()?;
+    let placeholder = ExactPolynomialRow {
+        denominator: vec![Gaussian::new(Rational::one(), Rational::zero())],
+        denominator_factors: Vec::new(),
+        entries: Vec::new(),
+    };
+    let mut rows = vec![placeholder; system.exact_source_rows.len()];
+    for &i in wanted {
+        rows[i] = system.exact_source_rows[i].clone();
+    }
+    let source = ExactSourceResidual::new(system.p, &rows, &chart.center, &chart.coefficients, 1)?;
+    let recomputed = source.defect_bounds(system.p, step, None)?;
+    chart.cancellation.check()?;
+    if recomputed.len() != bounds.len() || recomputed.iter().any(|bound| {
+        !bound.is_finite() || *bound < system.p.real(0)
+    }) {
+        return Err(Error::Numerical("invalid masked residual bounds".into()));
+    }
+    for &i in wanted {
+        bounds[i] = recomputed[i].clone();
+    }
+    Ok(())
 }
 
 impl OrdinaryResidualChart {
@@ -42,6 +148,7 @@ impl OrdinaryResidualChart {
             center: center.clone(),
             coefficients: Arc::clone(coefficients),
             cancellation: context.cancellation.clone(),
+            guard_deferred: std::cell::Cell::new(false),
             complete: std::cell::OnceCell::new(),
         }))
     }
@@ -63,35 +170,51 @@ impl OrdinaryResidualChart {
             #[cfg(feature = "native")]
             Self::Recurrence(chart) => {
                 chart.cancellation.check()?;
-                let complete = if let Some(complete) = chart.complete.get() {
-                    complete
-                } else {
-                    if let Some((values, tolerance)) = budget {
-                        if let Some(bounds) = chart
-                            .proof
-                            .borrow()
-                            .as_ref()
+                if let Some(complete) = chart.complete.get() {
+                    return complete.defect_bounds(p, step, budget);
+                }
+
+                if let Some((values, tolerance)) = budget {
+                    let pending = chart.guard_deferred.get();
+                    if !pending
+                        && let Some(bounds) = chart.proof.borrow().as_ref()
                             .and_then(|proof| proof.certify(p, step, values, tolerance))
-                        {
-                            chart.cancellation.check()?;
+                    {
+                        chart.cancellation.check()?;
+                        return Ok(bounds);
+                    }
+
+                    let decision = chart.proof.borrow().as_ref().map(|proof| {
+                        proof.guard_legacy_arithmetic(p, step, values, tolerance, &chart.cancellation)
+                    });
+                    chart.cancellation.check()?;
+                    match decision {
+                        Some(super::recurrence::GuardDecision::Accept(bounds)) if pending => {
                             return Ok(bounds);
                         }
+                        Some(super::recurrence::GuardDecision::Reject {
+                            mut bounds, diagnostic_rows, budgets, witness,
+                        }) => {
+                            if certified_rejection(
+                                system, chart, step, &diagnostic_rows, &mut bounds, &budgets, witness,
+                            )? {
+                                chart.guard_deferred.set(true);
+                                return Ok(bounds);
+                            }
+                        }
+                        _ => {}
                     }
-                    // The proof is intentionally one-sided. An overestimate,
-                    // invalid budget or inconclusive denominator goes through
-                    // the complete residual and its usual error/recertification path.
-                    drop(chart.proof.take());
-                    let complete = super::integer_residual::AdaptiveResidual::new(
-                        p,
-                        &system.exact_source_rows,
-                        &chart.center,
-                        &chart.coefficients,
-                        1,
-                        &chart.cancellation,
-                    )?;
-                    chart.complete.get_or_init(|| complete)
-                };
-                complete.defect_bounds(p, step, budget)
+                }
+
+                // This includes unbudgeted queries and any uncertain Ball
+                // error, Integer admission, controller comparison or mask.
+                drop(chart.proof.take());
+                chart.guard_deferred.set(false);
+                let complete = super::integer_residual::AdaptiveResidual::new(
+                    p, &system.exact_source_rows, &chart.center, &chart.coefficients,
+                    1, &chart.cancellation,
+                )?;
+                chart.complete.get_or_init(|| complete).defect_bounds(p, step, budget)
             }
         }
     }

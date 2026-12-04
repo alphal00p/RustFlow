@@ -2,6 +2,10 @@ use super::*;
 use crate::ode::{DifferentialSystem, compile_rows};
 use symbolica::domains::float::RealBall;
 
+#[cfg(feature = "native")]
+#[path = "residual_width_tests.rs"]
+mod width_guard;
+
 fn atom(a: &str) -> Atom {
     Atom::parse(a, "adaptive_integer_tests", Default::default()).unwrap()
 }
