@@ -389,9 +389,11 @@ mod tests {
         let one = p.i(1);
         let mut log = p.i(i64::from(genuine_log));
         if cancellation_amplitude {
-            let increment = p.powi(&p.i(2), -310);
+            // At one, this increment is lost at both nominal mantissa widths
+            // (296 and 320 bits) and survives the 402-bit retry.
+            let increment = p.powi(&p.i(2), -340);
             let roundoff = p.sub(&p.sub(&p.add(&one, &increment), &one), &increment);
-            log = p.add(&log, &p.mul(&p.powi(&p.i(2), 130), &roundoff));
+            log = p.add(&log, &p.mul(&p.powi(&p.i(2), 160), &roundoff));
         }
         let boundary = BoundaryData {
             point: p.i(2),

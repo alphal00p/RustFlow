@@ -610,7 +610,14 @@ mod tests {
         let low = Precision::decimal(84)?;
         let exact = Rational::from((1, 3));
         let rounded = vec![low.round(&high.rational(&exact))];
-        assert_eq!(rounded, vec![low.rational(&exact)]);
+        // Around 1/3, adjacent p-bit dyadics are spaced by 2^(-p-1).
+        let scale = Integer::from(2).pow(u64::from(low.bits) + 1);
+        let nearest = (exact * Rational::from(scale.clone())).round_to_nearest_integer();
+        assert_eq!(
+            rounded[0].re.to_rational(),
+            Rational::from((nearest, scale))
+        );
+        assert!(rounded[0].im.is_zero());
         let source_key = recovery_source_key(
             &family, &targets, &epsilon, &root, &boundary, &backend, high, &grid,
         )?;
