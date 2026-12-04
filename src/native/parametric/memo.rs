@@ -67,6 +67,14 @@ impl<const N: usize> Rules<N> {
     }
 }
 
+/// The pinned Symbolica exposes capture and enforcement but no public query
+/// for an empty capture. Recognize only its explicit empty representation.
+/// An unknown representation keeps the ordinary budget-checked RustRed search.
+fn no_cooperative_limits() -> bool {
+    let current = symbolica::utils::resources::ResourceBudget::capture_current();
+    format!("{current:?}") == "CapturedResourceBudgets([])"
+}
+
 impl Memo {
     pub(in crate::native) fn bind<'a, const N: usize>(
         &'a self,
@@ -76,6 +84,9 @@ impl Memo {
         zero: &Arc<[[bool; N]]>,
         depth: u32,
     ) -> Option<BoundSource<'a, N>> {
+        if !no_cooperative_limits() {
+            return None;
+        }
         if self.0.get().is_none() {
             if family.len() > MAX_SOURCE_BYTES {
                 return None;
@@ -139,6 +150,7 @@ impl<const N: usize> BoundSource<'_, N> {
             && self.cache.depth == depth
             && solver.source_visit_order().is_none()
             && solver.ordering().program().is_none()
+            && no_cooperative_limits()
     }
 
     pub(super) fn find(

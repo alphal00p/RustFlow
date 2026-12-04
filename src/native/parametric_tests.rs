@@ -322,6 +322,48 @@ fn generated_tadpole_ray_matches_exact_gamma_recurrence() {
         (applied.terms, applied.conditions)
     };
     assert_eq!(specialize(1), specialize(0));
+
+    // A completed positive ray in the session must not bypass a new caller's
+    // cooperative deadline or RSS scope. Use a fresh local bank for each call.
+    use std::time::Duration;
+    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    let check_scoped = |budget: &ResourceBudget, expect_rule| {
+        let sources = source();
+        let solver = SectorSolver::new(&sources, [true], SectorConfig::default()).unwrap();
+        let bound = memo.bind(
+            converted.family.fingerprint(),
+            Some(&epsilon),
+            &sources,
+            &zero,
+            3,
+        );
+        for table in [None, bound] {
+            let mut bank = Bank::new(&sources, &solver, table);
+            let found = budget
+                .run(|| bank.try_reduce([5], &sources, &solver, 3))
+                .unwrap();
+            assert_eq!(found.is_some(), expect_rule);
+            assert_eq!(bank.generated, 1);
+        }
+    };
+    check_scoped(
+        &ResourceBudget::new(ResourceLimits {
+            max_elapsed: Some(Duration::ZERO),
+            ..Default::default()
+        }),
+        false,
+    );
+    for (rss, expect_rule) in [(16, false), (1, true)] {
+        let budget = ResourceBudget::with_memory_monitor(
+            ResourceLimits {
+                max_process_rss_bytes: Some(8),
+                ..Default::default()
+            },
+            move || Ok(rss),
+        );
+        check_scoped(&budget, expect_rule);
+    }
+    specialize(0);
 }
 
 #[test]
