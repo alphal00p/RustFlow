@@ -54,7 +54,25 @@ impl<'a> RecoveryGrid<'a> {
                 .num_threads(workers)
                 .build()
                 .map_err(|e| Error::InvalidInput(e.to_string()))?
-                .install(|| samples.par_iter().enumerate().map(evaluate).collect())
+                .install(|| {
+                    if self.attempt == 0 && samples.len() > workers {
+                        // Feed the initial grid in canonical order as workers free up.
+                        // Retain an indexed slot for each sample and its observed error.
+                        let mut outcomes = Vec::new();
+                        outcomes.resize_with(samples.len(), || None);
+                        outcomes
+                            .iter_mut()
+                            .zip(samples)
+                            .enumerate()
+                            .par_bridge()
+                            .for_each(|(index, (slot, sample))| {
+                                *slot = evaluate((index, sample));
+                            });
+                        outcomes
+                    } else {
+                        samples.par_iter().enumerate().map(evaluate).collect()
+                    }
+                })
         };
         context.cancellation.check()?;
         let mut values = Vec::with_capacity(samples.len());
@@ -469,50 +487,38 @@ mod tests {
 
     #[test]
     fn retries_multiple_coordinates_and_requires_a_complete_independent_fit() -> Result<()> {
-        use rayon::prelude::*;
         let base = base();
         let nominal = nominal(&base);
         let p = Precision::decimal(84)?;
         let calls = AtomicUsize::new(0);
         let context = RunContext::default();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
         let complete =
             super::super::fit_samples_with_attempt(1, -8, 0, &base, |nodes, refined, attempt| {
                 let recovery = RecoveryGrid::new(&base, -8, 0, attempt);
-                pool.install(|| {
-                    nodes
-                        .par_iter()
-                        .enumerate()
-                        .map(|(index, epsilon)| {
-                            let working =
-                                Precision::decimal(refined.digits + refined.guard_digits)?;
-                            let value = |p: Precision| {
-                                // epsilon^-1 + 3, with known zero higher poles.
-                                vec![p.add(&p.div(&p.i(1), &p.rational(epsilon)), &p.i(3))]
-                            };
-                            if index >= 6 || attempt != 0 {
-                                return Ok(value(working));
-                            }
-                            assert_eq!(working.bits, p.bits);
-                            assert_eq!(refined.series_order, nominal.series_order);
-                            let (values, _) = recovery.sample().evaluate(
-                                refined,
-                                epsilon,
-                                1,
-                                &context,
-                                |_, _, _, _| Ok("test-source".into()),
-                                |high| {
-                                    calls.fetch_add(1, Ordering::Relaxed);
-                                    Ok(value(high.working))
-                                },
-                                Error::Accuracy("synthetic lower-profile failure".into()),
-                            )?;
-                            Ok(values)
-                        })
-                        .collect()
+                recovery.evaluate_samples(nodes, 2, &context, |(index, epsilon)| {
+                    let working = Precision::decimal(refined.digits + refined.guard_digits)?;
+                    let value = |p: Precision| {
+                        // epsilon^-1 + 3, with known zero higher poles.
+                        vec![p.add(&p.div(&p.i(1), &p.rational(epsilon)), &p.i(3))]
+                    };
+                    if index >= 6 || attempt != 0 {
+                        return Ok(value(working));
+                    }
+                    assert_eq!(working.bits, p.bits);
+                    assert_eq!(refined.series_order, nominal.series_order);
+                    let (values, _) = recovery.sample().evaluate(
+                        refined,
+                        epsilon,
+                        1,
+                        &context,
+                        |_, _, _, _| Ok("test-source".into()),
+                        |high| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(value(high.working))
+                        },
+                        Error::Accuracy("synthetic lower-profile failure".into()),
+                    )?;
+                    Ok(values)
                 })
             })?;
         assert_eq!(calls.load(Ordering::Relaxed), 6);
@@ -615,6 +621,106 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn queued_initial_samples_keep_their_indices_without_waiting_for_a_wave() -> Result<()> {
+        let base = base();
+        let context = RunContext::default();
+        let grid = RecoveryGrid::new(&base, -8, 0, 0);
+        let nodes: Vec<_> = (1..=5).map(Rational::from).collect();
+        let (later_done, release_first) = std::sync::mpsc::channel();
+        let release_first = std::sync::Mutex::new(release_first);
+        let next = AtomicUsize::new(1);
+        let p = Precision::decimal(84)?;
+        let values = grid.evaluate_samples(&nodes, 2, &context, |(index, epsilon)| {
+            assert_eq!(rayon::current_num_threads(), 2);
+            if index == 0 {
+                release_first
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("later samples must finish while the first is in flight");
+            } else {
+                assert_eq!(next.fetch_add(1, Ordering::Relaxed), index);
+                if index == nodes.len() - 1 {
+                    later_done.send(()).unwrap();
+                }
+            }
+            Ok(vec![p.rational(epsilon)])
+        })?;
+        assert_eq!(
+            values,
+            nodes
+                .iter()
+                .map(|node| vec![p.rational(node)])
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_errors_keep_canonical_priority_and_stop_new_work() -> Result<()> {
+        let base = base();
+        let nominal = nominal(&base);
+        let context = RunContext::default();
+        let nodes: Vec<_> = (1..=4).map(Rational::from).collect();
+        for (earlier, later, expected_index) in [
+            (
+                Error::InvalidInput("earlier".into()),
+                Error::Cache("later".into()),
+                0,
+            ),
+            (
+                Error::Numerical("earlier".into()),
+                Error::Cache("later".into()),
+                1,
+            ),
+            (Error::Cache("earlier".into()), Error::Cancelled, 1),
+        ] {
+            let grid = RecoveryGrid::new(&base, -8, 0, 0);
+            let errors = [earlier, later];
+            let expected = errors[expected_index].to_string();
+            let errors = errors.map(|error| std::sync::Mutex::new(Some(error)));
+            let (earlier_admitted, wait_for_earlier) = std::sync::mpsc::channel();
+            let wait_for_earlier = std::sync::Mutex::new(wait_for_earlier);
+            let outcome = grid.evaluate_samples(&nodes, 2, &context, |(index, epsilon)| {
+                if index == 0 {
+                    earlier_admitted.send(()).unwrap();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !grid.failed.load(Ordering::Acquire) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "later sample did not fail"
+                        );
+                        std::thread::yield_now();
+                    }
+                    assert!(matches!(
+                        grid.sample().evaluate(
+                            &nominal,
+                            epsilon,
+                            1,
+                            &context,
+                            |_, _, _, _| unreachable!("retry admitted after a sample failed"),
+                            |_| unreachable!("retry started after a sample failed"),
+                            Error::Numerical("retry trigger".into()),
+                        ),
+                        Err(Error::Numerical(_))
+                    ));
+                } else {
+                    assert_eq!(index, 1, "queued sample admitted after a sample failed");
+                    wait_for_earlier
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                Err(errors[index].lock().unwrap().take().unwrap())
+            });
+            assert_eq!(outcome.unwrap_err().to_string(), expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn observed_parallel_errors_end_admission_and_have_deterministic_precedence() -> Result<()> {
         let base = base();
