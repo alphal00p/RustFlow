@@ -8,6 +8,10 @@ use symbolica::domains::float::{ComplexBall, FloatField, RealBall};
 use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::prelude::*;
 
+#[cfg(feature = "native")]
+#[path = "conditioning/native.rs"]
+mod native;
+
 type BallPolynomial = UnivariatePolynomial<FloatField<ComplexBall>>;
 type RealPolynomial = UnivariatePolynomial<FloatField<RealBall>>;
 #[derive(Clone, Debug)]
@@ -132,11 +136,15 @@ impl ConditioningChart {
         match &self.polynomials {
             ConditioningPolynomials::Real(polynomials) if step.im.is_zero() => {
                 let argument = perturbation_real(p, &step.re);
+                #[cfg(feature = "native")]
+                let evaluate = native::real_evaluator(&argument);
+                #[cfg(not(feature = "native"))]
+                let evaluate = |a: &RealPolynomial| a.evaluate(&argument);
                 check_balls(
                     p,
-                    polynomials.iter().map(|a| {
-                        ComplexBall::new(a.evaluate(&argument), RealBall::exact(p.real(0)))
-                    }),
+                    polynomials
+                        .iter()
+                        .map(|a| ComplexBall::new(evaluate(a), RealBall::exact(p.real(0)))),
                     values,
                     digits,
                 )
@@ -147,18 +155,21 @@ impl ConditioningChart {
                 let ring = FloatField::from_rep(perturbation_ball(p, &p.zero()));
                 let variable = Arc::new(PolyVariable::Temporary(0));
                 let argument = perturbation_ball(p, step);
+                #[cfg(feature = "native")]
+                let evaluate = native::complex_evaluator(&argument);
+                #[cfg(not(feature = "native"))]
+                let evaluate = |a: &BallPolynomial| a.evaluate(&argument);
                 check_balls(
                     p,
                     polynomials.iter().map(|a| {
-                        BallPolynomial::from_coefficients(
+                        evaluate(&BallPolynomial::from_coefficients(
                             &ring,
                             a.coefficients()
                                 .iter()
                                 .map(|r| ComplexBall::new(r.clone(), RealBall::exact(p.real(0))))
                                 .collect(),
                             variable.clone(),
-                        )
-                        .evaluate(&argument)
+                        ))
                     }),
                     values,
                     digits,
@@ -166,12 +177,11 @@ impl ConditioningChart {
             }
             ConditioningPolynomials::Complex(polynomials) => {
                 let argument = perturbation_ball(p, step);
-                check_balls(
-                    p,
-                    polynomials.iter().map(|a| a.evaluate(&argument)),
-                    values,
-                    digits,
-                )
+                #[cfg(feature = "native")]
+                let evaluate = native::complex_evaluator(&argument);
+                #[cfg(not(feature = "native"))]
+                let evaluate = |a: &BallPolynomial| a.evaluate(&argument);
+                check_balls(p, polynomials.iter().map(evaluate), values, digits)
             }
         }
     }

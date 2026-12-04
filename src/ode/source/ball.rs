@@ -47,7 +47,7 @@ fn from_outward_bounds(lower: Float, upper: Float, bits: u32) -> RealBall {
     RealBall { center, radius }
 }
 
-pub(super) fn from_bounds(lower: Float, upper: Float) -> RealBall {
+pub(in crate::ode) fn from_bounds(lower: Float, upper: Float) -> RealBall {
     #[cfg(feature = "native")]
     {
         assert!(lower <= upper, "lower interval bound exceeds upper bound");
@@ -58,7 +58,7 @@ pub(super) fn from_bounds(lower: Float, upper: Float) -> RealBall {
     RealBall::from_bounds(lower, upper)
 }
 
-pub(super) fn add(left: &RealBall, right: &RealBall) -> RealBall {
+pub(in crate::ode) fn add(left: &RealBall, right: &RealBall) -> RealBall {
     #[cfg(feature = "native")]
     {
         let bits = left.get_precision().min(right.get_precision());
