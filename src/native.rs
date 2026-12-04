@@ -331,6 +331,19 @@ fn convert_batch<const N: usize>(
     }
     Ok((result, completed))
 }
+const GUARD_BATCH: usize = 4096;
+
+fn compact_guards(guards: &mut Vec<Atom>, next_compaction: &mut usize) {
+    if guards.len() >= *next_compaction {
+        guards.sort_unstable();
+        guards.dedup();
+        // Allow a proportional batch when most guards are distinct so a large
+        // admissible result does not repeatedly sort an ever-growing prefix.
+        let unique = guards.len();
+        *next_compaction = unique.saturating_add(unique.max(GUARD_BATCH));
+    }
+}
+
 fn solve<const N: usize>(
     family: &ConvertedFamily,
     original: &IntegralFamily,
@@ -638,6 +651,7 @@ fn solve<const N: usize>(
     let mut provider_calls = 0usize;
     let mut provider_checked = BTreeSet::new();
     let mut saved_before_exact = BTreeSet::new();
+    let mut next_guard_compaction = result.nonzero_conditions.len().saturating_add(GUARD_BATCH);
     let search: Result<()> = (|| {
         while !pending.is_empty() {
             for target in pending.iter().copied().collect::<Vec<_>>() {
@@ -958,6 +972,9 @@ fn solve<const N: usize>(
                                 .iter()
                                 .map(|p| substitute(&p.to_expression(), &family.reverse)),
                         );
+                        // Guards are conjunctive, and the checkpoint and
+                        // published reduction already sort and deduplicate them.
+                        compact_guards(&mut result.nonzero_conditions, &mut next_guard_compaction);
                         pending.remove(&target);
                         visited.insert(target);
                         save_if_due(
@@ -3316,6 +3333,27 @@ mod tests {
             expander.expand_forward_row(&Terms::new(), &plan),
             Err(Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn guard_compaction_preserves_distinct_polynomials_across_batches() {
+        let x = Atom::var(symbol!("guard_compaction::x"));
+        let y = Atom::var(symbol!("guard_compaction::y"));
+        let mut guards = vec![x.clone(), &x + &y, x.clone(), y.clone()];
+        let mut expected = guards.clone();
+        let mut next = guards.len();
+        compact_guards(&mut guards, &mut next);
+        assert_eq!(guards.len(), 3);
+        assert_eq!(next, GUARD_BATCH + 3);
+
+        let additional = [&x - &y, y, &x + 1];
+        guards.extend(additional.iter().cloned().cycle().take(GUARD_BATCH));
+        expected.extend(additional);
+        compact_guards(&mut guards, &mut next);
+        expected.sort();
+        expected.dedup();
+        assert_eq!(guards, expected);
+        assert_eq!(next, GUARD_BATCH + expected.len());
     }
 
     #[test]
