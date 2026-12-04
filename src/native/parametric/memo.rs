@@ -192,14 +192,10 @@ impl<const N: usize> BoundSource<'_, N> {
         {
             return Rules::Local(rules);
         }
-        while entries.bytes + bytes > entries.limit || entries.items.len() == MAX_ENTRIES {
-            // Prefer more observed generation work per retained byte. Time
-            // controls retention alone; it never participates in admission
-            // of the algebraic rule or in guarded application.
-            // Keep borrowers charged until they release their Arcs. The
-            // generating bank would hold its original rules anyway, so it
-            // can keep using an evicted bundle without spending the memo budget.
-            let Some((victim, _)) = entries
+        if entries.bytes + bytes > entries.limit || entries.items.len() == MAX_ENTRIES {
+            // A borrow keeps the payload charged until its last external Arc
+            // is released. The generating bank would already own its payload.
+            let mut victims: Vec<_> = entries
                 .items
                 .iter()
                 .enumerate()
@@ -207,12 +203,24 @@ impl<const N: usize> BoundSource<'_, N> {
                     entry.effort_per_kib < effort_per_kib
                         && (!entry.borrowed || Arc::strong_count(&entry.rules) == 1)
                 })
-                .min_by_key(|(_, entry)| entry.effort_per_kib)
-            else {
+                .map(|(index, entry)| (entry.effort_per_kib, index))
+                .collect();
+            victims.sort_unstable();
+            let mut remaining = entries.bytes;
+            let Some(last) = victims.iter().position(|&(_, index)| {
+                remaining -= entries.items[index].bytes;
+                remaining + bytes <= entries.limit
+            }) else {
                 return Rules::Local(rules);
             };
-            let removed = entries.items.swap_remove(victim);
-            entries.bytes -= removed.bytes;
+            // Commit only a complete eviction plan. Descending indices keep
+            // every pending victim's index valid across swap_remove.
+            let selected = &mut victims[..=last];
+            selected.sort_unstable_by_key(|&(_, index)| std::cmp::Reverse(index));
+            for &mut (_, index) in selected {
+                entries.items.swap_remove(index);
+            }
+            entries.bytes = remaining;
         }
         let rules = Arc::new(rules);
         entries.bytes += bytes;
@@ -392,6 +400,41 @@ mod tests {
         ));
         assert!(bound.find(&order, &first_ray).is_none());
         assert!(bound.find(&order, &second_ray).is_some());
+        assert_eq!(bound.cache.entries.lock().unwrap().bytes, limit);
+    }
+
+    #[test]
+    fn failed_admission_preserves_lower_ranked_entries() {
+        let sources = Arc::new(setup());
+        let memo = Memo::default();
+        let zero = Arc::from([]);
+        let bound = memo.bind("fixture", None, &sources, &zero, 3).unwrap();
+        let order = IntegralOrder::new(sector(), [false; 9]);
+        let ray = |a| {
+            let mut ray = *rule(&sources, -1).candidate.case.fixed();
+            ray[0] = Some(a);
+            ray
+        };
+        let single = || vec![rule(&sources, -1)];
+        let limit = 2 * rule_bytes(&single());
+        bound.cache.entries.lock().unwrap().limit = limit;
+        for (axis, cost) in [(0, 1), (-1, 100)] {
+            assert!(matches!(
+                bound.admit(&order, ray(axis), single(), Duration::from_millis(cost)),
+                Rules::Shared(_)
+            ));
+        }
+        // The lower-ranked bundle is evictable, but removing it would not
+        // make enough room, and the other bundle outranks the new candidate.
+        let larger = vec![rule(&sources, -1), rule(&sources, -2)];
+        assert!(rule_bytes(&larger) > limit / 2 && rule_bytes(&larger) <= limit);
+        assert!(matches!(
+            bound.admit(&order, ray(-2), larger, Duration::from_millis(10)),
+            Rules::Local(_)
+        ));
+        assert!(bound.find(&order, &ray(0)).is_some());
+        assert!(bound.find(&order, &ray(-1)).is_some());
+        assert!(bound.find(&order, &ray(-2)).is_none());
         assert_eq!(bound.cache.entries.lock().unwrap().bytes, limit);
     }
 
