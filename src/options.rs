@@ -337,12 +337,24 @@ impl FlowOptions {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+#[derive(Clone, Default)]
+pub struct CancellationToken(
+    Arc<AtomicBool>,
+    #[cfg(feature = "automatic")] Option<std::sync::Weak<crate::native::RayMemo>>,
+);
+impl std::fmt::Debug for CancellationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CancellationToken").field(&self.0).finish()
+    }
+}
 impl CancellationToken {
     /// A token sharing `flag` (e.g. one set by a SIGTERM handler).
     pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
-        Self(flag)
+        Self(
+            flag,
+            #[cfg(feature = "automatic")]
+            None,
+        )
     }
     /// The shared flag of this token.
     pub fn flag(&self) -> Arc<AtomicBool> {
@@ -450,6 +462,21 @@ pub struct RunContext {
     pub progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
 }
 impl RunContext {
+    #[cfg(feature = "automatic")]
+    pub(crate) fn with_native_ray_memo(&self, memo: &Arc<crate::native::RayMemo>) -> Self {
+        Self {
+            // Carry session state through the existing context forwarding, independently
+            // of the shared cancellation flag. Context clones cannot extend its lifetime.
+            cancellation: CancellationToken(self.cancellation.flag(), Some(Arc::downgrade(memo))),
+            progress: self.progress.clone(),
+        }
+    }
+
+    #[cfg(feature = "automatic")]
+    pub(crate) fn native_ray_memo(&self) -> Option<Arc<crate::native::RayMemo>> {
+        self.cancellation.1.as_ref()?.upgrade()
+    }
+
     pub fn emit(&self, event: Progress) -> Result<()> {
         self.cancellation.check()?;
         if let Some(f) = &self.progress {

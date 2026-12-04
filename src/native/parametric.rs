@@ -1,4 +1,6 @@
 //! Exact specialization of bounded index-domain and denominator-ray searches.
+pub(super) mod memo;
+
 use rustred::algebra::CoefficientPolynomial;
 use rustred::solver::{
     CoordinateCase, Integral, IntegralOrder, RuleCandidate, RuleDispatchPolicy, SearchOptions,
@@ -19,7 +21,8 @@ pub(super) struct Bank<'a, const N: usize> {
     order: IntegralOrder<N>,
     visit_order: Option<SourceVisitOrder>,
     generic: Option<Vec<SectorRule<N>>>,
-    rays: BTreeMap<[Option<i16>; N], Vec<SectorRule<N>>>,
+    rays: BTreeMap<[Option<i16>; N], memo::Rules<N>>,
+    memo: Option<memo::BoundSource<'a, N>>,
     pub domains: usize,
     pub domain_hits: usize,
     pub generated: usize,
@@ -226,13 +229,18 @@ fn apply<const N: usize>(
 }
 
 impl<'a, const N: usize> Bank<'a, N> {
-    pub fn new(sources: &'a SourceSystem<N>, solver: &SectorSolver<'_, N>) -> Self {
+    pub fn new(
+        sources: &'a SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        memo: Option<memo::BoundSource<'a, N>>,
+    ) -> Self {
         Self {
             sources,
             order: solver.ordering().clone(),
             visit_order: solver.source_visit_order().cloned(),
             generic: None,
             rays: BTreeMap::new(),
+            memo,
             domains: 0,
             domain_hits: 0,
             generated: 0,
@@ -274,24 +282,38 @@ impl<'a, const N: usize> Bank<'a, N> {
         }
         let ray = std::array::from_fn(|i| (!solver.ordering().sector()[i]).then_some(target[i]));
         if let std::collections::btree_map::Entry::Vacant(entry) = self.rays.entry(ray) {
-            let result = solver.solve_domains(
-                vec![CoordinateCase::new(ray)?.into()],
-                SectorSolveOptions {
-                    symbolic: SearchOptions {
-                        max_depth: Some(depth),
+            let memo = self
+                .memo
+                .as_ref()
+                .filter(|memo| memo.accepts(sources, solver, depth));
+            if let Some(rules) = memo.and_then(|memo| memo.find(&self.order, &ray)) {
+                entry.insert(memo::Rules::Shared(rules));
+            } else {
+                let result = solver.solve_domains(
+                    vec![CoordinateCase::new(ray)?.into()],
+                    SectorSolveOptions {
+                        symbolic: SearchOptions {
+                            max_depth: Some(depth),
+                            ..Default::default()
+                        },
+                        numerical_depth: depth,
+                        max_symbolic_cases: Some(32),
                         ..Default::default()
                     },
-                    numerical_depth: depth,
-                    max_symbolic_cases: Some(32),
-                    ..Default::default()
-                },
-            );
-            self.generated += 1;
-            // No finite search residual is installed as a master or rule.
-            // A failed ray leaves the original concrete solver responsible.
-            entry.insert(result.map_or_else(|_| Vec::new(), |r| r.rules));
+                );
+                self.generated += 1;
+                // Failed and empty searches stay local to the original solve.
+                // Finite search residuals never enter either rule table.
+                let (rules, effort) = result
+                    .map(|result| (result.rules, result.stats.elapsed))
+                    .unwrap_or_default();
+                entry.insert(match memo {
+                    Some(memo) => memo.admit(&self.order, ray, rules, effort),
+                    None => memo::Rules::Local(rules),
+                });
+            }
         }
-        for rule in &self.rays[&ray] {
+        for rule in self.rays[&ray].as_slice() {
             if let Some(result) = apply(rule, target, sources, solver)? {
                 self.hits += 1;
                 return Ok(Some(result));

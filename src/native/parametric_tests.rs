@@ -1,5 +1,6 @@
 use super::*;
 use rustred::solver::{Case, ExceptionalConditions, Power, RuleCandidate, SectorConfig};
+use std::sync::Arc;
 fn native_family() -> rustred::family::IntegralFamily {
     let (family, _) = crate::benchmarks::paper_two_loop().unwrap();
     let (family, _) = family
@@ -13,10 +14,10 @@ fn native_family() -> rustred::family::IntegralFamily {
         .unwrap()
         .family
 }
-fn setup() -> SourceSystem<9> {
+pub(super) fn setup() -> SourceSystem<9> {
     SourceSystem::from_family_with_lorentz(&native_family(), false).unwrap()
 }
-fn sector() -> [bool; 9] {
+pub(super) fn sector() -> [bool; 9] {
     [false, true, false, false, true, false, true, false, false]
 }
 fn polynomial(
@@ -36,7 +37,7 @@ fn polynomial(
     }
     p
 }
-fn rule(sources: &SourceSystem<9>, delta: i16) -> SectorRule<9> {
+pub(super) fn rule(sources: &SourceSystem<9>, delta: i16) -> SectorRule<9> {
     let case: Case<9> = CoordinateCase::new(std::array::from_fn(|i| (!sector()[i]).then_some(0)))
         .unwrap()
         .into();
@@ -159,7 +160,7 @@ fn bank_is_bound_to_source_and_order() {
     let sources = setup();
     let other = setup();
     let solver = SectorSolver::new(&sources, sector(), SectorConfig::default()).unwrap();
-    let mut bank = Bank::new(&sources, &solver);
+    let mut bank = Bank::new(&sources, &solver, None);
     assert!(
         bank.try_reduce([0, 3, 0, 0, 3, 0, 2, 0, 0], &other, &solver, 3)
             .is_err()
@@ -173,6 +174,55 @@ fn bank_is_bound_to_source_and_order() {
     assert!(
         bank.try_reduce([1, 3, 0, 0, 3, 0, 2, 0, 0], &sources, &solver, 3)
             .is_err()
+    );
+}
+
+#[test]
+fn memo_requires_the_same_specialized_source_and_search_domain() {
+    let family = native_family();
+    let epsilon = Rational::from((1, 2700));
+    let other_epsilon = Rational::from((1, 2701));
+    let sources = Arc::new(setup());
+    let regenerated = Arc::new(setup());
+    let zero = Arc::from([[false; 9]]);
+    let memo = memo::Memo::default();
+    let bind = |source, epsilon, zero, depth| {
+        memo.bind(family.fingerprint(), Some(epsilon), source, zero, depth)
+    };
+    let first = bind(&sources, &epsilon, &zero, 3).unwrap();
+    assert!(bind(&regenerated, &epsilon, &zero, 3).is_some());
+    assert!(bind(&sources, &other_epsilon, &zero, 3).is_none());
+    assert!(bind(&sources, &epsilon, &zero, 4).is_none());
+    let other_zero = Arc::from([[true; 9]]);
+    assert!(bind(&sources, &epsilon, &other_zero, 3).is_none());
+    let mut rows = sources.rows().to_vec();
+    rows.reverse();
+    let reordered = Arc::new(SourceSystem::new(rows, *sources.index_variables()).unwrap());
+    assert!(bind(&reordered, &epsilon, &zero, 3).is_none());
+
+    let order = IntegralOrder::new(sector(), [false; 9]);
+    let ray = *rule(&sources, -1).candidate.case.fixed();
+    assert!(matches!(
+        first.admit(
+            &order,
+            ray,
+            vec![rule(&sources, -1)],
+            std::time::Duration::from_millis(1),
+        ),
+        memo::Rules::Shared(_)
+    ));
+    let other_order = IntegralOrder::new([true; 9], [false; 9]);
+    let permuted = order
+        .clone()
+        .with_permutation([8, 7, 6, 5, 4, 3, 2, 1, 0])
+        .unwrap();
+    assert!(first.find(&other_order, &ray).is_none());
+    assert!(first.find(&permuted, &ray).is_none());
+    assert!(
+        bind(&regenerated, &epsilon, &zero, 3)
+            .unwrap()
+            .find(&order, &ray)
+            .is_some()
     );
 }
 
@@ -196,7 +246,7 @@ fn generated_tadpole_ray_matches_exact_gamma_recurrence() {
     let converted = family.convert_at_epsilon(Some(&epsilon)).unwrap();
     let sources = SourceSystem::<1>::from_family_with_lorentz(&converted.family, false).unwrap();
     let solver = SectorSolver::new(&sources, [true], SectorConfig::default()).unwrap();
-    let mut bank = Bank::new(&sources, &solver);
+    let mut bank = Bank::new(&sources, &solver, None);
     // An exhausted scalar corner remains uncovered by the formula bank.
     assert!(
         bank.try_reduce([1], &sources, &solver, 3)
@@ -220,6 +270,58 @@ fn generated_tadpole_ray_matches_exact_gamma_recurrence() {
     }
     assert_eq!(bank.generated, 1);
     assert_eq!(bank.hits, 11);
+
+    // Regenerating the source in a new solve may share the original search,
+    // but a request still traverses the same guards and numeric specialization.
+    let memo = memo::Memo::default();
+    let zero = Arc::from([]);
+    let source =
+        || Arc::new(SourceSystem::<1>::from_family_with_lorentz(&converted.family, false).unwrap());
+    {
+        use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+        let sources = source();
+        let solver = SectorSolver::new(&sources, [true], SectorConfig::default()).unwrap();
+        let bound = memo.bind(
+            converted.family.fingerprint(),
+            Some(&epsilon),
+            &sources,
+            &zero,
+            3,
+        );
+        let mut bank = Bank::new(&sources, &solver, bound);
+        let expired = ResourceBudget::new(ResourceLimits {
+            max_elapsed: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        });
+        assert!(
+            expired
+                .run(|| bank.try_reduce([5], &sources, &solver, 3))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(bank.generated, 1);
+    }
+    let specialize = |expected_searches| {
+        let sources = source();
+        let solver = SectorSolver::new(&sources, [true], SectorConfig::default()).unwrap();
+        let bound = memo.bind(
+            converted.family.fingerprint(),
+            Some(&epsilon),
+            &sources,
+            &zero,
+            3,
+        );
+        let mut bank = Bank::new(&sources, &solver, bound);
+        assert!(
+            bank.try_reduce([1], &sources, &solver, 3)
+                .unwrap()
+                .is_none()
+        );
+        let applied = bank.try_reduce([5], &sources, &solver, 3).unwrap().unwrap();
+        assert_eq!(bank.generated, expected_searches);
+        (applied.terms, applied.conditions)
+    };
+    assert_eq!(specialize(1), specialize(0));
 }
 
 #[test]
@@ -271,7 +373,7 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
     // Find one covered target and one genuinely reducible excluded target.
     let mut covered = None;
     let mut excluded = None;
-    let mut fixed = Bank::new(&sources, &solver);
+    let mut fixed = Bank::new(&sources, &solver, None);
     for a in 1..=4 {
         for b in 1..=4 {
             let target = [a, b];
@@ -291,7 +393,7 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
     }
     let covered = covered.expect("the admitted rule did not cover a test target");
     let excluded = excluded.expect("the test did not exercise exceptional-face fallback");
-    let mut bank = Bank::new(&sources, &solver);
+    let mut bank = Bank::new(&sources, &solver, None);
     // Inject the deliberately partial two-line domain to exercise exactly the
     // same dispatch/fallback path as production's four-line generic tier.
     bank.generic = Some(partial);
@@ -353,7 +455,7 @@ fn four_line_domains_are_reused_while_three_line_sectors_keep_rays() {
     let sources = setup();
     let four = [true, true, false, false, true, false, true, false, false];
     let solver = SectorSolver::new(&sources, four, SectorConfig::default()).unwrap();
-    let mut bank = Bank::new(&sources, &solver);
+    let mut bank = Bank::new(&sources, &solver, None);
     for rank in [3, 4] {
         assert!(
             bank.try_reduce([2, 2, -rank, 0, 2, 0, 2, 0, 0], &sources, &solver, 3)
@@ -364,7 +466,7 @@ fn four_line_domains_are_reused_while_three_line_sectors_keep_rays() {
     assert_eq!((bank.domains, bank.domain_hits, bank.generated), (1, 2, 0));
 
     let solver = SectorSolver::new(&sources, sector(), SectorConfig::default()).unwrap();
-    let mut bank = Bank::new(&sources, &solver);
+    let mut bank = Bank::new(&sources, &solver, None);
     assert!(
         bank.try_reduce([-3, 2, 0, 0, 2, 0, 2, 0, 0], &sources, &solver, 3)
             .unwrap()

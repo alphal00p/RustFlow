@@ -123,6 +123,8 @@ pub struct RustRedBackend {
     /// Reuse bounded exact index formulas, with generic numerator domains for
     /// four-line sectors and fixed-numerator rays elsewhere. Every specialization
     /// checks guards and descent; missing formulas fall back to concrete search.
+    /// A reduction session can share successful fixed rays across native solves
+    /// with identical sources and search domains, subject to a memory budget.
     /// Opt-in while benchmarked.
     pub parametric_rules: bool,
     /// Discover bounded routing symmetries and verify their exact numerator
@@ -444,6 +446,7 @@ impl RustRedBackend {
                 resolved_seed.as_ref(),
                 provider,
                 substitution,
+                epsilon,
             );
         }
         let cut_constraint = if let Some(cuts) = cuts {
@@ -897,12 +900,14 @@ impl ReductionBackend for SampledBackend<'_> {
 pub struct ReductionSession<'a> {
     backend: &'a dyn ReductionBackend,
     families: std::sync::Mutex<BTreeMap<String, Reduction>>,
+    native_ray_memo: std::sync::Arc<crate::native::RayMemo>,
 }
 impl<'a> ReductionSession<'a> {
     pub fn new(backend: &'a dyn ReductionBackend) -> Self {
         Self {
             backend,
             families: Default::default(),
+            native_ray_memo: Default::default(),
         }
     }
 }
@@ -934,8 +939,9 @@ impl ReductionBackend for ReductionSession<'_> {
         epsilon: &Rational,
         context: &RunContext,
     ) -> Result<Reduction> {
+        let context = context.with_native_ray_memo(&self.native_ray_memo);
         self.backend
-            .reduce_at_epsilon(family, targets, epsilon, context)
+            .reduce_at_epsilon(family, targets, epsilon, &context)
     }
     fn identity(&self) -> String {
         self.backend.identity()
@@ -961,7 +967,8 @@ impl ReductionBackend for ReductionSession<'_> {
             .cloned()
             .collect::<Vec<_>>();
         if !missing.is_empty() {
-            let new = self.backend.reduce(family, &missing, context)?;
+            let context = context.with_native_ray_memo(&self.native_ray_memo);
+            let new = self.backend.reduce(family, &missing, &context)?;
             cached.rules.extend(new.rules);
             cached.residuals.extend(new.residuals);
             cached.nonzero_conditions.extend(new.nonzero_conditions);

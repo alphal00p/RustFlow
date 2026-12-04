@@ -19,6 +19,7 @@ use rustred::solver::{
     CoordinateCase, NumericalExactBackend, SearchOptions, SectorConfig, SectorSolver, SourceSystem,
 };
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use parametric::memo::Memo as RayMemo;
 pub(crate) use substitution::ExactSubstitution;
 use substitution::{AdaptivePlan, Direction, ForwardReason};
 use support_probe::{ProbeBudget, ProofBudget, Witness};
@@ -35,6 +36,7 @@ pub(crate) fn reduce(
     seed: Option<&crate::reduction::ResolvedIdentityBank>,
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
     substitution: ExactSubstitution,
+    epsilon: Option<&Rational>,
 ) -> Result<Reduction> {
     let cut_options;
     let options = if cuts.is_some() {
@@ -50,7 +52,7 @@ pub(crate) fn reduce(
     };
     rustred::dispatch_arity!(
         family.family.denominator_count(),
-        solve(family, original, dimension, targets, options, context, cuts, seed, provider, substitution),
+        solve(family, original, dimension, targets, options, context, cuts, seed, provider, substitution, epsilon),
         n => Err(Error::Unsupported(format!(
             "native runtime was compiled for {:?} scalar-product slots; received {n}",
             rustred::compiled_runtime_arities()
@@ -340,6 +342,7 @@ fn solve<const N: usize>(
     seed: Option<&crate::reduction::ResolvedIdentityBank>,
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
     substitution: ExactSubstitution,
+    epsilon: Option<&Rational>,
 ) -> Result<Reduction> {
     let mut pending = targets
         .iter()
@@ -350,9 +353,10 @@ fn solve<const N: usize>(
         })
         .collect::<Result<BTreeSet<[i16; N]>>>()?;
     let initial = pending.iter().map(|p| p.map(|n| n > 0)).collect::<Vec<_>>();
-    let sources =
+    let sources = Arc::new(
         SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz)
-            .map_err(native_error)?;
+            .map_err(native_error)?,
+    );
     let deltas: [bool; N] = std::array::from_fn(|slot| cuts.is_some_and(|c| c.cuts().is_cut(slot)));
     let cut_key = cuts.map(crate::cuts::CutFamily::fingerprint).transpose()?;
     let analyzer = if let Some(cuts) = cuts {
@@ -407,7 +411,7 @@ fn solve<const N: usize>(
             zero.push(sector);
         }
     }
-    let zero: std::sync::Arc<[[bool; N]]> = zero.into();
+    let zero: Arc<[[bool; N]]> = zero.into();
     let mut result = Reduction::default();
     result.nonzero_conditions.extend(
         sources
@@ -563,6 +567,24 @@ fn solve<const N: usize>(
             .append(&mut result.nonzero_conditions);
         result = restored;
     }
+    // The ordinary constructor below fixes every sector search policy except
+    // the integral order and the zero census authenticated here. Custom
+    // identities and cut measures keep their independent search behavior.
+    let memo = if options.parametric_rules && cuts.is_none() && seed.is_none() && provider.is_none()
+    {
+        context.native_ray_memo()
+    } else {
+        None
+    };
+    let memo = memo.as_ref().and_then(|memo| {
+        memo.bind(
+            family.family.fingerprint(),
+            epsilon,
+            &sources,
+            &zero,
+            options.max_depth,
+        )
+    });
     let mut solvers = BTreeMap::new();
     let mut parametric_banks = BTreeMap::new();
     let mut symmetry_bank = if options.symmetry_rules {
@@ -883,7 +905,7 @@ fn solve<const N: usize>(
                     let solver = &solvers[&sector];
                     let bank = parametric_banks
                         .entry(sector)
-                        .or_insert_with(|| parametric::Bank::new(&sources, solver));
+                        .or_insert_with(|| parametric::Bank::new(&sources, solver, memo));
                     let before = (
                         bank.generated,
                         bank.hits,
