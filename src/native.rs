@@ -1501,6 +1501,34 @@ fn add_checked(
     }
     Ok(field.add(a, b))
 }
+/// The same validated topology serves all output rows of a forward expansion.
+struct ForwardPlan<'a> {
+    order: Vec<(&'a Integral, Option<&'a LinearCombination>)>,
+    ranks: ahash::HashMap<&'a Integral, usize>,
+}
+
+impl<'a> ForwardPlan<'a> {
+    fn new(
+        rules: &'a BTreeMap<Integral, LinearCombination>,
+        order: &'a [Integral],
+        retained: &BTreeSet<Integral>,
+        context: &RunContext,
+    ) -> Result<Self> {
+        let mut plan = Self {
+            order: Vec::with_capacity(retained.len()),
+            ranks: ahash::HashMap::with_capacity_and_hasher(retained.len(), Default::default()),
+        };
+        for node in order {
+            context.cancellation.check()?;
+            if retained.contains(node) {
+                plan.ranks.insert(node, plan.order.len());
+                plan.order.push((node, rules.get(node)));
+            }
+        }
+        Ok(plan)
+    }
+}
+
 struct Expander<'a> {
     reduction: &'a Reduction,
     context: &'a RunContext,
@@ -1660,17 +1688,18 @@ impl<'a> Expander<'a> {
         if direction.is_backward() {
             return self.expand_backward(integrals, order, retained);
         }
+        let forward = (integrals.len() > 1)
+            .then(|| ForwardPlan::new(&self.reduction.rules, order, retained, self.context))
+            .transpose()?;
         integrals
             .iter()
             .map(|integral| {
-                Ok((
-                    integral.clone(),
-                    self.expand_forward(
-                        &BTreeMap::from([(integral.clone(), self.field.one())]),
-                        order,
-                        retained,
-                    )?,
-                ))
+                let seed = BTreeMap::from([(integral.clone(), self.field.one())]);
+                let terms = match &forward {
+                    Some(plan) => self.expand_forward_row(&seed, plan)?,
+                    None => self.expand_forward(&seed, order, retained)?,
+                };
+                Ok((integral.clone(), terms))
             })
             .collect()
     }
@@ -1890,13 +1919,17 @@ impl<'a> Expander<'a> {
             weighted: true,
         })?;
         if !backward {
+            let forward = (inputs.len() > 1)
+                .then(|| ForwardPlan::new(&self.reduction.rules, &order, &retained, self.context))
+                .transpose()?;
             return inputs
                 .iter()
                 .map(|(target, seeds)| {
-                    Ok((
-                        target.clone(),
-                        self.expand_forward(seeds, &order, &retained)?,
-                    ))
+                    let terms = match &forward {
+                        Some(plan) => self.expand_forward_row(seeds, plan)?,
+                        None => self.expand_forward(seeds, &order, &retained)?,
+                    };
+                    Ok((target.clone(), terms))
                 })
                 .collect();
         }
@@ -2010,6 +2043,62 @@ impl<'a> Expander<'a> {
             Err(ForwardError::Exact(error)) => Err(error),
             Err(ForwardError::Budget) => unreachable!("unbounded substitution"),
         }
+    }
+
+    fn expand_forward_row(&mut self, seeds: &Terms, plan: &ForwardPlan<'_>) -> Result<Terms> {
+        self.context.cancellation.check()?;
+        let mut pending = BTreeMap::<usize, CoefficientSum>::new();
+        for (integral, coefficient) in seeds {
+            if let Some(&rank) = plan.ranks.get(integral) {
+                pending
+                    .entry(rank)
+                    .or_default()
+                    .push(coefficient.clone(), &self.field);
+            }
+        }
+
+        let mut terminals = BTreeMap::<&Integral, CoefficientSum>::new();
+        // Visiting pending rows in reverse topological order preserves the
+        // contribution order from the full scan. Every parent is processed
+        // before its child, including when both are weighted seeds.
+        while let Some((rank, sum)) = pending.pop_last() {
+            self.context.cancellation.check()?;
+            let (node, terms) = plan.order[rank];
+            let Some(terms) = terms else {
+                terminals.insert(node, sum);
+                continue;
+            };
+            let value = sum.finish(&self.field);
+            if value.is_zero() {
+                continue;
+            }
+            for (index, (child, coefficient)) in terms.iter().enumerate() {
+                if index & 255 == 255 {
+                    self.context.cancellation.check()?;
+                }
+                let Some(&child_rank) = plan.ranks.get(child) else {
+                    continue;
+                };
+                let coefficient = self.coefficient(coefficient)?;
+                let product = self.field.mul(&value, &coefficient);
+                if !product.is_zero() {
+                    pending
+                        .entry(child_rank)
+                        .or_default()
+                        .push(product, &self.field);
+                }
+            }
+        }
+
+        let mut row = BTreeMap::new();
+        for (terminal, sum) in terminals {
+            self.context.cancellation.check()?;
+            let coefficient = sum.finish(&self.field);
+            if !coefficient.is_zero() {
+                row.insert(terminal.clone(), coefficient);
+            }
+        }
+        Ok(row)
     }
 
     fn expand_forward_checked(
@@ -3182,6 +3271,49 @@ mod tests {
         context.cancellation.cancel();
         assert!(matches!(
             expander.substitution_direction(&roots, &order, &retained, 257, Some(&few)),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn ranked_forward_rows_match_the_full_scan_with_nested_weighted_seeds() {
+        let i = |n| Integral(vec![n]);
+        let x = Atom::var(symbol!("ranked_forward_rows::x"));
+        let reduction = Reduction {
+            rules: BTreeMap::from([
+                (i(20), BTreeMap::from([(i(0), x.clone()), (i(1), x.clone())])),
+                (i(21), BTreeMap::from([(i(1), Atom::num(2))])),
+                (i(30), BTreeMap::from([(i(20), Atom::num(-1)), (i(21), x)])),
+                (i(31), BTreeMap::from([(i(2), Atom::num(3))])),
+            ]),
+            ..Default::default()
+        };
+        let context = RunContext::default();
+        let mut expander = Expander::new(&reduction, &context).unwrap();
+        let (order, retained) = expander.plan(&[i(30), i(31)], 1).unwrap();
+        let plan = ForwardPlan::new(&reduction.rules, &order, &retained, &context).unwrap();
+        let one = expander.field.one();
+        let rows = [
+            BTreeMap::from([(i(20), one.clone()), (i(30), one.clone())]),
+            BTreeMap::from([(i(0), one.clone()), (i(31), one)]),
+        ];
+
+        for seeds in &rows {
+            let expected = expander.expand_forward(seeds, &order, &retained).unwrap();
+            assert_eq!(expander.expand_forward_row(seeds, &plan).unwrap(), expected);
+        }
+        assert_eq!(
+            expander
+                .expand_forward_row(&rows[0], &plan)
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [i(1)]
+        );
+        context.cancellation.cancel();
+        assert!(matches!(
+            expander.expand_forward_row(&Terms::new(), &plan),
             Err(Error::Cancelled)
         ));
     }
