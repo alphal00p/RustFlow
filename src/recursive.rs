@@ -33,6 +33,7 @@ pub struct RecursiveBoundary<'a> {
     options: &'a FlowOptions,
     context: &'a RunContext,
     memo: Arc<Mutex<Memo>>,
+    unsampled_flows: Arc<Mutex<BTreeMap<String, Arc<PreparedFlow>>>>,
     ancestry: Vec<BTreeSet<String>>,
     terminal: Option<&'a dyn TerminalProvider>,
     vacuum_ft: Arc<crate::ft::FtEvaluator<'a>>,
@@ -48,6 +49,7 @@ impl<'a> RecursiveBoundary<'a> {
             options,
             context,
             memo: Arc::default(),
+            unsampled_flows: Arc::default(),
             ancestry: vec![],
             terminal: None,
             vacuum_ft: Arc::new(crate::ft::FtEvaluator::new(backend, context)),
@@ -57,9 +59,25 @@ impl<'a> RecursiveBoundary<'a> {
         // Values computed with a prior provider may satisfy the same family,
         // target and precision key while having a different boundary source.
         self.memo = Arc::default();
+        self.unsampled_flows = Arc::default();
         self.terminal = Some(terminal);
         self
     }
+    /// Start a coordinate with its own epsilon-specific AMF flows and values.
+    /// The exact unsampled flows and FT evaluator remain shared.
+    pub(crate) fn sampled_coordinate(&self) -> Self {
+        Self {
+            backend: self.backend,
+            options: self.options,
+            context: self.context,
+            memo: Arc::default(),
+            unsampled_flows: self.unsampled_flows.clone(),
+            ancestry: self.ancestry.clone(),
+            terminal: self.terminal,
+            vacuum_ft: self.vacuum_ft.clone(),
+        }
+    }
+
     fn numerical_options(&self, p: Precision) -> FlowOptions {
         child_numerical_options(self.options, p)
     }
@@ -71,6 +89,7 @@ impl<'a> RecursiveBoundary<'a> {
             options: self.options,
             context: self.context,
             memo: self.memo.clone(),
+            unsampled_flows: self.unsampled_flows.clone(),
             ancestry,
             terminal: self.terminal,
             vacuum_ft: self.vacuum_ft.clone(),
@@ -233,13 +252,20 @@ impl<'a> RecursiveBoundary<'a> {
                 if sampled {
                     key.push_str(&format!(":epsilon={epsilon}"));
                 }
-                let cached = self
-                    .memo
-                    .lock()
-                    .map_err(memo_error)?
-                    .flows
-                    .get(&key)
-                    .cloned();
+                let cached = if sampled {
+                    self.memo
+                        .lock()
+                        .map_err(memo_error)?
+                        .flows
+                        .get(&key)
+                        .cloned()
+                } else {
+                    self.unsampled_flows
+                        .lock()
+                        .map_err(memo_error)?
+                        .get(&key)
+                        .cloned()
+                };
                 let prepared = if let Some(v) = cached {
                     v
                 } else {
@@ -263,11 +289,18 @@ impl<'a> RecursiveBoundary<'a> {
                             self.context,
                         )?
                     });
-                    self.memo
-                        .lock()
-                        .map_err(memo_error)?
-                        .flows
-                        .insert(key, v.clone());
+                    if sampled {
+                        self.memo
+                            .lock()
+                            .map_err(memo_error)?
+                            .flows
+                            .insert(key, v.clone());
+                    } else {
+                        self.unsampled_flows
+                            .lock()
+                            .map_err(memo_error)?
+                            .insert(key, v.clone());
+                    }
                     v
                 };
                 // One ancestry frame per recursive solve, regardless of batch size.
@@ -725,6 +758,83 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     options.series_order += extra as usize * 4 / 5;
     options.refine_rational_order(extra.div_ceil(20) as usize);
     options
+}
+
+#[cfg(all(test, feature = "automatic"))]
+#[test]
+fn sampled_coordinate_releases_its_memo_and_shares_exact_flows() -> Result<()> {
+    let family = IntegralFamily {
+        name: "coordinate_tadpole_product".into(),
+        loops: vec!["k".into(), "l".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![
+            Propagator::quadratic(&[1, 0], &[], Atom::num(3), &[])?,
+            Propagator::quadratic(&[0, 1], &[], Atom::num(2), &[])?,
+            Propagator::quadratic(&[1, 1], &[], Atom::one(), &[])?,
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("coordinate_tadpole_product::eps"),
+        dimension: 4,
+    };
+    let target = Integral(vec![1, 1, 0]);
+    let options = FlowOptions {
+        sampled_reduction: true,
+        ..Default::default()
+    };
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let boundary = RecursiveBoundary::new(&backend, &options, &context);
+    let p = Precision::decimal(60)?;
+    let epsilon = Rational::from((1, 100));
+    let resonant = Rational::from((3, 4));
+
+    let first = boundary.sampled_coordinate();
+    let value = first.evaluate(&family, &target, &epsilon, p)?;
+    let child = first.child(BTreeSet::new());
+    assert_eq!(child.evaluate(&family, &target, &epsilon, p)?, value);
+    let high = Precision::decimal(80)?;
+    assert!(high.close(
+        &value,
+        &first.evaluate(&family, &target, &epsilon, high)?,
+        20
+    ));
+
+    let memo = Arc::downgrade(&first.memo);
+    let sampled_flow = {
+        let memo = first.memo.lock().unwrap();
+        assert_eq!(memo.flows.len(), 1);
+        Arc::downgrade(memo.flows.values().next().unwrap())
+    };
+    let exact_value = first.evaluate(&family, &target, &resonant, p)?;
+    let exact_flow = {
+        let flows = first.unsampled_flows.lock().unwrap();
+        assert_eq!(flows.len(), 1);
+        Arc::downgrade(flows.values().next().unwrap())
+    };
+    drop(child);
+    drop(first);
+    assert!(memo.upgrade().is_none());
+    assert!(sampled_flow.upgrade().is_none());
+
+    let second = boundary.sampled_coordinate();
+    assert!(second.memo.lock().unwrap().values.is_empty());
+    assert_eq!(
+        second.evaluate(&family, &target, &resonant, p)?,
+        exact_value
+    );
+    let other_resonant = Rational::from((1, 4));
+    assert_ne!(
+        second.evaluate(&family, &target, &other_resonant, p)?,
+        exact_value
+    );
+    let flows = second.unsampled_flows.lock().unwrap();
+    assert_eq!(flows.len(), 1);
+    assert!(Arc::ptr_eq(
+        flows.values().next().unwrap(),
+        &exact_flow.upgrade().unwrap()
+    ));
+    Ok(())
 }
 
 #[cfg(test)]

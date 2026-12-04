@@ -736,6 +736,7 @@ pub fn solve_integrals(
                         index,
                         total: samples.len(),
                     })?;
+                    let boundary = boundary.sampled_coordinate();
                     Ok(evaluate_sampled_coordinate(
                         &specialized,
                         targets,
@@ -1129,6 +1130,8 @@ pub(crate) fn solve_integral_projections_with_preparer(
                     index,
                     total: samples.len(),
                 })?;
+                let sampled_boundary = sampled_fit.then(|| boundary.sampled_coordinate());
+                let boundary = sampled_boundary.as_ref().unwrap_or(&boundary);
                 let mut sums = vec![p.zero(); outputs];
                 let mut retry = recovery.sample();
                 for (family, integrals, coefficients, preparation) in &prepared {
@@ -1150,7 +1153,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
                                         epsilon,
                                         refined,
                                         backend,
-                                        &boundary,
+                                        boundary,
                                         context,
                                         &mut retry,
                                     )
@@ -1169,7 +1172,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
                             },
                             || match preparation {
                                 Preparation::Amf(flow) => {
-                                    flow.evaluate(epsilon, refined, &boundary, context)
+                                    flow.evaluate(epsilon, refined, boundary, context)
                                 }
                                 Preparation::Linear(flow) => {
                                     Ok(flow.evaluate(epsilon, refined, backend, context)?.values)
