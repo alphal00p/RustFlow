@@ -78,6 +78,31 @@ fn exact_candidate_order_matches_original_for_dense_nilpotent_families() {
 }
 
 #[test]
+fn square_zero_rational_chains_match_all_original_rank_choices() {
+    for lengths in [vec![2, 1], vec![2, 2], vec![2, 2, 1], vec![2, 2, 2, 1, 1]] {
+        let n = lengths.iter().sum::<usize>();
+        let change = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| Atom::num((1, (i + j + 1) as i64)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let nilpotent = algebra::matmul(
+            &algebra::matmul(&change, &jordan(&lengths)),
+            &algebra::inverse(&change).unwrap(),
+        );
+
+        for matrix in [jordan(&lengths), nilpotent] {
+            assert!(algebra::inverse(&matrix).is_err());
+            let original = original_nilpotent_chains(&matrix).unwrap();
+            assert_eq!(original, nilpotent_chains(&matrix).unwrap());
+            verify_chains(&matrix, &original);
+        }
+    }
+}
+
+#[test]
 fn symbolic_exact_zero_and_nonnilpotent_cases_keep_original_behavior() {
     let e = Atom::var(symbol!("normalization_test::epsilon"));
     let matrix = vec![vec![e.clone(), e.clone()], vec![-e.clone(), -e]];

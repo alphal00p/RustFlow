@@ -41,6 +41,33 @@ fn leading(system: &DifferentialSystem) -> Result<(i64, Vec<Vec<Atom>>)> {
     Ok((order, matrix))
 }
 
+/// Preserve the greedy chain order for an exact rational matrix with N² = 0.
+fn square_zero_chains(a: &[Vec<Atom>]) -> Vec<Vec<Vec<Atom>>> {
+    let n = a.len();
+    let mut chains = Vec::new();
+    // The length-two candidates are [N e_j, e_j] in column order. They
+    // increase rank by two exactly when the image columns are independent:
+    // applying N to a relation isolates the coefficients of the e_j.
+    for j in algebra::rref(a.to_vec()).1 {
+        let image = a.iter().map(|row| row[j].clone()).collect();
+        let coordinate = (0..n).map(|i| Atom::num(i64::from(i == j))).collect();
+        chains.push(vec![image, coordinate]);
+    }
+    // These pairs are already independent. The remaining (length-one)
+    // choices are the kernel vectors that increase the rank of each prefix.
+    // Pivot columns of a single reduction select those same prefixes.
+    let kernel = algebra::nullspace(a.to_vec());
+    let occupied = 2 * chains.len();
+    let vectors = chains.iter().flatten().chain(&kernel).collect::<Vec<_>>();
+    let columns = (0..n)
+        .map(|i| vectors.iter().map(|v| v[i].clone()).collect())
+        .collect();
+    for column in algebra::rref(columns).1.into_iter().skip(occupied) {
+        chains.push(vec![kernel[column - occupied].clone()]);
+    }
+    chains
+}
+
 /// Jordan chains ordered by decreasing length, with each chain starting in ker N.
 fn nilpotent_chains(a: &[Vec<Atom>]) -> Result<Vec<Vec<Vec<Atom>>>> {
     let n = a.len();
@@ -63,6 +90,15 @@ fn nilpotent_chains(a: &[Vec<Atom>]) -> Result<Vec<Vec<Vec<Atom>>>> {
             "irreducible irregular singularity has nonnilpotent leading matrix".into(),
         ));
     };
+    if nilpotency_index == 2
+        && a.iter().flatten().all(|entry| {
+            matches!(entry.as_view(), AtomView::Num(n)
+                if matches!(n.get_coeff_view().to_owned(),
+                    symbolica::coefficient::Coefficient::Complex(c) if c.im.is_zero()))
+        })
+    {
+        return Ok(square_zero_chains(&powers[1]));
+    }
     let mut basis = Vec::new();
     let mut chains = Vec::new();
     // A longer candidate starts with a zero vector, so the original rank test
