@@ -225,6 +225,7 @@ impl Term {
         exact: &BallPolynomial,
         rounded: &[C],
         divisor: &ComplexBall,
+        kernel: &mut source::scratch::BallKernel,
     ) -> Option<Self> {
         let zero = dyadic_ball(p, &p.zero());
         let coefficients = exact.coefficients();
@@ -232,12 +233,20 @@ impl Term {
         let mut discrepancy = Vec::with_capacity(length);
         for i in 0..length {
             let a = coefficients.get(i).unwrap_or(&zero);
-            let scaled = rounded.get(i).map_or_else(
-                || zero.clone(),
-                |x| polynomials::multiply_coefficient(divisor, &dyadic_ball(p, x)),
-            );
-            let difference =
-                ComplexBall::new(ball::sub(&a.re, &scaled.re), ball::sub(&a.im, &scaled.im));
+            let point = rounded.get(i).map(|x| dyadic_ball(p, x));
+            // The same product and directed difference, in reused registers.
+            let mut difference = a.clone();
+            if !point
+                .as_ref()
+                .is_some_and(|point| kernel.accumulate(&mut difference, divisor, point, true))
+            {
+                let scaled = point.map_or_else(
+                    || zero.clone(),
+                    |point| polynomials::multiply_coefficient(divisor, &point),
+                );
+                difference =
+                    ComplexBall::new(ball::sub(&a.re, &scaled.re), ball::sub(&a.im, &scaled.im));
+            }
             if !ball_is_finite(&difference) {
                 return None;
             }
@@ -293,6 +302,7 @@ fn accumulate_tail(
     solution: &[ComplexBall],
     start: usize,
     subtract: bool,
+    kernel: &mut source::scratch::BallKernel,
 ) {
     for (i, a) in source.coefficients().iter().enumerate() {
         if a.is_exact_zero() {
@@ -303,8 +313,12 @@ fn accumulate_tail(
             if b.is_exact_zero() {
                 continue;
             }
-            let product = polynomials::multiply_coefficient(a, b);
             let slot = &mut tail[i + j - order];
+            // The same product and directed sum, in reused registers.
+            if kernel.accumulate(slot, a, b, subtract) {
+                continue;
+            }
+            let product = polynomials::multiply_coefficient(a, b);
             *slot = if subtract {
                 ComplexBall::new(
                     ball::sub(&slot.re, &product.re),
@@ -381,6 +395,7 @@ impl Certificate {
         // Only the suffix can contribute at powers N or higher. The
         // derivative here comes from P itself, since the stored Q is rounded.
         let suffixes = (0..n).map(suffix).collect::<Vec<_>>();
+        let mut kernel = source::scratch::BallKernel::new(p.bits);
         let mut rows = Vec::with_capacity(n);
         for (i, (exact, rounded)) in exact.iter().zip(&generated.rows).enumerate() {
             cancellation.check()?;
@@ -399,7 +414,8 @@ impl Certificate {
             let divisor = dyadic_ball(p, &rounded.divisor);
             let mut normalized_denominator = rounded_row.denominator.clone();
             normalized_denominator[0] = p.i(1);
-            let Some(denominator) = Term::new(p, &expanded, &normalized_denominator, &divisor)
+            let Some(denominator) =
+                Term::new(p, &expanded, &normalized_denominator, &divisor, &mut kernel)
             else {
                 return Ok(None);
             };
@@ -420,6 +436,7 @@ impl Certificate {
                 &derivative_suffix,
                 q_start,
                 false,
+                &mut kernel,
             );
 
             // Each scalar monomial contribution sees a product rounding, at
@@ -434,14 +451,22 @@ impl Certificate {
                 let Some(polynomial) = shift(polynomial) else {
                     return Ok(None);
                 };
-                let Some(term) = Term::new(p, &polynomial, numeric, &divisor) else {
+                let Some(term) = Term::new(p, &polynomial, numeric, &divisor, &mut kernel) else {
                     return Ok(None);
                 };
                 operations += numeric.len();
                 let source_len = polynomial.coefficients().len();
                 tail_len = tail_len.max(source_len);
                 convolution_depth += 2 * source_len + 1;
-                accumulate_tail(&mut tail, order, &polynomial, &suffixes[*j], y_start, true);
+                accumulate_tail(
+                    &mut tail,
+                    order,
+                    &polynomial,
+                    &suffixes[*j],
+                    y_start,
+                    true,
+                    &mut kernel,
+                );
                 entries.push((*j, term));
             }
             let gamma = mul(&constant(2 * (operations as i64 + 2)), &u);

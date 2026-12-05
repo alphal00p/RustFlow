@@ -18,6 +18,9 @@ pub(super) mod ball;
 mod convolution;
 #[path = "source/polynomials.rs"]
 pub(super) mod polynomials;
+#[cfg(feature = "native")]
+#[path = "source/scratch.rs"]
+pub(super) mod scratch;
 
 pub(crate) type Gaussian = Complex<Rational>;
 pub(crate) type BallPolynomial = UnivariatePolynomial<FloatField<ComplexBall>>;

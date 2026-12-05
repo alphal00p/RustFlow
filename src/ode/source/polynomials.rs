@@ -122,6 +122,20 @@ pub(in crate::ode) fn shift_complex_source(
     // Follow the field's triangular translation in the same order. The
     // center is usually a stored point, so only the product can use fewer
     // directed corners.
+    #[cfg(feature = "native")]
+    super::scratch::with_kernel(center.re.center.prec(), |kernel| {
+        for first in 0..degree {
+            for j in (first..degree).rev() {
+                let (lower, higher) = coefficients.split_at_mut(j + 1);
+                // The same product and directed sum, in reused registers.
+                if !kernel.add_product_to(&mut lower[j], &higher[0], center) {
+                    lower[j] =
+                        ball::add_complex(&multiply_coefficient(&higher[0], center), &lower[j]);
+                }
+            }
+        }
+    });
+    #[cfg(not(feature = "native"))]
     for first in 0..degree {
         for j in (first..degree).rev() {
             let (lower, higher) = coefficients.split_at_mut(j + 1);
