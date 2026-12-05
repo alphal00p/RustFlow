@@ -1294,7 +1294,7 @@ impl SeriesSystem for CompiledSystem {
     fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
         #[cfg(feature = "native")]
         if self.p.finite(point) && values.iter().all(|value| self.p.finite(value)) {
-            return self.register_rhs(point, values);
+            return self.sparse_rhs(point, values);
         }
         self.dense_rhs(point, values)
     }
@@ -1318,15 +1318,23 @@ impl CompiledSystem {
             .collect()
     }
 
-    /// `dense_rhs` evaluated in reused MPFR registers.
+    /// `dense_rhs` without its structurally zero products.
     ///
-    /// Every entry uses the same Horner, pole test and quotient as
+    /// With a finite point and finite values, a zero numerator over a nonzero
+    /// finite real constant denominator evaluates to a signed zero, and its
+    /// product with a finite value is a signed zero; such an entry also cannot
+    /// be a pole. Adding a signed zero leaves a nonzero component unchanged and
+    /// turns `+0` into `+0`. A component can also be `-0`, when a sum of
+    /// nonzero products underflows, and then `-0 + +0 = +0` would change its
+    /// sign: the entry is skipped only while neither component of the partial
+    /// sum is negative zero, and otherwise evaluated in full. Every evaluated
+    /// entry uses the same Horner, pole test and quotient as
     /// `NumericRational::series(p, point, 0)` in reused registers, in the
     /// reference order, so returned values and errors are bit-for-bit those
     /// of `dense_rhs` (MPFR sticky status flags are not part of this contract;
     /// RustFlow never reads them).
     #[cfg(feature = "native")]
-    fn register_rhs(&self, point: &C, values: &[C]) -> Result<Vec<C>> {
+    fn sparse_rhs(&self, point: &C, values: &[C]) -> Result<Vec<C>> {
         use crate::numeric::kernel::{Kernel, Raw};
         let p = self.p;
         let mut kernel = Kernel::new(p);
@@ -1336,6 +1344,11 @@ impl CompiledSystem {
         for row in &self.matrix {
             sum.set_zero();
             for (rational, value) in row.iter().zip(values) {
+                // A negative-zero partial sum (from an underflowed sum of
+                // nonzero products) becomes +0 when a +0 product is added.
+                if rational.is_structural_zero(p) && !sum.has_negative_zero() {
+                    continue;
+                }
                 numerator.set_zero();
                 for a in rational.numerator.iter().rev() {
                     kernel.horner(&mut numerator, point, a);
@@ -1353,6 +1366,21 @@ impl CompiledSystem {
             out.push(sum.to_complex());
         }
         Ok(out)
+    }
+}
+
+impl NumericRational {
+    /// Zero numerator over a nonzero finite real constant, stored within the
+    /// working precision: never a pole, and the quotient takes the real
+    /// denominator branch, giving a signed zero at every finite point.
+    #[cfg(feature = "native")]
+    fn is_structural_zero(&self, p: Precision) -> bool {
+        self.numerator.iter().all(|a| a.re.is_zero() && a.im.is_zero())
+            && matches!(self.denominator.as_slice(), [d] if d.re.is_finite()
+                && !d.re.is_zero()
+                && d.im.is_zero()
+                && d.re.prec() <= p.bits
+                && d.im.prec() <= p.bits)
     }
 }
 
@@ -2418,6 +2446,101 @@ mod recurrence_tests {
         // `[[1], [], [1]]` at h = 2 would silently return 3.
         let p = Precision { bits: 53 };
         let _ = evaluate_taylor(p, &[vec![p.i(1)], vec![], vec![p.i(1)]], &p.i(2));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn sparse_rhs_keeps_the_sign_of_an_underflowed_partial_sum() {
+        // An exact sum of two nonzero products can underflow to -0; adding
+        // the next structural +0 product must then give +0, as the dense fold
+        // does. Witness: 53 bits, default range, m = next_up(0), q = next_up(m).
+        let p = Precision { bits: 53 };
+        let x = symbol!("kernel_signed_zero_x");
+        let one = || Atom::num(1);
+        let system = DifferentialSystem {
+            variable: x,
+            matrix: vec![
+                vec![one(), one(), Atom::new(), Atom::new()],
+                vec![Atom::new(); 4],
+                vec![Atom::new(); 4],
+                vec![Atom::new(); 4],
+            ],
+        }
+        .compile(p, &Default::default())
+        .unwrap();
+        let mut m = rug::Float::new(53);
+        m.next_up();
+        let mut q = m.clone();
+        q.next_up();
+        let (m, q) = (Float::from_raw(m), Float::from_raw(q));
+        let zero = || Float::with_val(53, 0);
+        let real = |a: Float| C::new(a, zero());
+        let imaginary = |a: Float| C::new(zero(), a);
+        let point = p.zero();
+        let chart = OrdinaryResidualChart::Complete(
+            RationalResidualChart::new_with_options(
+                p,
+                &system.exact_source_rows,
+                &point,
+                &[vec![p.zero(); 4]],
+                1,
+                &FlowOptions::default(),
+                &RunContext::default(),
+            )
+            .unwrap(),
+        );
+        let pole = NumericRational {
+            numerator: vec![p.i(1)],
+            denominator: vec![p.zero(), p.i(1)],
+        };
+        let mut witnessed = 0;
+        for imaginary_part in [false, true] {
+            let component = |a: Float| if imaginary_part { imaginary(a) } else { real(a) };
+            for last in [1, -1] {
+                for denominator in [1, -1, 3, -5] {
+                    for with_pole in [false, true] {
+                        let mut system = system.clone();
+                        system.matrix[0][2].denominator = vec![p.i(denominator)];
+                        assert!(system.matrix[0][2].is_structural_zero(p));
+                        if with_pole {
+                            system.matrix[0][3] = pole.clone();
+                        }
+                        let values = vec![
+                            component(m.clone()),
+                            component(-q.clone()),
+                            p.i(last),
+                            p.i(1),
+                        ];
+                        let sparse = SeriesSystem::rhs(&system, &point, &values, &chart);
+                        let dense = system.dense_rhs(&point, &values);
+                        match (sparse, dense) {
+                            (Ok(sparse), Ok(dense)) => {
+                                assert!(!with_pole);
+                                for (a, b) in sparse.iter().zip(&dense) {
+                                    assert!(same_bits(a, b), "{a:?} != {b:?}");
+                                }
+                                // The witness: the first two products leave -0.
+                                let part = if imaginary_part { &dense[0].im } else { &dense[0].re };
+                                assert!(part.is_zero());
+                                witnessed += 1;
+                            }
+                            (Err(a), Err(b)) => {
+                                assert!(with_pole);
+                                assert_eq!(a.to_string(), b.to_string());
+                            }
+                            (a, b) => panic!("{a:?} versus {b:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(witnessed, 16);
+        // Astra's case: last value +1 over +1 turns the -0 into +0.
+        let values = vec![real(m.clone()), real(-q.clone()), p.i(1), p.i(1)];
+        let dense = system.dense_rhs(&point, &values).unwrap();
+        assert!(dense[0].re.is_zero() && !dense[0].re.is_sign_negative());
+        let sparse = SeriesSystem::rhs(&system, &point, &values, &chart).unwrap();
+        assert!(sparse[0].re.is_zero() && !sparse[0].re.is_sign_negative());
     }
 
     #[test]

@@ -99,6 +99,13 @@ impl Raw {
         self.im.assign(0);
     }
 
+    /// Either part is a negative zero.
+    #[inline]
+    pub(crate) fn has_negative_zero(&self) -> bool {
+        (self.re.is_zero() && self.re.is_sign_negative())
+            || (self.im.is_zero() && self.im.is_sign_negative())
+    }
+
     /// Both parts compare equal to zero (either sign), as `== p.zero()`.
     #[inline]
     pub(crate) fn is_zero(&self) -> bool {
