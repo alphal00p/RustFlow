@@ -148,6 +148,32 @@ pub(crate) fn shift_polynomial(
     center: &C,
     order: usize,
 ) -> Vec<C> {
+    #[cfg(feature = "native")]
+    {
+        // The same Horner operations, reusing MPFR registers.
+        use crate::numeric::kernel::{Kernel, Raw};
+        let mut kernel = Kernel::new(p);
+        let mut out = (0..=order).map(|_| Raw::zero(p)).collect::<Vec<_>>();
+        for a in coefficients.iter().rev() {
+            for k in (1..=order).rev() {
+                let (lower, higher) = out.split_at_mut(k);
+                kernel.horner(&mut higher[0], center, &lower[k - 1]);
+            }
+            kernel.horner(&mut out[0], center, a);
+        }
+        out.into_iter().map(Raw::into_complex).collect()
+    }
+    #[cfg(not(feature = "native"))]
+    shift_polynomial_reference(p, coefficients, center, order)
+}
+
+#[cfg(any(not(feature = "native"), test))]
+pub(crate) fn shift_polynomial_reference(
+    p: Precision,
+    coefficients: &[C],
+    center: &C,
+    order: usize,
+) -> Vec<C> {
     let mut out = vec![p.zero(); order + 1];
     for a in coefficients.iter().rev() {
         for k in (1..=order).rev() {
@@ -676,6 +702,11 @@ impl CompiledSystem {
         // does not repeatedly multiply y_k by its integer derivative weight.
         let mut derivative = vec![vec![zero.clone(); size]; order];
         y[0] = values.to_vec();
+        #[cfg(feature = "native")]
+        {
+            recurrence_kernel(p, &rows, n, channels, order, &mut y, &mut derivative);
+        }
+        #[cfg(not(feature = "native"))]
         // With D_0 normalized to one, match each channel of D y' = A y.
         for k in 0..order {
             for e in 0..channels {
@@ -713,6 +744,96 @@ impl CompiledSystem {
             rows,
         })
     }
+    /// The allocating reference for the native recurrence kernel.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn taylor_recurrence_reference(
+        &self,
+        center: &C,
+        values: &[C],
+        order: usize,
+        channels: usize,
+    ) -> Result<(Vec<Vec<C>>, Vec<Vec<C>>)> {
+        let p = self.p;
+        let n = self.dimension();
+        let size = n * channels;
+        let zero = p.zero();
+        let rows = self
+            .polynomial_rows
+            .iter()
+            .map(|row| {
+                let mut denominator = shift_polynomial_reference(
+                    p,
+                    &row.denominator,
+                    center,
+                    (row.denominator.len() - 1).min(order.saturating_sub(1)),
+                );
+                if denominator[0] == zero {
+                    return Err(Error::Numerical("expansion center is a pole".into()));
+                }
+                let divisor = denominator[0].clone();
+                for c in &mut denominator {
+                    *c = p.div(c, &divisor);
+                }
+                let entries = row
+                    .entries
+                    .iter()
+                    .map(|(j, coefficients)| {
+                        let mut shifted = shift_polynomial_reference(
+                            p,
+                            coefficients,
+                            center,
+                            (coefficients.len() - 1).min(order.saturating_sub(1)),
+                        );
+                        for c in &mut shifted {
+                            *c = p.div(c, &divisor);
+                        }
+                        (*j, shifted)
+                    })
+                    .collect::<Vec<_>>();
+                Ok(PolynomialRow {
+                    denominator,
+                    entries,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut y = vec![vec![p.zero(); size]; order + 1];
+        let mut derivative = vec![vec![p.zero(); size]; order];
+        y[0] = values.to_vec();
+        for k in 0..order {
+            for e in 0..channels {
+                for (i, row) in rows.iter().enumerate() {
+                    let index = e * n + i;
+                    let mut sum = zero.clone();
+                    for (column, coefficients) in &row.entries {
+                        let shift = column / n;
+                        if shift > e {
+                            continue;
+                        }
+                        let source = (e - shift) * n + column % n;
+                        for (l, coefficient) in coefficients.iter().enumerate().take(k + 1) {
+                            if *coefficient != zero {
+                                sum = p.add(&sum, &p.mul(coefficient, &y[k - l][source]));
+                            }
+                        }
+                    }
+                    for (l, coefficient) in row.denominator.iter().enumerate().skip(1).take(k) {
+                        if *coefficient != zero {
+                            sum = p.sub(&sum, &p.mul(coefficient, &derivative[k - l][index]));
+                        }
+                    }
+                    derivative[k][index] = sum;
+                    let d = (k + 1) as i64;
+                    y[k + 1][index] = if p.finite(&derivative[k][index]) {
+                        p.div(&derivative[k][index], &p.i(d))
+                    } else {
+                        p.div(&p.mul(&derivative[k][index], &p.i(1)), &p.i(d))
+                    };
+                }
+            }
+        }
+        Ok((y, derivative))
+    }
+
     /// Plan a polygonal contour around disjoint pole disks. `side` is +1
     /// for a counterclockwise detour relative to the segment, or -1 for the
     /// opposite side. The choice fixes the continuation homotopy.
@@ -728,6 +849,82 @@ impl CompiledSystem {
         context: &RunContext,
     ) -> Result<FlowResult> {
         transport_series(self, boundary, waypoints, options, context, None)
+    }
+}
+
+/// Native Taylor recurrence with the reference operation order.
+///
+/// Each normalized row keeps only its nonzero coefficients, in increasing
+/// power, which is exactly the set the reference loop multiplies. Products and
+/// sums reuse MPFR registers, so every coefficient is bit-for-bit the
+/// allocating result; the recurrence certificate sees the same values.
+#[cfg(feature = "native")]
+fn recurrence_kernel(
+    p: Precision,
+    rows: &[NormalizedTaylorRow],
+    n: usize,
+    channels: usize,
+    order: usize,
+    y: &mut [Vec<C>],
+    derivative: &mut [Vec<C>],
+) {
+    use crate::numeric::kernel::{Kernel, Raw};
+    fn nonzero<'a>(coefficients: &'a [C], skip: usize, zero: &C) -> Vec<(usize, &'a C)> {
+        coefficients
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .filter(|(_, coefficient)| *coefficient != zero)
+            .collect()
+    }
+    let zero = p.zero();
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let row = &row.polynomials;
+            let entries = row
+                .entries
+                .iter()
+                .map(|(column, coefficients)| (*column, nonzero(coefficients, 0, &zero)))
+                .collect::<Vec<_>>();
+            (entries, nonzero(&row.denominator, 1, &zero))
+        })
+        .collect::<Vec<_>>();
+    let mut kernel = Kernel::new(p);
+    let mut sum = Raw::zero(p);
+    // With D_0 normalized to one, match each channel of D y' = A y.
+    for k in 0..order {
+        let (solved, pending) = y.split_at_mut(k + 1);
+        let (previous, current) = derivative.split_at_mut(k);
+        let next = &mut pending[0];
+        let current = &mut current[0];
+        for e in 0..channels {
+            for (i, (entries, denominator)) in rows.iter().enumerate() {
+                let index = e * n + i;
+                sum.set_zero();
+                for (column, coefficients) in entries {
+                    let shift = column / n;
+                    if shift > e {
+                        continue;
+                    }
+                    let source = (e - shift) * n + column % n;
+                    for &(l, coefficient) in coefficients {
+                        if l > k {
+                            break;
+                        }
+                        kernel.mul_add(&mut sum, coefficient, &solved[k - l][source]);
+                    }
+                }
+                for &(l, coefficient) in denominator {
+                    if l > k {
+                        break;
+                    }
+                    kernel.mul_sub(&mut sum, coefficient, &previous[k - l][index]);
+                }
+                current[index] = sum.to_complex();
+                next[index] = p.scale(&current[index], 1, (k + 1) as i64);
+            }
+        }
     }
 }
 
@@ -1095,6 +1292,17 @@ impl SeriesSystem for CompiledSystem {
             .map(Some)
     }
     fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
+        #[cfg(feature = "native")]
+        if self.p.finite(point) && values.iter().all(|value| self.p.finite(value)) {
+            return self.register_rhs(point, values);
+        }
+        self.dense_rhs(point, values)
+    }
+}
+
+impl CompiledSystem {
+    /// The entry-wise reference `A(point) values`, evaluating every entry.
+    pub(crate) fn dense_rhs(&self, point: &C, values: &[C]) -> Result<Vec<C>> {
         self.matrix
             .iter()
             .map(|row| {
@@ -1108,6 +1316,43 @@ impl SeriesSystem for CompiledSystem {
                     })
             })
             .collect()
+    }
+
+    /// `dense_rhs` evaluated in reused MPFR registers.
+    ///
+    /// Every entry uses the same Horner, pole test and quotient as
+    /// `NumericRational::series(p, point, 0)` in reused registers, in the
+    /// reference order, so returned values and errors are bit-for-bit those
+    /// of `dense_rhs` (MPFR sticky status flags are not part of this contract;
+    /// RustFlow never reads them).
+    #[cfg(feature = "native")]
+    fn register_rhs(&self, point: &C, values: &[C]) -> Result<Vec<C>> {
+        use crate::numeric::kernel::{Kernel, Raw};
+        let p = self.p;
+        let mut kernel = Kernel::new(p);
+        let (mut numerator, mut denominator, mut entry) = (Raw::zero(p), Raw::zero(p), Raw::zero(p));
+        let mut sum = Raw::zero(p);
+        let mut out = Vec::with_capacity(self.matrix.len());
+        for row in &self.matrix {
+            sum.set_zero();
+            for (rational, value) in row.iter().zip(values) {
+                numerator.set_zero();
+                for a in rational.numerator.iter().rev() {
+                    kernel.horner(&mut numerator, point, a);
+                }
+                denominator.set_zero();
+                for a in rational.denominator.iter().rev() {
+                    kernel.horner(&mut denominator, point, a);
+                }
+                if denominator.is_zero() {
+                    return Err(Error::Numerical("expansion center is a pole".into()));
+                }
+                kernel.div(&mut entry, &numerator, &denominator);
+                kernel.mul_add(&mut sum, &entry, value);
+            }
+            out.push(sum.to_complex());
+        }
+        Ok(out)
     }
 }
 
@@ -1140,14 +1385,37 @@ fn residual_is_small<S: SeriesSystem>(
     let rational_derivatives = candidate
         .map(|a| a.evaluate(p, &local).map(|a| a.1))
         .transpose()?;
+    #[cfg(feature = "native")]
+    let (mut kernel, mut sum, mut scaled) = {
+        use crate::numeric::kernel::{Kernel, Raw};
+        (Kernel::new(p), Raw::zero(p), Raw::zero(p))
+    };
     for (i, rhs) in rhs.iter().enumerate() {
-        let mut derivative = p.zero();
-        for k in (1..coefficients.len()).rev() {
-            derivative = p.add(
-                &p.mul(&derivative, &local),
-                &p.scale(&coefficients[k][i], k as i64, 1),
-            );
-        }
+        #[cfg(feature = "native")]
+        let mut derivative = {
+            // The same Horner and `scale(c, k, 1)` terms in reused registers.
+            sum.set_zero();
+            for k in (1..coefficients.len()).rev() {
+                let coefficient = &coefficients[k][i];
+                if kernel.scale_integer(&mut scaled, coefficient, k as i64) {
+                    kernel.horner(&mut sum, &local, &scaled);
+                } else {
+                    kernel.horner(&mut sum, &local, &p.scale(coefficient, k as i64, 1));
+                }
+            }
+            sum.to_complex()
+        };
+        #[cfg(not(feature = "native"))]
+        let mut derivative = {
+            let mut derivative = p.zero();
+            for k in (1..coefficients.len()).rev() {
+                derivative = p.add(
+                    &p.mul(&derivative, &local),
+                    &p.scale(&coefficients[k][i], k as i64, 1),
+                );
+            }
+            derivative
+        };
         if let Some(derivatives) = &rational_derivatives {
             derivative = derivatives[i].clone();
         }
@@ -1867,14 +2135,32 @@ pub(crate) fn evaluate_taylor(
     h: &C,
 ) -> (Vec<C>, Vec<Float>) {
     let n = coefficients[0].len();
-    let mut out = vec![p.zero(); n];
     let mut tail = vec![p.real(0); n];
     let start = coefficients.len().saturating_sub(6);
-    for k in (0..coefficients.len()).rev() {
-        for i in 0..n {
-            out[i] = p.add(&p.mul(&out[i], h), &coefficients[k][i]);
+    #[cfg(feature = "native")]
+    let out = {
+        use crate::numeric::kernel::{Kernel, Raw};
+        let mut kernel = Kernel::new(p);
+        let mut out = (0..n).map(|_| Raw::zero(p)).collect::<Vec<_>>();
+        for row in coefficients.iter().rev() {
+            // Index like the allocating loop: a short row panics, never
+            // truncates.
+            for (i, sum) in out.iter_mut().enumerate() {
+                kernel.horner(sum, h, &row[i]);
+            }
         }
-    }
+        out.into_iter().map(Raw::into_complex).collect::<Vec<_>>()
+    };
+    #[cfg(not(feature = "native"))]
+    let out = {
+        let mut out = vec![p.zero(); n];
+        for k in (0..coefficients.len()).rev() {
+            for i in 0..n {
+                out[i] = p.add(&p.mul(&out[i], h), &coefficients[k][i]);
+            }
+        }
+        out
+    };
     let mut power = p.powi(h, start as i64);
     for row in coefficients.iter().skip(start) {
         for (i, c) in row.iter().enumerate() {
@@ -2000,6 +2286,138 @@ mod recurrence_tests {
             }
         }
         Ok(y)
+    }
+
+    #[cfg(feature = "native")]
+    fn same_bits(a: &C, b: &C) -> bool {
+        [(&a.re, &b.re), (&a.im, &b.im)].into_iter().all(|(a, b)| {
+            a.prec() == b.prec()
+                && a.as_raw().is_nan() == b.as_raw().is_nan()
+                && a.as_raw().is_sign_negative() == b.as_raw().is_sign_negative()
+                && (a.as_raw().is_nan() || a.as_raw() == b.as_raw())
+        })
+    }
+
+    #[cfg(feature = "native")]
+    fn kernel_test_system(p: Precision) -> CompiledSystem {
+        let x = Atom::var(symbol!("kernel_recurrence_x"));
+        let epsilon = Atom::var(symbol!("kernel_recurrence_eps"));
+        let first = &x - Atom::num(1);
+        let second = &x + Atom::num(2);
+        let i = Atom::var(crate::family::imaginary_parameter());
+        DifferentialSystem {
+            variable: symbol!("kernel_recurrence_x"),
+            matrix: vec![
+                vec![
+                    (x.clone().pow(3) + Atom::num(2)) / first.clone().pow(2),
+                    &epsilon / &second,
+                    Atom::new(),
+                    (&i * &x + Atom::num(3)) / (&x * &x + Atom::num(5)),
+                ],
+                vec![Atom::num(1) / (&first * &second), Atom::new(), x.clone().pow(7), Atom::new()],
+                vec![Atom::new(); 4],
+                vec![Atom::new(), &i / &first, Atom::num(-7) / Atom::num(3), &epsilon * &x],
+            ],
+        }
+        .compile(
+            p,
+            &ahash::HashMap::from_iter([(epsilon, p.rational(&Rational::from((1, 37))))]),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_recurrence_and_sparse_rhs_match_allocating_references() {
+        for bits in [53, 201, 933] {
+            let p = Precision { bits };
+            let system = kernel_test_system(p);
+            let wide = Precision { bits: bits + 37 };
+            let mut values = vec![
+                p.complex(1, -2),
+                p.zero(),
+                wide.rational(&Rational::from((-5, 3))),
+                p.parse("0.25", "-0").unwrap(),
+            ];
+            values[1].re = -values[1].re.clone();
+            for center in [
+                p.zero(),
+                p.rational(&Rational::from((1, 3))),
+                p.complex(0, -3),
+                p.parse("-0.5", "0.75").unwrap(),
+            ] {
+                for order in [0, 1, 7, 30] {
+                    let actual = system.taylor_recurrence(&center, &values, order, 1).unwrap();
+                    let (y, derivative) =
+                        system.taylor_recurrence_reference(&center, &values, order, 1).unwrap();
+                    for (a, b) in actual.coefficients.iter().flatten().zip(y.iter().flatten()) {
+                        assert!(same_bits(a, b), "{a:?} != {b:?}");
+                    }
+                    for (a, b) in actual.derivative.iter().flatten().zip(derivative.iter().flatten()) {
+                        assert!(same_bits(a, b));
+                    }
+                    let (tail_values, _) = evaluate_taylor(p, &actual.coefficients, &center);
+                    let reference = actual.coefficients.iter().rev().fold(
+                        vec![p.zero(); values.len()],
+                        |sum, row| sum.iter().zip(row).map(|(s, c)| p.add(&p.mul(s, &center), c)).collect(),
+                    );
+                    for (a, b) in tail_values.iter().zip(&reference) {
+                        assert!(same_bits(a, b));
+                    }
+                }
+                // Points near and at poles, a zero, and nonfinite values.
+                for point in [
+                    center.clone(),
+                    p.i(1),
+                    p.i(-2),
+                    p.complex(0, 0),
+                    p.parse("0", "2.2360679774997896964091736687").unwrap(),
+                ] {
+                    let chart = OrdinaryResidualChart::Complete(
+                        RationalResidualChart::new_with_options(
+                            p,
+                            &system.exact_source_rows,
+                            &center,
+                            &[values.clone()],
+                            1,
+                            &FlowOptions::default(),
+                            &RunContext::default(),
+                        )
+                        .unwrap(),
+                    );
+                    let mut infinite = values.clone();
+                    infinite[2].re = Float::with_val(bits, f64::INFINITY);
+                    for values in [&values, &infinite] {
+                        let actual = SeriesSystem::rhs(&system, &point, values, &chart);
+                        let expected = system.dense_rhs(&point, values);
+                        match (actual, expected) {
+                            (Ok(a), Ok(b)) => {
+                                for (a, b) in a.iter().zip(&b) {
+                                    assert!(same_bits(a, b), "{a:?} != {b:?}");
+                                }
+                            }
+                            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                            (a, b) => panic!("{a:?} versus {b:?}"),
+                        }
+                    }
+                }
+            }
+            assert!(SeriesSystem::rhs(&system, &p.i(1), &values, &OrdinaryResidualChart::Complete(
+                RationalResidualChart::new_with_options(
+                    p, &system.exact_source_rows, &p.zero(), &[values.clone()], 1,
+                    &FlowOptions::default(), &RunContext::default(),
+                ).unwrap(),
+            )).is_err());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn short_taylor_rows_panic_instead_of_truncating() {
+        // Both backends index each row like the allocating loop. Truncating
+        // `[[1], [], [1]]` at h = 2 would silently return 3.
+        let p = Precision { bits: 53 };
+        let _ = evaluate_taylor(p, &[vec![p.i(1)], vec![], vec![p.i(1)]], &p.i(2));
     }
 
     #[test]

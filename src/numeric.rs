@@ -54,6 +54,16 @@ thread_local! {
     static GAMMA_EVALUATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "native"))]
+thread_local! {
+    static NATIVE_SCALE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "native"))]
+fn native_scale_hits() -> usize {
+    NATIVE_SCALE_HITS.with(std::cell::Cell::get)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Precision {
     pub bits: u32,
@@ -197,6 +207,14 @@ impl Precision {
         )
     }
     pub fn scale(&self, a: &ComplexFloat, n: i64, d: i64) -> ComplexFloat {
+        // Native integer operands give the same correctly rounded quotient or
+        // product without materializing `i(n)`, `i(d)` or a division by one.
+        #[cfg(feature = "native")]
+        if let Some(value) = kernel::scale(*self, a, n, d) {
+            #[cfg(test)]
+            NATIVE_SCALE_HITS.with(|hits| hits.set(hits.get() + 1));
+            return value;
+        }
         if n == 1 && d != 0 && self.finite(a) {
             return self.div(a, &self.i(d));
         }
@@ -333,6 +351,14 @@ impl Precision {
 #[cfg(test)]
 #[path = "numeric/precision_tests.rs"]
 mod precision_tests;
+
+#[cfg(feature = "native")]
+#[path = "numeric/kernel.rs"]
+pub(crate) mod kernel;
+
+#[cfg(all(test, feature = "native"))]
+#[path = "numeric/kernel_tests.rs"]
+mod kernel_tests;
 
 /// Pivoted elimination, with all arithmetic at the chosen working precision.
 pub fn solve(
