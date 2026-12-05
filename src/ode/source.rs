@@ -273,6 +273,23 @@ impl ExactSourceResidual {
         }
     }
 
+    /// The residuals of the `active` rows only; inactive rows keep their
+    /// denominators and a zero residual, so their bounds are zero.
+    #[cfg(feature = "native")]
+    pub(crate) fn new_masked(
+        p: Precision,
+        rows: &[ExactPolynomialRow],
+        center: &C,
+        coefficients: &[Vec<C>],
+        active: &[bool],
+    ) -> Result<Self> {
+        validate_inputs(p, rows, center, coefficients, 1)?;
+        if active.len() != rows.len() {
+            return Err(Error::InvalidInput("residual row mask dimensions".into()));
+        }
+        convolution::construct_masked(p, rows, center, coefficients, 1, Some(active))
+    }
+
     #[cfg(any(not(feature = "native"), test))]
     fn polynomial_balls(
         p: Precision,

@@ -101,6 +101,26 @@ fn exponent_range_is_safe() -> bool {
     rug::float::exp_min() <= -REQUIRED_EXP_RANGE && rug::float::exp_max() >= REQUIRED_EXP_RANGE
 }
 
+/// Building and bounding the placeholder residual `P'` of a masked
+/// diagnostic row cannot fail for this step and these stored coefficients.
+///
+/// Each stored coefficient is below 2^1,000,000 in modulus, so `k P_k` for
+/// k <= 256 has binary exponent at most 1,000,009 and is exact in the native
+/// convolution. With the one-norm radius below 2^32,769 and at most 257
+/// powers, the upward Horner disk bound, its unit-denominator quotient and
+/// the final radius product stay below 2^9,500,000, inside the required
+/// 2^32,000,000 range. The residual, its packing and its bound are therefore
+/// finite, and the unit denominator bound is one.
+pub(super) fn placeholder_rows_succeed(step: &C, coefficients: &[Vec<C>]) -> bool {
+    exponent_range_is_safe()
+        && bounded(step, MAX_COORDINATE_EXP)
+        && (1..=MAX_ORDER + 1).contains(&coefficients.len())
+        && coefficients
+            .iter()
+            .flatten()
+            .all(|a| bounded(a, MAX_OPERAND_EXP))
+}
+
 fn source_length(a: &[Gaussian]) -> Option<usize> {
     if a.is_empty() || a.len() > MAX_SOURCE_LEN {
         return None;
@@ -1087,5 +1107,125 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Two rows as `diagnostic_bounds` builds them, one active and one unit
+    /// placeholder, with `powers` stored powers of `bits`-bit components whose
+    /// binary exponent is `exponent`.
+    fn masked_fixture(
+        exponent: i32,
+        powers: usize,
+        bits: u32,
+    ) -> (Vec<ExactPolynomialRow>, Vec<Vec<C>>) {
+        let one = Gaussian::new(Rational::one(), Rational::zero());
+        let rows = vec![
+            ExactPolynomialRow {
+                denominator: vec![one.clone()],
+                denominator_factors: Vec::new(),
+                entries: vec![(
+                    1,
+                    vec![Gaussian::new(Rational::from((1, 3)), Rational::from((-2, 7)))],
+                )],
+            },
+            ExactPolynomialRow {
+                denominator: vec![one],
+                denominator_factors: Vec::new(),
+                entries: Vec::new(),
+            },
+        ];
+        let component = |k: usize, negative: bool| {
+            let odd = (rug::Integer::from(1) << (bits - 1)) + (2 * k as u64 + 1);
+            let x = rug::Float::with_val(bits, &odd) << (exponent - bits as i32);
+            let x = Float::from_raw(if negative { -x } else { x });
+            assert_eq!(source::stored_exponent(&x), Some(i64::from(exponent)));
+            assert_eq!(x.prec(), bits);
+            x
+        };
+        let coefficients = (0..powers)
+            .map(|k| {
+                let negative = k % 2 == 1;
+                vec![
+                    C::new(component(k, negative), component(k + 1, !negative)),
+                    C::new(component(k + 2, !negative), component(k, negative)),
+                ]
+            })
+            .collect();
+        (rows, coefficients)
+    }
+
+    fn extreme_step(exponent: i32) -> C {
+        let x = Float::from_raw(rug::Float::with_val(32, 1) << (exponent - 1));
+        C::new(x.clone(), -x)
+    }
+
+    #[test]
+    fn masked_placeholders_hold_at_the_admitted_extremes() {
+        let p = Precision { bits: 32 };
+        let active = [true, false];
+        let center = p.zero();
+        for (coefficient_exponent, step_exponent) in [(1_000_000, 32_768), (-1_000_000, -32_768)] {
+            let (rows, coefficients) =
+                masked_fixture(coefficient_exponent, MAX_ORDER + 1, MAX_BITS);
+            let step = extreme_step(step_exponent);
+            assert_eq!(source::stored_exponent(&step.re), Some(i64::from(step_exponent)));
+            assert!(placeholder_rows_succeed(&step, &coefficients));
+            let full = source::ExactSourceResidual::new(p, &rows, &center, &coefficients, 1)
+                .unwrap()
+                .defect_bounds(p, &step, None)
+                .unwrap();
+            let (masked, was_masked) = super::super::residual::placeholder_source(
+                p, &rows, &active, &center, &coefficients, &step,
+            )
+            .unwrap();
+            assert!(was_masked);
+            let masked = masked.defect_bounds(p, &step, None).unwrap();
+            assert!(full[1].is_finite() && full[1] > constant(0));
+            assert!(masked[1].is_zero());
+            assert!(full[0].is_finite());
+            assert_eq!(masked[0].prec(), full[0].prec());
+            assert_eq!(masked[0].serialize(), full[0].serialize());
+        }
+    }
+
+    #[test]
+    fn placeholders_outside_the_admitted_ranges_keep_the_full_construction() {
+        let p = Precision { bits: 32 };
+        let active = [true, false];
+        let center = p.zero();
+        let (rows, ordinary) = masked_fixture(1000, 12, 64);
+        let (_, wide) = masked_fixture(1_000_001, 12, 64);
+        let (_, long) = masked_fixture(1000, MAX_ORDER + 2, 64);
+        let (_, deep) = masked_fixture(1000, 12, MAX_BITS + 1);
+        let small = extreme_step(8);
+        let cases = [
+            (extreme_step(32_769), &ordinary),
+            (extreme_step(-32_769), &ordinary),
+            (small.clone(), &wide),
+            (small.clone(), &long),
+            (small.clone(), &deep),
+        ];
+        for (step, coefficients) in cases {
+            assert!(!placeholder_rows_succeed(&step, coefficients));
+            let (source, was_masked) = super::super::residual::placeholder_source(
+                p, &rows, &active, &center, coefficients, &step,
+            )
+            .unwrap();
+            assert!(!was_masked);
+            // The placeholder residual is built in full, as before masking.
+            let full = source::ExactSourceResidual::new(p, &rows, &center, coefficients, 1).unwrap();
+            assert!(!source.residuals[1].coefficients().is_empty());
+            for (a, b) in source.residuals.iter().zip(&full.residuals) {
+                assert_eq!(a.coefficients().len(), b.coefficients().len());
+                for (a, b) in a.coefficients().iter().zip(b.coefficients()) {
+                    assert!(same_ball(a, b));
+                }
+            }
+        }
+        assert!(placeholder_rows_succeed(&small, &ordinary));
+        let (source, was_masked) = super::super::residual::placeholder_source(
+            p, &rows, &active, &center, &ordinary, &small,
+        )
+        .unwrap();
+        assert!(was_masked && source.residuals[1].coefficients().is_empty());
     }
 }

@@ -110,7 +110,7 @@ fn diagnostic_bounds(
     wanted: &[usize],
     bounds: &mut [Float],
 ) -> Result<()> {
-    use super::source::{ExactPolynomialRow, ExactSourceResidual, Gaussian};
+    use super::source::{ExactPolynomialRow, Gaussian};
     chart.cancellation.check()?;
     let placeholder = ExactPolynomialRow {
         denominator: vec![Gaussian::new(Rational::one(), Rational::zero())],
@@ -118,10 +118,13 @@ fn diagnostic_bounds(
         entries: Vec::new(),
     };
     let mut rows = vec![placeholder; system.exact_source_rows.len()];
+    let mut active = vec![false; rows.len()];
     for &i in wanted {
         rows[i] = system.exact_source_rows[i].clone();
+        active[i] = true;
     }
-    let source = ExactSourceResidual::new(system.p, &rows, &chart.center, &chart.coefficients, 1)?;
+    let (source, _) =
+        placeholder_source(system.p, &rows, &active, &chart.center, &chart.coefficients, step)?;
     let recomputed = source.defect_bounds(system.p, step, None)?;
     chart.cancellation.check()?;
     if recomputed.len() != bounds.len() || recomputed.iter().any(|bound| {
@@ -133,6 +136,32 @@ fn diagnostic_bounds(
         bounds[i] = recomputed[i].clone();
     }
     Ok(())
+}
+
+/// The exact-source residual for diagnostic rows, and whether the inactive
+/// placeholder rows were masked.
+///
+/// A placeholder row's residual is the derivative of its stored solution over
+/// the unit denominator. Its bound is discarded by the caller; it matters only
+/// if building or bounding it fails. Within the certificate ranges of
+/// `placeholder_rows_succeed` that is impossible, so the work is skipped
+/// there and the full construction is kept everywhere else. The returned
+/// values, bounds and errors of the active rows are unchanged either way.
+#[cfg(feature = "native")]
+pub(super) fn placeholder_source(
+    p: crate::Precision,
+    rows: &[super::source::ExactPolynomialRow],
+    active: &[bool],
+    center: &C,
+    coefficients: &[Vec<C>],
+    step: &C,
+) -> Result<(super::source::ExactSourceResidual, bool)> {
+    use super::source::ExactSourceResidual;
+    Ok(if super::recurrence::placeholder_rows_succeed(step, coefficients) {
+        (ExactSourceResidual::new_masked(p, rows, center, coefficients, active)?, true)
+    } else {
+        (ExactSourceResidual::new(p, rows, center, coefficients, 1)?, false)
+    })
 }
 
 impl OrdinaryResidualChart {

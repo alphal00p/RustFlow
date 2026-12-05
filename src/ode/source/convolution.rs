@@ -283,6 +283,20 @@ pub(super) fn construct(
     coefficients: &[Vec<C>],
     channels: usize,
 ) -> Result<ExactSourceResidual> {
+    construct_masked(p, rows, center, coefficients, channels, None)
+}
+
+/// `construct`, leaving the residual of every row with `active[i] == false`
+/// as the zero polynomial. All range checks still cover every coefficient,
+/// and every denominator enclosure is still built.
+pub(super) fn construct_masked(
+    p: Precision,
+    rows: &[ExactPolynomialRow],
+    center: &C,
+    coefficients: &[Vec<C>],
+    channels: usize,
+    active: Option<&[bool]>,
+) -> Result<ExactSourceResidual> {
     let min_exp = rug::float::exp_min();
     let max_exp = rug::float::exp_max();
     // Rug saturates its public range getters at i32 limits. In that rare case
@@ -381,7 +395,7 @@ pub(super) fn construct(
                 entries.push((*column, ShiftedSource::new(&shift(a), true, p)?));
             }
         }
-        for channel in 0..channels {
+        for channel in (0..channels).filter(|_| active.is_none_or(|active| active[i])) {
             let index = channel * n + i;
             let active_entries = entries
                 .iter()
@@ -818,5 +832,53 @@ mod tests {
             ExactSourceResidual::new(p, &rows, &p.zero(), &coefficients, 1),
             Err(Error::InsufficientPrecision { .. })
         ));
+    }
+
+    #[test]
+    fn masked_rows_keep_active_residuals_and_zero_inactive_bounds() {
+        for bits in [53, 201, 933] {
+            let p = Precision { bits };
+            let unit = ExactPolynomialRow {
+                denominator: vec![gaussian((1, 1), (0, 1))],
+                denominator_factors: Vec::new(),
+                entries: Vec::new(),
+            };
+            let row = |shift: i64| ExactPolynomialRow {
+                denominator: vec![gaussian((2, 1), (0, 1)), gaussian((-1, 3), (1, 5))],
+                denominator_factors: vec![(vec![gaussian((2, 1), (0, 1)), gaussian((-1, 3), (1, 5))], 1)],
+                entries: vec![
+                    (0, vec![gaussian((shift, 7), (1, 2)), gaussian((3, 11), (0, 1))]),
+                    (2, vec![gaussian((-5, 13), (-2, 9))]),
+                ],
+            };
+            let rows = vec![row(1), unit.clone(), row(-4), unit];
+            let coefficients = (0..12)
+                .map(|k| (0..4).map(|i| p.complex(k - 3 * i, 2 * i - k)).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let center = p.parse("0.25", "-0.5").unwrap();
+            let step = p.parse("0.125", "0.0625").unwrap();
+            let full = ExactSourceResidual::new(p, &rows, &center, &coefficients, 1).unwrap();
+            let active = [true, false, true, false];
+            let masked =
+                ExactSourceResidual::new_masked(p, &rows, &center, &coefficients, &active).unwrap();
+            let full_bounds = full.defect_bounds(p, &step, None).unwrap();
+            let masked_bounds = masked.defect_bounds(p, &step, None).unwrap();
+            for (i, &active) in active.iter().enumerate() {
+                if active {
+                    assert_eq!(masked_bounds[i], full_bounds[i]);
+                    let (a, b) = (&masked.residuals[i], &full.residuals[i]);
+                    assert_eq!(a.coefficients().len(), b.coefficients().len());
+                    for (a, b) in a.coefficients().iter().zip(b.coefficients()) {
+                        for (a, b) in [(&a.re, &b.re), (&a.im, &b.im)] {
+                            assert_eq!(a.center.serialize(), b.center.serialize());
+                            assert_eq!(a.radius.serialize(), b.radius.serialize());
+                        }
+                    }
+                } else {
+                    assert!(masked_bounds[i].is_zero() && full_bounds[i] > p.real(0));
+                }
+            }
+            assert!(ExactSourceResidual::new_masked(p, &rows, &center, &coefficients, &active[..3]).is_err());
+        }
     }
 }
