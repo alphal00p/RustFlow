@@ -331,6 +331,75 @@ fn accumulate_tail(
     }
 }
 
+/// Directed balls of one exact source row at the working precision.
+struct BallRow {
+    denominator: Vec<ComplexBall>,
+    factors: Vec<Vec<ComplexBall>>,
+    entries: Vec<Vec<ComplexBall>>,
+}
+
+/// The exact-to-ball conversions of the most recent source on this thread.
+///
+/// `exact_ball` is a pure function of the rational, the precision and the
+/// MPFR exponent range. A transport certifies every chart against the same
+/// rows, so the conversions are reused after an exact comparison of the
+/// complete rational source, never by identity or shape alone. A hit returns
+/// the same balls as a fresh conversion; it does not raise the MPFR sticky
+/// status flags (such as inexact) that the conversion would, which RustFlow
+/// never reads. One entry is retained per thread (about 0.68 MB for the
+/// 933-bit D186 holdout source) until a different source replaces it.
+struct BallCache {
+    bits: u32,
+    range: (i32, i32),
+    exact: Vec<ExactPolynomialRow>,
+    rows: Vec<BallRow>,
+}
+
+thread_local! {
+    static EXACT_BALLS: std::cell::RefCell<Option<std::rc::Rc<BallCache>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn same_source(a: &[ExactPolynomialRow], b: &[ExactPolynomialRow]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.denominator == b.denominator
+                && a.denominator_factors == b.denominator_factors
+                && a.entries == b.entries
+        })
+}
+
+fn exact_balls(p: Precision, exact: &[ExactPolynomialRow]) -> std::rc::Rc<BallCache> {
+    let range = (rug::float::exp_min(), rug::float::exp_max());
+    if let Some(cache) = EXACT_BALLS.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|cache| {
+                cache.bits == p.bits && cache.range == range && same_source(&cache.exact, exact)
+            })
+            .cloned()
+    }) {
+        return cache;
+    }
+    let balls = |a: &[Gaussian]| a.iter().map(|x| exact_ball(x, p)).collect::<Vec<_>>();
+    let cache = std::rc::Rc::new(BallCache {
+        bits: p.bits,
+        range,
+        exact: exact.to_vec(),
+        rows: exact
+            .iter()
+            .map(|row| BallRow {
+                denominator: balls(&row.denominator),
+                factors: row.denominator_factors.iter().map(|(a, _)| balls(a)).collect(),
+                entries: row.entries.iter().map(|(_, a)| balls(a)).collect(),
+            })
+            .collect(),
+    });
+    EXACT_BALLS.with(|slot| *slot.borrow_mut() = Some(cache.clone()));
+    cache
+}
+
 impl Certificate {
     /// This constructor accepts only the private result of the Taylor solve.
     /// The rounded derivative is the witness for P, including canceled terms.
@@ -357,13 +426,10 @@ impl Certificate {
         let center = dyadic_ball(p, center);
         let ring = FloatField::from_rep(zero.clone());
         let variable = Arc::new(PolyVariable::Temporary(0));
-        let mut shift = |a: &[Gaussian]| {
+        let balls = exact_balls(p, exact);
+        let mut shift = |a: &[ComplexBall]| {
             let shifted = polynomials::shift_complex_source(
-                UnivariatePolynomial::from_coefficients(
-                    &ring,
-                    a.iter().map(|x| exact_ball(x, p)).collect(),
-                    variable.clone(),
-                ),
+                UnivariatePolynomial::from_coefficients(&ring, a.to_vec(), variable.clone()),
                 &center,
                 &variable,
             );
@@ -397,15 +463,18 @@ impl Certificate {
         let suffixes = (0..n).map(suffix).collect::<Vec<_>>();
         let mut kernel = source::scratch::BallKernel::new(p.bits);
         let mut rows = Vec::with_capacity(n);
-        for (i, (exact, rounded)) in exact.iter().zip(&generated.rows).enumerate() {
+        for (i, ((exact, rounded), source)) in
+            exact.iter().zip(&generated.rows).zip(&balls.rows).enumerate()
+        {
             cancellation.check()?;
-            let Some(expanded) = shift(&exact.denominator) else {
+            let Some(expanded) = shift(&source.denominator) else {
                 return Ok(None);
             };
             let Some(factors) = exact
                 .denominator_factors
                 .iter()
-                .map(|(a, k)| Some((shift(a)?, *k)))
+                .zip(&source.factors)
+                .map(|((_, k), a)| Some((shift(a)?, *k)))
                 .collect::<Option<Vec<_>>>()
             else {
                 return Ok(None);
@@ -446,7 +515,9 @@ impl Certificate {
             let mut entries = Vec::with_capacity(exact.entries.len());
             let mut tail_len = expanded.coefficients().len();
             let mut convolution_depth = 2 * tail_len + 4;
-            for ((j, polynomial), (_, numeric)) in exact.entries.iter().zip(&rounded_row.entries) {
+            for (((j, _), polynomial), (_, numeric)) in
+                exact.entries.iter().zip(&source.entries).zip(&rounded_row.entries)
+            {
                 cancellation.check()?;
                 let Some(polynomial) = shift(polynomial) else {
                     return Ok(None);
@@ -923,5 +994,98 @@ mod tests {
         }
         Ok(())
     }
-}
 
+    fn same_ball(a: &ComplexBall, b: &ComplexBall) -> bool {
+        [(&a.re, &b.re), (&a.im, &b.im)].into_iter().all(|(a, b)| {
+            [(&a.center, &b.center), (&a.radius, &b.radius)]
+                .into_iter()
+                .all(|(a, b)| a.prec() == b.prec() && a.serialize() == b.serialize())
+        })
+    }
+
+    /// The cached balls are exactly the fresh conversions of `exact`.
+    fn assert_fresh(cache: &BallCache, p: Precision, exact: &[ExactPolynomialRow]) {
+        assert_eq!(cache.rows.len(), exact.len());
+        for (row, exact) in cache.rows.iter().zip(exact) {
+            let polynomials = std::iter::once((&row.denominator, &exact.denominator))
+                .chain(row.factors.iter().zip(exact.denominator_factors.iter().map(|(a, _)| a)))
+                .chain(row.entries.iter().zip(exact.entries.iter().map(|(_, a)| a)));
+            for (balls, gaussians) in polynomials {
+                assert_eq!(balls.len(), gaussians.len());
+                for (ball, x) in balls.iter().zip(gaussians) {
+                    assert!(same_ball(ball, &exact_ball(x, p)));
+                }
+            }
+        }
+    }
+
+    fn cache_source(c: i64, multiplicity: usize) -> Vec<ExactPolynomialRow> {
+        let g = |a: i64, b: i64| Gaussian::new(Rational::from((a, b)), Rational::from((1, 7)));
+        vec![ExactPolynomialRow {
+            denominator: vec![g(2, 3), g(-1, 5)],
+            denominator_factors: vec![(vec![g(2, 3), g(-1, 5)], multiplicity)],
+            entries: vec![(0, vec![g(c, 11), g(1, 3)])],
+        }]
+    }
+
+    #[test]
+    fn exact_ball_cache_reuses_only_equal_sources() {
+        use std::ffi::{c_int, c_long};
+        use std::rc::Rc;
+        unsafe extern "C" {
+            fn mpfr_buildopt_tls_p() -> c_int;
+            fn mpfr_set_emin(exponent: c_long) -> c_int;
+            fn mpfr_set_emax(exponent: c_long) -> c_int;
+        }
+        // A fresh thread starts without an entry and keeps its own.
+        std::thread::spawn(|| {
+            EXACT_BALLS.with(|cache| assert!(cache.borrow().is_none()));
+            let p = Precision { bits: 53 };
+            let first = exact_balls(p, &cache_source(1, 1));
+            assert_fresh(&first, p, &cache_source(1, 1));
+            // Equal but separately allocated rows hit.
+            let hit = exact_balls(p, &cache_source(1, 1));
+            assert!(Rc::ptr_eq(&first, &hit));
+            // A changed entry coefficient, factor multiplicity or factor misses.
+            let changed = exact_balls(p, &cache_source(2, 1));
+            assert!(!Rc::ptr_eq(&hit, &changed));
+            assert_fresh(&changed, p, &cache_source(2, 1));
+            let multiplicity = exact_balls(p, &cache_source(2, 2));
+            assert!(!Rc::ptr_eq(&changed, &multiplicity));
+            let mut factor = cache_source(2, 2);
+            factor[0].denominator_factors[0].0[1] =
+                Gaussian::new(Rational::from((-1, 5)), Rational::from((2, 7)));
+            let refactored = exact_balls(p, &factor);
+            assert!(!Rc::ptr_eq(&multiplicity, &refactored));
+            assert_fresh(&refactored, p, &factor);
+            // A precision change misses.
+            let wide = Precision { bits: 54 };
+            let wider = exact_balls(wide, &factor);
+            assert!(!Rc::ptr_eq(&refactored, &wider));
+            assert_fresh(&wider, wide, &factor);
+            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor)));
+            // Another thread neither sees nor replaces this entry.
+            std::thread::spawn(move || {
+                EXACT_BALLS.with(|cache| assert!(cache.borrow().is_none()));
+                assert_fresh(&exact_balls(wide, &cache_source(5, 1)), wide, &cache_source(5, 1));
+            })
+            .join()
+            .unwrap();
+            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor)));
+            // An exponent-range change misses (MPFR limits are thread-local).
+            // SAFETY: a query without pointers; ordered limits on this thread.
+            if unsafe { mpfr_buildopt_tls_p() } != 0 {
+                unsafe {
+                    assert_eq!(mpfr_set_emin(-100_000), 0);
+                    assert_eq!(mpfr_set_emax(100_000), 0);
+                }
+                let narrow = exact_balls(wide, &factor);
+                assert!(!Rc::ptr_eq(&wider, &narrow));
+                assert_eq!(narrow.range, (-100_000, 100_000));
+                assert_fresh(&narrow, wide, &factor);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}
