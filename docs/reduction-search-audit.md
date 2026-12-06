@@ -483,3 +483,15 @@ numerators above degree 4,096, division work above 65,536 word operations
 and portable builds without word access to large integers use the exact
 division directly. The dense image needs at most 8,193 words (65,544
 bytes), reserved exactly.
+
+Both summands of this certified path are nonzero, with coprime scalar pairs,
+positive scalar denominators and primitive polynomial parts and bases. With
+scalar denominators `g u` and `g v`, where `gcd(u, v) = 1`, the common scalar
+of the lifted numerators equals the gcd of the unlifted scalar numerators,
+and the final scalar reduction `gcd(kappa c, D)` of the signed content
+`kappa` of the reduced sum equals `gcd(kappa, g)`: modulo a prime dividing
+`u` or `v` only one primitive summand survives, and exact division by
+primitive bases preserves content. The sum skips that gcd when `kappa` is a
+unit or `g` is one. Debug builds compare both scalars with the full formulas
+on every call, and unit tests compare every field of the factorized result,
+including the order of denominator factors, with the previous arithmetic.

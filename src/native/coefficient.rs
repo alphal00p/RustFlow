@@ -3,6 +3,7 @@ use symbolica::domains::factorized_rational_polynomial::{
     FactorizedRationalPolynomial, FactorizedRationalPolynomialField,
     FromNumeratorAndFactorizedDenominator,
 };
+use symbolica::domains::integer::Integer;
 use symbolica::poly::{PolyVariable, polynomial::MultivariatePolynomial};
 use symbolica::prelude::*;
 
@@ -162,17 +163,27 @@ fn add_reduced(a: &Rational, b: &Rational) -> Rational {
 
     // Clear the scalar denominator separately. Nonzero scalars are units in
     // Q[x_1, ..., x_n] and cannot affect a nonconstant prime's valuation.
+    //
+    // Both operands are nonzero and certified: each scalar pair is coprime,
+    // each denominator scalar is positive, and every polynomial part and base
+    // is primitive. Write d_a = g u and d_b = g v with gcd(u, v) = 1. Then
+    // gcd(n_a v, n_b u) = gcd(n_a, n_b): a prime dividing u divides neither
+    // n_a (coprime to d_a) nor v, so it divides neither n_a v nor
+    // gcd(n_a, n_b), although it may divide n_b; symmetrically for v.
     let mut left_scalar = a.numer_coeff.clone();
     let mut right_scalar = b.numer_coeff.clone();
     let mut scalar_denominator = a.denom_coeff.clone();
-    if a.denom_coeff != b.denom_coeff {
+    let lifted_gcd = (a.denom_coeff != b.denom_coeff).then(|| {
         let gcd = Z.gcd(&a.denom_coeff, &b.denom_coeff);
         let left_lift = &b.denom_coeff / &gcd;
         left_scalar *= &left_lift;
         right_scalar *= &a.denom_coeff / &gcd;
         scalar_denominator *= left_lift;
-    }
-    let common_scalar = Z.gcd(&left_scalar, &right_scalar);
+        gcd
+    });
+    let denominator_gcd = lifted_gcd.as_ref().unwrap_or(&a.denom_coeff);
+    let common_scalar = Z.gcd(&a.numer_coeff, &b.numer_coeff);
+    debug_assert_eq!(common_scalar, Z.gcd(&left_scalar, &right_scalar));
     let mut numerator = left.mul_coeff(left_scalar / &common_scalar)
         + right.mul_coeff(right_scalar / &common_scalar);
 
@@ -206,17 +217,39 @@ fn add_reduced(a: &Rational, b: &Rational) -> Rational {
 
     let mut result = Rational::from_num_den(numerator, Vec::new(), &Z, false);
     if !result.is_zero() {
-        result.numer_coeff *= common_scalar;
-        let gcd = Z.gcd(&result.numer_coeff, &scalar_denominator);
-        if !gcd.is_one() {
-            result.numer_coeff /= &gcd;
-            scalar_denominator /= &gcd;
+        // The signed content kappa of the reduced sum shares no prime with u
+        // or v: modulo such a prime only one lifted primitive summand
+        // survives, and exact division by primitive bases preserves content.
+        // The common scalar is coprime to D = g u v, so the full scalar gcd
+        // gcd(kappa c, D) equals gcd(kappa, g).
+        #[cfg(debug_assertions)]
+        let legacy = {
+            let numer = &result.numer_coeff * &common_scalar;
+            let gcd = Z.gcd(&numer, &scalar_denominator);
+            (&numer / &gcd, &scalar_denominator / &gcd)
+        };
+        let kappa = &result.numer_coeff;
+        if !(matches!(kappa, Integer::Single(1 | -1)) || denominator_gcd.is_one()) {
+            let gcd = Z.gcd(kappa, denominator_gcd);
+            if !gcd.is_one() {
+                result.numer_coeff /= &gcd;
+                scalar_denominator /= &gcd;
+            }
         }
+        result.numer_coeff *= common_scalar;
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            (&result.numer_coeff, &scalar_denominator),
+            (&legacy.0, &legacy.1)
+        );
         result.denom_coeff = scalar_denominator;
         result.denominators = denominator;
     }
     result
 }
+
+#[cfg(test)]
+mod reference_tests;
 
 #[cfg(test)]
 mod tests {
