@@ -125,16 +125,24 @@ backend, and a connection written by a native build reads in WebAssembly with th
 same RustFlow source. Writing the same connection with the same key gives the same
 bytes.
 
-The reader refuses, with `Error::Cache` and never a panic, bytes without the magic,
-another format version, a hash that does not match (damaged, truncated or extended
-bytes), another RustFlow source, another key, another signature (the variables in
-the order of their symbols in the reading process, the roots in their order), and
-data that a construction cannot give: indices out of range, polynomials whose terms
-are not ordered by degree, positions that are not consecutive ranges of all terms
-ordered by row, order and column, degrees that do not match their terms, integers
-out of their canonical form. Every refusal can be taken as a reason to prepare the
-connection again. No symbol is defined by a reader: the connection takes those of
-the signature.
+The reader refuses, with `Error::Cache` and never a panic: damaged, truncated,
+extended, foreign and other-version bytes (the magic, the format version and the
+hash), another RustFlow source or another key (the header), and the connection of
+another system (the signature: the full names of the epsilon symbol, of the
+variables and of the roots in their order, the dimension and the number of orders,
+with no name twice). The variables are compared as a set of names: Symbolica orders
+symbols as each process defined them, so a reader whose process defined them in
+another order reads the connection all the same, and keeps the writer's order. Bytes
+behind a valid hash that `to_bytes` did not write are checked in one pass for what
+the restrictions and the kernel rely on (indices in range, orders and degrees, factor
+lists with ascending distinct indices and powers within the bounds of a
+construction, sums of powers that fit their integers, nonzero radicands, integers
+and rationals in canonical form), and refused where they would make them panic or
+work without bound; passing is not a proof that they are the data of a construction.
+No length that the bytes state is allocated before the bytes are there: strings are
+borrowed from them. Every refusal can be taken as a reason to prepare the connection
+again. No symbol is defined by a reader: the connection takes those of the
+signature.
 
 The reader does not compare matrix entries. Telling apart equations of the same
 signature is the caller's job, with a key that identifies them, for example a hash

@@ -13,10 +13,17 @@
 //! platform or on Symbolica's arithmetic backend.
 //!
 //! A reader takes the [`ConnectionSignature`] of the system the connection will
-//! serve, refuses everything that does not match it, and checks every index of
-//! the data once, so that a file that passes the checks cannot make the
-//! restrictions or the kernel panic. No symbol is defined by a reader: the
-//! signature's symbols are used.
+//! serve and refuses bytes that the hash, the format version, the source digest,
+//! the key or the signature reject: damaged, truncated, foreign and other-version
+//! bytes. Behind a valid hash it then checks, in one pass, what the restrictions
+//! and the kernel rely on (every index in its range, orders and degrees, powers
+//! within the bounds of a construction), so that bytes that [`write`] did not
+//! write are refused where they would make the restrictions or the kernel panic
+//! or work without bound; they are not proven to be those of a construction. No
+//! symbol is defined by a reader, and no length that the bytes state is
+//! allocated before the bytes are there: strings are borrowed from them. The
+//! connection takes the signature's symbols, by name, in the order of the
+//! writer's connection.
 use super::AlgebraicKinematicSystem;
 use super::connection::{
     ExactConnection, ExactRoot, MonomialTable, Polynomial, Position, Radicand, SingularPolynomial,
@@ -40,9 +47,9 @@ const PREFIX: usize = MAGIC.len() + 4 + 32;
 pub struct ConnectionSignature {
     /// The symbol of the dimensional regulator.
     pub epsilon: Symbol,
-    /// The variables of the system. A connection orders them as the keys of
-    /// [`AlgebraicKinematicSystem::derivatives`], by their symbols; the reader
-    /// orders them so as well.
+    /// The variables of the system, in any order: they are matched by their full
+    /// names, and a connection read keeps the order of the one written (that of
+    /// its process's symbols).
     pub variables: Vec<Symbol>,
     /// The registered roots, in the order of [`AlgebraicKinematicSystem::roots`].
     pub roots: Vec<Symbol>,
@@ -87,15 +94,19 @@ fn malformed(what: &str) -> Error {
     refused(format!("malformed {what}"))
 }
 
-/// The header: who wrote the data and what they belong to.
+/// The header: who wrote the data and what they belong to. Its strings are
+/// borrowed from the bytes when it is read.
 #[derive(Serialize, Deserialize)]
-struct Header {
+struct Header<'a> {
     /// The source digest of the RustFlow that wrote the data.
-    implementation: String,
+    implementation: &'a str,
     key: Vec<u8>,
-    epsilon: String,
-    variables: Vec<String>,
-    roots: Vec<String>,
+    epsilon: &'a str,
+    /// The full names of the variables, in the order of the connection.
+    #[serde(borrow)]
+    variables: Vec<&'a str>,
+    #[serde(borrow)]
+    roots: Vec<&'a str>,
     dimension: usize,
     orders: usize,
 }
@@ -129,11 +140,11 @@ struct Body {
     singular: Vec<SingularPolynomial>,
 }
 
-fn names(symbols: impl IntoIterator<Item = Symbol>) -> Vec<String> {
-    symbols
-        .into_iter()
-        .map(|symbol| symbol.get_name().to_owned())
-        .collect()
+/// Whether the names are distinct.
+fn distinct(names: &[&str]) -> bool {
+    let mut sorted = names.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).all(|pair| pair[0] != pair[1])
 }
 
 /// The bytes of `connection` with the epsilon symbol and the caller's key.
@@ -149,11 +160,15 @@ fn encode(
     implementation: &str,
 ) -> Result<Vec<u8>> {
     let header = Header {
-        implementation: implementation.into(),
+        implementation,
         key: key.to_vec(),
-        epsilon: epsilon.get_name().to_owned(),
-        variables: names(connection.variables.iter().copied()),
-        roots: names(connection.roots.iter().map(|root| root.symbol)),
+        epsilon: epsilon.get_name(),
+        variables: connection.variables.iter().map(Symbol::get_name).collect(),
+        roots: connection
+            .roots
+            .iter()
+            .map(|root| root.symbol.get_name())
+            .collect(),
         dimension: connection.dimension,
         orders: connection.orders,
     };
@@ -208,41 +223,63 @@ pub(super) fn read(
             "checksum mismatch: the data are damaged or truncated",
         ));
     }
+    // Borrowed decoding: a string is a slice of `payload`, whose length is
+    // checked before it is taken, and serde preallocates a list cautiously.
     let config = bincode::config::standard();
     let decoding = |error: bincode::error::DecodeError| malformed(&format!("data: {error}"));
-    let (header, read): (Header, usize) =
-        bincode::serde::decode_from_slice(payload, config).map_err(decoding)?;
+    let (header, read): (Header<'_>, usize) =
+        bincode::serde::borrow_decode_from_slice(payload, config).map_err(decoding)?;
     if header.implementation != env!("PORT_SOURCE_DIGEST") {
         return Err(refused("written by another RustFlow source"));
     }
     if header.key != key {
         return Err(refused("written with another key"));
     }
-    let mut variables = signature.variables.clone();
-    variables.sort();
-    variables.dedup();
-    let expected = (
-        signature.epsilon.get_name(),
-        names(variables.iter().copied()),
-        names(signature.roots.iter().copied()),
-        signature.dimension,
-        signature.order.checked_add(1),
-    );
-    let stored = (
-        header.epsilon.as_str(),
-        header.variables,
-        header.roots,
-        header.dimension,
-        Some(header.orders),
-    );
-    if variables.len() != signature.variables.len() || expected != stored {
+    // The variables are matched by name: their order in a connection is that of
+    // the writer's symbols, which another process may have defined in another
+    // order. The roots are those of the system, in its order.
+    let wanted: Vec<&str> = signature.variables.iter().map(Symbol::get_name).collect();
+    let roots: Vec<&str> = signature.roots.iter().map(Symbol::get_name).collect();
+    let mut sorted = (wanted.clone(), header.variables.clone());
+    sorted.0.sort_unstable();
+    sorted.1.sort_unstable();
+    let matches = signature.epsilon.get_name() == header.epsilon
+        && distinct(&wanted)
+        && distinct(&roots)
+        && sorted.0 == sorted.1
+        && roots == header.roots
+        && signature.dimension == header.dimension
+        && signature.order.checked_add(1) == Some(header.orders);
+    if !matches {
         return Err(refused(format!(
-            "it belongs to another system: epsilon, variables, roots, dimension and orders \
-             {stored:?}, expected {expected:?}"
+            "it belongs to another system: it holds epsilon {}, variables {:?}, roots {:?}, \
+             dimension {} and {} epsilon orders; the signature has epsilon {}, variables {:?}, \
+             roots {:?}, dimension {} and {} orders",
+            header.epsilon,
+            header.variables,
+            header.roots,
+            header.dimension,
+            header.orders,
+            signature.epsilon.get_name(),
+            wanted,
+            roots,
+            signature.dimension,
+            signature.order.saturating_add(1),
         )));
     }
+    let variables = header
+        .variables
+        .iter()
+        .map(|name| {
+            let index = wanted
+                .iter()
+                .position(|wanted| wanted == name)
+                .expect("the names match");
+            signature.variables[index]
+        })
+        .collect();
     let (body, used): (Body, usize) =
-        bincode::serde::decode_from_slice(&payload[read..], config).map_err(decoding)?;
+        bincode::serde::borrow_decode_from_slice(&payload[read..], config).map_err(decoding)?;
     if read + used != payload.len() {
         return Err(malformed("data: trailing bytes"));
     }
@@ -272,9 +309,25 @@ pub(super) fn read(
     Ok(connection)
 }
 
-/// Every index of `connection` in its range, and the orders and degrees that
-/// the restrictions to segments and the kernel rely on, as a construction
-/// leaves them.
+/// The largest power of a factor in a radicand or a denominator, as a
+/// construction bounds it (polynomial degrees are `u16`).
+const LARGEST_POWER: u32 = u16::MAX as u32;
+
+/// Whether the indices of a list of `(index, power)` are strictly ascending and
+/// below `count`, and every power passes `power`.
+fn ascending<P: Copy>(list: &[(usize, P)], count: usize, power: impl Fn(P) -> bool) -> bool {
+    list.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && list
+            .iter()
+            .all(|&(index, value)| index < count && power(value))
+}
+
+/// What the restrictions to segments and the kernel rely on, as a construction
+/// leaves it: every index in its range, orders and degrees, factor lists with
+/// ascending distinct indices and powers within the construction's bounds, sums
+/// of powers that fit their integers. Data that pass are not proven to be those
+/// of a construction; data that fail would make the restrictions or the kernel
+/// panic or work without bound.
 fn validate(connection: &ExactConnection) -> Result<()> {
     let ExactConnection {
         variables,
@@ -318,8 +371,10 @@ fn validate(connection: &ExactConnection) -> Result<()> {
         }
         p.degree == usize::from(degree)
     };
-    let indices = |list: &[(usize, u32)]| list.iter().all(|&(factor, _)| factor < factors.len());
-    if !factors.iter().all(polynomial) || factor_orders.len() != factors.len() {
+    // Irreducible factors are not constant.
+    if !factors.iter().all(|f| polynomial(f) && f.degree >= 1)
+        || factor_orders.len() != factors.len()
+    {
         return Err(malformed("factors"));
     }
     if !numerators.iter().all(polynomial) {
@@ -331,23 +386,62 @@ fn validate(connection: &ExactConnection) -> Result<()> {
     {
         return Err(malformed("singular polynomials"));
     }
+    // Radicands do not vanish, and their factors belong to every epsilon order.
+    fn of_every_order<P>(list: &[(usize, P)], factor_orders: &[usize]) -> bool {
+        list.iter().all(|&(factor, _)| factor_orders[factor] == 0)
+    }
     for root in roots {
         let valid = match &root.radicand {
             Radicand::Real {
-                factors: powers, ..
-            } => powers.iter().all(|&(factor, _)| factor < factors.len()),
+                constant,
+                factors: powers,
+            } => {
+                !constant.is_zero()
+                    && ascending(powers, factors.len(), |power: i32| {
+                        power != 0 && power.unsigned_abs() <= LARGEST_POWER
+                    })
+                    && of_every_order(powers, factor_orders)
+            }
             Radicand::Complex {
+                constant,
                 real,
                 imaginary,
                 denominator,
-                ..
-            } => polynomial(real) && polynomial(imaginary) && indices(denominator),
+            } => {
+                !constant.is_zero()
+                    && polynomial(real)
+                    && polynomial(imaginary)
+                    && !imaginary.terms.is_empty()
+                    && ascending(denominator, factors.len(), |power: u32| {
+                        (1..=LARGEST_POWER).contains(&power)
+                    })
+                    && of_every_order(denominator, factor_orders)
+            }
         };
         if !valid {
             return Err(malformed("radicands"));
         }
     }
-    if !monomials.iter().flatten().all(|&root| root < roots.len()) {
+    // Products of distinct roots, the first one empty; the powers of the factors
+    // that the kernel sums over a product fit an `i32`.
+    let mut sums = std::collections::BTreeMap::<usize, i64>::new();
+    let products = monomials.first().is_some_and(Vec::is_empty)
+        && monomials.iter().all(|monomial| {
+            sums.clear();
+            monomial.windows(2).all(|pair| pair[0] < pair[1])
+                && monomial.iter().all(|&root| root < roots.len())
+                && monomial.iter().all(|&root| {
+                    let Radicand::Real { factors, .. } = &roots[root].radicand else {
+                        return true;
+                    };
+                    factors.iter().all(|&(factor, power)| {
+                        let sum = sums.entry(factor).or_default();
+                        *sum += i64::from(power);
+                        i32::try_from(*sum).is_ok()
+                    })
+                })
+        });
+    if !products {
         return Err(malformed("root monomials"));
     }
     // Consecutive ranges of all terms, by row, epsilon order and column.
@@ -370,55 +464,73 @@ fn validate(connection: &ExactConnection) -> Result<()> {
     if next != terms.len() {
         return Err(malformed("positions"));
     }
-    // The degree of a product of factors, if it can be represented.
+    // The degree of a product of factors, if it fits an `i64`.
     let degree_of = |first: usize, list: &[(usize, u32)]| {
-        list.iter().try_fold(first, |sum, &(factor, power)| {
-            factors[factor]
-                .degree
-                .checked_mul(power as usize)?
-                .checked_add(sum)
-        })
+        list.iter()
+            .try_fold(first, |sum, &(factor, power)| {
+                factors[factor]
+                    .degree
+                    .checked_mul(power as usize)?
+                    .checked_add(sum)
+            })
+            .filter(|&degree| i64::try_from(degree).is_ok())
     };
-    for term in terms {
-        let valid = term.monomial < monomials.len()
-            && indices(&term.denominator)
-            && term.denominator.iter().all(|&(_, power)| power > 0)
-            && degree_of(0, &term.denominator).is_some()
-            && term.parts.iter().all(|part| {
-                part.variable < variables.len()
-                    && part.numerator < numerators.len()
-                    && indices(&part.complement)
-                    && degree_of(numerators[part.numerator].degree, &part.complement)
-                        == Some(part.degree)
-            });
-        if !valid {
-            return Err(malformed("terms"));
+    for position in positions {
+        // The factors of a term's denominator are those of its epsilon order.
+        let of_this_order = |list: &[(usize, u32)]| {
+            list.iter()
+                .all(|&(factor, _)| factor_orders[factor] <= position.order)
+        };
+        for term in &terms[position.terms.clone()] {
+            let valid = term.monomial < monomials.len()
+                && ascending(&term.denominator, factors.len(), |power| {
+                    (1..=LARGEST_POWER).contains(&power)
+                })
+                && of_this_order(&term.denominator)
+                && degree_of(0, &term.denominator).is_some()
+                && term.parts.iter().all(|part| {
+                    part.variable < variables.len()
+                        && part.numerator < numerators.len()
+                        && ascending(&part.complement, factors.len(), |power| {
+                            (1..=2 * LARGEST_POWER).contains(&power)
+                        })
+                        && of_this_order(&part.complement)
+                        && degree_of(numerators[part.numerator].degree, &part.complement)
+                            == Some(part.degree)
+                });
+            if !valid {
+                return Err(malformed("terms"));
+            }
         }
     }
     Ok(())
 }
 
 /// An integer as the format stores it, independently of Symbolica's arithmetic
-/// backend: a 64-bit integer, or the decimal digits of a larger one.
+/// backend: a 64-bit integer, or the decimal digits of a larger one (a `String`
+/// when written, a slice of the bytes when read).
 #[derive(Serialize, Deserialize)]
-enum StoredInteger {
+enum StoredInteger<S> {
     Small(i64),
-    Large(String),
+    Large(S),
 }
 
-impl StoredInteger {
+impl StoredInteger<String> {
     fn of(value: &Integer) -> Self {
         match value.to_i64() {
             Some(value) => Self::Small(value),
             None => Self::Large(value.to_string()),
         }
     }
+}
 
+impl<S: AsRef<str>> StoredInteger<S> {
     fn value(self) -> std::result::Result<Integer, &'static str> {
         match self {
             Self::Small(value) => Ok(Integer::from(value)),
             Self::Large(digits) => {
-                let magnitude = digits.strip_prefix('-').unwrap_or(&digits);
+                let digits = digits.as_ref();
+                let magnitude = digits.strip_prefix('-').unwrap_or(digits);
                 if !magnitude.starts_with(|c: char| ('1'..='9').contains(&c))
                     || !magnitude.bytes().all(|b| b.is_ascii_digit())
                 {
@@ -448,7 +560,7 @@ struct Read(Integer);
 
 impl<'de> Deserialize<'de> for Read {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        StoredInteger::deserialize(deserializer)?
+        StoredInteger::<&'de str>::deserialize(deserializer)?
             .value()
             .map(Read)
             .map_err(serde::de::Error::custom)

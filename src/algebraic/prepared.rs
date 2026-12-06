@@ -252,17 +252,25 @@ impl PreparedAlgebraicConnection {
     /// need not even be parsed. The connection gives the same restrictions,
     /// kernels and transports, to the last bit, as the one that was written.
     ///
-    /// Every failure is an [`Error::Cache`] and never a panic: bytes that do not
-    /// start with the magic, another format version, a hash that does not match
-    /// (damaged, truncated or extended bytes), another RustFlow source, another
-    /// key, another signature (the full names of the epsilon symbol, of the
-    /// variables in the order of their symbols in this process and of the roots
-    /// in their order, the dimension and the number of epsilon orders), and data
-    /// that a construction cannot give: an index out of range, polynomials whose
-    /// terms are not ordered by degree or whose degree is not that of their
-    /// terms, positions that are not consecutive ranges of all terms ordered by
-    /// row, order and column, integers out of their canonical form. A caller can
-    /// treat every error as a reason to prepare the connection again.
+    /// Every failure is an [`Error::Cache`], never a panic. Bytes that are
+    /// damaged, truncated, extended, foreign or of another version are refused by
+    /// the magic, the format version and the hash; bytes of another RustFlow
+    /// source or another key by the header; a connection of another system by
+    /// the signature: the full names of the epsilon symbol, of the variables (as
+    /// a set: Symbolica orders symbols as each process defined them, and the
+    /// connection read keeps the writer's order) and of the roots (in their
+    /// order), the dimension and the number of epsilon orders, with no name
+    /// twice. Bytes behind a valid hash that `to_bytes` did not write are
+    /// checked in one pass for what the restrictions and the kernel rely on:
+    /// indices in range, the orders and degrees of polynomials and positions,
+    /// factor lists with ascending distinct indices and powers within the bounds
+    /// of a construction, sums of powers that fit their integers, nonzero
+    /// radicands, integers and rationals in canonical form. They are refused
+    /// where they would make the restrictions or the kernel panic or work
+    /// without bound; passing is not a proof that they are the data of a
+    /// construction. No length that the bytes state is allocated before the bytes
+    /// are there. A caller can treat every error as a reason to prepare the
+    /// connection again.
     ///
     /// The reader does not compare the matrix entries: a connection of other
     /// equations with the same signature is accepted. Telling equations apart is

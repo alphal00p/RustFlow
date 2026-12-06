@@ -1323,6 +1323,7 @@ fn same_segment(
     let (a, b) = (a.source(), b.source());
     assert_eq!(a.system.matrices, b.system.matrices);
     assert_eq!(a.nonzero_conditions, b.nonzero_conditions);
+    assert_eq!(a.roots.len(), b.roots.len());
     for (a, b) in a.roots.iter().zip(&b.roots) {
         assert_eq!((a.symbol, &a.radicand), (b.symbol, &b.radicand));
     }
@@ -1509,6 +1510,10 @@ fn stored_connections_refuse_what_they_must() {
     other[20..24].copy_from_slice(&2_u32.to_le_bytes());
     reason(&other, "format version 2");
     assert_eq!(PreparedAlgebraicConnection::FORMAT_VERSION, 1);
+    // the source digest that the bytes name and a reader requires
+    let digest = PreparedAlgebraicConnection::SOURCE_DIGEST.as_bytes();
+    assert!(digest.len() == 64 && digest.iter().all(u8::is_ascii_hexdigit));
+    assert!(bytes.windows(digest.len()).any(|window| window == digest));
     // A flipped bit in every byte of the hash and the data, every truncation and an
     // extension.
     for index in 24..bytes.len() {
@@ -1526,13 +1531,14 @@ fn stored_connections_refuse_what_they_must() {
     for other in [&b""[..], b"kez", b"key "] {
         assert!(refused(&bytes, &signature, other).contains("another key"));
     }
-    let changes: [fn(&mut ConnectionSignature); 8] = [
+    let changes: [fn(&mut ConnectionSignature); 9] = [
         |s| s.order += 1,
         |s| s.order -= 1,
         |s| s.dimension += 1,
         |s| s.epsilon = symbol("delta"),
         |s| s.roots.clear(),
         |s| s.roots.push(symbol("q")),
+        |s| s.roots.push(s.roots[0]),
         |s| s.variables.push(symbol("x")),
         |s| s.variables = vec![symbolica::symbol!("stored_elsewhere::x")],
     ];
@@ -1542,6 +1548,142 @@ fn stored_connections_refuse_what_they_must() {
         let message = refused(&bytes, &other, key);
         assert!(message.contains("another system"), "{message}");
     }
+}
+
+/// A system in two variables whose symbols this process defines in the order
+/// `names`, which decides the order of the variables of its connection.
+fn defined_in_order(names: [&str; 2]) -> AlgebraicKinematicSystem {
+    for name in names {
+        symbol(name);
+    }
+    system(
+        &[
+            (
+                "stored_order_u",
+                &[
+                    &[
+                        "1/(stored_order_u+3)+eps/(stored_order_u+stored_order_v)",
+                        "eps/(stored_order_r*(stored_order_u+9))",
+                    ],
+                    &[
+                        "eps*stored_order_r/(stored_order_u+5)",
+                        "-1/(2*(stored_order_u+5))",
+                    ],
+                ],
+            ),
+            (
+                "stored_order_v",
+                &[
+                    &["1/(stored_order_v+2)", "0"],
+                    &[
+                        "eps*stored_order_v/stored_order_r",
+                        "1/(stored_order_u^2+stored_order_v^2+1)",
+                    ],
+                ],
+            ),
+        ],
+        &[("stored_order_r", "stored_order_u+2*stored_order_v")],
+    )
+}
+
+/// A transport with the kernel of `prepared`, as text that holds every bit of its
+/// values, errors and diagnostics.
+fn transported_text(prepared: &PreparedAlgebraicConnection) -> String {
+    let kernel = AlgebraicKernel::from_prepared(prepared);
+    let start = (0..3)
+        .map(|e| (0..2).map(|i| ratio(1 + e + 2 * i, 7)).collect())
+        .collect::<Vec<Vec<C>>>();
+    let errors = zero_errors(&start);
+    let sheets = germ(&[("stored_order_r", RootSheet::Principal)]);
+    [(16, 4), (30, 10)]
+        .into_iter()
+        .map(|(digits, guard)| {
+            let solution = kernel
+                .transport(
+                    &KernelRequest::new(
+                        &point(&[("stored_order_u", "1"), ("stored_order_v", "1")]),
+                        &point(&[("stored_order_u", "2"), ("stored_order_v", "3/2")]),
+                        Some(&sheets),
+                        &start,
+                        &errors,
+                        60,
+                    ),
+                    &options(digits, guard),
+                    &RunContext::default(),
+                )
+                .unwrap();
+            format!(
+                "{:?} {:?} {:?} {:?} {:?}",
+                solution.coefficients,
+                solution.errors,
+                solution.transport_errors,
+                solution.germ,
+                solution.diagnostics
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A connection written by a process that defined the symbols of its variables in
+/// the other order: Symbolica orders symbols as they were defined, in each process
+/// apart. The reader matches the variables by name and keeps the writer's order,
+/// writes the writer's bytes again, and its kernel transports as the writer's did,
+/// bit for bit. The writer is this test run again in a child process, which
+/// `RUSTFLOW_STORED_ORDER_WRITER` names a directory to.
+#[test]
+fn a_connection_whose_writer_defined_its_variables_in_another_order_is_read() {
+    let test = "a_connection_whose_writer_defined_its_variables_in_another_order_is_read";
+    let key = b"stored order";
+    if let Some(directory) = std::env::var_os("RUSTFLOW_STORED_ORDER_WRITER") {
+        let directory = std::path::PathBuf::from(directory);
+        let system = defined_in_order(["stored_order_v", "stored_order_u"]);
+        let prepared = system
+            .prepare_connection(2, 1, &RunContext::default())
+            .unwrap();
+        std::fs::write(
+            directory.join("connection.bin"),
+            prepared.to_bytes(key).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("transports.txt"),
+            transported_text(&prepared),
+        )
+        .unwrap();
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("rustflow-stored-order-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let system = defined_in_order(["stored_order_u", "stored_order_v"]);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+        .env("RUSTFLOW_STORED_ORDER_WRITER", &directory)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the writer failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let bytes = std::fs::read(directory.join("connection.bin")).unwrap();
+    let written = std::fs::read_to_string(directory.join("transports.txt")).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let signature = system.connection_signature(2);
+    let read = PreparedAlgebraicConnection::from_bytes(&bytes, &signature, key).unwrap();
+    // the writer's order, which is not this process's
+    let mut writers = signature.variables.clone();
+    writers.reverse();
+    assert_eq!(read.signature().variables, writers);
+    assert_eq!(read.to_bytes(key).unwrap(), bytes);
+    assert_eq!(transported_text(&read), written);
+    // a connection prepared here has this process's order, and other bytes
+    let own = system
+        .prepare_connection(2, 1, &RunContext::default())
+        .unwrap();
+    assert_eq!(own.signature().variables, signature.variables);
+    assert_ne!(own.to_bytes(key).unwrap(), bytes);
 }
 
 /// The complete two-loop system (see the test above): its connection's size, the
