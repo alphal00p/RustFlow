@@ -467,3 +467,19 @@ These estimates count coefficients and products. The storage and work of
 individual rational polynomial operations can still grow with polynomial
 degree and integer height, including on dense plans that admit backward
 substitution.
+
+## Exact coefficient sums
+
+When the summands of a native coefficient sum share certified prime
+denominator bases, the solver tries to cancel each base of equal power from
+the combined numerator by exact division. Before each division it reduces
+both polynomials modulo 2^64 when they use one common variable and the base
+has an odd leading coefficient. Over that ring the remainder of division by
+a monic image is unique, so a nonzero remainder proves that the base does not
+divide the numerator; a zero remainder still performs the exact division,
+which supplies the quotient. A smaller integer degree also proves failure.
+Zero numerators, constant or even-leading bases, other variable layouts,
+numerators above degree 4,096, division work above 65,536 word operations
+and portable builds without word access to large integers use the exact
+division directly. The dense image needs at most 8,193 words (65,544
+bytes), reserved exactly.

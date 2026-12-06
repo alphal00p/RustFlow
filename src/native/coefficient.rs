@@ -6,6 +6,8 @@ use symbolica::domains::factorized_rational_polynomial::{
 use symbolica::poly::{PolyVariable, polynomial::MultivariatePolynomial};
 use symbolica::prelude::*;
 
+mod divisibility;
+
 type Polynomial = MultivariatePolynomial<IntegerRing, u16>;
 type Rational = FactorizedRationalPolynomial<IntegerRing, u16>;
 
@@ -180,9 +182,15 @@ fn add_reduced(a: &Rational, b: &Rational) -> Rational {
     // the sum cannot change this valuation.
     let mut denominator = Vec::with_capacity(bases.len());
     if !numerator.is_zero() {
+        let mut scratch = Vec::new();
         for (base, mut power, can_cancel) in bases {
             if can_cancel {
+                // Each exact quotient is filtered again before the next
+                // division by the same base.
                 while power > 0 {
+                    if divisibility::certainly_not_divisible(&numerator, base, &mut scratch) {
+                        break;
+                    }
                     let Some(quotient) = numerator.try_div(base) else {
                         break;
                     };

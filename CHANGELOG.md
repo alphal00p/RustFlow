@@ -17,5 +17,7 @@
   systems with exact shifts, bit-identical row-parallel recurrence, exact checkpoints with fingerprints, overwrite guard and lock,
   fail-fast on non-finite values or divergent patches; `TransportConfig::dispersive` and `::generic`; `RationalSystem` from entries,
   atoms, `DifferentialSystem` or `CompiledSystem::patch_kernel_system`.
+- Native coefficient sums reject impossible exact base cancellations with a word-sized remainder modulo 2^64 before
+  dividing (odd-leading univariate bases; every other case uses the exact division). Outputs are unchanged.
 - Validation at a five-loop vacuum node (class 16359, eps = 1/150000, 569 masters): 59.2-63.8 digits agreement with the reference
   tool's sample on the five target masters, 0.57x its CPU time; thread-count and kill/resume identity controls.
