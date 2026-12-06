@@ -25,3 +25,7 @@ On a fresh adaptive frontier, a plan that exceeds the live-entry limit can try a
 Probe work and exact verification have separate stage and invocation limits. Singular or unsupported specializations, large proof cones and coefficient operations outside the verification budget use the ordinary exact traversal. Existing exact weighted rows take priority, and raw checkpoint resumes use the ordinary exact plan. When the final certified support substantially reduces the terminal set, the solver selects an exact direction again on its ancestor cone and checks the resulting rows against the certificate.
 
 A support-only proof with unfinished work permits another bounded proof at the next exact frontier in the same sector. The next attempt evaluates the current graph and guards from the original roots. A sector change, a declined proof, or the return of exact rows clears that eligibility. Both attempts draw on the same invocation limits.
+
+## In-session reduction reuse
+
+Flattened reductions select a positional family bucket and compare typed families within it.

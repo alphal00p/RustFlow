@@ -897,10 +897,28 @@ impl ReductionBackend for SampledBackend<'_> {
 
 /// Reuse exact rules between differential-closure rounds. Unsolved residuals are
 /// deliberately searched again when requested; they are not cached as masters.
+/// Flattened rules are keyed by the typed family, so families
+/// whose symbols print identically never share converted rules.
 pub struct ReductionSession<'a> {
     backend: &'a dyn ReductionBackend,
-    families: std::sync::Mutex<BTreeMap<String, Reduction>>,
+    families: std::sync::Mutex<BTreeMap<String, Vec<(IntegralFamily, Reduction)>>>,
     native_ray_memo: std::sync::Arc<crate::native::RayMemo>,
+}
+/// Typed family equality: Symbolica atoms and symbols compare by identity,
+/// never through (possibly custom) printers.
+fn same_family(a: &IntegralFamily, b: &IntegralFamily) -> bool {
+    a.name == b.name
+        && a.loops == b.loops
+        && a.external == b.external
+        && a.external_gram == b.external_gram
+        && a.physical_propagators == b.physical_propagators
+        && a.epsilon == b.epsilon
+        && a.dimension == b.dimension
+        && a.propagators.len() == b.propagators.len()
+        && a.propagators
+            .iter()
+            .zip(&b.propagators)
+            .all(|(a, b)| a.constant == b.constant && a.scalar_products == b.scalar_products)
 }
 impl<'a> ReductionSession<'a> {
     pub fn new(backend: &'a dyn ReductionBackend) -> Self {
@@ -953,13 +971,16 @@ impl ReductionBackend for ReductionSession<'_> {
         context: &RunContext,
     ) -> Result<Reduction> {
         context.cancellation.check()?;
-        let key = format!("{}:{family:?}", family.convert()?.family.fingerprint());
+        // The positional RustRed fingerprint selects a bucket without calling
+        // any external printer; typed equality then selects the family.
+        let key = family.convert()?.family.fingerprint().to_owned();
         let mut cached = self
             .families
             .lock()
             .map_err(|_| Error::Reduction("reduction session poisoned".into()))?
             .get(&key)
-            .cloned()
+            .and_then(|bucket| bucket.iter().find(|(f, _)| same_family(f, family)))
+            .map(|(_, reduction)| reduction.clone())
             .unwrap_or_default();
         let missing = targets
             .iter()
@@ -979,10 +1000,15 @@ impl ReductionBackend for ReductionSession<'_> {
             cached.nonzero_conditions.dedup();
             // Merged tables must remain acyclic and cover every requested RHS.
             cached.expand_many(targets)?;
-            self.families
+            let mut families = self
+                .families
                 .lock()
-                .map_err(|_| Error::Reduction("reduction session poisoned".into()))?
-                .insert(key, cached.clone());
+                .map_err(|_| Error::Reduction("reduction session poisoned".into()))?;
+            let bucket = families.entry(key).or_default();
+            match bucket.iter_mut().find(|(f, _)| same_family(f, family)) {
+                Some((_, stored)) => *stored = cached.clone(),
+                None => bucket.push((family.clone(), cached.clone())),
+            }
         }
         Ok(cached)
     }

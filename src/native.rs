@@ -2196,6 +2196,8 @@ fn coefficient_atom(c: &Coefficient) -> Atom {
 }
 
 #[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
