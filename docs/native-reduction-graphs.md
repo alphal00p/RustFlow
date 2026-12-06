@@ -28,4 +28,6 @@ A support-only proof with unfinished work permits another bounded proof at the n
 
 ## In-session reduction reuse
 
-Flattened reductions select a positional family bucket and compare typed families within it.
+Flattened reductions compare typed families. Bound sources, fixed rays and deterministic four-line generic domains share one modeled 256 MiB session budget.
+
+Closed solver wrappers check probe eligibility at both ends of each callback-free RustRed search. Positive observations of `RUSTRED_PROBE_POINT` around progress callbacks and those checks increment a process-global counter, so neither single nor nested sessions publish flattened rules from an overridden reduction. On Windows, native replay and flattened caching stay disabled.

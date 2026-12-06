@@ -20,6 +20,7 @@ use rustred::solver::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use parametric::memo::Memo as RayMemo;
+pub(crate) use parametric::memo::{probe_override_active, probe_override_events};
 pub(crate) use substitution::ExactSubstitution;
 use substitution::{AdaptivePlan, Direction, ForwardReason};
 use support_probe::{ProbeBudget, ProofBudget, Witness};
@@ -1028,14 +1029,15 @@ fn solve<const N: usize>(
                     })?;
                     // A progress callback may request cancellation itself.
                     context.cancellation.check()?;
-                    solvers[sector]
-                        .solve_numeric_cases(
-                            cases.to_vec(),
-                            SearchOptions {
-                                max_depth: Some(options.max_depth),
-                                ..Default::default()
-                            },
-                        )
+                    let (solved, _) = parametric::memo::solve_numeric_cases_checked(
+                        &solvers[sector],
+                        cases.to_vec(),
+                        SearchOptions {
+                            max_depth: Some(options.max_depth),
+                            ..Default::default()
+                        },
+                    );
+                    solved
                         .map_err(native_error)
                         .and_then(|solved| convert_batch(solved, family))
                 };

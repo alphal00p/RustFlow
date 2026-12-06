@@ -480,7 +480,11 @@ impl RunContext {
     pub fn emit(&self, event: Progress) -> Result<()> {
         self.cancellation.check()?;
         if let Some(f) = &self.progress {
+            #[cfg(feature = "automatic")]
+            let _ = crate::native::probe_override_active();
             f(event);
+            #[cfg(feature = "automatic")]
+            let _ = crate::native::probe_override_active();
         }
         Ok(())
     }

@@ -20,7 +20,7 @@ pub(super) struct Bank<'a, const N: usize> {
     sources: &'a SourceSystem<N>,
     order: IntegralOrder<N>,
     visit_order: Option<SourceVisitOrder>,
-    generic: Option<Vec<SectorRule<N>>>,
+    generic: Option<memo::Rules<N>>,
     rays: BTreeMap<[Option<i16>; N], memo::Rules<N>>,
     memo: Option<memo::BoundSource<'a, N>>,
     pub domains: usize,
@@ -30,11 +30,14 @@ pub(super) struct Bank<'a, const N: usize> {
     pub missed: usize,
 }
 
+/// The admitted rules, and whether they are a deterministic function of the
+/// solver and options (a complete search or RustRed's deterministic case
+/// budget). Only deterministic outcomes may be shared within a session.
 fn generic_rules<const N: usize>(
     solver: &SectorSolver<'_, N>,
     depth: u32,
     max_cases: usize,
-) -> Vec<SectorRule<N>> {
+) -> (Vec<SectorRule<N>>, bool) {
     let mut admitted = Vec::new();
     let result = solver.solve_domains_with_observer(
         vec![
@@ -70,11 +73,18 @@ fn generic_rules<const N: usize>(
             }
         },
     );
+    generic_outcome(result.map(|_| ()), admitted)
+}
+
+fn generic_outcome<const N: usize>(
+    result: Result<(), SectorSolveError<N>>,
+    admitted: Vec<SectorRule<N>>,
+) -> (Vec<SectorRule<N>>, bool) {
     match result {
-        Ok(_) | Err(SectorSolveError::CaseBudget { .. }) => admitted,
+        Ok(()) | Err(SectorSolveError::CaseBudget { .. }) => (admitted, true),
         // Other failures do not install a partially searched domain. Neither
         // successful nor exhausted searches promote finite residuals to rules.
-        Err(_) => Vec::new(),
+        Err(_) => (Vec::new(), false),
     }
 }
 
@@ -268,11 +278,29 @@ impl<'a, const N: usize> Bank<'a, N> {
         // rays, so retain that strategy outside this measured tier.
         if self.generic.is_none() && solver.ordering().sector().iter().filter(|&&v| v).count() == 4
         {
-            self.generic = Some(generic_rules(solver, depth, 32));
-            self.domains += 1;
+            // The session shares only deterministic domain outcomes. `apply`
+            // re-checks every guard and descent for each target, as for rays.
+            let shared = self
+                .memo
+                .as_ref()
+                .filter(|memo| memo.accepts(sources, solver, depth));
+            if let Some(rules) = shared.and_then(|memo| memo.find_generic(&self.order)) {
+                self.generic = Some(memo::Rules::Shared(rules));
+            } else {
+                let started = std::time::Instant::now();
+                let ((rules, deterministic), permit) =
+                    memo::solve_generic_checked(solver, depth, 32);
+                self.domains += 1;
+                self.generic = Some(match (shared, permit) {
+                    (Some(memo), Some(permit)) if deterministic => {
+                        memo.admit_generic(&self.order, rules, started.elapsed(), permit)
+                    }
+                    _ => memo::Rules::Local(rules),
+                });
+            }
         }
         if let Some(rules) = &self.generic {
-            for rule in rules {
+            for rule in rules.as_slice() {
                 if let Some(result) = apply(rule, target, sources, solver)? {
                     self.domain_hits += 1;
                     self.hits += 1;
@@ -289,8 +317,10 @@ impl<'a, const N: usize> Bank<'a, N> {
             if let Some(rules) = memo.and_then(|memo| memo.find(&self.order, &ray)) {
                 entry.insert(memo::Rules::Shared(rules));
             } else {
-                let result = solver.solve_domains(
-                    vec![CoordinateCase::new(ray)?.into()],
+                let case = CoordinateCase::new(ray)?.into();
+                let (result, permit) = memo::solve_domains_checked(
+                    solver,
+                    vec![case],
                     SectorSolveOptions {
                         symbolic: SearchOptions {
                             max_depth: Some(depth),
@@ -307,9 +337,11 @@ impl<'a, const N: usize> Bank<'a, N> {
                 let (rules, effort) = result
                     .map(|result| (result.rules, result.stats.elapsed))
                     .unwrap_or_default();
-                entry.insert(match memo {
-                    Some(memo) => memo.admit(&self.order, ray, rules, effort),
-                    None => memo::Rules::Local(rules),
+                entry.insert(match (memo, permit) {
+                    (Some(memo), Some(permit)) => {
+                        memo.admit(&self.order, ray, rules, effort, permit)
+                    }
+                    _ => memo::Rules::Local(rules),
                 });
             }
         }

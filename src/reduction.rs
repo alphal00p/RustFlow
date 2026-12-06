@@ -974,14 +974,23 @@ impl ReductionBackend for ReductionSession<'_> {
         // The positional RustRed fingerprint selects a bucket without calling
         // any external printer; typed equality then selects the family.
         let key = family.convert()?.family.fingerprint().to_owned();
-        let mut cached = self
-            .families
-            .lock()
-            .map_err(|_| Error::Reduction("reduction session poisoned".into()))?
-            .get(&key)
-            .and_then(|bucket| bucket.iter().find(|(f, _)| same_family(f, family)))
-            .map(|(_, reduction)| reduction.clone())
-            .unwrap_or_default();
+        // Under RustRed's diagnostic probe-point override (or on Windows, where
+        // multi-threaded environment mutation cannot be ruled out while RustRed
+        // reads `RUSTRED_PROBE_POINT` inside `Probe::new`), the session neither
+        // reads nor writes flattened rules, matching its native tables.
+        let overrides_before = crate::native::probe_override_events();
+        let replay = !cfg!(windows) && !crate::native::probe_override_active();
+        let mut cached = if replay {
+            self.families
+                .lock()
+                .map_err(|_| Error::Reduction("reduction session poisoned".into()))?
+                .get(&key)
+                .and_then(|bucket| bucket.iter().find(|(f, _)| same_family(f, family)))
+                .map(|(_, reduction)| reduction.clone())
+                .unwrap_or_default()
+        } else {
+            Reduction::default()
+        };
         let missing = targets
             .iter()
             .filter(|i| !cached.rules.contains_key(*i))
@@ -1000,6 +1009,12 @@ impl ReductionBackend for ReductionSession<'_> {
             cached.nonzero_conditions.dedup();
             // Merged tables must remain acyclic and cover every requested RHS.
             cached.expand_many(targets)?;
+            if !replay
+                || crate::native::probe_override_active()
+                || crate::native::probe_override_events() != overrides_before
+            {
+                return Ok(cached);
+            }
             let mut families = self
                 .families
                 .lock()

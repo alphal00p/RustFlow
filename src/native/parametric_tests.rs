@@ -14,6 +14,9 @@ fn native_family() -> rustred::family::IntegralFamily {
         .unwrap()
         .family
 }
+fn permit() -> memo::ProbePermit {
+    memo::test_permit().expect("tests run without a probe override")
+}
 pub(super) fn setup() -> SourceSystem<9> {
     SourceSystem::from_family_with_lorentz(&native_family(), false).unwrap()
 }
@@ -36,6 +39,19 @@ fn polynomial(
         p.append_monomial(Integer::from(constant), &exponents);
     }
     p
+}
+fn copy<const N: usize>(rule: &SectorRule<N>) -> SectorRule<N> {
+    SectorRule {
+        candidate: RuleCandidate {
+            case: rule.candidate.case.clone(),
+            target: rule.candidate.target,
+            rhs: rule.candidate.rhs.clone(),
+            sources: rule.candidate.sources.clone(),
+            stats: rule.candidate.stats,
+        },
+        exceptions: rule.exceptions.clone(),
+        dispatch_policy: rule.dispatch_policy,
+    }
 }
 pub(super) fn rule(sources: &SourceSystem<9>, delta: i16) -> SectorRule<9> {
     let case: Case<9> = CoordinateCase::new(std::array::from_fn(|i| (!sector()[i]).then_some(0)))
@@ -178,6 +194,7 @@ fn bank_is_bound_to_source_and_order() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "native session replay is disabled on Windows")]
 fn memo_requires_the_same_specialized_source_and_search_domain() {
     let family = native_family();
     let epsilon = Rational::from((1, 2700));
@@ -208,6 +225,7 @@ fn memo_requires_the_same_specialized_source_and_search_domain() {
             ray,
             vec![rule(&sources, -1)],
             std::time::Duration::from_millis(1),
+            permit(),
         ),
         memo::Rules::Shared(_)
     ));
@@ -321,7 +339,8 @@ fn generated_tadpole_ray_matches_exact_gamma_recurrence() {
         assert_eq!(bank.generated, expected_searches);
         (applied.terms, applied.conditions)
     };
-    assert_eq!(specialize(1), specialize(0));
+    let second_searches = usize::from(cfg!(windows));
+    assert_eq!(specialize(1), specialize(second_searches));
 
     // A completed positive ray in the session must not bypass a new caller's
     // cooperative deadline or RSS scope. Use a fresh local bank for each call.
@@ -407,7 +426,9 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
         },
     );
     assert!(matches!(bounded, Err(SectorSolveError::CaseBudget { .. })));
-    let partial = generic_rules(&solver, 3, 1);
+    // A deterministic case budget keeps the admitted prefix and may share it.
+    let (partial, deterministic) = generic_rules(&solver, 3, 1);
+    assert!(deterministic);
     assert_eq!(partial.len(), 1);
     assert!(!partial[0].candidate.sources.is_empty());
 
@@ -438,7 +459,7 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
     let mut bank = Bank::new(&sources, &solver, None);
     // Inject the deliberately partial two-line domain to exercise exactly the
     // same dispatch/fallback path as production's four-line generic tier.
-    bank.generic = Some(partial);
+    bank.generic = Some(memo::Rules::Local(partial.iter().map(copy).collect()));
     let direct = bank
         .try_reduce(covered, &sources, &solver, 3)
         .unwrap()
@@ -456,6 +477,44 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
     );
     assert_eq!(bank.missed, 1);
     assert!(direct.conditions.iter().any(|p| !p.is_constant()));
+
+    // The same partial prefix replayed from a session behaves identically.
+    let shared_sources =
+        Arc::new(SourceSystem::<2>::from_family_with_lorentz(&converted.family, false).unwrap());
+    let shared_solver =
+        SectorSolver::new(&shared_sources, [true; 2], SectorConfig::default()).unwrap();
+    let table = memo::Memo::default();
+    let zero = Arc::from([]);
+    let bound = table.bind(
+        converted.family.fingerprint(),
+        Some(&epsilon),
+        &shared_sources,
+        &zero,
+        3,
+    );
+    if cfg!(windows) {
+        assert!(bound.is_none());
+    } else {
+        let bound = bound.unwrap();
+        let order = shared_solver.ordering().clone();
+        assert!(matches!(
+            bound.admit_generic(
+                &order,
+                partial.iter().map(copy).collect(),
+                std::time::Duration::from_millis(1),
+                permit()
+            ),
+            memo::Rules::Shared(_)
+        ));
+        let mut replayed = Bank::new(&shared_sources, &shared_solver, Some(bound));
+        replayed.generic = Some(memo::Rules::Shared(bound.find_generic(&order).unwrap()));
+        let again = replayed
+            .try_reduce(covered, &shared_sources, &shared_solver, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.terms, direct.terms);
+        assert_eq!(again.conditions, direct.conditions);
+    }
 
     // Independently reduce both identities with the default concrete backend.
     // Its rules need not have the same RHS or choose the same local equation.
@@ -515,4 +574,60 @@ fn four_line_domains_are_reused_while_three_line_sectors_keep_rays() {
             .is_some()
     );
     assert_eq!((bank.domains, bank.domain_hits, bank.generated), (0, 0, 1));
+}
+
+#[test]
+fn only_complete_or_case_budget_domains_are_deterministic() {
+    let sources = setup();
+    for (result, shared) in [
+        (Ok(()), true),
+        (
+            Err(SectorSolveError::CaseBudget {
+                solved: 1,
+                pending: 2,
+            }),
+            true,
+        ),
+        (
+            Err(SectorSolveError::Numeric(SolverError::UnluckySample)),
+            false,
+        ),
+        (
+            Err(SectorSolveError::Numeric(SolverError::InvalidInput(
+                "other".into(),
+            ))),
+            false,
+        ),
+    ] {
+        let (admitted, deterministic) = generic_outcome::<9>(result, vec![rule(&sources, -1)]);
+        assert_eq!(deterministic, shared);
+        // Other failures never install a partially searched prefix.
+        assert_eq!(admitted.len(), usize::from(shared));
+    }
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "native session replay is disabled on Windows")]
+fn four_line_domains_are_shared_across_banks_of_one_session() {
+    let sources = Arc::new(setup());
+    let four = [true, true, false, false, true, false, true, false, false];
+    let table = memo::Memo::default();
+    let zero = Arc::from([]);
+    let targets = [[2, 2, -3, 0, 2, 0, 2, 0, 0], [2, 2, -4, 0, 2, 0, 2, 0, 0]];
+    let mut outcomes = Vec::new();
+    for expected_domains in [1, 0] {
+        let solver = SectorSolver::new(&sources, four, SectorConfig::default()).unwrap();
+        let bound = table.bind("four_line_fixture", None, &sources, &zero, 3);
+        let mut bank = Bank::new(&sources, &solver, bound);
+        let applied = targets
+            .iter()
+            .map(|t| bank.try_reduce(*t, &sources, &solver, 3).unwrap().unwrap())
+            .map(|a| (a.terms, a.conditions))
+            .collect::<Vec<_>>();
+        assert_eq!((bank.domains, bank.domain_hits), (expected_domains, 2));
+        outcomes.push(applied);
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+    let telemetry = table.telemetry();
+    assert_eq!((telemetry.generic.admitted, telemetry.generic.hits), (1, 1));
 }
