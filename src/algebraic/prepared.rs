@@ -210,8 +210,80 @@ impl AlgebraicKinematicSystem {
 }
 
 impl PreparedAlgebraicConnection {
+    /// The version of the format of [`Self::to_bytes`]. A reader refuses the
+    /// bytes of every other version.
+    pub const FORMAT_VERSION: u32 = super::stored::FORMAT_VERSION;
+
+    /// The source digest of this RustFlow, which [`Self::to_bytes`] stores and
+    /// [`Self::from_bytes`] requires. A caller that keeps the bytes in files can
+    /// put it into their names, so that builds of different RustFlow sources
+    /// sharing a directory do not replace each other's files.
+    pub const SOURCE_DIGEST: &'static str = env!("PORT_SOURCE_DIGEST");
+
     pub(crate) fn connection(&self) -> Arc<ExactConnection> {
         self.connection.clone()
+    }
+
+    /// The symbols, dimension and highest epsilon order of this connection:
+    /// what [`Self::from_bytes`] compares.
+    pub fn signature(&self) -> ConnectionSignature {
+        super::stored::signature(&self.connection, self.epsilon)
+    }
+
+    /// The exact data of this connection as bytes, for [`Self::from_bytes`] in
+    /// this or another process, on this or another platform. `key` is stored
+    /// with them, and a reader must give the same; it may be empty.
+    ///
+    /// The bytes start with a magic and [`Self::FORMAT_VERSION`] and hold a
+    /// BLAKE3 hash of the rest; the rest is the source digest of this RustFlow,
+    /// the key, the [`signature`](Self::signature) with the symbols by their
+    /// full names, and the exact data. Integers are stored as 64-bit integers or
+    /// by their decimal digits and indices as 64-bit integers: the bytes do not
+    /// depend on the platform or on Symbolica's arithmetic backend. They are
+    /// the same for the same connection and key. The two-loop Higgs+jet system
+    /// (447 masters, a million numerator terms) takes 6.9 MB.
+    pub fn to_bytes(&self, key: &[u8]) -> Result<Vec<u8>> {
+        super::stored::write(&self.connection, self.epsilon, key)
+    }
+
+    /// Read a connection that [`Self::to_bytes`] wrote, for a system of the
+    /// given signature, with the same `key`: in a new process it replaces
+    /// [`AlgebraicKinematicSystem::prepare_connection`], and the matrix entries
+    /// need not even be parsed. The connection gives the same restrictions,
+    /// kernels and transports, to the last bit, as the one that was written.
+    ///
+    /// Every failure is an [`Error::Cache`], never a panic. Bytes that are
+    /// damaged, truncated, extended, foreign or of another version are refused by
+    /// the magic, the format version and the hash; bytes of another RustFlow
+    /// source or another key by the header; a connection of another system by
+    /// the signature: the full names of the epsilon symbol, of the variables (as
+    /// a set: Symbolica orders symbols as each process defined them, and the
+    /// connection read keeps the writer's order) and of the roots (in their
+    /// order), the dimension and the number of epsilon orders, with no name
+    /// twice. Bytes behind a valid hash that `to_bytes` did not write are
+    /// checked in one pass for what the restrictions and the kernel rely on:
+    /// indices in range, the orders and degrees of polynomials and positions,
+    /// factor lists with ascending distinct indices and powers within the bounds
+    /// of a construction, sums of powers that fit their integers, nonzero
+    /// radicands, integers and rationals in canonical form. They are refused
+    /// where they would make the restrictions or the kernel panic or work
+    /// without bound; passing is not a proof that they are the data of a
+    /// construction. No length that the bytes state is allocated before the bytes
+    /// are there. A caller can treat every error as a reason to prepare the
+    /// connection again.
+    ///
+    /// The reader does not compare the matrix entries: a connection of other
+    /// equations with the same signature is accepted. Telling equations apart is
+    /// the caller's job, with a key that identifies them, for example a hash of
+    /// their source. Neither does it check the version of Symbolica: the data
+    /// are exact, and another version can at most order equal data differently
+    /// in a new preparation. A connection is read with the symbols of the
+    /// signature; no symbol is defined.
+    pub fn from_bytes(bytes: &[u8], signature: &ConnectionSignature, key: &[u8]) -> Result<Self> {
+        Ok(Self {
+            connection: Arc::new(super::stored::read(bytes, signature, key)?),
+            epsilon: signature.epsilon,
+        })
     }
 
     /// The exact pullback to the straight segment from `start` to `end`,

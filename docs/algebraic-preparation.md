@@ -92,3 +92,64 @@ are solved at twice, four times and eight times the working precision when the r
 finder does not converge at that precision, as for close groups of poles. The roots
 are rounded to the working precision. A factor that depends on the value of a
 parameter is known to the precision of that value only, and the failure stands.
+
+## Keeping a connection between processes
+
+`PreparedAlgebraicConnection::to_bytes(key)` writes the exact data of a
+connection, and `from_bytes(bytes, signature, key)` reads them in another
+process, in place of `prepare_connection`; the
+[kernel](algebraic-kernel.md) follows with `AlgebraicKernel::from_prepared`:
+
+```rust,ignore
+let bytes = connection.to_bytes(key)?;    // stored by the caller, e.g. a file
+// later, in another process
+let signature = kinematic.connection_signature(order);
+let connection = PreparedAlgebraicConnection::from_bytes(&bytes, &signature, key)?;
+let kernel = AlgebraicKernel::from_prepared(&connection);
+```
+
+A connection read gives the segments, kernels and transports of the one written,
+to the last bit. A `ConnectionSignature` holds the epsilon symbol, the variables,
+the roots, the dimension and the highest epsilon order, and no matrix entry: a
+caller that knows its symbols can build one and skip parsing the entries.
+
+The bytes are a magic, the format version
+(`PreparedAlgebraicConnection::FORMAT_VERSION`), a BLAKE3 hash of the rest, and
+the rest: the source digest of the RustFlow that wrote them
+(`PreparedAlgebraicConnection::SOURCE_DIGEST`, which a caller can put into file
+names), the caller's key, the
+signature with the symbols by their full names (namespace included), and the exact
+data. Integers are stored as 64-bit integers or by their decimal digits, indices as
+64-bit integers: the bytes do not depend on the platform or on Symbolica's integer
+backend, and a connection written by a native build reads in WebAssembly with the
+same RustFlow source. Writing the same connection with the same key gives the same
+bytes.
+
+The reader refuses, with `Error::Cache` and never a panic: damaged, truncated,
+extended, foreign and other-version bytes (the magic, the format version and the
+hash), another RustFlow source or another key (the header), and the connection of
+another system (the signature: the full names of the epsilon symbol, of the
+variables and of the roots in their order, the dimension and the number of orders,
+with no name twice). The variables are compared as a set of names: Symbolica orders
+symbols as each process defined them, so a reader whose process defined them in
+another order reads the connection all the same, and keeps the writer's order. Bytes
+behind a valid hash that `to_bytes` did not write are checked in one pass for what
+the restrictions and the kernel rely on (indices in range, orders and degrees, factor
+lists with ascending distinct indices and powers within the bounds of a
+construction, sums of powers that fit their integers, nonzero radicands, integers
+and rationals in canonical form), and refused where they would make them panic or
+work without bound; passing is not a proof that they are the data of a construction.
+No length that the bytes state is allocated before the bytes are there: strings are
+borrowed from them. Every refusal can be taken as a reason to prepare the connection
+again. No symbol is defined by a reader: the connection takes those of the
+signature.
+
+The reader does not compare matrix entries. Telling apart equations of the same
+signature is the caller's job, with a key that identifies them, for example a hash
+of their source. Where to keep the bytes, and replacing them atomically, are the
+caller's as well.
+
+On the two-loop Higgs+jet system (447 masters, 15,274 nonzero positions, a
+million numerator terms through six epsilon orders) the connection takes 6.9 MB.
+It is written in 30 ms and read, with all checks, in 50 ms; preparing it takes
+40 s on one thread and 9.5 s on eight, and parsing its equations 2.4 s.
