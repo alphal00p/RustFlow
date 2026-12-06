@@ -897,7 +897,13 @@ impl ReductionBackend for SampledBackend<'_> {
 
 /// Reuse exact rules between differential-closure rounds. Unsolved residuals are
 /// deliberately searched again when requested; they are not cached as masters.
-/// Flattened rules are keyed by the typed family, so families
+///
+/// Native RustRed solves within one session also share exact search outcomes
+/// in RustRed coordinates (successful fixed rays, four-line generic domains,
+/// and numeric batch outcomes, including proved rule-free subsets) under one
+/// per-session byte budget. Each caller converts them with its own family's
+/// parameter map, and every hit returns exactly what the replaced search
+/// would return. Flattened rules are keyed by the typed family, so families
 /// whose symbols print identically never share converted rules.
 pub struct ReductionSession<'a> {
     backend: &'a dyn ReductionBackend,
@@ -927,6 +933,10 @@ impl<'a> ReductionSession<'a> {
             families: Default::default(),
             native_ray_memo: Default::default(),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn native_telemetry(&self) -> crate::native::Telemetry {
+        self.native_ray_memo.telemetry()
     }
 }
 impl ReductionBackend for ReductionSession<'_> {

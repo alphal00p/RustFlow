@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- In-session native reduction reuse: one `ReductionSession` shares exact `solve_numeric_cases` outcomes (identical batches and
+  proved rule-free subsets), four-line generic domains and fixed rays in RustRed coordinates under one per-session byte budget
+  (256 MiB, 8 MiB per artifact), converted per hit with the caller's typed parameter map. Outputs are unchanged; replayed batches
+  report `SectorReduced` with zero seeds and rows. `ReductionSession::reduce` now keys flattened rules by typed family equality.
+  See `docs/native-reduction-graphs.md`.
 - Dispersive mode (`src/dispersive`, `examples/dispersive.rs`): values at fixed `D` from the discontinuity of one line's
   auxiliary-mass equation (exact e-block from a RustRed DE; mod-p structure and MPFR Frobenius families at zero and infinity; soft
   boundary from lower-loop samples with a full-rank and consistency gate; optional native four-loop prism-lane stage; matching at `S`

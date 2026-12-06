@@ -10,6 +10,10 @@ mod symmetry;
 use crate::family::{ConvertedFamily, substitute};
 use crate::reduction::{LinearCombination, Reduction, RustRedBackend};
 use crate::{Error, Integral, IntegralFamily, Progress, Result, RunContext};
+pub(crate) use parametric::memo::Memo as RayMemo;
+#[cfg(test)]
+pub(crate) use parametric::memo::Telemetry;
+pub(crate) use parametric::memo::{probe_override_active, probe_override_events};
 use rayon::prelude::*;
 use rustred::sector::{
     Mask,
@@ -19,8 +23,6 @@ use rustred::solver::{
     CoordinateCase, NumericalExactBackend, SearchOptions, SectorConfig, SectorSolver, SourceSystem,
 };
 use std::collections::{BTreeMap, BTreeSet};
-pub(crate) use parametric::memo::Memo as RayMemo;
-pub(crate) use parametric::memo::{probe_override_active, probe_override_events};
 pub(crate) use substitution::ExactSubstitution;
 use substitution::{AdaptivePlan, Direction, ForwardReason};
 use support_probe::{ProbeBudget, ProofBudget, Witness};
@@ -279,7 +281,15 @@ fn convert_batch<const N: usize>(
     solved: rustred::solver::NumericResult<N>,
     family: &ConvertedFamily,
 ) -> Result<(Reduction, Progress)> {
-    let mut result = Reduction::default();
+    let (raw, completed) = raw_batch(solved)?;
+    Ok((convert_raw(&raw, family), completed))
+}
+/// Keep a concrete native outcome in RustRed coordinates. Session tables
+/// store this form, so every hit is converted with the caller's own typed
+/// reverse parameter map.
+fn raw_batch<const N: usize>(
+    solved: rustred::solver::NumericResult<N>,
+) -> Result<(parametric::memo::RawBatch<N>, Progress)> {
     let completed = Progress::SectorReduced {
         integrals: solved.stats.cases,
         seeds: solved.stats.seeds,
@@ -288,12 +298,12 @@ fn convert_batch<const N: usize>(
         elapsed_ms: solved.stats.elapsed.as_millis(),
         exact_ms: solved.stats.exact_materialization.as_millis(),
     };
-    result.residuals.extend(
-        solved
-            .residuals
-            .into_iter()
-            .map(|c| Integral(c.integral().powers().iter().map(|p| p.value()).collect())),
-    );
+    let residuals = solved
+        .residuals
+        .iter()
+        .map(|c| std::array::from_fn(|i| c.integral().powers()[i].value()))
+        .collect();
+    let mut rules = Vec::with_capacity(solved.rules.len());
     for rule in solved.rules {
         if rule
             .target
@@ -306,23 +316,47 @@ fn convert_batch<const N: usize>(
                 "concrete search returned symbolic indices".into(),
             ));
         }
-        let target = Integral(rule.target.powers().iter().map(|p| p.value()).collect());
+        rules.push(parametric::memo::RawRule {
+            target: std::array::from_fn(|i| rule.target.powers()[i].value()),
+            rhs: rule
+                .rhs
+                .into_iter()
+                .map(|term| {
+                    (
+                        std::array::from_fn(|i| term.integral.powers()[i].value()),
+                        term.coefficient,
+                    )
+                })
+                .collect(),
+        });
+    }
+    Ok((parametric::memo::RawBatch { rules, residuals }, completed))
+}
+fn convert_raw<const N: usize>(
+    raw: &parametric::memo::RawBatch<N>,
+    family: &ConvertedFamily,
+) -> Reduction {
+    let mut result = Reduction::default();
+    result
+        .residuals
+        .extend(raw.residuals.iter().map(|powers| Integral(powers.to_vec())));
+    for rule in &raw.rules {
+        let target = Integral(rule.target.to_vec());
         let mut combination = LinearCombination::new();
-        for term in rule.rhs {
-            let powers: [i16; N] = std::array::from_fn(|i| term.integral.powers()[i].value());
+        for (powers, coefficient) in &rule.rhs {
             let integral = Integral(powers.to_vec());
-            let coefficient = substitute(&term.coefficient.to_expression(), &family.reverse);
+            let converted = substitute(&coefficient.to_expression(), &family.reverse);
             // Native coefficients are already reduced rational
             // polynomials. Replacing their parameter names is
             // bijective and needs no second polynomial gcd.
             if let Some(previous) = combination.get_mut(&integral) {
-                *previous = (&*previous + coefficient).together().cancel();
+                *previous = (&*previous + converted).together().cancel();
             } else {
-                combination.insert(integral, coefficient);
+                combination.insert(integral, converted);
             }
-            if !term.coefficient.denominator.is_constant() {
+            if !coefficient.denominator.is_constant() {
                 result.nonzero_conditions.push(substitute(
-                    &term.coefficient.denominator.to_expression(),
+                    &coefficient.denominator.to_expression(),
                     &family.reverse,
                 ));
             }
@@ -330,7 +364,25 @@ fn convert_batch<const N: usize>(
         combination.retain(|_, c| !c.is_zero());
         result.rules.insert(target, combination);
     }
-    Ok((result, completed))
+    result
+}
+/// A freshly searched batch offered to the session: key, outcome, search time
+/// and the provenance of its modular probe.
+type FreshBatch<const N: usize> = (
+    Vec<[i16; N]>,
+    parametric::memo::RawBatch<N>,
+    std::time::Duration,
+    parametric::memo::ProbePermit,
+);
+/// Sorted, deduplicated fixed indices of one native batch: the session key.
+fn batch_key<const N: usize>(cases: &[CoordinateCase<N>]) -> Vec<[i16; N]> {
+    let mut key = cases
+        .iter()
+        .map(|case| std::array::from_fn(|i| case.integral().powers()[i].value()))
+        .collect::<Vec<[i16; N]>>();
+    key.sort_unstable();
+    key.dedup();
+    key
 }
 const GUARD_BATCH: usize = 4096;
 
@@ -584,8 +636,10 @@ fn solve<const N: usize>(
     // The ordinary constructor below fixes every sector search policy except
     // the integral order and the zero census authenticated here. Custom
     // identities and cut measures keep their independent search behavior.
-    let memo = if options.parametric_rules && cuts.is_none() && seed.is_none() && provider.is_none()
-    {
+    // The session tables hold RustRed-coordinate rays, generic domains and
+    // numeric batch outcomes, so they are used with or without parametric
+    // rules; ineligible calls never bind and do no extra work.
+    let memo = if cuts.is_none() && seed.is_none() && provider.is_none() {
         context.native_ray_memo()
     } else {
         None
@@ -1021,7 +1075,11 @@ fn solve<const N: usize>(
             // Merge in stable order, preserving deterministic exact rules and
             // the same restart semantics as the sequential implementation.
             for wave in jobs.chunks(options.native_workers) {
-                let solve = |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>)| {
+                // Deliver every start event, and observe any cancellation it
+                // requests, before this wave searches: no progress callback
+                // runs concurrently with a worker's RustRed search. With one
+                // worker this is the previous start/search sequence.
+                for (sector, cases) in wave {
                     context.emit(Progress::SectorReduction {
                         active_lines: sector.iter().filter(|&&v| v).count(),
                         integrals: cases.len(),
@@ -1029,26 +1087,74 @@ fn solve<const N: usize>(
                     })?;
                     // A progress callback may request cancellation itself.
                     context.cancellation.check()?;
-                    let (solved, _) = parametric::memo::solve_numeric_cases_checked(
-                        &solvers[sector],
+                }
+                let solve = |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>)| -> Result<(
+                    Reduction,
+                    Progress,
+                    Option<FreshBatch<N>>,
+                )> {
+                    context.cancellation.check()?;
+                    let solver = &solvers[sector];
+                    // Session replay is exact only for this constructor and
+                    // these search options; eligibility is rechecked per job.
+                    let shared = memo
+                        .as_ref()
+                        .filter(|memo| memo.accepts(&sources, solver, options.max_depth));
+                    let key = shared.map(|_| batch_key(cases));
+                    if let (Some(memo), Some(key)) = (shared, &key)
+                        && let Some(hit) = memo.batch_lookup(solver.ordering(), key)
+                    {
+                        let batch = match hit {
+                            parametric::memo::BatchHit::Exact(raw) => convert_raw(&raw, family),
+                            // RustRed lists unsolved cases in descending order.
+                            parametric::memo::BatchHit::NoRule => Reduction {
+                                residuals: key.iter().rev().map(|p| Integral(p.to_vec())).collect(),
+                                ..Default::default()
+                            },
+                        };
+                        context.cancellation.check()?;
+                        // A replayed batch is reported like a completed search
+                        // that did no work: a fresh search always has seeds > 0.
+                        let completed = Progress::SectorReduced {
+                            integrals: key.len(),
+                            seeds: 0,
+                            rows: 0,
+                            exact_trace_rows: 0,
+                            elapsed_ms: 0,
+                            exact_ms: 0,
+                        };
+                        return Ok((batch, completed, None));
+                    }
+                    // Only a closed, callback-free RustRed search bracketed by
+                    // clean probe checks may be admitted.
+                    let (solved, permit) = parametric::memo::solve_numeric_cases_checked(
+                        solver,
                         cases.to_vec(),
                         SearchOptions {
                             max_depth: Some(options.max_depth),
                             ..Default::default()
                         },
                     );
-                    solved
-                        .map_err(native_error)
-                        .and_then(|solved| convert_batch(solved, family))
+                    let solved = solved.map_err(native_error)?;
+                    let elapsed = solved.stats.elapsed;
+                    let (raw, completed) = raw_batch(solved)?;
+                    let batch = convert_raw(&raw, family);
+                    let fresh = key
+                        .zip(permit)
+                        .map(|(key, permit)| (key, raw, elapsed, permit));
+                    Ok((batch, completed, fresh))
                 };
                 let solutions = if let Some(pool) = &pool {
                     pool.install(|| wave.par_iter().map(solve).collect::<Vec<_>>())
                 } else {
                     wave.iter().map(solve).collect::<Vec<_>>()
                 };
-                for ((_, cases), solved) in wave.iter().zip(solutions) {
-                    let solved = solved?;
-                    let (batch, completed) = solved;
+                for ((sector, cases), solved) in wave.iter().zip(solutions) {
+                    let (batch, completed, fresh) = solved?;
+                    // Admit only complete fresh searches, in stable merge order.
+                    if let (Some(memo), Some((key, raw, elapsed, permit))) = (&memo, fresh) {
+                        memo.batch_admit(solvers[sector].ordering(), key, raw, elapsed, permit);
+                    }
                     for terms in batch.rules.values() {
                         for integral in terms.keys() {
                             let powers: [i16; N] = integral
