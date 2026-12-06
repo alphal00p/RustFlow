@@ -468,6 +468,47 @@ individual rational polynomial operations can still grow with polynomial
 degree and integer height, including on dense plans that admit backward
 substitution.
 
+### Weighted starts in the reach refinement
+
+A weighted output's forward values carry the weights of its starting
+integrals into every product below them, while backward substitution meets
+each weight only once per expanded terminal during the final assembly. The
+refinement therefore tracks, per output bit, which retained nodes are reached
+from a start whose weight is not a rational number (it has a polynomial part
+or a denominator factor), and counts each forward edge visit carrying such a
+bit as six products. Visits reached only from rational-number weights, and
+all unweighted plans, keep the count of one. The decision is per edge, not
+per plan: a non-constant weight on a start that reaches no expensive edge,
+such as a terminal, does not change the choice for the rest of the plan.
+
+The factor comes from the D186 and D187 weighted plans that had become
+forward after the reach refinement. Timed with both forced traversals, which
+gave identical exact rows, every such plan taking longer than 0.1 seconds is
+faster backward, by 4 to 57 times over two measurement rounds, and returns to
+backward for any factor of at least 3. The few plans that are faster forward
+take under 0.06 seconds. The weighted variants of the authenticated D187 20-root stage (one
+terminal start, or every start, weighted by a rational function) stay
+forward below a factor of 11.6, and the weighted sparse cancellation control
+below 14.3.
+
+The refinement works on the retained nodes only, with one mask word per
+retained node and, in batches that contain a retained non-constant start, a
+second one. The terminal bitsets of the earlier pass are released before
+these masks are allocated, so the two phases never hold more than the
+eight-MiB live-word limit together. Every word operation is charged against
+the sixteen-million-word budget left after the earlier pass: the index scan,
+the per-batch clears and reads of each mask, start writes, edge visits,
+heavy-mask propagation, one heavy flag per batch, and the classification
+of each retained start's weight (one word, or one per variable for a single
+numerator term without denominator factors). Cancellation is polled at every
+output of the pricing pass as well as within long start lists. Unpriced reach is checked against the budget first.
+Pricing, planned before the batches run, is used only if it also fits;
+otherwise the unpriced bound and decision are kept, and if even unpriced
+reach does not fit the original decision applies. The refinement runs only
+after every earlier refusal has passed and can still stop early. Numeric terminal
+limits keep their requested traversal. The adaptive complete-cache identity
+advanced to `backward-live-v3`; raw search checkpoints keep their identity.
+
 ## Exact coefficient sums
 
 When the summands of a native coefficient sum share certified prime

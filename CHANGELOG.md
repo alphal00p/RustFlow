@@ -21,5 +21,10 @@
   dividing (odd-leading univariate bases; every other case uses the exact division). Outputs are unchanged.
 - Native coefficient sums on the certified prime-base path take the common scalar from the unlifted numerators and reduce
   the final scalar by `gcd(content, gcd(denominators))`, skipping it for unit content; representations are bit-identical.
+- Adaptive exact substitution prices forward edge visits that carry a non-constant start weight as six products in the
+  reach refinement, returning the measured D186/D187 weighted plans to backward while unweighted plans and the weighted
+  D187 20-root witnesses keep their choice. The refinement now runs on retained nodes only, after the row bitsets are
+  released, and charges every word operation (including pricing and weight classification) to the planner's budget, keeping
+  the unpriced decision when pricing does not fit; the adaptive complete-cache identity is now `backward-live-v3`.
 - Validation at a five-loop vacuum node (class 16359, eps = 1/150000, 569 masters): 59.2-63.8 digits agreement with the reference
   tool's sample on the five target masters, 0.57x its CPU time; thread-count and kill/resume identity controls.

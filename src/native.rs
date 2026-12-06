@@ -3402,6 +3402,749 @@ mod tests {
         ));
     }
 
+    /// A hub with `terminals` rational edges, `branches` parents of the hub
+    /// and one root above the branches. Forward substitution of one output
+    /// visits `2 * branches + terminals` edges; backward substitution
+    /// multiplies `terminals * (2 * branches + 1)` coefficients.
+    fn fan_reduction(name: &str, branches: i16, terminals: i16) -> (Reduction, Atom) {
+        let i = |n| Integral(vec![n]);
+        let x = Atom::var(symbol!(name));
+        let hub = i(1000);
+        let mut reduction = Reduction::default();
+        reduction.rules.insert(
+            hub.clone(),
+            (1..=terminals)
+                .map(|n| (i(n), (&x + Atom::num(n)) / (&x * &x + Atom::num(n))))
+                .collect(),
+        );
+        for b in 0..branches {
+            reduction.rules.insert(
+                i(1100 + b),
+                BTreeMap::from([(hub.clone(), Atom::num(1) / (&x + Atom::num(b + 1)))]),
+            );
+        }
+        reduction.rules.insert(
+            i(2000),
+            (0..branches)
+                .map(|b| (i(1100 + b), Atom::num(b + 1)))
+                .collect(),
+        );
+        (reduction, x)
+    }
+
+    fn weighted_direction(
+        expander: &Expander<'_>,
+        inputs: &BTreeMap<Integral, Terms>,
+    ) -> Direction {
+        let roots = inputs
+            .values()
+            .flat_map(Terms::keys)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let (order, retained) = expander.plan(&roots, 1).unwrap();
+        let terminals = retained
+            .iter()
+            .filter(|node| !expander.reduction.rules.contains_key(*node))
+            .count();
+        expander
+            .substitution_direction(&roots, &order, &retained, terminals, Some(inputs))
+            .unwrap()
+    }
+
+    /// Add unit-weight outputs of the hub terminals `1..=count`. They reach no
+    /// edge and keep the coarse bound (retained edges times outputs) above
+    /// half the backward work, so the reach refinement decides.
+    fn with_trivial_outputs(
+        mut inputs: BTreeMap<Integral, Terms>,
+        one: &Coefficient,
+        count: i16,
+    ) -> BTreeMap<Integral, Terms> {
+        for n in 1..=count {
+            let terminal = Integral(vec![n]);
+            inputs.insert(terminal.clone(), BTreeMap::from([(terminal, one.clone())]));
+        }
+        inputs
+    }
+
+    /// The adaptive rows equal both forced traversals exactly.
+    fn assert_weighted_traversals_agree(
+        reduction: &Reduction,
+        inputs: &BTreeMap<Integral, Terms>,
+    ) -> BTreeMap<Integral, Terms> {
+        let context = RunContext::default();
+        let mut adaptive = Expander::new(reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let rows = adaptive.expand_weighted(inputs, 1).unwrap();
+        for limit in [0, usize::MAX] {
+            let mut forced = Expander::new(reduction, &context)
+                .unwrap()
+                .with_max_backward_frontier(limit);
+            assert_expansions_equal(&rows, &forced.expand_weighted(inputs, 1).unwrap());
+        }
+        rows
+    }
+
+    #[test]
+    fn adaptive_weighted_substitution_prices_nonconstant_reach_per_edge() {
+        use substitution::HEAVY_WEIGHT_PRODUCTS as HEAVY;
+        let i = |n| Integral(vec![n]);
+        let (reduction, x) = fan_reduction("heavy_reach::x", 4, 64);
+        let root = i(2000);
+        let context = RunContext::default();
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let one = expander.field.one();
+        let mut weight = |text: &str| {
+            let atom = Atom::parse(text, "heavy_reach", Default::default()).unwrap();
+            (*expander.coefficient(&atom).unwrap()).clone()
+        };
+        let rational = weight("x/(x+1)");
+        let polynomial = weight("x");
+        let huge_scalar = weight("2^300/3^200");
+        let negative_scalar = weight("-7/5");
+        assert!(huge_scalar.is_constant() && negative_scalar.is_constant());
+        assert!(!rational.is_constant() && !polynomial.is_constant());
+        // The rich output plus nine unit-weight terminal outputs.
+        let single = |weight: &Coefficient| {
+            with_trivial_outputs(
+                BTreeMap::from([(
+                    root.clone(),
+                    BTreeMap::from([(root.clone(), weight.clone())]),
+                )]),
+                &one,
+                9,
+            )
+        };
+
+        // The rich output visits 4 + 4 + 64 = 72 retained edges forward.
+        // Backward multiplies 64 + 4 * 64 + 4 * 64 DAG products plus 64 + 9
+        // assembly products, so the forward bound wins unless heavy visits
+        // cost at least 325 / 72 products each.
+        assert!(72 * HEAVY >= 325 && 72 < 325);
+        let mut roots = (1..=9).map(i).collect::<Vec<_>>();
+        roots.push(root.clone());
+        let plan = expander.fresh_plan(&roots, 1).unwrap();
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = plan.direction else {
+            panic!("unexpected unweighted direction: {:?}", plan.direction);
+        };
+        assert_eq!(work.forward_products_bound, 72);
+        assert_eq!(work.backward_products, 576);
+        for light in [&one, &huge_scalar, &negative_scalar] {
+            let inputs = single(light);
+            let Direction::Forward(ForwardReason::RelativeProducts(work)) =
+                weighted_direction(&expander, &inputs)
+            else {
+                panic!("constant weights keep the reach bound");
+            };
+            assert_eq!(work.forward_products_bound, 72);
+            assert_weighted_traversals_agree(&reduction, &inputs);
+        }
+        for heavy in [&rational, &polynomial] {
+            let inputs = single(heavy);
+            assert!(weighted_direction(&expander, &inputs).is_backward());
+            let rows = assert_weighted_traversals_agree(&reduction, &inputs);
+            assert_eq!(rows[&root].len(), 64);
+        }
+
+        // A non-constant weight on a terminal start reaches no edge. The rich
+        // output still carries a unit weight and keeps the forward choice.
+        let terminal = i(1);
+        let mut inputs = single(&one);
+        inputs.insert(
+            terminal.clone(),
+            BTreeMap::from([(terminal.clone(), rational.clone())]),
+        );
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) =
+            weighted_direction(&expander, &inputs)
+        else {
+            panic!("a heavy terminal start must not change the rich cone");
+        };
+        assert_eq!(work.forward_products_bound, 72);
+        let rows = assert_weighted_traversals_agree(&reduction, &inputs);
+        assert_eq!(rows[&terminal].len(), 1);
+
+        // Only the edges below a heavy start are priced as heavy: the branch
+        // edge and the 64 hub edges, but not the root's four edges or the
+        // other three branch edges. Backward adds 64 assembly products for
+        // each of the two starts: (576 + 2 * 64 + 9) / 2 rounds up to 357.
+        let branch = i(1100);
+        let inputs = with_trivial_outputs(
+            BTreeMap::from([(
+                root.clone(),
+                BTreeMap::from([(root.clone(), one.clone()), (branch, rational.clone())]),
+            )]),
+            &one,
+            9,
+        );
+        let priced = 7 + 65 * HEAVY;
+        let direction = weighted_direction(&expander, &inputs);
+        assert_eq!(direction.is_backward(), priced >= 357, "{direction:?}");
+        assert_weighted_traversals_agree(&reduction, &inputs);
+
+        // Explicit numeric limits select their traversal regardless of weights.
+        let inputs = single(&rational);
+        let roots = roots.as_slice();
+        let (order, retained) = expander.plan(roots, 1).unwrap();
+        for (limit, backward) in [(0, false), (128, true), (usize::MAX, true)] {
+            let limited = Expander::new(&reduction, &context)
+                .unwrap()
+                .with_max_backward_frontier(limit);
+            let direction = limited
+                .substitution_direction(roots, &order, &retained, 64, Some(&inputs))
+                .unwrap();
+            assert_eq!(direction.is_backward(), backward);
+        }
+
+        // Cancellation is still observed by a plan with heavy starts.
+        let cancelled = RunContext::default();
+        cancelled.cancellation.cancel();
+        let interrupted = Expander::new(&reduction, &cancelled)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        assert!(matches!(
+            interrupted.substitution_direction(roots, &order, &retained, 64, Some(&inputs)),
+            Err(Error::Cancelled)
+        ));
+        drop(x);
+    }
+
+    #[test]
+    fn adaptive_weighted_substitution_keeps_wide_heavy_reach_forward() {
+        use substitution::HEAVY_WEIGHT_PRODUCTS as HEAVY;
+        let i = |n| Integral(vec![n]);
+        // The root visits 64 + 64 + 64 = 192 edges forward and each branch
+        // start 65, while backward multiplies 64 + 2 * 64 * 64 DAG products.
+        // Even with every rich start weighted by a rational function, forward
+        // stays cheaper (the all-non-scalar analogue of the D187 20-root
+        // witness). Thirty unit-weight terminal outputs pass the coarse bound.
+        let (reduction, _) = fan_reduction("wide_heavy::x", 64, 64);
+        let root = i(2000);
+        let context = RunContext::default();
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let mut inputs = BTreeMap::new();
+        for (index, start) in [root.clone(), i(1100), i(1101)].into_iter().enumerate() {
+            let text = format!("x/(x+{})", index + 1);
+            let atom = Atom::parse(&text, "wide_heavy", Default::default()).unwrap();
+            let weight = (*expander.coefficient(&atom).unwrap()).clone();
+            inputs.insert(i(3000 + index as i16), BTreeMap::from([(start, weight)]));
+        }
+        let one = expander.field.one();
+        let inputs = with_trivial_outputs(inputs, &one, 30);
+        let forward = 192 + 65 + 65;
+        assert!(forward * HEAVY < (64 + 2 * 64 * 64 + 3 * 64 + 30) / 2);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) =
+            weighted_direction(&expander, &inputs)
+        else {
+            panic!("wide heavy reach must stay forward");
+        };
+        assert_eq!(work.forward_products_bound, forward * HEAVY);
+        assert_weighted_traversals_agree(&reduction, &inputs);
+
+        // Early refusals precede the refinement: many heavy outputs of a wide
+        // shared row exceed the live-entry limit before any reach is priced.
+        let shared = i(300);
+        let dependent = i(301);
+        let reduction = Reduction {
+            rules: BTreeMap::from([
+                (
+                    shared.clone(),
+                    (1..=257).map(|n| (i(n), Atom::num(1))).collect(),
+                ),
+                (
+                    dependent.clone(),
+                    BTreeMap::from([(shared.clone(), Atom::num(2))]),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let mut expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let atom = Atom::parse("x/(x+1)", "wide_heavy", Default::default()).unwrap();
+        let heavy = (*expander.coefficient(&atom).unwrap()).clone();
+        let roots = [shared, dependent];
+        let many = (400..656)
+            .map(|n: i16| {
+                let start = roots[(n % 2) as usize].clone();
+                (i(n), BTreeMap::from([(start, heavy.clone())]))
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(matches!(
+            weighted_direction(&expander, &many),
+            Direction::Forward(ForwardReason::LiveEntries(_))
+        ));
+    }
+
+    #[test]
+    fn adaptive_weighted_cancellation_controls_keep_their_directions() {
+        // The historical coefficient-swell controls, weighted. A shared row
+        // of 48 wide polynomials is reached through 32 branches whose signs
+        // cancel it exactly; the rich output keeps only the residual 3.
+        let i = |n| Integral(vec![n]);
+        let x = Atom::var(symbol!("weighted_controls::x"));
+        let scale = Atom::num(Integer::from(2).pow(512));
+        let numerator = (1..=60).fold(Atom::num(1), |sum, degree| {
+            sum + (&scale + Atom::num(degree)) * x.pow(i64::from(degree))
+        });
+        let shared = i(500);
+        let rich = i(600);
+        let residual = i(299);
+        let mut reduction = Reduction::default();
+        reduction.rules.insert(
+            shared.clone(),
+            (1..=48).map(|n| (i(n), numerator.clone())).collect(),
+        );
+        let mut row = BTreeMap::from([(residual.clone(), Atom::num(3))]);
+        for n in 300..332 {
+            row.insert(i(n), Atom::num(1));
+            reduction.rules.insert(
+                i(n),
+                BTreeMap::from([(shared.clone(), Atom::num(if n % 2 == 0 { 1 } else { -1 }))]),
+            );
+        }
+        reduction.rules.insert(rich.clone(), row);
+        let context = RunContext::default();
+        let expander = Expander::new(&reduction, &context)
+            .unwrap()
+            .with_substitution(ExactSubstitution::Adaptive);
+        let mut converter = Expander::new(&reduction, &context).unwrap();
+        let mut weight = |k: usize| {
+            let text = format!("x/(x+{k})");
+            let atom = Atom::parse(&text, "weighted_controls", Default::default()).unwrap();
+            (*converter.coefficient(&atom).unwrap()).clone()
+        };
+
+        // Sparse: one heavy rich output among 70 heavy trivial outputs. Only
+        // the rich output reaches the 113 retained edges, so even priced as
+        // heavy visits the forward bound stays below half the backward work.
+        let mut sparse = (700..770)
+            .map(|n| (i(n), BTreeMap::from([(i(n), weight(n as usize))])))
+            .collect::<BTreeMap<_, _>>();
+        sparse.insert(rich.clone(), BTreeMap::from([(rich.clone(), weight(1))]));
+        let direction = weighted_direction(&expander, &sparse);
+        assert!(
+            matches!(
+                direction,
+                Direction::Forward(ForwardReason::RelativeProducts(_))
+            ),
+            "{direction:?}"
+        );
+        let rows = assert_weighted_traversals_agree(&reduction, &sparse);
+        assert_eq!(rows[&rich].keys().collect::<Vec<_>>(), [&residual]);
+        assert_eq!(
+            coefficient_atom(&rows[&rich][&residual]),
+            coefficient_atom(&expander.field.mul(&weight(1), &expander.field.one())) * Atom::num(3)
+        );
+
+        // Dense: 71 heavy outputs of the same rich start keep backward.
+        let dense = (0..71)
+            .map(|k| {
+                (
+                    i(800 + k),
+                    BTreeMap::from([(rich.clone(), weight(k as usize + 1))]),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(weighted_direction(&expander, &dense).is_backward());
+        let rows = assert_weighted_traversals_agree(&reduction, &dense);
+        assert!(rows.values().all(|row| row.keys().eq([&residual])));
+    }
+
+    /// Run the adaptive planner on weighted inputs and return its direction
+    /// with the test meter's reading, after checking the published limits:
+    /// all word operations, the refinement within its allowance, and the
+    /// simultaneously live bitset words.
+    fn metered_direction(
+        reduction: &Reduction,
+        inputs: &BTreeMap<Integral, Terms>,
+    ) -> (Direction, substitution::meter::Reading) {
+        use substitution::{MAX_LIVE_WORDS, MAX_WORD_OPERATIONS, meter};
+        let context = RunContext::default();
+        let expander = Expander::new(reduction, &context).unwrap();
+        let roots = inputs
+            .values()
+            .flat_map(Terms::keys)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let (order, retained) = expander.plan(&roots, 1).unwrap();
+        let terminals = retained
+            .iter()
+            .filter(|node| !reduction.rules.contains_key(*node))
+            .count();
+        let plan = AdaptivePlan {
+            rules: &reduction.rules,
+            roots: &roots,
+            order: &order,
+            retained: &retained,
+            terminals,
+            weighted: Some(inputs),
+            cancellation: &context.cancellation,
+        };
+        meter::reset();
+        let direction = plan.direction().unwrap();
+        let reading = meter::read();
+        assert!(reading.words <= MAX_WORD_OPERATIONS, "{reading:?}");
+        assert!(reading.peak_live_words <= MAX_LIVE_WORDS, "{reading:?}");
+        if let Some((before, allowance)) = reading.refinement {
+            assert!(
+                before.saturating_add(allowance) <= MAX_WORD_OPERATIONS,
+                "{reading:?}"
+            );
+            assert!(reading.words - before <= allowance, "{reading:?}");
+        }
+        (direction, reading)
+    }
+
+    fn unit_and_x(reduction: &Reduction, name: &str) -> (Coefficient, Coefficient) {
+        let context = RunContext::default();
+        let mut expander = Expander::new(reduction, &context).unwrap();
+        let x = Atom::parse(name, "planner_limits", Default::default()).unwrap();
+        let heavy = (*expander.coefficient(&x).unwrap()).clone();
+        assert!(!heavy.is_constant());
+        (expander.field.one(), heavy)
+    }
+
+    /// `2 -> 1`, a discarded node `0 -> -1 .. -children`, and `outputs` rows:
+    /// the first also starts at 0, the last starts at 2 with weight `x`, every
+    /// other row starts at the terminal 1.
+    fn discarded_order_case(children: i16, outputs: i16) -> (Reduction, BTreeMap<Integral, Terms>) {
+        let i = |n| Integral(vec![n]);
+        let x = Atom::var(symbol!("planner_limits::x"));
+        let mut reduction = Reduction::default();
+        reduction
+            .rules
+            .insert(i(2), BTreeMap::from([(i(1), x.clone())]));
+        reduction.rules.insert(
+            i(0),
+            (1..=children).map(|n| (i(-n), Atom::num(1))).collect(),
+        );
+        let (one, heavy) = unit_and_x(&reduction, "planner_limits::x");
+        let mut inputs = BTreeMap::new();
+        for k in 0..outputs {
+            let mut seeds = Terms::new();
+            if k + 1 == outputs {
+                seeds.insert(i(2), heavy.clone());
+            } else {
+                seeds.insert(i(1), one.clone());
+            }
+            if k == 0 {
+                seeds.insert(i(0), one.clone());
+            }
+            inputs.insert(Integral(vec![1, k]), seeds);
+        }
+        (reduction, inputs)
+    }
+
+    #[test]
+    fn weighted_refinement_stays_within_the_word_budget_over_discarded_nodes() {
+        // Review finding 1: 32,003 ordered nodes, two retained, 16,384 outputs
+        // in 256 batches. Masks cover only the retained nodes, and a heavy
+        // mask is used only in the batch with the heavy start.
+        let (reduction, inputs) = discarded_order_case(32_000, 16_384);
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.backward_products, 16_385);
+        assert_eq!(work.forward_products_bound, 6);
+        let (before, _) = reading.refinement.expect("refinement ran");
+        assert!(reading.words - before < 200_000, "{reading:?}");
+
+        let (reduction, inputs) = discarded_order_case(30_000, 12_800);
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.backward_products, 12_801);
+        assert_eq!(work.forward_products_bound, 6);
+        let (before, _) = reading.refinement.expect("refinement ran");
+        assert!(reading.words - before < 200_000, "{reading:?}");
+    }
+
+    /// A chain `c_L -> ... -> c_1 -> t` of retained nodes. One light output
+    /// starts at the top, the first output of every batch starts at `c_1`
+    /// with weight `x`, and the others start at the terminal `t`.
+    fn retained_chain_case(length: i16, outputs: i16) -> (Reduction, BTreeMap<Integral, Terms>) {
+        let i = |n| Integral(vec![n]);
+        let x = Atom::var(symbol!("planner_limits::y"));
+        let mut reduction = Reduction::default();
+        reduction.rules.insert(i(2), BTreeMap::from([(i(1), x)]));
+        for k in 3..=length + 1 {
+            reduction
+                .rules
+                .insert(i(k), BTreeMap::from([(i(k - 1), Atom::num(1))]));
+        }
+        let (one, heavy) = unit_and_x(&reduction, "planner_limits::y");
+        let mut inputs = BTreeMap::new();
+        for k in 0..outputs {
+            let seeds = if k == 1 {
+                BTreeMap::from([(i(length + 1), one.clone())])
+            } else if k % 64 == 0 {
+                BTreeMap::from([(i(2), heavy.clone())])
+            } else {
+                BTreeMap::from([(i(1), one.clone())])
+            };
+            inputs.insert(Integral(vec![1, k]), seeds);
+        }
+        (reduction, inputs)
+    }
+
+    #[test]
+    fn weighted_pricing_yields_to_unpriced_reach_at_the_word_budget() {
+        use substitution::HEAVY_WEIGHT_PRODUCTS as HEAVY;
+        // Small chain: pricing fits. The top output visits 2,000 edges and
+        // each of the 47 heavy outputs one edge.
+        let (reduction, inputs) = retained_chain_case(2_000, 3_000);
+        let (direction, _) = metered_direction(&reduction, &inputs);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.forward_products_bound, 2_000 + 47 * HEAVY);
+
+        // 12,001 retained nodes in 282 batches: unpriced reach is bounded by
+        // about 10.2 million word operations and pricing by about as many
+        // again, more than the allowance of 15.9 million, so the planner
+        // keeps the unpriced decision and bound. Every batch still clears and
+        // reads each retained mask.
+        let (reduction, inputs) = retained_chain_case(12_000, 18_000);
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.forward_products_bound, 12_000 + 282);
+        let (before, allowance) = reading.refinement.expect("refinement ran");
+        assert!(reading.words - before > 282 * 2 * 12_001, "{reading:?}");
+        assert!(allowance < 2 * 10_000_000);
+
+        // 20,001 retained nodes in 469 batches: even unpriced reach exceeds
+        // the allowance, so the refinement declines and backward remains.
+        let (reduction, inputs) = retained_chain_case(20_000, 30_000);
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        assert!(direction.is_backward(), "{direction:?}");
+        let (before, _) = reading.refinement.expect("refinement considered");
+        assert!(reading.words - before < 100, "{reading:?}");
+    }
+
+    #[test]
+    fn classification_of_wide_single_term_weights_is_charged() {
+        let i = |n| Integral(vec![n]);
+        let x = Atom::var(symbol!("planner_limits::z"));
+        let mut reduction = Reduction::default();
+        reduction.rules.insert(i(2), BTreeMap::from([(i(1), x)]));
+        let (one, rational) = unit_and_x(&reduction, "planner_limits::z/(planner_limits::z+1)");
+        assert_eq!(rational.constant_check_work(), 1);
+        // One numerator monomial in 4,096 variables: is_constant may scan
+        // every exponent.
+        let variables: Arc<Vec<PolyVariable>> = Arc::new(
+            (0..4096)
+                .map(|k| {
+                    PolyVariable::Symbol(
+                        Atom::parse(
+                            &format!("planner_limits::w{k}"),
+                            "planner_limits",
+                            Default::default(),
+                        )
+                        .unwrap()
+                        .get_symbol()
+                        .unwrap(),
+                    )
+                })
+                .collect(),
+        );
+        let mut numerator =
+            symbolica::poly::polynomial::MultivariatePolynomial::<IntegerRing, u16>::new(
+                &Z, None, variables,
+            );
+        let mut exponents = vec![0u16; 4096];
+        exponents[4095] = 1;
+        numerator.append_monomial(Integer::one(), &exponents);
+        let wide = Coefficient::from_num_den(numerator.clone(), numerator.one());
+        assert!(!wide.is_constant());
+        assert_eq!(wide.constant_check_work(), 4096);
+        // 4,000 wide weights on the terminal reach no edge; their
+        // classification alone would exceed the word budget, so pricing is
+        // skipped and the unpriced bound of the single light output remains.
+        let mut inputs =
+            BTreeMap::from([(Integral(vec![1, 0]), BTreeMap::from([(i(2), one.clone())]))]);
+        for k in 1..=4_000 {
+            inputs.insert(Integral(vec![1, k]), BTreeMap::from([(i(1), wide.clone())]));
+        }
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.forward_products_bound, 1);
+        assert!(reading.words > 4_096, "{reading:?}");
+    }
+
+    #[test]
+    fn terminal_bitsets_are_released_before_the_refinement_masks() {
+        use substitution::MAX_LIVE_WORDS;
+        // Review finding 2: 8,000 terminals (125 words per row), 8,001
+        // distinct seed rows that stay live through weighted assembly, and a
+        // discarded node with 23,998 children (32,000 ordered nodes).
+        let i = |n| Integral(vec![n]);
+        let x = Atom::var(symbol!("planner_limits::v"));
+        let mut reduction = Reduction::default();
+        reduction.rules.insert(i(8001), BTreeMap::from([(i(1), x)]));
+        reduction
+            .rules
+            .insert(i(0), (1..=23_998).map(|n| (i(-n), Atom::num(1))).collect());
+        let (one, heavy) = unit_and_x(&reduction, "planner_limits::v");
+        let mut inputs = BTreeMap::new();
+        for node in 1..=8001 {
+            let weight = if node == 8001 { &heavy } else { &one };
+            let mut seeds = BTreeMap::from([(i(node), weight.clone())]);
+            if node == 1 {
+                seeds.insert(i(0), one.clone());
+            }
+            inputs.insert(Integral(vec![1, node]), seeds);
+        }
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.backward_products, 8_002);
+        assert_eq!(work.peak_live_entries, 16_003);
+        assert_eq!(work.forward_products_bound, 6);
+        // 8,001 rows of 125 words plus the assembly scratch row; the masks
+        // (two words per retained node) are allocated only after release.
+        assert_eq!(reading.peak_live_words, 8_001 * 125 + 125);
+        assert!(reading.peak_live_words + 2 * 32_000 > MAX_LIVE_WORDS);
+
+        // Row by row: 8,200 live terminal rows of 129 words exceed the limit
+        // at row 8,129, which is refused before allocating it.
+        let reduction = Reduction::default();
+        let one = Expander::new(&reduction, &RunContext::default())
+            .unwrap()
+            .field
+            .one();
+        let inputs = (1..=8_200)
+            .map(|n| (Integral(vec![1, n]), BTreeMap::from([(i(n), one.clone())])))
+            .collect::<BTreeMap<_, _>>();
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        assert!(
+            matches!(direction, Direction::Forward(ForwardReason::BitsetLimit)),
+            "{direction:?}"
+        );
+        assert_eq!(reading.peak_live_words, (MAX_LIVE_WORDS / 129) * 129);
+        assert!(reading.refinement.is_none());
+    }
+
+    /// The review's all-light boundary: `2 -> 1`, 4,018 outputs (every 64th
+    /// starts at 2, the others at the terminal 1), and unit weights on a map of
+    /// 3,977 variables, so each classification may scan 3,977 exponents.
+    fn wide_unit_weight_case() -> (Reduction, BTreeMap<Integral, Terms>) {
+        let i = |n| Integral(vec![n]);
+        let sum = (0..3977)
+            .map(|k| format!("planner_wide::s{k}"))
+            .collect::<Vec<_>>()
+            .join("+");
+        let mut reduction = Reduction::default();
+        reduction.rules.insert(
+            i(2),
+            BTreeMap::from([(
+                i(1),
+                Atom::parse(&sum, "planner_wide", Default::default()).unwrap(),
+            )]),
+        );
+        let one = Expander::new(&reduction, &RunContext::default())
+            .unwrap()
+            .field
+            .one();
+        assert_eq!(one.constant_check_work(), 3977);
+        let inputs = (0..4018)
+            .map(|k: i16| {
+                let start = if k % 64 == 0 { i(2) } else { i(1) };
+                (Integral(vec![1, k]), BTreeMap::from([(start, one.clone())]))
+            })
+            .collect();
+        (reduction, inputs)
+    }
+
+    #[test]
+    fn pricing_table_work_is_charged_at_the_word_budget() {
+        use substitution::MAX_WORD_OPERATIONS;
+        let (reduction, inputs) = wide_unit_weight_case();
+        let (direction, reading) = metered_direction(&reduction, &inputs);
+        let Direction::Forward(ForwardReason::RelativeProducts(work)) = direction else {
+            panic!("unexpected direction: {direction:?}");
+        };
+        assert_eq!(work.backward_products, 4_019);
+        assert_eq!(work.forward_products_bound, 63);
+
+        // Independent model. Order [1, 2], both retained; 4,018 starts in 63
+        // batches; one raw edge; one terminal word.
+        let (order, retained, starts, batches, raw_edges) = (2, 2, 4_018, 63, 1);
+        let planning = (starts + raw_edges) + 2 * (retained + starts);
+        let unpriced_bound = order + retained + batches * (2 * retained + raw_edges) + starts;
+        // The pre-pass may use what is left after reserving one flag write
+        // and one flag read per batch; each retained start costs one visit
+        // and 3,977 exponents.
+        let allowance = MAX_WORD_OPERATIONS - planning - unpriced_bound - 2 * batches;
+        let classified = allowance / (1 + 3977);
+        assert_eq!(classified, 4_017);
+        assert_eq!(reading.classified, classified);
+        // The next start's visit still fits, its classification does not.
+        assert!(allowance % (1 + 3977) >= 1);
+        let visits = classified + 1;
+        // Unpriced reach as executed: index scan, mask creation, 62 clears
+        // and 63 reads of both masks, one edge visit per batch, start writes.
+        let unpriced =
+            order + retained + (batches - 1) * retained + batches * retained + batches + starts;
+        // One flag write per completed batch; pricing stays off, so no reads.
+        let flags = classified / 64;
+        let expected = planning + unpriced + visits + classified * 3977 + flags;
+        assert_eq!(reading.refinement.map(|(before, _)| before), Some(planning));
+        assert_eq!(reading.words, expected, "{reading:?}");
+        assert!(expected <= MAX_WORD_OPERATIONS);
+    }
+
+    #[test]
+    fn pricing_prepass_observes_cancellation_between_outputs() {
+        use substitution::meter;
+        let (reduction, inputs) = wide_unit_weight_case();
+        let (_, reading) = metered_direction(&reduction, &inputs);
+        let (before, _) = reading.refinement.expect("refinement ran");
+        let context = RunContext::default();
+        let expander = Expander::new(&reduction, &context).unwrap();
+        let roots = inputs
+            .values()
+            .flat_map(Terms::keys)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let (order, retained) = expander.plan(&roots, 1).unwrap();
+        let plan = AdaptivePlan {
+            rules: &reduction.rules,
+            roots: &roots,
+            order: &order,
+            retained: &retained,
+            terminals: 1,
+            weighted: Some(&inputs),
+            cancellation: &context.cancellation,
+        };
+        // Cancel during the first classification of the pricing pre-pass,
+        // after the index scan and the first start visit.
+        let start = before + order.len() + retained.len() + 1;
+        meter::reset();
+        meter::cancel_at(start + 1, context.cancellation.clone());
+        assert!(matches!(plan.direction(), Err(Error::Cancelled)));
+        let words = meter::read().words;
+        assert!(words >= start, "{words}");
+        // At most the classification under way completes, not 4,018 of them.
+        assert!(words < start + 2 * 3978, "{words}");
+    }
+
     #[test]
     fn ranked_forward_rows_match_the_full_scan_with_nested_weighted_seeds() {
         let i = |n| Integral(vec![n]);

@@ -247,7 +247,7 @@ impl ReductionBackend for AdaptiveRustRedBackend {
     fn identity(&self) -> String {
         let mut identity = self.0.identity();
         if self.0.factorized && self.policy() == crate::native::ExactSubstitution::Adaptive {
-            identity.push_str(":backward-live-v2:exact-support-v2");
+            identity.push_str(":backward-live-v3:exact-support-v2");
         }
         identity
     }

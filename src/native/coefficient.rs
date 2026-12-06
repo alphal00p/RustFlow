@@ -50,6 +50,22 @@ impl Coefficient {
         self.value.is_zero()
     }
 
+    /// Whether the value is a rational number, with no polynomial part or
+    /// denominator factor in any variable.
+    pub(super) fn is_constant(&self) -> bool {
+        self.value.denominators.is_empty() && self.value.numerator.is_constant()
+    }
+
+    /// An upper bound on the word operations of `is_constant`: a single
+    /// numerator term without denominator factors scans every exponent.
+    pub(super) fn constant_check_work(&self) -> usize {
+        if !self.value.denominators.is_empty() || self.value.numerator.nterms() != 1 {
+            1
+        } else {
+            self.value.numerator.nvars().max(1)
+        }
+    }
+
     fn shares_prime_bases_with(&self, other: &Self) -> bool {
         self.reduced_prime_bases
             && other.reduced_prime_bases
