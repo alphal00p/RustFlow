@@ -71,7 +71,7 @@
 - `AlgebraicKinematicSystem::prepare_connection` and `PreparedAlgebraicConnection::prepare_segment`: one exact preparation of an
   algebraic system for any number of straight segments, instead of a pullback and a preparation for each. Exact pole factors
   whose roots do not converge at the working precision are solved with more bits. See `docs/algebraic-preparation.md`.
-- `PreparedAlgebraicConnection::{to_bytes, from_bytes, signature}`, `AlgebraicKinematicSystem::connection_signature` and
+- `PreparedAlgebraicConnection::{to_bytes, from_bytes, signature, FORMAT_VERSION, SOURCE_DIGEST}`, `AlgebraicKinematicSystem::connection_signature` and
   `algebraic::ConnectionSignature`: a prepared connection as bytes, read back in another process (or in WebAssembly) in place
   of `prepare_connection`, with the same transports to the last bit. Versioned and hashed; the reader refuses another format,
   RustFlow source, caller key or signature (symbols by name, dimension, orders) and malformed data with `Error::Cache`, never a

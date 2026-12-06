@@ -214,6 +214,12 @@ impl PreparedAlgebraicConnection {
     /// bytes of every other version.
     pub const FORMAT_VERSION: u32 = super::stored::FORMAT_VERSION;
 
+    /// The source digest of this RustFlow, which [`Self::to_bytes`] stores and
+    /// [`Self::from_bytes`] requires. A caller that keeps the bytes in files can
+    /// put it into their names, so that builds of different RustFlow sources
+    /// sharing a directory do not replace each other's files.
+    pub const SOURCE_DIGEST: &'static str = env!("PORT_SOURCE_DIGEST");
+
     pub(crate) fn connection(&self) -> Arc<ExactConnection> {
         self.connection.clone()
     }

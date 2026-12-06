@@ -115,7 +115,9 @@ caller that knows its symbols can build one and skip parsing the entries.
 
 The bytes are a magic, the format version
 (`PreparedAlgebraicConnection::FORMAT_VERSION`), a BLAKE3 hash of the rest, and
-the rest: the source digest of the RustFlow that wrote them, the caller's key, the
+the rest: the source digest of the RustFlow that wrote them
+(`PreparedAlgebraicConnection::SOURCE_DIGEST`, which a caller can put into file
+names), the caller's key, the
 signature with the symbols by their full names (namespace included), and the exact
 data. Integers are stored as 64-bit integers or by their decimal digits, indices as
 64-bit integers: the bytes do not depend on the platform or on Symbolica's integer
