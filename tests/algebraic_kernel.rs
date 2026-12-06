@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 use symbolica::domains::float::RealLike;
 use symbolica::prelude::*;
 use symbolica_amflow::algebraic::{
-    AlgebraicKernel, AlgebraicKinematicSystem, CanonicalAlgebraicSystem, KernelRequest,
-    KernelSolution, SquareRoot,
+    AlgebraicKernel, AlgebraicKinematicSystem, CanonicalAlgebraicSystem, ConnectionSignature,
+    KernelRequest, KernelSolution, PathPrescription, PreparedAlgebraicConnection, SideRule,
+    SquareRoot,
 };
 use symbolica_amflow::kinematics::KinematicSystem;
 use symbolica_amflow::transport_cache::*;
@@ -1285,6 +1286,342 @@ fn a_prepared_segment_is_the_prepared_pullback() {
     let a = fixture.general(&segment, &values, 40).unwrap();
     let b = fixture.general(&pulled, &values, 40).unwrap();
     assert!(distance(&a, &b) < 1e-40);
+}
+
+// ---------------------------------------------------------------------------
+// Stored connections
+// ---------------------------------------------------------------------------
+
+/// The connection read back from its bytes, which it writes again unchanged.
+fn stored(prepared: &PreparedAlgebraicConnection, key: &[u8]) -> PreparedAlgebraicConnection {
+    let bytes = prepared.to_bytes(key).unwrap();
+    let read = PreparedAlgebraicConnection::from_bytes(&bytes, &prepared.signature(), key).unwrap();
+    assert_eq!(read.to_bytes(key).unwrap(), bytes);
+    read
+}
+
+/// The restrictions of two connections to one segment are the same system.
+fn same_segment(
+    a: &PreparedAlgebraicConnection,
+    b: &PreparedAlgebraicConnection,
+    start: &BTreeMap<Symbol, Atom>,
+    end: &BTreeMap<Symbol, Atom>,
+    order: usize,
+) {
+    let segment = |connection: &PreparedAlgebraicConnection| {
+        connection
+            .prepare_segment(
+                symbol("path_parameter"),
+                start,
+                end,
+                order,
+                &RunContext::default(),
+            )
+            .unwrap()
+    };
+    let (a, b) = (segment(a), segment(b));
+    let (a, b) = (a.source(), b.source());
+    assert_eq!(a.system.matrices, b.system.matrices);
+    assert_eq!(a.nonzero_conditions, b.nonzero_conditions);
+    for (a, b) in a.roots.iter().zip(&b.roots) {
+        assert_eq!((a.symbol, &a.radicand), (b.symbol, &b.radicand));
+    }
+}
+
+/// A connection read back from its bytes gives the transports of the one that
+/// was written, to the last bit, with their errors and diagnostics: along real
+/// segments, along a path through a complex point, across a real singular locus
+/// on the side of a prescription, and in the general route. The system has a real
+/// and a complex radicand, inverse powers of both and five epsilon orders.
+#[test]
+fn a_stored_connection_transports_as_the_prepared_one() {
+    let s = system(
+        &[(
+            "x",
+            &[
+                &["1/(x+3)+eps/(x+eps)", "eps^2/(w*(x+9))", "eps^3*w/(x^2+2)"],
+                &["eps*r/(x+5)", "-1/(2*(x+5))+eps^4/w^3", "1/r+eps^3/(x+1/7)"],
+                &["eps^2*r*w", "eps", "x/(x^2+x+1)+eps/(1-eps*x)^2"],
+            ],
+        )],
+        &[("r", "x+2"), ("w", "x+𝑖/3")],
+    );
+    let order = 5;
+    let context = RunContext::default();
+    let prepared = s.prepare_connection(order, 1, &context).unwrap();
+    assert_eq!(prepared.signature(), s.connection_signature(order));
+    let read = stored(&prepared, b"held orders");
+    let kernels = [
+        AlgebraicKernel::from_prepared(&prepared),
+        AlgebraicKernel::from_prepared(&read),
+    ];
+    let sheets = germ(&[("r", RootSheet::Principal), ("w", RootSheet::Principal)]);
+    let start = (0..3)
+        .map(|e| (0..3).map(|i| ratio(1 + e + 3 * i, 7 - i)).collect())
+        .collect::<Vec<Vec<C>>>();
+    let errors = zero_errors(&start);
+    for (from, to, through) in [
+        ("1/3", "1/2", None),
+        ("5", "1/50", None),
+        ("1/3", "7", Some("2+𝑖/2")),
+    ] {
+        let waypoints = through
+            .map(|x| vec![point(&[("x", x)])])
+            .unwrap_or_default();
+        for (digits, guard) in [(16, 4), (30, 10)] {
+            let run = |kernel: &AlgebraicKernel| {
+                kernel
+                    .transport_path(
+                        &KernelRequest::new(
+                            &point(&[("x", from)]),
+                            &point(&[("x", to)]),
+                            Some(&sheets),
+                            &start,
+                            &errors,
+                            60,
+                        ),
+                        &waypoints,
+                        &options(digits, guard),
+                        &context,
+                    )
+                    .unwrap()
+            };
+            let what = format!("{from} -> {to} through {through:?}, {digits}+{guard}");
+            identical(&run(&kernels[0]), &run(&kernels[1]), &what);
+        }
+        same_segment(
+            &prepared,
+            &read,
+            &point(&[("x", from)]),
+            &point(&[("x", to)]),
+            order,
+        );
+    }
+    // y = exp(r), r^2 = x - 1 from x = 0 to x = 2 with x + i0.
+    let s = system(&[("x", &[&["1/(2*r)"]])], &[("r", "x-1")]);
+    let prepared = s.prepare_connection(0, 1, &context).unwrap();
+    let read = stored(&prepared, b"");
+    let start = vec![vec![P.exp(&P.complex(0, 1))]];
+    let errors = zero_errors(&start);
+    let prescription = PathPrescription::new(vec![SideRule::Direction(
+        symbolica_amflow::algebraic::ImaginaryDirection {
+            constant: [(symbol("x"), Rational::one())].into_iter().collect(),
+            scaling: BTreeMap::new(),
+        },
+    )]);
+    let run = |prepared: &PreparedAlgebraicConnection| {
+        let (solution, plan) = AlgebraicKernel::from_prepared(prepared)
+            .transport_prescribed(
+                &KernelRequest::new(
+                    &point(&[("x", "0")]),
+                    &point(&[("x", "2")]),
+                    Some(&germ(&[("r", RootSheet::Principal)])),
+                    &start,
+                    &errors,
+                    200,
+                ),
+                &prescription,
+                None,
+                &options(16, 4),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(plan.crossings.len(), 1);
+        (solution, format!("{plan:?}"))
+    };
+    let (a, b) = (run(&prepared), run(&read));
+    identical(&a.0, &b.0, "prescribed crossing");
+    assert_eq!(a.1, b.1);
+}
+
+/// The same for the one-loop Higgs+jet masters between records, and a kernel
+/// built directly gives them too.
+#[test]
+fn a_stored_higgs_jet_connection_transports_as_the_prepared_one() {
+    let fixture = Fixture::load("one-loop");
+    let order = fixture.orders - 1;
+    let context = RunContext::default();
+    let prepared = fixture
+        .system
+        .prepare_connection(order, 1, &context)
+        .unwrap();
+    let read = stored(&prepared, b"one-loop");
+    let kernels = [
+        AlgebraicKernel::from_prepared(&read),
+        AlgebraicKernel::from_prepared(&prepared),
+        kernel(&fixture.system, fixture.orders),
+    ];
+    for (source, target) in [("top-999-6", "top-1002-6"), ("top-129-21", "top-132-21")] {
+        let (start, values) = fixture.record(source);
+        let (end, _) = fixture.record(target);
+        let errors = zero_errors(&values);
+        let germ = fixture.germ();
+        let request = KernelRequest::new(&start, &end, Some(&germ), &values, &errors, 70);
+        for (digits, guard) in [(16, 4), (30, 10)] {
+            let run = |kernel: &AlgebraicKernel| {
+                kernel
+                    .transport(&request, &options(digits, guard), &context)
+                    .unwrap()
+            };
+            let solution = run(&kernels[0]);
+            for kernel in &kernels[1..] {
+                identical(&solution, &run(kernel), &format!("{source} -> {target}"));
+            }
+        }
+        same_segment(&prepared, &read, &start, &end, order);
+    }
+}
+
+/// Bytes that are not those of a connection of this system with this key, or not
+/// all of them, are refused with a cache error, and never panic.
+#[test]
+fn stored_connections_refuse_what_they_must() {
+    let s = system(
+        &[("x", &[&["1/r", "0"], &["eps*(x+1)/r^3", "-x/r^2"]])],
+        &[("r", "x^2-1")],
+    );
+    let signature = s.connection_signature(1);
+    let key = b"key";
+    let bytes = s
+        .prepare_connection(1, 1, &RunContext::default())
+        .unwrap()
+        .to_bytes(key)
+        .unwrap();
+    let refused = |bytes: &[u8], signature: &ConnectionSignature, key: &[u8]| {
+        match PreparedAlgebraicConnection::from_bytes(bytes, signature, key) {
+            Err(Error::Cache(message)) => message,
+            Err(error) => panic!("another error: {error}"),
+            Ok(_) => panic!("accepted"),
+        }
+    };
+    assert!(PreparedAlgebraicConnection::from_bytes(&bytes, &signature, key).is_ok());
+    let reason = |bytes: &[u8], what: &str| {
+        let message = refused(bytes, &signature, key);
+        assert!(message.contains(what), "{what}: {message}");
+    };
+    // Other files and other versions.
+    reason(&[], "not a stored RustFlow connection");
+    reason(
+        b"{\"system\": \"qcd-2l\"}",
+        "not a stored RustFlow connection",
+    );
+    let mut other = bytes.clone();
+    other[20..24].copy_from_slice(&2_u32.to_le_bytes());
+    reason(&other, "format version 2");
+    assert_eq!(PreparedAlgebraicConnection::FORMAT_VERSION, 1);
+    // A flipped bit in every byte of the hash and the data, every truncation and an
+    // extension.
+    for index in 24..bytes.len() {
+        let mut damaged = bytes.clone();
+        damaged[index] ^= 1 << (index % 8);
+        reason(&damaged, "checksum mismatch");
+    }
+    for length in 0..bytes.len() {
+        refused(&bytes[..length], &signature, key);
+    }
+    let mut extended = bytes.clone();
+    extended.push(0);
+    reason(&extended, "checksum mismatch");
+    // Another key, and the connection of another system.
+    for other in [&b""[..], b"kez", b"key "] {
+        assert!(refused(&bytes, &signature, other).contains("another key"));
+    }
+    let changes: [fn(&mut ConnectionSignature); 8] = [
+        |s| s.order += 1,
+        |s| s.order -= 1,
+        |s| s.dimension += 1,
+        |s| s.epsilon = symbol("delta"),
+        |s| s.roots.clear(),
+        |s| s.roots.push(symbol("q")),
+        |s| s.variables.push(symbol("x")),
+        |s| s.variables = vec![symbolica::symbol!("stored_elsewhere::x")],
+    ];
+    for change in changes {
+        let mut other = signature.clone();
+        change(&mut other);
+        let message = refused(&bytes, &other, key);
+        assert!(message.contains("another system"), "{message}");
+    }
+}
+
+/// The complete two-loop system (see the test above): its connection's size, the
+/// time to write and read it, and the transports of both kernels, to the last bit.
+#[test]
+#[ignore = "needs the complete two-loop system and its records; run in release mode"]
+fn the_complete_two_loop_connection_is_stored_and_read() {
+    let (Ok(system), Ok(records)) = (
+        std::env::var("RUSTFLOW_QCD_HJ_SYSTEM"),
+        std::env::var("RUSTFLOW_QCD_HJ_RECORDS"),
+    ) else {
+        panic!("set RUSTFLOW_QCD_HJ_SYSTEM and RUSTFLOW_QCD_HJ_RECORDS");
+    };
+    let text = std::fs::read_to_string(system).unwrap();
+    let clock = std::time::Instant::now();
+    let mut fixture = Fixture::parse(&text);
+    println!("system parsed in {:.2?}", clock.elapsed());
+    let pairs = [
+        ("top-999-6", "top-1002-6"),
+        ("bottom-129-21", "bottom-132-21"),
+    ];
+    let mut read = serde_json::Map::new();
+    for name in pairs.iter().flat_map(|pair| [pair.0, pair.1]) {
+        let path = std::path::Path::new(&records).join(format!("2l-{name}.json"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        read.insert(name.into(), serde_json::from_str(&text).unwrap());
+    }
+    fixture.document["records"] = read.into();
+    let order = fixture.orders - 1;
+    let workers = if LicenseManager::is_licensed() { 8 } else { 1 };
+    let context = RunContext::default();
+    let clock = std::time::Instant::now();
+    let prepared = fixture
+        .system
+        .prepare_connection(order, workers, &context)
+        .unwrap();
+    println!(
+        "connection prepared in {:.1?} on {workers} threads",
+        clock.elapsed()
+    );
+    let key = b"qcd-2l";
+    let clock = std::time::Instant::now();
+    let bytes = prepared.to_bytes(key).unwrap();
+    println!(
+        "written in {:.2?}: {} bytes ({:.2} MB)",
+        clock.elapsed(),
+        bytes.len(),
+        bytes.len() as f64 / 1e6
+    );
+    let signature = fixture.system.connection_signature(order);
+    let clock = std::time::Instant::now();
+    let read_back = PreparedAlgebraicConnection::from_bytes(&bytes, &signature, key).unwrap();
+    println!("read in {:.2?}", clock.elapsed());
+    let clock = std::time::Instant::now();
+    let kernels = [
+        AlgebraicKernel::from_prepared(&read_back),
+        AlgebraicKernel::from_prepared(&prepared),
+    ];
+    println!("two kernels made in {:.3?}", clock.elapsed());
+    assert_eq!(read_back.to_bytes(key).unwrap(), bytes);
+    for (source, target) in pairs {
+        let (start, values) = fixture.record(source);
+        let (end, _) = fixture.record(target);
+        let errors = zero_errors(&values);
+        let germ = fixture.germ();
+        let request = KernelRequest::new(&start, &end, Some(&germ), &values, &errors, 70);
+        for (digits, guard) in [(16, 4), (30, 10)] {
+            let run = |kernel: &AlgebraicKernel| {
+                kernel
+                    .transport(&request, &options(digits, guard), &context)
+                    .unwrap()
+            };
+            identical(
+                &run(&kernels[0]),
+                &run(&kernels[1]),
+                &format!("{source} -> {target}, {digits}+{guard}"),
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

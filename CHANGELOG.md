@@ -71,6 +71,12 @@
 - `AlgebraicKinematicSystem::prepare_connection` and `PreparedAlgebraicConnection::prepare_segment`: one exact preparation of an
   algebraic system for any number of straight segments, instead of a pullback and a preparation for each. Exact pole factors
   whose roots do not converge at the working precision are solved with more bits. See `docs/algebraic-preparation.md`.
+- `PreparedAlgebraicConnection::{to_bytes, from_bytes, signature}`, `AlgebraicKinematicSystem::connection_signature` and
+  `algebraic::ConnectionSignature`: a prepared connection as bytes, read back in another process (or in WebAssembly) in place
+  of `prepare_connection`, with the same transports to the last bit. Versioned and hashed; the reader refuses another format,
+  RustFlow source, caller key or signature (symbols by name, dimension, orders) and malformed data with `Error::Cache`, never a
+  panic, and defines no symbol. Integers are stored independently of the platform and of Symbolica's integer backend. See
+  `docs/algebraic-preparation.md`.
 - Typed boundary evidence: `transport_cache::EvidenceKind` (`Recomputed`, `Supplied`, `KernelEstimate`) with
   `BoundaryAccuracy::{evidence, is_kernel_estimate, kernel_hops}`. Kernel estimates are complete per coefficient and are
   inherited by the next kernel transport without the uniform `10^-verified_digits` floor, so chains of kernel transports do not

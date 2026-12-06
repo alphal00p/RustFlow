@@ -45,7 +45,10 @@ those of the canonical kernel, and are read in the same way; see
 [its table](canonical-kernel.md#interfaces). `AlgebraicKernel` is immutable,
 `Send` and `Sync`: any number of threads can share one.
 `AlgebraicKernel::from_prepared` builds it from an exact preparation that is
-already at hand (see [below](#one-preparation-for-the-general-route)).
+already at hand (see [below](#one-preparation-for-the-general-route)), also one
+that another process wrote to bytes
+([algebraic-preparation.md](algebraic-preparation.md#keeping-a-connection-between-processes)):
+the kernel then takes milliseconds instead of the preparation's seconds.
 
 A flow holds its kernel and adds the checks and the evidence of a boundary
 bank:

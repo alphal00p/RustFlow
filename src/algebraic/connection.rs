@@ -18,13 +18,15 @@
 //! monomials is inverted in the quotient ring, as by the general route.
 //!
 //! The restriction of this form to a straight segment is exact integer
-//! arithmetic on polynomials in one variable, see [`super::segment`].
+//! arithmetic on polynomials in one variable, see [`super::segment`]. The form
+//! is written to bytes and read back by [`super::stored`].
 use super::{
     AlgebraicKinematicSystem, NormalizedRootEntry, SquareRoot, decoded, normalized_root_entry,
     rational, registered_domain_conditions,
 };
 use crate::family::{encode_complex, imaginary_parameter, scalar_symbols};
 use crate::{Error, Result, RunContext};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
@@ -116,14 +118,15 @@ fn total_degree(exponents: &[u16]) -> usize {
 
 /// A polynomial whose monomials are entries of a [`MonomialTable`], by
 /// ascending total degree.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Polynomial {
+    #[serde(with = "super::stored::integer_terms")]
     pub(crate) terms: Vec<(u32, Integer)>,
     pub(crate) degree: usize,
 }
 
 /// Every monomial of the stored polynomials, by ascending total degree.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MonomialTable {
     /// Of every monomial but the first, which is one: a monomial of one degree
     /// less and the variable that multiplies it.
@@ -193,16 +196,18 @@ pub(crate) struct ExactRoot {
 }
 
 /// A radicand, exactly.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Radicand<P> {
     /// `constant * prod factor^power` with real coefficients.
     Real {
+        #[serde(with = "super::stored::rational")]
         constant: Rational,
         factors: Vec<(usize, i32)>,
     },
     /// `constant * (real + i imaginary) / prod factor^power` with a nonzero
     /// imaginary part.
     Complex {
+        #[serde(with = "super::stored::rational")]
         constant: Rational,
         real: P,
         imaginary: P,
@@ -215,9 +220,10 @@ type Factorization = (Integer, Vec<(usize, u32)>);
 
 /// One contribution `dx_variable * multiplier * numerator * prod
 /// factor^complement` to the numerator of a [`Term`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Part {
     pub(crate) variable: usize,
+    #[serde(with = "super::stored::integer")]
     pub(crate) multiplier: Integer,
     /// Index into [`ExactConnection::numerators`].
     pub(crate) numerator: usize,
@@ -228,8 +234,9 @@ pub(crate) struct Part {
 
 /// One term `i^imaginary * constant * monomial * sum parts / prod
 /// factor^denominator` of a matrix entry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Term {
+    #[serde(with = "super::stored::rational")]
     pub(crate) constant: Rational,
     /// Index into [`ExactConnection::monomials`].
     pub(crate) monomial: usize,
@@ -239,7 +246,7 @@ pub(crate) struct Term {
 }
 
 /// One nonzero position of the epsilon coefficients of the connection.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Position {
     pub(crate) row: usize,
     pub(crate) order: usize,
@@ -250,7 +257,7 @@ pub(crate) struct Position {
 
 /// An irreducible polynomial whose zeros are singular points of the
 /// connection on some sheet: `real + i imaginary`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SingularPolynomial {
     pub(crate) real: Polynomial,
     pub(crate) imaginary: Polynomial,

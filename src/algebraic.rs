@@ -15,6 +15,7 @@ mod prepared;
 mod quotient;
 mod residual;
 mod segment;
+mod stored;
 pub use analytic_origin::{AnalyticOriginOptions, AnalyticOriginSeed};
 pub(crate) use frobenius::EndpointLinearMap;
 pub use frobenius::{
@@ -22,6 +23,7 @@ pub use frobenius::{
 };
 pub use prepared::{PreparedAlgebraicConnection, PreparedAlgebraicSystem};
 use residual::AlgebraicResidualChart;
+pub use stored::ConnectionSignature;
 
 use crate::diffexp::{EpsilonBoundary, EpsilonSolution, EpsilonSystem};
 use crate::family::{encode_complex, imaginary_parameter, scalar_symbols, substitute};
