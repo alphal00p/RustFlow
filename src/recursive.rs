@@ -8,6 +8,11 @@ use std::{
 };
 use symbolica::prelude::*;
 
+mod region_cache;
+use region_cache::RegionCache;
+#[cfg(test)]
+use region_cache::RegionCacheStats;
+
 /// Optional user terminal integrals. Returning None delegates to the native
 /// terminals and recursive AMF construction.
 pub trait TerminalProvider: Send + Sync {
@@ -34,6 +39,9 @@ pub struct RecursiveBoundary<'a> {
     context: &'a RunContext,
     memo: Arc<Mutex<Memo>>,
     unsampled_flows: Arc<Mutex<BTreeMap<String, Arc<PreparedFlow>>>>,
+    /// Exact, epsilon- and precision-independent region algebra, shared by
+    /// every coordinate, refinement attempt and recursive child.
+    regions: Arc<RegionCache>,
     ancestry: Vec<BTreeSet<String>>,
     terminal: Option<&'a dyn TerminalProvider>,
     vacuum_ft: Arc<crate::ft::FtEvaluator<'a>>,
@@ -50,6 +58,7 @@ impl<'a> RecursiveBoundary<'a> {
             context,
             memo: Arc::default(),
             unsampled_flows: Arc::default(),
+            regions: Arc::default(),
             ancestry: vec![],
             terminal: None,
             vacuum_ft: Arc::new(crate::ft::FtEvaluator::new(backend, context)),
@@ -63,8 +72,25 @@ impl<'a> RecursiveBoundary<'a> {
         self.terminal = Some(terminal);
         self
     }
+    /// Share `other`'s exact region algebra. The region cache holds no
+    /// option-, terminal-, epsilon- or precision-dependent data, so a provider
+    /// with different numerical options (a recovery attempt) may share it.
+    pub(crate) fn sharing_regions(mut self, other: &RecursiveBoundary<'_>) -> Self {
+        self.regions = other.regions.clone();
+        self
+    }
+    #[cfg(test)]
+    fn with_region_cache(mut self, regions: Arc<RegionCache>) -> Self {
+        self.regions = regions;
+        self
+    }
+    /// Counters of the shared exact region cache.
+    #[cfg(test)]
+    fn region_cache_stats(&self) -> RegionCacheStats {
+        self.regions.stats()
+    }
     /// Start a coordinate with its own epsilon-specific AMF flows and values.
-    /// The exact unsampled flows and FT evaluator remain shared.
+    /// The exact unsampled flows, region algebra and FT evaluator remain shared.
     pub(crate) fn sampled_coordinate(&self) -> Self {
         Self {
             backend: self.backend,
@@ -72,6 +98,7 @@ impl<'a> RecursiveBoundary<'a> {
             context: self.context,
             memo: Arc::default(),
             unsampled_flows: self.unsampled_flows.clone(),
+            regions: self.regions.clone(),
             ancestry: self.ancestry.clone(),
             terminal: self.terminal,
             vacuum_ft: self.vacuum_ft.clone(),
@@ -90,6 +117,7 @@ impl<'a> RecursiveBoundary<'a> {
             context: self.context,
             memo: self.memo.clone(),
             unsampled_flows: self.unsampled_flows.clone(),
+            regions: self.regions.clone(),
             ancestry,
             terminal: self.terminal,
             vacuum_ft: self.vacuum_ft.clone(),
@@ -164,7 +192,7 @@ impl<'a> RecursiveBoundary<'a> {
                     ));
                 }
                 Some(value)
-            } else if scaleless(family, &target)? {
+            } else if self.regions.scaleless(family, &target)? {
                 Some(p.zero())
             } else if let Some(value) =
                 crate::massless_banana::evaluate(family, &target, epsilon, p)?
@@ -362,21 +390,15 @@ fn boundary_family_key(family: &IntegralFamily) -> Result<String> {
 }
 
 struct BoundaryRequestFamily {
-    family: IntegralFamily,
-    targets: BTreeSet<Integral>,
+    family: Arc<IntegralFamily>,
+    targets: BTreeMap<Integral, String>,
 }
 
-struct BoundaryProduct {
-    coefficient: Atom,
-    factors: Vec<String>,
-}
-
-struct PendingBoundaryCoefficient {
-    component: usize,
-    series: usize,
-    order: usize,
-    jacobian: ComplexFloat,
-    products: Vec<BoundaryProduct>,
+/// An exact coefficient times a product of boundary integrals, identified
+/// by their canonical value keys.
+pub(crate) struct BoundaryProduct {
+    pub(crate) coefficient: Atom,
+    pub(crate) factors: Vec<String>,
 }
 
 pub fn scaleless(family: &IntegralFamily, integral: &Integral) -> Result<bool> {
@@ -551,21 +573,20 @@ impl RecursiveBoundary<'_> {
                 .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits)
                 .map(|constants| (constants, None));
         }
-        let regions = crate::regions::enumerate_regions(family, 10000)?;
+        // Exact region algebra comes from the shared cache. Region orders,
+        // numerical Jacobians, coefficients, recursive values and the match
+        // itself depend on epsilon and precision and are recomputed here.
+        let plan = self.regions.plan(family, shifted)?;
         let parameters =
             ahash::HashMap::from_iter([(Atom::var(family.epsilon), p.rational(epsilon))]);
-        let powers = basis
+        let region_powers = basis
             .iter()
-            .map(|integral| {
-                regions
-                    .iter()
-                    .map(|region| {
-                        crate::regions::expand_region(family, integral, shifted, region, 0)
-                            .map(|leading| -leading.eta_power)
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
+            .map(|integral| self.regions.powers(&plan, family, integral, shifted))
             .collect::<Result<Vec<_>>>()?;
+        let powers = region_powers
+            .iter()
+            .map(|powers| powers.powers.clone())
+            .collect::<Vec<_>>();
         let orders = solutions.region_orders_at_digits(&powers, 32, check_digits)?;
         self.context.emit(Progress::BoundaryPlan {
             basis_size: basis.len(),
@@ -588,116 +609,84 @@ impl RecursiveBoundary<'_> {
                 .max()
                 .unwrap_or(0),
         })?;
+        let measure =
+            p.rational(&(Rational::from(family.dimension) - epsilon * &Rational::from(2)));
+        let mut jacobians = vec![None; plan.regions.len()];
         let mut data = vec![Vec::new(); basis.len()];
         let mut pending = Vec::new();
         let mut requests = BTreeMap::<String, BoundaryRequestFamily>::new();
-        let mut zero = BTreeMap::new();
         for (i, integral) in basis.iter().enumerate() {
-            for (r, region) in regions.iter().enumerate() {
+            for r in 0..plan.regions.len() {
                 self.context.cancellation.check()?;
                 // Empty arrays retain unknown regions/parity classes. Computed
                 // coefficients are filled only after their factor values exist.
-                for parity in 0..2 {
+                for (parity, exponent) in region_powers[i].exponents[r].iter().enumerate() {
                     let count = orders[i][r].map_or(0, |order| (order + 2 - parity) / 2);
                     data[i].push(RegionBoundary {
-                        exponent: (&powers[i][r] + Atom::num((parity as i64, 2)))
-                            .together()
-                            .cancel(),
+                        exponent: exponent.clone(),
                         coefficients: vec![p.zero(); count],
                     });
                 }
                 let Some(half_order) = orders[i][r] else {
                     continue;
                 };
-                let expansion =
-                    crate::regions::expand_region(family, integral, shifted, region, half_order)?;
-                let determinant = p.eval(&expansion.jacobian_determinant, &parameters)?;
-                let jacobian = p.pow(
-                    &ComplexFloat::new(p.norm(&determinant), p.real(0)),
-                    &p.rational(&(Rational::from(family.dimension) - epsilon * &Rational::from(2))),
-                );
-                for (k, expression) in expansion.coefficients.iter().enumerate() {
-                    let factors = crate::integrand::factor_region(
-                        expression,
-                        &expansion.coordinates,
-                        family,
-                        &region.hard,
-                        10000,
-                    )?;
-                    let mut products = Vec::new();
-                    for term in factors {
-                        let mut keys = Vec::new();
-                        let mut vanishes = false;
-                        for factor in &term.factors {
-                            let key = factor.family.integral_key(&factor.integral)?;
-                            let is_zero = if let Some(value) = zero.get(&key) {
-                                *value
-                            } else {
-                                let value = scaleless(&factor.family, &factor.integral)?;
-                                zero.insert(key.clone(), value);
-                                value
-                            };
-                            if is_zero {
-                                vanishes = true;
-                                break;
-                            }
-                            keys.push(key);
-                        }
-                        // Check every factor before requesting any recursive
-                        // values: one scaleless factor annihilates the product.
-                        if vanishes {
-                            continue;
-                        }
-                        for factor in term.factors {
-                            let key = boundary_family_key(&factor.family)?;
-                            requests
-                                .entry(key)
-                                .or_insert_with(|| BoundaryRequestFamily {
-                                    family: factor.family,
-                                    targets: BTreeSet::new(),
-                                })
-                                .targets
-                                .insert(factor.integral);
-                        }
-                        products.push(BoundaryProduct {
-                            coefficient: term.coefficient,
-                            factors: keys,
-                        });
+                let terms = self
+                    .regions
+                    .terms(&plan, family, integral, shifted, r, half_order)?;
+                let jacobian = match &jacobians[r] {
+                    Some(jacobian) => ComplexFloat::clone(jacobian),
+                    None => {
+                        let determinant = p.eval(&terms.jacobian_determinant, &parameters)?;
+                        let jacobian = p.pow(
+                            &ComplexFloat::new(p.norm(&determinant), p.real(0)),
+                            &measure,
+                        );
+                        jacobians[r] = Some(jacobian.clone());
+                        jacobian
                     }
-                    pending.push(PendingBoundaryCoefficient {
-                        component: i,
-                        series: 2 * r + k % 2,
-                        order: k / 2,
-                        jacobian: jacobian.clone(),
-                        products,
-                    });
+                };
+                for request in &terms.requests {
+                    let entry = requests
+                        .entry(request.family_key.clone())
+                        .or_insert_with(|| BoundaryRequestFamily {
+                            family: request.family.clone(),
+                            targets: BTreeMap::new(),
+                        });
+                    for (target, key) in &request.targets {
+                        entry
+                            .targets
+                            .entry(target.clone())
+                            .or_insert_with(|| key.clone());
+                    }
                 }
+                pending.push((i, r, jacobian, terms));
             }
         }
         let mut values = BTreeMap::new();
         for request in requests.into_values() {
             self.context.cancellation.check()?;
-            let targets = request.targets.into_iter().collect::<Vec<_>>();
+            let (targets, keys): (Vec<_>, Vec<_>) = request.targets.into_iter().unzip();
             let evaluated = self.evaluate_many(&request.family, &targets, epsilon, p)?;
-            for (target, value) in targets.iter().zip(evaluated) {
-                values.insert(request.family.integral_key(target)?, value);
+            for (key, value) in keys.into_iter().zip(evaluated) {
+                values.insert(key, value);
             }
         }
-        for coefficient in pending {
-            self.context.cancellation.check()?;
-            let mut value = p.zero();
-            for product in coefficient.products {
-                let mut term = p.eval(&product.coefficient, &parameters)?;
-                for key in product.factors {
-                    let factor = values.get(&key).ok_or_else(|| {
-                        Error::Numerical("missing collected boundary factor".into())
-                    })?;
-                    term = p.mul(&term, factor);
+        for (component, region, jacobian, terms) in pending {
+            for (k, products) in terms.coefficients.iter().enumerate() {
+                self.context.cancellation.check()?;
+                let mut value = p.zero();
+                for product in products {
+                    let mut term = p.eval(&product.coefficient, &parameters)?;
+                    for key in &product.factors {
+                        let factor = values.get(key).ok_or_else(|| {
+                            Error::Numerical("missing collected boundary factor".into())
+                        })?;
+                        term = p.mul(&term, factor);
+                    }
+                    value = p.add(&value, &term);
                 }
-                value = p.add(&value, &term);
+                data[component][2 * region + k % 2].coefficients[k / 2] = p.mul(&value, &jacobian);
             }
-            data[coefficient.component][coefficient.series].coefficients[coefficient.order] =
-                p.mul(&value, &coefficient.jacobian);
         }
         match_region_constants(solutions, &data, check_digits, refine)
     }
@@ -758,6 +747,92 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     options.series_order += extra as usize * 4 / 5;
     options.refine_rational_order(extra.div_ceil(20) as usize);
     options
+}
+
+#[cfg(all(test, feature = "automatic"))]
+#[test]
+fn coordinates_share_exact_region_algebra_with_identical_values() -> Result<()> {
+    // Three distinct masses: the boundary is matched by asymptotic regions.
+    let family = IntegralFamily {
+        name: "region_sharing_sunset".into(),
+        loops: vec!["k".into(), "l".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![
+            Propagator::quadratic(&[1, 0], &[], Atom::num(3), &[])?,
+            Propagator::quadratic(&[0, 1], &[], Atom::num(2), &[])?,
+            Propagator::quadratic(&[1, 1], &[], Atom::one(), &[])?,
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("region_sharing_sunset::eps"),
+        dimension: 4,
+    };
+    let targets = [Integral(vec![1, 1, 1]), Integral(vec![2, 1, 1])];
+    let options = FlowOptions {
+        sampled_reduction: true,
+        ..Default::default()
+    };
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let p = Precision::decimal(60)?;
+    let [first, second] = [Rational::from((1, 100)), Rational::from((-3, 1000))];
+
+    let shared = RecursiveBoundary::new(&backend, &options, &context);
+    let cold_first = shared
+        .sampled_coordinate()
+        .evaluate_many(&family, &targets, &first, p)?;
+    let after_first = shared.region_cache_stats();
+    assert!(
+        after_first.misses > 0 && after_first.entries > 0,
+        "{after_first:?}"
+    );
+    let warm_second = shared
+        .sampled_coordinate()
+        .evaluate_many(&family, &targets, &second, p)?;
+    let after_second = shared.region_cache_stats();
+    // The second coordinate reuses the exact region algebra of the first.
+    assert!(after_second.hits > after_first.hits, "{after_second:?}");
+    assert!(
+        after_second.misses - after_first.misses < after_first.misses,
+        "{after_first:?} {after_second:?}"
+    );
+    // Values at a higher precision (more half orders) share it too.
+    let high = Precision::decimal(90)?;
+    let warm_high = shared
+        .sampled_coordinate()
+        .evaluate_many(&family, &targets, &second, high)?;
+
+    // Every value is bit-identical to a provider whose cache starts cold,
+    // and to one that cannot retain anything.
+    for budget in [region_cache::DEFAULT_REGION_CACHE_BYTES, 0] {
+        let cold = || {
+            RecursiveBoundary::new(&backend, &options, &context)
+                .with_region_cache(Arc::new(RegionCache::with_budget(budget)))
+        };
+        assert_eq!(
+            cold().evaluate_many(&family, &targets, &first, p)?,
+            cold_first
+        );
+        assert_eq!(
+            cold().evaluate_many(&family, &targets, &second, p)?,
+            warm_second
+        );
+        assert_eq!(
+            cold().evaluate_many(&family, &targets, &second, high)?,
+            warm_high
+        );
+    }
+    // A recovery provider with other options shares the same cache.
+    let mut recovery_options = options.clone();
+    recovery_options.guard_digits += 10;
+    let recovery =
+        RecursiveBoundary::new(&backend, &recovery_options, &context).sharing_regions(&shared);
+    assert!(Arc::ptr_eq(&recovery.regions, &shared.regions));
+    let warm_first = shared
+        .sampled_coordinate()
+        .evaluate_many(&family, &targets, &first, p)?;
+    assert_eq!(warm_first, cold_first);
+    Ok(())
 }
 
 #[cfg(all(test, feature = "automatic"))]

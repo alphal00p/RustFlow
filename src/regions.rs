@@ -212,14 +212,102 @@ pub fn expand_region(
     region: &LoopRegion,
     order: usize,
 ) -> Result<RegionExpansion> {
-    family.validate_integral(integral)?;
-    if shifted.len() != family.propagators.len() || region.hard.len() != family.loops.len() {
-        return Err(Error::InvalidInput("region mask dimensions".into()));
-    }
+    validate_region_request(family, integral, shifted, region)?;
     if order > 100 {
         return Err(Error::Limit("boundary integrand order exceeds 100".into()));
     }
     let transformed = family.transform_loops(&region.transformation)?;
+    expand_transformed_region(family, &transformed, integral, shifted, region, order)
+}
+
+/// The overall eta power of `expand_region`, without the series expansion.
+///
+/// `transformed` must be `family.transform_loops(&region.transformation)`.
+/// The power depends only on which scaling degrees of the transformed
+/// propagators are present, so it is exactly the `eta_power` of every
+/// expansion order of the same integral and region.
+pub(crate) fn transformed_region_power(
+    family: &IntegralFamily,
+    transformed: &IntegralFamily,
+    integral: &Integral,
+    shifted: &[bool],
+    region: &LoopRegion,
+) -> Result<Atom> {
+    validate_region_request(family, integral, shifted, region)?;
+    let (_, _, scaling) = region_integrand(family, transformed, integral, shifted, region, false)?;
+    Ok(region_eta_power(family, region, scaling))
+}
+
+/// `expand_region` with the region's loop transformation already applied.
+///
+/// `transformed` must be `family.transform_loops(&region.transformation)`;
+/// every master of a family shares it for a given region.
+pub(crate) fn expand_transformed_region(
+    family: &IntegralFamily,
+    transformed: &IntegralFamily,
+    integral: &Integral,
+    shifted: &[bool],
+    region: &LoopRegion,
+    order: usize,
+) -> Result<RegionExpansion> {
+    validate_region_request(family, integral, shifted, region)?;
+    if order > 100 {
+        return Err(Error::Limit("boundary integrand order exceeds 100".into()));
+    }
+    let (coordinates, integrand, scaling) =
+        region_integrand(family, transformed, integral, shifted, region, true)?;
+    let t = symbol!("symbolica_amflow::region_t");
+    let expanded = integrand
+        .series(t, 0, (order + 1) as i64)
+        .map_err(|e| Error::Unsupported(e.to_string()))?;
+    Ok(RegionExpansion {
+        eta_power: region_eta_power(family, region, scaling),
+        coordinates,
+        coefficients: (0..=order)
+            .map(|i| {
+                expanded
+                    .coefficient(Rational::from(i as i64))
+                    .unwrap_or_default()
+            })
+            .collect(),
+        jacobian_determinant: region.jacobian_determinant.clone(),
+    })
+}
+
+fn validate_region_request(
+    family: &IntegralFamily,
+    integral: &Integral,
+    shifted: &[bool],
+    region: &LoopRegion,
+) -> Result<()> {
+    family.validate_integral(integral)?;
+    if shifted.len() != family.propagators.len() || region.hard.len() != family.loops.len() {
+        return Err(Error::InvalidInput("region mask dimensions".into()));
+    }
+    Ok(())
+}
+
+fn region_eta_power(family: &IntegralFamily, region: &LoopRegion, scaling: i64) -> Atom {
+    let hard = region.hard.iter().filter(|&&h| h).count() as i64;
+    (Atom::num(hard) * (Atom::num((family.dimension, 2)) - Atom::var(family.epsilon))
+        - Atom::num((scaling, 2)))
+    .together()
+    .cancel()
+}
+
+/// Region coordinates, the integrand in t = eta^(-1/2) when requested, and
+/// the total eta scaling degree of the denominators.
+fn region_integrand(
+    family: &IntegralFamily,
+    transformed: &IntegralFamily,
+    integral: &Integral,
+    shifted: &[bool],
+    region: &LoopRegion,
+    build: bool,
+) -> Result<(Vec<Atom>, Atom, i64)> {
+    if transformed.propagators.len() != family.propagators.len() {
+        return Err(Error::InvalidInput("transformed region family".into()));
+    }
     let loops = family.loops.len();
     let mut coordinate_powers = Vec::new();
     for i in 0..loops {
@@ -259,31 +347,13 @@ pub fn expand_region(
             .rev()
             .find(|&k| !terms[k].is_zero())
             .ok_or_else(|| Error::InvalidInput("zero propagator in region".into()))?;
-        let polynomial = (0..=degree).fold(Atom::new(), |s, k| {
-            s + &terms[k] * Atom::var(t).pow((degree - k) as i64)
-        });
-        integrand *= polynomial.pow(-(nu as i64));
+        if build {
+            let polynomial = (0..=degree).fold(Atom::new(), |s, k| {
+                s + &terms[k] * Atom::var(t).pow((degree - k) as i64)
+            });
+            integrand *= polynomial.pow(-(nu as i64));
+        }
         scaling += degree as i64 * nu as i64;
     }
-    let expanded = integrand
-        .series(t, 0, (order + 1) as i64)
-        .map_err(|e| Error::Unsupported(e.to_string()))?;
-    let hard = region.hard.iter().filter(|&&h| h).count() as i64;
-    let eta_power = (Atom::num(hard)
-        * (Atom::num((family.dimension, 2)) - Atom::var(family.epsilon))
-        - Atom::num((scaling, 2)))
-    .together()
-    .cancel();
-    Ok(RegionExpansion {
-        eta_power,
-        coordinates,
-        coefficients: (0..=order)
-            .map(|i| {
-                expanded
-                    .coefficient(Rational::from(i as i64))
-                    .unwrap_or_default()
-            })
-            .collect(),
-        jacobian_determinant: region.jacobian_determinant.clone(),
-    })
+    Ok((coordinates, integrand, scaling))
 }

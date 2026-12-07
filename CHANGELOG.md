@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Changed
+- Recursive AMF boundaries share their exact region algebra across epsilon coordinates, refinement attempts, recovery
+  providers and recursive children: region inventories with their transformed families, leading eta powers and series
+  exponents, factored region expansions (Jacobian determinant, boundary products with scaleless products removed, and
+  the recursive requests they imply) and scaleless decisions. Entries are keyed by every family field, the deformation
+  mask, the master, the region and the half order, held in one 64 MiB least-recently-used cache per provider, computed
+  outside its lock and published under a brief one (no worker waits for another's computation). Region orders, numerical
+  Jacobians and coefficients, recursive values and the match itself are still evaluated per sample and precision. Leading
+  powers no longer run a series expansion. Values are bit-identical; D186 at eps = 1/160000 (guard 0): boundary/region
+  time 74 s -> 37 s and D187 71 s -> 36 s on a cold cache in the same host state. A second coordinate (eps = 1/900000)
+  reuses the cache: boundary/region 76 s -> 29 s (D186) and 76 s -> 31 s (D187), evaluation 285 s -> 250 s and
+  490 s -> 446 s. The complete cache holds 22 MB (D186) and 14 MB (D187); whole-run peak RSS 243 MB -> 286 MB and
+  301 MB -> 337 MB.
 - Automatic Laurent fits of at most 40 digits and 12 powers use compact, pairwise disjoint grids: `max(2w - 2, 16)` nodes
   on the first two attempts (radius 1/20000, then 1/112500, for 20 digits and nine powers), four more nodes and a tenfold
   smaller radius afterwards, with the working precision derived from `ceil(log10(1/r))`. Every refinement is checked

@@ -1034,11 +1034,14 @@ fn evaluate_sampled_coordinate(
                     )
                 },
                 |higher| {
+                    // Exact region algebra does not depend on the recovery
+                    // precision, so the recovery provider shares it.
                     let boundary = crate::recursive::RecursiveBoundary::new(
                         backend,
                         &higher.boundary,
                         context,
-                    );
+                    )
+                    .sharing_regions(boundary);
                     compute(&higher.root, &boundary)
                 },
                 error,
