@@ -707,6 +707,8 @@ fn solve<const N: usize>(
     let mut provider_checked = BTreeSet::new();
     let mut saved_before_exact = BTreeSet::new();
     let mut next_guard_compaction = result.nonzero_conditions.len().saturating_add(GUARD_BATCH);
+    #[cfg(test)]
+    let mut revisit = level_hooks::revisit::<N>();
     let search: Result<()> = (|| {
         while !pending.is_empty() {
             for target in pending.iter().copied().collect::<Vec<_>>() {
@@ -787,6 +789,7 @@ fn solve<const N: usize>(
                 .map(|i| i.iter().filter(|&&n| n > 0).count())
                 .max()
                 .unwrap();
+            release_levels_above(&mut solvers, &mut parametric_banks, active_lines);
             frontier_cache.enter_sector(active_lines);
             let selected = pending
                 .iter()
@@ -884,6 +887,8 @@ fn solve<const N: usize>(
             let mut jobs = Vec::new();
             for (sector, mut cases) in sectors {
                 if let std::collections::btree_map::Entry::Vacant(entry) = solvers.entry(sector) {
+                    #[cfg(test)]
+                    level_hooks::built(&level_hooks::SOLVERS, &sector);
                     entry.insert(
                         SectorSolver::new(
                             &sources,
@@ -972,9 +977,11 @@ fn solve<const N: usize>(
                 if options.parametric_rules {
                     let started = std::time::Instant::now();
                     let solver = &solvers[&sector];
-                    let bank = parametric_banks
-                        .entry(sector)
-                        .or_insert_with(|| parametric::Bank::new(&sources, solver, memo));
+                    let bank = parametric_banks.entry(sector).or_insert_with(|| {
+                        #[cfg(test)]
+                        level_hooks::built(&level_hooks::BANKS, &sector);
+                        parametric::Bank::new(&sources, solver, memo)
+                    });
                     let before = (
                         bank.generated,
                         bank.hits,
@@ -1299,6 +1306,8 @@ fn solve<const N: usize>(
                 })
                 .collect::<Result<BTreeSet<[i16; N]>>>()?;
             pending.retain(|i| !visited.contains(i));
+            #[cfg(test)]
+            level_hooks::reenter(&mut revisit, active_lines, &mut pending, &mut visited);
             context.emit(Progress::ReductionFrontier {
                 searched: visited.len(),
                 remaining: pending.len(),
@@ -1398,6 +1407,150 @@ fn solve<const N: usize>(
 }
 fn line_count(integral: &Integral) -> usize {
     integral.0.iter().filter(|&&n| n > 0).count()
+}
+
+/// Release the sector solvers and parametric banks above `active_lines`.
+///
+/// Every round searches the highest pending level, and the rules it admits
+/// reach only that level and lower ones: RustRed orders integrals by sector
+/// first, symmetry maps preserve the line count, and bubble and provider
+/// identities are checked to decrease. A level is therefore complete once the
+/// search has descended below it, and its per-sector state is dead weight
+/// (most of a large reduction's peak heap). Nothing else reads it: rays and
+/// domains shared through the session memo survive, the checkpoint codec
+/// stores only rules, visited and pending integrals, and the symmetry bank
+/// and bubble patterns are kept. Should a later round re-enter a released
+/// level (a restored or externally extended frontier), the entry APIs below
+/// rebuild both from the same immutable sources, zero census and options;
+/// both are deterministic, so the admitted rules are identical.
+fn release_levels_above<const N: usize, S, B>(
+    solvers: &mut BTreeMap<[bool; N], S>,
+    banks: &mut BTreeMap<[bool; N], B>,
+    active_lines: usize,
+) {
+    let above = |sector: &[bool; N]| sector.iter().filter(|&&v| v).count() > active_lines;
+    #[cfg(test)]
+    let retain = level_hooks::RETAIN.get();
+    #[cfg(not(test))]
+    let retain = false;
+    if !retain {
+        solvers.retain(|sector, _| !above(sector));
+        banks.retain(|sector, _| !above(sector));
+    }
+    #[cfg(test)]
+    level_hooks::record(active_lines, solvers.keys(), banks.keys());
+}
+
+/// Test controls for the per-level release: keep every level (the reference
+/// behaviour), search one integral again once the search has descended below
+/// its level (as a restored or externally extended frontier would), and
+/// record the retained levels of every round.
+#[cfg(test)]
+pub(crate) mod level_hooks {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+
+    /// The retained solver and bank levels after one round's release.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Round {
+        pub active_lines: usize,
+        pub solvers: Vec<usize>,
+        pub banks: Vec<usize>,
+    }
+
+    thread_local! {
+        pub(crate) static RETAIN: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static REVISIT: RefCell<Option<Vec<i16>>> = const { RefCell::new(None) };
+        pub(crate) static TRACE: RefCell<Vec<Round>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static REENTERED: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static SOLVERS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static BANKS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Everything one call recorded.
+    #[derive(Debug, Default)]
+    pub(crate) struct Observed {
+        pub rounds: Vec<Round>,
+        pub reentered: usize,
+        /// Line counts of the sectors whose solver or bank was constructed.
+        pub solvers_built: Vec<usize>,
+        pub banks_built: Vec<usize>,
+    }
+
+    pub(super) fn built<const N: usize>(
+        table: &'static std::thread::LocalKey<RefCell<Vec<usize>>>,
+        sector: &[bool; N],
+    ) {
+        let lines = sector.iter().filter(|&&v| v).count();
+        table.with_borrow_mut(|built| built.push(lines));
+    }
+
+    pub(super) fn revisit<const N: usize>() -> Option<[i16; N]> {
+        REVISIT.with_borrow(|t| t.as_ref()?.as_slice().try_into().ok())
+    }
+
+    /// After a round below the revisited integral's level, search it again.
+    pub(super) fn reenter<const N: usize>(
+        revisit: &mut Option<[i16; N]>,
+        active_lines: usize,
+        pending: &mut BTreeSet<[i16; N]>,
+        visited: &mut BTreeSet<[i16; N]>,
+    ) {
+        let lines = |i: &[i16; N]| i.iter().filter(|&&n| n > 0).count();
+        let Some(target) = *revisit else {
+            return;
+        };
+        if visited.contains(&target) && active_lines < lines(&target) {
+            *revisit = None;
+            visited.remove(&target);
+            pending.insert(target);
+            REENTERED.set(REENTERED.get() + 1);
+        }
+    }
+
+    pub(super) fn record<'a, const N: usize>(
+        active_lines: usize,
+        solvers: impl Iterator<Item = &'a [bool; N]>,
+        banks: impl Iterator<Item = &'a [bool; N]>,
+    ) {
+        let levels = |sectors: &mut dyn Iterator<Item = &'a [bool; N]>| {
+            sectors
+                .map(|s| s.iter().filter(|&&v| v).count())
+                .collect::<Vec<_>>()
+        };
+        let (mut solvers, mut banks) = (solvers, banks);
+        let round = Round {
+            active_lines,
+            solvers: levels(&mut solvers),
+            banks: levels(&mut banks),
+        };
+        TRACE.with_borrow_mut(|trace| trace.push(round));
+    }
+
+    /// Run `f` with the given controls on this thread, returning its value
+    /// and what the reductions on this thread recorded.
+    pub(crate) fn with<T>(
+        retain: bool,
+        revisit: Option<Vec<i16>>,
+        f: impl FnOnce() -> T,
+    ) -> (T, Observed) {
+        RETAIN.set(retain);
+        REVISIT.set(revisit);
+        TRACE.with_borrow_mut(Vec::clear);
+        SOLVERS.with_borrow_mut(Vec::clear);
+        BANKS.with_borrow_mut(Vec::clear);
+        REENTERED.set(0);
+        let value = f();
+        RETAIN.set(false);
+        REVISIT.set(None);
+        let observed = Observed {
+            rounds: TRACE.take(),
+            reentered: REENTERED.replace(0),
+            solvers_built: SOLVERS.take(),
+            banks_built: BANKS.take(),
+        };
+        (value, observed)
+    }
 }
 fn structural_frontier(
     reduction: &Reduction,
@@ -2303,6 +2456,8 @@ fn coefficient_atom(c: &Coefficient) -> Atom {
     a
 }
 
+#[cfg(test)]
+mod level_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

@@ -1,0 +1,325 @@
+//! Per-level release of sector solvers and parametric banks: outputs are
+//! identical to retaining every level, including when a later round
+//! re-enters a released level and across cancellation and resume.
+use super::level_hooks::{Observed, Round, with};
+use super::*;
+use crate::reduction::{ReductionBackend, ReductionSession};
+use crate::{CancellationToken, FlowOptions, KinematicPoint, PreparedFlow, Propagator};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A two-loop sunrise with three masses and two irreducible numerators:
+/// sectors on three, two and one lines.
+fn sunrise() -> IntegralFamily {
+    let gram = vec![vec![Atom::num(7)]];
+    let line = |loops: &[i64], external: &[i64], mass: i64| {
+        Propagator::quadratic(loops, external, Atom::num(mass), &gram).unwrap()
+    };
+    IntegralFamily {
+        name: "level_tests_sunrise".into(),
+        loops: vec!["k1".into(), "k2".into()],
+        external: vec!["p".into()],
+        external_gram: gram.clone(),
+        propagators: vec![
+            line(&[1, 0], &[0], 1),
+            line(&[0, 1], &[0], 2),
+            line(&[1, 1], &[-1], 3),
+            line(&[1, 0], &[1], 0),
+            line(&[0, 1], &[1], 0),
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("level_tests::eps"),
+        dimension: 4,
+    }
+}
+
+fn targets() -> Vec<Integral> {
+    [
+        [1, 1, 1, 0, 0],
+        [2, 1, 1, 0, 0],
+        [1, 1, 2, 0, 0],
+        [1, 1, 1, -1, 0],
+        [2, 1, 0, 0, 0],
+        [1, 2, 0, 0, 0],
+    ]
+    .map(|powers| Integral(powers.to_vec()))
+    .to_vec()
+}
+
+fn worker_counts() -> &'static [usize] {
+    if cfg!(feature = "native") {
+        &[1, 3]
+    } else {
+        &[1]
+    }
+}
+
+fn backend(workers: usize) -> RustRedBackend {
+    RustRedBackend {
+        native_workers: workers,
+        max_sector_batch: 2,
+        symmetry_rules: true,
+        parametric_rules: true,
+        ..Default::default()
+    }
+}
+
+fn assert_same(actual: &Reduction, expected: &Reduction) {
+    assert_eq!(actual.rules, expected.rules);
+    assert_eq!(actual.residuals, expected.residuals);
+    assert_eq!(actual.nonzero_conditions, expected.nonzero_conditions);
+}
+
+fn reduce(
+    backend: &RustRedBackend,
+    targets: &[Integral],
+    epsilon: Option<&Rational>,
+    context: &RunContext,
+) -> Result<Reduction> {
+    match epsilon {
+        Some(epsilon) => backend.reduce_at_epsilon(&sunrise(), targets, epsilon, context),
+        None => backend.reduce(&sunrise(), targets, context),
+    }
+}
+
+/// Every round retains only its own and lower levels.
+fn assert_descending_release(trace: &[Round]) {
+    assert!(!trace.is_empty());
+    for round in trace {
+        assert!(
+            round
+                .solvers
+                .iter()
+                .chain(&round.banks)
+                .all(|&lines| lines <= round.active_lines),
+            "{round:?}"
+        );
+    }
+}
+
+#[test]
+fn completed_levels_release_solvers_and_banks_with_identical_rules() {
+    let epsilon = Rational::from((1, 10));
+    for &workers in worker_counts() {
+        let backend = backend(workers);
+        for epsilon in [None, Some(&epsilon)] {
+            let run = |retain| {
+                with(retain, None, || {
+                    reduce(&backend, &targets(), epsilon, &RunContext::default()).unwrap()
+                })
+            };
+            let (
+                kept,
+                Observed {
+                    rounds: kept_trace, ..
+                },
+            ) = run(true);
+            let (released, Observed { rounds: trace, .. }) = run(false);
+            assert_same(&released, &kept);
+            assert_eq!(
+                trace.iter().map(|r| r.active_lines).collect::<Vec<_>>(),
+                kept_trace
+                    .iter()
+                    .map(|r| r.active_lines)
+                    .collect::<Vec<_>>()
+            );
+            assert_descending_release(&trace);
+            // The search descends through all three levels, and the
+            // reference retains every level to the end.
+            // (One-line sectors are scaleless.)
+            assert_eq!(trace.first().unwrap().active_lines, 3);
+            assert_eq!(trace.last().unwrap().active_lines, 2);
+            let (last, kept_last) = (trace.last().unwrap(), kept_trace.last().unwrap());
+            assert!(kept_last.solvers.contains(&3));
+            assert!(kept_last.banks.contains(&3));
+            assert!(
+                last.solvers.len() < kept_last.solvers.len(),
+                "{last:?} {kept_last:?}"
+            );
+            assert!(
+                last.banks.len() < kept_last.banks.len(),
+                "{last:?} {kept_last:?}"
+            );
+            let peak =
+                |trace: &[Round]| trace.iter().map(|r| r.solvers.len() + r.banks.len()).max();
+            assert!(peak(&trace) < peak(&kept_trace));
+        }
+    }
+}
+
+#[test]
+fn reentering_a_released_level_rebuilds_identical_solvers_and_banks() {
+    let epsilon = Rational::from((1, 10));
+    // Once the search has descended below the top level, search a top-level
+    // target again: its sector's solver and bank were released by then.
+    let top = vec![2, 1, 1, 0, 0];
+    for &workers in worker_counts() {
+        let backend = backend(workers);
+        for epsilon in [None, Some(&epsilon)] {
+            let run = |retain, revisit: Option<Vec<i16>>| {
+                with(retain, revisit, || {
+                    reduce(&backend, &targets(), epsilon, &RunContext::default()).unwrap()
+                })
+            };
+            let (kept, kept_observed) = run(true, Some(top.clone()));
+            let (released, observed) = run(false, Some(top.clone()));
+            assert_eq!((observed.reentered, kept_observed.reentered), (1, 1));
+            assert_same(&released, &kept);
+            let trace = &observed.rounds;
+            assert_descending_release(trace);
+            // The level went down, after a round below it came back up...
+            let levels = trace.iter().map(|r| r.active_lines).collect::<Vec<_>>();
+            let back = levels.windows(2).position(|w| w[1] > w[0]).unwrap() + 1;
+            assert_eq!((levels[back - 1], levels[back]), (2, 3), "{levels:?}");
+            assert!(trace[back - 1].solvers.iter().all(|&lines| lines < 3));
+            assert!(trace[back - 1].banks.iter().all(|&lines| lines < 3));
+            // ...and the released top-level solver and bank were rebuilt,
+            // while the reference reused the retained ones.
+            let top_level = |built: &[usize]| built.iter().filter(|&&lines| lines == 3).count();
+            assert_eq!(
+                top_level(&observed.solvers_built),
+                top_level(&kept_observed.solvers_built) + 1,
+                "{observed:?}"
+            );
+            assert_eq!(
+                top_level(&observed.banks_built),
+                top_level(&kept_observed.banks_built) + 1,
+                "{observed:?}"
+            );
+            // Searching again reproduces the same rule: the reduction equals
+            // the one without a revisit.
+            let (plain, _) = run(true, None);
+            assert_same(&released, &plain);
+        }
+    }
+}
+
+#[test]
+fn prepared_flows_are_identical_after_releasing_levels() {
+    let family = sunrise();
+    let targets = [
+        Integral(vec![2, 1, 1, 0, 0]),
+        Integral(vec![1, 1, 1, -1, 0]),
+    ];
+    let epsilon = Rational::from((1, 10));
+    let options = FlowOptions::default();
+    for &workers in worker_counts() {
+        let backend = backend(workers);
+        for sampled in [false, true] {
+            let prepare = |retain| {
+                with(retain, None, || {
+                    let context = RunContext::default();
+                    let point = KinematicPoint::default();
+                    if sampled {
+                        PreparedFlow::new_at_epsilon(
+                            &family, &targets, &point, &backend, &options, &context, &epsilon,
+                        )
+                    } else {
+                        PreparedFlow::new(&family, &targets, &point, &backend, &options, &context)
+                    }
+                    .unwrap()
+                })
+            };
+            let (kept, _) = prepare(true);
+            let (released, Observed { rounds: trace, .. }) = prepare(false);
+            assert_descending_release(&trace);
+            assert!(trace.iter().any(|r| r.active_lines < 3));
+            // Basis, guards, candidates, A and T are identical.
+            assert_eq!(released.reduced.basis, kept.reduced.basis);
+            assert_eq!(released.reduced.matrix, kept.reduced.matrix);
+            assert_eq!(released.reduced.targets, kept.reduced.targets);
+            assert_eq!(
+                released.reduced.nonzero_conditions,
+                kept.reduced.nonzero_conditions
+            );
+            assert_eq!(released.reduced.candidates, kept.reduced.candidates);
+            assert_eq!(released.system.matrix, kept.system.matrix);
+        }
+    }
+}
+
+#[test]
+fn cancelled_and_resumed_reductions_match_after_releasing_levels() {
+    let epsilon = Rational::from((1, 10));
+    let all = targets();
+    let root = std::env::temp_dir().join(format!(
+        "rustflow-level-checkpoints-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let stages = |directory: &std::path::Path| {
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(directory).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            files.insert(
+                path.file_name().unwrap().to_owned(),
+                std::fs::read(&path).unwrap(),
+            );
+        }
+        files
+    };
+    for &workers in worker_counts() {
+        // Cancel after the k-th completed batch, then resume from the saved
+        // stage in a new session. Releasing levels or retaining them must
+        // give identical stage files and identical outcomes at every k.
+        let mut cancelled_after_release = 0;
+        for k in 0.. {
+            let mut outcomes = Vec::new();
+            let mut finished = true;
+            for retain in [true, false] {
+                let directory = root.join(format!("w{workers}-{k}-{retain}"));
+                let checkpointed = RustRedBackend {
+                    checkpoints: Some(directory.clone()),
+                    checkpoint_interval: std::time::Duration::ZERO,
+                    ..backend(workers)
+                };
+                let token = CancellationToken::default();
+                let cancel = token.clone();
+                let completed = Arc::new(AtomicUsize::new(0));
+                let count = Arc::clone(&completed);
+                let context = RunContext {
+                    cancellation: token,
+                    progress: Some(Arc::new(move |event| {
+                        if let Progress::SectorReduced { .. } = event
+                            && count.fetch_add(1, Ordering::Relaxed) == k
+                        {
+                            cancel.cancel();
+                        }
+                    })),
+                };
+                let session = ReductionSession::new(&checkpointed);
+                let (first, Observed { rounds: trace, .. }) = with(retain, None, || {
+                    session.reduce_at_epsilon(&sunrise(), &all, &epsilon, &context)
+                });
+                if first.is_err() {
+                    finished = false;
+                    assert!(matches!(first, Err(Error::Cancelled)), "{first:?}");
+                    if !retain && trace.iter().any(|r| r.active_lines < 3) {
+                        cancelled_after_release += 1;
+                    }
+                }
+                let saved = stages(&directory);
+                let resumed = with(retain, None, || {
+                    reduce(&checkpointed, &all, Some(&epsilon), &RunContext::default())
+                })
+                .0
+                .map(|r| (r.rules, r.residuals, r.nonzero_conditions))
+                .map_err(|e| format!("{e:?}"));
+                outcomes.push((
+                    first.map(|_| ()).map_err(|e| format!("{e:?}")),
+                    saved,
+                    resumed,
+                ));
+            }
+            assert_eq!(outcomes[0], outcomes[1], "workers {workers}, k = {k}");
+            if finished {
+                break;
+            }
+        }
+        assert!(cancelled_after_release > 0);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

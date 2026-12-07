@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Changed
+- Native reductions release the sector solvers and parametric banks of every line-count level above the one each round
+  searches; rules only reach the searched level and lower ones, so completed levels are dead weight. The symmetry bank,
+  bubble patterns, zero census and session tables stay, and checkpoints never stored this state; a round that re-enters
+  a released level rebuilds both deterministically with identical rules. D186's 70-master root reduction at
+  eps = 1/160000: VmHWM 1.18 GB -> 0.81 GB, RSS after the reduction 1.16 GB -> 0.79 GB, wall time unchanged within host
+  noise (four paired runs, -1% to +5%); eight concurrent D186 roots: cgroup peak 9.29 GB -> 6.33 GB, wall 478 s -> 409 s
+  at equal CPU time. Basis, guards, differential matrix and targets are bit-identical. The session memo's 256 MiB budget
+  is conservative (it charges the shared polynomial context per polynomial; 268 MB charged, 126 MB held) and stays as is.
 - Recursive AMF boundaries share their exact region algebra across epsilon coordinates, refinement attempts, recovery
   providers and recursive children: region inventories with their transformed families, leading eta powers and series
   exponents, factored region expansions (Jacobian determinant, boundary products with scaleless products removed, and
