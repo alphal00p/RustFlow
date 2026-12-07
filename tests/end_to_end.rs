@@ -413,3 +413,128 @@ fn massive_bubble_above_threshold_has_the_physical_discontinuity() {
         value.coefficients[&0]
     );
 }
+
+/// A one-loop boundary that, like a recursive region solve, reports which
+/// working precision it needs, or rejects the data outright.
+struct PrecisionLimitedBoundary {
+    minimum_bits: u32,
+    reject: bool,
+    calls: std::sync::atomic::AtomicUsize,
+    precisions: std::sync::Mutex<Vec<u32>>,
+}
+
+impl PrecisionLimitedBoundary {
+    fn new(minimum_bits: u32, reject: bool) -> Self {
+        Self {
+            minimum_bits,
+            reject,
+            calls: Default::default(),
+            precisions: Default::default(),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl boundary::BoundaryProvider for PrecisionLimitedBoundary {
+    fn constants_with_refinement(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut frobenius::FrobeniusBasis,
+        _refine: &dyn Fn(Precision) -> Result<frobenius::FrobeniusBasis>,
+    ) -> Result<Vec<ComplexFloat>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.precisions.lock().unwrap().push(p.bits);
+        if self.reject {
+            return Err(Error::Numerical("inconsistent boundary data".into()));
+        }
+        if p.bits < self.minimum_bits {
+            // Like a region solve, request a modest increase at a time.
+            return Err(Error::InsufficientPrecision {
+                minimum_bits: self.minimum_bits.min(p.bits + 64),
+                context: "test boundary".into(),
+            });
+        }
+        boundary::OneLoopBoundary
+            .constants_with_deformation(family, basis, shifted, epsilon, p, solutions)
+    }
+
+    fn leading(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        epsilon: &Rational,
+        p: Precision,
+    ) -> Result<Vec<boundary::LeadingBoundary>> {
+        boundary::OneLoopBoundary.leading(family, basis, epsilon, p)
+    }
+}
+
+#[test]
+fn automatic_transport_precision_recovers_bounded_precision_failures() {
+    let options = FlowOptions::default();
+    let context = RunContext::default();
+    let prepared = PreparedFlow::new(
+        &bubble(),
+        &[Integral(vec![1, 1])],
+        &KinematicPoint::default(),
+        &RustRedBackend::default(),
+        &options,
+        &context,
+    )
+    .unwrap();
+    let eps = Rational::from((1, 10));
+    let p = Precision::decimal(60).unwrap();
+    let reference = prepared
+        .evaluate(&eps, &options, &boundary::OneLoopBoundary, &context)
+        .unwrap();
+    // The automatic profile and an explicit 160-digit arithmetic guard agree.
+    let explicit = prepared
+        .evaluate(
+            &eps,
+            &FlowOptions {
+                arithmetic_guard_digits: 160,
+                ..options.clone()
+            },
+            &boundary::OneLoopBoundary,
+            &context,
+        )
+        .unwrap();
+    assert!(p.close(&reference[0], &explicit[0], 20));
+
+    // One local retry with more arithmetic digits reaches the requested bits
+    // at unchanged accuracy targets.
+    let nominal = Precision::decimal(options.digits + options.guard_digits)
+        .unwrap()
+        .bits;
+    let limited = PrecisionLimitedBoundary::new(nominal + 100, false);
+    let recovered = prepared
+        .evaluate(&eps, &options, &limited, &context)
+        .unwrap();
+    assert_eq!(limited.calls(), 2);
+    let precisions = limited.precisions.lock().unwrap().clone();
+    assert!(precisions[0] < nominal + 100 && precisions[1] >= nominal + 100);
+    assert!(p.close(&recovered[0], &reference[0], 20));
+
+    // A precision demand that is never met is reported after two retries.
+    let unreachable = PrecisionLimitedBoundary::new(u32::MAX, false);
+    assert!(matches!(
+        prepared.evaluate(&eps, &options, &unreachable, &context),
+        Err(Error::InsufficientPrecision { .. })
+    ));
+    assert_eq!(unreachable.calls(), 3);
+
+    // A genuine rejection is returned without a retry.
+    let rejected = PrecisionLimitedBoundary::new(0, true);
+    assert!(matches!(
+        prepared.evaluate(&eps, &options, &rejected, &context),
+        Err(Error::Numerical(message)) if message.contains("inconsistent")
+    ));
+    assert_eq!(rejected.calls(), 1);
+}

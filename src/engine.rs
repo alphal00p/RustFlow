@@ -15,6 +15,7 @@ mod sampled_infinity_tests;
 pub(crate) mod sampled_recovery;
 use sampled_recovery::{RecoveryGrid, SampleRetry};
 mod supplied;
+mod transport_profile;
 pub use supplied::SuppliedAuxiliarySystem;
 mod spectral;
 use spectral::{SpectralArmValues, SpectralRequest};
@@ -276,7 +277,45 @@ impl PreparedFlow {
     /// request it also returns the `eta -> infinity` target expansions and the
     /// target values transported along an extra arm (see `evaluate_spectral`);
     /// the endpoint values are computed by exactly the same operations.
+    ///
+    /// An ordinary evaluation that reports insufficient arithmetic precision
+    /// is repeated, at most `LOCAL_PRECISION_RETRIES` times, with more
+    /// arithmetic digits and unchanged accuracy targets. Any other failure,
+    /// and a precision failure after the last retry, is returned.
     fn evaluate_with(
+        &self,
+        eps: &Rational,
+        options: &FlowOptions,
+        boundary: &dyn BoundaryProvider,
+        context: &RunContext,
+        spectral: Option<SpectralRequest<'_>>,
+    ) -> Result<(Vec<ComplexFloat>, Option<SpectralArmValues>)> {
+        if spectral.is_some() || self.supplied.is_some() {
+            return self.evaluate_once(eps, options, boundary, context, spectral);
+        }
+        let mut current = std::borrow::Cow::Borrowed(options);
+        for retry in 0.. {
+            match self.evaluate_once(eps, &current, boundary, context, None) {
+                Err(Error::InsufficientPrecision {
+                    minimum_bits,
+                    context: reason,
+                }) if retry < transport_profile::LOCAL_PRECISION_RETRIES => {
+                    let next = transport_profile::retry_options(&current, minimum_bits)?;
+                    context.emit(Progress::Stage {
+                        name: format!(
+                            "retrying the auxiliary-mass solution with {} arithmetic guard digits ({reason})",
+                            next.arithmetic_guard_digits
+                        ),
+                    })?;
+                    current = std::borrow::Cow::Owned(next);
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the retry loop returns")
+    }
+
+    fn evaluate_once(
         &self,
         eps: &Rational,
         options: &FlowOptions,
@@ -308,6 +347,20 @@ impl PreparedFlow {
         let p = Precision::decimal(digits)?;
         let parameters =
             ahash::HashMap::from_iter([(Atom::var(self.family.epsilon), p.rational(eps))]);
+        // Spectral arms evaluate the target expansion at finite points and
+        // supplied connections keep their sealed contour: both retain the
+        // guarded endpoint rule and one precision. Ordinary flows place the
+        // endpoint from the poles of A only and check the match there, and
+        // transport (and match) with automatic scratch precision and order.
+        // Boundary constants keep the evaluation precision `p`.
+        let ordinary = spectral.is_none() && self.supplied.is_none();
+        let pt = if ordinary {
+            Precision::decimal(transport_profile::transport_digits(options, digits))?
+        } else {
+            p
+        };
+        let transport_parameters =
+            ahash::HashMap::from_iter([(Atom::var(self.family.epsilon), pt.rational(eps))]);
         // Preserve original rational denominator domains before cancellation,
         // then specialize epsilon exactly. Floating substitution can miss an
         // identically zero eta-dependent condition at a rational sample.
@@ -352,15 +405,15 @@ impl PreparedFlow {
             })
         };
         stage("compiling the auxiliary-mass differential equation")?;
-        let mut compiled = self.system.compile(p, &parameters)?;
+        let mut compiled = self.system.compile(pt, &transport_parameters)?;
         let source_outer = compiled
             .poles
             .iter()
-            .map(|x| p.norm(x))
-            .fold(p.real(1), |a, b| if a > b { a } else { b });
+            .map(|x| pt.norm(x))
+            .fold(pt.real(1), |a, b| if a > b { a } else { b });
         // The endpoint expansion converges up to the nearest nonzero pole of
         // A itself; declared nonzero domains below are not singular points.
-        let source_inner = endpoint_match::inner_source_radius(p, &compiled.poles);
+        let source_inner = endpoint_match::inner_source_radius(pt, &compiled.poles);
         compiled.exclude_polynomials(&guards)?;
         stage("constructing the expansion at auxiliary-mass infinity")?;
         let preparation = self
@@ -402,8 +455,8 @@ impl PreparedFlow {
         let maximum = compiled
             .poles
             .iter()
-            .map(|v| p.norm(v))
-            .fold(p.real(1), |a, b| if a > b { a } else { b });
+            .map(|v| pt.norm(v))
+            .fold(pt.real(1), |a, b| if a > b { a } else { b });
         let direction = if options.prescription == Prescription::PlusI0 {
             -1
         } else {
@@ -414,26 +467,35 @@ impl PreparedFlow {
             .as_ref()
             .is_some_and(|original| original == &format!("{:?}", self.family));
         let start = if positive_mass_contour {
-            ComplexFloat::new(maximum * 8, p.real(0))
+            ComplexFloat::new(maximum * 8, pt.real(0))
         } else {
-            ComplexFloat::new(p.real(0), maximum * (8 * direction))
+            ComplexFloat::new(pt.real(0), maximum * (8 * direction))
         };
         let ray = |radius: &symbolica::domains::float::Float| {
             if positive_mass_contour {
-                ComplexFloat::new(radius.clone(), p.real(0))
+                ComplexFloat::new(radius.clone(), pt.real(0))
             } else {
-                ComplexFloat::new(p.real(0), radius.clone() * direction)
+                ComplexFloat::new(pt.real(0), radius.clone() * direction)
             }
         };
-        // Spectral arms evaluate the target expansion at finite points and
-        // supplied connections keep their sealed contour: both retain the
-        // guarded endpoint rule. Ordinary flows place the endpoint from the
-        // poles of A only and check the match there.
-        let ordinary = spectral.is_none() && self.supplied.is_none();
-        let check_digits = crate::ode::transport_check_digits(p, options);
+        let check_digits = crate::ode::transport_check_digits(pt, options);
+        let mut transport_options = options.clone();
+        if ordinary {
+            let order = transport_profile::transport_order(options, check_digits);
+            // Keep the requested order if the larger workspace is not admitted.
+            if crate::series_limits::admit_bytes(
+                order,
+                compiled.taylor_workspace_bytes(order, 1),
+                "automatic Taylor transport order",
+            )
+            .is_ok()
+            {
+                transport_options.series_order = order;
+            }
+        }
         let end = if ordinary {
             ray(&endpoint_match::endpoint_radius(
-                p,
+                pt,
                 &compiled.poles,
                 &source_inner,
                 check_digits,
@@ -441,13 +503,13 @@ impl PreparedFlow {
                 &ray,
             ))
         } else {
-            ray(&(endpoint_match::inner_source_radius(p, &compiled.poles) / 8))
+            ray(&(endpoint_match::inner_source_radius(pt, &compiled.poles) / 8))
         };
         let path = compiled.plan_path(&start, &end, -direction)?;
         let candidate =
             if spectral.is_none() && self.supplied.is_none() && boundary.matches_complete_regions()
             {
-                infinity_match::matching_points(p, &start, &path, &source_outer)
+                infinity_match::matching_points(pt, &start, &path, &source_outer)
             } else {
                 None
             };
@@ -477,7 +539,7 @@ impl PreparedFlow {
             .transpose()?;
         let mut entrance = BoundaryData {
             point: start,
-            values: initial,
+            values: initial.iter().map(|v| pt.round(v)).collect(),
         };
         let mut remaining = path.as_slice();
         if let Some(points) = candidate {
@@ -499,7 +561,7 @@ impl PreparedFlow {
                 ))?;
                 entrance = BoundaryData {
                     point,
-                    values: values.iter().map(|v| p.round(v)).collect(),
+                    values: values.iter().map(|v| pt.round(v)).collect(),
                 };
                 remaining = &path[skip..];
             } else {
@@ -509,14 +571,14 @@ impl PreparedFlow {
             drop(infinity);
         }
         stage("transporting the auxiliary-mass solution")?;
-        let transported = compiled.transport(&entrance, remaining, options, context)?;
+        let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
         stage("constructing the physical endpoint expansion")?;
         let mut endpoint = self
             .frobenius_preparations
             .get(&self.system, false, context)?
-            .evaluate(p, &parameters, options.series_order, context)?;
+            .evaluate(pt, &transport_parameters, options.series_order, context)?;
         self.lift_exponents(&mut endpoint, false)?;
-        ensure_generic_indicial(&endpoint, &parameters)?;
+        ensure_generic_indicial(&endpoint, &transport_parameters)?;
         let endpoint_check_digits =
             Precision::decimal(digits - options.arithmetic_guard_digits)?.bits / 5;
         // Reduction coefficients are multiplied into endpoint series before
@@ -537,8 +599,8 @@ impl PreparedFlow {
             let checked = endpoint_match::EndpointMatch {
                 endpoint: &endpoint,
                 compiled: &compiled,
-                parameters: &parameters,
-                options,
+                parameters: &transport_parameters,
+                options: &transport_options,
                 context,
                 side: -direction,
                 check_digits,
@@ -561,7 +623,7 @@ impl PreparedFlow {
                                 weights,
                                 self.family.epsilon,
                                 self.system.variable,
-                                &parameters,
+                                &transport_parameters,
                                 endpoint_check_digits,
                             )
                         })
@@ -573,8 +635,23 @@ impl PreparedFlow {
                 .values
                 .into_iter()
                 .map(|limit| match limit.divergence {
-                    Some(message) => Err(Error::Numerical(message)),
-                    None => Ok(limit.value),
+                    // Terms that cancelled through many digits and still miss
+                    // the tolerance carry rounding, not a physical divergence:
+                    // ask for more digits at the same tolerance.
+                    Some(divergence)
+                        if divergence.cancelled_digits
+                            >= transport_profile::PRECISION_LIMITED_CANCELLATION_DIGITS =>
+                    {
+                        Err(Error::InsufficientPrecision {
+                            minimum_bits: pt.bits.saturating_add(
+                                transport_profile::bits_for_digits(divergence.excess_digits + 8.0),
+                            ),
+                            context: divergence.message,
+                        })
+                    }
+                    Some(divergence) => Err(Error::Numerical(divergence.message)),
+                    // Return values at the evaluation precision.
+                    None => Ok(p.round(&limit.value)),
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {

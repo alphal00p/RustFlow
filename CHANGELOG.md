@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Changed
+- Ordinary AMF solves without an explicit `arithmetic_guard_digits` transport with automatic scratch precision (transport
+  check digits + 60) and Taylor order `max(series_order, min(2 * check digits, 240))`, and repeat an evaluation that reports
+  insufficient precision at most twice with more arithmetic digits; an endpoint divergence that cancelled through at least
+  20 digits but misses its tolerance now reports insufficient precision instead of a numerical failure. No tolerance
+  changes. D186/D187 at eps = 1/160000 with guard 0 (where 1060b28c needs guard 160): archive values exact, transport
+  110 s and 234 s (1060b28c at guard 160: 353 s and 729 s), peak RSS 231 MB and 291 MB.
 - Ordinary AMF solutions end the contour at the nearest nonzero pole of the auxiliary-mass matrix (capped at one) divided
   by the Taylor-truncation ratio, instead of one eighth of the nearest root of any declared nonzero domain. Guard roots
   still shape the path and push the endpoint away when they come within a quarter radius. The endpoint Frobenius match

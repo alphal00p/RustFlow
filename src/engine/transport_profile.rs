@@ -1,0 +1,220 @@
+//! Arithmetic precision and Taylor order of an ordinary auxiliary-mass solve.
+//!
+//! Accuracy targets come from `digits + guard_digits` alone. The certified
+//! transport additionally needs scratch digits above its nominal check digits
+//! for the residual enclosures and conditioning checks; without an explicit
+//! `arithmetic_guard_digits` an ordinary transport is given that headroom
+//! automatically, and its Taylor order follows the check digits. Neither
+//! changes a tolerance. A precision failure of one evaluation is retried a
+//! bounded number of times with more arithmetic digits at unchanged targets.
+use crate::{Error, FlowOptions, Precision, Result};
+
+/// Scratch decimal digits above the nominal transport check digits.
+pub(super) const TRANSPORT_SCRATCH_DIGITS: u32 = 60;
+/// Largest automatically chosen Taylor order.
+pub(super) const MAX_AUTOMATIC_ORDER: usize = 240;
+/// Taylor terms per nominal check digit.
+const ORDER_PER_CHECK_DIGIT: usize = 2;
+/// Bounded local precision retries of one evaluation.
+pub(super) const LOCAL_PRECISION_RETRIES: usize = 2;
+/// An uncancelled endpoint divergence whose terms already cancelled through
+/// this many digits is attributed to arithmetic precision and retried; one
+/// with less cancellation is a genuine divergence and is rejected.
+pub(super) const PRECISION_LIMITED_CANCELLATION_DIGITS: f64 = 20.0;
+
+/// Binary digits for `digits` decimal digits, at least 64.
+pub(super) fn bits_for_digits(digits: f64) -> u32 {
+    let bits = (digits.max(0.0) * std::f64::consts::LOG2_10).ceil();
+    if bits.is_finite() && bits < f64::from(u32::MAX) {
+        (bits as u32).max(64)
+    } else {
+        u32::MAX
+    }
+}
+
+/// The nominal transport check digits of `options`, independent of any
+/// arithmetic guard: see `crate::ode::transport_check_digits`.
+fn nominal_check_digits(options: &FlowOptions) -> u32 {
+    options.digits.saturating_add(8).max(
+        options
+            .digits
+            .saturating_add(options.guard_digits)
+            .saturating_sub(10),
+    )
+}
+
+/// Decimal arithmetic digits of an ordinary transport whose evaluation
+/// precision is `digits` (`digits + guard_digits + arithmetic_guard_digits`).
+/// A larger explicit precision is kept.
+pub(super) fn transport_digits(options: &FlowOptions, digits: u32) -> u32 {
+    digits.max(nominal_check_digits(options).saturating_add(TRANSPORT_SCRATCH_DIGITS))
+}
+
+/// Taylor order of an ordinary identity-coordinate Taylor transport with
+/// `check_digits` nominal digits: about two terms per digit, never below the
+/// requested order, at most [`MAX_AUTOMATIC_ORDER`] unless requested.
+/// Padé and local-coordinate transports keep the requested order.
+pub(super) fn transport_order(options: &FlowOptions, check_digits: u32) -> usize {
+    if options.pade.is_some()
+        || options.local_coordinate != crate::local_coordinates::LocalCoordinate::Identity
+    {
+        return options.series_order;
+    }
+    let automatic = (check_digits as usize)
+        .saturating_mul(ORDER_PER_CHECK_DIGIT)
+        .min(MAX_AUTOMATIC_ORDER);
+    options.series_order.max(automatic)
+}
+
+/// Options for a retry after `minimum_bits` were reported insufficient for
+/// an evaluation at `options`: the same targets with more arithmetic digits,
+/// strictly above the transport precision that failed.
+pub(super) fn retry_options(options: &FlowOptions, minimum_bits: u32) -> Result<FlowOptions> {
+    let nominal = options
+        .digits
+        .checked_add(options.guard_digits)
+        .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?;
+    let current = transport_digits(
+        options,
+        nominal
+            .checked_add(options.arithmetic_guard_digits)
+            .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?,
+    );
+    let next = Precision::refinement_digits(current, minimum_bits)?;
+    let mut retry = options.clone();
+    retry.arithmetic_guard_digits = next - nominal;
+    retry.validate()?;
+    Ok(retry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_transport_precision_keeps_targets_and_explicit_guards() {
+        let options = FlowOptions::default();
+        // digits 20, guard 40: 50 check digits, 110 arithmetic digits.
+        assert_eq!(nominal_check_digits(&options), 50);
+        assert_eq!(transport_digits(&options, 60), 110);
+        // The four-loop first grid: 20 + 69 digits check 79 digits.
+        let grid = FlowOptions {
+            guard_digits: 69,
+            ..FlowOptions::default()
+        };
+        assert_eq!(transport_digits(&grid, 89), 139);
+        // An explicit 160-digit guard already exceeds the automatic floor.
+        assert_eq!(transport_digits(&grid, 89 + 160), 249);
+        // Small guards keep digits + 8 check digits.
+        let small = FlowOptions {
+            guard_digits: 4,
+            ..FlowOptions::default()
+        };
+        assert_eq!(transport_digits(&small, 24), 88);
+    }
+
+    #[test]
+    fn automatic_order_follows_check_digits_within_bounds() {
+        let options = FlowOptions::default();
+        assert_eq!(transport_order(&options, 30), 80);
+        assert_eq!(transport_order(&options, 79), 158);
+        assert_eq!(transport_order(&options, 138), MAX_AUTOMATIC_ORDER);
+        let high = FlowOptions {
+            series_order: 400,
+            ..FlowOptions::default()
+        };
+        assert_eq!(transport_order(&high, 79), 400);
+        let mobius = FlowOptions {
+            local_coordinate: crate::local_coordinates::LocalCoordinate::BalancedMobius,
+            ..FlowOptions::default()
+        };
+        assert_eq!(transport_order(&mobius, 79), 80);
+        let pade = FlowOptions {
+            pade: Some(Default::default()),
+            ..FlowOptions::default()
+        };
+        assert_eq!(transport_order(&pade, 79), 80);
+    }
+
+    #[test]
+    fn precision_retries_raise_only_arithmetic_digits() -> Result<()> {
+        let options = FlowOptions::default();
+        let failing = Precision::decimal(110)?.bits;
+        let retry = retry_options(&options, failing + 100)?;
+        assert_eq!(
+            (retry.digits, retry.guard_digits, retry.series_order),
+            (options.digits, options.guard_digits, options.series_order)
+        );
+        let digits = retry.digits + retry.guard_digits + retry.arithmetic_guard_digits;
+        assert!(Precision::decimal(digits)?.bits >= failing + 100);
+        // A hint below the failed precision still strictly increases it.
+        let again = retry_options(&retry, 64)?;
+        assert!(again.arithmetic_guard_digits >= retry.arithmetic_guard_digits + 20);
+        assert_eq!(
+            format!(
+                "{:?}",
+                FlowOptions {
+                    arithmetic_guard_digits: 0,
+                    ..again
+                }
+            ),
+            format!("{options:?}")
+        );
+        Ok(())
+    }
+    #[test]
+    fn only_deeply_cancelled_divergences_are_attributed_to_precision() -> Result<()> {
+        use crate::ComplexFloat as C;
+        use crate::frobenius::{FrobeniusBasis, FrobeniusColumn, project_limit_terms};
+        use symbolica::prelude::*;
+        let p = Precision::decimal(100)?;
+        let eps = symbol!("transport_profile_tests::eps");
+        let eta = symbol!("transport_profile_tests::eta");
+        let parameters =
+            ahash::HashMap::from_iter([(Atom::var(eps), p.rational(&Rational::from((1, 10))))]);
+        // Two exponent-zero columns: weight 1/eta pairs their constant terms
+        // with eta^-1 and their linear terms with the finite part.
+        let basis = |second: C| FrobeniusBasis {
+            precision: p,
+            columns: [p.i(10_i64.pow(10)), second]
+                .into_iter()
+                .map(|leading| FrobeniusColumn {
+                    exponent: Atom::zero(),
+                    coefficients: vec![
+                        vec![vec![leading.clone(), p.zero()]],
+                        vec![vec![p.i(1), p.zero()]],
+                    ],
+                })
+                .collect(),
+        };
+        let weights = [Atom::num(1) / Atom::var(eta), Atom::zero()];
+        let project = |second| {
+            project_limit_terms(
+                &basis(second),
+                &[p.i(1), p.i(1)],
+                None,
+                &weights,
+                eps,
+                eta,
+                &parameters,
+                59,
+            )
+        };
+        // A 1e-40 remainder of terms of size 1e10 cancelled through 50 digits.
+        let remainder = p.sub(&p.i(-(10_i64.pow(10))), &C::new(p.tolerance(40), p.real(0)));
+        let rounding = project(remainder)?.divergence.expect("above the tolerance");
+        assert!(rounding.cancelled_digits > 49.0 && rounding.cancelled_digits < 51.0);
+        assert!(rounding.excess_digits > 18.0 && rounding.excess_digits < 20.0);
+        assert!(rounding.cancelled_digits >= PRECISION_LIMITED_CANCELLATION_DIGITS);
+        assert!(bits_for_digits(rounding.excess_digits + 8.0) >= 64);
+        // Uncancelled terms are a genuine divergence.
+        let genuine = project(p.i(3))?.divergence.expect("divergent");
+        assert!(genuine.cancelled_digits < 1.0);
+        assert!(genuine.cancelled_digits < PRECISION_LIMITED_CANCELLATION_DIGITS);
+        // Exact cancellation passes with the finite part 1 + 1.
+        let exact = project(p.i(-(10_i64.pow(10))))?;
+        assert!(exact.divergence.is_none());
+        assert!(p.close(&exact.value, &p.i(2), 90));
+        Ok(())
+    }
+}

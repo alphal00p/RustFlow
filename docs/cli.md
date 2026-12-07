@@ -103,7 +103,15 @@ keyword) defaults to zero. A positive value adds decimal digits of working
 precision for prepared AMF transport and its recursive boundaries. Local
 transport, recursive boundary matching, and physical endpoint projection use
 the nominal accuracy targets. `guard_digits` participates in ordinary fit
-precision selection.
+precision selection. Without an explicit value, an ordinary AMF solve still
+transports with automatic scratch precision, its transport check digits plus
+60, and with Taylor order `max(series_order, min(2 * check digits, 240))` when
+that workspace is admitted (Padé and local-coordinate transports keep the
+requested order); boundary constants keep the evaluation precision. An
+evaluation that reports insufficient precision, including an endpoint
+divergence whose terms cancelled through at least 20 digits but still miss the
+tolerance, is repeated at most twice with more arithmetic digits. Tolerances
+and targets are unchanged, and every other failure is returned.
 
 `options.interpolation_margin_digits` (also a Python `EvaluationOptions`
 keyword) defaults to 64 and accepts values of at least 32. It sets the

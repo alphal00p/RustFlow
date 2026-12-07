@@ -1032,9 +1032,20 @@ pub(crate) fn project_limit_at_digits(
         check_digits,
     )?;
     match projected.divergence {
-        Some(message) => Err(Error::Numerical(message)),
+        Some(divergence) => Err(Error::Numerical(divergence.message)),
         None => Ok(projected.value),
     }
+}
+
+/// An uncancelled divergent coefficient of a physical-limit projection.
+#[derive(Debug)]
+pub(crate) struct Divergence {
+    pub(crate) message: String,
+    /// Decimal digits by which its terms cancelled: `log10` of the sum of
+    /// their magnitudes over the coefficient norm. Zero when nothing cancelled.
+    pub(crate) cancelled_digits: f64,
+    /// Decimal digits by which the coefficient norm exceeds the tolerance.
+    pub(crate) excess_digits: f64,
 }
 
 /// A physical limit together with the same projection of an independent
@@ -1047,7 +1058,7 @@ pub(crate) struct ProjectedLimit {
     /// its cancellation.
     pub(crate) scale: Float,
     /// The uncancelled divergence of `value` above the check tolerance.
-    pub(crate) divergence: Option<String>,
+    pub(crate) divergence: Option<Divergence>,
 }
 
 /// Project `constants` (and, in the same pass, `reference`) onto the
@@ -1074,6 +1085,7 @@ pub(crate) fn project_limit_terms(
         return Err(Error::InvalidInput("endpoint projection dimensions".into()));
     }
     let mut terms: BTreeMap<(Rational, usize), C> = BTreeMap::new();
+    let mut magnitudes: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
     let mut reference_value = p.zero();
     let mut scale = p.real(0);
     // Several endpoint columns share an exponent. A target's rational
@@ -1159,9 +1171,13 @@ pub(crate) fn project_limit_terms(
                             continue;
                         }
                         let term = p.mul(constant, &factor);
+                        let magnitude = p.norm(&term);
                         if finite && l == 0 {
-                            scale += p.norm(&term);
+                            scale += &magnitude;
                         }
+                        *magnitudes
+                            .entry((exponent.clone(), l))
+                            .or_insert_with(|| p.real(0)) += magnitude;
                         let entry = terms
                             .entry((exponent.clone(), l))
                             .or_insert_with(|| p.zero());
@@ -1177,9 +1193,16 @@ pub(crate) fn project_limit_terms(
         if *power < Rational::zero() || *log > 0 {
             let norm = p.norm(value);
             if norm > tolerance {
-                divergence = Some(format!(
-                    "uncancelled physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, tolerance {tolerance:.3e}"
-                ));
+                // log10(a / b), saturating outside the f64 range.
+                let digits = |a: &Float, b: &Float| (a.clone() / b.clone()).to_f64().log10();
+                let magnitude = &magnitudes[&(power.clone(), *log)];
+                divergence = Some(Divergence {
+                    message: format!(
+                        "uncancelled physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, tolerance {tolerance:.3e}"
+                    ),
+                    cancelled_digits: digits(magnitude, &norm).max(0.0),
+                    excess_digits: digits(&norm, &tolerance),
+                });
                 break;
             }
         }
