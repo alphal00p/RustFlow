@@ -66,10 +66,13 @@ fn parallel_refinement_grids_reuse_one_worker_pool() {
     use std::thread::ThreadId;
     use std::time::{Duration, Instant};
     // Each refinement grid has its own sample count. A pool rebuilt for every
-    // grid would evaluate the later grids on newly spawned threads.
+    // grid would evaluate the later grids on newly spawned threads. Above 40
+    // digits the 32- and 36-node grids differ in size; the first two compact
+    // grids of lower requests share a count.
     let backend = RustRedBackend::default();
     let options = FlowOptions {
         workers: 2,
+        digits: 41,
         ..Default::default()
     };
     let solves: [&dyn Fn(&RunContext); 2] = [

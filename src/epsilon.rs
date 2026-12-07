@@ -200,9 +200,104 @@ pub(crate) fn validate_interpolation_margin(digits: u32) -> Result<()> {
     Ok(())
 }
 
+/// Largest digit request and Laurent width served by compact grids.
+const COMPACT_MAX_DIGITS: u32 = 40;
+const COMPACT_MAX_WIDTH: u64 = 12;
+/// Minimum node count of a compact grid; even, so nodes stay balanced.
+const COMPACT_MIN_NODES: u64 = 16;
+/// Assumed nearest regulator singularity when sizing a compact radius, as
+/// log10(1/R). Measured four-loop systems have R between 0.13 and 0.17.
+/// Independent refinement, not this estimate, certifies a fit.
+const COMPACT_SINGULARITY_DIGITS: f64 = 0.8;
+/// Truncation digits demanded beyond the requested accuracy.
+const COMPACT_TRUNCATION_MARGIN: f64 = 4.0;
+/// Radius ratio of the first refinement: it keeps the node count, and its
+/// nodes `r m / 45` never meet the `r m / 8` nodes of the first grid.
+const COMPACT_FIRST_REFINEMENT: (i64, i64) = (8, 45);
+/// Radius ratio between later refinements, which add four nodes each.
+const COMPACT_LATER_REFINEMENT: i64 = 10;
+/// Contraction applied while a candidate grid meets an earlier grid.
+const COMPACT_SEPARATION: (i64, i64) = (96, 97);
+const COMPACT_SEPARATION_TRIES: usize = 64;
+
+/// The smallest `{1, 2, 5} * 10^k` at or above `value >= 1`.
+fn nice_ceiling(value: f64) -> i64 {
+    let mut decade = 1_i64;
+    loop {
+        for step in [1, 2, 5] {
+            if (decade * step) as f64 >= value {
+                return decade * step;
+            }
+        }
+        decade *= 10;
+    }
+}
+
+/// The smallest `d` with `10^d >= 1/radius`, for `0 < radius <= 1`.
+fn radius_decades(radius: &Rational) -> u64 {
+    let mut scaled = radius.clone();
+    let mut decades = 0;
+    while scaled < Rational::one() {
+        scaled = &scaled * &Rational::from(10);
+        decades += 1;
+    }
+    decades
+}
+
+/// Node counts and radii of compact attempts `0..=refinement` for a
+/// low-precision fit of `width` powers. Each grid holds balanced nodes
+/// `+-r m / (n/2)`; no node repeats a node of an earlier attempt, so every
+/// refinement is independent of all samples before it.
+fn compact_grids(digits: u32, width: u64, refinement: usize) -> Result<Vec<Vec<Rational>>> {
+    let base = (2 * width).saturating_sub(2).max(COMPACT_MIN_NODES);
+    let exponent = (f64::from(digits) + COMPACT_TRUNCATION_MARGIN) / (base - width) as f64
+        + COMPACT_SINGULARITY_DIGITS;
+    // At most 44/7 + 0.8 decades for the compact digit and width bounds.
+    let mut radius = Rational::from((1, nice_ceiling(10f64.powf(exponent))));
+    let mut grids: Vec<Vec<Rational>> = Vec::with_capacity(refinement + 1);
+    for attempt in 0..=refinement {
+        let count = base + 4 * attempt.saturating_sub(1) as u64;
+        if count > 10000 {
+            return Err(Error::Limit(
+                "epsilon reconstruction exceeds 10000 samples".into(),
+            ));
+        }
+        match attempt {
+            0 => {}
+            1 => radius = &radius * &Rational::from(COMPACT_FIRST_REFINEMENT),
+            _ => radius = &radius / &Rational::from(COMPACT_LATER_REFINEMENT),
+        }
+        let earlier = grids
+            .iter()
+            .flatten()
+            .collect::<std::collections::HashSet<_>>();
+        let mut tries = 0;
+        let samples = loop {
+            let samples = symmetric_epsilon_samples(count as usize, &radius)?;
+            if samples.iter().all(|sample| !earlier.contains(sample)) {
+                break samples;
+            }
+            tries += 1;
+            if tries > COMPACT_SEPARATION_TRIES {
+                return Err(Error::Numerical(
+                    "compact epsilon grids could not be separated".into(),
+                ));
+            }
+            radius = &radius * &Rational::from(COMPACT_SEPARATION);
+        };
+        grids.push(samples);
+    }
+    Ok(grids)
+}
+
 /// A bounded-size proposal for independently refined numerical Laurent fits.
 /// The radius balances omitted-order suppression against the guard precision
 /// needed to extract the requested coefficients. It is not an accuracy claim.
+///
+/// Requests of at most 40 digits and 12 powers use compact grids: the first
+/// two attempts take `max(2w - 2, 16)` nodes on disjoint radii, later ones
+/// add four nodes and shrink the radius tenfold. Larger requests keep
+/// `max(2w, 32)` nodes growing by four, at radii of `10^-d`.
 #[derive(Clone, Debug)]
 pub struct EpsilonFitProfile {
     pub samples: Vec<Rational>,
@@ -243,6 +338,30 @@ impl EpsilonFitProfile {
             return Err(Error::InvalidInput("epsilon fit profile parameters".into()));
         }
         let width = (i64::from(last) - i64::from(leading) + 1) as u64;
+        let margin = u64::from(interpolation_margin_digits);
+        if digits <= COMPACT_MAX_DIGITS && width <= COMPACT_MAX_WIDTH {
+            let samples = compact_grids(digits, width, refinement)?
+                .pop()
+                .expect("attempt grids include the requested attempt");
+            let radius = samples
+                .iter()
+                .max()
+                .expect("compact grids are nonempty")
+                .clone();
+            // Extracting epsilon^(w-1) beside epsilon^0 at radius r loses
+            // about (w-1) log10(1/r) digits.
+            let fit_guard =
+                (width - 1) * radius_decades(&radius) + margin + (margin / 2) * refinement as u64;
+            let working_digits = u64::from(digits) + fit_guard.max(u64::from(guard_digits));
+            let working_digits = u32::try_from(working_digits)
+                .map_err(|_| Error::Limit("epsilon fit precision overflow".into()))?;
+            Precision::decimal(working_digits)?;
+            return Ok(Self {
+                samples,
+                radius,
+                working_digits,
+            });
+        }
         let initial_count = (2 * width).max(32);
         let count = initial_count + 4 * refinement as u64;
         if count > 10000 {
@@ -254,7 +373,6 @@ impl EpsilonFitProfile {
             .div_ceil(initial_count - width)
             .max(3)
             + refinement as u64;
-        let margin = u64::from(interpolation_margin_digits);
         let fit_guard = (width - 1) * radius_digits + margin + (margin / 2) * refinement as u64;
         let working_digits = u64::from(digits) + fit_guard.max(u64::from(guard_digits));
         let working_digits = u32::try_from(working_digits)
@@ -310,8 +428,125 @@ mod tests {
     }
 
     #[test]
+    fn compact_grids_keep_sixteen_nodes_and_refine_on_disjoint_radii() {
+        // The four-loop production request: 20 digits, epsilon^-8..epsilon^0.
+        let profile = |attempt| {
+            EpsilonFitProfile::with_interpolation_margin(20, 40, -8, 0, attempt, 32).unwrap()
+        };
+        let geometry = (0..=3)
+            .map(|attempt| {
+                let profile = profile(attempt);
+                (
+                    profile.samples.len(),
+                    profile.radius,
+                    profile.working_digits,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            geometry,
+            [
+                (16, Rational::from((1, 20000)), 92),
+                (16, Rational::from((1, 112500)), 116),
+                (20, Rational::from((1, 1125000)), 140),
+                // A tenfold contraction would repeat a node; it is separated.
+                (24, Rational::from((2, 22734375)), 164),
+            ]
+        );
+        // Precision follows the radius alone: the margin and guard floors
+        // never move nodes.
+        let wide = EpsilonFitProfile::with_interpolation_margin(20, 96, -8, 0, 1, 64).unwrap();
+        assert_eq!(wide.samples, profile(1).samples);
+        assert_eq!(wide.working_digits, 20 + 48 + 64 + 32);
+        let guarded = EpsilonFitProfile::with_interpolation_margin(20, 150, -8, 0, 0, 32).unwrap();
+        assert_eq!(guarded.working_digits, 170);
+        // Small widths keep the minimum count; twelve powers take 22 nodes.
+        assert_eq!(
+            EpsilonFitProfile::new(20, 40, 0, 0, 0)
+                .unwrap()
+                .samples
+                .len(),
+            16
+        );
+        assert_eq!(
+            EpsilonFitProfile::new(40, 40, -11, 0, 0)
+                .unwrap()
+                .samples
+                .len(),
+            22
+        );
+        // Above the compact bounds the bounded 32-node profile is unchanged.
+        assert_eq!(
+            EpsilonFitProfile::new(41, 40, -8, 0, 0)
+                .unwrap()
+                .samples
+                .len(),
+            32
+        );
+        assert_eq!(
+            EpsilonFitProfile::new(20, 40, -12, 0, 0)
+                .unwrap()
+                .samples
+                .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn compact_refinements_never_repeat_an_earlier_node() {
+        for digits in [1, 8, 20, 33, 40] {
+            for width in 1..=12 {
+                let leading = 1 - width as i32;
+                let grids = (0..=4)
+                    .map(|attempt| {
+                        let profile =
+                            EpsilonFitProfile::new(digits, 40, leading, 0, attempt).unwrap();
+                        assert_eq!(profile.samples.len() % 2, 0);
+                        assert!(profile.samples.iter().all(|sample| !sample.is_zero()));
+                        profile
+                    })
+                    .collect::<Vec<_>>();
+                for (attempt, grid) in grids.iter().enumerate() {
+                    let distinct = grid
+                        .samples
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>();
+                    assert_eq!(distinct.len(), grid.samples.len());
+                    for earlier in &grids[..attempt] {
+                        assert!(
+                            earlier
+                                .samples
+                                .iter()
+                                .all(|sample| !distinct.contains(sample)),
+                            "digits {digits}, width {width}, attempt {attempt}"
+                        );
+                    }
+                    if attempt > 0 {
+                        assert!(grid.working_digits > grids[attempt - 1].working_digits);
+                    }
+                }
+            }
+        }
+        // A plain tenfold contraction would put the largest node of the
+        // fourth grid on the smallest node of the third; it is separated.
+        let third = EpsilonFitProfile::new(20, 40, -8, 0, 2).unwrap();
+        let fourth = EpsilonFitProfile::new(20, 40, -8, 0, 3).unwrap();
+        assert_eq!(
+            &third.radius / &Rational::from(10),
+            Rational::from((1, 11250000))
+        );
+        assert!(fourth.radius < &third.radius / &Rational::from(10));
+        assert!(
+            fourth
+                .samples
+                .iter()
+                .all(|sample| !third.samples.contains(sample))
+        );
+    }
+
+    #[test]
     fn narrower_interpolation_margin_changes_only_working_precision() {
-        for (refinement, standard_digits, narrow_digits) in [(0, 116, 84), (1, 156, 108)] {
+        for (refinement, standard_digits, narrow_digits) in [(0, 124, 92), (1, 164, 116)] {
             let standard = EpsilonFitProfile::new(20, 40, -8, 0, refinement).unwrap();
             let narrow =
                 EpsilonFitProfile::with_interpolation_margin(20, 40, -8, 0, refinement, 32)
@@ -326,6 +561,18 @@ mod tests {
         let guard_floor =
             EpsilonFitProfile::with_interpolation_margin(20, 96, -8, 0, 0, 32).unwrap();
         assert_eq!(guard_floor.working_digits, 116);
+        // The high-digit profile follows the same margin rule.
+        for (refinement, standard_digits, narrow_digits) in [(0, 172, 140), (1, 212, 164)] {
+            let standard = EpsilonFitProfile::new(60, 40, -8, 0, refinement).unwrap();
+            let narrow =
+                EpsilonFitProfile::with_interpolation_margin(60, 40, -8, 0, refinement, 32)
+                    .unwrap();
+            assert_eq!(standard.samples, narrow.samples);
+            assert_eq!(
+                (standard.working_digits, narrow.working_digits),
+                (standard_digits, narrow_digits)
+            );
+        }
     }
 
     #[test]

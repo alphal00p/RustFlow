@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Changed
+- Automatic Laurent fits of at most 40 digits and 12 powers use compact, pairwise disjoint grids: `max(2w - 2, 16)` nodes
+  on the first two attempts (radius 1/20000, then 1/112500, for 20 digits and nine powers), four more nodes and a tenfold
+  smaller radius afterwards, with the working precision derived from `ceil(log10(1/r))`. Every refinement is checked
+  against all earlier nodes and contracted when one would repeat. Larger requests keep the 32/36-node profile. D21 and
+  D216 cold fits verify 20 digits with 16+16 samples (37 and 34 digits against the archived 36+32-sample fits) in 55 s
+  (67 s with automatic transport precision) and 4.2 s instead of 113 s and 7.9 s.
 - Ordinary AMF solves without an explicit `arithmetic_guard_digits` transport with automatic scratch precision (transport
   check digits + 60) and Taylor order `max(series_order, min(2 * check digits, 240))`, and repeat an evaluation that reports
   insufficient precision at most twice with more arithmetic digits; an endpoint divergence that cancelled through at least

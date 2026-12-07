@@ -485,7 +485,7 @@ mod tests {
         let workers = SampleWorkers::new(2)?;
         let base = base();
         let nominal = nominal(&base);
-        let p = Precision::decimal(84)?;
+        let p = Precision::decimal(92)?;
         let calls = AtomicUsize::new(0);
         let context = RunContext::default();
         let complete = super::super::fit_samples_with_attempt(
@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 6);
         assert_eq!(
             (complete[0].samples, complete[0].validation_samples),
-            (36, 32)
+            (16, 16)
         );
         assert_eq!(complete[0].verified_digits, Some(20));
         assert!(p.close(&complete[0].coefficients[&0], &p.i(3), 20));

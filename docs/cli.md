@@ -120,6 +120,16 @@ add half this margin per attempt, with an independent minimum precision
 increase of 32 decimal digits between grids. The sample radii, node counts,
 pole bounds and coefficient agreement requirements stay the same.
 
+Automatic Laurent fits of at most 40 digits and 12 powers `w` use compact
+grids: `max(2w - 2, 16)` balanced nodes for the first two attempts, at a radius
+of the form `{1,2,5} 10^-k` sized for the requested digits (1/20000 for 20
+digits and nine powers) and then `8/45` of it, so no node repeats; later
+attempts add four nodes and shrink the radius tenfold, contracted further
+whenever a node would repeat an earlier one. The working precision follows
+`(w - 1) ceil(log10(1/r))` plus the margin. Larger requests keep the bounded
+`max(2w, 32)`-node grids at radii `10^-d`. A fit is accepted only when two
+independent grids agree, as before.
+
 `options.mass_mode` accepts `"automatic"` (the default), `"all"`, `"mass"`,
 `"propagator"`, `"branch"`, or `"loop"`. To select particular physical
 propagators, set `"deformed_propagator_slots": [2]`. Slots are zero-based

@@ -1612,7 +1612,7 @@ mod tests {
         })?;
         assert_eq!(fits[0].verified_digits, Some(20));
         assert!(fits[0].validation_samples > 0);
-        assert_eq!(*calls.borrow(), vec![32, 36]);
+        assert_eq!(*calls.borrow(), vec![16, 16]);
         let p = Precision::decimal(100)?;
         for power in -4..=2 {
             assert!(p.close(&fits[0].coefficients[&power], &p.i(1), 20));
@@ -1640,11 +1640,12 @@ mod tests {
                 })
                 .collect())
         })?;
-        assert_eq!(profiles.into_inner(), [(32, 84), (36, 116)]);
+        // The second grid takes 32 digits more than the first fit used.
+        assert_eq!(profiles.into_inner(), [(16, 92), (16, 124)]);
         let fit = &fits[0];
         assert_eq!(fit.verified_digits, Some(20));
-        assert_eq!(fit.validation_samples, 32);
-        assert_eq!(fit.samples, 36);
+        assert_eq!(fit.validation_samples, 16);
+        assert_eq!(fit.samples, 16);
         let p = Precision::decimal(100)?;
         for power in -8..=0 {
             let expected = p.i(7_i64.pow((power + 8) as u32));
@@ -1682,6 +1683,119 @@ mod tests {
                 p.norm(&p.sub(&fits[0].coefficients[&power], &expected))
                     < p.real(1) * p.parse("1e-45", "0")?.re
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_four_loop_grids_verify_twenty_digits_with_sixteen_and_sixteen_nodes() -> Result<()> {
+        // Two four-loop-like targets: complex eighth-order poles, regulator
+        // singularities at 0.13 and -0.17 (measured four-loop systems have
+        // their nearest one between 0.13 and 0.17) and growing coefficients.
+        let options = FlowOptions {
+            interpolation_margin_digits: 32,
+            ..Default::default()
+        };
+        let fits = fit_samples_refined(2, 4, 0, &options, |samples, refined, _| {
+            let p = Precision::decimal(refined.digits + refined.guard_digits)?;
+            Ok(samples
+                .iter()
+                .map(|sample| {
+                    let epsilon = p.rational(sample);
+                    let pole = p.powi(&epsilon, 8);
+                    let near = p.sub(&p.i(1), &p.scale(&epsilon, 100, 13));
+                    let far = p.add(&p.i(1), &p.scale(&epsilon, 100, 17));
+                    vec![
+                        p.div(&p.complex(3, 4), &p.mul(&pole, &near)),
+                        p.div(
+                            &p.add(&p.i(1), &p.scale(&epsilon, 2, 1)),
+                            &p.mul(&pole, &p.mul(&near, &far)),
+                        ),
+                    ]
+                })
+                .collect())
+        })?;
+        let p = Precision::decimal(100)?;
+        let near = |n: i32| p.powi(&p.rational(&Rational::from((100, 13))), i64::from(n));
+        let far = |n: i32| p.powi(&p.rational(&Rational::from((-100, 17))), i64::from(n));
+        for power in -8..=0 {
+            let n = power + 8;
+            let first = p.mul(&p.complex(3, 4), &near(n));
+            // (1 + 2 epsilon) sum_a near^a sum_b far^b.
+            let convolution = |m: i32| {
+                (0..=m).fold(p.zero(), |sum, a| {
+                    p.add(&sum, &p.mul(&near(a), &far(m - a)))
+                })
+            };
+            let second = if n == 0 {
+                convolution(0)
+            } else {
+                p.add(&convolution(n), &p.scale(&convolution(n - 1), 2, 1))
+            };
+            for (fit, expected) in fits.iter().zip([first, second]) {
+                assert!(
+                    p.close(&fit.coefficients[&power], &expected, 20),
+                    "epsilon^{power}: {} != {expected}",
+                    fit.coefficients[&power]
+                );
+            }
+        }
+        for fit in &fits {
+            assert_eq!(fit.verified_digits, Some(20));
+            assert_eq!((fit.validation_samples, fit.samples), (16, 16));
+            assert_eq!(fit.refinements, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_fits_never_admit_a_regulator_pole_between_or_on_nodes() -> Result<()> {
+        let first = epsilon::EpsilonFitProfile::with_interpolation_margin(20, 40, -8, 0, 0, 32)?;
+        // First-grid nodes are +-m / 160000 for m = 1..=8.
+        assert_eq!(first.radius, Rational::from((1, 20000)));
+        let between = Rational::from((3, 320000));
+        let on = Rational::from((2, 160000));
+        assert!(!first.samples.contains(&between) && first.samples.contains(&on));
+        for (pole, attempts, verified) in [
+            (between.clone(), 3, false),
+            (on.clone(), 3, false),
+            // Once the disk excludes the pole, more refinements reconstruct
+            // the regular expansion around zero.
+            (between, 4, true),
+        ] {
+            let options = FlowOptions {
+                interpolation_margin_digits: 32,
+                max_precision_attempts: attempts,
+                ..Default::default()
+            };
+            let outcome = fit_samples_refined(1, 4, 0, &options, |samples, refined, _| {
+                let p = Precision::decimal(refined.digits + refined.guard_digits)?;
+                Ok(samples
+                    .iter()
+                    .map(|sample| {
+                        // Exact regular factor: zero on a node at the pole.
+                        let regular = p.rational(&(Rational::one() - &(sample / &pole)));
+                        vec![p.div(&p.i(1), &p.mul(&p.powi(&p.rational(sample), 8), &regular))]
+                    })
+                    .collect())
+            });
+            if !verified {
+                assert!(
+                    matches!(outcome, Err(Error::Accuracy(_))),
+                    "pole {pole}: {outcome:?}"
+                );
+                continue;
+            }
+            let fits = outcome?;
+            let p = Precision::decimal(100)?;
+            for power in -8..=0 {
+                let expected = p.powi(
+                    &p.rational(&(Rational::one() / &pole)),
+                    i64::from(power + 8),
+                );
+                assert!(p.close(&fits[0].coefficients[&power], &expected, 20));
+            }
+            assert_eq!(fits[0].refinements, 4);
         }
         Ok(())
     }

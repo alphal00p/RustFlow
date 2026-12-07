@@ -810,18 +810,22 @@ mod tests {
             series_order: 80,
             ..a.clone()
         };
-        let a_grid = RecoveryGrid::new(&a, -8, 2, 0);
+        let a_grid = RecoveryGrid::new(&a, -8, -7, 1);
         let b_grid = RecoveryGrid::new(&b, -8, -8, 1);
-        let epsilon = Rational::from((1, 20000));
+        let epsilon = Rational::from((2, 5625));
         let profile = |last, attempt| {
             crate::epsilon::EpsilonFitProfile::with_interpolation_margin(
                 20, 40, -8, last, attempt, 32,
             )
         };
-        assert_eq!(profile(2, 0)?.samples[14], epsilon);
-        assert_eq!(profile(-8, 1)?.samples[16], epsilon);
-        assert_eq!(profile(2, 0)?.working_digits, 92);
-        assert_eq!(profile(-8, 0)?.working_digits + 32, 92);
+        // Both second grids hold the coordinate and both fits reach it at
+        // 92 digits, 32 above their first grids.
+        assert_eq!(profile(-7, 1)?.samples[14], epsilon);
+        assert_eq!(profile(-8, 1)?.samples[14], epsilon);
+        for last in [-7, -8] {
+            assert_eq!(profile(last, 0)?.working_digits + 32, 92);
+            assert!(profile(last, 1)?.working_digits < 92);
+        }
         let options = FlowOptions {
             guard_digits: 72,
             sample_cache_directory: Some(directory.clone()),
