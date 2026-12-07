@@ -4,13 +4,13 @@
 //! N-body components. This is not a whole-graph imaginary-part prescription for arbitrary
 //! cuts or a replacement for mixed real/virtual AMF boundary construction.
 use crate::cuts::{CutDefinition, CutFamily, FutureTimelikeChannel, LoopPrescription};
+use crate::engine::SampleWorkers;
 use crate::family::substitute;
 use crate::{
     ComplexFloat as C, Error, FlowOptions, Integral, KinematicPoint, LaurentExpansion, Precision,
     Progress, ReductionBackend, Result, RunContext,
 };
 use feynkit_kinematics::Kinematics;
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 use symbolica::coefficient::Coefficient;
 use symbolica::prelude::*;
@@ -625,24 +625,16 @@ impl PreparedPhaseSpaceTerminal {
         samples: &[Rational],
         options: &FlowOptions,
         context: &RunContext,
+        workers: &SampleWorkers,
     ) -> Result<Vec<Vec<C>>> {
         options.validate()?;
-        let evaluate = |(index, epsilon): (usize, &Rational)| {
+        workers.map(samples, |(index, epsilon)| {
             context.emit(Progress::Sample {
                 index,
                 total: samples.len(),
             })?;
             self.evaluate(epsilon, options, context)
-        };
-        if options.workers == 1 {
-            samples.iter().enumerate().map(evaluate).collect()
-        } else {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(options.workers)
-                .build()
-                .map_err(|e| Error::InvalidInput(e.to_string()))?
-                .install(|| samples.par_iter().enumerate().map(evaluate).collect())
-        }
+        })
     }
 
     // Both terminal classes use the same independent-grid/precision fit.
@@ -657,7 +649,7 @@ impl PreparedPhaseSpaceTerminal {
             self.leading,
             last,
             options,
-            |samples, refined| self.evaluate_samples(samples, refined, context),
+            |samples, refined, workers| self.evaluate_samples(samples, refined, context, workers),
         )
     }
 }
@@ -711,7 +703,10 @@ impl PreparedTwoBodyPhaseSpace {
         options: &FlowOptions,
         context: &RunContext,
     ) -> Result<Vec<Vec<C>>> {
-        self.terminal.evaluate_samples(samples, options, context)
+        options.validate()?;
+        let workers = SampleWorkers::new(options.workers)?;
+        self.terminal
+            .evaluate_samples(samples, options, context, &workers)
     }
     pub fn solve(
         &self,
@@ -779,7 +774,10 @@ impl PreparedMasslessPhaseSpace {
         options: &FlowOptions,
         context: &RunContext,
     ) -> Result<Vec<Vec<C>>> {
-        self.terminal.evaluate_samples(samples, options, context)
+        options.validate()?;
+        let workers = SampleWorkers::new(options.workers)?;
+        self.terminal
+            .evaluate_samples(samples, options, context, &workers)
     }
     pub fn solve(
         &self,

@@ -1,9 +1,9 @@
 //! Exact weighted cut integrals through the existing terminal and flow owners.
 use crate::cuts::{CutFamily, FutureTimelikeChannel};
+use crate::engine::SampleWorkers;
 use crate::phase_space::{PreparedMasslessPhaseSpace, PreparedTwoBodyPhaseSpace};
 use crate::reduction::LinearCombination;
 use crate::*;
-use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 
@@ -210,28 +210,31 @@ impl<'a> PreparedCutProjections<'a> {
         context: &RunContext,
     ) -> Result<Vec<Vec<ComplexFloat>>> {
         options.validate()?;
+        let workers = SampleWorkers::new(options.workers)?;
+        self.evaluate_samples_on(samples, options, context, &workers)
+    }
+
+    fn evaluate_samples_on(
+        &self,
+        samples: &[Rational],
+        options: &FlowOptions,
+        context: &RunContext,
+        workers: &SampleWorkers,
+    ) -> Result<Vec<Vec<ComplexFloat>>> {
+        options.validate()?;
         context.cancellation.check()?;
         if samples.is_empty() || samples.iter().any(Rational::is_zero) {
             return Err(Error::InvalidInput(
                 "at least one nonzero epsilon sample is required".into(),
             ));
         }
-        let evaluate = |(index, epsilon): (usize, &Rational)| {
+        workers.map(samples, |(index, epsilon)| {
             context.emit(Progress::Sample {
                 index,
                 total: samples.len(),
             })?;
             self.evaluate(epsilon, options, context)
-        };
-        if options.workers == 1 {
-            samples.iter().enumerate().map(evaluate).collect()
-        } else {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(options.workers)
-                .build()
-                .map_err(|e| Error::InvalidInput(e.to_string()))?
-                .install(|| samples.par_iter().enumerate().map(evaluate).collect())
-        }
+        })
     }
 
     pub fn solve(
@@ -246,7 +249,9 @@ impl<'a> PreparedCutProjections<'a> {
             self.leading,
             last,
             options,
-            |samples, refined| self.evaluate_samples(samples, refined, context),
+            |samples, refined, workers| {
+                self.evaluate_samples_on(samples, refined, context, workers)
+            },
         )?;
         context.cancellation.check()?;
         Ok(result)

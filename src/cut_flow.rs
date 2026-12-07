@@ -13,11 +13,11 @@ use crate::cuts::{
     CutBackendView, CutDefinition, CutFamily, CutLine, CutMetadata, FutureTimelikeChannel,
     LoopPrescription, MomentumRouting,
 };
+use crate::engine::SampleWorkers;
 use crate::frobenius::FrobeniusBasis;
 use crate::integrand::IntegralTerm;
 use crate::phase_space::{PreparedMasslessPhaseSpace, PreparedTwoBodyPhaseSpace, real_rational};
 use crate::*;
-use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use symbolica::prelude::*;
@@ -224,22 +224,25 @@ impl<'a> PreparedCutFlow<'a> {
         context: &RunContext,
     ) -> Result<Vec<Vec<ComplexFloat>>> {
         options.validate()?;
-        let evaluate = |(index, epsilon): (usize, &Rational)| {
+        let workers = SampleWorkers::new(options.workers)?;
+        self.evaluate_samples_on(samples, options, context, &workers)
+    }
+
+    fn evaluate_samples_on(
+        &self,
+        samples: &[Rational],
+        options: &FlowOptions,
+        context: &RunContext,
+        workers: &SampleWorkers,
+    ) -> Result<Vec<Vec<ComplexFloat>>> {
+        options.validate()?;
+        workers.map(samples, |(index, epsilon)| {
             context.emit(Progress::Sample {
                 index,
                 total: samples.len(),
             })?;
             self.evaluate(epsilon, options, context)
-        };
-        if options.workers == 1 {
-            samples.iter().enumerate().map(evaluate).collect()
-        } else {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(options.workers)
-                .build()
-                .map_err(|error| Error::InvalidInput(error.to_string()))?
-                .install(|| samples.par_iter().enumerate().map(evaluate).collect())
-        }
+        })
     }
 
     pub fn solve(
@@ -258,7 +261,9 @@ impl<'a> PreparedCutFlow<'a> {
             leading,
             last,
             options,
-            |samples, refined| self.evaluate_samples(samples, refined, context),
+            |samples, refined, workers| {
+                self.evaluate_samples_on(samples, refined, context, workers)
+            },
         )
     }
 }

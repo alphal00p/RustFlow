@@ -1,5 +1,5 @@
 //! A failed sampled AMF coordinate can use the next fit profile at the same epsilon.
-use super::{Precision, Rational};
+use super::{Precision, Rational, SampleWorkers};
 use crate::{ComplexFloat, Error, FlowOptions, Progress, Result, RunContext};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ impl<'a> RecoveryGrid<'a> {
     pub(super) fn evaluate_samples(
         &self,
         samples: &[Rational],
-        workers: usize,
+        workers: &SampleWorkers,
         context: &RunContext,
         evaluate: impl Fn((usize, &Rational)) -> Result<Vec<ComplexFloat>> + Sync,
     ) -> Result<Vec<Vec<ComplexFloat>>> {
@@ -47,32 +47,27 @@ impl<'a> RecoveryGrid<'a> {
             }
             Some(outcome)
         };
-        let outcomes: Vec<_> = if workers == 1 {
-            samples.iter().enumerate().map(evaluate).collect()
-        } else {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
-                .build()
-                .map_err(|e| Error::InvalidInput(e.to_string()))?
-                .install(|| {
-                    if self.attempt == 0 && samples.len() > workers {
-                        // Feed the initial grid in canonical order as workers free up.
-                        // Retain an indexed slot for each sample and its observed error.
-                        let mut outcomes = Vec::new();
-                        outcomes.resize_with(samples.len(), || None);
-                        outcomes
-                            .iter_mut()
-                            .zip(samples)
-                            .enumerate()
-                            .par_bridge()
-                            .for_each(|(index, (slot, sample))| {
-                                *slot = evaluate((index, sample));
-                            });
-                        outcomes
-                    } else {
-                        samples.par_iter().enumerate().map(evaluate).collect()
-                    }
-                })
+        let outcomes: Vec<_> = match workers.pool() {
+            None => samples.iter().enumerate().map(evaluate).collect(),
+            Some(pool) => pool.install(|| {
+                if self.attempt == 0 && samples.len() > pool.current_num_threads() {
+                    // Feed the initial grid in canonical order as workers free up.
+                    // Retain an indexed slot for each sample and its observed error.
+                    let mut outcomes = Vec::new();
+                    outcomes.resize_with(samples.len(), || None);
+                    outcomes
+                        .iter_mut()
+                        .zip(samples)
+                        .enumerate()
+                        .par_bridge()
+                        .for_each(|(index, (slot, sample))| {
+                            *slot = evaluate((index, sample));
+                        });
+                    outcomes
+                } else {
+                    samples.par_iter().enumerate().map(evaluate).collect()
+                }
+            }),
         };
         context.cancellation.check()?;
         let mut values = Vec::with_capacity(samples.len());
@@ -487,15 +482,20 @@ mod tests {
 
     #[test]
     fn retries_multiple_coordinates_and_requires_a_complete_independent_fit() -> Result<()> {
+        let workers = SampleWorkers::new(2)?;
         let base = base();
         let nominal = nominal(&base);
         let p = Precision::decimal(84)?;
         let calls = AtomicUsize::new(0);
         let context = RunContext::default();
-        let complete =
-            super::super::fit_samples_with_attempt(1, -8, 0, &base, |nodes, refined, attempt| {
+        let complete = super::super::fit_samples_with_attempt(
+            1,
+            -8,
+            0,
+            &base,
+            |nodes, refined, attempt, _| {
                 let recovery = RecoveryGrid::new(&base, -8, 0, attempt);
-                recovery.evaluate_samples(nodes, 2, &context, |(index, epsilon)| {
+                recovery.evaluate_samples(nodes, &workers, &context, |(index, epsilon)| {
                     let working = Precision::decimal(refined.digits + refined.guard_digits)?;
                     let value = |p: Precision| {
                         // epsilon^-1 + 3, with known zero higher poles.
@@ -520,7 +520,8 @@ mod tests {
                     )?;
                     Ok(values)
                 })
-            })?;
+            },
+        )?;
         assert_eq!(calls.load(Ordering::Relaxed), 6);
         assert_eq!(
             (complete[0].samples, complete[0].validation_samples),
@@ -624,6 +625,7 @@ mod tests {
 
     #[test]
     fn queued_initial_samples_keep_their_indices_without_waiting_for_a_wave() -> Result<()> {
+        let workers = SampleWorkers::new(2)?;
         let base = base();
         let context = RunContext::default();
         let grid = RecoveryGrid::new(&base, -8, 0, 0);
@@ -632,7 +634,7 @@ mod tests {
         let release_first = std::sync::Mutex::new(release_first);
         let next = AtomicUsize::new(1);
         let p = Precision::decimal(84)?;
-        let values = grid.evaluate_samples(&nodes, 2, &context, |(index, epsilon)| {
+        let values = grid.evaluate_samples(&nodes, &workers, &context, |(index, epsilon)| {
             assert_eq!(rayon::current_num_threads(), 2);
             if index == 0 {
                 release_first
@@ -660,6 +662,7 @@ mod tests {
 
     #[test]
     fn queued_errors_keep_canonical_priority_and_stop_new_work() -> Result<()> {
+        let workers = SampleWorkers::new(2)?;
         let base = base();
         let nominal = nominal(&base);
         let context = RunContext::default();
@@ -683,7 +686,7 @@ mod tests {
             let errors = errors.map(|error| std::sync::Mutex::new(Some(error)));
             let (earlier_admitted, wait_for_earlier) = std::sync::mpsc::channel();
             let wait_for_earlier = std::sync::Mutex::new(wait_for_earlier);
-            let outcome = grid.evaluate_samples(&nodes, 2, &context, |(index, epsilon)| {
+            let outcome = grid.evaluate_samples(&nodes, &workers, &context, |(index, epsilon)| {
                 if index == 0 {
                     earlier_admitted.send(()).unwrap();
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -723,6 +726,7 @@ mod tests {
 
     #[test]
     fn observed_parallel_errors_end_admission_and_have_deterministic_precedence() -> Result<()> {
+        let workers = SampleWorkers::new(2)?;
         let base = base();
         let nominal = nominal(&base);
         let nodes = [Rational::from((1, 160000)), Rational::from((-1, 160000))];
@@ -745,7 +749,7 @@ mod tests {
             let first = std::sync::Mutex::new(Some(first));
             let second = std::sync::Mutex::new(Some(second));
             let error = grid
-                .evaluate_samples(&nodes, 2, &context, |(index, epsilon)| {
+                .evaluate_samples(&nodes, &workers, &context, |(index, epsilon)| {
                     in_flight.wait();
                     if index == 1 {
                         while !grid.failed.load(Ordering::Acquire) {
@@ -783,7 +787,7 @@ mod tests {
             Rational::from((1, 80000)),
             Rational::from((-1, 80000)),
         ];
-        let out = grid.evaluate_samples(&expanded, 2, &context, |_| {
+        let out = grid.evaluate_samples(&expanded, &workers, &context, |_| {
             let admission = count.fetch_add(1, Ordering::Relaxed);
             in_flight.wait();
             if admission == 0 {
@@ -801,7 +805,7 @@ mod tests {
         let cancelled = RunContext::default();
         let grid = RecoveryGrid::new(&base, -8, 0, 0);
         let in_flight = std::sync::Barrier::new(2);
-        let out = grid.evaluate_samples(&nodes, 2, &cancelled, |(index, _)| {
+        let out = grid.evaluate_samples(&nodes, &workers, &cancelled, |(index, _)| {
             in_flight.wait();
             if index == 0 {
                 cancelled.cancellation.cancel();

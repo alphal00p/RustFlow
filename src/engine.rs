@@ -583,41 +583,65 @@ pub fn evaluate_samples(
     context: &RunContext,
 ) -> Result<Vec<Vec<ComplexFloat>>> {
     options.validate()?;
+    let workers = SampleWorkers::new(options.workers)?;
+    evaluate_samples_on(prepared, samples, options, boundary, context, &workers)
+}
+
+fn evaluate_samples_on(
+    prepared: &PreparedFlow,
+    samples: &[Rational],
+    options: &FlowOptions,
+    boundary: &dyn BoundaryProvider,
+    context: &RunContext,
+    workers: &SampleWorkers,
+) -> Result<Vec<Vec<ComplexFloat>>> {
     if samples.iter().any(|v| v.is_zero()) {
         return Err(Error::InvalidInput(
             "epsilon samples must be nonzero".into(),
         ));
     }
-    if options.workers == 1 {
-        return samples
-            .iter()
-            .enumerate()
-            .map(|(index, eps)| {
-                context.emit(Progress::Sample {
-                    index,
-                    total: samples.len(),
-                })?;
-                prepared.evaluate(eps, options, boundary, context)
-            })
-            .collect();
-    }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.workers)
-        .build()
-        .map_err(|e| Error::InvalidInput(e.to_string()))?;
-    pool.install(|| {
-        samples
-            .par_iter()
-            .enumerate()
-            .map(|(index, eps)| {
-                context.emit(Progress::Sample {
-                    index,
-                    total: samples.len(),
-                })?;
-                prepared.evaluate(eps, options, boundary, context)
-            })
-            .collect()
+    workers.map(samples, |(index, eps)| {
+        context.emit(Progress::Sample {
+            index,
+            total: samples.len(),
+        })?;
+        prepared.evaluate(eps, options, boundary, context)
     })
+}
+
+/// Workers for the epsilon samples of a fit. One pool serves every refinement
+/// attempt, so later grids reuse the same threads and their allocator arenas
+/// instead of spawning a fresh pool per grid. A single worker runs on the
+/// calling thread; option validation rejects a zero count.
+pub(crate) struct SampleWorkers(Option<rayon::ThreadPool>);
+
+impl SampleWorkers {
+    pub(crate) fn new(workers: usize) -> Result<Self> {
+        if workers <= 1 {
+            return Ok(Self(None));
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .map(|pool| Self(Some(pool)))
+            .map_err(|e| Error::InvalidInput(e.to_string()))
+    }
+
+    pub(crate) fn pool(&self) -> Option<&rayon::ThreadPool> {
+        self.0.as_ref()
+    }
+
+    /// Evaluate every sample, collecting the results in sample order.
+    pub(crate) fn map<T: Send>(
+        &self,
+        samples: &[Rational],
+        evaluate: impl Fn((usize, &Rational)) -> Result<T> + Sync + Send,
+    ) -> Result<Vec<T>> {
+        match &self.0 {
+            None => samples.iter().enumerate().map(evaluate).collect(),
+            Some(pool) => pool.install(|| samples.par_iter().enumerate().map(evaluate).collect()),
+        }
+    }
 }
 
 fn has_linear_propagators(family: &IntegralFamily) -> bool {
@@ -660,8 +684,8 @@ pub fn solve_integrals(
             family.loops.len(),
             last,
             options,
-            |samples, refined| {
-                let evaluate = |(index, epsilon): (usize, &Rational)| {
+            |samples, refined, workers| {
+                workers.map(samples, |(index, epsilon)| {
                     context.emit(Progress::Sample {
                         index,
                         total: samples.len(),
@@ -669,16 +693,7 @@ pub fn solve_integrals(
                     Ok(prepared
                         .evaluate(epsilon, refined, backend, context)?
                         .values)
-                };
-                if refined.workers == 1 {
-                    samples.iter().enumerate().map(evaluate).collect()
-                } else {
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(refined.workers)
-                        .build()
-                        .map_err(|e| Error::InvalidInput(e.to_string()))?
-                        .install(|| samples.par_iter().enumerate().map(evaluate).collect())
-                }
+                })
             },
         );
     }
@@ -691,8 +706,8 @@ pub fn solve_integrals(
             family.loops.len(),
             last,
             options,
-            |samples, refined| {
-                let evaluate = |(index, eps): (usize, &Rational)| {
+            |samples, refined, workers| {
+                workers.map(samples, |(index, eps)| {
                     context.emit(Progress::Sample {
                         index,
                         total: samples.len(),
@@ -701,16 +716,7 @@ pub fn solve_integrals(
                         .iter()
                         .map(|target| evaluator.evaluate(&family, target, eps, refined))
                         .collect::<Result<Vec<_>>>()
-                };
-                if refined.workers == 1 {
-                    samples.iter().enumerate().map(evaluate).collect()
-                } else {
-                    let pool = rayon::ThreadPoolBuilder::new()
-                        .num_threads(refined.workers)
-                        .build()
-                        .map_err(|e| Error::InvalidInput(e.to_string()))?;
-                    pool.install(|| samples.par_iter().enumerate().map(evaluate).collect())
-                }
+                })
             },
         );
     }
@@ -729,7 +735,7 @@ pub fn solve_integrals(
             leading,
             last,
             options,
-            |samples, refined, attempt| {
+            |samples, refined, attempt, workers| {
                 let recovery = RecoveryGrid::new(options, leading, last, attempt);
                 let evaluate = |(index, epsilon): (usize, &Rational)| {
                     context.emit(Progress::Sample {
@@ -750,7 +756,7 @@ pub fn solve_integrals(
                     )?
                     .values)
                 };
-                recovery.evaluate_samples(samples, refined.workers, context, evaluate)
+                recovery.evaluate_samples(samples, workers, context, evaluate)
             },
         );
     }
@@ -912,7 +918,9 @@ pub fn solve_prepared(
         prepared.family.loops.len(),
         last,
         options,
-        |samples, refined| evaluate_samples(prepared, samples, refined, boundary, context),
+        |samples, refined, workers| {
+            evaluate_samples_on(prepared, samples, refined, boundary, context, workers)
+        },
     )
 }
 
@@ -1121,7 +1129,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
         leading,
         last,
         options,
-        |samples, refined, attempt| {
+        |samples, refined, attempt, workers| {
             let recovery = RecoveryGrid::new(options, leading, last, attempt);
             let p = Precision::decimal(refined.digits + refined.guard_digits)?;
             let root_parameters = factors.parameters(p)?;
@@ -1203,15 +1211,9 @@ pub(crate) fn solve_integral_projections_with_preparer(
                     .collect())
             };
             if sampled_fit {
-                recovery.evaluate_samples(samples, refined.workers, context, evaluate)
-            } else if refined.workers == 1 {
-                samples.iter().enumerate().map(evaluate).collect()
+                recovery.evaluate_samples(samples, workers, context, evaluate)
             } else {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(refined.workers)
-                    .build()
-                    .map_err(|e| Error::InvalidInput(e.to_string()))?
-                    .install(|| samples.par_iter().enumerate().map(evaluate).collect())
+                workers.map(samples, evaluate)
             }
         },
     )
@@ -1262,7 +1264,7 @@ fn fit_samples_refined(
     loops: usize,
     last: i32,
     options: &FlowOptions,
-    evaluate: impl Fn(&[Rational], &FlowOptions) -> Result<Vec<Vec<ComplexFloat>>>,
+    evaluate: impl Fn(&[Rational], &FlowOptions, &SampleWorkers) -> Result<Vec<Vec<ComplexFloat>>>,
 ) -> Result<Vec<LaurentExpansion>> {
     let leading = -2 * (loops as i32);
     fit_samples_refined_leading(targets, leading, last, options, evaluate)
@@ -1273,11 +1275,15 @@ pub(crate) fn fit_samples_refined_leading(
     leading: i32,
     last: i32,
     options: &FlowOptions,
-    evaluate: impl Fn(&[Rational], &FlowOptions) -> Result<Vec<Vec<ComplexFloat>>>,
+    evaluate: impl Fn(&[Rational], &FlowOptions, &SampleWorkers) -> Result<Vec<Vec<ComplexFloat>>>,
 ) -> Result<Vec<LaurentExpansion>> {
-    fit_samples_with_attempt(targets, leading, last, options, |samples, refined, _| {
-        evaluate(samples, refined)
-    })
+    fit_samples_with_attempt(
+        targets,
+        leading,
+        last,
+        options,
+        |samples, refined, _, workers| evaluate(samples, refined, workers),
+    )
 }
 
 const FIT_ORDER_INCREMENT: usize = 16;
@@ -1293,7 +1299,12 @@ fn fit_samples_with_attempt(
     leading: i32,
     last: i32,
     options: &FlowOptions,
-    evaluate: impl Fn(&[Rational], &FlowOptions, usize) -> Result<Vec<Vec<ComplexFloat>>>,
+    evaluate: impl Fn(
+        &[Rational],
+        &FlowOptions,
+        usize,
+        &SampleWorkers,
+    ) -> Result<Vec<Vec<ComplexFloat>>>,
 ) -> Result<Vec<LaurentExpansion>> {
     options.validate()?;
     if last < leading {
@@ -1301,6 +1312,8 @@ fn fit_samples_with_attempt(
             "last epsilon power precedes leading pole bound".into(),
         ));
     }
+    // Refinement never changes the worker count, so all attempts share one pool.
+    let workers = SampleWorkers::new(options.workers)?;
     let mut previous: Option<Vec<LaurentExpansion>> = None;
     let mut retry_digits = 0;
     for attempt in 0..=options.max_precision_attempts {
@@ -1324,7 +1337,7 @@ fn fit_samples_with_attempt(
         // overtaken the profile's baseline: increase the arithmetic precision,
         // shrink the exact radius and add nodes and transport terms.
         retry_digits = next_fit_digits(current_digits)?;
-        let values = match evaluate(&samples, &refined, attempt).and_then(|values| {
+        let values = match evaluate(&samples, &refined, attempt, &workers).and_then(|values| {
             if values.len() != samples.len() || values.iter().any(|row| row.len() != targets) {
                 return Err(Error::InvalidInput(
                     "epsilon evaluator returned inconsistent sample dimensions".into(),
@@ -1436,7 +1449,7 @@ mod tests {
             guard_digits: 24,
             ..Default::default()
         };
-        let fits = fit_samples_refined_leading(1, -4, 2, &options, |samples, refined| {
+        let fits = fit_samples_refined_leading(1, -4, 2, &options, |samples, refined, _| {
             let p = Precision::decimal(refined.digits + refined.guard_digits)?;
             assert!(samples.iter().any(|value| value < &Rational::zero()));
             calls.borrow_mut().push(samples.len());
@@ -1469,7 +1482,7 @@ mod tests {
             ..Default::default()
         };
         let profiles = std::cell::RefCell::new(Vec::new());
-        let fits = fit_samples_refined(1, 4, 0, &options, |samples, refined| {
+        let fits = fit_samples_refined(1, 4, 0, &options, |samples, refined, _| {
             let working_digits = refined.digits + refined.guard_digits;
             profiles.borrow_mut().push((samples.len(), working_digits));
             let p = Precision::decimal(working_digits)?;
@@ -1502,7 +1515,7 @@ mod tests {
             guard_digits: 24,
             ..Default::default()
         };
-        let fits = fit_samples_refined_leading(1, -2, 2, &options, |samples, refined| {
+        let fits = fit_samples_refined_leading(1, -2, 2, &options, |samples, refined, _| {
             let p = Precision::decimal(refined.digits + refined.guard_digits)?;
             let scale = p.parse("1e-30", "0")?;
             Ok(samples
@@ -1535,7 +1548,7 @@ mod tests {
             guard_digits: 24,
             ..Default::default()
         };
-        let outcome = fit_samples_refined_leading(1, 0, 0, &options, |samples, refined| {
+        let outcome = fit_samples_refined_leading(1, 0, 0, &options, |samples, refined, _| {
             let p = Precision::decimal(refined.digits + refined.guard_digits)?;
             Ok(samples
                 .iter()
@@ -1553,17 +1566,18 @@ mod tests {
     fn laurent_refinement_rebuilds_samples_after_a_precision_hint() -> Result<()> {
         let calls = std::cell::RefCell::new(Vec::new());
         let minimum = Precision::decimal(140)?.bits;
-        let fits = fit_samples_refined_leading(1, 0, 0, &FlowOptions::default(), |samples, o| {
-            let p = Precision::decimal(o.digits + o.guard_digits)?;
-            calls.borrow_mut().push((p.bits, samples[0].clone()));
-            if p.bits < minimum {
-                return Err(Error::InsufficientPrecision {
-                    minimum_bits: minimum,
-                    context: "boundary reconstruction needs additional precision".into(),
-                });
-            }
-            Ok(samples.iter().map(|_| vec![p.i(1)]).collect())
-        })?;
+        let fits =
+            fit_samples_refined_leading(1, 0, 0, &FlowOptions::default(), |samples, o, _| {
+                let p = Precision::decimal(o.digits + o.guard_digits)?;
+                calls.borrow_mut().push((p.bits, samples[0].clone()));
+                if p.bits < minimum {
+                    return Err(Error::InsufficientPrecision {
+                        minimum_bits: minimum,
+                        context: "boundary reconstruction needs additional precision".into(),
+                    });
+                }
+                Ok(samples.iter().map(|_| vec![p.i(1)]).collect())
+            })?;
         let calls = calls.into_inner();
         assert_eq!(calls.len(), 3);
         assert!(calls[0].0 < minimum);
@@ -1587,7 +1601,7 @@ mod tests {
                 guard_digits,
                 ..Default::default()
             };
-            let fits = fit_samples_refined(1, 1, 0, &options, |samples, options| {
+            let fits = fit_samples_refined(1, 1, 0, &options, |samples, options, _| {
                 let p = Precision::decimal(options.digits + options.guard_digits)?;
                 Ok(samples
                     .iter()
@@ -1613,5 +1627,77 @@ mod tests {
                 assert!(fits[0].comparison_errors[&power] < p.tolerance(20) * p.norm(&expected));
             }
         }
+    }
+
+    type Threads = std::collections::HashSet<std::thread::ThreadId>;
+
+    /// Per fit attempt: the sample pool's threads, if any, and the threads that
+    /// evaluated its samples on the ordinary or the sampled-recovery grid.
+    fn attempt_threads(workers: usize, sampled: bool) -> Result<Vec<(Option<Threads>, Threads)>> {
+        let options = FlowOptions {
+            workers,
+            ..Default::default()
+        };
+        let attempts = std::sync::Mutex::new(Vec::new());
+        fit_samples_with_attempt(1, 0, 0, &options, |samples, refined, attempt, pool| {
+            let p = Precision::decimal(refined.digits + refined.guard_digits)?;
+            let members = pool.pool().map(|pool| {
+                pool.broadcast(|_| std::thread::current().id())
+                    .into_iter()
+                    .collect::<Threads>()
+            });
+            let ran = std::sync::Mutex::new(Threads::new());
+            let evaluate = |_: (usize, &Rational)| {
+                ran.lock().unwrap().insert(std::thread::current().id());
+                Ok(vec![p.i(1)])
+            };
+            let values = if sampled {
+                // The initial grid exceeds the pool, so it is fed through par_bridge.
+                assert!(attempt > 0 || samples.len() > workers);
+                let grid = RecoveryGrid::new(&options, 0, 0, attempt);
+                grid.evaluate_samples(samples, pool, &RunContext::default(), evaluate)
+            } else {
+                pool.map(samples, evaluate)
+            }?;
+            attempts
+                .lock()
+                .unwrap()
+                .push((members, ran.into_inner().unwrap()));
+            Ok(values)
+        })?;
+        Ok(attempts.into_inner().unwrap())
+    }
+
+    #[test]
+    fn fit_attempts_share_one_sample_pool() -> Result<()> {
+        let caller = std::thread::current().id();
+        for sampled in [false, true] {
+            let attempts = attempt_threads(3, sampled)?;
+            assert!(attempts.len() >= 2);
+            let members = attempts[0].0.clone().expect("parallel fits own a pool");
+            assert_eq!(members.len(), 3);
+            assert!(!members.contains(&caller));
+            for (pool, ran) in &attempts {
+                // A fresh pool per grid would spawn threads with new ids.
+                assert_eq!(pool.as_ref(), Some(&members));
+                assert!(!ran.is_empty() && ran.is_subset(&members));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_worker_fits_run_on_the_caller_without_a_pool() -> Result<()> {
+        assert!(SampleWorkers::new(1)?.pool().is_none());
+        let caller = Threads::from([std::thread::current().id()]);
+        for sampled in [false, true] {
+            let attempts = attempt_threads(1, sampled)?;
+            assert!(attempts.len() >= 2);
+            for (pool, ran) in attempts {
+                assert!(pool.is_none());
+                assert_eq!(ran, caller);
+            }
+        }
+        Ok(())
     }
 }

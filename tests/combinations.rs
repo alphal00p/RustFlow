@@ -60,6 +60,99 @@ fn epsilon_pole_weights_and_cross_family_cancellation_precede_fitting() {
 }
 
 #[test]
+fn parallel_refinement_grids_reuse_one_worker_pool() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+    // Each refinement grid has its own sample count. A pool rebuilt for every
+    // grid would evaluate the later grids on newly spawned threads.
+    let backend = RustRedBackend::default();
+    let options = FlowOptions {
+        workers: 2,
+        ..Default::default()
+    };
+    let solves: [&dyn Fn(&RunContext); 2] = [
+        &|context| {
+            solve_integral_combinations(
+                &[(
+                    tadpole(1),
+                    BTreeMap::from([(Integral(vec![1]), Atom::num(1))]),
+                )],
+                &KinematicPoint::default(),
+                0,
+                &options,
+                &backend,
+                context,
+            )
+            .unwrap();
+        },
+        &|context| {
+            solve_integrals(
+                &tadpole(1),
+                &[Integral(vec![1])],
+                &KinematicPoint::default(),
+                0,
+                &options,
+                &backend,
+                context,
+            )
+            .unwrap();
+        },
+    ];
+    for solve in solves {
+        let state = Arc::new((
+            Mutex::new(BTreeMap::<usize, HashSet<ThreadId>>::new()),
+            Condvar::new(),
+        ));
+        let recorder = state.clone();
+        let expected_workers = options.workers;
+        solve(&RunContext {
+            progress: Some(Arc::new(move |event| {
+                if let Progress::Sample { total, .. } = event {
+                    let thread = std::thread::current().id();
+                    let (lock, ready) = &*recorder;
+                    let mut grids = lock.lock().unwrap();
+                    grids.entry(total).or_default().insert(thread);
+                    if grids[&total].len() >= expected_workers {
+                        ready.notify_all();
+                        return;
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while grids[&total].len() < expected_workers {
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        let (next, outcome) = ready.wait_timeout(grids, left).unwrap();
+                        grids = next;
+                        if outcome.timed_out() {
+                            break;
+                        }
+                    }
+                }
+            })),
+            ..Default::default()
+        });
+        let grids = state.0.lock().unwrap();
+        assert!(grids.len() >= 2, "expected several refinement grids");
+        let mut sets = grids.values();
+        let first = sets.next().unwrap();
+        assert_eq!(
+            first.len(),
+            options.workers,
+            "expected every worker on first grid: {grids:?}"
+        );
+        assert!(!first.contains(&std::thread::current().id()));
+        for later in sets {
+            assert_eq!(
+                later, first,
+                "expected later grids to reuse the same worker pool: {grids:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn zero_combinations_keep_the_familys_laurent_range_and_inexact_weights_are_rejected() {
     let evaluate = |weight| {
         solve_integral_combinations(
