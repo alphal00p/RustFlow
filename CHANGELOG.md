@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+- Ordinary AMF solutions end the contour at the nearest nonzero pole of the auxiliary-mass matrix (capped at one) divided
+  by the Taylor-truncation ratio, instead of one eighth of the nearest root of any declared nonzero domain. Guard roots
+  still shape the path and push the endpoint away when they come within a quarter radius. The endpoint Frobenius match
+  is checked in place: the row residual of the constant solve, and the projected physical limit with and without the
+  series tail, must agree to the transport check digits; otherwise the solution continues inward (at most four times)
+  and never accepts a truncated match. Spectral arms and supplied connections keep the guarded rule. D186/D187 at
+  eps = 1/160000 (guard 160, order 80): identical values to 57/66 digits, transport 353 s -> 225 s and 729 s -> 436 s.
+
 ### Added
 - In-session native reduction reuse: one `ReductionSession` shares exact `solve_numeric_cases` outcomes (identical batches and
   proved rule-free subsets), four-line generic domains and fixed rays in RustRed coordinates under one per-session byte budget

@@ -17,6 +17,7 @@ use crate::{
     ComplexFloat as C, DifferentialSystem, Error, Precision, Progress, Result, RunContext,
 };
 use std::collections::BTreeMap;
+use symbolica::domains::float::Float;
 use symbolica::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -933,6 +934,30 @@ impl FrobeniusBasis {
         }
         Ok(matrix)
     }
+    /// The fundamental matrix at `z` (zero winding) split at power `cut`:
+    /// `(truncated, tail)`, where `truncated + tail` is [`Self::evaluate`].
+    /// Both parts come from one pass over the coefficients.
+    pub(crate) fn evaluate_split(
+        &self,
+        z: &C,
+        values: &ahash::HashMap<Atom, C>,
+        cut: usize,
+    ) -> Result<(Vec<Vec<C>>, Vec<Vec<C>>)> {
+        self.validate()?;
+        let p = self.precision;
+        let log = evaluate::logarithm(p, z, 0)?;
+        let n = self.columns.len();
+        let mut low = vec![vec![p.zero(); n]; n];
+        let mut high = vec![vec![p.zero(); n]; n];
+        for (j, column) in self.columns.iter().enumerate() {
+            let (a, b) = evaluate::column_value_split(p, z, &log, values, column, cut)?;
+            for (i, (a, b)) in a.into_iter().zip(b).enumerate() {
+                low[i][j] = a;
+                high[i][j] = b;
+            }
+        }
+        Ok((low, high))
+    }
     pub fn match_values(
         &self,
         z: &C,
@@ -996,36 +1021,79 @@ pub(crate) fn project_limit_at_digits(
     parameters: &ahash::HashMap<Atom, C>,
     check_digits: u32,
 ) -> Result<C> {
+    let projected = project_limit_terms(
+        basis,
+        constants,
+        None,
+        weights,
+        epsilon,
+        eta,
+        parameters,
+        check_digits,
+    )?;
+    match projected.divergence {
+        Some(message) => Err(Error::Numerical(message)),
+        None => Ok(projected.value),
+    }
+}
+
+/// A physical limit together with the same projection of an independent
+/// reference constant vector.
+pub(crate) struct ProjectedLimit {
+    pub(crate) value: C,
+    /// The same finite-part projection of the reference constants.
+    pub(crate) reference: Option<C>,
+    /// Sum of the magnitudes of all terms added into `value`, the scale of
+    /// its cancellation.
+    pub(crate) scale: Float,
+    /// The uncancelled divergence of `value` above the check tolerance.
+    pub(crate) divergence: Option<String>,
+}
+
+/// Project `constants` (and, in the same pass, `reference`) onto the
+/// physical limit. Divergence cancellation is checked for `constants` only
+/// and reported rather than raised, so a caller can first decide whether
+/// the constants themselves were accurate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_limit_terms(
+    basis: &FrobeniusBasis,
+    constants: &[C],
+    reference: Option<&[C]>,
+    weights: &[Atom],
+    epsilon: Symbol,
+    eta: Symbol,
+    parameters: &ahash::HashMap<Atom, C>,
+    check_digits: u32,
+) -> Result<ProjectedLimit> {
     basis.validate()?;
     let p = basis.precision;
-    if constants.len() != basis.columns.len() || weights.len() != basis.columns.len() {
+    if constants.len() != basis.columns.len()
+        || weights.len() != basis.columns.len()
+        || reference.is_some_and(|r| r.len() != basis.columns.len())
+    {
         return Err(Error::InvalidInput("endpoint projection dimensions".into()));
     }
     let mut terms: BTreeMap<(Rational, usize), C> = BTreeMap::new();
+    let mut reference_value = p.zero();
+    let mut scale = p.real(0);
     // Several endpoint columns share an exponent. A target's rational
     // weights have the same valuation and series in each such column;
     // expand and evaluate each required prefix only once per projection.
     let mut valuations = vec![None; weights.len()];
     let mut expansions = BTreeMap::<(usize, i64), Vec<(i64, C)>>::new();
-    for (column, constant) in basis.columns.iter().zip(constants) {
-        if *constant == p.zero() || !column.exponent.derivative(epsilon).is_zero() {
+    for (j, (column, constant)) in basis.columns.iter().zip(constants).enumerate() {
+        let alternative = reference.map(|r| &r[j]);
+        let primary = *constant != p.zero();
+        if (!primary && alternative.is_none_or(|r| *r == p.zero()))
+            || !column.exponent.derivative(epsilon).is_zero()
+        {
             continue;
         }
-        let lambda = if let AtomView::Num(n) = column.exponent.as_view() {
-            if let symbolica::coefficient::Coefficient::Complex(c) = n.get_coeff_view().to_owned() {
-                if !c.im.is_zero() {
-                    return Err(Error::Unsupported(
-                        "complex physical endpoint exponent".into(),
-                    ));
-                }
-                c.re
-            } else {
-                return Err(Error::Unsupported("nonrational endpoint exponent".into()));
-            }
-        } else {
-            return Err(Error::Unsupported(
-                "parameter-dependent physical endpoint exponent".into(),
-            ));
+        let lambda = match physical_exponent(&column.exponent) {
+            Ok(lambda) => lambda,
+            // Only a nonzero primary amplitude makes an unsupported exponent fatal.
+            Err(error) if primary => return Err(error),
+            Err(_) => continue,
         };
         for (i, weight) in weights.iter().enumerate() {
             if weight.is_zero() {
@@ -1081,8 +1149,19 @@ pub(crate) fn project_limit_at_digits(
                     if exponent > Rational::zero() {
                         break;
                     }
+                    let finite = exponent.is_zero();
                     for (l, row) in logs.iter().enumerate() {
-                        let term = p.mul(constant, &p.mul(coefficient, &row[i]));
+                        let factor = p.mul(coefficient, &row[i]);
+                        if let Some(alternative) = alternative.filter(|_| finite && l == 0) {
+                            reference_value = p.add(&reference_value, &p.mul(alternative, &factor));
+                        }
+                        if !primary {
+                            continue;
+                        }
+                        let term = p.mul(constant, &factor);
+                        if finite && l == 0 {
+                            scale += p.norm(&term);
+                        }
                         let entry = terms
                             .entry((exponent.clone(), l))
                             .or_insert_with(|| p.zero());
@@ -1093,17 +1172,43 @@ pub(crate) fn project_limit_at_digits(
         }
     }
     let tolerance = p.tolerance(check_digits);
+    let mut divergence = None;
     for ((power, log), value) in &terms {
         if *power < Rational::zero() || *log > 0 {
             let norm = p.norm(value);
             if norm > tolerance {
-                return Err(Error::Numerical(format!(
+                divergence = Some(format!(
                     "uncancelled physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, tolerance {tolerance:.3e}"
-                )));
+                ));
+                break;
             }
         }
     }
-    Ok(terms
-        .remove(&(Rational::zero(), 0))
-        .unwrap_or_else(|| p.zero()))
+    Ok(ProjectedLimit {
+        value: terms
+            .remove(&(Rational::zero(), 0))
+            .unwrap_or_else(|| p.zero()),
+        reference: reference.map(|_| reference_value),
+        scale,
+        divergence,
+    })
+}
+
+fn physical_exponent(exponent: &Atom) -> Result<Rational> {
+    if let AtomView::Num(n) = exponent.as_view() {
+        if let symbolica::coefficient::Coefficient::Complex(c) = n.get_coeff_view().to_owned() {
+            if !c.im.is_zero() {
+                return Err(Error::Unsupported(
+                    "complex physical endpoint exponent".into(),
+                ));
+            }
+            Ok(c.re)
+        } else {
+            Err(Error::Unsupported("nonrational endpoint exponent".into()))
+        }
+    } else {
+        Err(Error::Unsupported(
+            "parameter-dependent physical endpoint exponent".into(),
+        ))
+    }
 }

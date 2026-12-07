@@ -55,6 +55,42 @@ pub(super) fn column_value(
     Ok(values)
 }
 
+/// Evaluate one column as two parts: powers below `cut`, and the tail from
+/// `cut` onward. Their sum is the full truncated series in the same branch.
+pub(super) fn column_value_split(
+    p: Precision,
+    z: &C,
+    log: &C,
+    parameters: &ahash::HashMap<Atom, C>,
+    column: &FrobeniusColumn,
+    cut: usize,
+) -> Result<(Vec<C>, Vec<C>)> {
+    let exponent = p.eval(&column.exponent, parameters)?;
+    let mut power = p.exp(&p.mul(log, &exponent));
+    let n = column.coefficients[0][0].len();
+    let mut low = vec![p.zero(); n];
+    let mut high = vec![p.zero(); n];
+    for (k, coeff) in column.coefficients.iter().enumerate() {
+        let values = if k < cut { &mut low } else { &mut high };
+        let mut logpower = p.i(1);
+        for (index, row) in coeff.iter().enumerate() {
+            let term_power = if index == 0 {
+                power.clone()
+            } else {
+                p.mul(&power, &logpower)
+            };
+            for i in 0..n {
+                values[i] = p.add(&values[i], &p.mul(&term_power, &row[i]));
+            }
+            if index + 1 < coeff.len() {
+                logpower = p.mul(&logpower, log);
+            }
+        }
+        power = p.mul(&power, z);
+    }
+    Ok((low, high))
+}
+
 pub(super) fn real_column(
     p: Precision,
     z: &C,

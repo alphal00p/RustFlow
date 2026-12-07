@@ -6,6 +6,7 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use symbolica::prelude::*;
 
+mod endpoint_match;
 mod euclidean;
 mod frobenius_cache;
 mod infinity_match;
@@ -357,6 +358,9 @@ impl PreparedFlow {
             .iter()
             .map(|x| p.norm(x))
             .fold(p.real(1), |a, b| if a > b { a } else { b });
+        // The endpoint expansion converges up to the nearest nonzero pole of
+        // A itself; declared nonzero domains below are not singular points.
+        let source_inner = endpoint_match::inner_source_radius(p, &compiled.poles);
         compiled.exclude_polynomials(&guards)?;
         stage("constructing the expansion at auxiliary-mass infinity")?;
         let preparation = self
@@ -414,16 +418,30 @@ impl PreparedFlow {
         } else {
             ComplexFloat::new(p.real(0), maximum * (8 * direction))
         };
-        let minimum = compiled
-            .poles
-            .iter()
-            .map(|v| p.norm(v))
-            .filter(|v| *v > p.real(0))
-            .fold(p.real(1), |a, b| if a < b { a } else { b });
-        let end = if positive_mass_contour {
-            ComplexFloat::new(minimum / 8, p.real(0))
+        let ray = |radius: &symbolica::domains::float::Float| {
+            if positive_mass_contour {
+                ComplexFloat::new(radius.clone(), p.real(0))
+            } else {
+                ComplexFloat::new(p.real(0), radius.clone() * direction)
+            }
+        };
+        // Spectral arms evaluate the target expansion at finite points and
+        // supplied connections keep their sealed contour: both retain the
+        // guarded endpoint rule. Ordinary flows place the endpoint from the
+        // poles of A only and check the match there.
+        let ordinary = spectral.is_none() && self.supplied.is_none();
+        let check_digits = crate::ode::transport_check_digits(p, options);
+        let end = if ordinary {
+            ray(&endpoint_match::endpoint_radius(
+                p,
+                &compiled.poles,
+                &source_inner,
+                check_digits,
+                options.series_order,
+                &ray,
+            ))
         } else {
-            ComplexFloat::new(p.real(0), (minimum / 8) * direction)
+            ray(&(endpoint_match::inner_source_radius(p, &compiled.poles) / 8))
         };
         let path = compiled.plan_path(&start, &end, -direction)?;
         let candidate =
@@ -499,34 +517,84 @@ impl PreparedFlow {
             .evaluate(p, &parameters, options.series_order, context)?;
         self.lift_exponents(&mut endpoint, false)?;
         ensure_generic_indicial(&endpoint, &parameters)?;
-        let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
-        stage("extracting the dimensionally regulated physical limit")?;
         let endpoint_check_digits =
             Precision::decimal(digits - options.arithmetic_guard_digits)?.bits / 5;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
-        let values = self
+        let weights = self
             .reduced
             .targets
             .iter()
             .map(|target| {
-                let weights = self
-                    .reduced
+                self.reduced
                     .basis
                     .iter()
                     .map(|i| target.get(i).cloned().unwrap_or_default())
-                    .collect::<Vec<_>>();
-                frobenius::project_limit_at_digits(
-                    &endpoint,
-                    &constants,
-                    &weights,
-                    self.family.epsilon,
-                    self.system.variable,
-                    &parameters,
-                    endpoint_check_digits,
-                )
+                    .collect::<Vec<_>>()
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
+        let values = if ordinary {
+            let checked = endpoint_match::EndpointMatch {
+                endpoint: &endpoint,
+                compiled: &compiled,
+                parameters: &parameters,
+                options,
+                context,
+                side: -direction,
+                check_digits,
+                ray: &ray,
+            }
+            .checked(
+                &BoundaryData {
+                    point: end,
+                    values: transported.values,
+                },
+                |constants, reference| {
+                    stage("extracting the dimensionally regulated physical limit")?;
+                    weights
+                        .iter()
+                        .map(|weights| {
+                            frobenius::project_limit_terms(
+                                &endpoint,
+                                constants,
+                                Some(reference),
+                                weights,
+                                self.family.epsilon,
+                                self.system.variable,
+                                &parameters,
+                                endpoint_check_digits,
+                            )
+                        })
+                        .collect()
+                },
+                stage,
+            )?;
+            checked
+                .values
+                .into_iter()
+                .map(|limit| match limit.divergence {
+                    Some(message) => Err(Error::Numerical(message)),
+                    None => Ok(limit.value),
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
+            stage("extracting the dimensionally regulated physical limit")?;
+            weights
+                .iter()
+                .map(|weights| {
+                    frobenius::project_limit_at_digits(
+                        &endpoint,
+                        &constants,
+                        weights,
+                        self.family.epsilon,
+                        self.system.variable,
+                        &parameters,
+                        endpoint_check_digits,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let arm = spectral
             .map(|prepared| {
                 stage("transporting along the spectral arm")?;
