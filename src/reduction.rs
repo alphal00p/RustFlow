@@ -8,8 +8,12 @@ pub use native_provider::{NativeIdentityProvider, ProvidedRustRedBackend};
 mod scoped_tables;
 pub(crate) use native_seeds::ResolvedIdentityBank;
 pub use native_seeds::{NativeIdentityBank, NativeIdentityLimits, SeededRustRedBackend};
+mod symbolic_dag;
 mod table_graph;
 pub use scoped_tables::ScopedTableBackend;
+pub(crate) use symbolic_dag::DagBackend;
+#[doc(hidden)]
+pub use symbolic_dag::{NativeDagProfile, SymbolicDags};
 
 use crate::family::{eta_derivative, substitute};
 use crate::{Error, Integral, IntegralFamily, Progress, Result, RunContext};
@@ -89,6 +93,14 @@ pub trait ReductionBackend: Send + Sync {
         targets: &[Integral],
         context: &RunContext,
     ) -> Result<Reduction>;
+
+    /// The native policy for one shared raw symbolic-regulator search per
+    /// family, replayed exactly on every sampled regulator fiber. Backends
+    /// without one reduce every sample independently.
+    #[doc(hidden)]
+    fn native_dag_profile(&self) -> Option<NativeDagProfile<'_>> {
+        None
+    }
 }
 
 pub(crate) const DEFAULT_BACKWARD_FRONTIER: usize = 128;
@@ -228,6 +240,9 @@ impl ReductionBackend for RustRedBackend {
     ) -> Result<Reduction> {
         self.reduce_native(family, targets, None, context)
     }
+    fn native_dag_profile(&self) -> Option<NativeDagProfile<'_>> {
+        self.dag_profile(self.terminal_limit())
+    }
 }
 #[derive(Clone, Debug)]
 struct AdaptiveRustRedBackend(RustRedBackend);
@@ -311,6 +326,10 @@ impl ReductionBackend for AdaptiveRustRedBackend {
             self.policy(),
         )
     }
+
+    fn native_dag_profile(&self) -> Option<NativeDagProfile<'_>> {
+        self.0.dag_profile(self.policy())
+    }
 }
 
 impl RustRedBackend {
@@ -323,6 +342,57 @@ impl RustRedBackend {
 
     fn terminal_limit(&self) -> crate::native::ExactSubstitution {
         crate::native::ExactSubstitution::TerminalLimit(self.max_backward_frontier)
+    }
+
+    /// Shared raw graphs need the factorized native field and in-memory
+    /// search state; disk stage checkpoints keep per-sample searches.
+    fn dag_profile(
+        &self,
+        substitution: crate::native::ExactSubstitution,
+    ) -> Option<NativeDagProfile<'_>> {
+        (self.factorized && self.checkpoints.is_none() && !cfg!(feature = "wasm")).then_some(
+            NativeDagProfile {
+                backend: self,
+                substitution,
+            },
+        )
+    }
+
+    /// One raw native search with a symbolic regulator, continuing `raw`'s
+    /// restart graph. Frontier pruning runs on `raw.frontier` only.
+    pub(crate) fn search_raw(
+        &self,
+        family: &IntegralFamily,
+        targets: &[Vec<i16>],
+        context: &RunContext,
+        substitution: crate::native::ExactSubstitution,
+        raw: &mut crate::native::RawSearch,
+    ) -> Result<Reduction> {
+        if self.max_sector_batch == 0 {
+            return Err(Error::InvalidInput(
+                "max_sector_batch must be positive".into(),
+            ));
+        }
+        if !(1..=64).contains(&self.native_workers) {
+            return Err(Error::InvalidInput(
+                "native_workers must be in 1..=64".into(),
+            ));
+        }
+        context.emit(Progress::Reduction {
+            integrals: targets.len(),
+        })?;
+        let converted = family.convert()?;
+        let dimension = Atom::num(family.dimension) - Atom::num(2) * Atom::var(family.epsilon);
+        crate::native::reduce_raw(
+            &converted,
+            family,
+            &dimension,
+            targets,
+            self,
+            context,
+            substitution,
+            raw,
+        )
     }
 
     fn reduce_native(

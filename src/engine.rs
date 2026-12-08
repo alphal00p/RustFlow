@@ -164,6 +164,30 @@ impl PreparedFlow {
         if options.refine_basis {
             return Self::new(family, targets, point, backend, options, context);
         }
+        // Within a fit, one raw symbolic-regulator search per family serves
+        // every coordinate, replayed exactly on this fiber. A degenerate fiber
+        // redoes the whole preparation with a fresh sampled search, so a flow
+        // never mixes the two reductions.
+        if let Some(dags) = context.symbolic_dags()
+            && let Some(profile) = backend.native_dag_profile()
+        {
+            let shared = crate::reduction::DagBackend::new(backend, profile, epsilon.clone(), dags);
+            match Self::new(family, targets, point, &shared, options, context) {
+                Ok(mut flow) => {
+                    flow.epsilon_sample = Some(epsilon.clone());
+                    return Ok(flow);
+                }
+                Err(error) if shared.degenerate() => {
+                    shared.record_fallback();
+                    context.emit(Progress::Stage {
+                        name: format!(
+                            "falling back to a fresh sampled reduction at epsilon={epsilon}: {error}"
+                        ),
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let sampled = crate::reduction::SampledBackend {
             backend,
             epsilon: epsilon.clone(),
@@ -866,6 +890,10 @@ pub fn solve_integrals(
         );
     }
     if options.sampled_reduction && !options.refine_basis && family.loops.len() > 1 {
+        // Every coordinate, refinement attempt and recursive child of this
+        // fit shares one raw symbolic reduction graph per family.
+        let dags = crate::reduction::SymbolicDags::for_workers(options.workers);
+        let context = &context.with_symbolic_dags(&dags);
         let mut specialized = family.at(point);
         specialized.dimension = options.dimension;
         specialized.validate()?;
@@ -1152,6 +1180,17 @@ pub(crate) fn solve_integral_projections_with_preparer(
 ) -> Result<Vec<LaurentExpansion>> {
     options.validate()?;
     context.cancellation.check()?;
+    // Sampled families and their recursive children share one raw symbolic
+    // reduction graph per family across every coordinate of this fit.
+    let dags = (options.sampled_reduction && !options.refine_basis)
+        .then(|| crate::reduction::SymbolicDags::for_workers(options.workers));
+    let scoped;
+    let context = if let Some(dags) = &dags {
+        scoped = context.with_symbolic_dags(dags);
+        &scoped
+    } else {
+        context
+    };
     if supplied_preparer.is_some() && options.recursion != RecursionMode::Amf {
         return Err(Error::Unsupported(
             "a supplied auxiliary-mass connection requires AMF recursion".into(),

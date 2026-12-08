@@ -588,6 +588,28 @@ struct Point<'a> {
 }
 
 impl Point<'_> {
+    /// Fix `symbol` at the image of an exact rational value.
+    fn pin(&mut self, symbol: Symbol, value: &Rational) -> ProbeResult<()> {
+        let numerator = value.numerator_ref().to_finite_field(&self.field);
+        let denominator = value.denominator_ref().to_finite_field(&self.field);
+        let inverse = self.field.try_inv(&denominator).ok_or(Decline::Singular)?;
+        let image = Image {
+            residue: self.field.mul(&numerator, &inverse),
+            size: RationalSize {
+                numerator: PolynomialSize {
+                    bits: value.numerator_ref().significant_bits() as usize,
+                    ..PolynomialSize::default()
+                },
+                denominator: PolynomialSize {
+                    bits: value.denominator_ref().significant_bits() as usize,
+                    ..PolynomialSize::default()
+                },
+            },
+        };
+        self.symbols.insert(symbol, image);
+        Ok(())
+    }
+
     fn coordinate(&mut self, symbol: Symbol) -> ProbeResult<Image> {
         if let Some(value) = self.symbols.get(&symbol) {
             return Ok(*value);
@@ -1029,9 +1051,18 @@ mod tests {
         for repeat in 0..2 {
             let ticks = budget.ticks;
             assert!(
-                Witness::probe(&rules, &[], &roots, &roots, &retained, &mut budget, &token)
-                    .unwrap()
-                    .is_none()
+                Witness::probe(
+                    &rules,
+                    &[],
+                    &roots,
+                    &roots,
+                    &retained,
+                    None,
+                    &mut budget,
+                    &token
+                )
+                .unwrap()
+                .is_none()
             );
             assert_eq!(budget.usage().3, Some(Decline::Limit("total probe work")));
             assert_eq!(budget.ticks - ticks, usize::from(repeat == 0));
@@ -1044,9 +1075,18 @@ mod tests {
         budget.begin_stage();
         assert_eq!(budget.charge(1, &token), Ok(()));
         budget.limit_proof_work(0);
-        let witness = Witness::probe(&rules, &[], &roots, &roots, &retained, &mut budget, &token)
-            .unwrap()
-            .unwrap();
+        let witness = Witness::probe(
+            &rules,
+            &[],
+            &roots,
+            &roots,
+            &retained,
+            None,
+            &mut budget,
+            &token,
+        )
+        .unwrap()
+        .unwrap();
         assert!(
             witness
                 .proof_cone(0, &mut budget, &token)
@@ -1109,6 +1149,7 @@ mod tests {
             &order,
             &order,
             &retained,
+            None,
             &mut budget,
             &token,
         )
@@ -1177,9 +1218,18 @@ mod tests {
             .filter(|i| **i != integral(3))
             .cloned()
             .collect();
-        let witness = Witness::probe(&rules, &[], &roots, &order, &retained, &mut budget, &token)
-            .unwrap()
-            .unwrap();
+        let witness = Witness::probe(
+            &rules,
+            &[],
+            &roots,
+            &order,
+            &retained,
+            None,
+            &mut budget,
+            &token,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(witness.support(), BTreeSet::from([leaf]));
         let projection = witness
             .graph
@@ -1200,9 +1250,18 @@ mod tests {
         ]);
         let token = CancellationToken::default();
         let mut budget = ProbeBudget::default();
-        let witness = Witness::probe(&rules, &[], &roots, &order, &retained, &mut budget, &token)
-            .unwrap()
-            .unwrap();
+        let witness = Witness::probe(
+            &rules,
+            &[],
+            &roots,
+            &order,
+            &retained,
+            None,
+            &mut budget,
+            &token,
+        )
+        .unwrap()
+        .unwrap();
         assert!(witness.support().is_empty());
         // Both roots' exact coefficients must be checked. A full-size cone
         // takes the regular exact path under the proof admission budget.
@@ -1231,9 +1290,18 @@ mod tests {
         ]);
         let token = CancellationToken::default();
         let mut budget = ProbeBudget::default();
-        let witness = Witness::probe(&rules, &[], &roots, &order, &retained, &mut budget, &token)
-            .unwrap()
-            .unwrap();
+        let witness = Witness::probe(
+            &rules,
+            &[],
+            &roots,
+            &order,
+            &retained,
+            None,
+            &mut budget,
+            &token,
+        )
+        .unwrap()
+        .unwrap();
         assert!(witness.support().is_empty());
 
         let singular_guard = PRIMES
@@ -1246,6 +1314,7 @@ mod tests {
                 &roots,
                 &order,
                 &retained,
+                None,
                 &mut budget,
                 &token
             )
@@ -1276,9 +1345,18 @@ mod tests {
         let token = CancellationToken::default();
         let mut budget = ProbeBudget::default();
         let roots = [root];
-        let witness = Witness::probe(&rules, &[], &roots, &order, &retained, &mut budget, &token)
-            .unwrap()
-            .unwrap();
+        let witness = Witness::probe(
+            &rules,
+            &[],
+            &roots,
+            &order,
+            &retained,
+            None,
+            &mut budget,
+            &token,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(witness.support(), BTreeSet::from([present]));
         assert!(
             witness
@@ -1294,7 +1372,16 @@ mod tests {
         );
         token.cancel();
         assert!(matches!(
-            Witness::probe(&rules, &[], &roots, &order, &retained, &mut budget, &token),
+            Witness::probe(
+                &rules,
+                &[],
+                &roots,
+                &order,
+                &retained,
+                None,
+                &mut budget,
+                &token
+            ),
             Err(Error::Cancelled)
         ));
     }
@@ -1316,12 +1403,16 @@ pub(super) struct Witness<'a> {
 }
 
 impl<'a> Witness<'a> {
+    /// `pinned` fixes one symbol (a sampled regulator) at an exact rational
+    /// value in every image, so a witness certifies support on that fiber.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn probe(
         rules: &'a BTreeMap<Integral, LinearCombination>,
         guards: &[Atom],
         roots: &[Integral],
         order: &'a [Integral],
         retained: &BTreeSet<Integral>,
+        pinned: Option<(Symbol, &Rational)>,
         budget: &mut ProbeBudget,
         cancellation: &CancellationToken,
     ) -> Result<Option<Self>> {
@@ -1342,6 +1433,13 @@ impl<'a> Witness<'a> {
                     budget,
                     cancellation,
                 };
+                if let Some((symbol, value)) = pinned {
+                    match point.pin(symbol, value) {
+                        Ok(()) => {}
+                        Err(Decline::Singular) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
                 match graph.witness(guards, &mut point) {
                     Ok(witnessed) => {
                         return Ok(Some(Self {

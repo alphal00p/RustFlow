@@ -341,6 +341,7 @@ impl FlowOptions {
 pub struct CancellationToken(
     Arc<AtomicBool>,
     #[cfg(feature = "automatic")] Option<std::sync::Weak<crate::native::RayMemo>>,
+    #[cfg(feature = "automatic")] Option<std::sync::Weak<crate::reduction::SymbolicDags>>,
 );
 impl std::fmt::Debug for CancellationToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -352,6 +353,8 @@ impl CancellationToken {
     pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
         Self(
             flag,
+            #[cfg(feature = "automatic")]
+            None,
             #[cfg(feature = "automatic")]
             None,
         )
@@ -467,7 +470,11 @@ impl RunContext {
         Self {
             // Carry session state through the existing context forwarding, independently
             // of the shared cancellation flag. Context clones cannot extend its lifetime.
-            cancellation: CancellationToken(self.cancellation.flag(), Some(Arc::downgrade(memo))),
+            cancellation: CancellationToken(
+                self.cancellation.flag(),
+                Some(Arc::downgrade(memo)),
+                self.cancellation.2.clone(),
+            ),
             progress: self.progress.clone(),
         }
     }
@@ -475,6 +482,25 @@ impl RunContext {
     #[cfg(feature = "automatic")]
     pub(crate) fn native_ray_memo(&self) -> Option<Arc<crate::native::RayMemo>> {
         self.cancellation.1.as_ref()?.upgrade()
+    }
+
+    /// Carry a fit-scoped table of shared symbolic-regulator reduction graphs.
+    /// The caller owns the table; context clones cannot extend its lifetime.
+    #[cfg(feature = "automatic")]
+    pub(crate) fn with_symbolic_dags(&self, dags: &Arc<crate::reduction::SymbolicDags>) -> Self {
+        Self {
+            cancellation: CancellationToken(
+                self.cancellation.flag(),
+                self.cancellation.1.clone(),
+                Some(Arc::downgrade(dags)),
+            ),
+            progress: self.progress.clone(),
+        }
+    }
+
+    #[cfg(feature = "automatic")]
+    pub(crate) fn symbolic_dags(&self) -> Option<Arc<crate::reduction::SymbolicDags>> {
+        self.cancellation.2.as_ref()?.upgrade()
     }
 
     pub fn emit(&self, event: Progress) -> Result<()> {

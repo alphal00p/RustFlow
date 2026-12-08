@@ -663,9 +663,19 @@ impl RecursiveBoundary<'_> {
             }
         }
         let mut values = BTreeMap::new();
-        for request in requests.into_values() {
+        // Sibling families are independent and their values are stored by
+        // key. Concurrent coordinates start at different siblings, so cold
+        // shared reduction graphs of different families build in parallel
+        // instead of every worker queuing behind the same family.
+        let requests = requests.into_values().collect::<Vec<_>>();
+        let start = sibling_offset(epsilon, requests.len());
+        for request in requests[start..].iter().chain(&requests[..start]) {
             self.context.cancellation.check()?;
-            let (targets, keys): (Vec<_>, Vec<_>) = request.targets.into_iter().unzip();
+            let (targets, keys): (Vec<_>, Vec<_>) = request
+                .targets
+                .iter()
+                .map(|(target, key)| (target.clone(), key.clone()))
+                .unzip();
             let evaluated = self.evaluate_many(&request.family, &targets, epsilon, p)?;
             for (key, value) in keys.into_iter().zip(evaluated) {
                 values.insert(key, value);
@@ -690,6 +700,16 @@ impl RecursiveBoundary<'_> {
         }
         match_region_constants(solutions, &data, check_digits, refine)
     }
+}
+
+/// A deterministic starting sibling for a coordinate.
+fn sibling_offset(epsilon: &Rational, siblings: usize) -> usize {
+    if siblings < 2 {
+        return 0;
+    }
+    let digest = blake3::hash(epsilon.to_string().as_bytes());
+    let word = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes"));
+    (word % siblings as u64) as usize
 }
 
 fn match_region_constants(

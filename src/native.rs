@@ -55,7 +55,47 @@ pub(crate) fn reduce(
     };
     rustred::dispatch_arity!(
         family.family.denominator_count(),
-        solve(family, original, dimension, targets, options, context, cuts, seed, provider, substitution, epsilon),
+        solve(family, original, dimension, targets, options, context, cuts, seed, provider, substitution, epsilon, None),
+        n => Err(Error::Unsupported(format!(
+            "native runtime was compiled for {:?} scalar-product slots; received {n}",
+            rustred::compiled_runtime_arities()
+        )))
+    )
+}
+
+/// A raw symbolic-regulator native search. Rules keep the regulator symbolic
+/// and are never flattened. Exact frontier pruning between rounds runs on the
+/// `frontier` fiber only, so a leaf whose coefficient cancels on that fiber
+/// alone may stay unsearched; every replay on another fiber must therefore
+/// check that its residual leaves were searched (see `RawSearch::visited`).
+pub(crate) struct RawSearch {
+    pub(crate) frontier: EpsilonFiber,
+    /// Raw rules and searched integrals of earlier searches of this family.
+    pub(crate) restart: Option<(Reduction, BTreeSet<Integral>)>,
+    /// Every searched integral on return: rule left-hand sides, certified
+    /// zeros and searched leaves without a rule.
+    pub(crate) visited: BTreeSet<Integral>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reduce_raw(
+    family: &ConvertedFamily,
+    original: &IntegralFamily,
+    dimension: &Atom,
+    targets: &[Vec<i16>],
+    options: &RustRedBackend,
+    context: &RunContext,
+    substitution: ExactSubstitution,
+    raw: &mut RawSearch,
+) -> Result<Reduction> {
+    if options.checkpoints.is_some() {
+        return Err(Error::Unsupported(
+            "raw symbolic native searches do not use stage checkpoints".into(),
+        ));
+    }
+    rustred::dispatch_arity!(
+        family.family.denominator_count(),
+        solve(family, original, dimension, targets, options, context, None, None, None, substitution, None, Some(&mut *raw)),
         n => Err(Error::Unsupported(format!(
             "native runtime was compiled for {:?} scalar-product slots; received {n}",
             rustred::compiled_runtime_arities()
@@ -409,7 +449,9 @@ fn solve<const N: usize>(
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
     substitution: ExactSubstitution,
     epsilon: Option<&Rational>,
+    mut raw: Option<&mut RawSearch>,
 ) -> Result<Reduction> {
+    let fiber = raw.as_ref().map(|raw| raw.frontier.clone());
     let mut pending = targets
         .iter()
         .map(|t| {
@@ -614,6 +656,16 @@ fn solve<const N: usize>(
     }
     let mut support_budget = (restart.is_none() && substitution == ExactSubstitution::Adaptive)
         .then(ProbeBudget::default);
+    // An in-memory raw restart continues an exact symbolic graph. Its targets
+    // are searched unless an earlier search already visited them.
+    if let Some((rules, done)) = raw.as_mut().and_then(|raw| raw.restart.take()) {
+        let remaining = targets
+            .iter()
+            .map(|t| Integral(t.clone()))
+            .filter(|i| !done.contains(i))
+            .collect::<Vec<_>>();
+        restart = Some((rules, done.into_iter().collect(), remaining));
+    }
     if let Some((mut restored, done, remaining)) = restart {
         let array = |i: Integral| {
             i.0.as_slice()
@@ -1246,7 +1298,8 @@ fn solve<const N: usize>(
                     save_stage(options, &stage_key, &mut result, &visited, &pending)?;
                     last_saved = std::time::Instant::now();
                 }
-                let mut expander = Expander::new(&result, context)?.with_substitution(substitution);
+                let mut expander = Expander::on_fiber(&result, context, fiber.as_ref())?
+                    .with_substitution(substitution);
                 let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
                 let has_lower = structural.iter().any(|i| line_count(i) < active_lines);
                 let continue_proof = std::mem::take(&mut frontier_cache.continue_proof);
@@ -1340,6 +1393,13 @@ fn solve<const N: usize>(
     result.residuals.retain(|i| !result.rules.contains_key(i));
     result.nonzero_conditions.sort();
     result.nonzero_conditions.dedup();
+    if let Some(raw) = raw {
+        // The raw graph is returned unflattened. Replays on each fiber check
+        // that every surviving leaf is a searched integral.
+        drop(completed_expansions);
+        raw.visited = visited.into_iter().map(|v| Integral(v.to_vec())).collect();
+        return Ok(result);
+    }
     let mut flattened = BTreeMap::new();
     let mut residuals = BTreeSet::new();
     let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
@@ -1405,6 +1465,125 @@ fn solve<const N: usize>(
     }
     Ok(result)
 }
+/// The outcome of replaying a raw symbolic graph on one regulator fiber.
+pub(crate) enum RawReplay {
+    /// Targets flattened onto searched leaves, with the specialized guards.
+    Reduced(Reduction),
+    /// Leaves reached with a nonzero coefficient on this fiber that no search
+    /// has visited, e.g. after a cancellation on the search's own fiber.
+    Uncovered(BTreeSet<Integral>),
+}
+
+/// Flatten `targets` through raw symbolic rules on one exact regulator fiber.
+/// Every guard is specialized first: a guard vanishing identically on the
+/// fiber, like a vanishing coefficient denominator, is a degenerate-fiber
+/// error. A surviving leaf must be a searched integral; otherwise the
+/// unsearched leaves are returned for another search, never as masters.
+pub(crate) fn replay_raw(
+    reduction: &Reduction,
+    visited: &BTreeSet<Integral>,
+    targets: &[Integral],
+    fiber: &EpsilonFiber,
+    substitution: ExactSubstitution,
+    context: &RunContext,
+) -> Result<RawReplay> {
+    context.cancellation.check()?;
+    let mut guards = BTreeSet::new();
+    for guard in &reduction.nonzero_conditions {
+        context.cancellation.check()?;
+        for factor in specialize_guard(guard, fiber)? {
+            guards.insert(factor);
+        }
+    }
+    let mut expander =
+        Expander::on_fiber(reduction, context, Some(fiber))?.with_substitution(substitution);
+    let expansions = expander.expand_many(targets, 0)?;
+    let mut leaves = BTreeSet::new();
+    let mut uncovered = BTreeSet::new();
+    let mut rules = BTreeMap::new();
+    for (integral, terms) in expansions {
+        for leaf in terms.keys() {
+            if !visited.contains(leaf) {
+                uncovered.insert(leaf.clone());
+            }
+            leaves.insert(leaf.clone());
+        }
+        if reduction.rules.contains_key(&integral) {
+            rules.insert(
+                integral,
+                terms
+                    .iter()
+                    .map(|(i, c)| (i.clone(), coefficient_atom(c)))
+                    .collect::<LinearCombination>(),
+            );
+        }
+    }
+    if !uncovered.is_empty() {
+        return Ok(RawReplay::Uncovered(uncovered));
+    }
+    let out = Reduction {
+        rules,
+        residuals: leaves.into_iter().collect(),
+        nonzero_conditions: guards.into_iter().collect(),
+    };
+    for target in targets {
+        out.expand(target)?;
+    }
+    Ok(RawReplay::Reduced(out))
+}
+
+/// The nonconstant numerator and denominator of a guard on a fiber. Both
+/// must stay nonzero; a numerator vanishing identically is degenerate.
+fn specialize_guard(guard: &Atom, fiber: &EpsilonFiber) -> Result<Vec<Atom>> {
+    let mut symbols = BTreeSet::new();
+    crate::family::scalar_symbols(guard.as_view(), &mut symbols)?;
+    let regulator = Atom::var(fiber.symbol);
+    if !symbols.contains(&regulator) {
+        if guard.is_zero() {
+            return Err(Error::Reduction(format!(
+                "{DEGENERATE_FIBER}: a reduction guard is identically zero"
+            )));
+        }
+        return Ok(vec![guard.clone()]);
+    }
+    let all = symbols
+        .iter()
+        .map(|a| match a.as_view() {
+            AtomView::Var(v) => PolyVariable::Symbol(v.get_symbol()),
+            _ => unreachable!(),
+        })
+        .collect::<Vec<_>>();
+    let index = all
+        .iter()
+        .position(|v| *v == PolyVariable::Symbol(fiber.symbol))
+        .expect("regulator symbol");
+    let mut reduced = all.clone();
+    reduced.remove(index);
+    let reduced = Arc::new(reduced);
+    let polynomial: RationalPolynomial<IntegerRing, u16> = guard
+        .try_to_rational_polynomial(&Q, &Z, Some(Arc::new(all)))
+        .map_err(|e| Error::Reduction(e.to_string()))?;
+    // A denominator vanishing on the fiber is reported by the specialization.
+    let (numerator, denominator) = specialize_fraction(
+        &polynomial.numerator,
+        &polynomial.denominator,
+        index,
+        &fiber.value,
+        &reduced,
+    )?;
+    if numerator.is_zero() {
+        return Err(Error::Reduction(format!(
+            "{DEGENERATE_FIBER}: a reduction guard vanishes identically at {}",
+            fiber.value
+        )));
+    }
+    Ok([numerator, denominator]
+        .into_iter()
+        .filter(|p| !p.is_constant())
+        .map(|p| p.to_expression())
+        .collect())
+}
+
 fn line_count(integral: &Integral) -> usize {
     integral.0.iter().filter(|&&n| n > 0).count()
 }
@@ -1631,7 +1810,9 @@ fn prune_zero_leaves<const N: usize>(
 }
 use coefficient::{Coefficient, CoefficientField};
 use std::sync::Arc;
+use symbolica::domains::integer::Integer;
 use symbolica::poly::PolyVariable;
+use symbolica::poly::polynomial::MultivariatePolynomial;
 type Terms = BTreeMap<Integral, Coefficient>;
 type Expansions = BTreeMap<Integral, Terms>;
 type FrontierExpansion = (BTreeSet<Integral>, Option<Expansions>);
@@ -1810,31 +1991,63 @@ impl<'a> ForwardPlan<'a> {
 struct Expander<'a> {
     reduction: &'a Reduction,
     context: &'a RunContext,
+    // Arithmetic variables. On a regulator fiber they exclude the regulator.
     variables: Arc<Vec<PolyVariable>>,
+    // Variables of the stored coefficients, including a fiber's regulator.
+    conversion: Arc<Vec<PolyVariable>>,
+    // Position of the regulator in `conversion` and its exact fiber value.
+    fiber: Option<(usize, Rational)>,
     field: CoefficientField,
     coefficients: ahash::HashMap<Atom, Arc<Coefficient>>,
     substitution: ExactSubstitution,
 }
 impl<'a> Expander<'a> {
     fn new(reduction: &'a Reduction, context: &'a RunContext) -> Result<Self> {
+        Self::on_fiber(reduction, context, None)
+    }
+
+    /// Expand rules whose coefficients may depend on a symbolic regulator on
+    /// one exact fiber of it. Every distinct stored coefficient is converted
+    /// once, specialized exactly as a fraction of integer polynomials and
+    /// only then combined, so no arithmetic involves the regulator. A
+    /// denominator vanishing identically on the fiber is a degenerate-fiber
+    /// error, never a division by zero.
+    fn on_fiber(
+        reduction: &'a Reduction,
+        context: &'a RunContext,
+        fiber: Option<&EpsilonFiber>,
+    ) -> Result<Self> {
         let mut symbols = BTreeSet::new();
         for coefficient in reduction.rules.values().flat_map(|r| r.values()) {
             crate::family::scalar_symbols(coefficient.as_view(), &mut symbols)?;
         }
-        let variables: Arc<Vec<PolyVariable>> = Arc::new(
-            symbols
-                .into_iter()
-                .map(|a| match a.as_view() {
-                    AtomView::Var(v) => PolyVariable::Symbol(v.get_symbol()),
-                    _ => unreachable!(),
-                })
-                .collect(),
-        );
+        let all = symbols
+            .into_iter()
+            .map(|a| match a.as_view() {
+                AtomView::Var(v) => PolyVariable::Symbol(v.get_symbol()),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        let position = fiber.and_then(|fiber| {
+            all.iter()
+                .position(|v| *v == PolyVariable::Symbol(fiber.symbol))
+                .map(|index| (index, fiber.value.clone()))
+        });
+        let conversion = Arc::new(all);
+        let variables = if let Some((index, _)) = &position {
+            let mut reduced = conversion.as_ref().clone();
+            reduced.remove(*index);
+            Arc::new(reduced)
+        } else {
+            conversion.clone()
+        };
         Ok(Self {
             reduction,
             context,
             field: CoefficientField::new(variables.clone()),
             variables,
+            conversion,
+            fiber: position,
             coefficients: Default::default(),
             substitution: ExactSubstitution::TerminalLimit(
                 crate::reduction::DEFAULT_BACKWARD_FRONTIER,
@@ -1880,12 +2093,20 @@ impl<'a> Expander<'a> {
             return Ok(c.clone());
         }
         let polynomial: RationalPolynomial<IntegerRing, u16> = a
-            .try_to_rational_polynomial(&Q, &Z, Some(self.variables.clone()))
+            .try_to_rational_polynomial(&Q, &Z, Some(self.conversion.clone()))
             .map_err(|e| Error::Reduction(e.to_string()))?;
-        let c = Arc::new(Coefficient::from_num_den(
-            polynomial.numerator,
-            polynomial.denominator,
-        ));
+        let c = Arc::new(if let Some((index, value)) = &self.fiber {
+            let (numerator, denominator) = specialize_fraction(
+                &polynomial.numerator,
+                &polynomial.denominator,
+                *index,
+                value,
+                &self.variables,
+            )?;
+            Coefficient::from_num_den(numerator, denominator)
+        } else {
+            Coefficient::from_num_den(polynomial.numerator, polynomial.denominator)
+        });
         self.coefficients.insert(a.clone(), c.clone());
         Ok(c)
     }
@@ -2015,12 +2236,20 @@ impl<'a> Expander<'a> {
     ) -> Result<Option<FrontierExpansion>> {
         let reduction = self.reduction;
         let cancellation = &self.context.cancellation;
+        let pinned =
+            self.fiber
+                .as_ref()
+                .and_then(|(index, value)| match &self.conversion[*index] {
+                    PolyVariable::Symbol(symbol) => Some((*symbol, value)),
+                    _ => None,
+                });
         let Some(witness) = Witness::probe(
             &reduction.rules,
             &reduction.nonzero_conditions,
             roots,
             &plan.order,
             &plan.retained,
+            pinned,
             budget,
             cancellation,
         )?
@@ -2090,6 +2319,8 @@ impl<'a> Expander<'a> {
             reduction: self.reduction,
             context: self.context,
             variables: self.variables.clone(),
+            conversion: self.conversion.clone(),
+            fiber: self.fiber.clone(),
             field: CoefficientField::new(self.variables.clone()),
             coefficients: Default::default(),
             substitution: self.substitution,
@@ -2446,6 +2677,71 @@ impl<'a> Expander<'a> {
         Ok(row)
     }
 }
+/// An exact rational fiber of a symbolic regulator.
+#[derive(Clone, Debug)]
+pub(crate) struct EpsilonFiber {
+    pub(crate) symbol: Symbol,
+    pub(crate) value: Rational,
+}
+
+/// Prefix of the error raised when a stored denominator or guard vanishes
+/// identically on a regulator fiber. Callers fall back to a fresh search.
+pub(crate) const DEGENERATE_FIBER: &str = "degenerate regulator fiber";
+
+pub(crate) fn is_degenerate_fiber(error: &Error) -> bool {
+    matches!(error, Error::Reduction(message) if message.starts_with(DEGENERATE_FIBER))
+}
+
+/// `numerator / denominator` at `x_index = value`, as integer polynomials in
+/// the remaining `variables`. Both are multiplied by the same power of the
+/// value's denominator, so the quotient is exact. A denominator that vanishes
+/// identically on the fiber is reported, never divided by.
+pub(crate) fn specialize_fraction(
+    numerator: &MultivariatePolynomial<IntegerRing, u16>,
+    denominator: &MultivariatePolynomial<IntegerRing, u16>,
+    index: usize,
+    value: &Rational,
+    variables: &Arc<Vec<PolyVariable>>,
+) -> Result<(
+    MultivariatePolynomial<IntegerRing, u16>,
+    MultivariatePolynomial<IntegerRing, u16>,
+)> {
+    let degree = numerator.degree(index).max(denominator.degree(index)) as u64;
+    let p = value.numerator();
+    let q = value.denominator();
+    let scales = (0..=degree)
+        .map(|k| &Z.pow(&p, k) * &Z.pow(&q, degree - k))
+        .collect::<Vec<Integer>>();
+    let homogenize = |polynomial: &MultivariatePolynomial<IntegerRing, u16>| {
+        let mut sum = polynomial.zero();
+        for (part, power) in polynomial.to_univariate_polynomial_list(index) {
+            sum = sum + part.mul_coeff(scales[power as usize].clone());
+        }
+        // The regulator column is now zero in every term, so dropping it
+        // preserves the lexicographic order of the remaining exponents.
+        let mut out = MultivariatePolynomial::new(&Z, Some(sum.nterms()), variables.clone());
+        let mut exponents = Vec::with_capacity(variables.len());
+        for (coefficient, term) in sum.coefficients.iter().zip(sum.exponents_iter()) {
+            exponents.clear();
+            exponents.extend(
+                term.iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != index)
+                    .map(|(_, e)| *e),
+            );
+            out.append_monomial(coefficient.clone(), &exponents);
+        }
+        out
+    };
+    let denominator = homogenize(denominator);
+    if denominator.is_zero() {
+        return Err(Error::Reduction(format!(
+            "{DEGENERATE_FIBER}: a coefficient denominator vanishes identically at {value}"
+        )));
+    }
+    Ok((homogenize(numerator), denominator))
+}
+
 fn coefficient_atom(c: &Coefficient) -> Atom {
     let c = c.as_rational();
     let mut a = c.numerator.to_expression() * Atom::num(c.numer_coeff.clone())
@@ -2582,6 +2878,7 @@ mod tests {
             &roots,
             &plan.order,
             &plan.retained,
+            None,
             &mut budget,
             &context.cancellation,
         )

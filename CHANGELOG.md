@@ -3,6 +3,34 @@
 ## Unreleased
 
 ### Changed
+- Sampled native reductions share one raw symbolic-regulator reduction graph per family across a fit. The first coordinate
+  that needs a family runs the native search with eps kept symbolic and keeps its rules unflattened, together with its
+  guards and searched integrals. The search's own frontier pruning and support proofs specialize every coefficient exactly
+  on that coordinate's fiber (homogenized eps = p/q, factorized and cancelled; witness probes pin eps modulo each prime),
+  so nothing is flattened over (eps, eta). Every coordinate replays the graph on its own exact fiber:
+  - guards and coefficient denominators are checked first, and a vanishing one falls back to a fresh sampled reduction;
+  - each distinct coefficient is specialized once;
+  - an unsearched surviving leaf (a cancellation on the searching fiber only) extends the graph instead of becoming a
+    master;
+  - a request whose integrals lack rules searches them again together, as a sampled request does, which keeps
+    derivative-closure rounds of recursive boundary families closing.
+
+  Builds are single-flight per family, bounded by `min(workers, 8)`, and run outside the sample pool. Sibling recursive
+  requests are visited from an eps-dependent rotation. The table has an LRU 4 GiB budget, and glibc `malloc_trim` runs
+  after large builds. The disk `symbolic_cache` key gains a `symbolic-dag-v1` suffix. See
+  `docs/native-reduction-graphs.md`.
+
+  Measured at guard 0, order 80, two cold coordinates eps = +-1/160000 in one process:
+  - D186: 1411-1471 s + 328 s, against 1106-1559 s for every cold sampled coordinate. The root graph has 190,887 rules,
+    1.0 M terms and 14,799 guards, takes 334-350 s to build and 50 s to replay, and the whole table is 327 MB. The second
+    coordinate replays 183 families in 98 s with no fallback or extension search.
+  - D187: 1335 s + 441 s, against 1041-1083 s.
+  - Values agree to 82 digits with the previous sampled guard-0 values (first coordinate), and to 81 and 82 digits with
+    a fresh sampled run (second coordinate).
+  - Peak RSS for one process is 1.49 GB (D186) and 0.84 GB (D187), against 0.86 GB and 0.42 GB for one cold sampled
+    coordinate. `malloc_trim` after the root build returns 109 MB (876 MB -> 767 MB) and lowers the peak by 22 MB.
+  - 16-worker cold fits verify 20 digits with coefficients bit-identical to the sampled path. D21 takes 4.3-5.0 s
+    instead of 5.8-6.8 s; D216 does not use graphs and is unchanged.
 - Native reductions release the sector solvers and parametric banks of every line-count level above the one each round
   searches; rules only reach the searched level and lower ones, so completed levels are dead weight. The symmetry bank,
   bubble patterns, zero census and session tables stay, and checkpoints never stored this state; a round that re-enters

@@ -1,0 +1,458 @@
+//! A shared raw symbolic graph replayed on exact fibers reproduces fresh
+//! sampled reductions, falls back on degenerate fibers, recovers leaves
+//! hidden by a cancellation on the searching fiber, and is deterministic
+//! under concurrent builds and replays.
+use super::*;
+use crate::{FlowOptions, KinematicPoint, PreparedFlow, Propagator};
+use rayon::prelude::*;
+
+/// A two-loop sunrise with three masses and two irreducible numerators.
+fn sunrise() -> IntegralFamily {
+    let gram = vec![vec![Atom::num(7)]];
+    let line = |loops: &[i64], external: &[i64], mass: i64| {
+        Propagator::quadratic(loops, external, Atom::num(mass), &gram).unwrap()
+    };
+    IntegralFamily {
+        name: "symbolic_dag_sunrise".into(),
+        loops: vec!["k1".into(), "k2".into()],
+        external: vec!["p".into()],
+        external_gram: gram.clone(),
+        propagators: vec![
+            line(&[1, 0], &[0], 1),
+            line(&[0, 1], &[0], 2),
+            line(&[1, 1], &[-1], 3),
+            line(&[1, 0], &[1], 0),
+            line(&[0, 1], &[1], 0),
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("symbolic_dag_tests::eps"),
+        dimension: 4,
+    }
+}
+
+/// A two-mass vacuum sunset.
+fn sunset() -> IntegralFamily {
+    IntegralFamily {
+        name: "symbolic_dag_sunset".into(),
+        loops: vec!["l1".into(), "l2".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![
+            Propagator::quadratic(&[1, 0], &[], Atom::num(-1), &[]).unwrap(),
+            Propagator::quadratic(&[0, 1], &[], Atom::num(-3), &[]).unwrap(),
+            Propagator::quadratic(&[1, 1], &[], Atom::new(), &[]).unwrap(),
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("symbolic_dag_tests::eps"),
+        dimension: 4,
+    }
+}
+
+fn sunrise_targets() -> Vec<Integral> {
+    vec![
+        Integral(vec![2, 1, 1, 0, 0]),
+        Integral(vec![1, 1, 1, -1, 0]),
+    ]
+}
+
+fn backend() -> RustRedBackend {
+    RustRedBackend {
+        max_sector_batch: 2,
+        symmetry_rules: true,
+        parametric_rules: true,
+        ..Default::default()
+    }
+}
+
+fn fibers() -> Vec<Rational> {
+    [
+        (1, 10),
+        (-1, 10),
+        (3, 7),
+        (-2, 13),
+        (1, 160000),
+        (-1, 160000),
+    ]
+    .map(Rational::from)
+    .to_vec()
+}
+
+fn equal(a: &Atom, b: &Atom) -> bool {
+    (a - b).together().cancel().is_zero()
+}
+
+fn assert_same_combination(a: &LinearCombination, b: &LinearCombination) {
+    let keys = a.keys().chain(b.keys()).collect::<BTreeSet<_>>();
+    for key in keys {
+        let zero = Atom::new();
+        let (x, y) = (a.get(key).unwrap_or(&zero), b.get(key).unwrap_or(&zero));
+        assert!(equal(x, y), "{key:?}: {x} != {y}");
+    }
+}
+
+/// Basis, A and T agree exactly; every guard is free of the regulator.
+fn assert_same_system(shared: &PreparedFlow, fresh: &PreparedFlow) {
+    assert_eq!(shared.reduced.basis, fresh.reduced.basis);
+    assert_eq!(shared.reduced.matrix.len(), fresh.reduced.matrix.len());
+    for (a, b) in shared.reduced.matrix.iter().zip(&fresh.reduced.matrix) {
+        for (x, y) in a.iter().zip(b) {
+            assert!(equal(x, y), "A: {x} != {y}");
+        }
+    }
+    assert_eq!(shared.reduced.targets.len(), fresh.reduced.targets.len());
+    for (a, b) in shared.reduced.targets.iter().zip(&fresh.reduced.targets) {
+        assert_same_combination(a, b);
+    }
+    let epsilon = Atom::var(shared.family.epsilon);
+    for guard in &shared.reduced.nonzero_conditions {
+        let mut symbols = BTreeSet::new();
+        crate::family::scalar_symbols(guard.as_view(), &mut symbols).unwrap();
+        assert!(!symbols.contains(&epsilon), "unspecialized guard {guard}");
+        assert!(!guard.is_zero());
+    }
+}
+
+fn prepare(
+    family: &IntegralFamily,
+    targets: &[Integral],
+    epsilon: &Rational,
+    context: &RunContext,
+) -> PreparedFlow {
+    PreparedFlow::new_at_epsilon(
+        family,
+        targets,
+        &KinematicPoint::default(),
+        &backend(),
+        &FlowOptions::default(),
+        context,
+        epsilon,
+    )
+    .unwrap()
+}
+
+/// The single entry of a table, for injecting a modified graph.
+fn only_entry(dags: &SymbolicDags) -> Arc<DagEntry> {
+    let entries = dags.entries.lock().unwrap();
+    let all = entries
+        .values()
+        .flatten()
+        .map(|(_, _, e)| e.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(all.len(), 1);
+    all[0].clone()
+}
+
+fn modify(entry: &DagEntry, change: impl FnOnce(&mut Reduction, &mut BTreeSet<Integral>)) {
+    let mut snapshot = entry.snapshot.lock().unwrap();
+    let dag = snapshot.take().unwrap();
+    let (mut reduction, mut visited) = (dag.reduction.clone(), dag.visited.clone());
+    change(&mut reduction, &mut visited);
+    *snapshot = Some(Arc::new(RawDag::new(
+        reduction,
+        visited,
+        dag.requests.clone(),
+    )));
+}
+
+#[test]
+fn one_raw_graph_replays_every_fiber_like_a_fresh_sampled_reduction() {
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    let plain = RunContext::default();
+    for epsilon in fibers() {
+        let replayed = prepare(&family, &targets, &epsilon, &shared);
+        let fresh = prepare(&family, &targets, &epsilon, &plain);
+        assert_same_system(&replayed, &fresh);
+    }
+    let stats = dags.stats();
+    // One raw search, extended by differential-closure rounds only.
+    assert_eq!(stats.builds, 1, "{stats:?}");
+    assert_eq!(stats.fallbacks, 0, "{stats:?}");
+    assert!(stats.replays >= fibers().len(), "{stats:?}");
+    let extensions = stats.extensions;
+    // Later fibers replay only: every closure round is already searched.
+    let again = prepare(&family, &targets, &Rational::from((5, 11)), &shared);
+    let fresh = prepare(&family, &targets, &Rational::from((5, 11)), &plain);
+    assert_same_system(&again, &fresh);
+    assert_eq!(dags.stats().extensions, extensions);
+    assert_eq!(dags.stats().builds, 1);
+}
+
+#[test]
+fn a_guard_vanishing_on_a_fiber_falls_back_to_a_fresh_sampled_reduction() {
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    let plain = RunContext::default();
+    prepare(&family, &targets, &Rational::from((1, 10)), &shared);
+    let entry = only_entry(&dags);
+    let bad = Rational::from((2, 9));
+    let eta = symbol!("symbolica_amflow::eta");
+    // g(eps, eta) = (eps - 2/9) * (eta + 1) vanishes identically in eta.
+    modify(&entry, |reduction, _| {
+        reduction.nonzero_conditions.push(
+            (Atom::var(family.epsilon) - Atom::num(bad.clone())) * (Atom::var(eta) + Atom::num(1)),
+        );
+    });
+    let replayed = prepare(&family, &targets, &bad, &shared);
+    let fresh = prepare(&family, &targets, &bad, &plain);
+    assert_same_system(&replayed, &fresh);
+    assert_eq!(
+        replayed.reduced.nonzero_conditions,
+        fresh.reduced.nonzero_conditions
+    );
+    assert_eq!(dags.stats().fallbacks, 1);
+    // Other fibers still replay the graph.
+    let good = Rational::from((-3, 10));
+    assert_same_system(
+        &prepare(&family, &targets, &good, &shared),
+        &prepare(&family, &targets, &good, &plain),
+    );
+    assert_eq!(dags.stats().fallbacks, 1);
+}
+
+#[test]
+fn a_denominator_vanishing_on_a_fiber_falls_back_to_a_fresh_sampled_reduction() {
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    let plain = RunContext::default();
+    prepare(&family, &targets, &Rational::from((1, 10)), &shared);
+    let entry = only_entry(&dags);
+    let bad = Rational::from((4, 9));
+    let mut modified = 0;
+    // Every edge of every rule gets a pole at eps = 4/9. Replays on that
+    // fiber must detect it instead of dividing by zero.
+    modify(&entry, |reduction, _| {
+        let pole = Atom::var(family.epsilon) - Atom::num(bad.clone());
+        for terms in reduction.rules.values_mut() {
+            for coefficient in terms.values_mut() {
+                *coefficient = &*coefficient / &pole;
+                modified += 1;
+            }
+        }
+    });
+    assert!(modified > 0);
+    let replayed = prepare(&family, &targets, &bad, &shared);
+    let fresh = prepare(&family, &targets, &bad, &plain);
+    assert_same_system(&replayed, &fresh);
+    assert_eq!(dags.stats().fallbacks, 1);
+}
+
+#[test]
+fn a_leaf_requested_with_new_targets_is_searched_again_like_a_sampled_request() {
+    let family = sunrise();
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let context = RunContext::default();
+    let epsilon = Rational::from((1, 10));
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = DagBackend::new(&inner, profile, epsilon.clone(), dags.clone());
+    let fresh = SampledBackend {
+        backend: &inner,
+        epsilon,
+    };
+    // A master alone stays a leaf of the graph.
+    let master = Integral(vec![2, 1, 1, 0, 0]);
+    let alone = shared
+        .reduce(&family, std::slice::from_ref(&master), &context)
+        .unwrap();
+    assert!(!alone.rules.contains_key(&master));
+    // Requested again with another target, it is searched again with it,
+    // as a sampled request (or a closure round of a session) would, so the
+    // pair reduces exactly like a fresh request instead of reusing the
+    // first leaf.
+    let pair = vec![master.clone(), Integral(vec![1, 1, 1, -1, 0])];
+    let before = dags.stats().extensions;
+    let replayed = shared.reduce(&family, &pair, &context).unwrap();
+    assert_eq!(dags.stats().extensions, before + 1);
+    let reference = fresh.reduce(&family, &pair, &context).unwrap();
+    for target in &pair {
+        assert_same_combination(
+            &replayed.expand(target).unwrap(),
+            &reference.expand(target).unwrap(),
+        );
+    }
+    // The same request, or one whose every target has a rule, replays only.
+    shared.reduce(&family, &pair, &context).unwrap();
+    shared.reduce(&family, &pair[1..], &context).unwrap();
+    assert_eq!(dags.stats().extensions, before + 1);
+    assert_eq!(dags.stats().builds, 1);
+}
+
+#[test]
+fn a_leaf_cancelled_on_the_searching_fiber_extends_the_graph_on_another() {
+    let family = sunrise();
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let context = RunContext::default();
+    // A numerator integral with a rule; [2, 1, 1, 0, 0] is a master here.
+    // Like every genuine pruned leaf, the hidden integral lies below the
+    // target (in a two-line subsector), so its reduction cannot reach it.
+    let target = Integral(vec![1, 1, 1, -1, 0]);
+    let (first, second) = (Rational::from((1, 10)), Rational::from((-2, 7)));
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared =
+        |epsilon: &Rational| DagBackend::new(&inner, profile, epsilon.clone(), dags.clone());
+    shared(&first)
+        .reduce(&family, std::slice::from_ref(&target), &context)
+        .unwrap();
+    let entry = only_entry(&dags);
+    let built = entry.current().unwrap().unwrap();
+    assert!(built.reduction.rules.contains_key(&target));
+    let hidden = [[1, 1, 0, -2, -1], [1, 1, 0, -3, -2], [2, 1, 0, -3, -3]]
+        .into_iter()
+        .map(|powers| Integral(powers.to_vec()))
+        .find(|i| !built.visited.contains(i))
+        .expect("an unsearched two-line integral");
+    drop(built);
+    // The exact reduction of the hidden integral with a symbolic regulator,
+    // from an independent table: hidden - R(hidden) = 0 identically.
+    let others = Arc::new(SymbolicDags::new(1, usize::MAX));
+    DagBackend::new(&inner, profile, first.clone(), others.clone())
+        .reduce(&family, std::slice::from_ref(&hidden), &context)
+        .unwrap();
+    let hidden_rules = only_entry(&others).current().unwrap().unwrap();
+    let reduced_hidden = hidden_rules.reduction.expand(&hidden).unwrap();
+    assert!(!reduced_hidden.is_empty());
+    // target -> R(target) + (eps - 1/10) (hidden - R(hidden)): an exact
+    // identity whose unsearched leaf cancels on the searching fiber only.
+    modify(&entry, |reduction, _| {
+        let weight = Atom::var(family.epsilon) - Atom::num(first.clone());
+        let rule = reduction.rules.get_mut(&target).unwrap();
+        let mut add = |integral: &Integral, coefficient: Atom| {
+            let old = rule.remove(integral).unwrap_or_default();
+            rule.insert(integral.clone(), old + coefficient);
+        };
+        add(&hidden, weight.clone());
+        for (master, coefficient) in &reduced_hidden {
+            add(master, -(&weight * coefficient));
+        }
+    });
+    let before = dags.stats();
+    // The searching fiber needs no extension.
+    let at_first = shared(&first)
+        .reduce(&family, std::slice::from_ref(&target), &context)
+        .unwrap();
+    assert_eq!(dags.stats().extensions, before.extensions);
+    let fresh_first = SampledBackend {
+        backend: &inner,
+        epsilon: first.clone(),
+    }
+    .reduce(&family, std::slice::from_ref(&target), &context)
+    .unwrap();
+    assert_same_combination(
+        &at_first.expand(&target).unwrap(),
+        &fresh_first.expand(&target).unwrap(),
+    );
+    // Another fiber reaches the unsearched leaf, searches it and recovers
+    // the exact reduction instead of returning it as a master.
+    let at_second = shared(&second)
+        .reduce(&family, std::slice::from_ref(&target), &context)
+        .unwrap();
+    assert!(dags.stats().extensions > before.extensions);
+    assert!(entry.current().unwrap().unwrap().visited.contains(&hidden));
+    assert!(!at_second.residuals.contains(&hidden));
+    let fresh_second = SampledBackend {
+        backend: &inner,
+        epsilon: second.clone(),
+    }
+    .reduce(&family, std::slice::from_ref(&target), &context)
+    .unwrap();
+    assert_same_combination(
+        &at_second.expand(&target).unwrap(),
+        &fresh_second.expand(&target).unwrap(),
+    );
+}
+
+#[test]
+fn concurrent_builds_and_replays_are_deterministic() {
+    let jobs = [sunrise(), sunset()]
+        .into_iter()
+        .flat_map(|family| {
+            let targets = if family.external.is_empty() {
+                vec![Integral(vec![1, 1, 1]), Integral(vec![2, 1, 1])]
+            } else {
+                sunrise_targets()
+            };
+            fibers()
+                .into_iter()
+                .map(move |epsilon| (family.clone(), targets.clone(), epsilon))
+        })
+        .collect::<Vec<_>>();
+    let run = |threads: usize| {
+        let dags = Arc::new(SymbolicDags::new(threads.min(2), usize::MAX));
+        let context = RunContext::default().with_symbolic_dags(&dags);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        // Concurrent jobs alternate families so both graphs build at once.
+        let order = (0..jobs.len())
+            .map(|i| {
+                if i % 2 == 0 {
+                    i / 2
+                } else {
+                    jobs.len() / 2 + i / 2
+                }
+            })
+            .collect::<Vec<_>>();
+        let flows = pool.install(|| {
+            order
+                .par_iter()
+                .map(|&i| {
+                    let (family, targets, epsilon) = &jobs[i];
+                    (i, prepare(family, targets, epsilon, &context))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut flows = flows;
+        flows.sort_by_key(|(i, _)| *i);
+        (flows, dags.stats())
+    };
+    let (sequential, single) = run(1);
+    let (concurrent, stats) = run(6);
+    assert_eq!(stats.builds, 2, "{stats:?}");
+    assert_eq!(single.builds, 2, "{single:?}");
+    assert_eq!(stats.fallbacks, 0);
+    for ((_, a), (_, b)) in concurrent.iter().zip(&sequential) {
+        assert_eq!(a.reduced.basis, b.reduced.basis);
+        assert_eq!(a.reduced.matrix, b.reduced.matrix);
+        assert_eq!(a.reduced.targets, b.reduced.targets);
+        assert_eq!(a.reduced.nonzero_conditions, b.reduced.nonzero_conditions);
+    }
+    let plain = RunContext::default();
+    for ((family, targets, epsilon), (_, flow)) in jobs.iter().zip(&concurrent) {
+        assert_same_system(flow, &prepare(family, targets, epsilon, &plain));
+    }
+}
+
+#[test]
+fn concurrent_fits_reproduce_the_single_worker_fit_bit_for_bit() {
+    let family = sunset();
+    let fit = |workers| {
+        let options = FlowOptions {
+            workers,
+            ..Default::default()
+        };
+        crate::solve_integrals(
+            &family,
+            &[Integral(vec![1, 1, 1])],
+            &KinematicPoint::default(),
+            0,
+            &options,
+            &backend(),
+            &RunContext::default(),
+        )
+        .unwrap()
+        .remove(0)
+    };
+    let single = fit(1);
+    let parallel = fit(4);
+    assert_eq!(single.coefficients, parallel.coefficients);
+    assert_eq!(single.verified_digits, parallel.verified_digits);
+}
