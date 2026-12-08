@@ -1,18 +1,62 @@
 //! Matching on an outer, regular part of an already planned AMF contour.
+//!
+//! The infinity series in `1/eta` converges outside the largest pole of the
+//! system. A matching point at `ratio` times that radius truncates an order
+//! `N` series at about `ratio^-(N+1)`, so the first candidate ratio is sized
+//! from the local transport tolerance and the series order. If the check fails
+//! there, the match retreats geometrically outward on the same contour before
+//! the outer starting point is retained.
 use crate::{ComplexFloat as C, Error, FlowOptions, Precision, Result, frobenius::FrobeniusBasis};
 use symbolica::domains::float::Float;
 use symbolica::prelude::*;
 
-/// Cut the original contour at the first crossing of the matching plane.
-/// Every skipped point stays in a half-plane at least eight source radii
-/// from the origin, so the infinity series stays on its original log branch.
+/// Smallest matching ratio to the outer source radius.
+const MINIMUM_RATIO: i64 = 8;
+/// Truncation digits demanded beyond the local tolerance when sizing the ratio.
+const SIZING_MARGIN_DIGITS: f64 = 6.0;
+/// Outward retreats after a failed check of the sized matching point.
+pub(super) const MAX_OUTWARD_RETREATS: usize = 4;
+/// Radius factor of one outward retreat.
+const RETREAT_FACTOR: i64 = 4;
+/// Ratio between the reference point and the matching point.
+const REFERENCE_FACTOR: i64 = 8;
+
+/// The local decimal tolerance a nearer match must reproduce: the transport
+/// check digits at the evaluation precision of `options`.
+pub(super) fn local_check_digits(options: &FlowOptions) -> Result<u32> {
+    let transport = Precision::decimal(
+        options.digits + options.guard_digits + options.arithmetic_guard_digits,
+    )?;
+    Ok(crate::ode::transport_check_digits(transport, options))
+}
+
+/// Matching radius over the outer source radius: an order `order` series
+/// truncates at about `ratio^-(order+1)`, which must stay
+/// [`SIZING_MARGIN_DIGITS`] below `10^-local_digits`; never below 8.
+pub(super) fn matching_ratio(local_digits: u32, order: usize) -> i64 {
+    if order == 0 {
+        return i64::MAX;
+    }
+    let ratio = 10f64
+        .powf((f64::from(local_digits) + SIZING_MARGIN_DIGITS) / order as f64)
+        .ceil();
+    if ratio.is_finite() && ratio < 1e15 {
+        (ratio as i64).max(MINIMUM_RATIO)
+    } else {
+        i64::MAX
+    }
+}
+
+/// Cut the original contour at the first crossing of the matching plane at
+/// `radius`. Every skipped point stays in a half-plane at least `radius` from
+/// the origin, so the infinity series stays on its original log branch.
 pub(super) fn nearer_point(
     p: Precision,
     start: &C,
     path: &[C],
-    outer_source: &Float,
+    radius: &Float,
 ) -> Option<(C, usize)> {
-    let radius = outer_source.clone() * 8;
+    let radius = radius.clone();
     let axial = |v: &C| {
         if !start.re.is_zero() {
             v.re.clone()
@@ -74,19 +118,53 @@ pub(super) struct MatchingPoints {
     pub(super) first_waypoint: usize,
 }
 
-pub(super) fn matching_points(
-    p: Precision,
-    start: &C,
-    path: &[C],
-    outer_source: &Float,
-) -> Option<MatchingPoints> {
-    let (point, first_waypoint) = nearer_point(p, start, path, outer_source)?;
-    let (reference, _) = nearer_point(p, start, path, &(outer_source.clone() * 8))?;
+fn matching_points(p: Precision, start: &C, path: &[C], radius: &Float) -> Option<MatchingPoints> {
+    let (point, first_waypoint) = nearer_point(p, start, path, radius)?;
+    let (reference, _) = nearer_point(p, start, path, &(radius.clone() * REFERENCE_FACTOR))?;
     (point != reference).then_some(MatchingPoints {
         start: point,
         reference,
         first_waypoint,
     })
+}
+
+/// Candidate matching points, nearest first: the sized ratio (at least 8,
+/// lowered if its reference point would leave the guard-dominated exterior
+/// prefix of the contour, where both points stay below one eighth of the
+/// outer start), then up to [`MAX_OUTWARD_RETREATS`] radii, each
+/// [`RETREAT_FACTOR`] times farther out, that still fit.
+pub(super) fn matching_candidates(
+    p: Precision,
+    start: &C,
+    path: &[C],
+    outer_source: &Float,
+    ratio: i64,
+) -> Vec<MatchingPoints> {
+    // Largest ratio whose reference radius stays below outer / 8.
+    let outer = p.norm(start);
+    let cap = (outer / (outer_source.clone() * (8 * REFERENCE_FACTOR))).to_f64();
+    let mut ratio = ratio.max(MINIMUM_RATIO);
+    if cap.is_nan() || ratio as f64 >= cap {
+        // Halve the cap to keep the reference strictly inside it.
+        let halved = (cap / 2.0).floor();
+        ratio = if halved.is_finite() && halved >= MINIMUM_RATIO as f64 {
+            halved.min(1e15) as i64
+        } else {
+            MINIMUM_RATIO
+        };
+    }
+    let mut candidates = Vec::new();
+    for _ in 0..=MAX_OUTWARD_RETREATS {
+        match matching_points(p, start, path, &(outer_source.clone() * ratio)) {
+            Some(points) => candidates.push(points),
+            None => break,
+        }
+        match ratio.checked_mul(RETREAT_FACTOR) {
+            Some(next) if (next as f64) < cap => ratio = next,
+            _ => break,
+        }
+    }
+    candidates
 }
 
 fn weighted(p: Precision, matrix: &[Vec<C>], constants: &[C]) -> Vec<C> {
@@ -100,18 +178,34 @@ fn weighted(p: Precision, matrix: &[Vec<C>], constants: &[C]) -> Vec<C> {
         .collect()
 }
 
-/// Compare the matched solution at the cut to a second continuation from a
+/// A checked nearer match: the candidate index and the solution there.
+pub(super) struct Matched {
+    pub(super) index: usize,
+    pub(super) values: Vec<C>,
+}
+
+/// Compare the matched solution at a cut to a second continuation from a
 /// distinct point farther out on the very same guarded contour. Keep both
 /// nominal error budgets; higher basis precision does not change either.
+///
+/// Candidates are tried nearest first against one refined basis. Both bases
+/// are evaluated with at least `working` precision (the transport precision),
+/// so rounding in the series sums never consumes the tolerance digits and the
+/// accepted values carry the transport precision.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_point(
     original: FrobeniusBasis,
     constants: &[C],
-    points: &MatchingPoints,
+    candidates: &[MatchingPoints],
+    working: Precision,
     regulator: Symbol,
     epsilon: &Rational,
     options: &FlowOptions,
     regenerate: impl FnOnce(Precision, usize) -> Result<FrobeniusBasis>,
-) -> Result<Option<Vec<C>>> {
+) -> Result<Option<Matched>> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
     let Some(bits) = original.precision.bits.checked_add(64) else {
         return Ok(None);
     };
@@ -123,63 +217,52 @@ pub(super) fn check_point(
         return Ok(None);
     };
     let nominal_bits = Precision::decimal(options.digits + options.guard_digits)?.bits;
-    let transport = Precision::decimal(
-        options.digits + options.guard_digits + options.arithmetic_guard_digits,
-    )?;
-    let local_digits = crate::ode::transport_check_digits(transport, options);
+    let local_digits = local_check_digits(options)?;
     let high = Precision { bits };
-    let matrix_at = |basis: &FrobeniusBasis, point: &C| {
-        let p = basis.precision;
-        let params = ahash::HashMap::from_iter([(Atom::var(regulator), p.rational(epsilon))]);
-        basis.evaluate(&p.div(&p.i(1), point), &params)
+    let w = Precision {
+        bits: bits.max(working.bits),
     };
+    let params = ahash::HashMap::from_iter([(Atom::var(regulator), w.rational(epsilon))]);
+    let matrix_at =
+        |basis: &FrobeniusBasis, point: &C| basis.evaluate(&w.div(&w.i(1), point), &params);
     let agrees = |a: &[C], b: &[C], digits| {
-        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| high.close(x, y, digits))
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| w.close(x, y, digits))
     };
-    let check = || -> Result<Option<Vec<C>>> {
-        let low = weighted(
-            original.precision,
-            &matrix_at(&original, &points.start)?,
-            constants,
-        );
-        let reference = weighted(
-            original.precision,
-            &matrix_at(&original, &points.reference)?,
-            constants,
-        );
+    let mut original = original;
+    original.precision = w;
+    let check = || -> Result<Option<Matched>> {
         let exponents: Vec<_> = original
             .columns
             .iter()
             .map(|c| c.exponent.clone())
             .collect();
-        drop(original);
-        let basis = regenerate(high, order)?;
+        let mut basis = regenerate(high, order)?;
         if basis.columns.iter().map(|c| &c.exponent).ne(&exponents) {
             return Ok(None);
         }
-        let at_cut = matrix_at(&basis, &points.start)?;
-        if !agrees(&weighted(high, &at_cut, constants), &low, nominal_bits / 5) {
-            return Ok(None);
+        basis.precision = w;
+        for (index, points) in candidates.iter().enumerate() {
+            let low = weighted(w, &matrix_at(&original, &points.start)?, constants);
+            let at_cut = matrix_at(&basis, &points.start)?;
+            if !agrees(&weighted(w, &at_cut, constants), &low, nominal_bits / 5) {
+                continue;
+            }
+            // Refining the Frobenius arithmetic can slightly change its
+            // numerical basis. Refit at an independent exterior point before
+            // comparing the physical solution to the local transport tolerance.
+            let reference = weighted(w, &matrix_at(&original, &points.reference)?, constants);
+            let at_reference = matrix_at(&basis, &points.reference)?;
+            let fitted = crate::numeric::solve(w, at_reference.clone(), reference.clone())?;
+            if agrees(
+                &weighted(w, &at_reference, &fitted),
+                &reference,
+                local_digits,
+            ) && agrees(&weighted(w, &at_cut, &fitted), &low, local_digits)
+            {
+                return Ok(Some(Matched { index, values: low }));
+            }
         }
-
-        // Refining the Frobenius arithmetic can slightly change its numerical
-        // basis. Refit at an independent exterior point before comparing the
-        // physical solution to the local transport tolerance.
-        let at_reference = matrix_at(&basis, &points.reference)?;
-        let fitted = crate::numeric::solve(
-            high,
-            at_reference.clone(),
-            reference.iter().map(|x| high.round(x)).collect(),
-        )?;
-        if !agrees(
-            &weighted(high, &at_reference, &fitted),
-            &reference,
-            local_digits,
-        ) || !agrees(&weighted(high, &at_cut, &fitted), &low, local_digits)
-        {
-            return Ok(None);
-        }
-        Ok(Some(low))
+        Ok(None)
     };
     match check() {
         Err(
@@ -220,7 +303,8 @@ mod tests {
             let checked = check_point(
                 column(p, 1),
                 &[p.i(3)],
-                &points,
+                std::slice::from_ref(&points),
+                p,
                 regulator,
                 &eps,
                 &opts,
@@ -230,7 +314,7 @@ mod tests {
                     Ok(column(high, value))
                 },
             )?;
-            assert_eq!(checked.is_some(), value == 1);
+            assert_eq!(checked.map(|m| m.index), (value == 1).then_some(0));
         }
         // Agreement to the region threshold alone would accept this
         // perturbation. Re-matching at the exterior point exposes it at
@@ -238,7 +322,8 @@ mod tests {
         let affected = check_point(
             column(p, 1),
             &[p.i(3)],
-            &points,
+            std::slice::from_ref(&points),
+            p,
             regulator,
             &eps,
             &opts,
@@ -254,7 +339,8 @@ mod tests {
         let result = check_point(
             column(p, 1),
             &[p.i(3)],
-            &points,
+            std::slice::from_ref(&points),
+            p,
             regulator,
             &eps,
             &opts,
@@ -270,7 +356,7 @@ mod tests {
         let start = p.complex(0, -1000000);
         let waypoint = p.complex(-1, -2);
         let (point, skip) =
-            nearer_point(p, &start, std::slice::from_ref(&waypoint), &p.real(10)).unwrap();
+            nearer_point(p, &start, std::slice::from_ref(&waypoint), &p.real(80)).unwrap();
         assert_eq!(skip, 0);
         assert!(p.norm(&point) >= p.real(80) && p.norm(&point) < p.real(85));
         assert!(point.im < p.real(0));
@@ -278,12 +364,12 @@ mod tests {
         assert!(segment_fraction.re > p.real(0) && segment_fraction.re < p.real(1));
         assert!(segment_fraction.im < p.tolerance(70) && segment_fraction.im > -p.tolerance(70));
         assert!(
-            nearer_point(p, &start, std::slice::from_ref(&waypoint), &p.real(125000)).is_none()
+            nearer_point(p, &start, std::slice::from_ref(&waypoint), &p.real(1000000)).is_none()
         );
-        assert!(nearer_point(p, &start, &[p.complex(0, -1000)], &p.real(10)).is_none());
+        assert!(nearer_point(p, &start, &[p.complex(0, -1000)], &p.real(80)).is_none());
         let outer_detour = p.complex(-7145, -14293);
         let path = [outer_detour.clone(), waypoint.clone()];
-        let (cut, skip) = nearer_point(p, &start, &path, &p.real(8)).unwrap();
+        let (cut, skip) = nearer_point(p, &start, &path, &p.real(64)).unwrap();
         assert_eq!(skip, 1);
         let ar = outer_detour.re.to_rational();
         let ai = outer_detour.im.to_rational();
@@ -295,9 +381,130 @@ mod tests {
         );
         assert!(cut.im <= p.real(-64));
         let (on_vertex, skip) =
-            nearer_point(p, &start, &[p.complex(3, -64), waypoint], &p.real(8)).unwrap();
+            nearer_point(p, &start, &[p.complex(3, -64), waypoint], &p.real(64)).unwrap();
         assert_eq!(skip, 1);
         assert_eq!(on_vertex, p.complex(3, -64));
+        Ok(())
+    }
+    #[test]
+    fn the_matching_ratio_follows_the_local_tolerance_and_order() {
+        // 114 local digits at order 80 need 10^(120/80) = 31.6 -> 32.
+        assert_eq!(matching_ratio(114, 80), 32);
+        assert_eq!(matching_ratio(28, 80), 8);
+        assert_eq!(matching_ratio(54, 50), 16);
+        assert_eq!(matching_ratio(0, 0), i64::MAX);
+        assert_eq!(matching_ratio(10_000, 1), i64::MAX);
+        let opts = FlowOptions {
+            digits: 20,
+            guard_digits: 104,
+            ..Default::default()
+        };
+        assert_eq!(local_check_digits(&opts).unwrap(), 114);
+    }
+
+    #[test]
+    fn candidates_retreat_geometrically_inside_the_exterior_prefix() -> Result<()> {
+        let p = Precision::decimal(80)?;
+        let start = p.complex(0, -1_000_000);
+        let path = [p.complex(-1, -2)];
+        let radii = |os: i64, ratio: i64| {
+            matching_candidates(p, &start, &path, &p.real(os), ratio)
+                .iter()
+                .map(|c| {
+                    let r = p.norm(&c.start).to_f64().round() as i64;
+                    assert_eq!(p.norm(&c.reference).to_f64().round() as i64, 8 * r);
+                    r
+                })
+                .collect::<Vec<_>>()
+        };
+        // References stay below 1e6 / 8: ratios below 15625 for os = 1.
+        assert_eq!(radii(1, 32), [32, 128, 512, 2048, 8192]);
+        assert_eq!(radii(1, 3), [8, 32, 128, 512, 2048]);
+        assert_eq!(radii(100, 32), [3200, 12800]);
+        // A sized ratio beyond the prefix is lowered to half its cap.
+        assert_eq!(radii(1, 1 << 40), [7812]);
+        assert_eq!(radii(1, i64::MAX), [7812]);
+        // Without room for ratio 8 there is no nearer match.
+        assert!(radii(3000, 32).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_nearer_match_retreats_outward_and_retains_the_start_otherwise() -> Result<()> {
+        let p = Precision::decimal(60)?;
+        let opts = FlowOptions::default();
+        let eps = Rational::from((1, 160000));
+        let regulator = symbol!("amf_anchor_test::eps");
+        let strict = local_check_digits(&opts)?
+            .max(Precision::decimal(opts.digits + opts.guard_digits)?.bits / 5);
+        let candidates = (1..=5)
+            .map(|k| {
+                let r = 10_i64.pow(k);
+                MatchingPoints {
+                    start: p.complex(0, -r),
+                    reference: p.complex(0, -8 * r),
+                    first_waypoint: k as usize,
+                }
+            })
+            .collect::<Vec<_>>();
+        let basis = |p: Precision, perturbation: Option<usize>| {
+            let mut coefficients = vec![vec![vec![p.i(1)]]];
+            if let Some(power) = perturbation {
+                coefficients.resize(power + 1, vec![vec![p.zero()]]);
+                coefficients[power] = vec![vec![p.i(1)]];
+            }
+            FrobeniusBasis {
+                precision: p,
+                columns: vec![FrobeniusColumn {
+                    exponent: Atom::num(0),
+                    coefficients,
+                }],
+            }
+        };
+        // The refined basis differs by z^m: 10^(-km) at radius 10^k. It
+        // fails at radii 10 and 100 and agrees from radius 1000 on.
+        let m = strict as usize / 3 + 2;
+        assert!(2 * m < strict as usize && 3 * m > strict as usize + 2);
+        let matched = check_point(
+            basis(p, None),
+            &[p.i(3)],
+            &candidates,
+            p,
+            regulator,
+            &eps,
+            &opts,
+            |high, _| Ok(basis(high, Some(m))),
+        )?
+        .unwrap();
+        assert_eq!(matched.index, 2);
+        assert!(p.close(&matched.values[0], &p.i(3), 50));
+        // A difference at power one fails every candidate.
+        let retained = check_point(
+            basis(p, None),
+            &[p.i(3)],
+            &candidates,
+            p,
+            regulator,
+            &eps,
+            &opts,
+            |high, _| Ok(basis(high, Some(1))),
+        )?;
+        assert!(retained.is_none());
+        // Values come back at the working precision when it is higher.
+        let working = Precision::decimal(200)?;
+        let matched = check_point(
+            basis(p, None),
+            &[p.i(3)],
+            &candidates,
+            working,
+            regulator,
+            &eps,
+            &opts,
+            |high, _| Ok(basis(high, None)),
+        )?
+        .unwrap();
+        assert_eq!(matched.index, 0);
+        assert!(matched.values[0].re.prec() >= working.bits);
         Ok(())
     }
 }

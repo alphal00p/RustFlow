@@ -3,6 +3,29 @@
 ## Unreleased
 
 ### Changed
+- The nearer infinity match of an ordinary auxiliary-mass solve is sized from its tolerance and retreats outward on
+  failure. An order-N infinity series truncates at about `ratio^-(N+1)` at `ratio` times the outer source radius. The
+  first matching radius is therefore `ceil(10^((local_digits + 6) / N))` source radii, at least 8 as before. It is
+  lowered if its reference point would leave the guard-dominated exterior prefix of the contour. If the check fails
+  there, up to four further radii, each four times farther out, are checked against the same refined basis before the
+  outer start is retained. Both bases are evaluated with at least the transport precision, so rounding never uses up the
+  tolerance digits, and accepted values carry the transport precision. The tolerances are unchanged. The stage message
+  reports `after N outward retreats`, or how many nearer points were checked before the outer start was retained.
+
+  Measured on D186/D187 (guard 0, order 80, two workers):
+  - At the second fit attempt (eps = 1/900000), outer starts retained fell from 3 to 0 on D186 (two matches after two
+    retreats) and from 6 to 3 on D187. Transport time fell from 234 s to 200 s and from 471 s to 354 s. Peak RSS is
+    unchanged (1.06 GB and 0.75 GB). Values agree with the previous release to 86 and 89 digits.
+  - At the first attempt (eps = +-1/160000), the sized ratio is 8 and the retained counts (2 and 6) are unchanged.
+  - The D187 families still retained (23, 24 and 35 masters) are limited by the infinity basis itself. Their
+    original-precision basis agrees with the refined one to only 61-66 digits at every radius from 72 to 3e10,
+    against 77 required. The outer start is no more accurate. Their transports later fail the endpoint divergence
+    check and retry with 76 more arithmetic digits.
+  - Cold 16-worker D21 and D216 fits are bit-identical to the previous release.
+  - Tightening the compact-grid fit guard to the exact `ceil((w-1) log10(1/r))` was measured and not adopted. It saves
+    5 working digits but pushed D187's 24-master family over its endpoint divergence tolerance (1.5e-61 against
+    1e-61). That added two 76-digit retries per D187 run and raised its peak RSS from 0.70 GB to 0.91 GB.
+
 - Shared symbolic-regulator reduction graphs are stored compactly and replayed by certified modular arithmetic.
   - A graph interns each integral once (its id is its sorted rank), stores rules as flat compressed rows and each distinct
     coefficient once. The table footprint counts exactly these arrays. Conversion back for an extension search is

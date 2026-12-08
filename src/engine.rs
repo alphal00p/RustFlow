@@ -533,9 +533,13 @@ impl PreparedFlow {
         let candidate =
             if spectral.is_none() && self.supplied.is_none() && boundary.matches_complete_regions()
             {
-                infinity_match::matching_points(pt, &start, &path, &source_outer)
+                let ratio = infinity_match::matching_ratio(
+                    infinity_match::local_check_digits(options)?,
+                    options.series_order,
+                );
+                infinity_match::matching_candidates(pt, &start, &path, &source_outer, ratio)
             } else {
-                None
+                Vec::new()
             };
         let initial = {
             let at_start = infinity.evaluate(&p.div(&p.i(1), &start), &parameters)?;
@@ -566,33 +570,40 @@ impl PreparedFlow {
             values: initial.iter().map(|v| pt.round(v)).collect(),
         };
         let mut remaining = path.as_slice();
-        if let Some(points) = candidate {
-            if let Some(values) = infinity_match::check_point(
-                infinity,
-                &constants,
-                &points,
-                self.family.epsilon,
-                eps,
-                options,
-                regenerate,
-            )? {
-                let skip = points.first_waypoint;
-                let point = points.start;
-                stage(&format!(
-                    "matching the infinity solution on the guarded contour (radius {:.8e} to {:.8e}, {skip} exterior waypoints)",
-                    p.norm(&entrance.point),
-                    p.norm(&point)
-                ))?;
-                entrance = BoundaryData {
-                    point,
-                    values: values.iter().map(|v| pt.round(v)).collect(),
-                };
-                remaining = &path[skip..];
-            } else {
-                stage("retaining the outer infinity match after checking the nearer point")?;
-            }
-        } else {
+        if candidate.is_empty() {
             drop(infinity);
+        } else if let Some(matched) = infinity_match::check_point(
+            infinity,
+            &constants,
+            &candidate,
+            pt,
+            self.family.epsilon,
+            eps,
+            options,
+            regenerate,
+        )? {
+            let points = &candidate[matched.index];
+            let skip = points.first_waypoint;
+            let retreats = if matched.index == 0 {
+                String::new()
+            } else {
+                format!(", after {} outward retreats", matched.index)
+            };
+            stage(&format!(
+                "matching the infinity solution on the guarded contour (radius {:.8e} to {:.8e}, {skip} exterior waypoints{retreats})",
+                p.norm(&entrance.point),
+                p.norm(&points.start)
+            ))?;
+            entrance = BoundaryData {
+                point: points.start.clone(),
+                values: matched.values.iter().map(|v| pt.round(v)).collect(),
+            };
+            remaining = &path[skip..];
+        } else {
+            stage(&format!(
+                "retaining the outer infinity match after checking {} nearer points",
+                candidate.len()
+            ))?;
         }
         stage("transporting the auxiliary-mass solution")?;
         let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
