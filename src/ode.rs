@@ -1076,6 +1076,20 @@ pub(crate) trait SeriesSystem {
     ) -> Result<Option<Vec<Float>>> {
         self.whole_segment_residual(chart, step)
     }
+    /// [`Self::whole_segment_residual_with_budget`] for a trial step that
+    /// can still be halved. A source owner may reject it as
+    /// [`Error::Accuracy`] when its cheap certificate cannot certify the
+    /// step, instead of computing the complete bound; an accepted trial
+    /// still needs a certified bound within its budget.
+    fn screened_whole_segment_residual(
+        &self,
+        chart: &Self::Chart,
+        step: &C,
+        values: &[C],
+        tolerance: &Float,
+    ) -> Result<Option<Vec<Float>>> {
+        self.whole_segment_residual_with_budget(chart, step, values, tolerance)
+    }
 
     fn pade_candidate(
         &self,
@@ -1280,7 +1294,7 @@ impl SeriesSystem for CompiledSystem {
         .map(Some)
     }
     fn whole_segment_residual(&self, chart: &Self::Chart, step: &C) -> Result<Option<Vec<Float>>> {
-        chart.defect_bounds(self, step, None).map(Some)
+        chart.defect_bounds(self, step, None, false).map(Some)
     }
     fn whole_segment_residual_with_budget(
         &self,
@@ -1290,7 +1304,18 @@ impl SeriesSystem for CompiledSystem {
         tolerance: &Float,
     ) -> Result<Option<Vec<Float>>> {
         chart
-            .defect_bounds(self, step, Some((values, tolerance)))
+            .defect_bounds(self, step, Some((values, tolerance)), false)
+            .map(Some)
+    }
+    fn screened_whole_segment_residual(
+        &self,
+        chart: &Self::Chart,
+        step: &C,
+        values: &[C],
+        tolerance: &Float,
+    ) -> Result<Option<Vec<Float>>> {
+        chart
+            .defect_bounds(self, step, Some((values, tolerance)), true)
             .map(Some)
     }
     fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
@@ -1514,6 +1539,9 @@ pub(crate) fn transport_series_with_state<S: SeriesSystem>(
 
 type CheckedStep<State> = Option<(C, Vec<C>, State, u32, bool)>;
 
+/// Trial steps per Taylor chart, each half the previous one.
+const LOCAL_TRIALS: usize = 32;
+
 /// Read-only checks within one fixed Taylor chart. Only the returned candidate
 /// chosen by the controller may become committed state or a saved segment.
 struct StepTrial<'a, S: SeriesSystem> {
@@ -1589,15 +1617,18 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
         }
     }
 
+    /// With `screen`, the step can still be halved: the source owner may
+    /// reject an uncertified whole-segment defect without its complete bound.
     fn evaluate(
         &self,
         step: &C,
         rejection: &mut String,
         diagnostics: &mut FlowDiagnostics,
+        screen: bool,
     ) -> Result<CheckedStep<S::State>> {
         if let Some(candidate) = self.pade {
             diagnostics.pade_trials += 1;
-            match self.evaluate_candidate(step, rejection, Some(candidate)) {
+            match self.evaluate_candidate(step, rejection, Some(candidate), screen) {
                 Ok(Some(accepted)) => return Ok(Some(accepted)),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => *rejection = error.to_string(),
@@ -1606,13 +1637,14 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
             diagnostics.pade_fallbacks += 1;
             diagnostics.last_pade_fallback = Some(rejection.clone());
         }
-        self.evaluate_candidate(step, rejection, None)
+        self.evaluate_candidate(step, rejection, None, screen)
     }
     fn evaluate_candidate(
         &self,
         step: &C,
         rejection: &mut String,
         candidate: Option<&pade::RationalCandidate>,
+        screen: bool,
     ) -> Result<CheckedStep<S::State>> {
         let p = self.system.precision();
         // A supplied endpoint may retain more bits than this compiled system.
@@ -1701,6 +1733,9 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
             candidate
                 .defect_bounds(p, &local, &values, self.tolerance)
                 .map(Some)
+        } else if screen {
+            self.system
+                .screened_whole_segment_residual(self.chart, &local, &values, self.tolerance)
         } else {
             self.system.whole_segment_residual_with_budget(
                 self.chart,
@@ -2001,7 +2036,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             let mut failed_upper = None;
             let mut rejection = String::new();
             let mut first_rejection = None;
-            for _ in 0..32 {
+            for attempt in 0..LOCAL_TRIALS {
                 context.cancellation.check()?;
                 if diagnostics.predicate_evaluations >= options.max_steps {
                     return Err(Error::Limit(
@@ -2009,7 +2044,12 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                     ));
                 }
                 diagnostics.predicate_evaluations += 1;
-                if let Some(candidate) = trial.evaluate(&step, &mut rejection, &mut diagnostics)? {
+                // A trial that can still be halved may be screened; the last
+                // one always gets the complete whole-segment bound.
+                let screen = attempt + 1 < LOCAL_TRIALS;
+                if let Some(candidate) =
+                    trial.evaluate(&step, &mut rejection, &mut diagnostics, screen)?
+                {
                     accepted = Some(candidate);
                     break;
                 }
@@ -2032,7 +2072,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 }
             }
             let mut accepted = accepted.ok_or_else(|| Error::Accuracy(format!(
-                "Taylor tail or local chart did not meet tolerance after 32 local rejections ({} accepted, {} rejected, {} predicates overall) at {center} toward {target}; first rejection: {}; last rejection: {rejection}",
+                "Taylor tail or local chart did not meet tolerance after {LOCAL_TRIALS} local rejections ({} accepted, {} rejected, {} predicates overall) at {center} toward {target}; first rejection: {}; last rejection: {rejection}",
                 diagnostics.steps, diagnostics.rejected_steps, diagnostics.predicate_evaluations,
                 first_rejection.as_deref().unwrap_or("unavailable"),
             )))?;
@@ -2050,7 +2090,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                     }
                     diagnostics.predicate_evaluations += 1;
                     if let Some(candidate) =
-                        trial.evaluate(&proposal, &mut rejection, &mut diagnostics)?
+                        trial.evaluate(&proposal, &mut rejection, &mut diagnostics, true)?
                     {
                         accepted = candidate;
                         step = proposal;

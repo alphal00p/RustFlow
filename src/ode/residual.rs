@@ -27,8 +27,15 @@ pub(crate) struct RecurrenceResidual {
     coefficients: Arc<Vec<Vec<C>>>,
     cancellation: crate::CancellationToken,
     guard_deferred: std::cell::Cell<bool>,
+    /// Trials rejected by screening instead of the complete residual.
+    screened: std::cell::Cell<usize>,
     complete: std::cell::OnceCell<super::integer_residual::AdaptiveResidual>,
 }
+
+/// Screened rejections per chart before an uncertified trial builds the
+/// complete residual anyway.
+#[cfg(feature = "native")]
+pub(crate) const MAX_SCREENED_TRIALS: usize = 2;
 
 #[cfg(feature = "native")]
 fn mask_workspace_bytes(
@@ -178,15 +185,23 @@ impl OrdinaryResidualChart {
             coefficients: Arc::clone(coefficients),
             cancellation: context.cancellation.clone(),
             guard_deferred: std::cell::Cell::new(false),
+            screened: std::cell::Cell::new(0),
             complete: std::cell::OnceCell::new(),
         }))
     }
 
+    /// Whole-disk defect bounds. With `screen`, a budgeted trial that the
+    /// recurrence certificate and its guard can neither accept nor certify
+    /// as rejected is rejected without building the complete residual, at
+    /// most [`MAX_SCREENED_TRIALS`] times per chart; the caller then tries a
+    /// smaller step against the same certificate. Every accepted trial still
+    /// has a certified bound within its budget.
     pub(super) fn defect_bounds(
         &self,
         system: &super::CompiledSystem,
         step: &C,
         budget: Option<(&[C], &Float)>,
+        screen: bool,
     ) -> Result<Vec<Float>> {
         let p = system.p;
         match self {
@@ -232,6 +247,16 @@ impl OrdinaryResidualChart {
                             }
                         }
                         _ => {}
+                    }
+                    if screen
+                        && chart.proof.borrow().is_some()
+                        && chart.screened.get() < MAX_SCREENED_TRIALS
+                    {
+                        chart.screened.set(chart.screened.get() + 1);
+                        return Err(Error::Accuracy(
+                            "the chart's recurrence certificate does not certify the trial disk"
+                                .into(),
+                        ));
                     }
                 }
 
@@ -501,6 +526,68 @@ mod recurrence_tests {
             system.whole_segment_residual_with_budget(&chart, &radius, &initial, &tight),
             Err(Error::Cancelled)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn screened_trials_keep_the_certificate_and_later_build_the_complete_residual() -> Result<()> {
+        let p = Precision { bits: 80 };
+        let system = DifferentialSystem {
+            variable: symbol!("recurrence_screen::x"),
+            matrix: vec![vec![Atom::num(1)]],
+        }
+        .compile(p, &Default::default())?;
+        let initial = [p.i(1)];
+        let options = FlowOptions {
+            residual_arithmetic: ResidualArithmetic::AdaptiveInteger,
+            ..Default::default()
+        };
+        let context = RunContext::default();
+        let (_, chart) =
+            system.identity_transport_chart(&p.zero(), &initial, 1, &(), &options, &context)?;
+        let OrdinaryResidualChart::Recurrence(deferred) = &chart else {
+            panic!("the recurrence proof should be admitted");
+        };
+        // The certificate cannot certify this disk, which the complete
+        // residual accepts (see above).
+        let radius = p.powi(&p.i(2), -80);
+        let tight = p.powi(&p.i(2), -159).re;
+        let screened = || system.screened_whole_segment_residual(&chart, &radius, &initial, &tight);
+        for _ in 0..MAX_SCREENED_TRIALS {
+            assert!(matches!(screened(), Err(Error::Accuracy(_))));
+            assert!(deferred.proof.borrow().is_some());
+            assert!(deferred.complete.get().is_none());
+        }
+        // A step that the retained certificate certifies is accepted without
+        // the complete residual.
+        let short = (81..=160)
+            .map(|k| p.powi(&p.i(2), -k))
+            .find(|step| {
+                deferred
+                    .proof
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .certify(p, step, &initial, &tight)
+                    .is_some()
+            })
+            .expect("the certificate should certify a short enough step");
+        let certified = system
+            .screened_whole_segment_residual(&chart, &short, &initial, &tight)?
+            .unwrap();
+        assert!(crate::ode::source::bounds_fit_budget(
+            p, &certified, &initial, &tight
+        ));
+        assert!(deferred.complete.get().is_none());
+        // Once the chart's screened rejections are spent, the trial gets the
+        // complete residual exactly as an unscreened one.
+        assert_eq!(screened()?, Some(vec![p.powi(&p.i(2), -160).re]));
+        assert!(deferred.proof.borrow().is_none());
+        assert!(deferred.complete.get().is_some());
+        // An unbudgeted query never screens.
+        let (_, fresh) =
+            system.identity_transport_chart(&p.zero(), &initial, 1, &(), &options, &context)?;
+        assert!(system.whole_segment_residual(&fresh, &radius)?.is_some());
         Ok(())
     }
 

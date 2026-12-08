@@ -136,7 +136,7 @@ fn masked_rejection_matches_the_original_bound_across_later_probes() -> Result<(
     let budget = Some((values.as_slice(), &tolerance));
     let expected = ball.defect_bounds(p, &oversized, budget)?;
     assert_eq!(legacy.defect_bounds(p, &oversized, budget)?, expected);
-    let initial = chart.defect_bounds(&system, &oversized, budget)?;
+    let initial = chart.defect_bounds(&system, &oversized, budget, false)?;
     assert_eq!(initial, expected);
     assert_eq!(initial[1].to_string(), expected[1].to_string());
 
@@ -144,7 +144,7 @@ fn masked_rejection_matches_the_original_bound_across_later_probes() -> Result<(
         p.scale(&oversized, 1, 65_536),
         p.scale(&oversized, 1, 32_768),
     ] {
-        let bounds = chart.defect_bounds(&system, &step, budget)?;
+        let bounds = chart.defect_bounds(&system, &step, budget, false)?;
         assert!(bounds.iter().all(|bound| *bound <= tolerance));
     }
     let out_of_guard = C::new(
@@ -158,14 +158,17 @@ fn masked_rejection_matches_the_original_bound_across_later_probes() -> Result<(
         integer_bounds
     );
     assert_eq!(
-        chart.defect_bounds(&system, &out_of_guard, budget)?,
+        chart.defect_bounds(&system, &out_of_guard, budget, false)?,
         integer_bounds
     );
-    assert_eq!(chart.defect_bounds(&system, &oversized, budget)?, expected);
+    assert_eq!(
+        chart.defect_bounds(&system, &oversized, budget, false)?,
+        expected
+    );
 
     context.cancellation.cancel();
     assert!(matches!(
-        chart.defect_bounds(&system, &oversized, budget),
+        chart.defect_bounds(&system, &oversized, budget, false),
         Err(Error::Cancelled)
     ));
     Ok(())
@@ -252,7 +255,12 @@ fn later_width_hint_takes_precedence_over_an_earlier_rejection() -> Result<()> {
             context: &context,
             retained_bytes: 0,
         };
-        match trial.evaluate(&target, &mut String::new(), &mut FlowDiagnostics::default()) {
+        match trial.evaluate(
+            &target,
+            &mut String::new(),
+            &mut FlowDiagnostics::default(),
+            false,
+        ) {
             Err(Error::InsufficientPrecision {
                 minimum_bits,
                 context,

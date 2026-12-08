@@ -59,6 +59,27 @@ could turn a precision problem into repeated step shrinking. There is no claim
 that the two controllers make identical decisions: a genuinely tighter passing
 enclosure may admit a step the old calculation rejected.
 
+### Screened trial steps
+
+Ordinary charts first try a cheap recurrence certificate of the whole-disk
+defect. A trial it certifies is accepted without the exact-source residual. When
+it cannot, its width guard may still certify the rejection, or accept the trial
+after an earlier certified rejection. Otherwise the complete adaptive residual
+above is built for the chart and used for every later trial of that chart.
+
+A trial step that the controller can still halve is *screened* instead: the
+uncertified trial is rejected as an accuracy failure without building the
+complete residual, and the halved step is checked against the same certificate.
+Each chart screens at most two trials; a third uncertified trial, the last of a
+chart's 32 trial steps, unbudgeted queries and Padé candidates build the complete
+residual exactly as before. Screening only rejects: every accepted step still has
+a certified defect bound within its budget, so a screened chart can take a shorter
+step than the complete residual would have allowed, never a longer one.
+
+On a cold D187 fit the complete residual was built for 1,258 trials of the first
+grid, costing 507 thread-seconds (0.40 s each), while a certificate takes under
+1 ms.
+
 Only admitted integer charts retain cloned source rows and stored Taylor inputs
 for this fallback; their estimated storage is charged before conversion. Clones
 of the chart share one lazy owner. Its lifetime ends with the trial chart; saved

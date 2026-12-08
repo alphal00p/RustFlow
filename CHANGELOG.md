@@ -3,6 +3,17 @@
 ## Unreleased
 
 ### Changed
+- Ordinary Taylor charts screen uncertified trial steps instead of building the complete adaptive residual for them.
+  When the chart's recurrence certificate cannot certify a trial disk and its width guard neither rejects nor accepts
+  the trial, a trial that can still be halved is rejected as an accuracy failure; the halved step is checked against
+  the same certificate. Each chart screens at most two trials, after which (and on its last trial step, for unbudgeted
+  queries and for Padé candidates) the complete residual is built exactly as before.
+  - Screening only rejects. Every accepted step still carries a certified whole-segment defect bound within its
+    budget, and the endpoint, conditioning and state checks are unchanged, so a screened chart can only take a
+    shorter step than before. Step sequences, and therefore values in their last digits, can differ.
+  - On the first grid of a cold D187 fit, the complete residual was built for 1,258 trials and cost 507
+    thread-seconds (0.40 s each), while the certificates themselves took under 1 ms per chart. D186 built it 703
+    times for 246 thread-seconds.
 - Taylor transport proposes each identity-coordinate chart's first step from the chart's own tail
   (`StepSizeStrategy::Predicted`, now the default in the library and the `rustflow` CLI). Over 99% of the rejected
   trials of the halving default failed the Taylor-tail predicate, which the chart's last six retained coefficients
