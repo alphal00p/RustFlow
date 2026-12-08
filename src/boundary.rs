@@ -58,6 +58,35 @@ pub trait BoundaryProvider: Send + Sync {
         self.constants_with_deformation(family, basis, shifted, epsilon, p, solutions)
     }
 
+    /// The Frobenius order this provider needs to plan its boundary data,
+    /// if it can plan from a truncated basis; see
+    /// [`Self::constants_with_planning_prefix`].
+    #[doc(hidden)]
+    fn planning_order(&self) -> Option<usize> {
+        None
+    }
+
+    /// As [`Self::constants_with_refinement`], with `solutions` holding only
+    /// the first [`Self::planning_order`] orders of the basis at its full
+    /// precision, and `refine` building the complete basis. On success
+    /// `solutions` is complete, and the constants are those
+    /// [`Self::constants_with_refinement`] returns for the complete basis.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn constants_with_planning_prefix(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
+    ) -> Result<Vec<C>> {
+        *solutions = refine(solutions.precision)?;
+        self.constants_with_refinement(family, basis, shifted, epsilon, p, solutions, refine)
+    }
+
     fn constants(
         &self,
         family: &IntegralFamily,
@@ -434,6 +463,75 @@ impl FrobeniusBasis {
         max_half_order: usize,
         check_digits: u32,
     ) -> Result<Vec<Vec<Option<usize>>>> {
+        self.plan_region_orders(powers, max_half_order, check_digits)
+            .map(|plan| plan.orders)
+    }
+
+    /// [`Self::region_orders_at_digits`] of the complete basis, planned from
+    /// this basis holding only its lowest orders with the same values, or
+    /// `None` if more orders could change the plan.
+    ///
+    /// The plan adds candidate coefficients to an independent set in
+    /// (cost, component, exponent) order until every constant is fixed. Its
+    /// orders are those of the complete basis when every processed candidate
+    /// was complete in the prefix and every candidate only higher orders
+    /// generate costs more than the last processed one: the complete basis
+    /// then processes the same candidates with the same rows first. A
+    /// candidate's cost never decreases with its order, so the first order
+    /// beyond each column's prefix bounds it. A class unrelated to every
+    /// region of a component costs nothing at any order there and is not
+    /// bounded, unless it is unrelated to every region of every component:
+    /// its constants are then fixed to zero before any candidate, and a
+    /// candidate row of that class has no other column.
+    pub(crate) fn prefix_region_orders_at_digits(
+        &self,
+        powers: &[Vec<Atom>],
+        max_half_order: usize,
+        check_digits: u32,
+    ) -> Result<Option<Vec<Vec<Option<usize>>>>> {
+        let plan = match self.plan_region_orders(powers, max_half_order, check_digits) {
+            Ok(plan) => plan,
+            Err(Error::IncompleteReduction(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if plan.incomplete {
+            return Ok(None);
+        }
+        let mut half_offsets = ExponentOffsets::<2>::default();
+        for column in &self.columns {
+            if !powers
+                .iter()
+                .flatten()
+                .any(|power| half_offsets.signed(power, &column.exponent).is_some())
+            {
+                continue;
+            }
+            let missing = i64::try_from(column.coefficients.len())
+                .map_err(|_| Error::InvalidInput("Frobenius prefix length".into()))?;
+            for regions in powers {
+                let mut cost = None;
+                for power in regions {
+                    if let Some(offset) = half_offsets.signed(&column.exponent, power) {
+                        let offset = offset.saturating_add(missing.saturating_mul(2));
+                        if offset >= 0 {
+                            cost = Some(cost.unwrap_or(0).max(offset));
+                        }
+                    }
+                }
+                if cost.unwrap_or(0) <= plan.last_cost {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(plan.orders))
+    }
+
+    fn plan_region_orders(
+        &self,
+        powers: &[Vec<Atom>],
+        max_half_order: usize,
+        check_digits: u32,
+    ) -> Result<RegionOrderPlan> {
         use std::collections::BTreeMap;
         let p = self.precision;
         let n = self.columns.len();
@@ -497,10 +595,19 @@ impl FrobeniusBasis {
             })
             .collect::<Vec<_>>();
         candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-        for (_, i, exponent, required) in candidates {
+        // The cost of the last processed candidate, and whether any
+        // processed candidate lacked a coefficient of some column.
+        let mut last_cost = -1;
+        let mut incomplete = false;
+        for (cost, i, exponent, required) in candidates {
             if independent.rows.len() == n {
-                return Ok(orders);
+                return Ok(RegionOrderPlan {
+                    orders,
+                    last_cost,
+                    incomplete,
+                });
             }
+            last_cost = cost as i64;
             let mut rows = vec![vec![zero.clone(); n]];
             let mut complete = true;
             for (j, column) in self.columns.iter().enumerate() {
@@ -519,6 +626,7 @@ impl FrobeniusBasis {
                 }
             }
             if !complete {
+                incomplete = true;
                 continue;
             }
             let mut useful = false;
@@ -534,7 +642,11 @@ impl FrobeniusBasis {
             }
         }
         if independent.rows.len() == n {
-            Ok(orders)
+            Ok(RegionOrderPlan {
+                orders,
+                last_cost,
+                incomplete,
+            })
         } else {
             Err(Error::IncompleteReduction(format!(
                 "boundary coefficients through half-order {max_half_order} fix {} of {n} constants; increase the Frobenius order or boundary limit",
@@ -542,6 +654,15 @@ impl FrobeniusBasis {
             )))
         }
     }
+}
+
+/// Region orders and what the planning read of the basis.
+struct RegionOrderPlan {
+    orders: Vec<Vec<Option<usize>>>,
+    /// The cost of the last processed candidate, -1 if none was processed.
+    last_cost: i64,
+    /// Whether a processed candidate lacked a coefficient of some column.
+    incomplete: bool,
 }
 
 /// Region and Frobenius columns often share exponents across components and log rows.
@@ -703,6 +824,89 @@ mod planning_tests {
             .unwrap();
         assert!(p.close(&values[0], &p.i(2), 40));
         assert!(p.close(&values[1], &p.i(3), 40));
+    }
+
+    /// The basis truncated after its first `length` orders.
+    fn prefix(basis: &FrobeniusBasis, length: usize) -> FrobeniusBasis {
+        FrobeniusBasis {
+            columns: basis
+                .columns
+                .iter()
+                .map(|column| FrobeniusColumn {
+                    exponent: column.exponent.clone(),
+                    coefficients: column.coefficients[..length].to_vec(),
+                })
+                .collect(),
+            precision: basis.precision,
+        }
+    }
+
+    /// Every prefix certifies the complete basis' orders or defers to it,
+    /// and the prefixes from `certified` on certify them.
+    fn check_prefixes(basis: &FrobeniusBasis, powers: &[Vec<Atom>], certified: Option<usize>) {
+        let complete = basis.region_orders(powers, 0).unwrap();
+        let length = basis.columns[0].coefficients.len();
+        for l in 1..=length {
+            let planned = prefix(basis, l)
+                .prefix_region_orders_at_digits(powers, 0, basis.precision.bits / 5)
+                .unwrap();
+            if let Some(orders) = &planned {
+                assert_eq!(orders, &complete, "prefix of {l} orders");
+            }
+            assert_eq!(
+                planned.is_some(),
+                certified.is_some_and(|c| l >= c),
+                "prefix of {l} orders"
+            );
+        }
+    }
+
+    #[test]
+    fn planning_prefixes_certify_the_complete_basis_plan_or_defer() {
+        let p = Precision::decimal(60).unwrap();
+        let column = |exponent: Atom, entries: &[(usize, usize, i64)], n: usize| {
+            let mut coefficients = vec![vec![vec![p.zero(); n]]; 13];
+            for &(k, i, value) in entries {
+                coefficients[k][0][i] = p.i(value);
+            }
+            FrobeniusColumn {
+                exponent,
+                coefficients,
+            }
+        };
+        let basis = |columns| FrobeniusBasis {
+            columns,
+            precision: p,
+        };
+        // Both constants are fixed at order zero, and a higher order of
+        // either column costs more than any processed candidate.
+        let fixed = basis(vec![
+            column(Atom::new(), &[(0, 0, 1), (12, 1, 1)], 2),
+            column(Atom::new(), &[(0, 1, 1)], 2),
+        ]);
+        check_prefixes(&fixed, &vec![vec![Atom::new()]; 2], Some(1));
+        // The only candidate is the coefficient of x^3: shorter prefixes
+        // cannot fix the constant, and longer ones certify the plan.
+        let late = basis(vec![column(Atom::new(), &[(3, 0, 1), (7, 0, 2)], 1)]);
+        check_prefixes(&late, &[vec![Atom::num(3)]], Some(4));
+        // A class absent from every region has a zero constant: its higher
+        // orders cannot change the plan.
+        let absent = basis(vec![
+            column(Atom::new(), &[(0, 0, 1), (5, 1, 1)], 2),
+            column(parse!("prefix_y"), &[(0, 1, 1), (9, 0, 1)], 2),
+        ]);
+        check_prefixes(&absent, &[vec![Atom::new()], vec![Atom::new()]], Some(1));
+        // A class with regions in one component but none in the other costs
+        // nothing there at any order, so no prefix can certify the plan.
+        let unrelated = basis(vec![
+            column(Atom::new(), &[(0, 0, 1), (2, 1, 1)], 2),
+            column(parse!("prefix_z"), &[(0, 1, 1), (4, 0, 3)], 2),
+        ]);
+        check_prefixes(
+            &unrelated,
+            &[vec![Atom::new()], vec![parse!("prefix_z")]],
+            None,
+        );
     }
 
     #[test]

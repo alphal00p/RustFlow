@@ -444,8 +444,18 @@ impl PreparedFlow {
         } else {
             (p, &parameters)
         };
-        let mut infinity =
-            preparation.evaluate(pi, infinity_parameters, options.series_order, context)?;
+        // A provider that plans its boundary from the lowest orders first
+        // gets only those; it builds the complete basis once, after any
+        // recursive boundary values it collects without one.
+        let planning = boundary
+            .planning_order()
+            .filter(|&order| order < options.series_order);
+        let mut infinity = preparation.evaluate(
+            pi,
+            infinity_parameters,
+            planning.unwrap_or(options.series_order),
+            context,
+        )?;
         let unmatched = self.lift_exponents(&mut infinity, allow_unmatched)?;
         ensure_generic_indicial(&infinity, infinity_parameters)?;
         stage("generating and matching native asymptotic boundary regions")?;
@@ -464,24 +474,38 @@ impl PreparedFlow {
                 ensure_generic_indicial(&refined, &parameters)?;
                 Ok(refined)
             };
-        let constants = boundary.constants_with_refinement(
-            &self.family,
-            &self.reduced.basis,
-            &self.deformation_mask,
-            eps,
-            p,
-            &mut infinity,
-            &|precision| {
-                // A region boundary releases the basis while its recursive
-                // children run and rebuilds it at the same precision.
-                stage(if precision.bits == pi.bits {
-                    "rebuilding the infinity boundary basis after the recursive boundary values"
-                } else {
-                    "regenerating the infinity boundary basis at higher precision"
-                })?;
-                regenerate(precision, options.series_order)
-            },
-        )?;
+        let complete = |precision: Precision| {
+            // A planning prefix is completed at the same precision, after
+            // any recursive boundary values; a precision-limited match
+            // regenerates the basis at a higher one.
+            stage(if precision.bits == pi.bits {
+                "completing the infinity boundary basis after the boundary plan"
+            } else {
+                "regenerating the infinity boundary basis at higher precision"
+            })?;
+            regenerate(precision, options.series_order)
+        };
+        let constants = if planning.is_some() {
+            boundary.constants_with_planning_prefix(
+                &self.family,
+                &self.reduced.basis,
+                &self.deformation_mask,
+                eps,
+                p,
+                &mut infinity,
+                &complete,
+            )?
+        } else {
+            boundary.constants_with_refinement(
+                &self.family,
+                &self.reduced.basis,
+                &self.deformation_mask,
+                eps,
+                p,
+                &mut infinity,
+                &complete,
+            )?
+        };
         check_unmatched_infinity_constants(&infinity, &constants, &unmatched)?;
         // The compiled transport system is built only after the boundary
         // constants: it is not needed by the recursive children, and a worker

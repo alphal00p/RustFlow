@@ -3,6 +3,17 @@
 ## Unreleased
 
 ### Changed
+- A recursive region boundary builds the infinity Frobenius basis at the full series order once instead of twice.
+  The boundary plan is now made from an order-8 prefix of the basis, the full basis is built after the recursive
+  children have run, and the constants are matched against it. Previously the full basis was built to plan the
+  regions, released while the children ran, and rebuilt for matching.
+  - A prefix plan is used only when it provably equals the complete basis's plan: every candidate the complete
+    planner processes must be decided within the prefix, and every column the prefix cannot see must cost more than
+    the last processed candidate. Any other boundary, and every non-recursive one, builds the full basis first as
+    before. The full basis's plan is checked against the prefix plan before matching and re-collects on a mismatch.
+  - Region orders, constants and values are bit-identical to planning from the full basis (tested on a three-mass
+    sunset with prefixes of orders 0, 1, 2 and 8). On the instrumented D186/D187 fits, 91-92% of boundary plans
+    were decided by an order-8 prefix.
 - Ordinary Taylor charts screen uncertified trial steps instead of building the complete adaptive residual for them.
   When the chart's recurrence certificate cannot certify a trial disk and its width guard neither rejects nor accepts
   the trial, a trial that can still be halved is rejected as an accuracy failure; the halved step is checked against
@@ -108,6 +119,7 @@
   numerical working sets that its recursive children never read; a worker now holds them only for the active flow.
   - A region boundary releases the infinity Frobenius basis while its recursive children run and rebuilds it,
     deterministically at the same precision and order, before matching. Region orders are planned before the release.
+    (Superseded above: the plan now comes from an order-8 prefix and the full basis is built once.)
     Constants, rebuilt bases and values are bit-identical to matching against a resident basis (tested).
   - The compiled auxiliary-mass transport system is built after the boundary constants instead of before them.
   - Freed allocator arenas are returned to the operating system between fit grids, while every sample worker is idle

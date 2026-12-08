@@ -47,6 +47,8 @@ pub struct RecursiveBoundary<'a> {
     vacuum_ft: Arc<crate::ft::FtEvaluator<'a>>,
     /// This coordinate's index among a fit grid's concurrent coordinates.
     coordinate: Option<(usize, usize)>,
+    /// The Frobenius order boundary plans start from, if not the full one.
+    planning_order: Option<usize>,
 }
 impl<'a> RecursiveBoundary<'a> {
     pub fn new(
@@ -65,6 +67,7 @@ impl<'a> RecursiveBoundary<'a> {
             terminal: None,
             vacuum_ft: Arc::new(crate::ft::FtEvaluator::new(backend, context)),
             coordinate: None,
+            planning_order: Some(PLANNING_ORDER),
         }
     }
     pub fn with_terminal(mut self, terminal: &'a dyn TerminalProvider) -> Self {
@@ -117,7 +120,16 @@ impl<'a> RecursiveBoundary<'a> {
             ancestry: self.ancestry.clone(),
             terminal: self.terminal,
             vacuum_ft: self.vacuum_ft.clone(),
+            planning_order: self.planning_order,
         }
+    }
+
+    /// Plan boundaries from the first `order` Frobenius orders, or from the
+    /// full basis.
+    #[cfg(test)]
+    fn with_planning_order(mut self, order: Option<usize>) -> Self {
+        self.planning_order = order;
+        self
     }
 
     fn numerical_options(&self, p: Precision) -> FlowOptions {
@@ -137,6 +149,7 @@ impl<'a> RecursiveBoundary<'a> {
             terminal: self.terminal,
             vacuum_ft: self.vacuum_ft.clone(),
             coordinate: self.coordinate,
+            planning_order: self.planning_order,
         }
     }
     pub fn evaluate(
@@ -545,10 +558,12 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         p: Precision,
         solutions: &FrobeniusBasis,
     ) -> Result<Vec<ComplexFloat>> {
-        let pending = match self.plan_boundary(family, basis, shifted, epsilon, p, solutions)? {
-            BoundaryPlan::Leading(constants) => return Ok(constants),
-            BoundaryPlan::Regions(pending) => pending,
-        };
+        let pending =
+            match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, false)? {
+                BoundaryPlan::Leading(constants) => return Ok(constants),
+                BoundaryPlan::Regions(pending) => pending,
+                BoundaryPlan::Truncated => return Err(complete_plan_truncated()),
+            };
         let check_digits = pending.check_digits;
         let data = self.collect_regions(pending, epsilon, p)?;
         match_region_constants(solutions, &data, check_digits, None).map(|(constants, _)| constants)
@@ -564,10 +579,12 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         solutions: &mut FrobeniusBasis,
         refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
     ) -> Result<Vec<ComplexFloat>> {
-        let pending = match self.plan_boundary(family, basis, shifted, epsilon, p, solutions)? {
-            BoundaryPlan::Leading(constants) => return Ok(constants),
-            BoundaryPlan::Regions(pending) => pending,
-        };
+        let pending =
+            match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, false)? {
+                BoundaryPlan::Leading(constants) => return Ok(constants),
+                BoundaryPlan::Regions(pending) => pending,
+                BoundaryPlan::Truncated => return Err(complete_plan_truncated()),
+            };
         let check_digits = pending.check_digits;
         let data = if pending.requests.is_empty() {
             self.collect_regions(pending, epsilon, p)?
@@ -593,11 +610,99 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         }
         Ok(constants)
     }
+
+    fn planning_order(&self) -> Option<usize> {
+        self.planning_order
+    }
+
+    fn constants_with_planning_prefix(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
+    ) -> Result<Vec<ComplexFloat>> {
+        // Only a boundary with recursive values releases the basis while
+        // they are collected. Every other boundary, and a plan the prefix
+        // cannot certify, uses the complete basis as before.
+        let pending =
+            match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, true)? {
+                BoundaryPlan::Regions(pending) if !pending.requests.is_empty() => pending,
+                plan => {
+                    #[cfg(test)]
+                    planning_tests::record(if matches!(plan, BoundaryPlan::Truncated) {
+                        1
+                    } else {
+                        2
+                    });
+                    #[cfg(not(test))]
+                    let _ = plan;
+                    *solutions = refine(solutions.precision)?;
+                    return self.constants_with_refinement(
+                        family, basis, shifted, epsilon, p, solutions, refine,
+                    );
+                }
+            };
+        let check_digits = pending.check_digits;
+        let precision = solutions.precision;
+        *solutions = FrobeniusBasis {
+            columns: Vec::new(),
+            precision,
+        };
+        let planned = (pending.powers.clone(), pending.orders.clone());
+        let mut data = self.collect_regions(pending, epsilon, p)?;
+        // The children ran without any basis; build the complete one once.
+        *solutions = refine(precision)?;
+        // The plan depends on the basis only through these orders, which
+        // the prefix certified for a basis with the same lowest orders.
+        // Should the complete basis plan others, plan and collect again:
+        // the values already collected are memoized.
+        let (powers, orders) = planned;
+        #[cfg(test)]
+        planning_tests::record(0);
+        if solutions.region_orders_at_digits(&powers, MAX_REGION_HALF_ORDER, check_digits)?
+            != orders
+        {
+            #[cfg(test)]
+            planning_tests::record(3);
+            data = match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, false)? {
+                BoundaryPlan::Leading(constants) => return Ok(constants),
+                BoundaryPlan::Regions(pending) => self.collect_regions(pending, epsilon, p)?,
+                BoundaryPlan::Truncated => return Err(complete_plan_truncated()),
+            };
+        }
+        let (constants, refined) =
+            match_region_constants(solutions, &data, check_digits, Some(refine))?;
+        if let Some(refined) = refined {
+            *solutions = refined;
+        }
+        Ok(constants)
+    }
 }
+
+fn complete_plan_truncated() -> Error {
+    Error::Numerical("a complete Frobenius basis planned as a truncated prefix".into())
+}
+
+/// The Frobenius order a recursive boundary plans from. Region planning
+/// usually reads only the basis' lowest few orders, and a recursive boundary
+/// releases its basis while the children run, so the full-order basis is
+/// built once, after they have finished. A plan the prefix cannot certify
+/// uses the complete basis.
+const PLANNING_ORDER: usize = 8;
+
+/// The highest half-order of a region series a boundary plan may request.
+const MAX_REGION_HALF_ORDER: usize = 32;
 
 /// Region data still to be collected from recursive boundary values.
 struct PendingRegions {
     check_digits: u32,
+    /// Region powers and the region orders they need, as planned.
+    powers: Vec<Vec<Atom>>,
+    orders: Vec<Vec<Option<usize>>>,
     parameters: ahash::HashMap<Atom, ComplexFloat>,
     data: Vec<Vec<RegionBoundary>>,
     pending: Vec<(usize, usize, ComplexFloat, Arc<region_cache::RegionTerms>)>,
@@ -607,11 +712,15 @@ struct PendingRegions {
 enum BoundaryPlan {
     Leading(Vec<ComplexFloat>),
     Regions(PendingRegions),
+    /// A planning prefix cannot fix the plan of the complete basis.
+    Truncated,
 }
 
 impl RecursiveBoundary<'_> {
     /// Plan the region coefficients the basis needs. Only this step and the
-    /// final match read the Frobenius basis.
+    /// final match read the Frobenius basis. With `prefix`, `solutions`
+    /// holds only the basis' lowest orders, and the plan is
+    /// [`BoundaryPlan::Truncated`] unless it is that of the complete basis.
     #[allow(clippy::too_many_arguments)]
     fn plan_boundary(
         &self,
@@ -621,6 +730,7 @@ impl RecursiveBoundary<'_> {
         epsilon: &Rational,
         p: Precision,
         solutions: &FrobeniusBasis,
+        prefix: bool,
     ) -> Result<BoundaryPlan> {
         crate::boundary::validate_deformation_mask(family, shifted)?;
         let check_digits = boundary_constraint_digits(self.options, p)?;
@@ -649,7 +759,18 @@ impl RecursiveBoundary<'_> {
             .iter()
             .map(|powers| powers.powers.clone())
             .collect::<Vec<_>>();
-        let orders = solutions.region_orders_at_digits(&powers, 32, check_digits)?;
+        let orders = if prefix {
+            match solutions.prefix_region_orders_at_digits(
+                &powers,
+                MAX_REGION_HALF_ORDER,
+                check_digits,
+            )? {
+                Some(orders) => orders,
+                None => return Ok(BoundaryPlan::Truncated),
+            }
+        } else {
+            solutions.region_orders_at_digits(&powers, MAX_REGION_HALF_ORDER, check_digits)?
+        };
         self.context.emit(Progress::BoundaryPlan {
             basis_size: basis.len(),
             region_series: orders
@@ -726,6 +847,8 @@ impl RecursiveBoundary<'_> {
         }
         Ok(BoundaryPlan::Regions(PendingRegions {
             check_digits,
+            powers,
+            orders,
             parameters,
             data,
             pending,
@@ -1279,5 +1402,83 @@ mod arithmetic_guard_tests {
                 assert_eq!(grandchild.arithmetic_guard_digits, arithmetic);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod planning_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Boundaries planned from a prefix, planned again from the complete
+        /// basis because the prefix could not certify the plan or it needs
+        /// no recursive values, and re-collected because the complete basis
+        /// planned other orders.
+        static OUTCOMES: [Cell<usize>; 4] = const { [const { Cell::new(0) }; 4] };
+    }
+
+    pub(super) fn record(outcome: usize) {
+        OUTCOMES.with(|outcomes| outcomes[outcome].set(outcomes[outcome].get() + 1));
+    }
+
+    fn take() -> [usize; 4] {
+        OUTCOMES.with(|outcomes| outcomes.each_ref().map(|outcome| outcome.replace(0)))
+    }
+
+    #[cfg(feature = "automatic")]
+    #[test]
+    fn planning_prefixes_build_the_full_basis_once_with_identical_values() -> Result<()> {
+        let family = IntegralFamily {
+            name: "planning_prefix_sunset".into(),
+            loops: vec!["k".into(), "l".into()],
+            external: vec![],
+            external_gram: vec![],
+            propagators: vec![
+                Propagator::quadratic(&[1, 0], &[], Atom::num(3), &[])?,
+                Propagator::quadratic(&[0, 1], &[], Atom::num(2), &[])?,
+                Propagator::quadratic(&[1, 1], &[], Atom::one(), &[])?,
+            ],
+            physical_propagators: 3,
+            epsilon: symbol!("planning_prefix_sunset::eps"),
+            dimension: 4,
+        };
+        let targets = [Integral(vec![1, 1, 1]), Integral(vec![2, 1, 1])];
+        let options = FlowOptions {
+            sampled_reduction: true,
+            ..Default::default()
+        };
+        let backend = RustRedBackend::default();
+        let context = RunContext::default();
+        let p = Precision::decimal(60)?;
+        let epsilon = Rational::from((1, 100));
+        let evaluate = |order: Option<usize>| {
+            take();
+            let values = RecursiveBoundary::new(&backend, &options, &context)
+                .with_planning_order(order)
+                .evaluate_many(&family, &targets, &epsilon, p);
+            (values, take())
+        };
+        let (complete, outcomes) = evaluate(None);
+        let complete = complete?;
+        assert_eq!(outcomes, [0; 4]);
+        let mut escalated = [0; 4];
+        for order in [PLANNING_ORDER, 0, 1, 2] {
+            let (values, outcomes) = evaluate(Some(order));
+            assert_eq!(values?, complete, "planning order {order}");
+            if order == PLANNING_ORDER {
+                // A recursive boundary planned from the prefix.
+                assert!(outcomes[0] > 0, "{outcomes:?}");
+            }
+            for (sum, count) in escalated.iter_mut().zip(outcomes) {
+                *sum += count;
+            }
+        }
+        // Some boundary (a leaf, or a prefix too short to certify its
+        // plan) planned again from the complete basis, and no certified
+        // prefix plan differed from the complete basis' plan.
+        assert!(escalated[1] + escalated[2] > 0, "{escalated:?}");
+        assert_eq!(escalated[3], 0, "{escalated:?}");
+        Ok(())
     }
 }
