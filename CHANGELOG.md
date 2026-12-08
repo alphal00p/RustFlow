@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Fixed
+- Modular replays of shared symbolic graphs are accepted only with a deductive proof; otherwise the replay is exact.
+  Previously a reconstruction was accepted after agreeing with two further primes at fresh points, so an entry whose
+  exact value vanishes modulo every sampled prime (for instance `p q1 q2` behind a 128-rule unit chain) came back as
+  zero.
+  - Every edge coefficient is split once into atoms: irreducible primitive factors of its numerator and denominator,
+    and the prime-power and residual parts of their integer contents. Along post-order each node's exact row is
+    bounded as `A_v R_v`, where `A_v` is a product of atoms with signed exponents (numerator atoms cancel denominator
+    atoms) and `R_v` is a row of integer polynomials with a proven degree and upward-rounded `log2` L1 norm.
+  - For a candidate `n / q` the difference to the exact row is `G / (D_t q)` with `G = q N_t - D_t n` in `Z[x]`.
+    Agreement of every entry (zeros included) at `deg G + 1` distinct regular points modulo dedicated 62-bit primes
+    whose product exceeds the height bound proves `G = 0`. The denominators of the checked entries are inverted
+    together.
+  - Bounds are computed before reconstruction. A replay whose proof would cost more than 2^22 work units (a few
+    hundredths of a second), 2^14 points per prime or 2^12 primes runs exactly, without paying for the modular passes.
+    The stage message reports the bound, the proof's primes and points, and the bounding and checking time.
+  - `Pass::new` prices its support bitsets with checked arithmetic before allocating them, and per-entry tables are
+    priced before the first point. An unaffordable replay is forward-only or declines for memory.
+
+  Measured on all 62 dumped D186/D187 graphs at eps = 1/160000, single-threaded on a heavily loaded host (load
+  400-640). Every result was identical to exact replay.
+  - Deductive bounds are loose wherever IBP sums cancel. D186 part0 (132,988 nodes) needs degree 17 and 121,972 bits
+    against at most 3,592 bits in its entries: 1,968 primes and 400 s, against 58.8 s exact. D187 `8c07322c6b16`
+    (7,040 nodes) needs degree 393 (actual 6) and 14,182 bits: 60 s, against 54 s exact. No measured proof was
+    cheaper than the exact replay it replaced. The cheapest losses were 0.56 s against 0.37 s; the worst small one
+    (94 primes) took 3.5 s against 0.37 s.
+  - With the final budget, D186 proves 10 graphs, replays 15 exactly after bounding and 7 below the modular size;
+    D187 proves 3, 19 and 8. Proofs take 1.3 s and 0.8 s per coordinate (at most 0.23 s each). Bounding the declined
+    graphs costs 6.5 s and 5.7 s per coordinate.
+  - This gives back the modular replay speedup of the previous release: replay per coordinate is now about the exact
+    replay time. In this survey that was 132 s for D186 and 147 s for D187 (all exact), against 14-16 s and 9 s
+    before. The modular passes themselves were unchanged (D186 part0 in 6.6-9.6 s).
+
 ### Changed
 - Sample workers that have finished their own coordinate evaluate the remaining sibling boundary families of
   coordinates still running in the same fit grid, and otherwise the native leaf work those coordinates offer. Near the

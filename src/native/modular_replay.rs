@@ -17,12 +17,16 @@
 //!   from all points of every prime used;
 //! * coefficient lifts stop only once they reproduce the image of one more
 //!   independent prime;
-//! * the lifted rows must then reproduce, entry for entry including every
-//!   zero, the graph's values at fresh points modulo independent
-//!   verification primes never used for reconstruction.
+//! * the lifted rows are accepted only with a deductive proof
+//!   ([`proof`]): proven degree and height bounds of every exact row, from
+//!   the graph's own coefficients, fix how many points and primes force the
+//!   difference to vanish identically, and every entry, zeros included,
+//!   must reproduce the graph's values at that many fresh points modulo
+//!   enough independent primes.
 //!
 //! Any failure (an unlucky prime or point budget, a degree disagreement, a
-//! failed lift or verification) declines, and the caller replays exactly.
+//! failed lift, a proof beyond its budget or a disagreement) declines, and
+//! the caller replays exactly.
 use super::Result;
 use std::sync::OnceLock;
 use symbolica::domains::finite_field::{
@@ -43,22 +47,18 @@ pub(super) const MAX_POINTS: usize = 1024;
 const CHECK_POINTS: usize = 2;
 /// Reconstruction primes tried before declining (unlucky ones included).
 const MAX_PRIMES: usize = 320;
-/// Independent verification primes and the number of points per prime.
-const VERIFICATION_PRIMES: usize = 2;
 /// Bytes of point values kept for the first prime's reconstruction.
 const MAX_VALUE_BYTES: usize = 384 << 20;
+/// Bytes of leaf-support bitsets the backward pass may be priced with.
+const MAX_SUPPORT_BYTES: usize = 256 << 20;
 
-/// Reconstruction and verification primes: disjoint deterministic sets of
-/// 62-bit primes, so word arithmetic never overflows.
-fn primes(verification: bool) -> &'static [u64] {
+pub(super) mod proof;
+
+/// Reconstruction primes: a deterministic set of 62-bit primes, so word
+/// arithmetic never overflows. Proof primes ([`proof`]) lie above them.
+fn primes() -> &'static [u64] {
     static RECONSTRUCTION: OnceLock<Vec<u64>> = OnceLock::new();
-    static VERIFICATION: OnceLock<Vec<u64>> = OnceLock::new();
-    let (cell, start, count) = if verification {
-        (&VERIFICATION, (1u64 << 62) + (1u64 << 61), 16)
-    } else {
-        (&RECONSTRUCTION, 1u64 << 62, MAX_PRIMES)
-    };
-    cell.get_or_init(|| PrimeIteratorU64::new(start).take(count).collect())
+    RECONSTRUCTION.get_or_init(|| PrimeIteratorU64::new(1u64 << 62).take(MAX_PRIMES).collect())
 }
 
 /// `numerator / denominator` with dense integer coefficients, lowest degree
@@ -138,6 +138,8 @@ pub(super) enum Decline {
     Degrees,
     Memory,
     Verification,
+    /// The proven bounds need more points, primes or work than allowed.
+    Proof,
 }
 
 /// Counters for progress reports.
@@ -153,6 +155,8 @@ pub(super) struct Telemetry {
     pub(super) evaluation: f64,
     pub(super) interpolation: f64,
     pub(super) lifting: f64,
+    /// The acceptance proof's bounds and work.
+    pub(super) proof: proof::ProofTelemetry,
 }
 
 /// Coefficient images modulo one prime, flattened.
@@ -458,6 +462,13 @@ struct Pass {
     uses: Vec<u32>,
 }
 
+/// Bytes of one leaf-support bitset per node, `None` on overflow.
+fn support_bytes(nodes: usize, leaves: usize) -> Option<usize> {
+    nodes
+        .checked_mul(leaves.div_ceil(64).max(1))?
+        .checked_mul(std::mem::size_of::<u64>())
+}
+
 impl Pass {
     fn new(program: &Program, check: &dyn Fn() -> Result<()>) -> Result<Self> {
         let nodes = program.leaf.len();
@@ -470,8 +481,16 @@ impl Pass {
         for &root in &program.roots {
             uses[root as usize] += 1;
         }
-        // Backward work: the leaf support of every edge's child.
+        // Backward work: the leaf support of every edge's child. Pricing it
+        // needs one bitset per node; beyond the budget, propagate forward,
+        // whose working set is one weight per node.
         let words = program.leaves.div_ceil(64).max(1);
+        if support_bytes(nodes, program.leaves).is_none_or(|b| b > MAX_SUPPORT_BYTES) {
+            return Ok(Self {
+                forward: true,
+                uses,
+            });
+        }
         let mut support = vec![0u64; nodes * words];
         let mut backward = 0usize;
         for node in 0..nodes {
@@ -538,6 +557,18 @@ fn point(field: &Zp64, salt: u64, index: u64) -> E {
     field.to_element(raw % field.get_prime())
 }
 
+/// Bytes of `points` entry values of every `(root, leaf)` pair, `None` on
+/// overflow.
+fn value_bytes(program: &Program, points: usize) -> Option<usize> {
+    program
+        .roots
+        .len()
+        .checked_mul(program.leaves)?
+        .max(1)
+        .checked_mul(points)?
+        .checked_mul(std::mem::size_of::<E>())
+}
+
 /// Regular points and the entry values there, accumulated over passes.
 struct Samples {
     xs: Vec<E>,
@@ -570,9 +601,8 @@ impl Samples {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<std::result::Result<(), Decline>> {
         let field = &images.field;
-        let entries = program.roots.len() * program.leaves;
         while self.xs.len() < count {
-            if (self.xs.len() + LANES) * entries.max(1) * 8 > MAX_VALUE_BYTES {
+            if value_bytes(program, self.xs.len() + LANES).is_none_or(|b| b > MAX_VALUE_BYTES) {
                 return Ok(Err(Decline::Memory));
             }
             // A singular lane is skipped; give up if most points are singular.
@@ -952,7 +982,7 @@ pub(super) fn reconstruct(
 ) -> Result<std::result::Result<Rows, Decline>> {
     let pass = Pass::new(program, check)?;
     telemetry.forward |= pass.forward;
-    let mut primes = primes(false).iter().copied();
+    let mut primes = primes().iter().copied();
     let (first, images) = match first_prime(program, &pass, telemetry, &mut primes, check)? {
         Ok(found) => found,
         Err(decline) => return Ok(Err(decline)),
@@ -1118,87 +1148,29 @@ pub(super) fn reconstruct(
     Ok(Ok(out))
 }
 
-/// Check every entry of `rows`, zeros included, against the graph at fresh
-/// points modulo independent verification primes.
-pub(super) fn verify(
-    program: &Program,
-    rows: &Rows,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<bool> {
-    let pass = Pass::new(program, check)?;
-    let mut verified = 0;
-    for &prime in primes(true) {
-        if verified == VERIFICATION_PRIMES {
-            break;
-        }
-        let Some(images) = program.images(prime) else {
-            continue;
-        };
-        let field = &images.field;
-        let mut functions = Vec::new();
-        let mut usable = true;
-        for row in rows {
-            for (_, f) in row {
-                let image = |c: &[Rational]| -> Option<Vec<E>> {
-                    c.iter().map(|c| rational_image(field, c)).collect()
-                };
-                match (image(&f.numerator), image(&f.denominator)) {
-                    (Some(n), Some(d)) => functions.push((n, d)),
-                    _ => usable = false,
-                }
-            }
-        }
-        if !usable {
-            continue;
-        }
-        let mut xs = [field.zero(); LANES];
-        for (lane, x) in xs.iter_mut().enumerate() {
-            *x = point(field, !prime, lane as u64);
-        }
-        let (matrix, regular) = program.evaluate(&images, &xs, &pass, check)?;
-        let mut lanes = 0;
-        for lane in 0..LANES {
-            if !regular[lane] {
-                continue;
-            }
-            let mut expected = vec![field.zero(); matrix.len()];
-            let mut k = 0;
-            for (r, row) in rows.iter().enumerate() {
-                for (leaf, _) in row {
-                    let (n, d) = &functions[k];
-                    k += 1;
-                    let den = evaluate_poly(field, d, xs[lane]);
-                    if field.is_zero(&den) {
-                        return Ok(false);
-                    }
-                    expected[r * program.leaves + *leaf as usize] =
-                        field.mul(evaluate_poly(field, n, xs[lane]), field.inv(&den));
-                }
-            }
-            if matrix.iter().zip(&expected).any(|(v, e)| v[lane] != *e) {
-                return Ok(false);
-            }
-            lanes += 1;
-        }
-        if lanes >= 2 {
-            verified += 1;
-        }
-    }
-    Ok(verified == VERIFICATION_PRIMES)
-}
-
-/// Reconstruct and verify; `Err(Decline)` asks for exact replay.
+/// Reconstruct and prove; `Err(Decline)` asks for exact replay.
 pub(super) fn replay(
     program: &Program,
     telemetry: &mut Telemetry,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<Rows, Decline>> {
+    // Per-entry tables are allocated before the first point is sampled;
+    // price them like the first points' values.
+    if value_bytes(program, INITIAL_POINTS + CHECK_POINTS).is_none_or(|b| b > MAX_VALUE_BYTES) {
+        return Ok(Err(Decline::Memory));
+    }
+    let started = std::time::Instant::now();
+    let bounds = proof::row_bounds(program, check)?;
+    telemetry.proof.bounds_seconds = started.elapsed().as_secs_f64();
+    if let Err(decline) = proof::admit(program, &bounds, &mut telemetry.proof) {
+        return Ok(Err(decline));
+    }
     let rows = match reconstruct(program, telemetry, check)? {
         Ok(rows) => rows,
         Err(decline) => return Ok(Err(decline)),
     };
-    if !verify(program, &rows, check)? {
-        return Ok(Err(Decline::Verification));
+    if let Err(decline) = proof::prove(program, &bounds, &rows, &mut telemetry.proof, check)? {
+        return Ok(Err(decline));
     }
     Ok(Ok(rows))
 }

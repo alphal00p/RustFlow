@@ -132,6 +132,14 @@ fn ok() -> Result<()> {
     Ok(())
 }
 
+fn proves(program: &Program, rows: &Rows) -> bool {
+    let mut telemetry = proof::ProofTelemetry::default();
+    let bounds = proof::row_bounds(program, &ok).unwrap();
+    proof::prove(program, &bounds, rows, &mut telemetry, &ok)
+        .unwrap()
+        .is_ok()
+}
+
 #[test]
 fn reconstructs_tricky_rational_rows_exactly() {
     // Huge coefficients above 2^128, signs, poles at small integers, high
@@ -190,7 +198,7 @@ fn reconstructs_constant_fibers() {
 }
 
 #[test]
-fn verification_rejects_corrupted_rows() {
+fn proof_rejects_corrupted_rows() {
     let case = program(
         &[
             Node::Leaf(0),
@@ -206,16 +214,16 @@ fn verification_rejects_corrupted_rows() {
     let rows = reconstruct(&case.program, &mut telemetry, &ok)
         .unwrap()
         .unwrap();
-    assert!(verify(&case.program, &rows, &ok).unwrap());
+    assert!(proves(&case.program, &rows));
     // One wrong coefficient.
     let mut corrupted = rows.clone();
     let c = &mut corrupted[1][0].1.numerator[0];
     *c = &*c + &Rational::from((1, 1_000_003));
-    assert!(!verify(&case.program, &corrupted, &ok).unwrap());
+    assert!(!proves(&case.program, &corrupted));
     // A dropped nonzero leaf.
     let mut dropped = rows.clone();
     dropped[0].pop();
-    assert!(!verify(&case.program, &dropped, &ok).unwrap());
+    assert!(!proves(&case.program, &dropped));
     // A spurious entry on an absent leaf.
     let mut spurious = rows.clone();
     spurious[0].retain(|(l, _)| *l == 0);
@@ -228,12 +236,12 @@ fn verification_rejects_corrupted_rows() {
     ));
     let mut extra = rows;
     extra[0] = spurious[0].clone();
-    assert!(!verify(&case.program, &extra, &ok).unwrap());
+    assert!(!proves(&case.program, &extra));
 }
 
 #[test]
 fn rational_function_reconstruction_over_a_prime_field() {
-    let field = Zp64::new(primes(false)[0]);
+    let field = Zp64::new(primes()[0]);
     let e = |v: i64| (&Integer::from(v)).to_finite_field(&field);
     // (x^2 - 3) / (x - 1)^2 / (x + 2), monic denominator.
     let r = [e(-3), e(0), e(1)];
@@ -283,4 +291,114 @@ fn singular_points_are_skipped() {
     let mut telemetry = Telemetry::default();
     let rows = replay(&case.program, &mut telemetry, &ok).unwrap().unwrap();
     case.assert_rows(&rows);
+}
+
+/// A nonzero entry whose every coefficient is divisible by the first
+/// reconstruction prime and the first two former verification primes looks
+/// identically zero to all three; its proven height demands more primes.
+#[test]
+fn entries_vanishing_modulo_every_sampled_prime_are_never_dropped() {
+    let product = Integer::from(primes()[0])
+        * Integer::from(proof::proof_prime(0))
+        * Integer::from(proof::proof_prime(1));
+    let leaf = format!("{product}");
+    let mut nodes = vec![Node::Leaf(0)];
+    let first = [(0u32, 0usize)];
+    nodes.push(Node::Rule(&first));
+    let chain = (1..=128u32).map(|k| [(k, 1usize)]).collect::<Vec<_>>();
+    for edge in &chain {
+        nodes.push(Node::Rule(edge));
+    }
+    for coefficients in [vec![leaf.as_str(), "1"], vec![&format!("{product}*x"), "1"]] {
+        let case = program(&nodes, &coefficients, &[129], 1);
+        let mut telemetry = Telemetry::default();
+        match replay(&case.program, &mut telemetry, &ok).unwrap() {
+            Ok(rows) => case.assert_rows(&rows),
+            Err(decline) => assert_eq!(decline, Decline::Verification, "{telemetry:?}"),
+        }
+        // Without the proof, reconstruction alone returns the false zero.
+        let rows = reconstruct(&case.program, &mut Telemetry::default(), &ok)
+            .unwrap()
+            .unwrap();
+        assert!(rows[0].is_empty());
+        assert!(!proves(&case.program, &rows));
+        assert!(telemetry.proof.max_bits > 180.0, "{telemetry:?}");
+    }
+}
+
+/// The proven bounds dominate the exact rows' denominators and numerators.
+#[test]
+fn row_bounds_dominate_exact_rows() {
+    let coefficients = [
+        "(3^100*x^3 - 5)/(x*(x-1)*(x-2))",
+        "-(7^60*x^2 + 2^130)/((x+3)^2*(2*x-1))",
+        "(x^20 - 11^40*x + 1)/(x^7 + 13)",
+        "-x/(x-1)",
+        "1/(6*x - 6)",
+        "(x+1)^9/(x-2)^4",
+    ];
+    let case = program(
+        &[
+            Node::Leaf(0),
+            Node::Leaf(1),
+            Node::Rule(&[(0, 0), (1, 1)]),
+            Node::Rule(&[(2, 2), (1, 3), (0, 4)]),
+            Node::Rule(&[(3, 5), (2, 4), (3, 3)]),
+        ],
+        &coefficients,
+        &[2, 3, 4],
+        2,
+    );
+    let bounds = proof::row_bounds(&case.program, &ok).unwrap();
+    for (bound, row) in bounds.iter().zip(case.exact()) {
+        for entry in row.iter().filter(|q| !q.is_zero()) {
+            let n = dense(&entry.numerator, Some(0)).unwrap();
+            let d = dense(&entry.denominator, Some(0)).unwrap();
+            // deg(D_t row) = deg D_t - deg d + deg n, with d | D_t.
+            assert!(d.len() - 1 <= bound.denominator_degree);
+            assert!(
+                n.len() - 1 + bound.denominator_degree - (d.len() - 1) <= bound.numerator_degree,
+                "{bound:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn proof_bit_bounds_round_up() {
+    for n in [1i64, 2, 3, 1 << 40, (1 << 52) + 1, (1 << 62) - 1] {
+        let bound = proof::log2_up(&Integer::from(n));
+        assert!(
+            bound >= (n as f64).log2() && bound <= (n as f64).log2() + 1e-6,
+            "{n}"
+        );
+    }
+    let huge = Integer::from(3).pow(1000);
+    let bound = proof::log2_up(&huge);
+    assert!(bound >= 1000.0 * 3f64.log2() && bound < 1000.0 * 3f64.log2() + 1e-3);
+    assert_eq!(proof::log2_up(&Integer::zero()), f64::NEG_INFINITY);
+}
+
+/// Pricing the backward pass never allocates a support bitset beyond the
+/// replay budget: a huge leaf count propagates forward, and its values
+/// decline for memory before any pass.
+#[test]
+fn huge_leaf_counts_are_priced_before_allocation() {
+    assert_eq!(support_bytes(4, 64), Some(32));
+    assert_eq!(support_bytes(usize::MAX, 1 << 20), None);
+    // 7,000 nodes over 6.4 million leaves would need 5.6 GB of bitsets.
+    assert!(support_bytes(7_000, 6_400_000).unwrap() > MAX_SUPPORT_BYTES);
+    let mut case = program(
+        &[Node::Leaf(0), Node::Rule(&[(0, 0)]), Node::Rule(&[(1, 0)])],
+        &["x+1"],
+        &[2],
+        1,
+    );
+    case.program.leaves = 1 << 40;
+    let pass = Pass::new(&case.program, &ok).unwrap();
+    assert!(pass.forward);
+    let mut telemetry = Telemetry::default();
+    let outcome = replay(&case.program, &mut telemetry, &ok).unwrap();
+    assert_eq!(outcome, Err(Decline::Memory));
+    assert_eq!(value_bytes(&case.program, usize::MAX), None);
 }

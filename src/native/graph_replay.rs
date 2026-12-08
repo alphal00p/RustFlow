@@ -48,6 +48,21 @@ pub(crate) struct ReplayReport {
     pub(crate) restrictions: usize,
     pub(crate) forward: bool,
     pub(crate) seconds: [f64; 5],
+    /// The acceptance proof: proven degree and height bounds, and the
+    /// primes and points it checked.
+    pub(crate) proof: ProofSummary,
+}
+
+/// What the acceptance proof of a modular replay needed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProofSummary {
+    pub(crate) degree: usize,
+    pub(crate) bits: f64,
+    pub(crate) primes: usize,
+    pub(crate) points: usize,
+    /// Seconds spent bounding the rows, and checking them.
+    pub(crate) bounds_seconds: f64,
+    pub(crate) check_seconds: f64,
 }
 
 impl std::fmt::Display for ReplayReport {
@@ -55,7 +70,7 @@ impl std::fmt::Display for ReplayReport {
         if self.modular {
             write!(
                 f,
-                "modular: {} nodes, {} points, {} primes, degree {}, {} prunings{}; passes {:.3} s, interpolation {:.3} s, lifting {:.3} s, verification {:.3} s, conversion {:.3} s",
+                "modular: {} nodes, {} points, {} primes, degree {}, {} prunings{}; passes {:.3} s, interpolation {:.3} s, lifting {:.3} s, proof {:.3} s (bounds {:.3} s, checks {:.3} s; degree {}, {:.0} bits, {} primes, {} points), conversion {:.3} s",
                 self.retained,
                 self.points,
                 self.primes,
@@ -66,13 +81,19 @@ impl std::fmt::Display for ReplayReport {
                 self.seconds[1],
                 self.seconds[2],
                 self.seconds[3],
+                self.proof.bounds_seconds,
+                self.proof.check_seconds,
+                self.proof.degree,
+                self.proof.bits,
+                self.proof.primes,
+                self.proof.points,
                 self.seconds[4],
             )
         } else if let Some(reason) = &self.declined {
             write!(
                 f,
-                "exact: {} nodes, modular declined ({reason})",
-                self.retained
+                "exact: {} nodes, modular declined ({reason}; proof degree {}, {:.0} bits, bounds {:.3} s)",
+                self.retained, self.proof.degree, self.proof.bits, self.proof.bounds_seconds
             )
         } else {
             write!(f, "exact: {} nodes", self.retained)
@@ -379,6 +400,14 @@ fn modular_rows(
     report.max_degree = telemetry.max_degree;
     report.restrictions = telemetry.restrictions;
     report.forward = telemetry.forward;
+    report.proof = ProofSummary {
+        degree: telemetry.proof.max_degree,
+        bits: telemetry.proof.max_bits,
+        primes: telemetry.proof.primes,
+        points: telemetry.proof.points,
+        bounds_seconds: telemetry.proof.bounds_seconds,
+        check_seconds: telemetry.proof.check_seconds,
+    };
     report.seconds = [
         telemetry.evaluation,
         telemetry.interpolation,
