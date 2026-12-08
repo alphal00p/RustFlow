@@ -48,6 +48,21 @@
   recurrences on a loaded host, `ConditioningChart::new` fell from 0.135-0.147 to 0.055-0.062 of the Taylor time
   (about 2.4x faster), and trial conditioning checks from 0.25-0.29 to 0.16-0.18 (about 1.6x faster). In the D186
   fit that is about 135+202 to 71+141 thread-seconds for `new` (first/second grid, before load correction).
+- Numerical Frobenius recurrences factor and solve each order's shifted residue system without rebuilding it, with
+  bit-identical coefficients.
+  - The order-independent parts of `shift I - a0` (block-order check, negated diagonal blocks, off-block
+    predecessors) are prepared once per series. Each non-resonant order only adds its shift to the diagonal blocks and
+    factors them, as `BlockSolve::new` on the rebuilt dense matrix did. Exact recurrences use the same hook.
+  - Block solves and the polynomial-row right-hand sides keep their sums, products and quotients in reusable
+    `numeric::kernel` registers, in the same order as the allocating loops, which remain the fallback for nonfinite or
+    mixed-precision values.
+  - Unit tests compare the prepared factorizations, register solves and register right-hand sides with the dense and
+    generic ones bit for bit; cold D186/D187 fits are byte-identical to the previous commit.
+
+  Relative to the unchanged Taylor recurrences of the same cold D186/D187 fits on a loaded host, block factorizations
+  fell from 0.16-0.22 to 0.036-0.052 of the Taylor time (about 4.5x faster), block solves from 0.17-0.23 to
+  0.09-0.13 (about 1.9x) and the right-hand sides from 0.24-0.49 to 0.18-0.36 (about 1.3x). Whole Frobenius
+  evaluations fell from 0.97-1.37 to 0.62-0.93 of the Taylor time (about 1.5x faster).
 - Concurrent coordinates of a fit wait less for one another's shared symbolic reduction graph builds, and those builds
   use their helpers better. Graphs, guards and values are unchanged.
   - A recursive boundary defers a sibling request whose family another worker is building and evaluates its other

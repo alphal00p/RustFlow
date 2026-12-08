@@ -619,6 +619,27 @@ impl CoefficientDomain for ExactDomain<'_> {
         self.check_rows(&rows)?;
         Ok(inverse)
     }
+    /// The negated residue: each order clones it and adds its shift.
+    type Residue = Vec<Vec<Gaussian>>;
+    fn residue(&self, residue: &[Vec<Gaussian>], _blocks: &[Vec<usize>]) -> Self::Residue {
+        residue
+            .iter()
+            .map(|row| row.iter().map(|v| self.neg(v)).collect())
+            .collect()
+    }
+    fn shifted_solver(
+        &self,
+        residue: &Self::Residue,
+        shift: &Gaussian,
+        blocks: &[Vec<usize>],
+        context: &RunContext,
+    ) -> Result<ExactMatrix> {
+        let mut matrix = residue.clone();
+        for (i, row) in matrix.iter_mut().enumerate() {
+            row[i] = self.add(&row[i], shift);
+        }
+        self.solver(matrix, blocks, context)
+    }
     fn solve(&self, solver: &ExactMatrix, rhs: &[Gaussian]) -> Result<Vec<Gaussian>> {
         let rows = solver
             .clone()

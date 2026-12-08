@@ -614,10 +614,50 @@ impl ConstraintResiduals {
 /// Reusable block-triangular LU factorization for Frobenius recurrences.
 type BlockFactors = (Vec<usize>, Vec<Vec<ComplexFloat>>, Vec<usize>);
 
+/// Block owner of every row, as `BlockSolve` orders the blocks.
+fn block_owners(n: usize, blocks: &[Vec<usize>]) -> Vec<usize> {
+    let mut owners = vec![usize::MAX; n];
+    for (k, block) in blocks.iter().enumerate() {
+        for &i in block {
+            owners[i] = k;
+        }
+    }
+    owners
+}
+
+/// Partially pivoted LU of one diagonal block, in place.
+fn factor_block(
+    p: Precision,
+    mut lu: Vec<Vec<ComplexFloat>>,
+) -> Result<(Vec<Vec<ComplexFloat>>, Vec<usize>)> {
+    let size = lu.len();
+    let mut permutation = (0..size).collect::<Vec<_>>();
+    for k in 0..size {
+        let pivot = (k..size)
+            .max_by(|&i, &j| p.norm(&lu[i][k]).partial_cmp(&p.norm(&lu[j][k])).unwrap())
+            .unwrap();
+        if lu[pivot][k] == p.zero() {
+            return Err(Error::Numerical("singular Frobenius block".into()));
+        }
+        lu.swap(k, pivot);
+        permutation.swap(k, pivot);
+        for i in k + 1..size {
+            if lu[i][k] == p.zero() {
+                continue;
+            }
+            lu[i][k] = p.div(&lu[i][k], &lu[k][k]);
+            for j in k + 1..size {
+                lu[i][j] = p.sub(&lu[i][j], &p.mul(&lu[i][k], &lu[k][j]));
+            }
+        }
+    }
+    Ok((lu, permutation))
+}
+
 pub(crate) struct BlockSolve {
     p: Precision,
     /// Nonzero coefficients in previously solved blocks, in original column order.
-    predecessors: Vec<Vec<(usize, ComplexFloat)>>,
+    predecessors: std::sync::Arc<Vec<Vec<(usize, ComplexFloat)>>>,
     factors: Vec<BlockFactors>,
 }
 impl BlockSolve {
@@ -627,12 +667,7 @@ impl BlockSolve {
         blocks: &[Vec<usize>],
     ) -> Result<Self> {
         let n = matrix.len();
-        let mut owners = vec![usize::MAX; n];
-        for (k, block) in blocks.iter().enumerate() {
-            for &i in block {
-                owners[i] = k;
-            }
-        }
+        let owners = block_owners(n, blocks);
         let zero = p.zero();
         for (i, row) in matrix.iter().enumerate() {
             for (j, a) in row.iter().enumerate() {
@@ -643,7 +678,7 @@ impl BlockSolve {
         }
         let mut factors = Vec::new();
         for block in blocks {
-            let mut lu = block
+            let lu = block
                 .iter()
                 .map(|&i| {
                     block
@@ -652,27 +687,7 @@ impl BlockSolve {
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
-            let size = block.len();
-            let mut permutation = (0..size).collect::<Vec<_>>();
-            for k in 0..size {
-                let pivot = (k..size)
-                    .max_by(|&i, &j| p.norm(&lu[i][k]).partial_cmp(&p.norm(&lu[j][k])).unwrap())
-                    .unwrap();
-                if lu[pivot][k] == p.zero() {
-                    return Err(Error::Numerical("singular Frobenius block".into()));
-                }
-                lu.swap(k, pivot);
-                permutation.swap(k, pivot);
-                for i in k + 1..size {
-                    if lu[i][k] == p.zero() {
-                        continue;
-                    }
-                    lu[i][k] = p.div(&lu[i][k], &lu[k][k]);
-                    for j in k + 1..size {
-                        lu[i][j] = p.sub(&lu[i][j], &p.mul(&lu[i][k], &lu[k][j]));
-                    }
-                }
-            }
+            let (lu, permutation) = factor_block(p, lu)?;
             factors.push((block.clone(), lu, permutation));
         }
         // All intra-block coefficients are now held by the LU factors.
@@ -690,11 +705,18 @@ impl BlockSolve {
             .collect();
         Ok(Self {
             p,
-            predecessors,
+            predecessors: std::sync::Arc::new(predecessors),
             factors,
         })
     }
     pub(crate) fn solve(&self, rhs: &[ComplexFloat]) -> Vec<ComplexFloat> {
+        #[cfg(feature = "native")]
+        if let Some(out) = self.solve_registers(rhs) {
+            return out;
+        }
+        self.solve_allocating(rhs)
+    }
+    fn solve_allocating(&self, rhs: &[ComplexFloat]) -> Vec<ComplexFloat> {
         let p = self.p;
         let zero = p.zero();
         let mut out = vec![zero.clone(); rhs.len()];
@@ -734,10 +756,136 @@ impl BlockSolve {
         }
         out
     }
+    /// [`Self::solve_allocating`] with every sum, product and quotient in
+    /// reusable registers ([`kernel`] replicas of the same operations), so
+    /// only the returned values are allocated. `None` when a right-hand side
+    /// is not a finite value of exactly the working precision.
+    #[cfg(feature = "native")]
+    fn solve_registers(&self, rhs: &[ComplexFloat]) -> Option<Vec<ComplexFloat>> {
+        use kernel::{Kernel, Raw};
+        let p = self.p;
+        let size = self.factors.iter().map(|(block, ..)| block.len()).max()?;
+        let mut x = (0..size).map(|_| Raw::zero(p)).collect::<Vec<_>>();
+        if !rhs.iter().all(|value| x[0].load(value)) {
+            return None;
+        }
+        let mut kernel = Kernel::new(p);
+        let mut quotient = Raw::zero(p);
+        let zero = p.zero();
+        let mut out = vec![zero.clone(); rhs.len()];
+        for (block, lu, permutation) in &self.factors {
+            let x = &mut x[..block.len()];
+            // `b` in the permuted order: each entry reads only earlier blocks.
+            for (register, &r) in x.iter_mut().zip(permutation) {
+                let i = block[r];
+                register.load(&rhs[i]);
+                for (j, coefficient) in &self.predecessors[i] {
+                    if out[*j] != zero {
+                        kernel.mul_sub(register, coefficient, &out[*j]);
+                    }
+                }
+            }
+            for i in 0..x.len() {
+                let (solved, rest) = x.split_at_mut(i);
+                for (j, solved) in solved.iter().enumerate() {
+                    kernel.mul_sub(&mut rest[0], &lu[i][j], solved);
+                }
+            }
+            for i in (0..x.len()).rev() {
+                let (head, solved) = x.split_at_mut(i + 1);
+                for (offset, solved) in solved.iter().enumerate() {
+                    kernel.mul_sub(&mut head[i], &lu[i][i + 1 + offset], solved);
+                }
+                kernel.div(&mut quotient, &head[i], &lu[i][i]);
+                std::mem::swap(&mut head[i], &mut quotient);
+            }
+            for (&i, x) in block.iter().zip(x.iter()) {
+                out[i] = x.to_complex();
+            }
+        }
+        Some(out)
+    }
+}
+
+/// The parts of `BlockSolve::new(shift I - residue, blocks)` that do not
+/// depend on the shift: the triangular-order check, the negated intra-block
+/// entries and the off-block predecessors. A Frobenius recurrence factors one
+/// shifted residue per order; with these parts prepared once, each order only
+/// adds its shift to the diagonal and factors the diagonal blocks. The
+/// factorization is identical to `BlockSolve::new` on the dense matrix.
+pub(crate) struct ShiftedResidue {
+    p: Precision,
+    blocks: Vec<(Vec<usize>, Vec<Vec<ComplexFloat>>)>,
+    predecessors: std::sync::Arc<Vec<Vec<(usize, ComplexFloat)>>>,
+    invalid_order: bool,
+}
+impl ShiftedResidue {
+    pub(crate) fn new(p: Precision, residue: &[Vec<ComplexFloat>], blocks: &[Vec<usize>]) -> Self {
+        let n = residue.len();
+        let owners = block_owners(n, blocks);
+        let zero = p.zero();
+        // The dense matrix negates every entry; a diagonal entry is never an
+        // off-block one, so its shift changes neither check nor predecessor.
+        let invalid_order = residue.iter().enumerate().any(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .any(|(j, a)| owners[j] > owners[i] && p.neg(a) != zero)
+        });
+        let blocks = blocks
+            .iter()
+            .map(|block| {
+                let entries = block
+                    .iter()
+                    .map(|&i| block.iter().map(|&j| p.neg(&residue[i][j])).collect())
+                    .collect();
+                (block.clone(), entries)
+            })
+            .collect();
+        let predecessors = residue
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .filter(|(j, _)| owners[*j] < owners[i])
+                    .map(|(j, value)| (j, p.neg(value)))
+                    .filter(|(_, value)| *value != zero)
+                    .collect()
+            })
+            .collect();
+        Self {
+            p,
+            blocks,
+            predecessors: std::sync::Arc::new(predecessors),
+            invalid_order,
+        }
+    }
+
+    /// `BlockSolve::new(p, shift I - residue, blocks)`.
+    pub(crate) fn factor(&self, shift: &ComplexFloat) -> Result<BlockSolve> {
+        if self.invalid_order {
+            return Err(Error::Numerical("invalid triangular block order".into()));
+        }
+        let p = self.p;
+        let mut factors = Vec::with_capacity(self.blocks.len());
+        for (block, entries) in &self.blocks {
+            let mut lu = entries.clone();
+            for (r, row) in lu.iter_mut().enumerate() {
+                row[r] = p.add(&row[r], shift);
+            }
+            let (lu, permutation) = factor_block(p, lu)?;
+            factors.push((block.clone(), lu, permutation));
+        }
+        Ok(BlockSolve {
+            p,
+            predecessors: self.predecessors.clone(),
+            factors,
+        })
+    }
 }
 
 #[cfg(test)]
-mod block_solve_tests {
+pub(crate) mod block_solve_tests {
     use super::*;
 
     #[test]
@@ -772,6 +920,93 @@ mod block_solve_tests {
             BlockSolve::new(p, matrix, &blocks),
             Err(Error::Numerical(_))
         ));
+        Ok(())
+    }
+
+    /// Bitwise equality of returned values: precision, value and zero sign.
+    pub(crate) fn assert_identical(actual: &[ComplexFloat], expected: &[ComplexFloat]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected) {
+            for (a, e) in [(&a.re, &e.re), (&a.im, &e.im)] {
+                assert_eq!(a.prec(), e.prec());
+                assert_eq!(a.as_raw().is_nan(), e.as_raw().is_nan());
+                if !e.as_raw().is_nan() {
+                    assert_eq!(a.as_raw(), e.as_raw());
+                    assert_eq!(a.is_sign_negative(), e.is_sign_negative());
+                }
+            }
+        }
+    }
+
+    /// Deterministic non-dyadic complex entries, with exact and signed zeros.
+    fn entry(p: Precision, seed: &mut u64) -> ComplexFloat {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let r = (*seed >> 33) as i64;
+        match r % 7 {
+            0 => p.zero(),
+            1 => p.neg(&p.zero()),
+            _ => p.scale(&p.complex(r % 97 - 48, (r / 97) % 89 - 44), 1, 2 * (r % 13) + 3),
+        }
+    }
+
+    #[test]
+    fn shifted_residues_and_register_solves_match_dense_factorizations() -> Result<()> {
+        for bits in [64, 201, 1000] {
+            let p = Precision { bits };
+            let mut seed = u64::from(bits);
+            // Unordered blocks of sizes 1-3 with a pivoting middle block.
+            let blocks = [vec![4], vec![2, 0, 5], vec![1], vec![6, 3]];
+            let owners = block_owners(7, &blocks);
+            for _ in 0..6 {
+                let residue = (0..7)
+                    .map(|i| {
+                        (0..7)
+                            .map(|j| {
+                                if owners[j] > owners[i] {
+                                    p.zero()
+                                } else {
+                                    entry(p, &mut seed)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                let prepared = ShiftedResidue::new(p, &residue, &blocks);
+                for k in 1..5 {
+                    let shift = p.add(&p.scale(&p.complex(1, 2), 1, 3), &p.i(k));
+                    // The dense matrix that the recurrence used to rebuild.
+                    let mut dense = residue
+                        .iter()
+                        .map(|row| row.iter().map(|v| p.neg(v)).collect::<Vec<_>>())
+                        .collect::<Vec<_>>();
+                    for (i, row) in dense.iter_mut().enumerate() {
+                        row[i] = p.add(&row[i], &shift);
+                    }
+                    let reference = BlockSolve::new(p, dense, &blocks);
+                    let factored = prepared.factor(&shift);
+                    let (reference, factored) = match (reference, factored) {
+                        (Ok(a), Ok(b)) => (a, b),
+                        (Err(a), Err(b)) => {
+                            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                            continue;
+                        }
+                        (a, b) => panic!("{:?} vs {:?}", a.is_ok(), b.is_ok()),
+                    };
+                    for _ in 0..3 {
+                        let rhs = (0..7).map(|_| entry(p, &mut seed)).collect::<Vec<_>>();
+                        let expected = reference.solve_allocating(&rhs);
+                        assert_identical(&reference.solve(&rhs), &expected);
+                        assert_identical(&factored.solve(&rhs), &expected);
+                        assert_identical(&factored.solve_allocating(&rhs), &expected);
+                    }
+                }
+            }
+            // An off-order coefficient is rejected exactly as by the dense form.
+            let mut residue = vec![vec![p.zero(); 7]; 7];
+            residue[4][0] = p.i(1);
+            let prepared = ShiftedResidue::new(p, &residue, &blocks);
+            assert!(matches!(prepared.factor(&p.i(1)), Err(Error::Numerical(_))));
+        }
         Ok(())
     }
 }

@@ -112,6 +112,20 @@ impl Raw {
         self.re.is_zero() && self.im.is_zero()
     }
 
+    /// Copy a finite value of exactly the working precision, as a clone would.
+    /// `false` (leaving `self` unchanged) for any other value.
+    #[inline]
+    pub(crate) fn load(&mut self, value: &ComplexFloat) -> bool {
+        let bits = self.re.prec();
+        let (re, im) = (value.re.as_raw(), value.im.as_raw());
+        if re.prec() != bits || im.prec() != bits || !re.is_finite() || !im.is_finite() {
+            return false;
+        }
+        self.re.assign(re);
+        self.im.assign(im);
+        true
+    }
+
     pub(crate) fn to_complex(&self) -> ComplexFloat {
         self.owned()
     }

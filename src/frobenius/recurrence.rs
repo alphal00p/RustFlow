@@ -39,6 +39,30 @@ pub(super) trait CoefficientDomain {
         context: &RunContext,
     ) -> Result<Self::Solver>;
     fn solve(&self, solver: &Self::Solver, rhs: &[Self::Scalar]) -> Result<Vec<Self::Scalar>>;
+    /// The shift-independent part of `solver(shift I - residue, blocks)`,
+    /// prepared once for every order of a recurrence.
+    type Residue;
+    fn residue(&self, residue: &[Vec<Self::Scalar>], blocks: &[Vec<usize>]) -> Self::Residue;
+    /// Exactly `solver(shift I - residue, blocks, context)`.
+    fn shifted_solver(
+        &self,
+        residue: &Self::Residue,
+        shift: &Self::Scalar,
+        blocks: &[Vec<usize>],
+        context: &RunContext,
+    ) -> Result<Self::Solver>;
+    /// A faster form of [`polynomial_rhs`] with identical values, if any.
+    fn polynomial_rhs(
+        &self,
+        _rows: &[RecurrenceRow<Self::Scalar>],
+        _coefficients: &[Vec<Vec<Self::Scalar>>],
+        _k: usize,
+        _exponent: &Self::Scalar,
+        _n: usize,
+        _logs: usize,
+    ) -> Option<Vec<Vec<Self::Scalar>>> {
+        None
+    }
     fn solve_singular(
         &self,
         matrix: Vec<Vec<Self::Scalar>>,
@@ -162,6 +186,39 @@ impl CoefficientDomain for NumericalDomain<'_> {
     }
     fn solve(&self, solver: &Self::Solver, rhs: &[C]) -> Result<Vec<C>> {
         Ok(solver.solve(rhs))
+    }
+    type Residue = crate::numeric::ShiftedResidue;
+    fn residue(&self, residue: &[Vec<C>], blocks: &[Vec<usize>]) -> Self::Residue {
+        crate::numeric::ShiftedResidue::new(self.p, residue, blocks)
+    }
+    fn shifted_solver(
+        &self,
+        residue: &Self::Residue,
+        shift: &C,
+        _blocks: &[Vec<usize>],
+        _context: &RunContext,
+    ) -> Result<Self::Solver> {
+        residue.factor(shift)
+    }
+    #[cfg(feature = "native")]
+    fn polynomial_rhs(
+        &self,
+        rows: &[RecurrenceRow<C>],
+        coefficients: &[Vec<Vec<C>>],
+        k: usize,
+        exponent: &C,
+        n: usize,
+        logs: usize,
+    ) -> Option<Vec<Vec<C>>> {
+        Some(numerical_polynomial_rhs(
+            self.p,
+            rows,
+            coefficients,
+            k,
+            exponent,
+            n,
+            logs,
+        ))
     }
     fn solve_singular(
         &self,
@@ -365,6 +422,9 @@ impl PreparedFrobenius {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        // The residue is shared by every eigenspace and order; prepare its
+        // shift-independent factorization parts only when a solve needs them.
+        let mut prepared_residue: Option<D::Residue> = None;
         let mut first_column = 0;
         for space in &self.eigenspaces {
             context.cancellation.check()?;
@@ -462,44 +522,24 @@ impl PreparedFrobenius {
                             "contracted Frobenius group reached a singular recurrence".into(),
                         ));
                     }
-                    let mut rhs = vec![vec![domain.zero(); n]; logs];
+                    let mut rhs;
                     if let Some(rows) = &polynomial_rows {
-                        for (i, row) in rows.iter().enumerate() {
-                            for (column, polynomial) in &row.entries {
-                                for (j, value) in polynomial.iter().enumerate().skip(1).take(k) {
-                                    if value == &zero {
-                                        continue;
-                                    }
-                                    for (l, previous) in coefficients[k - j].iter().enumerate() {
-                                        if previous[*column] != zero {
-                                            rhs[l][i] = domain.add(
-                                                &rhs[l][i],
-                                                &domain.mul(value, &previous[*column]),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            for (j, value) in row.denominator.iter().enumerate().skip(1).take(k) {
-                                if value == &zero {
-                                    continue;
-                                }
-                                let previous = &coefficients[k - j];
-                                let weight = domain.add(&exponent, &domain.integer((k - j) as i64));
-                                for (l, previous_row) in previous.iter().enumerate() {
-                                    let mut derivative = domain.mul(&weight, &previous_row[i]);
-                                    if let Some(next_log) = previous.get(l + 1) {
-                                        derivative = domain.add(
-                                            &derivative,
-                                            &domain.scale(&next_log[i], (l + 1) as i64, 1),
-                                        );
-                                    }
-                                    rhs[l][i] =
-                                        domain.sub(&rhs[l][i], &domain.mul(value, &derivative));
-                                }
-                            }
-                        }
+                        rhs =
+                            match domain.polynomial_rhs(rows, &coefficients, k, &exponent, n, logs)
+                            {
+                                Some(rhs) => rhs,
+                                None => polynomial_rhs(
+                                    domain,
+                                    rows,
+                                    &coefficients,
+                                    k,
+                                    &exponent,
+                                    n,
+                                    logs,
+                                ),
+                            };
                     } else {
+                        rhs = vec![vec![domain.zero(); n]; logs];
                         for j in 1..=k {
                             for (l, previous) in coefficients[k - j].iter().enumerate() {
                                 for &(i, column, value) in &sparse[j] {
@@ -512,7 +552,9 @@ impl PreparedFrobenius {
                             }
                         }
                     }
-                    let mut next = vec![vec![domain.zero(); n]; logs];
+                    // Every row is assigned below: by the resonant solve, or by
+                    // the triangular solves from the last logarithm down.
+                    let mut next = vec![Vec::new(); logs];
                     if resonance {
                         let m = shifted_residue();
                         let mut result = None;
@@ -560,18 +602,19 @@ impl PreparedFrobenius {
                         // Retain a factorization only if another leading vector
                         // will reuse it. At very high precision a long sequence
                         // of single-use factorizations is otherwise substantial.
+                        let mut shifted_solver = || {
+                            let residue = prepared_residue
+                                .get_or_insert_with(|| domain.residue(&a[0], &self.blocks));
+                            let shift = domain.add(&exponent, &domain.integer(k as i64));
+                            domain.shifted_solver(residue, &shift, &self.blocks, context)
+                        };
                         let fresh_solver;
                         let solver = if !retain_solvers || space.leading.len() == 1 {
-                            fresh_solver =
-                                domain.solver(shifted_residue(), &self.blocks, context)?;
+                            fresh_solver = shifted_solver()?;
                             &fresh_solver
                         } else {
                             if solvers[k].is_none() {
-                                solvers[k] = Some(domain.solver(
-                                    shifted_residue(),
-                                    &self.blocks,
-                                    context,
-                                )?);
+                                solvers[k] = Some(shifted_solver()?);
                             }
                             solvers[k].as_ref().unwrap()
                         };
@@ -704,5 +747,238 @@ impl PreparedFrobenius {
             }
         }
         Ok(columns)
+    }
+}
+
+/// The right-hand side of order `k` from polynomial rows: the shifted
+/// numerator products minus the denominator's derivative terms, per row.
+fn polynomial_rhs<D: CoefficientDomain>(
+    domain: &D,
+    rows: &[RecurrenceRow<D::Scalar>],
+    coefficients: &[Vec<Vec<D::Scalar>>],
+    k: usize,
+    exponent: &D::Scalar,
+    n: usize,
+    logs: usize,
+) -> Vec<Vec<D::Scalar>> {
+    let zero = domain.zero();
+    let mut rhs = vec![vec![domain.zero(); n]; logs];
+    for (i, row) in rows.iter().enumerate() {
+        for (column, polynomial) in &row.entries {
+            for (j, value) in polynomial.iter().enumerate().skip(1).take(k) {
+                if value == &zero {
+                    continue;
+                }
+                for (l, previous) in coefficients[k - j].iter().enumerate() {
+                    if previous[*column] != zero {
+                        rhs[l][i] = domain.add(&rhs[l][i], &domain.mul(value, &previous[*column]));
+                    }
+                }
+            }
+        }
+        for (j, value) in row.denominator.iter().enumerate().skip(1).take(k) {
+            if value == &zero {
+                continue;
+            }
+            let previous = &coefficients[k - j];
+            let weight = domain.add(exponent, &domain.integer((k - j) as i64));
+            for (l, previous_row) in previous.iter().enumerate() {
+                let mut derivative = domain.mul(&weight, &previous_row[i]);
+                if let Some(next_log) = previous.get(l + 1) {
+                    derivative =
+                        domain.add(&derivative, &domain.scale(&next_log[i], (l + 1) as i64, 1));
+                }
+                rhs[l][i] = domain.sub(&rhs[l][i], &domain.mul(value, &derivative));
+            }
+        }
+    }
+    rhs
+}
+
+/// [`polynomial_rhs`] for numerical coefficients, with each row's sums held
+/// in [`kernel`](crate::numeric::kernel) registers: the same products, sums
+/// and differences in the same order, so the identical values, allocating
+/// only the derivative terms and the returned entries.
+#[cfg(feature = "native")]
+fn numerical_polynomial_rhs(
+    p: Precision,
+    rows: &[RecurrenceRow<C>],
+    coefficients: &[Vec<Vec<C>>],
+    k: usize,
+    exponent: &C,
+    n: usize,
+    logs: usize,
+) -> Vec<Vec<C>> {
+    use crate::numeric::kernel::{Kernel, Raw};
+    // The generic loop indexes `rhs[l][i]` for every row: keep its panic.
+    assert!(rows.len() <= n, "Frobenius recurrence row out of range");
+    let zero = p.zero();
+    let mut kernel = Kernel::new(p);
+    let mut sums = (0..logs).map(|_| Raw::zero(p)).collect::<Vec<_>>();
+    // `exponent + (k - j)` is the same for every row.
+    let mut weights: Vec<Option<C>> = vec![None; k + 1];
+    let mut rhs = vec![Vec::with_capacity(n); logs];
+    for (i, row) in rows.iter().enumerate() {
+        for sum in &mut sums {
+            sum.set_zero();
+        }
+        for (column, polynomial) in &row.entries {
+            for (j, value) in polynomial.iter().enumerate().skip(1).take(k) {
+                if value == &zero {
+                    continue;
+                }
+                for (l, previous) in coefficients[k - j].iter().enumerate() {
+                    if previous[*column] != zero {
+                        kernel.mul_add(&mut sums[l], value, &previous[*column]);
+                    }
+                }
+            }
+        }
+        for (j, value) in row.denominator.iter().enumerate().skip(1).take(k) {
+            if value == &zero {
+                continue;
+            }
+            let previous = &coefficients[k - j];
+            let weight = weights[j].get_or_insert_with(|| p.add(exponent, &p.i((k - j) as i64)));
+            for (l, previous_row) in previous.iter().enumerate() {
+                let mut derivative = p.mul(weight, &previous_row[i]);
+                if let Some(next_log) = previous.get(l + 1) {
+                    derivative = p.add(&derivative, &p.scale(&next_log[i], (l + 1) as i64, 1));
+                }
+                kernel.mul_sub(&mut sums[l], value, &derivative);
+            }
+        }
+        for (destination, sum) in rhs.iter_mut().zip(&sums) {
+            destination.push(sum.to_complex());
+        }
+    }
+    // Rows beyond the system's (none in a well-formed recurrence) stay zero.
+    for destination in &mut rhs {
+        destination.resize(n, zero.clone());
+    }
+    rhs
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+
+    /// Only the arithmetic of [`NumericalDomain`], for the generic loops.
+    struct Arithmetic(Precision);
+    impl CoefficientDomain for Arithmetic {
+        type Scalar = C;
+        type Solver = ();
+        type Residue = ();
+        fn zero(&self) -> C {
+            self.0.zero()
+        }
+        fn integer(&self, value: i64) -> C {
+            self.0.i(value)
+        }
+        fn add(&self, a: &C, b: &C) -> C {
+            self.0.add(a, b)
+        }
+        fn sub(&self, a: &C, b: &C) -> C {
+            self.0.sub(a, b)
+        }
+        fn mul(&self, a: &C, b: &C) -> C {
+            self.0.mul(a, b)
+        }
+        fn neg(&self, a: &C) -> C {
+            self.0.neg(a)
+        }
+        fn scale(&self, a: &C, n: i64, d: i64) -> C {
+            self.0.scale(a, n, d)
+        }
+        fn evaluate(&self, _: &Atom) -> Result<C> {
+            unimplemented!()
+        }
+        fn series(&self, _: &Atom, _: Symbol, _: usize) -> Result<Vec<C>> {
+            unimplemented!()
+        }
+        fn near_resonance(&self, _: &Atom) -> Result<bool> {
+            unimplemented!()
+        }
+        fn insignificant(&self, _: &C) -> bool {
+            unimplemented!()
+        }
+        fn solver(&self, _: Vec<Vec<C>>, _: &[Vec<usize>], _: &RunContext) -> Result<()> {
+            unimplemented!()
+        }
+        fn solve(&self, _: &(), _: &[C]) -> Result<Vec<C>> {
+            unimplemented!()
+        }
+        fn residue(&self, _: &[Vec<C>], _: &[Vec<usize>]) {}
+        fn shifted_solver(&self, _: &(), _: &C, _: &[Vec<usize>], _: &RunContext) -> Result<()> {
+            unimplemented!()
+        }
+        fn solve_singular(&self, _: Vec<Vec<C>>, _: Vec<C>, _: &RunContext) -> Result<Vec<C>> {
+            unimplemented!()
+        }
+    }
+
+    fn entry(p: Precision, seed: &mut u64) -> C {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let r = (*seed >> 33) as i64;
+        match r % 6 {
+            0 => p.zero(),
+            1 => p.neg(&p.zero()),
+            _ => p.scale(
+                &p.complex(r % 97 - 48, (r / 97) % 89 - 44),
+                1,
+                2 * (r % 13) + 3,
+            ),
+        }
+    }
+
+    #[test]
+    fn register_rows_match_the_generic_right_hand_side() {
+        for bits in [64, 233, 1100] {
+            let p = Precision { bits };
+            let mut seed = u64::from(bits) + 7;
+            let n = 5;
+            let mut rows = Vec::new();
+            for i in 0..n {
+                let denominator = (0..4).map(|_| entry(p, &mut seed)).collect();
+                // A sparse row: every third column is absent.
+                let mut entries = Vec::new();
+                for column in (0..n).filter(|column| (column + i) % 3 != 0) {
+                    entries.push((column, (0..6).map(|_| entry(p, &mut seed)).collect()));
+                }
+                rows.push(RecurrenceRow {
+                    denominator,
+                    entries,
+                });
+            }
+            // Earlier orders with one to three logarithms.
+            let coefficients = (0..9)
+                .map(|k| {
+                    (0..1 + k % 3)
+                        .map(|_| (0..n).map(|_| entry(p, &mut seed)).collect())
+                        .collect::<Vec<Vec<C>>>()
+                })
+                .collect::<Vec<_>>();
+            let exponent = p.scale(&p.complex(-3, 5), 1, 7);
+            for k in 1..coefficients.len() {
+                let logs = coefficients[..k].iter().map(Vec::len).max().unwrap();
+                let expected = polynomial_rhs(
+                    &Arithmetic(p),
+                    &rows,
+                    &coefficients[..k],
+                    k,
+                    &exponent,
+                    n,
+                    logs,
+                );
+                let actual =
+                    numerical_polynomial_rhs(p, &rows, &coefficients[..k], k, &exponent, n, logs);
+                assert_eq!(actual.len(), expected.len());
+                for (a, e) in actual.iter().zip(&expected) {
+                    crate::numeric::block_solve_tests::assert_identical(a, e);
+                }
+            }
+        }
     }
 }
