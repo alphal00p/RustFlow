@@ -41,6 +41,9 @@ fn perturbation_real(p: Precision, value: &Float) -> RealBall {
             if exponent - i64::from(bits) >= i64::from(rug::float::exp_min())
                 && exponent <= i64::from(rug::float::exp_max())
             {
+                if let Some(ball) = perturbation_registers(p.bits, value, bits) {
+                    return ball;
+                }
                 let radius = Float::from_raw(value.to_raw().abs() >> bits);
                 return RealBall::from_bounds(
                     value.sub_round(&radius, p.bits, Down),
@@ -57,6 +60,51 @@ fn perturbation_real(p: Precision, value: &Float) -> RealBall {
     // high-degree uncertainty even for exact zero Taylor coefficients.
     let radius = epsilon * center.clone().abs();
     RealBall::from_rational_ball(&center, &radius, p.bits)
+}
+
+#[cfg(feature = "native")]
+type PerturbationRegisters = (super::source::scratch::Registers, rug::Float);
+
+#[cfg(feature = "native")]
+thread_local! {
+    static PERTURBATION: std::cell::RefCell<Option<PerturbationRegisters>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The in-range dyadic branch of [`perturbation_real`] in reusable registers:
+/// the same exact radius `|value| >> shift` at the value's precision and the
+/// same directed bounds and midpoint packing at `bits`, so the same ball, with
+/// only its own center and radius allocated. `None` runs the allocating form.
+#[cfg(feature = "native")]
+fn perturbation_registers(bits: u32, value: &Float, shift: u32) -> Option<RealBall> {
+    use rug::Assign;
+    PERTURBATION.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        if slot
+            .as_ref()
+            .is_none_or(|(registers, _)| registers.bits() != bits)
+        {
+            *slot = Some((
+                super::source::scratch::Registers::new(bits),
+                rug::Float::new(bits),
+            ));
+        }
+        let (registers, radius) = slot.as_mut()?;
+        let value = value.as_raw();
+        if radius.prec() != value.prec() {
+            radius.set_prec(value.prec());
+        }
+        radius.assign(value);
+        radius.abs_mut();
+        *radius >>= shift;
+        let mut out = super::source::scratch::Packed::new(bits);
+        registers
+            .centered(&mut out, value, radius)
+            .then(|| RealBall {
+                center: Float::from_raw(out.center),
+                radius: Float::from_raw(out.radius),
+            })
+    })
 }
 
 pub(crate) fn perturbation_ball(p: Precision, value: &C) -> ComplexBall {
@@ -196,6 +244,7 @@ pub(crate) fn check_balls(
 ) -> Result<u32> {
     let ceiling = p.bits / 4; // conservative decimal ceiling; no f64 conversion
     let mut checked = ceiling.max(digits);
+    let mut tolerances = Tolerances::new(p);
     let mut minimum_bits = p.bits;
     let mut witness = 0;
     for (index, (ball, value)) in balls.zip(values).enumerate() {
@@ -214,7 +263,7 @@ pub(crate) fn check_balls(
         } else {
             p.real(1)
         };
-        let ratio = radius.clone() / (p.tolerance(digits) * &scale);
+        let ratio = radius.clone() / (tolerances.get(digits).clone() * &scale);
         if ratio > p.real(1) {
             let q = ratio.to_rational();
             let extra = q
@@ -234,7 +283,7 @@ pub(crate) fn check_balls(
                 witness = index;
             }
         } else {
-            checked = checked_decimal_tolerance(p, &radius, &scale, digits, checked);
+            checked = checked_decimal_tolerance(&mut tolerances, &radius, &scale, digits, checked);
         }
     }
     if minimum_bits > p.bits {
@@ -249,24 +298,52 @@ pub(crate) fn check_balls(
     }
 }
 
+/// `p.tolerance(digits)` for each distinct digit count of one check. Every
+/// component compares against the same few complex powers of ten; build each
+/// once and compare against a copy, which is the identical value.
+struct Tolerances {
+    p: Precision,
+    powers: Vec<(u32, Float)>,
+}
+
+impl Tolerances {
+    fn new(p: Precision) -> Self {
+        Self {
+            p,
+            powers: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, digits: u32) -> &Float {
+        let index = match self.powers.iter().position(|(d, _)| *d == digits) {
+            Some(index) => index,
+            None => {
+                self.powers.push((digits, self.p.tolerance(digits)));
+                self.powers.len() - 1
+            }
+        };
+        &self.powers[index].1
+    }
+}
+
 /// The decimal thresholds decrease monotonically. Usually the working
 /// precision already supports the ceiling; otherwise find the last passing
 /// threshold without rebuilding every intervening arbitrary-precision power.
 fn checked_decimal_tolerance(
-    p: Precision,
+    tolerances: &mut Tolerances,
     radius: &Float,
     scale: &Float,
     minimum: u32,
     ceiling: u32,
 ) -> u32 {
-    if *radius <= p.tolerance(ceiling) * scale {
+    if *radius <= tolerances.get(ceiling).clone() * scale {
         return ceiling;
     }
     let mut low = minimum;
     let mut high = ceiling;
     while high - low > 1 {
         let middle = low + (high - low) / 2;
-        if *radius <= p.tolerance(middle) * scale {
+        if *radius <= tolerances.get(middle).clone() * scale {
             low = middle;
         } else {
             high = middle;
@@ -283,6 +360,8 @@ mod decimal_search_tests {
     fn binary_threshold_search_preserves_the_linear_scan() {
         for bits in [53, 106, 201, 400] {
             let p = Precision { bits };
+            // One cache serves every search, as one check's components share it.
+            let mut shared = Tolerances::new(p);
             for minimum in [1, 8, 20] {
                 let ceiling = (bits / 4).max(minimum);
                 for scale in [p.real(1), p.real(17), p.real(1024)] {
@@ -297,7 +376,13 @@ mod decimal_search_tests {
                                 expected = candidate;
                             }
                             assert_eq!(
-                                checked_decimal_tolerance(p, &radius, &scale, minimum, ceiling),
+                                checked_decimal_tolerance(
+                                    &mut shared,
+                                    &radius,
+                                    &scale,
+                                    minimum,
+                                    ceiling,
+                                ),
                                 expected
                             );
                         }

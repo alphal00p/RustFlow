@@ -35,6 +35,19 @@
     rejected trial costs about ten accepted ones.
   - Coefficients agree with the sealed Cycle 3 fits to 43.3/43.5 digits at `eps^-1` and 34.2/34.2 at `eps^0`, as
     before, with 20 verified digits, and with the previous release's fits to 83-89 digits.
+- Chart conditioning bounds are evaluated in reusable MPFR registers with bit-identical results. Every chart builds
+  `ConditioningChart` and checks each trial step against it; both allocated a ball per Horner step and per perturbation.
+  - The real and complex Horner evaluations of the coefficient-modulus polynomials replay the ball multiplier's corner
+    products and the ball sum in registers. Non-uniform precisions and nonfinite values keep the allocating loop.
+  - In-range dyadic perturbations of a chart's values use the same registers, and each check reuses its decimal
+    tolerances instead of rebuilding `10^-d` per component.
+  - All certified bounds, tolerances and comparisons are unchanged: unit tests compare the register evaluations with
+    the allocating ones bit for bit, and cold D186/D187 fits produce byte-identical results.
+
+  On cold 16-worker D186/D187 fits with predicted steps (same charts and rejections), relative to the unchanged Taylor
+  recurrences on a loaded host, `ConditioningChart::new` fell from 0.135-0.147 to 0.055-0.062 of the Taylor time
+  (about 2.4x faster), and trial conditioning checks from 0.25-0.29 to 0.16-0.18 (about 1.6x faster). In the D186
+  fit that is about 135+202 to 71+141 thread-seconds for `new` (first/second grid, before load correction).
 - Concurrent coordinates of a fit wait less for one another's shared symbolic reduction graph builds, and those builds
   use their helpers better. Graphs, guards and values are unchanged.
   - A recursive boundary defers a sibling request whose family another worker is building and evaluates its other

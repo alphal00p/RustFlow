@@ -1,6 +1,17 @@
 //! Native Horner evaluation with precomputed bounds for the fixed argument.
+//!
+//! The directed Horner loops allocate about a dozen MPFR temporaries per real
+//! step and fifty per complex step (endpoint pairs, directed products and
+//! midpoint packings). When every ball has its center and radius at one
+//! precision, [`HornerRegisters`] performs the same MPFR operations in the same
+//! precision and rounding directions in reusable registers, so it returns the
+//! identical ball. Every other case, including the panics of the allocating
+//! code, falls back to the allocating loop from the start.
 use super::{BallPolynomial, RealPolynomial};
 use crate::ode::source::ball;
+use crate::ode::source::scratch::{Packed, Registers};
+use rug::{Assign, Float as Mpfr};
+use std::cell::RefCell;
 use symbolica::domains::float::{
     ComplexBall, Float, FloatLike, RealBall,
     RoundingDirection::{Down, Up},
@@ -35,6 +46,35 @@ enum Sign {
     Zero,
 }
 
+/// The accumulator and step endpoints whose products are the lower and upper
+/// bounds of a fixed-sign product, shared by the allocating and register loops.
+fn corners<'a, T>(
+    sign: &Sign,
+    zero: bool,
+    negative: impl Fn(&T) -> bool,
+    (a, b): (&'a T, &'a T),
+    (c, d): (&'a T, &'a T),
+) -> ((&'a T, &'a T), (&'a T, &'a T)) {
+    // For a fixed-sign step, multiplication is monotone in the
+    // accumulator. At each selected accumulator endpoint, its sign
+    // determines which step endpoint gives the extremal product.
+    // If all products are zero, keep the first corner and its zero sign.
+    if zero {
+        return ((a, c), (a, c));
+    }
+    match sign {
+        Sign::Zero => ((a, c), (a, c)),
+        Sign::Positive => (
+            (a, if negative(a) { d } else { c }),
+            (b, if negative(b) { c } else { d }),
+        ),
+        Sign::Negative => (
+            (b, if negative(b) { d } else { c }),
+            (a, if negative(a) { c } else { d }),
+        ),
+    }
+}
+
 struct Multiplier<'a> {
     argument: &'a RealBall,
     bounds: Bounds,
@@ -67,51 +107,246 @@ impl<'a> Multiplier<'a> {
         if !value_bounds.finite() || value_bounds.lower.is_zero() != value_bounds.upper.is_zero() {
             return value * self.argument;
         }
-        let Bounds { lower: a, upper: b } = value_bounds;
-        let Bounds { lower: c, upper: d } = &self.bounds;
-        // For a fixed-sign step, multiplication is monotone in the
-        // accumulator. At each selected accumulator endpoint, its sign
-        // determines which step endpoint gives the extremal product.
-        // If all products are zero, keep the first corner and its zero sign.
-        let ((lo, lo_arg), (hi, hi_arg)) = if value_bounds.zero() {
-            ((a, c), (a, c))
-        } else {
-            match self.sign {
-                Sign::Zero => ((a, c), (a, c)),
-                Sign::Positive => (
-                    (a, if a.is_sign_negative() { d } else { c }),
-                    (b, if b.is_sign_negative() { c } else { d }),
-                ),
-                Sign::Negative => (
-                    (b, if b.is_sign_negative() { d } else { c }),
-                    (a, if a.is_sign_negative() { c } else { d }),
-                ),
-            }
-        };
+        let ((lo, lo_arg), (hi, hi_arg)) = corners(
+            &self.sign,
+            value_bounds.zero(),
+            Float::is_sign_negative,
+            (&value_bounds.lower, &value_bounds.upper),
+            (&self.bounds.lower, &self.bounds.upper),
+        );
         let bits = value.get_precision().min(self.argument.get_precision());
         ball::from_bounds(
             lo.mul_round(lo_arg, bits, Down),
             hi.mul_round(hi_arg, bits, Up),
         )
     }
+
+    /// [`Self::multiply`] of a register ball with endpoints `lower`, `upper`
+    /// into `out`, at the registers' precision, which the caller has checked
+    /// is the uniform precision of the accumulator and the argument. `false`
+    /// where `multiply` would leave its directed fixed-sign branch.
+    fn multiply_registers(
+        &self,
+        registers: &mut Registers,
+        out: &mut Packed,
+        lower: &Mpfr,
+        upper: &Mpfr,
+    ) -> bool {
+        if !lower.is_finite() || !upper.is_finite() || lower.is_zero() != upper.is_zero() {
+            return false;
+        }
+        let (low, high) = corners(
+            &self.sign,
+            lower.is_zero() && upper.is_zero(),
+            Mpfr::is_sign_negative,
+            (lower, upper),
+            (self.bounds.lower.as_raw(), self.bounds.upper.as_raw()),
+        );
+        registers.directed_product(out, low, high)
+    }
+}
+
+fn uniform(ball: &RealBall, bits: u32) -> bool {
+    ball.center.prec() == bits && ball.radius.prec() == bits
+}
+
+fn load(register: &mut Packed, ball: &RealBall) {
+    // Same precision: both assignments are exact.
+    register.center.assign(ball.center.as_raw());
+    register.radius.assign(ball.radius.as_raw());
+}
+
+fn store(register: &Packed) -> RealBall {
+    RealBall {
+        center: Float::from_raw(register.center.clone()),
+        radius: Float::from_raw(register.radius.clone()),
+    }
+}
+
+fn is_zero(register: &Packed) -> bool {
+    register.center.is_zero() && register.radius.is_zero()
+}
+
+/// Reusable registers for one evaluator's Horner loops.
+struct HornerRegisters {
+    registers: Registers,
+    lower: [Mpfr; 2],
+    upper: [Mpfr; 2],
+    products: [Packed; 4],
+    value: [Packed; 2],
+    next: [Packed; 2],
+}
+
+impl HornerRegisters {
+    fn new(bits: u32) -> Self {
+        Self {
+            registers: Registers::new(bits),
+            lower: std::array::from_fn(|_| Mpfr::new(bits)),
+            upper: std::array::from_fn(|_| Mpfr::new(bits)),
+            products: std::array::from_fn(|_| Packed::new(bits)),
+            value: std::array::from_fn(|_| Packed::new(bits)),
+            next: std::array::from_fn(|_| Packed::new(bits)),
+        }
+    }
+
+    /// The register replica of [`real_horner`], or `None` to run it instead.
+    fn real(&mut self, multiplier: &Multiplier, coefficients: &[RealBall]) -> Option<RealBall> {
+        let bits = self.registers.bits();
+        let (last, rest) = coefficients.split_last()?;
+        if !uniform(multiplier.argument, bits) || !uniform(last, bits) {
+            return None;
+        }
+        let Self {
+            registers,
+            lower,
+            upper,
+            value,
+            next,
+            ..
+        } = self;
+        load(&mut value[0], last);
+        for coefficient in rest.iter().rev() {
+            Registers::bounds(&mut lower[0], &mut upper[0], &value[0]);
+            if !multiplier.multiply_registers(registers, &mut next[0], &lower[0], &upper[0]) {
+                return None;
+            }
+            if coefficient.is_zero() {
+                std::mem::swap(&mut value[0], &mut next[0]);
+            } else if !uniform(coefficient, bits)
+                || !registers.combine(&mut value[0], &next[0], coefficient, false)
+            {
+                return None;
+            }
+        }
+        Some(store(&value[0]))
+    }
+
+    /// The register replica of [`complex_horner`], or `None` to run it instead.
+    fn complex(
+        &mut self,
+        (re, im): (&Multiplier, &Multiplier),
+        argument: &ComplexBall,
+        coefficients: &[ComplexBall],
+    ) -> Option<ComplexBall> {
+        let bits = self.registers.bits();
+        let uniform_complex =
+            |ball: &ComplexBall| uniform(&ball.re, bits) && uniform(&ball.im, bits);
+        let (last, rest) = coefficients.split_last()?;
+        if !uniform_complex(argument) || !uniform_complex(last) {
+            return None;
+        }
+        let real_argument = argument.im.is_zero();
+        let Self {
+            registers,
+            lower,
+            upper,
+            products,
+            value,
+            next,
+        } = self;
+        load(&mut value[0], &last.re);
+        load(&mut value[1], &last.im);
+        for coefficient in rest.iter().rev() {
+            if real_argument && is_zero(&value[1]) {
+                // The original's real-axis product uses the field's own
+                // signed-zero arithmetic. Replay that step exactly.
+                let mut product = ComplexBall::new(store(&value[0]), store(&value[1])) * argument;
+                if !coefficient.is_zero() {
+                    product = ball::add_complex(&product, coefficient);
+                }
+                if !uniform_complex(&product) {
+                    return None;
+                }
+                load(&mut value[0], &product.re);
+                load(&mut value[1], &product.im);
+                continue;
+            }
+            for k in 0..2 {
+                Registers::bounds(&mut lower[k], &mut upper[k], &value[k]);
+            }
+            let [a, b, c, d] = products;
+            if !(re.multiply_registers(registers, a, &lower[0], &upper[0])
+                && im.multiply_registers(registers, b, &lower[1], &upper[1])
+                && im.multiply_registers(registers, c, &lower[0], &upper[0])
+                && re.multiply_registers(registers, d, &lower[1], &upper[1])
+                && registers.combine(&mut next[0], &*a, &*b, true)
+                && registers.combine(&mut next[1], &*c, &*d, false))
+            {
+                return None;
+            }
+            if coefficient.is_zero() {
+                std::mem::swap(value, next);
+            } else if !uniform_complex(coefficient)
+                || !registers.combine(&mut value[0], &next[0], &coefficient.re, false)
+                || !registers.combine(&mut value[1], &next[1], &coefficient.im, false)
+            {
+                return None;
+            }
+        }
+        Some(ComplexBall::new(store(&value[0]), store(&value[1])))
+    }
+}
+
+/// The allocating directed Horner loop for a real polynomial.
+fn real_horner(multiplier: &Multiplier, last: &RealBall, coefficients: &[RealBall]) -> RealBall {
+    let mut value = last.clone();
+    for coefficient in coefficients.iter().rev() {
+        value = multiplier.multiply(&value, &Bounds::new(&value));
+        if !coefficient.is_zero() {
+            value = ball::add(&value, coefficient);
+        }
+    }
+    value
+}
+
+/// The allocating directed Horner loop for a complex polynomial.
+fn complex_horner(
+    (re, im): (&Multiplier, &Multiplier),
+    argument: &ComplexBall,
+    last: &ComplexBall,
+    coefficients: &[ComplexBall],
+) -> ComplexBall {
+    let mut value = last.clone();
+    for coefficient in coefficients.iter().rev() {
+        // Symbolica's real-axis product has its own signed-zero arithmetic.
+        value = if argument.im.is_zero() && value.im.is_zero() {
+            value * argument
+        } else {
+            let real = Bounds::new(&value.re);
+            let imaginary = Bounds::new(&value.im);
+            ComplexBall::new(
+                ball::sub(
+                    &re.multiply(&value.re, &real),
+                    &im.multiply(&value.im, &imaginary),
+                ),
+                ball::add(
+                    &im.multiply(&value.re, &real),
+                    &re.multiply(&value.im, &imaginary),
+                ),
+            )
+        };
+        if !coefficient.is_zero() {
+            value = ball::add_complex(&value, coefficient);
+        }
+    }
+    value
 }
 
 pub(super) fn real_evaluator(argument: &RealBall) -> impl Fn(&RealPolynomial) -> RealBall + '_ {
     let multiplier = Multiplier::new(argument);
+    let registers = RefCell::new(None::<HornerRegisters>);
     move |polynomial| {
         let (Some(multiplier), Some((last, coefficients))) =
             (&multiplier, polynomial.coefficients().split_last())
         else {
             return polynomial.evaluate(argument);
         };
-        let mut value = last.clone();
-        for coefficient in coefficients.iter().rev() {
-            value = multiplier.multiply(&value, &Bounds::new(&value));
-            if !coefficient.is_zero() {
-                value = ball::add(&value, coefficient);
-            }
-        }
-        value
+        let mut registers = registers.borrow_mut();
+        let registers =
+            registers.get_or_insert_with(|| HornerRegisters::new(argument.center.prec()));
+        registers
+            .real(multiplier, polynomial.coefficients())
+            .unwrap_or_else(|| real_horner(multiplier, last, coefficients))
     }
 }
 
@@ -119,36 +354,19 @@ pub(super) fn complex_evaluator(
     argument: &ComplexBall,
 ) -> impl Fn(&BallPolynomial) -> ComplexBall + '_ {
     let multipliers = Multiplier::new(&argument.re).zip(Multiplier::new(&argument.im));
+    let registers = RefCell::new(None::<HornerRegisters>);
     move |polynomial| {
         let (Some((re, im)), Some((last, coefficients))) =
             (&multipliers, polynomial.coefficients().split_last())
         else {
             return polynomial.evaluate(argument);
         };
-        let mut value = last.clone();
-        for coefficient in coefficients.iter().rev() {
-            // Symbolica's real-axis product has its own signed-zero arithmetic.
-            value = if argument.im.is_zero() && value.im.is_zero() {
-                value * argument
-            } else {
-                let real = Bounds::new(&value.re);
-                let imaginary = Bounds::new(&value.im);
-                ComplexBall::new(
-                    ball::sub(
-                        &re.multiply(&value.re, &real),
-                        &im.multiply(&value.im, &imaginary),
-                    ),
-                    ball::add(
-                        &im.multiply(&value.re, &real),
-                        &re.multiply(&value.im, &imaginary),
-                    ),
-                )
-            };
-            if !coefficient.is_zero() {
-                value = ball::add_complex(&value, coefficient);
-            }
-        }
-        value
+        let mut registers = registers.borrow_mut();
+        let registers =
+            registers.get_or_insert_with(|| HornerRegisters::new(argument.re.center.prec()));
+        registers
+            .complex((re, im), argument, polynomial.coefficients())
+            .unwrap_or_else(|| complex_horner((re, im), argument, last, coefficients))
     }
 }
 
@@ -255,6 +473,74 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn register_horner_matches_the_allocating_loop() {
+        let variable = Arc::new(PolyVariable::Temporary(0));
+        for bits in [32, 128, 1040] {
+            let a = intervals(bits);
+            // One register set serves every polynomial, as in an evaluator.
+            let mut registers = HornerRegisters::new(bits);
+            let (mut fast, mut total) = (0, 0);
+            for offset in 0..a.len() {
+                for len in [1, 2, 5, 17] {
+                    let indices = || (offset..offset + len).map(|i| i % a.len());
+                    let real = indices().map(|i| a[i].clone()).collect::<Vec<_>>();
+                    let complex = indices()
+                        .map(|i| ComplexBall::new(a[i].clone(), a[(3 * i) % a.len()].clone()))
+                        .collect::<Vec<_>>();
+                    let (last, rest) = real.split_last().unwrap();
+                    let (complex_last, complex_rest) = complex.split_last().unwrap();
+                    let real_ring = FloatField::from_rep(a[6].clone());
+                    let real_polynomial = RealPolynomial::from_coefficients(
+                        &real_ring,
+                        real.clone(),
+                        variable.clone(),
+                    );
+                    for re in &a {
+                        if let Some(multiplier) = Multiplier::new(re) {
+                            let expected = real_horner(&multiplier, last, rest);
+                            total += 1;
+                            if let Some(actual) = registers.real(&multiplier, &real) {
+                                fast += 1;
+                                assert_same(&actual, &expected);
+                            }
+                            // The public evaluator returns the allocating ball
+                            // for the normalized polynomial it holds.
+                            if let Some((top, lower)) = real_polynomial.coefficients().split_last()
+                            {
+                                assert_same(
+                                    &real_evaluator(re)(&real_polynomial),
+                                    &real_horner(&multiplier, top, lower),
+                                );
+                            }
+                        }
+                        for im in &a {
+                            let argument = ComplexBall::new(re.clone(), im.clone());
+                            let (Some(r), Some(i)) =
+                                (Multiplier::new(&argument.re), Multiplier::new(&argument.im))
+                            else {
+                                continue;
+                            };
+                            let expected =
+                                complex_horner((&r, &i), &argument, complex_last, complex_rest);
+                            total += 1;
+                            if let Some(actual) = registers.complex((&r, &i), &argument, &complex) {
+                                fast += 1;
+                                assert_same(&actual.re, &expected.re);
+                                assert_same(&actual.im, &expected.im);
+                            }
+                        }
+                    }
+                }
+            }
+            // The fast path covers most uniform-precision evaluations.
+            assert!(
+                2 * fast > total,
+                "bits={bits}: {fast} of {total} on registers"
+            );
         }
     }
 }

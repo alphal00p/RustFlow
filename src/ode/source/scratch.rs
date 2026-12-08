@@ -18,7 +18,7 @@ use super::*;
 use rug::{Float as Mpfr, float::Round, ops::AssignRound};
 
 /// Center and radius of a ball held in registers or borrowed from storage.
-trait Parts {
+pub(in crate::ode) trait Parts {
     fn center(&self) -> &Mpfr;
     fn radius(&self) -> &Mpfr;
 }
@@ -34,9 +34,9 @@ impl Parts for RealBall {
     }
 }
 
-struct Packed {
-    center: Mpfr,
-    radius: Mpfr,
+pub(in crate::ode) struct Packed {
+    pub(in crate::ode) center: Mpfr,
+    pub(in crate::ode) radius: Mpfr,
 }
 
 impl Parts for Packed {
@@ -51,7 +51,7 @@ impl Parts for Packed {
 }
 
 impl Packed {
-    fn new(bits: u32) -> Self {
+    pub(in crate::ode) fn new(bits: u32) -> Self {
         Self {
             center: Mpfr::new(bits),
             radius: Mpfr::new(bits),
@@ -60,7 +60,7 @@ impl Packed {
 }
 
 /// Endpoint and packing registers shared by every ball operation.
-struct Registers {
+pub(in crate::ode) struct Registers {
     bits: u32,
     left_lower: Mpfr,
     left_upper: Mpfr,
@@ -90,7 +90,7 @@ directed!(sub, -);
 directed!(mul, *);
 
 impl Registers {
-    fn new(bits: u32) -> Self {
+    pub(in crate::ode) fn new(bits: u32) -> Self {
         let f = || Mpfr::new(bits);
         Self {
             bits,
@@ -107,7 +107,7 @@ impl Registers {
 
     /// `RealBall::lower_bound` and `upper_bound` at the uniform precision.
     #[inline]
-    fn bounds(lower: &mut Mpfr, upper: &mut Mpfr, ball: &impl Parts) {
+    pub(in crate::ode) fn bounds(lower: &mut Mpfr, upper: &mut Mpfr, ball: &impl Parts) {
         sub(lower, ball.center(), ball.radius(), Round::Down);
         add(upper, ball.center(), ball.radius(), Round::Up);
     }
@@ -137,6 +137,44 @@ impl Registers {
         true
     }
 
+    /// `ball::from_bounds(lo.mul_round(lo_arg, bits, Down),
+    /// hi.mul_round(hi_arg, bits, Up))` at the uniform precision `bits`.
+    /// Returns `false` (with `out` unspecified) exactly when the packing
+    /// falls outside the register fast path.
+    #[inline]
+    pub(in crate::ode) fn directed_product(
+        &mut self,
+        out: &mut Packed,
+        (lo, lo_arg): (&Mpfr, &Mpfr),
+        (hi, hi_arg): (&Mpfr, &Mpfr),
+    ) -> bool {
+        mul(&mut self.lower, lo, lo_arg, Round::Down);
+        mul(&mut self.upper, hi, hi_arg, Round::Up);
+        self.pack(out)
+    }
+
+    /// `RealBall::from_bounds(center.sub_round(radius, bits, Down),
+    /// center.add_round(radius, bits, Up))` for any input precisions.
+    /// Returns `false` (with `out` unspecified) exactly when the packing
+    /// falls outside the register fast path.
+    #[inline]
+    pub(in crate::ode) fn centered(
+        &mut self,
+        out: &mut Packed,
+        center: &Mpfr,
+        radius: &Mpfr,
+    ) -> bool {
+        sub(&mut self.lower, center, radius, Round::Down);
+        add(&mut self.upper, center, radius, Round::Up);
+        self.pack(out)
+    }
+
+    /// The uniform precision of every register.
+    #[inline]
+    pub(in crate::ode) fn bits(&self) -> u32 {
+        self.bits
+    }
+
     /// `multiply_by_point(interval, point)` in its point-multiplier branch.
     #[inline]
     fn multiply_by_point(&mut self, out: &mut Packed, interval: &RealBall, point: &RealBall) -> bool {
@@ -162,7 +200,13 @@ impl Registers {
 
     /// `ball::add` (or `ball::sub`) of two uniform-precision balls.
     #[inline]
-    fn combine(&mut self, out: &mut Packed, left: &impl Parts, right: &impl Parts, subtract: bool) -> bool {
+    pub(in crate::ode) fn combine(
+        &mut self,
+        out: &mut Packed,
+        left: &impl Parts,
+        right: &impl Parts,
+        subtract: bool,
+    ) -> bool {
         Self::bounds(&mut self.left_lower, &mut self.left_upper, left);
         Self::bounds(&mut self.right_lower, &mut self.right_upper, right);
         if subtract {
