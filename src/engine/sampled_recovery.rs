@@ -47,6 +47,7 @@ impl<'a> RecoveryGrid<'a> {
             }
             Some(outcome)
         };
+        workers.share_with_native_searches(context);
         let outcomes: Vec<_> = match workers.pool() {
             None => samples.iter().enumerate().map(evaluate).collect(),
             Some(pool) => pool.install(|| {

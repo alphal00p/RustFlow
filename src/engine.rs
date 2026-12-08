@@ -805,7 +805,7 @@ fn evaluate_samples_on(
 /// attempt, so later grids reuse the same threads and their allocator arenas
 /// instead of spawning a fresh pool per grid. A single worker runs on the
 /// calling thread; option validation rejects a zero count.
-pub(crate) struct SampleWorkers(Option<rayon::ThreadPool>);
+pub(crate) struct SampleWorkers(Option<std::sync::Arc<rayon::ThreadPool>>);
 
 impl SampleWorkers {
     pub(crate) fn new(workers: usize) -> Result<Self> {
@@ -815,12 +815,19 @@ impl SampleWorkers {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
-            .map(|pool| Self(Some(pool)))
+            .map(|pool| Self(Some(std::sync::Arc::new(pool))))
             .map_err(|e| Error::InvalidInput(e.to_string()))
     }
 
     pub(crate) fn pool(&self) -> Option<&rayon::ThreadPool> {
-        self.0.as_ref()
+        self.0.as_deref()
+    }
+
+    /// Let native searches of the fit in `context` use idle workers.
+    pub(crate) fn share_with_native_searches(&self, context: &RunContext) {
+        if let (Some(pool), Some(dags)) = (&self.0, context.symbolic_dags()) {
+            dags.attach_pool(pool);
+        }
     }
 
     /// Evaluate every sample, collecting the results in sample order.
@@ -1423,6 +1430,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
             if sampled_fit {
                 recovery.evaluate_samples(samples, workers, context, evaluate)
             } else {
+                workers.share_with_native_searches(context);
                 workers.map(samples, evaluate)
             }
         },

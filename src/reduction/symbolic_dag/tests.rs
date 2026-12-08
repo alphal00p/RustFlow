@@ -436,6 +436,99 @@ fn concurrent_builds_and_replays_are_deterministic() {
     }
 }
 
+/// Sharing leaf searches with idle workers of an attached pool reproduces
+/// the serial search: the same rules, guards and searched integrals, and the
+/// same prepared system. No other pool is created.
+#[test]
+fn native_searches_shared_with_idle_workers_reproduce_the_serial_graph() {
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap(),
+    );
+    let build = |family: &IntegralFamily, targets: &[Integral], helpers: usize| {
+        let dags = Arc::new(SymbolicDags::with_helpers(1, usize::MAX, helpers));
+        dags.attach_pool(&pool);
+        let context = RunContext::default().with_symbolic_dags(&dags);
+        let flow = prepare(family, targets, &Rational::from((1, 10)), &context);
+        let dag = only_entry(&dags).current().unwrap().unwrap();
+        let helped = dags.board().helped.load(Ordering::Relaxed);
+        (flow, dag.graph.to_parts(), helped)
+    };
+    // The sunrise has sectors with several denominator rays; the small
+    // vacuum sunset may have nothing to share.
+    for (family, targets, shares) in [
+        (sunrise(), sunrise_targets(), true),
+        (
+            sunset(),
+            vec![Integral(vec![2, 2, 1]), Integral(vec![1, 2, 2])],
+            false,
+        ),
+    ] {
+        let (serial_flow, (serial, serial_visited), none) = build(&family, &targets, 0);
+        let (flow, (shared, visited), helped) = build(&family, &targets, 3);
+        assert_eq!(none, 0);
+        assert!(!shares || helped > 0, "{}: nothing was shared", family.name);
+        assert_eq!(shared.rules, serial.rules);
+        assert_eq!(shared.residuals, serial.residuals);
+        assert_eq!(shared.nonzero_conditions, serial.nonzero_conditions);
+        assert_eq!(visited, serial_visited);
+        assert_eq!(flow.reduced.basis, serial_flow.reduced.basis);
+        assert_eq!(flow.reduced.matrix, serial_flow.reduced.matrix);
+        assert_eq!(flow.reduced.targets, serial_flow.reduced.targets);
+        assert_eq!(
+            flow.reduced.nonzero_conditions,
+            serial_flow.reduced.nonzero_conditions
+        );
+    }
+}
+
+/// Cancellation requested while leaf searches are shared stops the search
+/// with a cancellation error and leaves no open share behind.
+#[test]
+fn cancellation_stops_a_shared_native_search_cleanly() {
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap(),
+    );
+    let dags = Arc::new(SymbolicDags::with_helpers(1, usize::MAX, 3));
+    dags.attach_pool(&pool);
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let events = Arc::new(AtomicU64::new(0));
+    let (trigger, count) = (flag.clone(), events.clone());
+    let context = RunContext {
+        cancellation: crate::CancellationToken::from_flag(flag.clone()),
+        // Cancel inside the search, after it has started sharing.
+        progress: Some(Arc::new(move |event| {
+            if matches!(event, crate::Progress::ParametricReduction { .. })
+                && count.fetch_add(1, Ordering::Relaxed) == 2
+            {
+                trigger.store(true, Ordering::Relaxed);
+            }
+        })),
+    }
+    .with_symbolic_dags(&dags);
+    let outcome = PreparedFlow::new_at_epsilon(
+        &sunrise(),
+        &sunrise_targets(),
+        &KinematicPoint::default(),
+        &backend(),
+        &FlowOptions::default(),
+        &context,
+        &Rational::from((1, 10)),
+    );
+    assert!(events.load(Ordering::Relaxed) >= 3);
+    assert!(
+        matches!(outcome, Err(crate::Error::Cancelled)),
+        "{:?}",
+        outcome.err()
+    );
+    assert!(!dags.board().has_offers());
+}
+
 #[test]
 fn concurrent_fits_reproduce_the_single_worker_fit_bit_for_bit() {
     let family = sunset();

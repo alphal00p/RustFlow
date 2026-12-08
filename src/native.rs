@@ -4,11 +4,16 @@
 mod coefficient;
 mod graph_replay;
 mod modular_replay;
+pub(crate) mod parallel;
 mod parametric;
 mod raw_graph;
 mod substitution;
 mod support_probe;
 mod symmetry;
+
+/// Sector batches solved concurrently through shared fit workers. Each holds
+/// a transient exact elimination; a small wave bounds their peak memory.
+const SHARED_SECTOR_WAVE: usize = 8;
 
 use crate::family::{ConvertedFamily, substitute};
 use crate::reduction::{LinearCombination, Reduction, RustRedBackend};
@@ -743,6 +748,18 @@ fn solve<const N: usize>(
     } else {
         None
     };
+    // Within a fit, independent leaf searches are shared with sample workers
+    // that are blocked on a shared graph search or idle; no pool is created.
+    let dags = if pool.is_none() {
+        context.symbolic_dags()
+    } else {
+        None
+    };
+    let shared = dags
+        .as_ref()
+        .map_or_else(parallel::Workers::default, |dags| {
+            parallel::Workers::new(Some(dags.board()), dags.helpers())
+        });
     let mut last_saved = std::time::Instant::now();
     let mut completed_expansions = None;
     let mut frontier_cache = FrontierCache::default();
@@ -1046,17 +1063,11 @@ fn solve<const N: usize>(
                         bank.domains,
                         bank.domain_hits,
                     );
-                    let mut uncovered = Vec::new();
-                    for case in cases {
-                        context.cancellation.check()?;
-                        let target = std::array::from_fn(|i| case.integral().powers()[i].value());
-                        let Some(applied) = bank
-                            .try_reduce(target, &sources, solver, options.max_depth)
-                            .map_err(native_error)?
-                        else {
-                            uncovered.push(case);
-                            continue;
-                        };
+                    // An applied rule converted to this family, with its guards.
+                    let convert = |case: CoordinateCase<N>,
+                                   target: [i16; N],
+                                   applied: parametric::Applied<N>|
+                     -> Result<(Reduction, Vec<Atom>)> {
                         let (batch, _) = convert_batch(
                             rustred::solver::NumericResult {
                                 rules: vec![rustred::solver::RuleCandidate {
@@ -1072,6 +1083,79 @@ fn solve<const N: usize>(
                             },
                             family,
                         )?;
+                        let conditions = applied
+                            .conditions
+                            .iter()
+                            .map(|p| substitute(&p.to_expression(), &family.reverse))
+                            .collect();
+                        Ok((batch, conditions))
+                    };
+                    let target_of = |case: &CoordinateCase<N>| -> [i16; N] {
+                        std::array::from_fn(|i| case.integral().powers()[i].value())
+                    };
+                    // With shared workers, search the missing rays and then look
+                    // up and convert every case concurrently. The pass below
+                    // merges in case order exactly as the serial pass does; a
+                    // case whose ray was not searched is reduced there.
+                    let mut prepared = Vec::new();
+                    if shared.parallel() {
+                        let targets = cases.iter().map(target_of).collect::<Vec<_>>();
+                        bank.prepare(
+                            &targets,
+                            &sources,
+                            solver,
+                            options.max_depth,
+                            |rays, search| {
+                                shared.map(rays, |ray| {
+                                    context.cancellation.check().ok()?;
+                                    search(ray)
+                                })
+                            },
+                        )
+                        .map_err(native_error)?;
+                        let bank = &*bank;
+                        prepared = shared.map(&cases, |case| {
+                            context.cancellation.check().ok()?;
+                            let target = target_of(case);
+                            match bank.lookup(target, &sources, solver) {
+                                Err(error) => Some(Err(native_error(error))),
+                                Ok(parametric::Lookup::Unprepared) => None,
+                                Ok(parametric::Lookup::Missed) => Some(Ok(None)),
+                                Ok(parametric::Lookup::Applied(applied, domain)) => Some(
+                                    convert(case.clone(), target, applied)
+                                        .map(|converted| Some((converted, domain))),
+                                ),
+                            }
+                        });
+                    }
+                    let mut prepared = prepared.into_iter();
+                    let mut uncovered = Vec::new();
+                    for case in cases {
+                        context.cancellation.check()?;
+                        let target = target_of(&case);
+                        let (batch, conditions) = match prepared.next().flatten() {
+                            Some(looked) => match looked? {
+                                Some((converted, domain)) => {
+                                    bank.record(Some(domain));
+                                    converted
+                                }
+                                None => {
+                                    bank.record(None);
+                                    uncovered.push(case);
+                                    continue;
+                                }
+                            },
+                            None => {
+                                let Some(applied) = bank
+                                    .try_reduce(target, &sources, solver, options.max_depth)
+                                    .map_err(native_error)?
+                                else {
+                                    uncovered.push(case);
+                                    continue;
+                                };
+                                convert(case, target, applied)?
+                            }
+                        };
                         for terms in batch.rules.values() {
                             for integral in terms.keys() {
                                 let powers: [i16; N] =
@@ -1085,12 +1169,7 @@ fn solve<const N: usize>(
                         }
                         frontier_cache.insert_rules(&mut result, batch.rules);
                         result.nonzero_conditions.extend(batch.nonzero_conditions);
-                        result.nonzero_conditions.extend(
-                            applied
-                                .conditions
-                                .iter()
-                                .map(|p| substitute(&p.to_expression(), &family.reverse)),
-                        );
+                        result.nonzero_conditions.extend(conditions);
                         // Guards are conjunctive, and the checkpoint and
                         // published reduction already sort and deduplicate them.
                         compact_guards(&mut result.nonzero_conditions, &mut next_guard_compaction);
@@ -1138,7 +1217,14 @@ fn solve<const N: usize>(
             // Bounded waves retain at most native_workers completed batches.
             // Merge in stable order, preserving deterministic exact rules and
             // the same restart semantics as the sequential implementation.
-            for wave in jobs.chunks(options.native_workers) {
+            let wave_size = if pool.is_some() {
+                options.native_workers
+            } else if shared.parallel() {
+                SHARED_SECTOR_WAVE
+            } else {
+                1
+            };
+            for wave in jobs.chunks(wave_size) {
                 // Deliver every start event, and observe any cancellation it
                 // requests, before this wave searches: no progress callback
                 // runs concurrently with a worker's RustRed search. With one
@@ -1211,7 +1297,7 @@ fn solve<const N: usize>(
                 let solutions = if let Some(pool) = &pool {
                     pool.install(|| wave.par_iter().map(solve).collect::<Vec<_>>())
                 } else {
-                    wave.iter().map(solve).collect::<Vec<_>>()
+                    shared.map(wave, solve)
                 };
                 for ((sector, cases), solved) in wave.iter().zip(solutions) {
                     let (batch, completed, fresh) = solved?;

@@ -3,6 +3,28 @@
 ## Unreleased
 
 ### Changed
+- A shared symbolic reduction graph build shares its independent leaf searches with the fit's otherwise idle threads.
+  These are the denominator-ray searches of each parametric-rule wave and the sector batches of each `SectorReduced`
+  wave (eight per wave).
+  - Sample workers blocked on the build lock or a build permit help instead of sleeping, and idle threads of the sample
+    pool help through queued helper jobs. No second thread pool is created.
+  - The building thread claims items itself and waits only for helpers already running one, so a busy pool never
+    stalls a build. Helpers take no other locks and run under the builder's cooperative budgets.
+  - Results merge serially in item order, so graphs, guards and values are bit-identical to a serial build.
+    Cancellation withdraws the share before returning.
+  - Symmetry searches are not shared, since they take no measurable time.
+  - Ray searches scale sublinearly. Concurrent RustRed domain searches contend on atomic reference counts of shared
+    Symbolica polynomial contexts (`MultivariatePolynomial::replace`).
+
+  Measured on cold single-coordinate D186/D187 runs (eps = 1/160000, guard 0, order 80, `CPUQuota=1600%`,
+  `MemoryMax=5e9`), with 1 worker against 16:
+  - D186's part0 graph build fell from 324 s to 161 s (parametric rules from 222 s to 68 s), and the coordinate from
+    1310 s to 933 s. Peak cgroup memory went from 0.92 GB to 1.19 GB.
+  - D187's part0 build fell from 81 s to 42 s, and the coordinate from 1067 s to 844 s. Peak memory went from 0.51 GB
+    to 0.87 GB; most of that comes from the up to four concurrent family builds that 16 workers already allowed.
+  - Graph statistics (D186 part0: 190,855 rules, 14,799 guards, 125,549 coefficients) and values are bit-identical
+    across 1 and 16 workers and to the previous release. Cold 16-worker D21 and D216 fits are also bit-identical to the
+    previous release.
 - An ordinary auxiliary-mass solve matched by complete boundary regions now evaluates its infinity Frobenius basis at
   the transport precision, as the physical endpoint already was. A near-resonant recurrence can cancel tens of digits,
   and that basis feeds both the transported start and the nearer-match check. Boundary region data, recursive children

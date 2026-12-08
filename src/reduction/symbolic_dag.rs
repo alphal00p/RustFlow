@@ -150,12 +150,22 @@ pub struct SymbolicDags {
     replay: ReplayMode,
     tick: AtomicU64,
     stats: Mutex<DagStats>,
+    // Leaf searches offered to blocked and idle sample workers.
+    board: Arc<crate::native::parallel::Board>,
+    helpers: usize,
 }
 
 impl SymbolicDags {
     /// `builds` bounds concurrent raw searches, the dominant transient memory;
     /// `budget` bounds the retained graphs, least recently used first.
+    #[cfg(test)]
     pub(crate) fn new(builds: usize, budget: usize) -> Self {
+        Self::with_helpers(builds, budget, 0)
+    }
+
+    /// As [`Self::new`], letting each native search share its independent
+    /// leaf searches with up to `helpers` other fit workers.
+    pub(crate) fn with_helpers(builds: usize, budget: usize, helpers: usize) -> Self {
         Self {
             entries: Default::default(),
             permits: Mutex::new(builds.max(1)),
@@ -164,6 +174,8 @@ impl SymbolicDags {
             replay: test_replay().unwrap_or_default(),
             tick: AtomicU64::new(0),
             stats: Default::default(),
+            board: Default::default(),
+            helpers,
         }
     }
 
@@ -171,8 +183,30 @@ impl SymbolicDags {
     /// concurrent raw searches and 4 GiB of retained graphs. A raw search's
     /// transient sector solvers dominate the peak memory; only a few heavy
     /// families exist per fit, so more concurrent searches gain no time.
+    ///
+    /// Each search may share its leaf searches with the other `workers - 1`
+    /// sample workers while they are blocked on a search or idle.
     pub(crate) fn for_workers(workers: usize) -> Arc<Self> {
-        Arc::new(Self::new(workers.clamp(1, 4), 4 << 30))
+        Arc::new(Self::with_helpers(
+            workers.clamp(1, 4),
+            4 << 30,
+            workers.saturating_sub(1),
+        ))
+    }
+
+    /// Where native searches of this fit offer their leaf work.
+    pub(crate) fn board(&self) -> &Arc<crate::native::parallel::Board> {
+        &self.board
+    }
+
+    /// Other threads a native search of this fit may share leaf work with.
+    pub(crate) fn helpers(&self) -> usize {
+        self.helpers
+    }
+
+    /// Let idle workers of the fit's sample pool help native searches.
+    pub(crate) fn attach_pool(&self, pool: &Arc<rayon::ThreadPool>) {
+        self.board.attach_pool(pool);
     }
 
     #[cfg(test)]
@@ -211,10 +245,11 @@ impl SymbolicDags {
     }
 
     fn acquire(&self) -> Result<Permit<'_>> {
-        let mut free = self.permits.lock().map_err(poisoned)?;
-        while *free == 0 {
-            free = self.released.wait(free).map_err(poisoned)?;
-        }
+        // Waiters help running searches instead of sleeping.
+        let mut free = self
+            .board
+            .wait_helping(&self.permits, &self.released, |free| *free > 0)
+            .map_err(poisoned)?;
         *free -= 1;
         Ok(Permit(self))
     }
@@ -368,7 +403,12 @@ impl<'a> DagBackend<'a> {
         {
             return Ok(dag);
         }
-        let building = entry.build.lock().map_err(poisoned)?;
+        // A worker waiting for this family's search helps running searches.
+        let building = self
+            .dags
+            .board
+            .lock_helping(&entry.build)
+            .map_err(poisoned)?;
         let previous = entry.current()?;
         if let Some(dag) = &previous
             && dag.covers(targets)

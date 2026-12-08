@@ -258,13 +258,11 @@ impl<'a, const N: usize> Bank<'a, N> {
             missed: 0,
         }
     }
-    pub fn try_reduce(
-        &mut self,
-        target: [i16; N],
+    fn check_binding(
+        &self,
         sources: &SourceSystem<N>,
         solver: &SectorSolver<'_, N>,
-        depth: u32,
-    ) -> Result<Option<Applied<N>>, SolverError> {
+    ) -> Result<(), SolverError> {
         if !std::ptr::eq(self.sources, sources)
             || &self.order != solver.ordering()
             || self.visit_order.as_ref() != solver.source_visit_order()
@@ -273,6 +271,16 @@ impl<'a, const N: usize> Bank<'a, N> {
                 "parametric bank source/order mismatch".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Discover the shared four-line numerator domains once per bank.
+    fn ensure_generic(
+        &mut self,
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) {
         // Four-line paper sectors benefit from shared numerator domains as
         // well as shorter RHSs. Three-line measurements instead favored fixed
         // rays, so retain that strategy outside this measured tier.
@@ -299,6 +307,194 @@ impl<'a, const N: usize> Bank<'a, N> {
                 });
             }
         }
+    }
+
+    fn ray_of(solver: &SectorSolver<'_, N>, target: [i16; N]) -> [Option<i16>; N] {
+        std::array::from_fn(|i| (!solver.ordering().sector()[i]).then_some(target[i]))
+    }
+
+    /// Install a session ray for a missing `ray`, if the session has it.
+    fn find_shared(
+        &mut self,
+        ray: [Option<i16>; N],
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) -> bool {
+        let found = self
+            .memo
+            .as_ref()
+            .filter(|memo| memo.accepts(sources, solver, depth))
+            .and_then(|memo| memo.find(&self.order, &ray));
+        if let Some(rules) = found {
+            self.rays.insert(ray, memo::Rules::Shared(rules));
+        }
+        self.rays.contains_key(&ray)
+    }
+
+    /// Install the outcome of a fresh search of `ray`.
+    fn install(
+        &mut self,
+        ray: [Option<i16>; N],
+        (result, permit): RaySearch<N>,
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) {
+        let memo = self
+            .memo
+            .as_ref()
+            .filter(|memo| memo.accepts(sources, solver, depth));
+        self.generated += 1;
+        // Failed and empty searches stay local to the original solve.
+        // Finite search residuals never enter either rule table.
+        let (rules, effort) = result
+            .map(|result| (result.rules, result.stats.elapsed))
+            .unwrap_or_default();
+        self.rays.insert(
+            ray,
+            match (memo, permit) {
+                (Some(memo), Some(permit)) => memo.admit(&self.order, ray, rules, effort, permit),
+                _ => memo::Rules::Local(rules),
+            },
+        );
+    }
+
+    /// Search the rays `try_reduce` would search for `targets`, in that order,
+    /// with `map` running the independent searches, possibly concurrently.
+    /// The outcomes are installed in the serial order, so the rules, guards,
+    /// visited set and counters of the subsequent `try_reduce` calls equal a
+    /// serial pass. Session lookups run first; an admission can only change
+    /// which equal deterministic outcome is shared, never a rule.
+    pub fn prepare(
+        &mut self,
+        targets: &[[i16; N]],
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+        map: impl FnOnce(
+            &[[Option<i16>; N]],
+            &(dyn Fn(&[Option<i16>; N]) -> Option<RaySearch<N>> + Sync),
+        ) -> Vec<Option<RaySearch<N>>>,
+    ) -> Result<(), SolverError> {
+        self.check_binding(sources, solver)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.ensure_generic(sources, solver, depth);
+        let mut missing = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for &target in targets {
+            if let Some(rules) = &self.generic {
+                let mut covered = false;
+                for rule in rules.as_slice() {
+                    match apply(rule, target, sources, solver) {
+                        Ok(Some(_)) => {
+                            covered = true;
+                            break;
+                        }
+                        Ok(None) => {}
+                        // The serial pass reports this error at this target.
+                        Err(_) => return self.prepare_rays(missing, sources, solver, depth, map),
+                    }
+                }
+                if covered {
+                    continue;
+                }
+            }
+            let ray = Self::ray_of(solver, target);
+            if seen.insert(ray)
+                && !self.rays.contains_key(&ray)
+                && !self.find_shared(ray, sources, solver, depth)
+            {
+                missing.push(ray);
+            }
+        }
+        self.prepare_rays(missing, sources, solver, depth, map)
+    }
+
+    fn prepare_rays(
+        &mut self,
+        missing: Vec<[Option<i16>; N]>,
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+        map: impl FnOnce(
+            &[[Option<i16>; N]],
+            &(dyn Fn(&[Option<i16>; N]) -> Option<RaySearch<N>> + Sync),
+        ) -> Vec<Option<RaySearch<N>>>,
+    ) -> Result<(), SolverError> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // An invalid ray is left to the serial pass, which reports it.
+        let search = |ray: &[Option<i16>; N]| {
+            let case = CoordinateCase::new(*ray).ok()?;
+            Some(search_ray(solver, case.into(), depth))
+        };
+        let searched = map(&missing, &search);
+        // A skipped (invalid or cancelled) search is left to the serial pass.
+        for (ray, outcome) in missing.into_iter().zip(searched) {
+            if let Some(outcome) = outcome {
+                self.install(ray, outcome, sources, solver, depth);
+            }
+        }
+        Ok(())
+    }
+
+    /// The rule `try_reduce` would apply to `target`, without searching:
+    /// `Unprepared` if its ray has not been searched yet. Pure, so the
+    /// targets of one sector may be looked up concurrently.
+    pub fn lookup(
+        &self,
+        target: [i16; N],
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+    ) -> Result<Lookup<N>, SolverError> {
+        self.check_binding(sources, solver)?;
+        let four_lines = solver.ordering().sector().iter().filter(|&&v| v).count() == 4;
+        if self.generic.is_none() && four_lines {
+            return Ok(Lookup::Unprepared);
+        }
+        if let Some(rules) = &self.generic {
+            for rule in rules.as_slice() {
+                if let Some(result) = apply(rule, target, sources, solver)? {
+                    return Ok(Lookup::Applied(result, true));
+                }
+            }
+        }
+        let Some(rules) = self.rays.get(&Self::ray_of(solver, target)) else {
+            return Ok(Lookup::Unprepared);
+        };
+        for rule in rules.as_slice() {
+            if let Some(result) = apply(rule, target, sources, solver)? {
+                return Ok(Lookup::Applied(result, false));
+            }
+        }
+        Ok(Lookup::Missed)
+    }
+
+    /// Count a looked-up outcome as `try_reduce` counts it: `Some(domain)`
+    /// for an applied rule, `None` for a miss.
+    pub fn record(&mut self, applied: Option<bool>) {
+        match applied {
+            Some(domain) => {
+                self.domain_hits += usize::from(domain);
+                self.hits += 1;
+            }
+            None => self.missed += 1,
+        }
+    }
+
+    pub fn try_reduce(
+        &mut self,
+        target: [i16; N],
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) -> Result<Option<Applied<N>>, SolverError> {
+        self.check_binding(sources, solver)?;
+        self.ensure_generic(sources, solver, depth);
         if let Some(rules) = &self.generic {
             for rule in rules.as_slice() {
                 if let Some(result) = apply(rule, target, sources, solver)? {
@@ -308,42 +504,10 @@ impl<'a, const N: usize> Bank<'a, N> {
                 }
             }
         }
-        let ray = std::array::from_fn(|i| (!solver.ordering().sector()[i]).then_some(target[i]));
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.rays.entry(ray) {
-            let memo = self
-                .memo
-                .as_ref()
-                .filter(|memo| memo.accepts(sources, solver, depth));
-            if let Some(rules) = memo.and_then(|memo| memo.find(&self.order, &ray)) {
-                entry.insert(memo::Rules::Shared(rules));
-            } else {
-                let case = CoordinateCase::new(ray)?.into();
-                let (result, permit) = memo::solve_domains_checked(
-                    solver,
-                    vec![case],
-                    SectorSolveOptions {
-                        symbolic: SearchOptions {
-                            max_depth: Some(depth),
-                            ..Default::default()
-                        },
-                        numerical_depth: depth,
-                        max_symbolic_cases: Some(32),
-                        ..Default::default()
-                    },
-                );
-                self.generated += 1;
-                // Failed and empty searches stay local to the original solve.
-                // Finite search residuals never enter either rule table.
-                let (rules, effort) = result
-                    .map(|result| (result.rules, result.stats.elapsed))
-                    .unwrap_or_default();
-                entry.insert(match (memo, permit) {
-                    (Some(memo), Some(permit)) => {
-                        memo.admit(&self.order, ray, rules, effort, permit)
-                    }
-                    _ => memo::Rules::Local(rules),
-                });
-            }
+        let ray = Self::ray_of(solver, target);
+        if !self.rays.contains_key(&ray) && !self.find_shared(ray, sources, solver, depth) {
+            let searched = search_ray(solver, CoordinateCase::new(ray)?.into(), depth);
+            self.install(ray, searched, sources, solver, depth);
         }
         for rule in self.rays[&ray].as_slice() {
             if let Some(result) = apply(rule, target, sources, solver)? {
@@ -354,6 +518,44 @@ impl<'a, const N: usize> Bank<'a, N> {
         self.missed += 1;
         Ok(None)
     }
+}
+
+/// A bank lookup without search.
+pub(super) enum Lookup<const N: usize> {
+    /// A rule applies; `true` for a shared numerator domain.
+    Applied(Applied<N>, bool),
+    /// Every prepared rule was checked and none applies.
+    Missed,
+    /// The target's ray (or the sector's domains) has not been searched.
+    Unprepared,
+}
+
+/// The outcome of one fresh ray search and its probe provenance.
+pub(super) type RaySearch<const N: usize> = (
+    Result<rustred::solver::SectorDomainSolution<N>, rustred::solver::SectorSolveError<N>>,
+    Option<memo::ProbePermit>,
+);
+
+/// One fresh, closed RustRed search of a denominator ray. Independent of
+/// every bank, so searches of distinct rays may run concurrently.
+fn search_ray<const N: usize>(
+    solver: &SectorSolver<'_, N>,
+    case: rustred::solver::Case<N>,
+    depth: u32,
+) -> RaySearch<N> {
+    memo::solve_domains_checked(
+        solver,
+        vec![case],
+        SectorSolveOptions {
+            symbolic: SearchOptions {
+                max_depth: Some(depth),
+                ..Default::default()
+            },
+            numerical_depth: depth,
+            max_symbolic_cases: Some(32),
+            ..Default::default()
+        },
+    )
 }
 #[cfg(test)]
 #[path = "parametric_tests.rs"]

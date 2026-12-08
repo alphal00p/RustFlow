@@ -76,6 +76,13 @@ Rules are only ever added for integrals that had none, so the graph grows monoto
 - Each family has a build lock (single flight). Waiting coordinates replay the finished snapshot instead of searching again.
 - At most `min(workers, 4)` builds run at once, bounded by permits. Beyond four concurrent builds, the extra live graphs and their peak allocations cost more memory than the builds gain in time.
 - Inside the sample workers' rayon pool, a build runs on a detached scoped thread, so a waiting worker never steals and blocks on another family's build.
+- A build shares its independent leaf searches with the fit's otherwise idle threads (`native/parallel.rs`). These are the denominator rays of a parametric-rule wave (searched before the wave's serial merge) and the sector batches of a `SectorReduced` wave (eight per wave).
+  - Two kinds of thread help. Sample workers blocked on a build lock or a build permit help instead of sleeping. Idle threads of the sample pool help through at most one queued helper job per pool thread.
+  - No second thread pool is created, and at most `workers - 1` helpers run a share at once.
+  - The building thread claims items itself until none remain. It then waits only for helpers already running an item, so a busy pool never stalls a build.
+  - A helper never takes another lock, and it runs items under the builder's captured cooperative budgets. Results return in item order and are merged serially exactly as before. The graph, its guards and every replayed value are therefore bit-identical to a serial build, and a cancelled build withdraws its share before returning.
+  - The sector solvers and banks stay with the building thread, so sharing adds only the in-flight searches' working memory.
+  - Ray searches scale sublinearly: concurrent RustRed domain searches contend on shared Symbolica polynomial contexts (atomic reference counts in `MultivariatePolynomial::replace`). Symmetry searches are not shared; they take no measurable time.
 - `match_boundary` visits sibling recursive requests from a rotation derived from eps. Concurrent coordinates therefore start on different families, while the result order stays fixed.
 - Snapshots are `Arc`s that are extended in place when unshared.
 - The table is bounded by a 4 GiB footprint estimate with least-recently-used eviction of entries that are not being built.
