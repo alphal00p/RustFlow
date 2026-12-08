@@ -4,7 +4,10 @@ use crate::frobenius::FrobeniusBasis;
 use crate::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use symbolica::prelude::*;
 
@@ -871,7 +874,7 @@ impl RecursiveBoundary<'_> {
             ..
         } = planned;
         let mut values = BTreeMap::new();
-        let mut evaluate = |request: &BoundaryRequestFamily, defer: bool| -> Result<()> {
+        let evaluate = |request: &BoundaryRequestFamily, defer: bool| {
             self.context.cancellation.check()?;
             let (targets, keys): (Vec<_>, Vec<_>) = request
                 .targets
@@ -881,10 +884,7 @@ impl RecursiveBoundary<'_> {
             let evaluated = crate::reduction::with_busy_deferral(defer, || {
                 self.evaluate_many(&request.family, &targets, epsilon, p)
             })?;
-            for (key, value) in keys.into_iter().zip(evaluated) {
-                values.insert(key, value);
-            }
-            Ok(())
+            Ok::<_, Error>(keys.into_iter().zip(evaluated).collect::<Vec<_>>())
         };
         // Sibling families are independent and their values are stored by
         // key, so their order does not change any value. Concurrent
@@ -900,23 +900,48 @@ impl RecursiveBoundary<'_> {
             .iter()
             .chain(&requests[..start])
             .collect::<Vec<_>>();
+        let dags = self.context.symbolic_dags();
         while !queue.is_empty() {
+            // Workers that finished their own coordinate may evaluate
+            // siblings of this pass. A failure stops the pass from starting
+            // further siblings; the first failure in walk order is returned,
+            // as if the walk had stopped there.
+            let failed = AtomicBool::new(false);
+            let pass = |request: &&BoundaryRequestFamily| {
+                if failed.load(Ordering::Acquire) {
+                    return None;
+                }
+                let outcome = evaluate(request, true);
+                if outcome
+                    .as_ref()
+                    .is_err_and(|error| !crate::reduction::is_busy_shared_graph(error))
+                {
+                    failed.store(true, Ordering::Release);
+                }
+                Some(outcome)
+            };
+            let outcomes = match &dags {
+                Some(dags) => dags.siblings().map(&queue, pass),
+                None => queue.iter().map(pass).collect(),
+            };
             let mut deferred = Vec::new();
             let mut progressed = false;
-            for request in queue {
-                match evaluate(request, true) {
-                    Err(error) if crate::reduction::is_busy_shared_graph(&error) => {
+            for (request, outcome) in queue.into_iter().zip(outcomes) {
+                match outcome {
+                    Some(Err(error)) if crate::reduction::is_busy_shared_graph(&error) => {
                         deferred.push(request);
                     }
-                    result => {
-                        result?;
+                    Some(result) => {
+                        values.extend(result?);
                         progressed = true;
                     }
+                    // Only siblings after a failure are skipped.
+                    None => deferred.push(request),
                 }
             }
             if !progressed && let Some(first) = deferred.first() {
                 // Every remaining sibling waits for another worker's build.
-                evaluate(first, false)?;
+                values.extend(evaluate(first, false)?);
                 deferred.remove(0);
             }
             queue = deferred;

@@ -198,6 +198,12 @@ impl Board {
         }
     }
 
+    /// Run offered leaf work on an idle sample worker that holds no lock or
+    /// state of its own. Returns whether any item ran.
+    pub(crate) fn help_idle(&self) -> bool {
+        self.help_any()
+    }
+
     /// Help with offered work, or sleep briefly if none is offered.
     fn help_or_wait(&self) {
         if self.help_any() {

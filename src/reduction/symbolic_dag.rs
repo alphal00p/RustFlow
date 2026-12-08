@@ -183,6 +183,8 @@ pub struct SymbolicDags {
     // Leaf searches offered to blocked and idle sample workers.
     board: Arc<crate::native::parallel::Board>,
     helpers: usize,
+    // Sibling boundary families offered to finished sample workers.
+    siblings: super::SiblingBoard,
 }
 
 impl SymbolicDags {
@@ -206,6 +208,7 @@ impl SymbolicDags {
             stats: Default::default(),
             board: Default::default(),
             helpers,
+            siblings: Default::default(),
         }
     }
 
@@ -227,6 +230,12 @@ impl SymbolicDags {
     /// Where native searches of this fit offer their leaf work.
     pub(crate) fn board(&self) -> &Arc<crate::native::parallel::Board> {
         &self.board
+    }
+
+    /// Where recursive boundaries of this fit offer their sibling families
+    /// to finished sample workers.
+    pub(crate) fn siblings(&self) -> &super::SiblingBoard {
+        &self.siblings
     }
 
     /// Other threads a native search of this fit may share leaf work with.

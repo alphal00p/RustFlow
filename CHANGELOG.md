@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Changed
+- Sample workers that have finished their own coordinate evaluate the remaining sibling boundary families of
+  coordinates still running in the same fit grid, and otherwise the native leaf work those coordinates offer. Near the
+  end of a grid most workers used to sit idle while a few walked long sibling lists alone.
+  - A recursive boundary offers each pass over its sibling families on a fit-scoped board. Its own thread claims
+    siblings until none remain, then waits only for siblings that helpers have already started. Values are stored by
+    key and processed in walk order, so results are bit-identical to a single-threaded walk. A failure stops further
+    siblings from starting, and the first failure in walk order is returned; a panic resumes on the owning thread
+    after every running sibling has finished.
+  - Deadlock freedom: a worker helps only once every coordinate of the grid has started and only when no coordinate
+    of its own is still running further down its stack; a sibling running on a helper walks its own siblings itself
+    instead of offering them. Each helper evaluates one sibling at a time on a thread whose own coordinate has already
+    released its working set.
 - A recursive region boundary builds the infinity Frobenius basis at the full series order once instead of twice.
   The boundary plan is now made from an order-8 prefix of the basis, the full basis is built after the recursive
   children have run, and the constants are matched against it. Previously the full basis was built to plan the

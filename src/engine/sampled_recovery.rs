@@ -35,7 +35,14 @@ impl<'a> RecoveryGrid<'a> {
         context: &RunContext,
         evaluate: impl Fn((usize, &Rational)) -> Result<Vec<ComplexFloat>> + Sync,
     ) -> Result<Vec<Vec<ComplexFloat>>> {
+        // Workers that finish their own coordinate evaluate the sibling
+        // families of coordinates still running, or their native leaf work.
+        let dags = context.symbolic_dags();
+        let grid = dags
+            .as_ref()
+            .map(|dags| dags.siblings().grid(samples.len()));
         let evaluate = |sample| {
+            let running = grid.as_ref().map(|grid| grid.start());
             if self.failed.load(Ordering::Acquire) {
                 return None;
             }
@@ -44,6 +51,12 @@ impl<'a> RecoveryGrid<'a> {
                 // Let in-flight work finish, but stop admitting nodes and local
                 // retries once an actual coordinate has failed.
                 self.failed.store(true, Ordering::Release);
+            }
+            drop(running);
+            if let (Some(grid), Some(dags)) = (&grid, &dags)
+                && !self.failed.load(Ordering::Acquire)
+            {
+                grid.help_remaining(|| dags.board().help_idle());
             }
             Some(outcome)
         };
