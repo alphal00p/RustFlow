@@ -361,7 +361,8 @@ impl<'a, const N: usize> Bank<'a, N> {
     }
 
     /// Search the rays `try_reduce` would search for `targets`, in that order,
-    /// with `map` running the independent searches, possibly concurrently.
+    /// with `map` running the independent searches, possibly concurrently and
+    /// with solvers equal to `solver` over equal copies of `sources`.
     /// The outcomes are installed in the serial order, so the rules, guards,
     /// visited set and counters of the subsequent `try_reduce` calls equal a
     /// serial pass. Session lookups run first; an admission can only change
@@ -374,7 +375,7 @@ impl<'a, const N: usize> Bank<'a, N> {
         depth: u32,
         map: impl FnOnce(
             &[[Option<i16>; N]],
-            &(dyn Fn(&[Option<i16>; N]) -> Option<RaySearch<N>> + Sync),
+            &(dyn Fn(&SectorSolver<'_, N>, &[Option<i16>; N]) -> Option<RaySearch<N>> + Sync),
         ) -> Vec<Option<RaySearch<N>>>,
     ) -> Result<(), SolverError> {
         self.check_binding(sources, solver)?;
@@ -421,14 +422,15 @@ impl<'a, const N: usize> Bank<'a, N> {
         depth: u32,
         map: impl FnOnce(
             &[[Option<i16>; N]],
-            &(dyn Fn(&[Option<i16>; N]) -> Option<RaySearch<N>> + Sync),
+            &(dyn Fn(&SectorSolver<'_, N>, &[Option<i16>; N]) -> Option<RaySearch<N>> + Sync),
         ) -> Vec<Option<RaySearch<N>>>,
     ) -> Result<(), SolverError> {
         if missing.is_empty() {
             return Ok(());
         }
         // An invalid ray is left to the serial pass, which reports it.
-        let search = |ray: &[Option<i16>; N]| {
+        // `map` may search with another solver equal to `solver`.
+        let search = |solver: &SectorSolver<'_, N>, ray: &[Option<i16>; N]| {
             let case = CoordinateCase::new(*ray).ok()?;
             Some(search_ray(solver, case.into(), depth))
         };

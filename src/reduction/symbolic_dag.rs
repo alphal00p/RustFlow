@@ -33,8 +33,9 @@
 //! pool, so waiting cannot deadlock.
 use super::*;
 use crate::native::{EpsilonFiber, ExactSubstitution, RawGraph, RawReplay, RawSearch, ReplayMode};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 
 #[cfg(test)]
 mod tests;
@@ -45,6 +46,35 @@ mod tests;
 pub struct NativeDagProfile<'a> {
     pub(crate) backend: &'a RustRedBackend,
     pub(crate) substitution: ExactSubstitution,
+}
+
+thread_local! {
+    /// Whether a search of this thread that would wait for another thread's
+    /// build of the same family returns [`BUSY_SHARED_GRAPH`] instead.
+    static DEFER_BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Prefix of the error returned instead of waiting for another thread's
+/// build of the same family, when deferral is enabled on this thread.
+pub(crate) const BUSY_SHARED_GRAPH: &str = "shared symbolic reduction graph is being built";
+
+pub(crate) fn is_busy_shared_graph(error: &Error) -> bool {
+    matches!(error, Error::Reduction(message) if message.starts_with(BUSY_SHARED_GRAPH))
+}
+
+/// Run `f` with deferral of busy shared graphs enabled or disabled on this
+/// thread, restoring the previous setting afterwards (also when unwinding).
+/// A caller with independent work enables it while it only prepares a flow,
+/// and disables it before work that must not be abandoned.
+pub(crate) fn with_busy_deferral<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFER_BUSY.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(DEFER_BUSY.with(|flag| flag.replace(enabled)));
+    f()
 }
 
 /// Replays that expose unsearched leaves extend the graph at most this many
@@ -405,12 +435,25 @@ impl<'a> DagBackend<'a> {
         {
             return Ok(dag);
         }
-        // A worker waiting for this family's search helps running searches.
-        let building = self
-            .dags
-            .board
-            .lock_helping(&entry.build)
-            .map_err(poisoned)?;
+        // A worker waiting for this family's search helps running searches,
+        // unless it has independent work to do first.
+        let building = if DEFER_BUSY.with(Cell::get) {
+            match entry.build.try_lock() {
+                Ok(building) => building,
+                Err(TryLockError::WouldBlock) => {
+                    return Err(Error::Reduction(format!(
+                        "{BUSY_SHARED_GRAPH}: {}",
+                        entry.label
+                    )));
+                }
+                Err(TryLockError::Poisoned(error)) => return Err(poisoned(error)),
+            }
+        } else {
+            self.dags
+                .board
+                .lock_helping(&entry.build)
+                .map_err(poisoned)?
+        };
         let previous = entry.current()?;
         if let Some(dag) = &previous
             && dag.covers(targets)

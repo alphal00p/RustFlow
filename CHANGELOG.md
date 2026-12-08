@@ -3,6 +3,36 @@
 ## Unreleased
 
 ### Changed
+- Concurrent coordinates of a fit wait less for one another's shared symbolic reduction graph builds, and those builds
+  use their helpers better. Graphs, guards and values are unchanged.
+  - A recursive boundary defers a sibling request whose family another worker is building and evaluates its other
+    siblings first. It waits (and helps) only when every remaining sibling is busy. Matching uses the request order, so
+    the visiting order changes no value.
+  - Within a fit grid, coordinate `i` of `n` starts its sibling walk `i/n` of the way through the siblings, instead of at
+    an eps-hashed offset that often started several coordinates on the same family.
+  - Shared ray and sector searches no longer contend on Symbolica reference counts. Every polynomial clone writes the
+    reference count of its shared context, and helpers searching with the builder's solver spent about a quarter of
+    their time on that one cache line (`MultivariatePolynomial::replace`). A helper now searches with its own solver,
+    built with the builder's configuration over its own copy of the family's sources (about 1.3 ms per copy, kept per
+    helper slot for the fit, and about 0.6 ms per solver).
+  - The root rows of a forward exact frontier expansion are shared with idle workers like leaf searches. The
+    coefficients the rows can use are first converted once, in shared chunks, and the rows then read them without
+    cloning, each helper with its own coefficient field. One dominant row still runs on one thread (in D186's part0
+    graph, 32.5 s of the 47 s of row work).
+
+  Measured on cold 16-worker D186/D187 full fits (guard 0, order 80, `CPUQuota=1600%`, `MemoryMax=5e9`,
+  `MemorySwapMax=0`) on a shared host whose load varied from about 55 to 300, so walls vary by up to 40 s per grid
+  between identical runs:
+  - Deferral and spread starts alone took D186 from 965 s to 915 s and D187 from 1014 s to 973 s.
+  - With every change, D186's part0 graph build fell from 160.6 s to 119-133 s; its parametric-ray stretches are about
+    40% shorter. The final fits took 958 s (D186; grids 569 s and 388 s) and 1021 s (D187; 672 s and 348 s), with
+    peaks of 3.82/4.01 GB, on a busier host. A paired D187 run on the same host state took 649 s for the first grid
+    with the helper copies, against 659 s without them.
+  - Results are byte-identical to the fits with deferral and spread starts alone, and agree with the sealed Cycle 3
+    fits as before (43.3/43.5 digits at `eps^-1`, 34.2/34.2 at `eps^0`, 20 verified digits). Cold 16-worker D21 and
+    D216 fits are bit-identical to the previous release.
+  - Neither fit reaches 900 s. D187's first grid waits on single ray searches of 3-20 s each in a few boundary
+    families, and D186's part0 build on one 32.5 s frontier row; no helper can split either.
 - An automatic fit's peak memory no longer grows with recursion depth. Each worker held, on every ancestor flow,
   numerical working sets that its recursive children never read; a worker now holds them only for the active flow.
   - A region boundary releases the infinity Frobenius basis while its recursive children run and rebuilds it,

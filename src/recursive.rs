@@ -45,6 +45,8 @@ pub struct RecursiveBoundary<'a> {
     ancestry: Vec<BTreeSet<String>>,
     terminal: Option<&'a dyn TerminalProvider>,
     vacuum_ft: Arc<crate::ft::FtEvaluator<'a>>,
+    /// This coordinate's index among a fit grid's concurrent coordinates.
+    coordinate: Option<(usize, usize)>,
 }
 impl<'a> RecursiveBoundary<'a> {
     pub fn new(
@@ -62,6 +64,7 @@ impl<'a> RecursiveBoundary<'a> {
             ancestry: vec![],
             terminal: None,
             vacuum_ft: Arc::new(crate::ft::FtEvaluator::new(backend, context)),
+            coordinate: None,
         }
     }
     pub fn with_terminal(mut self, terminal: &'a dyn TerminalProvider) -> Self {
@@ -91,8 +94,20 @@ impl<'a> RecursiveBoundary<'a> {
     }
     /// Start a coordinate with its own epsilon-specific AMF flows and values.
     /// The exact unsampled flows, region algebra and FT evaluator remain shared.
+    #[cfg(test)]
     pub(crate) fn sampled_coordinate(&self) -> Self {
         Self {
+            coordinate: None,
+            ..self.sampled_coordinate_at(0, 1)
+        }
+    }
+
+    /// As [`Self::sampled_coordinate`], for coordinate `index` of `total`
+    /// concurrently evaluated coordinates. Their recursive sibling walks start
+    /// at evenly spread siblings.
+    pub(crate) fn sampled_coordinate_at(&self, index: usize, total: usize) -> Self {
+        Self {
+            coordinate: Some((index, total.max(1))),
             backend: self.backend,
             options: self.options,
             context: self.context,
@@ -121,6 +136,7 @@ impl<'a> RecursiveBoundary<'a> {
             ancestry,
             terminal: self.terminal,
             vacuum_ft: self.vacuum_ft.clone(),
+            coordinate: self.coordinate,
         }
     }
     pub fn evaluate(
@@ -181,7 +197,9 @@ impl<'a> RecursiveBoundary<'a> {
                 return Err(Error::Limit("boundary recursion exceeds 32 levels".into()));
             }
             let custom = if let Some(provider) = self.terminal {
-                provider.evaluate(family, &target, epsilon, p)?
+                crate::reduction::with_busy_deferral(false, || {
+                    provider.evaluate(family, &target, epsilon, p)
+                })?
             } else {
                 None
             };
@@ -221,12 +239,10 @@ impl<'a> RecursiveBoundary<'a> {
                     .count()
                     == 1
             {
-                Some(self.vacuum_ft.evaluate(
-                    family,
-                    &target,
-                    epsilon,
-                    &self.numerical_options(p),
-                )?)
+                Some(crate::reduction::with_busy_deferral(false, || {
+                    self.vacuum_ft
+                        .evaluate(family, &target, epsilon, &self.numerical_options(p))
+                })?)
             } else {
                 None
             };
@@ -342,7 +358,11 @@ impl<'a> RecursiveBoundary<'a> {
                     options: &options,
                     ..child
                 };
-                prepared.evaluate(epsilon, &options, &provider, self.context)
+                // Only the preparation above may be deferred for a busy
+                // shared graph; the flow itself always completes.
+                crate::reduction::with_busy_deferral(false, || {
+                    prepared.evaluate(epsilon, &options, &provider, self.context)
+                })
             };
             let values = if self.terminal.is_none() {
                 crate::sample_checkpoint::evaluate_boundary(
@@ -728,22 +748,55 @@ impl RecursiveBoundary<'_> {
             ..
         } = planned;
         let mut values = BTreeMap::new();
-        // Sibling families are independent and their values are stored by
-        // key. Concurrent coordinates start at different siblings, so cold
-        // shared reduction graphs of different families build in parallel
-        // instead of every worker queuing behind the same family.
-        let start = sibling_offset(epsilon, requests.len());
-        for request in requests[start..].iter().chain(&requests[..start]) {
+        let mut evaluate = |request: &BoundaryRequestFamily, defer: bool| -> Result<()> {
             self.context.cancellation.check()?;
             let (targets, keys): (Vec<_>, Vec<_>) = request
                 .targets
                 .iter()
                 .map(|(target, key)| (target.clone(), key.clone()))
                 .unzip();
-            let evaluated = self.evaluate_many(&request.family, &targets, epsilon, p)?;
+            let evaluated = crate::reduction::with_busy_deferral(defer, || {
+                self.evaluate_many(&request.family, &targets, epsilon, p)
+            })?;
             for (key, value) in keys.into_iter().zip(evaluated) {
                 values.insert(key, value);
             }
+            Ok(())
+        };
+        // Sibling families are independent and their values are stored by
+        // key, so their order does not change any value. Concurrent
+        // coordinates start at evenly spread siblings, so cold shared
+        // reduction graphs of different families build in parallel. A sibling
+        // whose graph another worker is building is deferred while other
+        // siblings remain; only then does this worker wait (and help).
+        let start = match self.coordinate {
+            Some((index, total)) => spread_sibling_offset(index, total, requests.len()),
+            None => hashed_sibling_offset(epsilon, requests.len()),
+        };
+        let mut queue = requests[start..]
+            .iter()
+            .chain(&requests[..start])
+            .collect::<Vec<_>>();
+        while !queue.is_empty() {
+            let mut deferred = Vec::new();
+            let mut progressed = false;
+            for request in queue {
+                match evaluate(request, true) {
+                    Err(error) if crate::reduction::is_busy_shared_graph(&error) => {
+                        deferred.push(request);
+                    }
+                    result => {
+                        result?;
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed && let Some(first) = deferred.first() {
+                // Every remaining sibling waits for another worker's build.
+                evaluate(first, false)?;
+                deferred.remove(0);
+            }
+            queue = deferred;
         }
         for (component, region, jacobian, terms) in pending {
             for (k, products) in terms.coefficients.iter().enumerate() {
@@ -766,14 +819,23 @@ impl RecursiveBoundary<'_> {
     }
 }
 
-/// A deterministic starting sibling for a coordinate.
-fn sibling_offset(epsilon: &Rational, siblings: usize) -> usize {
+/// A deterministic starting sibling for a coordinate without a grid index.
+fn hashed_sibling_offset(epsilon: &Rational, siblings: usize) -> usize {
     if siblings < 2 {
         return 0;
     }
     let digest = blake3::hash(epsilon.to_string().as_bytes());
     let word = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes"));
     (word % siblings as u64) as usize
+}
+
+/// Coordinate `index` of `total` starts `index/total` of the way through
+/// its siblings, so concurrent coordinates partition the sibling list evenly.
+fn spread_sibling_offset(index: usize, total: usize, siblings: usize) -> usize {
+    if siblings < 2 || total < 2 {
+        return 0;
+    }
+    (index % total) * siblings / total
 }
 
 fn match_region_constants(
@@ -1164,6 +1226,24 @@ mod arithmetic_guard_tests {
             ..FlowOptions::default()
         };
         assert!(overflow.validate().is_err());
+    }
+
+    #[test]
+    fn concurrent_coordinates_start_at_evenly_spread_siblings() {
+        // Sixteen coordinates over 52 siblings start 3 or 4 siblings apart.
+        let starts = (0..16)
+            .map(|index| spread_sibling_offset(index, 16, 52))
+            .collect::<Vec<_>>();
+        assert_eq!(starts[0], 0);
+        assert!(starts.windows(2).all(|w| matches!(w[1] - w[0], 3 | 4)));
+        assert!(starts.iter().all(|&start| start < 52));
+        // With fewer siblings than coordinates every sibling is a start.
+        let few = (0..16)
+            .map(|index| spread_sibling_offset(index, 16, 5))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(few.len(), 5);
+        assert_eq!(spread_sibling_offset(3, 1, 52), 0);
+        assert_eq!(spread_sibling_offset(3, 16, 1), 0);
     }
 
     #[test]

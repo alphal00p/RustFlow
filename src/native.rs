@@ -122,6 +122,31 @@ fn cut_stage_key(key: String, cuts: Option<&str>) -> String {
         },
     )
 }
+/// `search` on a helper thread with a solver equal to `solver`, built with
+/// `config` over the helper's own copy of the sources ([`parallel::Workers::with_copy`]),
+/// so that its polynomial clones touch no reference count the searching
+/// thread or other helpers write. Falls back to `solver` if no copy or
+/// configuration is available. Both solvers search identically.
+fn search_with_own_solver<const N: usize, R>(
+    shared: &parallel::Workers<'_>,
+    key: [u8; 32],
+    copy_sources: impl FnOnce() -> Option<SourceSystem<N>>,
+    sector: [bool; N],
+    config: Option<&SectorConfig<N>>,
+    solver: &SectorSolver<'_, N>,
+    search: impl FnOnce(&SectorSolver<'_, N>) -> R,
+) -> R {
+    shared.with_copy(key, copy_sources, |copy| {
+        match copy
+            .zip(config)
+            .and_then(|(copy, config)| SectorSolver::new(copy, sector, config.clone()).ok())
+        {
+            Some(own) => search(&own),
+            None => search(solver),
+        }
+    })
+}
+
 fn native_error(error: impl std::fmt::Display) -> Error {
     Error::Reduction(error.to_string())
 }
@@ -716,6 +741,23 @@ fn solve<const N: usize>(
         )
     });
     let mut solvers = BTreeMap::new();
+    // The configuration each solver was built with, so that a helper can
+    // build an identical solver over its own copy of the sources.
+    let mut solver_configs = BTreeMap::new();
+    let copy_key = *blake3::hash(
+        format!(
+            "native sources\0{N}\0{}\0{}",
+            options.include_lorentz,
+            family.family.fingerprint()
+        )
+        .as_bytes(),
+    )
+    .as_bytes();
+    // A helper's own copy of the sources: its polynomials share no context,
+    // and so no reference count, with this thread's.
+    let copy_sources = || {
+        SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz).ok()
+    };
     let mut parametric_banks = BTreeMap::new();
     let mut symmetry_bank = if options.symmetry_rules {
         context.cancellation.check()?;
@@ -963,26 +1005,20 @@ fn solve<const N: usize>(
                 if let std::collections::btree_map::Entry::Vacant(entry) = solvers.entry(sector) {
                     #[cfg(test)]
                     level_hooks::built(&level_hooks::SOLVERS, &sector);
-                    entry.insert(
-                        SectorSolver::new(
-                            &sources,
-                            sector,
-                            SectorConfig {
-                                deltas,
-                                zero_sectors: zero.clone(),
-                                permutation: patterns.get(&sector).and_then(|p| p.as_ref()).map(
-                                    |p| {
-                                        p.permutation()
-                                            .try_into()
-                                            .expect("bubble permutation arity")
-                                    },
-                                ),
-                                numerical_exact_backend: NumericalExactBackend::SparseFactorized,
-                                ..Default::default()
-                            },
-                        )
-                        .map_err(native_error)?,
-                    );
+                    let config = SectorConfig {
+                        deltas,
+                        zero_sectors: zero.clone(),
+                        permutation: patterns.get(&sector).and_then(|p| p.as_ref()).map(|p| {
+                            p.permutation()
+                                .try_into()
+                                .expect("bubble permutation arity")
+                        }),
+                        numerical_exact_backend: NumericalExactBackend::SparseFactorized,
+                        ..Default::default()
+                    };
+                    solver_configs.insert(sector, config.clone());
+                    entry
+                        .insert(SectorSolver::new(&sources, sector, config).map_err(native_error)?);
                 }
                 if let Some(bank) = &mut symmetry_bank {
                     let started = std::time::Instant::now();
@@ -1106,9 +1142,20 @@ fn solve<const N: usize>(
                             solver,
                             options.max_depth,
                             |rays, search| {
-                                shared.map(rays, |ray| {
+                                shared.map_on(rays, |ray, helper| {
                                     context.cancellation.check().ok()?;
-                                    search(ray)
+                                    if !helper {
+                                        return search(solver, ray);
+                                    }
+                                    search_with_own_solver(
+                                        &shared,
+                                        copy_key,
+                                        copy_sources,
+                                        sector,
+                                        solver_configs.get(&sector),
+                                        solver,
+                                        |own| search(own, ray),
+                                    )
                                 })
                             },
                         )
@@ -1238,66 +1285,88 @@ fn solve<const N: usize>(
                     // A progress callback may request cancellation itself.
                     context.cancellation.check()?;
                 }
-                let solve = |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>)| -> Result<(
-                    Reduction,
-                    Progress,
-                    Option<FreshBatch<N>>,
-                )> {
-                    context.cancellation.check()?;
-                    let solver = &solvers[sector];
-                    // Session replay is exact only for this constructor and
-                    // these search options; eligibility is rechecked per job.
-                    let shared = memo
-                        .as_ref()
-                        .filter(|memo| memo.accepts(&sources, solver, options.max_depth));
-                    let key = shared.map(|_| batch_key(cases));
-                    if let (Some(memo), Some(key)) = (shared, &key)
-                        && let Some(hit) = memo.batch_lookup(solver.ordering(), key)
-                    {
-                        let batch = match hit {
-                            parametric::memo::BatchHit::Exact(raw) => convert_raw(&raw, family),
-                            // RustRed lists unsolved cases in descending order.
-                            parametric::memo::BatchHit::NoRule => Reduction {
-                                residuals: key.iter().rev().map(|p| Integral(p.to_vec())).collect(),
-                                ..Default::default()
-                            },
-                        };
+                let solve =
+                    |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>),
+                     helper: bool|
+                     -> Result<(Reduction, Progress, Option<FreshBatch<N>>)> {
                         context.cancellation.check()?;
-                        // A replayed batch is reported like a completed search
-                        // that did no work: a fresh search always has seeds > 0.
-                        let completed = Progress::SectorReduced {
-                            integrals: key.len(),
-                            seeds: 0,
-                            rows: 0,
-                            exact_trace_rows: 0,
-                            elapsed_ms: 0,
-                            exact_ms: 0,
+                        let solver = &solvers[sector];
+                        // Session replay is exact only for this constructor and
+                        // these search options; eligibility is rechecked per job.
+                        let session = memo
+                            .as_ref()
+                            .filter(|memo| memo.accepts(&sources, solver, options.max_depth));
+                        let key = session.map(|_| batch_key(cases));
+                        if let (Some(memo), Some(key)) = (session, &key)
+                            && let Some(hit) = memo.batch_lookup(solver.ordering(), key)
+                        {
+                            let batch = match hit {
+                                parametric::memo::BatchHit::Exact(raw) => convert_raw(&raw, family),
+                                // RustRed lists unsolved cases in descending order.
+                                parametric::memo::BatchHit::NoRule => Reduction {
+                                    residuals: key
+                                        .iter()
+                                        .rev()
+                                        .map(|p| Integral(p.to_vec()))
+                                        .collect(),
+                                    ..Default::default()
+                                },
+                            };
+                            context.cancellation.check()?;
+                            // A replayed batch is reported like a completed search
+                            // that did no work: a fresh search always has seeds > 0.
+                            let completed = Progress::SectorReduced {
+                                integrals: key.len(),
+                                seeds: 0,
+                                rows: 0,
+                                exact_trace_rows: 0,
+                                elapsed_ms: 0,
+                                exact_ms: 0,
+                            };
+                            return Ok((batch, completed, None));
+                        }
+                        // Only a closed, callback-free RustRed search bracketed by
+                        // clean probe checks may be admitted.
+                        let search = |solver: &SectorSolver<'_, N>| {
+                            parametric::memo::solve_numeric_cases_checked(
+                                solver,
+                                cases.to_vec(),
+                                SearchOptions {
+                                    max_depth: Some(options.max_depth),
+                                    ..Default::default()
+                                },
+                            )
                         };
-                        return Ok((batch, completed, None));
-                    }
-                    // Only a closed, callback-free RustRed search bracketed by
-                    // clean probe checks may be admitted.
-                    let (solved, permit) = parametric::memo::solve_numeric_cases_checked(
-                        solver,
-                        cases.to_vec(),
-                        SearchOptions {
-                            max_depth: Some(options.max_depth),
-                            ..Default::default()
-                        },
-                    );
-                    let solved = solved.map_err(native_error)?;
-                    let elapsed = solved.stats.elapsed;
-                    let (raw, completed) = raw_batch(solved)?;
-                    let batch = convert_raw(&raw, family);
-                    let fresh = key
-                        .zip(permit)
-                        .map(|(key, permit)| (key, raw, elapsed, permit));
-                    Ok((batch, completed, fresh))
-                };
+                        let (solved, permit) = if helper {
+                            search_with_own_solver(
+                                &shared,
+                                copy_key,
+                                copy_sources,
+                                *sector,
+                                solver_configs.get(sector),
+                                solver,
+                                search,
+                            )
+                        } else {
+                            search(solver)
+                        };
+                        let solved = solved.map_err(native_error)?;
+                        let elapsed = solved.stats.elapsed;
+                        let (raw, completed) = raw_batch(solved)?;
+                        let batch = convert_raw(&raw, family);
+                        let fresh = key
+                            .zip(permit)
+                            .map(|(key, permit)| (key, raw, elapsed, permit));
+                        Ok((batch, completed, fresh))
+                    };
                 let solutions = if let Some(pool) = &pool {
-                    pool.install(|| wave.par_iter().map(solve).collect::<Vec<_>>())
+                    pool.install(|| {
+                        wave.par_iter()
+                            .map(|job| solve(job, false))
+                            .collect::<Vec<_>>()
+                    })
                 } else {
-                    shared.map(wave, solve)
+                    shared.map_on(wave, solve)
                 };
                 for ((sector, cases), solved) in wave.iter().zip(solutions) {
                     let (batch, completed, fresh) = solved?;
@@ -2091,6 +2160,28 @@ impl<'a> Expander<'a> {
         self.substitution = substitution;
         self
     }
+    /// An expander of the same rules and fiber for a helper thread, with its
+    /// own conversion cache and variable maps: its coefficients and products
+    /// share no polynomial context, and so no reference count, with this
+    /// expander's. It computes the same coefficients.
+    fn detached(&self) -> Self {
+        let conversion = Arc::new(self.conversion.as_ref().clone());
+        let variables = if self.fiber.is_some() {
+            Arc::new(self.variables.as_ref().clone())
+        } else {
+            conversion.clone()
+        };
+        Self {
+            reduction: self.reduction,
+            context: self.context,
+            field: CoefficientField::new(variables.clone()),
+            variables,
+            conversion,
+            fiber: self.fiber.clone(),
+            coefficients: Default::default(),
+            substitution: self.substitution,
+        }
+    }
     #[cfg(test)]
     fn with_max_backward_frontier(self, maximum: usize) -> Self {
         self.with_substitution(ExactSubstitution::TerminalLimit(maximum))
@@ -2122,26 +2213,13 @@ impl<'a> Expander<'a> {
         }
     }
     fn coefficient(&mut self, a: &Atom) -> Result<Arc<Coefficient>> {
-        if let Some(c) = self.coefficients.get(a) {
-            return Ok(c.clone());
-        }
-        let polynomial: RationalPolynomial<IntegerRing, u16> = a
-            .try_to_rational_polynomial(&Q, &Z, Some(self.conversion.clone()))
-            .map_err(|e| Error::Reduction(e.to_string()))?;
-        let c = Arc::new(if let Some((index, value)) = &self.fiber {
-            let (numerator, denominator) = specialize_fraction(
-                &polynomial.numerator,
-                &polynomial.denominator,
-                *index,
-                value,
-                &self.variables,
-            )?;
-            Coefficient::from_num_den(numerator, denominator)
-        } else {
-            Coefficient::from_num_den(polynomial.numerator, polynomial.denominator)
-        });
-        self.coefficients.insert(a.clone(), c.clone());
-        Ok(c)
+        cached_coefficient(
+            &mut self.coefficients,
+            &self.conversion,
+            &self.variables,
+            self.fiber.as_ref(),
+            a,
+        )
     }
     #[cfg(test)]
     fn expand(&mut self, integral: &Integral) -> Result<Terms> {
@@ -2220,20 +2298,92 @@ impl<'a> Expander<'a> {
         if direction.is_backward() {
             return self.expand_backward(integrals, order, retained);
         }
-        let forward = (integrals.len() > 1)
-            .then(|| ForwardPlan::new(&self.reduction.rules, order, retained, self.context))
-            .transpose()?;
-        integrals
-            .iter()
-            .map(|integral| {
-                let seed = BTreeMap::from([(integral.clone(), self.field.one())]);
-                let terms = match &forward {
-                    Some(plan) => self.expand_forward_row(&seed, plan)?,
-                    None => self.expand_forward(&seed, order, retained)?,
-                };
-                Ok((integral.clone(), terms))
-            })
-            .collect()
+        if integrals.len() < 2 {
+            return integrals
+                .iter()
+                .map(|integral| {
+                    let seed = BTreeMap::from([(integral.clone(), self.field.one())]);
+                    Ok((
+                        integral.clone(),
+                        self.expand_forward(&seed, order, retained)?,
+                    ))
+                })
+                .collect();
+        }
+        let plan = ForwardPlan::new(&self.reduction.rules, order, retained, self.context)?;
+        let dags = self.context.symbolic_dags();
+        let workers = dags
+            .as_ref()
+            .map_or_else(parallel::Workers::default, |dags| {
+                parallel::Workers::new(Some(dags.board()), dags.helpers())
+            });
+        if !workers.parallel() {
+            return integrals
+                .iter()
+                .map(|integral| {
+                    let seed = BTreeMap::from([(integral.clone(), self.field.one())]);
+                    Ok((integral.clone(), self.expand_forward_row(&seed, &plan)?))
+                })
+                .collect();
+        }
+        // The rows are independent, so they are shared with the fit's
+        // otherwise idle threads like a build's leaf searches. First every
+        // coefficient the rows can use is converted once, in chunks shared
+        // the same way (a helper converts with its own detached expander).
+        let mut seen = ahash::HashSet::default();
+        let mut missing = Vec::new();
+        for (_, terms) in &plan.order {
+            for (child, coefficient) in terms.iter().flat_map(|terms| terms.iter()) {
+                if plan.ranks.contains_key(child)
+                    && !self.coefficients.contains_key(coefficient)
+                    && seen.insert(coefficient)
+                {
+                    missing.push(coefficient);
+                }
+            }
+        }
+        drop(seen);
+        let chunks = missing.chunks(256).collect::<Vec<_>>();
+        let template = self.detached();
+        let converted = workers.map_with(
+            &chunks,
+            self,
+            || template.detached(),
+            |expander, chunk| {
+                chunk
+                    .iter()
+                    .map(|&a| Ok((a.clone(), expander.coefficient(a)?)))
+                    .collect::<Result<Vec<_>>>()
+            },
+        );
+        drop(template);
+        for chunk in converted {
+            for (a, c) in chunk? {
+                self.coefficients.entry(a).or_insert(c);
+            }
+        }
+        // Then the rows read the converted coefficients without cloning
+        // them, each helper with its own field, so no reference count is
+        // shared. The rows are identical to a serial expansion.
+        let cache = &self.coefficients;
+        let context = self.context;
+        let variables = self.variables.clone();
+        let mut field = CoefficientField::new(variables.clone());
+        let rows = workers.map_with(
+            integrals,
+            &mut field,
+            || CoefficientField::new(Arc::new(variables.as_ref().clone())),
+            |field, integral| {
+                let seed = BTreeMap::from([(integral.clone(), field.one())]);
+                let row = forward_row(field, context, &seed, &plan, |a| {
+                    cache.get(a).map(Arc::as_ref).ok_or_else(|| {
+                        Error::Reduction("unconverted native forward coefficient".into())
+                    })
+                })?;
+                Ok((integral.clone(), row))
+            },
+        );
+        rows.into_iter().collect()
     }
 
     fn expand_frontier(
@@ -2588,59 +2738,18 @@ impl<'a> Expander<'a> {
     }
 
     fn expand_forward_row(&mut self, seeds: &Terms, plan: &ForwardPlan<'_>) -> Result<Terms> {
-        self.context.cancellation.check()?;
-        let mut pending = BTreeMap::<usize, CoefficientSum>::new();
-        for (integral, coefficient) in seeds {
-            if let Some(&rank) = plan.ranks.get(integral) {
-                pending
-                    .entry(rank)
-                    .or_default()
-                    .push(coefficient.clone(), &self.field);
-            }
-        }
-
-        let mut terminals = BTreeMap::<&Integral, CoefficientSum>::new();
-        // Visiting pending rows in reverse topological order preserves the
-        // contribution order from the full scan. Every parent is processed
-        // before its child, including when both are weighted seeds.
-        while let Some((rank, sum)) = pending.pop_last() {
-            self.context.cancellation.check()?;
-            let (node, terms) = plan.order[rank];
-            let Some(terms) = terms else {
-                terminals.insert(node, sum);
-                continue;
-            };
-            let value = sum.finish(&self.field);
-            if value.is_zero() {
-                continue;
-            }
-            for (index, (child, coefficient)) in terms.iter().enumerate() {
-                if index & 255 == 255 {
-                    self.context.cancellation.check()?;
-                }
-                let Some(&child_rank) = plan.ranks.get(child) else {
-                    continue;
-                };
-                let coefficient = self.coefficient(coefficient)?;
-                let product = self.field.mul(&value, &coefficient);
-                if !product.is_zero() {
-                    pending
-                        .entry(child_rank)
-                        .or_default()
-                        .push(product, &self.field);
-                }
-            }
-        }
-
-        let mut row = BTreeMap::new();
-        for (terminal, sum) in terminals {
-            self.context.cancellation.check()?;
-            let coefficient = sum.finish(&self.field);
-            if !coefficient.is_zero() {
-                row.insert(terminal.clone(), coefficient);
-            }
-        }
-        Ok(row)
+        let Self {
+            field,
+            context,
+            coefficients,
+            conversion,
+            variables,
+            fiber,
+            ..
+        } = self;
+        forward_row(field, context, seeds, plan, |a| {
+            cached_coefficient(coefficients, conversion, variables, fiber.as_ref(), a)
+        })
     }
 
     fn expand_forward_checked(
@@ -2710,6 +2819,98 @@ impl<'a> Expander<'a> {
         Ok(row)
     }
 }
+/// Expand one weighted row through `plan`, visiting pending rows in reverse
+/// topological order. `convert` gives a stored coefficient converted.
+fn forward_row<C: std::ops::Deref<Target = Coefficient>>(
+    field: &CoefficientField,
+    context: &RunContext,
+    seeds: &Terms,
+    plan: &ForwardPlan<'_>,
+    mut convert: impl FnMut(&Atom) -> Result<C>,
+) -> Result<Terms> {
+    context.cancellation.check()?;
+    let mut pending = BTreeMap::<usize, CoefficientSum>::new();
+    for (integral, coefficient) in seeds {
+        if let Some(&rank) = plan.ranks.get(integral) {
+            pending
+                .entry(rank)
+                .or_default()
+                .push(coefficient.clone(), field);
+        }
+    }
+
+    let mut terminals = BTreeMap::<&Integral, CoefficientSum>::new();
+    // Visiting pending rows in reverse topological order preserves the
+    // contribution order from the full scan. Every parent is processed
+    // before its child, including when both are weighted seeds.
+    while let Some((rank, sum)) = pending.pop_last() {
+        context.cancellation.check()?;
+        let (node, terms) = plan.order[rank];
+        let Some(terms) = terms else {
+            terminals.insert(node, sum);
+            continue;
+        };
+        let value = sum.finish(field);
+        if value.is_zero() {
+            continue;
+        }
+        for (index, (child, coefficient)) in terms.iter().enumerate() {
+            if index & 255 == 255 {
+                context.cancellation.check()?;
+            }
+            let Some(&child_rank) = plan.ranks.get(child) else {
+                continue;
+            };
+            let coefficient = convert(coefficient)?;
+            let product = field.mul(&value, &coefficient);
+            if !product.is_zero() {
+                pending.entry(child_rank).or_default().push(product, field);
+            }
+        }
+    }
+
+    let mut row = BTreeMap::new();
+    for (terminal, sum) in terminals {
+        context.cancellation.check()?;
+        let coefficient = sum.finish(field);
+        if !coefficient.is_zero() {
+            row.insert(terminal.clone(), coefficient);
+        }
+    }
+    Ok(row)
+}
+
+/// The stored coefficient `a` converted, specialized on `fiber`, from or
+/// into `cache`.
+fn cached_coefficient(
+    cache: &mut ahash::HashMap<Atom, Arc<Coefficient>>,
+    conversion: &Arc<Vec<PolyVariable>>,
+    variables: &Arc<Vec<PolyVariable>>,
+    fiber: Option<&(usize, Rational)>,
+    a: &Atom,
+) -> Result<Arc<Coefficient>> {
+    if let Some(c) = cache.get(a) {
+        return Ok(c.clone());
+    }
+    let polynomial: RationalPolynomial<IntegerRing, u16> = a
+        .try_to_rational_polynomial(&Q, &Z, Some(conversion.clone()))
+        .map_err(|e| Error::Reduction(e.to_string()))?;
+    let c = Arc::new(if let Some((index, value)) = fiber {
+        let (numerator, denominator) = specialize_fraction(
+            &polynomial.numerator,
+            &polynomial.denominator,
+            *index,
+            value,
+            variables,
+        )?;
+        Coefficient::from_num_den(numerator, denominator)
+    } else {
+        Coefficient::from_num_den(polynomial.numerator, polynomial.denominator)
+    });
+    cache.insert(a.clone(), c.clone());
+    Ok(c)
+}
+
 /// An exact rational fiber of a symbolic regulator.
 #[derive(Clone, Debug)]
 pub(crate) struct EpsilonFiber {
@@ -4778,6 +4979,75 @@ mod tests {
             Expander::new(&reduction, &context).unwrap().expand(&i(1)),
             Err(Error::IncompleteReduction(_))
         ));
+    }
+    #[test]
+    fn forward_rows_shared_with_idle_workers_equal_the_serial_rows() {
+        // A layered DAG whose 32 roots expand through shared dependencies to
+        // 20 terminals, with coefficients in `x`.
+        let i = |n: i16| Integral(vec![n]);
+        let rules = (0..60)
+            .map(|n| {
+                let terms = BTreeMap::from([
+                    (i(n + 1), parse!(format!("{}/{}", n + 1, n + 2))),
+                    (
+                        i((n + 7).min(60 + n % 20)),
+                        parse!(format!("{}/{}", 2 * n + 1, n + 3)),
+                    ),
+                    (i(60 + n % 20), parse!(format!("x-{n}"))),
+                ]);
+                (i(n), terms)
+            })
+            .collect();
+        let reduction = Reduction {
+            rules,
+            residuals: (60..80).map(i).collect(),
+            ..Default::default()
+        };
+        let roots = (0..32).map(i).collect::<Vec<_>>();
+        let rows = |context: &RunContext| {
+            let mut expander = Expander::new(&reduction, context).unwrap();
+            let (order, retained) = expander.plan(&roots, 0).unwrap();
+            let rows = expander
+                .expand_fresh_rows(
+                    &roots,
+                    &order,
+                    &retained,
+                    Direction::Forward(ForwardReason::TerminalLimit),
+                )
+                .unwrap();
+            rows.into_iter()
+                .map(|(root, terms)| {
+                    let terms = terms
+                        .iter()
+                        .map(|(i, c)| (i.clone(), coefficient_atom(c)))
+                        .collect::<LinearCombination>();
+                    (root, terms)
+                })
+                .collect::<Vec<_>>()
+        };
+        let serial = rows(&RunContext::default());
+        assert_eq!(serial.len(), 32);
+        assert!(serial.iter().all(|(_, terms)| terms.len() == 20));
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        );
+        let dags = Arc::new(crate::reduction::SymbolicDags::with_helpers(
+            1,
+            usize::MAX,
+            3,
+        ));
+        dags.attach_pool(&pool);
+        let shared = rows(&RunContext::default().with_symbolic_dags(&dags));
+        assert!(
+            dags.board()
+                .helped
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
+        assert_eq!(shared, serial);
     }
     #[test]
     fn filtered_substitution_preserves_all_paths_to_selected_sectors() {

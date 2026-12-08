@@ -290,6 +290,50 @@ fn a_leaf_requested_with_new_targets_is_searched_again_like_a_sampled_request() 
 }
 
 #[test]
+fn a_deferring_caller_skips_a_family_another_thread_is_searching() {
+    let family = sunrise();
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let context = RunContext::default();
+    let epsilon = Rational::from((1, 10));
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = DagBackend::new(&inner, profile, epsilon.clone(), dags.clone());
+    let master = Integral(vec![2, 1, 1, 0, 0]);
+    shared
+        .reduce(&family, std::slice::from_ref(&master), &context)
+        .unwrap();
+    let pair = vec![master.clone(), Integral(vec![1, 1, 1, -1, 0])];
+    let entry = only_entry(&dags);
+    {
+        // Another search of this family is running.
+        let _building = entry.build.lock().unwrap();
+        // A covered request replays without waiting, even when deferring.
+        with_busy_deferral(true, || {
+            shared.reduce(&family, std::slice::from_ref(&master), &context)
+        })
+        .unwrap();
+        // One that needs a search returns at once instead of waiting.
+        let busy = with_busy_deferral(true, || shared.reduce(&family, &pair, &context));
+        assert!(matches!(&busy, Err(error) if is_busy_shared_graph(error)));
+        assert!(!DEFER_BUSY.with(Cell::get));
+        assert_eq!(dags.stats().extensions, 0);
+        // A caller that does not defer waits for the running search.
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| shared.reduce(&family, &pair, &context));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!waiting.is_finished());
+            drop(_building);
+            waiting.join().unwrap().unwrap();
+        });
+    }
+    assert_eq!(dags.stats().extensions, 1);
+    // The deferral setting is restored when the deferring call unwinds.
+    let unwound = std::panic::catch_unwind(|| with_busy_deferral(true, || panic!("unwind")));
+    assert!(unwound.is_err());
+    assert!(!DEFER_BUSY.with(Cell::get));
+}
+
+#[test]
 fn a_leaf_cancelled_on_the_searching_fiber_extends_the_graph_on_another() {
     let family = sunrise();
     let inner = backend();
@@ -438,7 +482,8 @@ fn concurrent_builds_and_replays_are_deterministic() {
 
 /// Sharing leaf searches with idle workers of an attached pool reproduces
 /// the serial search: the same rules, guards and searched integrals, and the
-/// same prepared system. No other pool is created.
+/// same prepared system, although helpers search with their own copies of
+/// the sources and solvers. No other pool is created.
 #[test]
 fn native_searches_shared_with_idle_workers_reproduce_the_serial_graph() {
     let pool = Arc::new(
@@ -454,7 +499,8 @@ fn native_searches_shared_with_idle_workers_reproduce_the_serial_graph() {
         let flow = prepare(family, targets, &Rational::from((1, 10)), &context);
         let dag = only_entry(&dags).current().unwrap().unwrap();
         let helped = dags.board().helped.load(Ordering::Relaxed);
-        (flow, dag.graph.to_parts(), helped)
+        let copies = dags.board().copies_built.load(Ordering::Relaxed);
+        (flow, dag.graph.to_parts(), helped, copies)
     };
     // The sunrise has sectors with several denominator rays; the small
     // vacuum sunset may have nothing to share.
@@ -466,10 +512,12 @@ fn native_searches_shared_with_idle_workers_reproduce_the_serial_graph() {
             false,
         ),
     ] {
-        let (serial_flow, (serial, serial_visited), none) = build(&family, &targets, 0);
-        let (flow, (shared, visited), helped) = build(&family, &targets, 3);
-        assert_eq!(none, 0);
+        let (serial_flow, (serial, serial_visited), none, no_copies) = build(&family, &targets, 0);
+        let (flow, (shared, visited), helped, copies) = build(&family, &targets, 3);
+        assert_eq!((none, no_copies), (0, 0));
         assert!(!shares || helped > 0, "{}: nothing was shared", family.name);
+        // Helpers searched rays with their own copies of the sources.
+        assert!(!shares || copies > 0, "{}: no copies", family.name);
         assert_eq!(shared.rules, serial.rules);
         assert_eq!(shared.residuals, serial.residuals);
         assert_eq!(shared.nonzero_conditions, serial.nonzero_conditions);

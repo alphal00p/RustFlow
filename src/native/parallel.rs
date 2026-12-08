@@ -18,7 +18,15 @@
 //! Leaf work must not itself use Rayon or take locks a sample may hold. Each
 //! item runs under the searching thread's captured cooperative budgets, and
 //! results are returned in item order, so the merge is deterministic.
+//!
+//! Every clone and drop of a Symbolica polynomial writes the reference count
+//! of its shared context, so helpers searching with the owner's solver move
+//! one cache line between all of their cores. A helper therefore searches
+//! with its own copy of the read-only inputs ([`Workers::with_copy`]): a slot
+//! of copies is held by one thread at a time and kept for the fit, so a copy
+//! is built once per slot and family, not once per search.
 use std::any::Any;
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
@@ -28,6 +36,12 @@ use symbolica::utils::resources::ResourceBudget;
 /// How long a blocked worker sleeps between looking for shared work and
 /// retrying its lock when no work is offered.
 const IDLE_POLL: Duration = Duration::from_millis(20);
+
+/// Copies a slot keeps, most recently used first.
+const SLOT_COPIES: usize = 8;
+
+/// Helper-held copies, by key, most recently used first.
+type CopySlot = VecDeque<([u8; 32], Arc<dyn Any + Send + Sync>)>;
 
 type Job<'a> = dyn Fn(usize) + Sync + 'a;
 
@@ -141,9 +155,14 @@ pub(crate) struct Board {
     pool: Mutex<Option<Weak<rayon::ThreadPool>>>,
     /// Helper jobs queued on the pool that have not started yet.
     queued: Arc<AtomicUsize>,
+    /// Slots of helper-held copies not held by any thread.
+    copies: Mutex<Vec<CopySlot>>,
     /// Shares joined by helpers, for tests.
     #[cfg(test)]
     pub(crate) helped: AtomicUsize,
+    /// Helper-held copies built, for tests.
+    #[cfg(test)]
+    pub(crate) copies_built: AtomicUsize,
 }
 
 impl Board {
@@ -236,6 +255,53 @@ impl Board {
         }
     }
 
+    /// Run `f` with this thread's exclusive copy keyed by `key`, built by
+    /// `make` when the slot it holds has none. No other thread uses the copy
+    /// while `f` runs. `f` gets `None` if `make` fails.
+    fn with_copy<T: Any + Send + Sync, R>(
+        &self,
+        key: [u8; 32],
+        make: impl FnOnce() -> Option<T>,
+        f: impl FnOnce(Option<&T>) -> R,
+    ) -> R {
+        /// Returns the slot to the board, also when unwinding.
+        struct Held<'a> {
+            board: &'a Board,
+            slot: CopySlot,
+        }
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut copies) = self.board.copies.lock() {
+                    copies.push(std::mem::take(&mut self.slot));
+                }
+            }
+        }
+        let slot = self
+            .copies
+            .lock()
+            .ok()
+            .and_then(|mut copies| copies.pop())
+            .unwrap_or_default();
+        let mut held = Held { board: self, slot };
+        let found = held.slot.iter().position(|(k, _)| *k == key);
+        let copy = match found {
+            Some(position) => {
+                let entry = held.slot.remove(position).expect("found copy");
+                held.slot.push_front(entry);
+                held.slot.front().map(|(_, copy)| copy.clone())
+            }
+            None => make().map(|copy| {
+                #[cfg(test)]
+                self.copies_built.fetch_add(1, Ordering::Relaxed);
+                let copy: Arc<dyn Any + Send + Sync> = Arc::new(copy);
+                held.slot.truncate(SLOT_COPIES - 1);
+                held.slot.push_front((key, copy.clone()));
+                copy
+            }),
+        };
+        f(copy.as_deref().and_then(|copy| copy.downcast_ref::<T>()))
+    }
+
     pub(crate) fn has_offers(&self) -> bool {
         self.open
             .lock()
@@ -293,13 +359,25 @@ impl<'a> Workers<'a> {
     /// threads; a panic in any item resumes on this thread after all running
     /// items have finished.
     pub(crate) fn map<T: Sync, R: Send>(&self, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        self.map_on(items, |item, _| f(item))
+    }
+
+    /// [`Self::map`], telling `f` whether it runs on a helper rather than on
+    /// this thread.
+    pub(crate) fn map_on<T: Sync, R: Send>(
+        &self,
+        items: &[T],
+        f: impl Fn(&T, bool) -> R + Sync,
+    ) -> Vec<R> {
         let Some(board) = self.board.filter(|_| self.helpers > 0 && items.len() > 1) else {
-            return items.iter().map(f).collect();
+            return items.iter().map(|item| f(item, false)).collect();
         };
         type Slot<R> = Mutex<Option<Result<R, Box<dyn Any + Send>>>>;
         let slots: Vec<Slot<R>> = items.iter().map(|_| Mutex::new(None)).collect();
+        let owner = std::thread::current().id();
         let run = |index: usize| {
-            let outcome = catch_unwind(AssertUnwindSafe(|| f(&items[index])));
+            let helper = std::thread::current().id() != owner;
+            let outcome = catch_unwind(AssertUnwindSafe(|| f(&items[index], helper)));
             if let Ok(mut slot) = slots[index].lock() {
                 *slot = Some(outcome);
             }
@@ -338,6 +416,61 @@ impl<'a> Workers<'a> {
                 }
             })
             .collect()
+    }
+}
+
+impl Workers<'_> {
+    /// [`Self::map`] with per-thread state: items on this thread use `owner`,
+    /// and each helper uses a state built by `init` that it keeps for its
+    /// later items of this map. No state is used by two items at once.
+    pub(crate) fn map_with<S: Send, T: Sync, R: Send>(
+        &self,
+        items: &[T],
+        owner: &mut S,
+        init: impl Fn() -> S + Sync,
+        f: impl Fn(&mut S, &T) -> R + Sync,
+    ) -> Vec<R> {
+        if !self.parallel() || items.len() < 2 {
+            return items.iter().map(|item| f(owner, item)).collect();
+        }
+        fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+            mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+        let owner = Mutex::new(owner);
+        // At most `helpers` helpers run items of one share at once.
+        let states = (0..self.helpers)
+            .map(|_| Mutex::new(None))
+            .collect::<Vec<Mutex<Option<S>>>>();
+        let free = Mutex::new((0..self.helpers).rev().collect::<Vec<_>>());
+        self.map_on(items, |item, helper| {
+            if !helper {
+                return f(&mut lock(&owner), item);
+            }
+            let Some(slot) = lock(&free).pop() else {
+                return f(&mut init(), item);
+            };
+            let result = f(lock(&states[slot]).get_or_insert_with(&init), item);
+            // A panicking item does not return its slot.
+            lock(&free).push(slot);
+            result
+        })
+    }
+
+    /// Run `f` with a copy keyed by `key` held by this thread alone, built by
+    /// `make` once per slot of the board; see the module docs. Without a
+    /// board, or if `make` fails, `f` gets `None`.
+    pub(crate) fn with_copy<T: Any + Send + Sync, R>(
+        &self,
+        key: [u8; 32],
+        make: impl FnOnce() -> Option<T>,
+        f: impl FnOnce(Option<&T>) -> R,
+    ) -> R {
+        match self.board {
+            Some(board) => board.with_copy(key, make, f),
+            None => f(None),
+        }
     }
 }
 
@@ -385,6 +518,89 @@ mod tests {
         let me = std::thread::current().id();
         assert!(threads.iter().all(|t| *t == me || members.contains(t)));
         assert!(board.open.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn helpers_run_with_their_own_copies_built_once_per_slot() {
+        let board = Arc::new(Board::default());
+        let pool = pool(4);
+        board.attach_pool(&pool);
+        let workers = Workers::new(Some(&board), 3);
+        let built = AtomicUsize::new(0);
+        let items = (0..64).collect::<Vec<u64>>();
+        let me = std::thread::current().id();
+        // Each item records the copy it ran with and whether that copy was
+        // in use by another item at the same time.
+        let out = workers.map_on(&items, |value, helper| {
+            assert_eq!(helper, std::thread::current().id() != me);
+            workers.with_copy(
+                [1; 32],
+                || {
+                    built.fetch_add(1, Ordering::Relaxed);
+                    Some(AtomicUsize::new(0))
+                },
+                |copy| {
+                    let copy = copy.unwrap();
+                    assert_eq!(copy.fetch_add(1, Ordering::SeqCst), 0, "copy shared");
+                    let (square, _) = slow(value);
+                    copy.fetch_sub(1, Ordering::SeqCst);
+                    (square, std::ptr::from_ref(copy) as usize)
+                },
+            )
+        });
+        assert_eq!(
+            out.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            items.iter().map(|v| v * v).collect::<Vec<_>>()
+        );
+        // At most one copy per concurrently running thread, kept for reuse.
+        let copies = out.iter().map(|(_, c)| *c).collect::<HashSet<_>>();
+        assert!(copies.len() > 1 && copies.len() <= 4, "{copies:?}");
+        assert_eq!(built.load(Ordering::Relaxed), copies.len());
+        workers.with_copy(
+            [1; 32],
+            || -> Option<AtomicUsize> { panic!("rebuilt") },
+            |c| assert!(c.is_some()),
+        );
+        // Another key gets its own copy; a failed build gets none.
+        workers.with_copy([2; 32], || Some(7u8), |c| assert_eq!(c, Some(&7)));
+        workers.with_copy([3; 32], || None::<u8>, |c| assert!(c.is_none()));
+        // Without a board there is no copy.
+        Workers::new(None, 3).with_copy([1; 32], || Some(0u8), |c| assert!(c.is_none()));
+    }
+
+    #[test]
+    fn helpers_keep_their_own_state_and_the_owner_uses_its_own() {
+        let board = Arc::new(Board::default());
+        let pool = pool(4);
+        board.attach_pool(&pool);
+        let workers = Workers::new(Some(&board), 3);
+        let items = (0..64).collect::<Vec<u64>>();
+        let me = std::thread::current().id();
+        // A state counts its items and records the threads that used it.
+        let mut owner = (0usize, HashSet::new());
+        let built = AtomicUsize::new(0);
+        let out = workers.map_with(
+            &items,
+            &mut owner,
+            || {
+                built.fetch_add(1, Ordering::Relaxed);
+                (0usize, HashSet::new())
+            },
+            |state, value| {
+                state.0 += 1;
+                state.1.insert(std::thread::current().id());
+                slow(value).0
+            },
+        );
+        assert_eq!(out, items.iter().map(|v| v * v).collect::<Vec<_>>());
+        assert_eq!(owner.1, HashSet::from([me]));
+        assert!(owner.0 < 64, "no helper ran an item");
+        let built = built.load(Ordering::Relaxed);
+        assert!((1..=3).contains(&built), "{built} helper states");
+        // Without helpers every item uses the owner's state.
+        let mut alone = 0;
+        Workers::new(None, 3).map_with(&items, &mut alone, || 0, |n, _| *n += 1);
+        assert_eq!(alone, 64);
     }
 
     #[test]

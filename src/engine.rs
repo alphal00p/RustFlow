@@ -954,7 +954,7 @@ pub fn solve_integrals(
                         index,
                         total: samples.len(),
                     })?;
-                    let boundary = boundary.sampled_coordinate();
+                    let boundary = boundary.sampled_coordinate_at(index, samples.len());
                     Ok(evaluate_sampled_coordinate(
                         &specialized,
                         targets,
@@ -1364,7 +1364,8 @@ pub(crate) fn solve_integral_projections_with_preparer(
                     index,
                     total: samples.len(),
                 })?;
-                let sampled_boundary = sampled_fit.then(|| boundary.sampled_coordinate());
+                let sampled_boundary =
+                    sampled_fit.then(|| boundary.sampled_coordinate_at(index, samples.len()));
                 let boundary = sampled_boundary.as_ref().unwrap_or(&boundary);
                 let mut sums = vec![p.zero(); outputs];
                 let mut retry = recovery.sample();
