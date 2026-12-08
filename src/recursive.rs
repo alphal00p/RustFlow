@@ -525,8 +525,13 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         p: Precision,
         solutions: &FrobeniusBasis,
     ) -> Result<Vec<ComplexFloat>> {
-        self.match_boundary(family, basis, shifted, epsilon, p, solutions, None)
-            .map(|(constants, _)| constants)
+        let pending = match self.plan_boundary(family, basis, shifted, epsilon, p, solutions)? {
+            BoundaryPlan::Leading(constants) => return Ok(constants),
+            BoundaryPlan::Regions(pending) => pending,
+        };
+        let check_digits = pending.check_digits;
+        let data = self.collect_regions(pending, epsilon, p)?;
+        match_region_constants(solutions, &data, check_digits, None).map(|(constants, _)| constants)
     }
 
     fn constants_with_refinement(
@@ -539,8 +544,30 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         solutions: &mut FrobeniusBasis,
         refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
     ) -> Result<Vec<ComplexFloat>> {
+        let pending = match self.plan_boundary(family, basis, shifted, epsilon, p, solutions)? {
+            BoundaryPlan::Leading(constants) => return Ok(constants),
+            BoundaryPlan::Regions(pending) => pending,
+        };
+        let check_digits = pending.check_digits;
+        let data = if pending.requests.is_empty() {
+            self.collect_regions(pending, epsilon, p)?
+        } else {
+            // Recursive children do not read this basis. Release it while
+            // they run, so each worker's recursion holds at most the active
+            // flow's basis instead of one full basis per ancestor, and
+            // rebuild it (deterministically, at the same precision and
+            // order) before matching.
+            let precision = solutions.precision;
+            *solutions = FrobeniusBasis {
+                columns: Vec::new(),
+                precision,
+            };
+            let data = self.collect_regions(pending, epsilon, p)?;
+            *solutions = refine(precision)?;
+            data
+        };
         let (constants, refined) =
-            self.match_boundary(family, basis, shifted, epsilon, p, solutions, Some(refine))?;
+            match_region_constants(solutions, &data, check_digits, Some(refine))?;
         if let Some(refined) = refined {
             *solutions = refined;
         }
@@ -548,9 +575,25 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
     }
 }
 
+/// Region data still to be collected from recursive boundary values.
+struct PendingRegions {
+    check_digits: u32,
+    parameters: ahash::HashMap<Atom, ComplexFloat>,
+    data: Vec<Vec<RegionBoundary>>,
+    pending: Vec<(usize, usize, ComplexFloat, Arc<region_cache::RegionTerms>)>,
+    requests: Vec<BoundaryRequestFamily>,
+}
+
+enum BoundaryPlan {
+    Leading(Vec<ComplexFloat>),
+    Regions(PendingRegions),
+}
+
 impl RecursiveBoundary<'_> {
+    /// Plan the region coefficients the basis needs. Only this step and the
+    /// final match read the Frobenius basis.
     #[allow(clippy::too_many_arguments)]
-    fn match_boundary(
+    fn plan_boundary(
         &self,
         family: &IntegralFamily,
         basis: &[Integral],
@@ -558,8 +601,7 @@ impl RecursiveBoundary<'_> {
         epsilon: &Rational,
         p: Precision,
         solutions: &FrobeniusBasis,
-        refine: Option<&dyn Fn(Precision) -> Result<FrobeniusBasis>>,
-    ) -> Result<(Vec<ComplexFloat>, Option<FrobeniusBasis>)> {
+    ) -> Result<BoundaryPlan> {
         crate::boundary::validate_deformation_mask(family, shifted)?;
         let check_digits = boundary_constraint_digits(self.options, p)?;
         if family.loops.len() == 1
@@ -571,7 +613,7 @@ impl RecursiveBoundary<'_> {
         {
             return solutions
                 .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits)
-                .map(|constants| (constants, None));
+                .map(BoundaryPlan::Leading);
         }
         // Exact region algebra comes from the shared cache. Region orders,
         // numerical Jacobians, coefficients, recursive values and the match
@@ -662,12 +704,34 @@ impl RecursiveBoundary<'_> {
                 pending.push((i, r, jacobian, terms));
             }
         }
+        Ok(BoundaryPlan::Regions(PendingRegions {
+            check_digits,
+            parameters,
+            data,
+            pending,
+            requests: requests.into_values().collect(),
+        }))
+    }
+
+    /// Evaluate the recursive boundary values and fill the region data.
+    fn collect_regions(
+        &self,
+        planned: PendingRegions,
+        epsilon: &Rational,
+        p: Precision,
+    ) -> Result<Vec<Vec<RegionBoundary>>> {
+        let PendingRegions {
+            parameters,
+            mut data,
+            pending,
+            requests,
+            ..
+        } = planned;
         let mut values = BTreeMap::new();
         // Sibling families are independent and their values are stored by
         // key. Concurrent coordinates start at different siblings, so cold
         // shared reduction graphs of different families build in parallel
         // instead of every worker queuing behind the same family.
-        let requests = requests.into_values().collect::<Vec<_>>();
         let start = sibling_offset(epsilon, requests.len());
         for request in requests[start..].iter().chain(&requests[..start]) {
             self.context.cancellation.check()?;
@@ -698,7 +762,7 @@ impl RecursiveBoundary<'_> {
                 data[component][2 * region + k % 2].coefficients[k / 2] = p.mul(&value, &jacobian);
             }
         }
-        match_region_constants(solutions, &data, check_digits, refine)
+        Ok(data)
     }
 }
 

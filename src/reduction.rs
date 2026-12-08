@@ -11,7 +11,7 @@ pub use native_seeds::{NativeIdentityBank, NativeIdentityLimits, SeededRustRedBa
 mod symbolic_dag;
 mod table_graph;
 pub use scoped_tables::ScopedTableBackend;
-pub(crate) use symbolic_dag::DagBackend;
+pub(crate) use symbolic_dag::{DagBackend, trim_allocator};
 #[doc(hidden)]
 pub use symbolic_dag::{NativeDagProfile, SymbolicDags};
 

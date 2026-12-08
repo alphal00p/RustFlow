@@ -12,7 +12,10 @@ radius `r/10^a`, and at least
 `digits + (w-1)*(s+a) + 64 + 32*a` working digits. Larger caller guards and
 arithmetic precision hints are retained. The automatic solver also increases
 transport order and compares complete, independently evaluated fits before
-assigning verified digits.
+assigning verified digits. Each refinement uses strictly more working digits
+than the attempt it checks: a profile that already rises governs, and
+otherwise (after a precision hint overtook the profile) the previous attempt's
+digits are raised by 32.
 
 The proposal accounts for dividing the requested regular coefficients by powers
 of the regulator radius. It is not an error bound: singularities in epsilon,

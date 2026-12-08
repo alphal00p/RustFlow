@@ -249,6 +249,103 @@ fn product_of_tadpoles_uses_recursive_soft_and_hard_families() {
     );
 }
 
+/// Matches every region boundary twice: once against a resident copy of the
+/// infinity basis, and once through the refinement entry point, which
+/// releases the basis while recursive children run and rebuilds it.
+struct ResidentComparison<'a> {
+    inner: recursive::RecursiveBoundary<'a>,
+    checked: std::sync::atomic::AtomicUsize,
+    rebuilt: std::sync::atomic::AtomicUsize,
+}
+
+impl boundary::BoundaryProvider for ResidentComparison<'_> {
+    fn matches_complete_regions(&self) -> bool {
+        self.inner.matches_complete_regions()
+    }
+
+    fn constants_with_refinement(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut frobenius::FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<frobenius::FrobeniusBasis>,
+    ) -> Result<Vec<ComplexFloat>> {
+        use std::sync::atomic::Ordering;
+        let resident = solutions.clone();
+        let reference = self
+            .inner
+            .constants_with_deformation(family, basis, shifted, epsilon, p, &resident)?;
+        let counting = |precision: Precision| {
+            assert_eq!(precision.bits, resident.precision.bits);
+            self.rebuilt.fetch_add(1, Ordering::Relaxed);
+            refine(precision)
+        };
+        let constants = self
+            .inner
+            .constants_with_refinement(family, basis, shifted, epsilon, p, solutions, &counting)?;
+        assert_eq!(constants, reference);
+        assert_eq!(solutions.precision.bits, resident.precision.bits);
+        assert_eq!(solutions.columns.len(), resident.columns.len());
+        for (rebuilt, resident) in solutions.columns.iter().zip(&resident.columns) {
+            assert_eq!(rebuilt.exponent, resident.exponent);
+            assert_eq!(rebuilt.coefficients, resident.coefficients);
+        }
+        self.checked.fetch_add(1, Ordering::Relaxed);
+        Ok(constants)
+    }
+
+    fn leading(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        epsilon: &Rational,
+        p: Precision,
+    ) -> Result<Vec<boundary::LeadingBoundary>> {
+        self.inner.leading(family, basis, epsilon, p)
+    }
+}
+
+#[test]
+fn released_infinity_basis_is_rebuilt_bit_identically_after_recursive_children() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    // Two recursive tadpole families feed the region boundary of this flow.
+    let mut family = sunset();
+    family.propagators[1].constant = Atom::num(-2);
+    family.propagators[2] = Propagator {
+        constant: Atom::new(),
+        scalar_products: vec![Atom::new(), Atom::num(1), Atom::new()],
+    };
+    family.physical_propagators = 2;
+    let options = FlowOptions::default();
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let prepared = PreparedFlow::new(
+        &family,
+        &[Integral(vec![1, 1, 0])],
+        &KinematicPoint::default(),
+        &backend,
+        &options,
+        &context,
+    )?;
+    let eps = Rational::from((1, 10));
+    let plain = recursive::RecursiveBoundary::new(&backend, &options, &context);
+    let reference = prepared.evaluate(&eps, &options, &plain, &context)?;
+    let checking = ResidentComparison {
+        inner: recursive::RecursiveBoundary::new(&backend, &options, &context),
+        checked: Default::default(),
+        rebuilt: Default::default(),
+    };
+    let value = prepared.evaluate(&eps, &options, &checking, &context)?;
+    assert_eq!(value, reference);
+    assert_eq!(checking.checked.load(Ordering::Relaxed), 1);
+    // The basis was released for the recursive children and rebuilt once.
+    assert_eq!(checking.rebuilt.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
 #[test]
 fn two_mass_sunset_recurses_and_matches_independent_beta_integral() {
     let mut family = sunset();

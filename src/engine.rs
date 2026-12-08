@@ -428,17 +428,6 @@ impl PreparedFlow {
                 ),
             })
         };
-        stage("compiling the auxiliary-mass differential equation")?;
-        let mut compiled = self.system.compile(pt, &transport_parameters)?;
-        let source_outer = compiled
-            .poles
-            .iter()
-            .map(|x| pt.norm(x))
-            .fold(pt.real(1), |a, b| if a > b { a } else { b });
-        // The endpoint expansion converges up to the nearest nonzero pole of
-        // A itself; declared nonzero domains below are not singular points.
-        let source_inner = endpoint_match::inner_source_radius(pt, &compiled.poles);
-        compiled.exclude_polynomials(&guards)?;
         stage("constructing the expansion at auxiliary-mass infinity")?;
         let preparation = self
             .frobenius_preparations
@@ -483,11 +472,31 @@ impl PreparedFlow {
             p,
             &mut infinity,
             &|precision| {
-                stage("regenerating the infinity boundary basis at higher precision")?;
+                // A region boundary releases the basis while its recursive
+                // children run and rebuilds it at the same precision.
+                stage(if precision.bits == pi.bits {
+                    "rebuilding the infinity boundary basis after the recursive boundary values"
+                } else {
+                    "regenerating the infinity boundary basis at higher precision"
+                })?;
                 regenerate(precision, options.series_order)
             },
         )?;
         check_unmatched_infinity_constants(&infinity, &constants, &unmatched)?;
+        // The compiled transport system is built only after the boundary
+        // constants: it is not needed by the recursive children, and a worker
+        // would otherwise hold one per ancestor flow while they run.
+        stage("compiling the auxiliary-mass differential equation")?;
+        let mut compiled = self.system.compile(pt, &transport_parameters)?;
+        let source_outer = compiled
+            .poles
+            .iter()
+            .map(|x| pt.norm(x))
+            .fold(pt.real(1), |a, b| if a > b { a } else { b });
+        // The endpoint expansion converges up to the nearest nonzero pole of
+        // A itself; declared nonzero domains below are not singular points.
+        let source_inner = endpoint_match::inner_source_radius(pt, &compiled.poles);
+        compiled.exclude_polynomials(&guards)?;
         let maximum = compiled
             .poles
             .iter()
@@ -1512,6 +1521,18 @@ fn next_fit_digits(current: u32) -> Result<u32> {
         .ok_or_else(|| Error::Limit("epsilon fit precision overflow".into()))
 }
 
+/// Working digits of a fit attempt. A refinement must be numerically
+/// independent of the attempt it checks: it adds nodes, shrinks the exact
+/// radius and transport terms, and uses strictly more arithmetic digits. A
+/// profile that already rises governs; otherwise, as after a precision hint
+/// overtook the profile, raise the previous attempt's digits.
+fn fit_attempt_digits(profile_digits: u32, previous_digits: Option<u32>) -> Result<u32> {
+    match previous_digits {
+        Some(previous) if profile_digits <= previous => next_fit_digits(previous),
+        _ => Ok(profile_digits),
+    }
+}
+
 fn fit_samples_with_attempt(
     targets: usize,
     leading: i32,
@@ -1533,6 +1554,9 @@ fn fit_samples_with_attempt(
     // Refinement never changes the worker count, so all attempts share one pool.
     let workers = SampleWorkers::new(options.workers)?;
     let mut previous: Option<Vec<LaurentExpansion>> = None;
+    // Working digits of the previous attempt, and the minimum a failed
+    // attempt demands of the next one.
+    let mut previous_digits = None;
     let mut retry_digits = 0;
     for attempt in 0..=options.max_precision_attempts {
         let profile = epsilon::EpsilonFitProfile::with_interpolation_margin(
@@ -1543,7 +1567,8 @@ fn fit_samples_with_attempt(
             attempt,
             options.interpolation_margin_digits,
         )?;
-        let current_digits = profile.working_digits.max(retry_digits);
+        let current_digits =
+            fit_attempt_digits(profile.working_digits, previous_digits)?.max(retry_digits);
         let mut refined = options.clone();
         refined.guard_digits = current_digits - options.digits;
         refined.series_order += attempt * FIT_ORDER_INCREMENT;
@@ -1551,11 +1576,13 @@ fn fit_samples_with_attempt(
         refined.validate()?;
         let samples = profile.samples;
         let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-        // Numerical refinement is independent even after a precision hint has
-        // overtaken the profile's baseline: increase the arithmetic precision,
-        // shrink the exact radius and add nodes and transport terms.
-        retry_digits = next_fit_digits(current_digits)?;
-        let values = match evaluate(&samples, &refined, attempt, &workers).and_then(|values| {
+        previous_digits = Some(current_digits);
+        retry_digits = 0;
+        let values = evaluate(&samples, &refined, attempt, &workers);
+        // Every sample worker is idle between grids. Return the previous
+        // grid's freed allocator arenas before a higher-precision grid starts.
+        crate::reduction::trim_allocator();
+        let values = match values.and_then(|values| {
             if values.len() != samples.len() || values.iter().any(|row| row.len() != targets) {
                 return Err(Error::InvalidInput(
                     "epsilon evaluator returned inconsistent sample dimensions".into(),
@@ -1578,6 +1605,7 @@ fn fit_samples_with_attempt(
             Err(Error::Accuracy(_) | Error::Numerical(_))
                 if attempt < options.max_precision_attempts =>
             {
+                retry_digits = next_fit_digits(current_digits)?;
                 previous = None;
                 continue;
             }
@@ -1605,6 +1633,7 @@ fn fit_samples_with_attempt(
             Err(Error::Accuracy(_) | Error::Numerical(_))
                 if attempt < options.max_precision_attempts =>
             {
+                retry_digits = next_fit_digits(current_digits)?;
                 previous = None;
                 continue;
             }
@@ -1713,8 +1742,9 @@ mod tests {
                 })
                 .collect())
         })?;
-        // The second grid takes 32 digits more than the first fit used.
-        assert_eq!(profiles.into_inner(), [(16, 92), (16, 124)]);
+        // The second grid follows its own profile, which already adds 24
+        // digits to the first fit's.
+        assert_eq!(profiles.into_inner(), [(16, 92), (16, 116)]);
         let fit = &fits[0];
         assert_eq!(fit.verified_digits, Some(20));
         assert_eq!(fit.validation_samples, 16);
@@ -1923,6 +1953,60 @@ mod tests {
             &Precision::decimal(160)?.i(1),
             20
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn fit_attempts_follow_a_rising_profile_and_raise_after_precision_hints() -> Result<()> {
+        // A profile that rises governs; one that does not is overtaken by
+        // 32 digits on top of the previous attempt.
+        assert_eq!(fit_attempt_digits(92, None)?, 92);
+        assert_eq!(fit_attempt_digits(116, Some(92))?, 116);
+        assert_eq!(fit_attempt_digits(116, Some(116))?, 148);
+        assert_eq!(fit_attempt_digits(116, Some(131))?, 163);
+        let options = FlowOptions {
+            interpolation_margin_digits: 32,
+            ..Default::default()
+        };
+        let profile = |attempt| {
+            epsilon::EpsilonFitProfile::with_interpolation_margin(20, 40, -8, 0, attempt, 32)
+                .map(|profile| profile.working_digits)
+        };
+        // The first grid asks for more digits than either profile has.
+        let minimum = Precision::decimal(130)?.bits;
+        let digits = std::cell::RefCell::new(Vec::new());
+        let fits = fit_samples_refined(1, 4, 0, &options, |samples, refined, _| {
+            let working_digits = refined.digits + refined.guard_digits;
+            digits.borrow_mut().push(working_digits);
+            let p = Precision::decimal(working_digits)?;
+            if p.bits < minimum {
+                return Err(Error::InsufficientPrecision {
+                    minimum_bits: minimum,
+                    context: "test boundary".into(),
+                });
+            }
+            Ok(samples
+                .iter()
+                .map(|sample| {
+                    let epsilon = p.rational(sample);
+                    vec![p.div(&p.i(1), &p.powi(&epsilon, 8))]
+                })
+                .collect())
+        })?;
+        let digits = digits.into_inner();
+        assert_eq!(digits.len(), 3);
+        assert_eq!(digits[0], profile(0)?);
+        // The hint overrides the second profile; the check grid then needs
+        // strictly more digits than the hinted grid, by profile or by +32.
+        assert_eq!(
+            digits[1],
+            Precision::refinement_digits(digits[0], minimum)?.max(profile(1)?)
+        );
+        assert!(digits[1] > profile(1)?);
+        assert_eq!(digits[2], fit_attempt_digits(profile(2)?, Some(digits[1]))?);
+        assert!(digits[2] > digits[1]);
+        assert_eq!(fits[0].refinements, 2);
+        assert_eq!(fits[0].verified_digits, Some(20));
         Ok(())
     }
 

@@ -3,6 +3,29 @@
 ## Unreleased
 
 ### Changed
+- An automatic fit's peak memory no longer grows with recursion depth. Each worker held, on every ancestor flow,
+  numerical working sets that its recursive children never read; a worker now holds them only for the active flow.
+  - A region boundary releases the infinity Frobenius basis while its recursive children run and rebuilds it,
+    deterministically at the same precision and order, before matching. Region orders are planned before the release.
+    Constants, rebuilt bases and values are bit-identical to matching against a resident basis (tested).
+  - The compiled auxiliary-mass transport system is built after the boundary constants instead of before them.
+  - Freed allocator arenas are returned to the operating system between fit grids, while every sample worker is idle
+    (glibc only).
+  - A fit refinement whose profile already rises above the previous attempt's working digits now uses that profile.
+    The extra 32 digits apply only when the profile does not rise, for example after a precision hint overtook it.
+    Failed attempts still raise the precision as before. On the compact four-loop grids, the second attempt uses 116
+    instead of 124 working digits; its values agree with 124-digit values to 80-85 digits.
+
+  Measured on cold 16-worker D186/D187 full fits (guard 0, order 80, `CPUQuota=1600%`, `MemoryMax=5e9`,
+  `MemorySwapMax=0`) against the previous release:
+  - Peak cgroup memory fell from 5.52 GB to 3.77 GB (D186) and from 6.04 GB to 4.01 GB (D187). In D186's second grid
+    alone (warm symbolic cache, same CPUs and time) the peak fell from 5.67 GB to 3.76 GB, and steady-state memory from
+    about 5.5 GB to 2.9 GB.
+  - Wall time went from 985 s to 965 s (D186) and from 1035 s to 1014 s (D187). The second grid took 354 s and 344 s,
+    against 359 s and 348 s.
+  - There were no retained outer starts, no endpoint retries and no reduction fallbacks. Coefficients agree with the
+    sealed Cycle 3 production fits to 43.3/43.5 digits at `eps^-1` and 34.2/34.2 digits at `eps^0`, as before, and
+    20 digits are verified. Cold 16-worker D21 and D216 fits are bit-identical to the previous release.
 - A shared symbolic reduction graph build shares its independent leaf searches with the fit's otherwise idle threads.
   These are the denominator-ray searches of each parametric-rule wave and the sector batches of each `SectorReduced`
   wave (eight per wave).

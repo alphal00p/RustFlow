@@ -328,9 +328,11 @@ fn detached<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     })
 }
 
-/// Return freed pages after a large search. Retained graphs are compact; the
-/// search's transient sector solvers and parametric banks are not.
-fn trim_allocator() {
+/// Return freed pages to the operating system (glibc only). Used after a large
+/// search, whose transient sector solvers and parametric banks are freed while
+/// the retained graphs are compact, and between fit grids, when every sample
+/// worker is idle.
+pub(crate) fn trim_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {

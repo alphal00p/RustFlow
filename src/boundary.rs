@@ -38,6 +38,11 @@ pub trait BoundaryProvider: Send + Sync {
         self.constants(family, basis, epsilon, p, solutions)
     }
 
+    /// `refine(precision)` rebuilds `solutions` at `precision`. A provider
+    /// may call it with a higher precision when its match is precision
+    /// limited, or with the basis' own precision to rebuild a basis it
+    /// released while evaluating recursive boundary data; the rebuilt basis
+    /// is then identical to the original.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     fn constants_with_refinement(
