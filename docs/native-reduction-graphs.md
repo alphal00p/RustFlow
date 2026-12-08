@@ -51,8 +51,19 @@ Sampled reduction (`sampled_reduction`) previously ran one complete native IBP s
 **Replay.** Every coordinate, including the searching one, replays the graph on its own fiber eps_k:
 
 1. Every stored guard is specialized first. A guard whose numerator vanishes identically, or a coefficient whose denominator vanishes, makes the coordinate degenerate. The coordinate then falls back to a fresh sampled reduction (`falling back to a fresh sampled reduction at epsilon=…`).
-2. The targets are expanded through the graph with the same exact fiber specialization, once per distinct coefficient (the `Expander` coefficient cache).
+2. The targets are expanded through the graph with the same exact fiber specialization, once per distinct coefficient. Small replays (fewer than 128 retained nodes) use the exact `Expander` over Q(eta). Larger replays use a certified modular replay (below).
 3. A surviving leaf that was never searched comes from a cancellation on the searching fiber that does not hold on eps_k. It extends the graph by searching that leaf; it is never returned as a master. After four extensions the coordinate falls back.
+
+**Compact graphs.** A graph (`native::RawGraph`) interns every integral once in sorted order, so an integral's id is its rank and lookups are binary searches. Rules are flat compressed rows of (child, coefficient) ids, and each distinct coefficient expression is stored once. The table's footprint counts these arrays and the coefficient bytes directly. D186's largest graph shrank from 224 MB to 31 MB, and D187's part0 graph from 46 MB to 7 MB. An extension converts the graph back into a raw reduction losslessly, searches, and interns the result again.
+
+**Modular replay.** After the guards, each distinct coefficient of the retained subgraph (the rules reachable from the targets that lead to a leaf) is specialized exactly. If at most one variable remains, the subgraph is compiled into a straight-line program in post-order (`native::modular_replay`):
+
+1. Over 62-bit primes, the coefficients are evaluated at eight points at a time with batch inversion and propagated to the leaves. Points where a denominator vanishes are skipped. Propagation is either forward from each root or backward over leaf vectors, whichever touches fewer edges.
+2. With the first prime, the number of points grows until every row entry interpolates to a rational function, found by Newton interpolation and maximal-quotient rational reconstruction, that also matches two held-back points. Later primes reuse the degrees and need only that many points plus two checks. A prime that drops a degree is treated as unlucky.
+3. Each entry is lifted across primes by Chinese remaindering and rational number reconstruction. An entry is final only once its reconstruction is unchanged by one more prime. Rows that are complete are pruned from the program.
+4. The reconstructed rows are checked at random points modulo two independent primes, which never take part in the reconstruction, against a fresh evaluation of every entry, including zero entries.
+
+Anything outside these bounds declines to the exact replay, and the decline is reported in the replay stage message. This includes more than one variable, 320 primes or 1024 points per prime, an unlucky-prime streak, a failed verification, or a values buffer over 384 MiB. The modular result is converted to the same factorized coefficient form as the exact replay. Tests compare it atom for atom with the exact replay on every Commit 6 scenario. In D186 and D187 production cross-check runs, all 1,959 replays (166 of them modular) were identical to the exact replay, with no declines. D186's largest replay (191k reachable nodes, 116 primes, 3592-bit entries) fell from 50 s to 10 s, and D187's slowest replay from 45 s to 0.6 s.
 
 The replayed reduction carries the fiber's specialized guards. These are eps-free and are excluded as poles in transport like sampled guards, but they are a different set from a fresh sampled search's guards. Replayed systems are therefore mathematically equal to fresh sampled ones (same basis, same A and T, verified in tests at six fibers), but transport may not be bit-identical.
 
@@ -63,11 +74,11 @@ Rules are only ever added for integrals that had none, so the graph grows monoto
 **Concurrency and memory.**
 
 - Each family has a build lock (single flight). Waiting coordinates replay the finished snapshot instead of searching again.
-- At most `min(workers, 8)` builds run at once, bounded by permits.
+- At most `min(workers, 4)` builds run at once, bounded by permits. Beyond four concurrent builds, the extra live graphs and their peak allocations cost more memory than the builds gain in time.
 - Inside the sample workers' rayon pool, a build runs on a detached scoped thread, so a waiting worker never steals and blocks on another family's build.
 - `match_boundary` visits sibling recursive requests from a rotation derived from eps. Concurrent coordinates therefore start on different families, while the result order stays fixed.
 - Snapshots are `Arc`s that are extended in place when unshared.
 - The table is bounded by a 4 GiB footprint estimate with least-recently-used eviction of entries that are not being built.
-- After a build that adds at least 20,000 rules, glibc's `malloc_trim(0)` returns freed pages.
+- After a build that adds at least 10,000 rules, glibc's `malloc_trim(0)` returns freed pages.
 
 The native backend identity becomes `"{inner}:epsilon={eps}:symbolic-dag-v1"`, so disk `symbolic_cache` entries written by replays never collide with sampled entries. The coordinate-local Frobenius and boundary caches are unchanged.

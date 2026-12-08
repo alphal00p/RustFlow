@@ -142,14 +142,19 @@ fn only_entry(dags: &SymbolicDags) -> Arc<DagEntry> {
     all[0].clone()
 }
 
+fn searched(dag: &RawDag, integral: &Integral) -> bool {
+    dag.graph
+        .id(integral)
+        .is_some_and(|id| dag.graph.visited(id))
+}
+
 fn modify(entry: &DagEntry, change: impl FnOnce(&mut Reduction, &mut BTreeSet<Integral>)) {
     let mut snapshot = entry.snapshot.lock().unwrap();
     let dag = snapshot.take().unwrap();
-    let (mut reduction, mut visited) = (dag.reduction.clone(), dag.visited.clone());
+    let (mut reduction, mut visited) = dag.graph.to_parts();
     change(&mut reduction, &mut visited);
     *snapshot = Some(Arc::new(RawDag::new(
-        reduction,
-        visited,
+        RawGraph::new(reduction, visited).unwrap(),
         dag.requests.clone(),
     )));
 }
@@ -303,11 +308,11 @@ fn a_leaf_cancelled_on_the_searching_fiber_extends_the_graph_on_another() {
         .unwrap();
     let entry = only_entry(&dags);
     let built = entry.current().unwrap().unwrap();
-    assert!(built.reduction.rules.contains_key(&target));
+    assert!(built.graph.contains_rule(&target));
     let hidden = [[1, 1, 0, -2, -1], [1, 1, 0, -3, -2], [2, 1, 0, -3, -3]]
         .into_iter()
         .map(|powers| Integral(powers.to_vec()))
-        .find(|i| !built.visited.contains(i))
+        .find(|i| !searched(&built, i))
         .expect("an unsearched two-line integral");
     drop(built);
     // The exact reduction of the hidden integral with a symbolic regulator,
@@ -317,7 +322,7 @@ fn a_leaf_cancelled_on_the_searching_fiber_extends_the_graph_on_another() {
         .reduce(&family, std::slice::from_ref(&hidden), &context)
         .unwrap();
     let hidden_rules = only_entry(&others).current().unwrap().unwrap();
-    let reduced_hidden = hidden_rules.reduction.expand(&hidden).unwrap();
+    let reduced_hidden = hidden_rules.graph.to_parts().0.expand(&hidden).unwrap();
     assert!(!reduced_hidden.is_empty());
     // target -> R(target) + (eps - 1/10) (hidden - R(hidden)): an exact
     // identity whose unsearched leaf cancels on the searching fiber only.
@@ -355,7 +360,7 @@ fn a_leaf_cancelled_on_the_searching_fiber_extends_the_graph_on_another() {
         .reduce(&family, std::slice::from_ref(&target), &context)
         .unwrap();
     assert!(dags.stats().extensions > before.extensions);
-    assert!(entry.current().unwrap().unwrap().visited.contains(&hidden));
+    assert!(searched(&entry.current().unwrap().unwrap(), &hidden));
     assert!(!at_second.residuals.contains(&hidden));
     let fresh_second = SampledBackend {
         backend: &inner,
@@ -455,4 +460,155 @@ fn concurrent_fits_reproduce_the_single_worker_fit_bit_for_bit() {
     let parallel = fit(4);
     assert_eq!(single.coefficients, parallel.coefficients);
     assert_eq!(single.verified_digits, parallel.verified_digits);
+}
+
+/// Every rule of a searched graph, replayed with certified modular
+/// arithmetic, has exactly the canonical coefficients of exact replay.
+#[test]
+fn modular_replay_reproduces_exact_replay_atom_for_atom() {
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    prepare(&family, &targets, &Rational::from((1, 10)), &shared);
+    let dag = only_entry(&dags).current().unwrap().unwrap();
+    let (reduction, _) = dag.graph.to_parts();
+    let all = reduction.rules.keys().cloned().collect::<Vec<_>>();
+    assert!(all.len() > 20);
+    let context = RunContext::default();
+    let substitution = backend().native_dag_profile().unwrap().substitution;
+    let mut modular = 0;
+    for epsilon in fibers() {
+        let fiber = EpsilonFiber {
+            symbol: family.epsilon,
+            value: epsilon.clone(),
+        };
+        for targets in [&all[..], &all[..all.len() / 2], &all[all.len() - 3..]] {
+            let replay = |mode| {
+                crate::native::replay_graph(
+                    &dag.graph,
+                    targets,
+                    &fiber,
+                    substitution,
+                    &context,
+                    mode,
+                )
+                .unwrap()
+            };
+            let (exact, report) = replay(ReplayMode::Exact);
+            assert!(!report.modular);
+            let (certified, report) = replay(ReplayMode::Modular { minimum_nodes: 0 });
+            assert!(report.modular, "{report}");
+            modular += 1;
+            match (exact, certified) {
+                (RawReplay::Reduced(a), RawReplay::Reduced(b)) => {
+                    assert_eq!(a.rules, b.rules, "epsilon={epsilon}");
+                    assert_eq!(a.residuals, b.residuals);
+                    assert_eq!(a.nonzero_conditions, b.nonzero_conditions);
+                }
+                (RawReplay::Uncovered(a), RawReplay::Uncovered(b)) => assert_eq!(a, b),
+                _ => panic!("modular and exact replay disagree on coverage"),
+            }
+        }
+    }
+    assert_eq!(modular, 3 * fibers().len());
+}
+
+/// The compact graph converts back to the searched rules losslessly.
+#[test]
+fn compact_graphs_hold_the_searched_rules_losslessly_and_compactly() {
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    prepare(&family, &targets, &Rational::from((-2, 13)), &shared);
+    let dag = only_entry(&dags).current().unwrap().unwrap();
+    let (reduction, visited) = dag.graph.to_parts();
+    let again = RawGraph::new(reduction.clone(), visited.clone()).unwrap();
+    let (back, searched) = again.to_parts();
+    assert_eq!(back.rules, reduction.rules);
+    assert_eq!(back.residuals, reduction.residuals);
+    assert_eq!(back.nonzero_conditions, reduction.nonzero_conditions);
+    assert_eq!(searched, visited);
+    assert_eq!(again.footprint(), dag.graph.footprint());
+    let terms = reduction.rules.values().map(BTreeMap::len).sum::<usize>();
+    assert_eq!(dag.graph.terms(), terms);
+    assert!(dag.graph.distinct_coefficients() < terms);
+    // Every stored atom once, plus 4-byte edges and interned integrals.
+    let atoms = reduction
+        .rules
+        .values()
+        .flat_map(|r| r.values())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .chain(&reduction.nonzero_conditions)
+        .map(|a| std::mem::size_of::<Atom>() + a.as_view().get_data().len())
+        .sum::<usize>();
+    assert!(dag.graph.footprint() >= atoms + 8 * terms);
+    assert!(dag.graph.footprint() <= atoms + 8 * terms + 64 * visited.len() + 4096);
+}
+
+/// Every test above, with certified modular replay forced on every graph.
+mod modular_everywhere {
+    use super::*;
+
+    fn forced(test: fn()) {
+        TEST_REPLAY.set(Some(ReplayMode::Modular { minimum_nodes: 0 }));
+        test();
+        TEST_REPLAY.set(None);
+    }
+
+    #[test]
+    fn replays_every_fiber_like_a_fresh_sampled_reduction() {
+        forced(super::one_raw_graph_replays_every_fiber_like_a_fresh_sampled_reduction);
+    }
+
+    #[test]
+    fn guard_fallback() {
+        forced(super::a_guard_vanishing_on_a_fiber_falls_back_to_a_fresh_sampled_reduction);
+    }
+
+    #[test]
+    fn denominator_fallback() {
+        forced(super::a_denominator_vanishing_on_a_fiber_falls_back_to_a_fresh_sampled_reduction);
+    }
+
+    #[test]
+    fn requested_leaves() {
+        forced(super::a_leaf_requested_with_new_targets_is_searched_again_like_a_sampled_request);
+    }
+
+    #[test]
+    fn hidden_leaves() {
+        forced(super::a_leaf_cancelled_on_the_searching_fiber_extends_the_graph_on_another);
+    }
+
+    #[test]
+    fn concurrency() {
+        forced(super::concurrent_builds_and_replays_are_deterministic);
+    }
+
+    #[test]
+    fn concurrent_fits() {
+        forced(super::concurrent_fits_reproduce_the_single_worker_fit_bit_for_bit);
+    }
+
+    #[test]
+    fn forced_tables_replay_modularly() {
+        TEST_REPLAY.set(Some(ReplayMode::Modular { minimum_nodes: 0 }));
+        let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+        TEST_REPLAY.set(None);
+        let shared = RunContext::default().with_symbolic_dags(&dags);
+        let family = sunrise();
+        let targets = sunrise_targets();
+        for epsilon in fibers() {
+            let replayed = prepare(&family, &targets, &epsilon, &shared);
+            let fresh = prepare(&family, &targets, &epsilon, &RunContext::default());
+            assert_same_system(&replayed, &fresh);
+        }
+        let stats = dags.stats();
+        assert!(stats.modular_replays > 0, "{stats:?}");
+        assert_eq!(stats.modular_declines, 0, "{stats:?}");
+        assert_eq!(stats.modular_replays, stats.replays, "{stats:?}");
+    }
 }

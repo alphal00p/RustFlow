@@ -3,6 +3,30 @@
 ## Unreleased
 
 ### Changed
+- Shared symbolic-regulator reduction graphs are stored compactly and replayed by certified modular arithmetic.
+  - A graph interns each integral once (its id is its sorted rank), stores rules as flat compressed rows and each distinct
+    coefficient once. The table footprint counts exactly these arrays. Conversion back for an extension search is
+    lossless.
+  - A replay of at least 128 retained nodes over at most one remaining variable runs as a straight-line program over
+    62-bit primes. It evaluates eight points at a time with batch inversion and propagates forward or backward, whichever
+    touches fewer edges. Entries are reconstructed by Newton interpolation and rational function reconstruction checked at
+    held-back points, then lifted by CRT and rational reconstruction that must stay unchanged for one more prime. Finished
+    rows are pruned, and the result is verified against two independent primes at fresh points, zero entries included.
+    Anything else declines to the exact Q(eta) replay, and the replay stage message gives the reason.
+  - At most `min(workers, 4)` builds run concurrently (was 8), and `malloc_trim` runs after builds of 10,000 rules (was
+    20,000).
+
+  Measured on the same guard-0, order-80 D186/D187 runs as above (two cold coordinates eps = +-1/160000 in one
+  process, two workers):
+  - D186: replay time per coordinate fell from 98-100 s to 14-16 s. The largest table fell from 327 MB to 65 MB, and the
+    part0 graph from 224 MB to 31 MB. Its replay (191k reachable nodes, 116 primes, entries up to 3592 bits) fell from
+    50 s to 10 s. Coordinates took 1401 s and 246 s (was 1471 s and 328 s), and peak RSS fell from 1.52 GB to 0.96 GB.
+  - D187: replay time per coordinate fell from 100-101 s to 9 s, and the largest table from 156 MB to 46 MB. The slowest
+    family (8c07322c6b16) fell from 82 s to 1.0 s per coordinate. Coordinates took 1294 s and 368 s (was 1336 s and
+    441 s), and peak RSS fell from 0.84 GB to 0.70 GB.
+  - Values are bit-identical to the previous release on both coordinates. Cross-check runs re-ran every replay exactly:
+    all 1,959 replays (166 of them modular) were atom-for-atom identical, with no modular declines.
+
 - Sampled native reductions share one raw symbolic-regulator reduction graph per family across a fit. The first coordinate
   that needs a family runs the native search with eps kept symbolic and keeps its rules unflattened, together with its
   guards and searched integrals. The search's own frontier pruning and support proofs specialize every coefficient exactly

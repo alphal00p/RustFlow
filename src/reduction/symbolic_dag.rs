@@ -4,9 +4,16 @@
 //! coordinate. Here one raw search per family keeps the regulator symbolic and
 //! is never flattened in it. Its rules form a directed acyclic graph that every
 //! coordinate replays on its own exact rational fiber: each distinct stored
-//! coefficient is converted once per replay and specialized exactly to the
-//! remaining variables before any arithmetic, so no substitution involves the
-//! regulator.
+//! coefficient is specialized exactly to the remaining variables before any
+//! arithmetic, so no substitution involves the regulator.
+//!
+//! The graph is stored compactly (`RawGraph`: interned integrals, flat rule
+//! rows, deduplicated coefficients). A replay of at least
+//! `MODULAR_MIN_NODES` retained nodes over at most one remaining variable is
+//! certified multi-prime modular arithmetic (`native::modular_replay`):
+//! rational reconstruction in the variable, CRT lifting with rational
+//! reconstruction stable for one more prime, and independent verification
+//! primes. Anything it declines replays exactly over Q(variable).
 //!
 //! Soundness on a fiber:
 //! * every stored guard is specialized first; a guard or coefficient
@@ -25,7 +32,7 @@
 //! operation: it never touches another family's entry or the sample workers'
 //! pool, so waiting cannot deadlock.
 use super::*;
-use crate::native::{EpsilonFiber, ExactSubstitution, RawReplay, RawSearch};
+use crate::native::{EpsilonFiber, ExactSubstitution, RawGraph, RawReplay, RawSearch, ReplayMode};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -44,13 +51,12 @@ pub struct NativeDagProfile<'a> {
 /// times per call before the coordinate falls back to a fresh sampled search.
 const MAX_EXTENSIONS: usize = 4;
 /// Trim the allocator after a build adding at least this many rules.
-const TRIM_RULES: usize = 20_000;
+const TRIM_RULES: usize = 10_000;
 
 /// A raw symbolic graph: unflattened rules with symbolic regulator, all guards
-/// of every search, and every searched integral.
+/// of every search, and every searched integral, in compact form.
 pub(crate) struct RawDag {
-    pub(crate) reduction: Reduction,
-    pub(crate) visited: BTreeSet<Integral>,
+    pub(crate) graph: RawGraph,
     // Digests of the request sets already searched together. A searched leaf
     // without a rule is not final: like a sampled session, which searches
     // requested residuals again, a new request containing it searches it
@@ -65,49 +71,20 @@ fn request_key(targets: &[Integral]) -> [u8; 32] {
 }
 
 impl RawDag {
-    fn new(
-        reduction: Reduction,
-        visited: BTreeSet<Integral>,
-        requests: BTreeSet<[u8; 32]>,
-    ) -> Self {
-        let bytes = footprint(&reduction, &visited) + 64 * requests.len();
+    fn new(graph: RawGraph, requests: BTreeSet<[u8; 32]>) -> Self {
+        // A request digest is held in an ordered set node.
+        let bytes = graph.footprint() + 64 * requests.len();
         Self {
-            reduction,
-            visited,
+            graph,
             requests,
             bytes,
         }
     }
     /// Every target has a rule, or this exact request was searched.
     fn covers(&self, targets: &[Integral]) -> bool {
-        targets.iter().all(|t| self.reduction.rules.contains_key(t))
+        targets.iter().all(|t| self.graph.contains_rule(t))
             || self.requests.contains(&request_key(targets))
     }
-}
-
-/// A conservative estimate of the bytes held by a raw graph, including the
-/// ordered-map containers, not only the coefficient payload.
-fn footprint(reduction: &Reduction, visited: &BTreeSet<Integral>) -> usize {
-    const NODE: usize = 64;
-    let integral = |i: &Integral| NODE + 2 * i.0.len();
-    reduction
-        .rules
-        .iter()
-        .map(|(lhs, terms)| {
-            integral(lhs)
-                + NODE
-                + terms
-                    .iter()
-                    .map(|(rhs, c)| integral(rhs) + NODE + c.as_view().get_data().len())
-                    .sum::<usize>()
-        })
-        .sum::<usize>()
-        + reduction
-            .nonzero_conditions
-            .iter()
-            .map(|g| NODE + g.as_view().get_data().len())
-            .sum::<usize>()
-        + visited.iter().map(integral).sum::<usize>()
 }
 
 /// Per-family state: the current immutable snapshot and a single-flight lock.
@@ -136,10 +113,30 @@ pub(crate) struct DagStats {
     pub(crate) builds: usize,
     pub(crate) extensions: usize,
     pub(crate) replays: usize,
+    pub(crate) modular_replays: usize,
+    pub(crate) modular_declines: usize,
     pub(crate) fallbacks: usize,
     pub(crate) evictions: usize,
     pub(crate) bytes: usize,
     pub(crate) peak_bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The replay mode of tables created on this test thread.
+    pub(crate) static TEST_REPLAY: std::cell::Cell<Option<ReplayMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn test_replay() -> Option<ReplayMode> {
+    #[cfg(test)]
+    {
+        TEST_REPLAY.get()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 type Bucket = Vec<(IntegralFamily, String, Arc<DagEntry>)>;
@@ -150,6 +147,7 @@ pub struct SymbolicDags {
     permits: Mutex<usize>,
     released: Condvar,
     budget: usize,
+    replay: ReplayMode,
     tick: AtomicU64,
     stats: Mutex<DagStats>,
 }
@@ -163,15 +161,18 @@ impl SymbolicDags {
             permits: Mutex::new(builds.max(1)),
             released: Condvar::new(),
             budget,
+            replay: test_replay().unwrap_or_default(),
             tick: AtomicU64::new(0),
             stats: Default::default(),
         }
     }
 
-    /// A table for a fit with `workers` sample workers: at most eight
-    /// concurrent raw searches and 4 GiB of retained graphs.
+    /// A table for a fit with `workers` sample workers: at most four
+    /// concurrent raw searches and 4 GiB of retained graphs. A raw search's
+    /// transient sector solvers dominate the peak memory; only a few heavy
+    /// families exist per fit, so more concurrent searches gain no time.
     pub(crate) fn for_workers(workers: usize) -> Arc<Self> {
-        Arc::new(Self::new(workers.clamp(1, 8), 4 << 30))
+        Arc::new(Self::new(workers.clamp(1, 4), 4 << 30))
     }
 
     #[cfg(test)]
@@ -381,28 +382,25 @@ impl<'a> DagBackend<'a> {
             .filter(|t| {
                 previous
                     .as_ref()
-                    .is_none_or(|dag| !dag.reduction.rules.contains_key(*t))
+                    .is_none_or(|dag| !dag.graph.contains_rule(t))
             })
             .map(|t| t.0.clone())
             .collect::<Vec<_>>();
         let key = request_key(targets);
         let permit = self.dags.acquire()?;
         context.cancellation.check()?;
-        // Take the snapshot out so an unshared graph is extended in place.
+        // Take the snapshot out and expand it to ordered maps for the search;
+        // an unshared compact graph is released before the search runs.
         let mut requests = BTreeSet::new();
+        drop(previous);
         let restart = entry.snapshot.lock().map_err(poisoned)?.take().map(|dag| {
-            let dag = Arc::try_unwrap(dag).unwrap_or_else(|shared| RawDag {
-                reduction: shared.reduction.clone(),
-                visited: shared.visited.clone(),
-                requests: shared.requests.clone(),
-                bytes: shared.bytes,
-            });
-            requests = dag.requests;
-            let mut visited = dag.visited;
+            requests = dag.requests.clone();
+            let (reduction, mut visited) = dag.graph.to_parts();
+            drop(dag);
             for target in &missing {
                 visited.remove(&Integral(target.clone()));
             }
-            (dag.reduction, visited)
+            (reduction, visited)
         });
         requests.insert(key);
         let before = restart.as_ref().map_or(0, |(r, _)| r.rules.len());
@@ -424,7 +422,7 @@ impl<'a> DagBackend<'a> {
         let (reduction, visited) = searched.map_err(|e| self.fail(e))?;
         let added = reduction.rules.len().saturating_sub(before);
         let searched_seconds = started.elapsed().as_secs_f64();
-        let dag = Arc::new(RawDag::new(reduction, visited, requests));
+        let dag = Arc::new(RawDag::new(RawGraph::new(reduction, visited)?, requests));
         *entry.snapshot.lock().map_err(poisoned)? = Some(dag.clone());
         drop(building);
         self.dags.record(|stats| {
@@ -440,17 +438,18 @@ impl<'a> DagBackend<'a> {
         }
         context.emit(Progress::Stage {
             name: format!(
-                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB",
+                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients",
                 if extending { "extended" } else { "built" },
                 entry.label,
                 fiber.value,
                 missing.len(),
-                dag.reduction.rules.len(),
-                dag.reduction.rules.values().map(BTreeMap::len).sum::<usize>(),
-                dag.reduction.nonzero_conditions.len(),
-                dag.visited.len(),
+                dag.graph.rules(),
+                dag.graph.terms(),
+                dag.graph.guards().len(),
+                dag.graph.searched(),
                 dag.bytes as f64 / 1e6,
                 total as f64 / 1e6,
+                dag.graph.distinct_coefficients(),
             ),
         })?;
         Ok(dag)
@@ -478,22 +477,26 @@ impl<'a> DagBackend<'a> {
         for _ in 0..=MAX_EXTENSIONS {
             let dag = self.covering(&entry, family, &requested, &fiber, context)?;
             let started = std::time::Instant::now();
-            let replayed = crate::native::replay_raw(
-                &dag.reduction,
-                &dag.visited,
+            let (replayed, report) = crate::native::replay_graph(
+                &dag.graph,
                 targets,
                 &fiber,
                 self.profile.substitution,
                 context,
+                self.dags.replay,
             )
             .map_err(|e| self.fail(e))?;
             drop(dag);
             match replayed {
                 RawReplay::Reduced(reduction) => {
-                    self.dags.record(|stats| stats.replays += 1);
+                    self.dags.record(|stats| {
+                        stats.replays += 1;
+                        stats.modular_replays += usize::from(report.modular);
+                        stats.modular_declines += usize::from(report.declined.is_some());
+                    });
                     context.emit(Progress::Stage {
                         name: format!(
-                            "replayed the shared symbolic reduction graph {} at epsilon={}: {} targets, {} leaves, {:.3} s",
+                            "replayed the shared symbolic reduction graph {} at epsilon={}: {} targets, {} leaves, {:.3} s; {report}",
                             entry.label,
                             self.epsilon,
                             targets.len(),

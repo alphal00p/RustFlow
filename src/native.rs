@@ -2,7 +2,10 @@
 //! factorized coefficient field. Source derivation, zero certificates, seed
 //! search and exact replay remain entirely in RustRed.
 mod coefficient;
+mod graph_replay;
+mod modular_replay;
 mod parametric;
+mod raw_graph;
 mod substitution;
 mod support_probe;
 mod symmetry;
@@ -10,10 +13,12 @@ mod symmetry;
 use crate::family::{ConvertedFamily, substitute};
 use crate::reduction::{LinearCombination, Reduction, RustRedBackend};
 use crate::{Error, Integral, IntegralFamily, Progress, Result, RunContext};
+pub(crate) use graph_replay::{ReplayMode, replay_graph};
 pub(crate) use parametric::memo::Memo as RayMemo;
 #[cfg(test)]
 pub(crate) use parametric::memo::Telemetry;
 pub(crate) use parametric::memo::{probe_override_active, probe_override_events};
+pub(crate) use raw_graph::RawGraph;
 use rayon::prelude::*;
 use rustred::sector::{
     Mask,
@@ -1474,64 +1479,6 @@ pub(crate) enum RawReplay {
     Uncovered(BTreeSet<Integral>),
 }
 
-/// Flatten `targets` through raw symbolic rules on one exact regulator fiber.
-/// Every guard is specialized first: a guard vanishing identically on the
-/// fiber, like a vanishing coefficient denominator, is a degenerate-fiber
-/// error. A surviving leaf must be a searched integral; otherwise the
-/// unsearched leaves are returned for another search, never as masters.
-pub(crate) fn replay_raw(
-    reduction: &Reduction,
-    visited: &BTreeSet<Integral>,
-    targets: &[Integral],
-    fiber: &EpsilonFiber,
-    substitution: ExactSubstitution,
-    context: &RunContext,
-) -> Result<RawReplay> {
-    context.cancellation.check()?;
-    let mut guards = BTreeSet::new();
-    for guard in &reduction.nonzero_conditions {
-        context.cancellation.check()?;
-        for factor in specialize_guard(guard, fiber)? {
-            guards.insert(factor);
-        }
-    }
-    let mut expander =
-        Expander::on_fiber(reduction, context, Some(fiber))?.with_substitution(substitution);
-    let expansions = expander.expand_many(targets, 0)?;
-    let mut leaves = BTreeSet::new();
-    let mut uncovered = BTreeSet::new();
-    let mut rules = BTreeMap::new();
-    for (integral, terms) in expansions {
-        for leaf in terms.keys() {
-            if !visited.contains(leaf) {
-                uncovered.insert(leaf.clone());
-            }
-            leaves.insert(leaf.clone());
-        }
-        if reduction.rules.contains_key(&integral) {
-            rules.insert(
-                integral,
-                terms
-                    .iter()
-                    .map(|(i, c)| (i.clone(), coefficient_atom(c)))
-                    .collect::<LinearCombination>(),
-            );
-        }
-    }
-    if !uncovered.is_empty() {
-        return Ok(RawReplay::Uncovered(uncovered));
-    }
-    let out = Reduction {
-        rules,
-        residuals: leaves.into_iter().collect(),
-        nonzero_conditions: guards.into_iter().collect(),
-    };
-    for target in targets {
-        out.expand(target)?;
-    }
-    Ok(RawReplay::Reduced(out))
-}
-
 /// The nonconstant numerator and denominator of a guard on a fiber. Both
 /// must stay nonzero; a numerator vanishing identically is degenerate.
 fn specialize_guard(guard: &Atom, fiber: &EpsilonFiber) -> Result<Vec<Atom>> {
@@ -2743,7 +2690,15 @@ pub(crate) fn specialize_fraction(
 }
 
 fn coefficient_atom(c: &Coefficient) -> Atom {
-    let c = c.as_rational();
+    rational_atom(c.as_rational())
+}
+
+fn rational_atom(
+    c: &symbolica::domains::factorized_rational_polynomial::FactorizedRationalPolynomial<
+        IntegerRing,
+        u16,
+    >,
+) -> Atom {
     let mut a = c.numerator.to_expression() * Atom::num(c.numer_coeff.clone())
         / Atom::num(c.denom_coeff.clone());
     for (denominator, power) in &c.denominators {
@@ -2825,7 +2780,10 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 support,
-                frontier.into_iter().chain([lower.clone()]).collect::<BTreeSet<_>>()
+                frontier
+                    .into_iter()
+                    .chain([lower.clone()])
+                    .collect::<BTreeSet<_>>()
             );
             let rows = rows.unwrap();
             assert_eq!(rows, expander.expand_many(&roots, 0).unwrap());
@@ -4603,7 +4561,10 @@ mod tests {
         let x = Atom::var(symbol!("ranked_forward_rows::x"));
         let reduction = Reduction {
             rules: BTreeMap::from([
-                (i(20), BTreeMap::from([(i(0), x.clone()), (i(1), x.clone())])),
+                (
+                    i(20),
+                    BTreeMap::from([(i(0), x.clone()), (i(1), x.clone())]),
+                ),
                 (i(21), BTreeMap::from([(i(1), Atom::num(2))])),
                 (i(30), BTreeMap::from([(i(20), Atom::num(-1)), (i(21), x)])),
                 (i(31), BTreeMap::from([(i(2), Atom::num(3))])),
