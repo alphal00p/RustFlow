@@ -4,10 +4,7 @@ use crate::frobenius::FrobeniusBasis;
 use crate::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use symbolica::prelude::*;
 
@@ -744,6 +741,12 @@ impl RecursiveBoundary<'_> {
                 .iter()
                 .all(|d| d.scalar_products.first() == Some(&Atom::num(1)))
         {
+            // The leading match reads every order up to the largest leading
+            // offset, which a planning prefix need not reach: match once,
+            // on the complete basis.
+            if prefix {
+                return Ok(BoundaryPlan::Truncated);
+            }
             return solutions
                 .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits)
                 .map(BoundaryPlan::Leading);
@@ -904,26 +907,19 @@ impl RecursiveBoundary<'_> {
         while !queue.is_empty() {
             // Workers that finished their own coordinate may evaluate
             // siblings of this pass. A failure stops the pass from starting
-            // further siblings; the first failure in walk order is returned,
-            // as if the walk had stopped there.
-            let failed = AtomicBool::new(false);
-            let pass = |request: &&BoundaryRequestFamily| {
-                if failed.load(Ordering::Acquire) {
-                    return None;
-                }
-                let outcome = evaluate(request, true);
-                if outcome
-                    .as_ref()
-                    .is_err_and(|error| !crate::reduction::is_busy_shared_graph(error))
-                {
-                    failed.store(true, Ordering::Release);
-                }
-                Some(outcome)
-            };
-            let outcomes = match &dags {
-                Some(dags) => dags.siblings().map(&queue, pass),
-                None => queue.iter().map(pass).collect(),
-            };
+            // later siblings; siblings before it still run, so the first
+            // failure in walk order is returned, as if the walk had stopped
+            // there, whichever thread failed first.
+            let outcomes = crate::reduction::map_until_failure(
+                dags.as_deref().map(|dags| dags.siblings()),
+                &queue,
+                |request| evaluate(request, true),
+                |outcome| {
+                    outcome
+                        .as_ref()
+                        .is_err_and(|error| !crate::reduction::is_busy_shared_graph(error))
+                },
+            );
             let mut deferred = Vec::new();
             let mut progressed = false;
             for (request, outcome) in queue.into_iter().zip(outcomes) {
@@ -1449,6 +1445,70 @@ mod planning_tests {
 
     fn take() -> [usize; 4] {
         OUTCOMES.with(|outcomes| outcomes.each_ref().map(|outcome| outcome.replace(0)))
+    }
+
+    /// A one-loop leading match needs every order up to its largest
+    /// leading offset: a required exponent ten orders above a column's
+    /// lies beyond an order-8 prefix, so the prefix never plans it.
+    #[cfg(feature = "automatic")]
+    #[test]
+    fn one_loop_leading_matches_defer_a_planning_prefix_to_the_complete_basis() -> Result<()> {
+        let family = IntegralFamily {
+            name: "planning_prefix_tadpole".into(),
+            loops: vec!["k".into()],
+            external: vec![],
+            external_gram: vec![],
+            propagators: vec![Propagator::quadratic(&[1], &[], Atom::num(3), &[])?],
+            physical_propagators: 1,
+            epsilon: symbol!("planning_prefix_tadpole::eps"),
+            dimension: 4,
+        };
+        let options = FlowOptions::default();
+        let backend = RustRedBackend::default();
+        let context = RunContext::default();
+        let p = Precision::decimal(60)?;
+        let epsilon = Rational::from((1, 100));
+        let (_, shifted) = family.deform(symbol!("symbolica_amflow::eta"), &options.mass_mode)?;
+        let boundary = RecursiveBoundary::new(&backend, &options, &context);
+        let column = |length: usize| crate::frobenius::FrobeniusColumn {
+            exponent: Atom::num(0),
+            // The solution starts ten orders above the column exponent.
+            coefficients: (0..length)
+                .map(|k| vec![vec![p.i(if k < 10 { 0 } else { k as i64 + 1 })]])
+                .collect(),
+        };
+        let prefix = FrobeniusBasis {
+            columns: vec![column(PLANNING_ORDER)],
+            precision: p,
+        };
+        let complete = FrobeniusBasis {
+            columns: vec![column(40)],
+            precision: p,
+        };
+        let basis = [Integral(vec![1])];
+        assert!(matches!(
+            boundary.plan_boundary(&family, &basis, &shifted, &epsilon, p, &prefix, true)?,
+            BoundaryPlan::Truncated
+        ));
+        // The complete basis is matched directly (this synthetic column does
+        // not carry the tadpole's own leading exponent, so it may not fit).
+        assert!(!matches!(
+            boundary.plan_boundary(&family, &basis, &shifted, &epsilon, p, &complete, false),
+            Ok(BoundaryPlan::Truncated)
+        ));
+        // The required leading power 10 above the column: the prefix cannot
+        // match it, the complete basis can.
+        let leading = [LeadingBoundary {
+            exponent: Atom::num(10),
+            coefficient: p.i(11),
+        }];
+        assert!(matches!(
+            prefix.match_leading_at_digits(&leading, 40),
+            Err(Error::Accuracy(_))
+        ));
+        let constants = complete.match_leading_at_digits(&leading, 40)?;
+        assert!(p.close(&constants[0], &p.i(1), 40));
+        Ok(())
     }
 
     #[cfg(feature = "automatic")]

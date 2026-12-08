@@ -271,23 +271,56 @@ fn compact_grids(digits: u32, width: u64, refinement: usize) -> Result<Vec<Vec<R
             .iter()
             .flatten()
             .collect::<std::collections::HashSet<_>>();
-        let mut tries = 0;
-        let samples = loop {
-            let samples = symmetric_epsilon_samples(count as usize, &radius)?;
-            if samples.iter().all(|sample| !earlier.contains(sample)) {
-                break samples;
-            }
-            tries += 1;
-            if tries > COMPACT_SEPARATION_TRIES {
-                return Err(Error::Numerical(
-                    "compact epsilon grids could not be separated".into(),
-                ));
-            }
-            radius = &radius * &Rational::from(COMPACT_SEPARATION);
-        };
+        let samples = separated(count, &mut radius, &earlier)?;
         grids.push(samples);
     }
     Ok(grids)
+}
+
+/// Balanced nodes `+-r m / (count/2)` sharing no node with `earlier`,
+/// contracting `radius` slightly while they would.
+fn separated(
+    count: u64,
+    radius: &mut Rational,
+    earlier: &std::collections::HashSet<&Rational>,
+) -> Result<Vec<Rational>> {
+    let mut tries = 0;
+    loop {
+        let samples = symmetric_epsilon_samples(count as usize, radius)?;
+        if samples.iter().all(|sample| !earlier.contains(sample)) {
+            return Ok(samples);
+        }
+        tries += 1;
+        if tries > COMPACT_SEPARATION_TRIES {
+            return Err(Error::Numerical(
+                "epsilon grids could not be separated".into(),
+            ));
+        }
+        *radius = &*radius * &Rational::from(COMPACT_SEPARATION);
+    }
+}
+
+/// Grids of attempts `0..=refinement` above the compact bounds: `count`
+/// nodes growing by four within `10^-d` radii shrinking tenfold, contracted
+/// while a grid would repeat a node of an earlier attempt. Returns the last
+/// grid and its radius.
+fn legacy_grid(
+    initial_count: u64,
+    radius_digits: u64,
+    refinement: usize,
+) -> Result<(Vec<Rational>, Rational)> {
+    let mut earlier = Vec::<Rational>::new();
+    for attempt in 0..=refinement {
+        let count = initial_count + 4 * attempt as u64;
+        let mut radius =
+            Rational::one() / Rational::from(Integer::from(10).pow(radius_digits + attempt as u64));
+        let samples = separated(count, &mut radius, &earlier.iter().collect())?;
+        if attempt == refinement {
+            return Ok((samples, radius));
+        }
+        earlier.extend(samples);
+    }
+    unreachable!("attempt grids include the requested attempt")
 }
 
 /// A bounded-size proposal for independently refined numerical Laurent fits.
@@ -369,22 +402,26 @@ impl EpsilonFitProfile {
                 "epsilon reconstruction exceeds 10000 samples".into(),
             ));
         }
-        let radius_digits = (u64::from(digits) + 64)
+        let first_digits = (u64::from(digits) + 64)
             .div_ceil(initial_count - width)
-            .max(3)
-            + refinement as u64;
-        let fit_guard = (width - 1) * radius_digits + margin + (margin / 2) * refinement as u64;
-        let working_digits = u64::from(digits) + fit_guard.max(u64::from(guard_digits));
-        let working_digits = u32::try_from(working_digits)
-            .map_err(|_| Error::Limit("epsilon fit precision overflow".into()))?;
-        // Validate the backend's representable bit count before constructing
-        // a potentially large exact denominator.
-        Precision::decimal(working_digits)?;
-        let radius = Rational::one() / Rational::from(Integer::from(10).pow(radius_digits));
+            .max(3);
+        let working = |radius_digits: u64| {
+            let fit_guard = (width - 1) * radius_digits + margin + (margin / 2) * refinement as u64;
+            let working_digits = u64::from(digits) + fit_guard.max(u64::from(guard_digits));
+            let working_digits = u32::try_from(working_digits)
+                .map_err(|_| Error::Limit("epsilon fit precision overflow".into()))?;
+            Precision::decimal(working_digits)?;
+            Ok::<_, Error>(working_digits)
+        };
+        // Validate the backend's representable bit count, allowing for one
+        // more decade of separation, before constructing a potentially large
+        // exact denominator.
+        working(first_digits + refinement as u64 + 1)?;
+        let (samples, radius) = legacy_grid(initial_count, first_digits, refinement)?;
         Ok(Self {
-            samples: symmetric_epsilon_samples(count as usize, &radius)?,
+            working_digits: working(radius_decades(&radius))?,
+            samples,
             radius,
-            working_digits,
         })
     }
 }
@@ -425,6 +462,33 @@ mod tests {
         assert!(EpsilonFitProfile::new(0, 40, -1, 4, 0).is_err());
         assert!(EpsilonFitProfile::new(20, 40, 1, 0, 0).is_err());
         assert!(EpsilonFitProfile::new(u32::MAX, 40, -1, 4, 0).is_err());
+    }
+
+    #[test]
+    fn wide_legacy_grids_never_repeat_a_node_of_an_earlier_attempt() {
+        // Twenty powers exceed the compact width. A tenfold radius with 22
+        // instead of 20 half-nodes would repeat r/20 and 2r/20 as
+        // (r/10) 11/22 and (r/10) 22/22.
+        let mut seen = std::collections::HashSet::new();
+        let mut radii = Vec::new();
+        for attempt in 0..=2 {
+            let profile = EpsilonFitProfile::new(20, 40, -10, 9, attempt).unwrap();
+            assert_eq!(profile.samples.len(), 40 + 4 * attempt);
+            for sample in &profile.samples {
+                assert!(*sample != Rational::zero());
+                assert!(sample.abs() <= profile.radius);
+                assert!(
+                    seen.insert(sample.clone()),
+                    "attempt {attempt} repeats {sample}"
+                );
+            }
+            // Precision covers the separated radius.
+            assert!(u64::from(profile.working_digits) >= 20 + 19 * radius_decades(&profile.radius));
+            radii.push(profile.radius);
+        }
+        assert_eq!(radii[0], Rational::from((1, 100000)));
+        assert!(radii[1] < Rational::from((1, 1000000)));
+        assert!(radii[2] < radii[1]);
     }
 
     #[test]

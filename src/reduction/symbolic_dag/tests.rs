@@ -753,3 +753,155 @@ mod modular_everywhere {
         assert_eq!(stats.modular_replays, stats.replays, "{stats:?}");
     }
 }
+
+/// A one-loop bubble with one internal mass, as in the session tests.
+fn bubble() -> IntegralFamily {
+    let m = Atom::var(symbol!("symbolic_dag_tests::bubble_m"));
+    IntegralFamily {
+        name: "symbolic_dag_probe_bubble".into(),
+        loops: vec!["l".into()],
+        external: vec!["p".into()],
+        external_gram: vec![vec![Atom::num(-2)]],
+        propagators: vec![
+            Propagator {
+                constant: -m.clone(),
+                scalar_products: vec![Atom::num(1), Atom::new()],
+            },
+            Propagator {
+                constant: -Atom::num(5) - m,
+                scalar_products: vec![Atom::num(1), Atom::num(2)],
+            },
+        ],
+        physical_propagators: 2,
+        epsilon: symbol!("symbolic_dag_tests::eps"),
+        dimension: 4,
+    }
+}
+
+#[test]
+#[ignore = "run in a child process by a_probe_point_override_never_reads_or_publishes_a_shared_graph"]
+fn probe_point_override_dag_child() {
+    if std::env::var_os("RUSTFLOW_PROBE_CHILD").is_none() {
+        return;
+    }
+    let set = |value: Option<&str>| match value {
+        // SAFETY: this child process runs exactly one test thread.
+        Some(value) => unsafe { std::env::set_var("RUSTRED_PROBE_POINT", value) },
+        None => unsafe { std::env::remove_var("RUSTRED_PROBE_POINT") },
+    };
+    set(None);
+    let family = bubble();
+    let inner = RustRedBackend {
+        max_depth: 0,
+        native_workers: 1,
+        bubble_subloops: false,
+        parametric_rules: false,
+        symmetry_rules: false,
+        ..Default::default()
+    };
+    let profile = inner.native_dag_profile().unwrap();
+    let epsilon = Rational::from((1, 10));
+    let targets = [[2, 1], [1, 2], [3, 1], [1, 3]].map(|p| Integral(p.to_vec()));
+    let expected = inner
+        .reduce_at_epsilon(&family, &targets, &epsilon, &RunContext::default())
+        .unwrap();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = DagBackend::new(&inner, profile, epsilon.clone(), dags.clone());
+    let tables = |dags: &SymbolicDags| dags.entries.lock().unwrap().values().flatten().count();
+    // An override present on entry bypasses the table entirely.
+    set(Some("1,0,0,0"));
+    shared
+        .reduce(&family, &targets, &RunContext::default())
+        .unwrap();
+    set(None);
+    assert_eq!(tables(&dags), 0);
+    assert_eq!(dags.stats().builds, 0);
+    // An override set and cleared by progress callbacks around each sector
+    // search leaves the environment clean at entry and exit, yet the search
+    // it steered is never published.
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = starts.clone();
+    let steered = RunContext {
+        progress: Some(Arc::new(move |event| match event {
+            // SAFETY: single-threaded child process; no worker searches during callbacks.
+            Progress::SectorReduction { .. } => {
+                seen.fetch_add(1, Ordering::Relaxed);
+                unsafe { std::env::set_var("RUSTRED_PROBE_POINT", "1,0,0,0") };
+            }
+            Progress::SectorReduced { .. } => unsafe {
+                std::env::remove_var("RUSTRED_PROBE_POINT")
+            },
+            _ => {}
+        })),
+        ..Default::default()
+    };
+    shared.reduce(&family, &targets, &steered).unwrap();
+    set(None);
+    assert!(starts.load(Ordering::Relaxed) > 0);
+    assert!(only_entry(&dags).current().unwrap().is_none());
+    // A clean request searches again, publishes, and matches a fresh sampled
+    // reduction.
+    let clean = shared
+        .reduce(&family, &targets, &RunContext::default())
+        .unwrap();
+    assert!(only_entry(&dags).current().unwrap().is_some());
+    for target in &targets {
+        assert_same_combination(
+            &clean.expand(target).unwrap(),
+            &expected.expand(target).unwrap(),
+        );
+    }
+    println!("dag-probe-child-ok");
+}
+
+#[test]
+fn a_probe_point_override_never_reads_or_publishes_a_shared_graph() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "reduction::symbolic_dag::tests::probe_point_override_dag_child",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("RUSTFLOW_PROBE_CHILD", "1")
+        .env_remove("RUSTRED_PROBE_POINT")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("dag-probe-child-ok"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A search started from a Rayon worker runs on a detached OS thread under
+/// the caller's cooperative Symbolica budgets.
+#[test]
+fn a_detached_search_keeps_the_callers_budget() {
+    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    let budget = ResourceBudget::new(ResourceLimits {
+        max_elapsed: Some(std::time::Duration::from_secs(3600)),
+        ..Default::default()
+    });
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let (inside, thread) = pool
+        .install(|| {
+            budget.run(|| {
+                detached(|| {
+                    let captured = format!("{:?}", ResourceBudget::capture_current());
+                    Ok((
+                        captured != "CapturedResourceBudgets([])",
+                        std::thread::current().name().map(str::to_owned),
+                    ))
+                })
+            })
+        })
+        .unwrap();
+    assert!(inside);
+    assert_eq!(thread.as_deref(), Some("rustflow-symbolic-reduction"));
+}

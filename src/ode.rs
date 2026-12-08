@@ -1542,6 +1542,14 @@ type CheckedStep<State> = Option<(C, Vec<C>, State, u32, bool)>;
 /// Trial steps per Taylor chart, each half the previous one.
 const LOCAL_TRIALS: usize = 32;
 
+/// Whether trial `attempt` of a chart may be screened: only while a smaller
+/// step could still follow, both locally and within the global predicate
+/// budget (`predicates` already counts this trial). The last predicate of
+/// either always gets the complete whole-segment bound.
+fn screens_trial(attempt: usize, predicates: usize, max_steps: usize) -> bool {
+    attempt + 1 < LOCAL_TRIALS && predicates < max_steps
+}
+
 /// Read-only checks within one fixed Taylor chart. Only the returned candidate
 /// chosen by the controller may become committed state or a saved segment.
 struct StepTrial<'a, S: SeriesSystem> {
@@ -2045,8 +2053,13 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 }
                 diagnostics.predicate_evaluations += 1;
                 // A trial that can still be halved may be screened; the last
-                // one always gets the complete whole-segment bound.
-                let screen = attempt + 1 < LOCAL_TRIALS;
+                // one, locally or of the global budget, always gets the
+                // complete whole-segment bound.
+                let screen = screens_trial(
+                    attempt,
+                    diagnostics.predicate_evaluations,
+                    options.max_steps,
+                );
                 if let Some(candidate) =
                     trial.evaluate(&step, &mut rejection, &mut diagnostics, screen)?
                 {
@@ -2270,6 +2283,18 @@ pub(crate) fn evaluate_taylor(
 #[cfg(test)]
 mod recurrence_tests {
     use super::*;
+
+    /// The last trial a global predicate budget allows is never screened: it
+    /// gets the complete whole-segment bound instead of an accuracy
+    /// rejection that could only be followed by a budget failure.
+    #[test]
+    fn the_last_global_predicate_is_never_screened() {
+        assert!(screens_trial(0, 1, 2));
+        assert!(!screens_trial(0, 1, 1));
+        assert!(!screens_trial(3, 8192, 8192));
+        assert!(screens_trial(3, 8191, 8192));
+        assert!(!screens_trial(LOCAL_TRIALS - 1, 1, 8192));
+    }
 
     #[test]
     fn denominator_factor_cache_retains_native_content_and_multiplicity() {

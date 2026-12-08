@@ -55,6 +55,24 @@
     `endpoint_radius` forms `10^-e` in MPFR and stays strictly positive for thousands of check digits (it underflowed
     to zero in `f64`).
 
+- Correctness fixes in the fit scheduler, sibling walk, boundary planning, Taylor screening and epsilon grids.
+  - A one-loop boundary planned from a basis prefix returns `Truncated`, so the complete basis plans it. A prefix
+    cannot see a leading column that starts above its order.
+  - The detached symbolic-search thread runs under the caller's cooperative Symbolica budgets, which are thread-local
+    and were dropped before.
+  - Shared symbolic graphs follow the session's probe-provenance rule. Under `RUSTRED_PROBE_POINT` (or on Windows) a
+    family is reduced unshared, and a search that observed the override is used once and never published.
+  - Waits for a family's graph build or a build permit help with offered work as before, and now return
+    `Error::Cancelled` when their run is cancelled.
+  - A sibling pass stops at its earliest failure in walk order, whichever thread fails first. A later sibling failing
+    first no longer stops an earlier one from starting, so the reported error and every value before it no longer
+    depend on scheduling.
+  - The last allowed predicate of a Taylor chart is never screened, so a chart always reaches its complete residual
+    before giving up.
+  - Wide (non-compact) epsilon grids never repeat a node of an earlier attempt. At width 20, attempt 1's tenfold
+    radius with 22 half-nodes repeated two of attempt 0's nodes. A repeating grid is now contracted, as compact grids
+    are, and its working precision follows the contracted radius.
+
 ### Changed
 - Sample workers that have finished their own coordinate evaluate the remaining sibling boundary families of
   coordinates still running in the same fit grid, and otherwise the native leaf work those coordinates offer. Near the

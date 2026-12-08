@@ -9,7 +9,7 @@ mod scoped_tables;
 mod sibling_help;
 pub(crate) use native_seeds::ResolvedIdentityBank;
 pub use native_seeds::{NativeIdentityBank, NativeIdentityLimits, SeededRustRedBackend};
-pub(crate) use sibling_help::SiblingBoard;
+pub(crate) use sibling_help::{SiblingBoard, map_until_failure};
 mod symbolic_dag;
 mod table_graph;
 pub use scoped_tables::ScopedTableBackend;

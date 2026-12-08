@@ -37,6 +37,10 @@ use symbolica::utils::resources::ResourceBudget;
 /// retrying its lock when no work is offered.
 const IDLE_POLL: Duration = Duration::from_millis(20);
 
+fn poisoned() -> crate::Error {
+    crate::Error::Reduction("a lock shared with helping workers was poisoned".into())
+}
+
 /// Copies a slot keeps, most recently used first.
 const SLOT_COPIES: usize = 8;
 
@@ -217,46 +221,52 @@ impl Board {
     }
 
     /// Acquire `mutex`, helping with offered work while it is held elsewhere.
+    /// A cancelled waiter returns [`crate::Error::Cancelled`] instead of
+    /// waiting for a holder that may never release.
     pub(crate) fn lock_helping<'a, T>(
         &self,
         mutex: &'a Mutex<T>,
-    ) -> std::sync::LockResult<MutexGuard<'a, T>> {
+        cancellation: &crate::CancellationToken,
+    ) -> crate::Result<MutexGuard<'a, T>> {
         loop {
+            cancellation.check()?;
             match mutex.try_lock() {
                 Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(poisoned)) => return Err(poisoned),
+                Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
                 Err(TryLockError::WouldBlock) => self.help_or_wait(),
             }
         }
     }
 
     /// Lock `mutex` once `ready` holds, waiting on `condvar` and helping
-    /// with offered work, never while holding the lock, in between.
+    /// with offered work, never while holding the lock, in between. A
+    /// cancelled waiter returns [`crate::Error::Cancelled`].
     pub(crate) fn wait_helping<'a, T>(
         &self,
         mutex: &'a Mutex<T>,
         condvar: &Condvar,
         ready: impl Fn(&T) -> bool,
-    ) -> std::sync::LockResult<MutexGuard<'a, T>> {
+        cancellation: &crate::CancellationToken,
+    ) -> crate::Result<MutexGuard<'a, T>> {
         loop {
-            let guard = mutex.lock()?;
+            let guard = mutex.lock().map_err(|_| poisoned())?;
             if ready(&guard) {
                 return Ok(guard);
             }
+            cancellation.check()?;
             let guard = if self.has_offers() {
                 guard
             } else {
-                match condvar.wait_timeout(guard, IDLE_POLL) {
-                    Ok((guard, _)) => guard,
-                    Err(poisoned) => {
-                        return Err(std::sync::PoisonError::new(poisoned.into_inner().0));
-                    }
-                }
+                condvar
+                    .wait_timeout(guard, IDLE_POLL)
+                    .map_err(|_| poisoned())?
+                    .0
             };
             if ready(&guard) {
                 return Ok(guard);
             }
             drop(guard);
+            cancellation.check()?;
             self.help_any();
         }
     }
@@ -631,7 +641,9 @@ mod tests {
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 started.wait();
-                let guard = board.lock_helping(&lock).unwrap();
+                let guard = board
+                    .lock_helping(&lock, &crate::CancellationToken::default())
+                    .unwrap();
                 (*guard, HELPED.with(Cell::get))
             });
             let guard = lock.lock().unwrap();
@@ -659,7 +671,12 @@ mod tests {
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 let guard = board
-                    .wait_helping(&free, &released, |free| *free > 0)
+                    .wait_helping(
+                        &free,
+                        &released,
+                        |free| *free > 0,
+                        &crate::CancellationToken::default(),
+                    )
                     .unwrap();
                 (*guard, HELPED.with(Cell::get))
             });
@@ -670,6 +687,37 @@ mod tests {
             let (seen, helped) = waiter.join().unwrap();
             assert_eq!(seen, 1);
             assert!(helped > 0);
+        });
+    }
+
+    #[test]
+    fn a_cancelled_waiter_stops_waiting_for_a_held_lock_or_permit() {
+        let board = Arc::new(Board::default());
+        let lock = Mutex::new(0usize);
+        let free = Mutex::new(0usize);
+        let released = Condvar::new();
+        let token = crate::CancellationToken::default();
+        // The lock stays held and no permit is ever released; only the
+        // cancellation can end both waits.
+        let _held = lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let locker = scope.spawn(|| board.lock_helping(&lock, &token).map(|_| ()));
+            let waiter = scope.spawn(|| {
+                board
+                    .wait_helping(&free, &released, |free| *free > 0, &token)
+                    .map(|_| ())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!locker.is_finished() && !waiter.is_finished());
+            token.cancel();
+            assert!(matches!(
+                locker.join().unwrap(),
+                Err(crate::Error::Cancelled)
+            ));
+            assert!(matches!(
+                waiter.join().unwrap(),
+                Err(crate::Error::Cancelled)
+            ));
         });
     }
 

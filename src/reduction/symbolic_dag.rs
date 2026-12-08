@@ -283,12 +283,15 @@ impl SymbolicDags {
         Ok(entry)
     }
 
-    fn acquire(&self) -> Result<Permit<'_>> {
-        // Waiters help running searches instead of sleeping.
-        let mut free = self
-            .board
-            .wait_helping(&self.permits, &self.released, |free| *free > 0)
-            .map_err(poisoned)?;
+    fn acquire(&self, context: &RunContext) -> Result<Permit<'_>> {
+        // Waiters help running searches instead of sleeping, and stop when
+        // their run is cancelled.
+        let mut free = self.board.wait_helping(
+            &self.permits,
+            &self.released,
+            |free| *free > 0,
+            &context.cancellation,
+        )?;
         *free -= 1;
         Ok(Permit(self))
     }
@@ -349,16 +352,18 @@ impl Drop for Permit<'_> {
 /// Run a raw search off the sample workers' pool. A Rayon worker blocked in a
 /// nested pool can execute unrelated queued samples, which could then wait for
 /// the lock this search holds. A scoped OS thread joined by a plain blocking
-/// wait cannot.
+/// wait cannot. The thread runs under the caller's cooperative Symbolica
+/// budgets, which are thread-local and would otherwise be dropped.
 fn detached<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     if rayon::current_thread_index().is_none() {
         return work();
     }
+    let budget = symbolica::utils::resources::ResourceBudget::capture_current();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("rustflow-symbolic-reduction".into())
             .stack_size(64 << 20)
-            .spawn_scoped(scope, work)
+            .spawn_scoped(scope, move || budget.run_captured(work))
             .map_err(|e| Error::Reduction(format!("symbolic reduction thread: {e}")))?;
         match handle.join() {
             Ok(result) => result,
@@ -460,8 +465,7 @@ impl<'a> DagBackend<'a> {
         } else {
             self.dags
                 .board
-                .lock_helping(&entry.build)
-                .map_err(poisoned)?
+                .lock_helping(&entry.build, &context.cancellation)?
         };
         let previous = entry.current()?;
         if let Some(dag) = &previous
@@ -481,7 +485,7 @@ impl<'a> DagBackend<'a> {
             .map(|t| t.0.clone())
             .collect::<Vec<_>>();
         let key = request_key(targets);
-        let permit = self.dags.acquire()?;
+        let permit = self.dags.acquire(context)?;
         context.cancellation.check()?;
         // Take the snapshot out and expand it to ordered maps for the search;
         // an unshared compact graph is released before the search runs.
@@ -502,6 +506,7 @@ impl<'a> DagBackend<'a> {
         let started = std::time::Instant::now();
         let backend = self.profile.backend;
         let substitution = self.profile.substitution;
+        let overrides_before = crate::native::probe_override_events();
         let searched = detached(|| {
             let mut raw = RawSearch {
                 frontier: fiber.clone(),
@@ -517,8 +522,17 @@ impl<'a> DagBackend<'a> {
         let added = reduction.rules.len().saturating_sub(before);
         let searched_seconds = started.elapsed().as_secs_f64();
         let dag = Arc::new(RawDag::new(RawGraph::new(reduction, visited)?, requests));
-        *entry.snapshot.lock().map_err(poisoned)? = Some(dag.clone());
+        // A search that observed the probe-point override is used once and
+        // never published; the next lookup searches again.
+        let unshared = crate::native::probe_override_active()
+            || crate::native::probe_override_events() != overrides_before;
+        if !unshared {
+            *entry.snapshot.lock().map_err(poisoned)? = Some(dag.clone());
+        }
         drop(building);
+        if unshared {
+            return Ok(dag);
+        }
         self.dags.record(|stats| {
             if extending {
                 stats.extensions += 1;
@@ -556,6 +570,14 @@ impl<'a> DagBackend<'a> {
         context: &RunContext,
     ) -> Result<Reduction> {
         context.cancellation.check()?;
+        // Under RustRed's diagnostic probe-point override (or on Windows) a
+        // shared graph is neither read nor published, as for the session's
+        // flattened rules: the search runs unshared on this fiber.
+        if cfg!(windows) || crate::native::probe_override_active() {
+            return self
+                .inner
+                .reduce_at_epsilon(family, targets, &self.epsilon, context);
+        }
         for target in targets {
             family.validate_integral(target)?;
         }

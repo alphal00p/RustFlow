@@ -152,6 +152,36 @@ pub(crate) struct SiblingBoard {
     pub(crate) helped: AtomicUsize,
 }
 
+/// `f` over `items` in item order, stopping at the first failure as a
+/// sequential walk would: an item after the earliest failure seen so far
+/// returns `None`, every item before it runs. With `board`, finished sample
+/// workers may run items concurrently; a later item may fail first, but an
+/// earlier item it overtook still runs, so the earliest failure in item
+/// order, and every result before it, never depend on scheduling.
+pub(crate) fn map_until_failure<T: Sync, R: Send>(
+    board: Option<&SiblingBoard>,
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+    fails: impl Fn(&R) -> bool + Sync,
+) -> Vec<Option<R>> {
+    let earliest = AtomicUsize::new(usize::MAX);
+    let indices = (0..items.len()).collect::<Vec<_>>();
+    let pass = |&index: &usize| {
+        if index > earliest.load(Ordering::Acquire) {
+            return None;
+        }
+        let outcome = f(&items[index]);
+        if fails(&outcome) {
+            earliest.fetch_min(index, Ordering::AcqRel);
+        }
+        Some(outcome)
+    };
+    match board {
+        Some(board) => board.map(&indices, pass),
+        None => indices.iter().map(pass).collect(),
+    }
+}
+
 impl SiblingBoard {
     /// `f` over `items`, results in item order. Finished sample workers may
     /// run items concurrently; a panic in any item resumes on this thread
@@ -356,6 +386,52 @@ mod tests {
         assert!(threads.len() > 1, "{threads:?}");
         assert!(board.helped.load(Ordering::Relaxed) > 0);
         assert!(board.open.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_later_sibling_failing_first_never_hides_an_earlier_failure() {
+        // Item 9 fails slowly, item 10 at once. A helper running item 10
+        // finishes first, yet the walk reports item 9, and every item before
+        // it ran, as a sequential walk would.
+        for _ in 0..8 {
+            let board = SiblingBoard::default();
+            let items = (0..24).collect::<Vec<u64>>();
+            let out = straggler(&board, 6, &[0], |_| {
+                map_until_failure(
+                    Some(&board),
+                    &items,
+                    |&v| match v {
+                        9 => {
+                            std::thread::sleep(Duration::from_millis(60));
+                            Err(9)
+                        }
+                        10 => Err(10),
+                        v => {
+                            std::thread::sleep(Duration::from_millis(2));
+                            Ok(v)
+                        }
+                    },
+                    Result::is_err,
+                )
+            })
+            .pop()
+            .unwrap();
+            for (index, outcome) in out.iter().enumerate().take(9) {
+                assert_eq!(outcome, &Some(Ok(index as u64)));
+            }
+            assert_eq!(out[9], Some(Err(9)));
+            let first = out.iter().flatten().find(|o| o.is_err()).cloned();
+            assert_eq!(first, Some(Err(9)));
+            // Without a board the walk stops right after the failure.
+            let alone = map_until_failure(
+                None,
+                &items,
+                |&v| if v == 9 { Err(9) } else { Ok(v) },
+                Result::is_err,
+            );
+            assert!(alone[10..].iter().all(Option::is_none));
+            assert_eq!(alone[9], Some(Err(9)));
+        }
     }
 
     #[test]
