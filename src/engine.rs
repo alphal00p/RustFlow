@@ -548,6 +548,31 @@ impl PreparedFlow {
             }
         };
         let check_digits = crate::ode::transport_check_digits(pt, options);
+        // The outer start keeps the infinity series only if its source
+        // defect, every omitted power included, is within the requested
+        // accuracy plus eight digits there; a gap series agrees with any
+        // longer truncation. A nearer match is held to the full transport
+        // tolerance; the outer start never was, and the fit's refinement
+        // verifies what it delivers. Ordinary flows step outward on the
+        // same ray; others have no room to move their sealed start.
+        let fallback_digits = options.digits.saturating_add(8).min(check_digits);
+        let infinity_rows =
+            frobenius::defect::DefectRows::at_infinity(pt, &compiled.polynomial_rows);
+        let start = infinity_match::outer_start(
+            &infinity_rows,
+            &infinity,
+            infinity_parameters,
+            &constants,
+            start,
+            ordinary,
+            &pi.tolerance(fallback_digits),
+            |start, deficit| {
+                stage(&format!(
+                    "moving the outer infinity start outward (radius {:.3e}, source defect {deficit:.1} digits)",
+                    pt.norm(start).to_f64()
+                ))
+            },
+        )?;
         let mut transport_options = options.clone();
         if ordinary {
             let order = transport_profile::transport_order(options, check_digits);
@@ -579,7 +604,7 @@ impl PreparedFlow {
             if spectral.is_none() && self.supplied.is_none() && boundary.matches_complete_regions()
             {
                 let ratio = infinity_match::matching_ratio(
-                    infinity_match::local_check_digits(options)?,
+                    infinity_match::local_check_digits(pt, options),
                     options.series_order,
                 );
                 infinity_match::matching_candidates(pt, &start, &path, &source_outer, ratio)
@@ -625,6 +650,7 @@ impl PreparedFlow {
             self.family.epsilon,
             eps,
             options,
+            Some(&infinity_rows),
             regenerate,
         )? {
             let points = &candidate[matched.index];
@@ -729,13 +755,28 @@ impl PreparedFlow {
                             context: divergence.message,
                         })
                     }
-                    Some(divergence) => Err(Error::Numerical(divergence.message)),
+                    // Too little cancellation for rounding: a genuine
+                    // divergence of the target, never a finite part.
+                    Some(divergence) => Err(Error::Accuracy(divergence.message)),
                     // Return values at the evaluation precision.
                     None => Ok(p.round(&limit.value)),
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
             let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
+            let deficit = frobenius::defect::defect_deficit(
+                &frobenius::defect::DefectRows::at_origin(pt, &compiled.polynomial_rows),
+                &endpoint,
+                &transport_parameters,
+                &constants,
+                &end,
+                &pt.tolerance(fallback_digits),
+            )?;
+            if deficit > 0.0 {
+                return Err(Error::Accuracy(format!(
+                    "the endpoint series misses its source equation by {deficit:.1} digits"
+                )));
+            }
             stage("extracting the dimensionally regulated physical limit")?;
             weights
                 .iter()

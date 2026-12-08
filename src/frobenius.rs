@@ -4,6 +4,7 @@ use crate::algebra;
 use crate::family::substitute;
 use crate::numeric::solve;
 use crate::ode::{polynomial_coefficients, quotient_series};
+pub(crate) mod defect;
 mod endpoint_support;
 mod evaluate;
 pub(crate) mod exact;
@@ -1086,6 +1087,9 @@ pub(crate) fn project_limit_terms(
     }
     let mut terms: BTreeMap<(Rational, usize), C> = BTreeMap::new();
     let mut magnitudes: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
+    // Per divergent bucket, the sum of |weight * basis| factors: times the
+    // largest constant, the size an input-noise zero could leave there.
+    let mut factors: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
     let mut reference_value = p.zero();
     let mut scale = p.real(0);
     // Several endpoint columns share an exponent. A target's rational
@@ -1174,6 +1178,10 @@ pub(crate) fn project_limit_terms(
                         let magnitude = p.norm(&term);
                         if finite && l == 0 {
                             scale += &magnitude;
+                        } else {
+                            *factors
+                                .entry((exponent.clone(), l))
+                                .or_insert_with(|| p.real(0)) += p.norm(&factor);
                         }
                         *magnitudes
                             .entry((exponent.clone(), l))
@@ -1187,21 +1195,48 @@ pub(crate) fn project_limit_terms(
             }
         }
     }
+    // A divergent bucket is a cancelled zero only if nothing entered it, or
+    // its sum is within the tolerance both of what input noise in the
+    // constants could leave there (`|w f| max|c|` summed) and of the
+    // physical value's own scale (at least one). Tiny weights on nonzero
+    // constants are thus never mistaken for cancellation.
     let tolerance = p.tolerance(check_digits);
+    let largest = constants
+        .iter()
+        .map(|c| p.norm(c))
+        .fold(p.real(0), |a, b| if b > a { b } else { a });
+    let finite_scale = if scale > p.real(1) {
+        scale.clone()
+    } else {
+        p.real(1)
+    };
     let mut divergence = None;
     for ((power, log), value) in &terms {
         if *power < Rational::zero() || *log > 0 {
+            let key = (power.clone(), *log);
+            let magnitude = &magnitudes[&key];
+            if *magnitude == p.real(0) {
+                continue;
+            }
+            let noise = factors
+                .get(&key)
+                .map_or_else(|| p.real(0), |f| f.clone() * &largest);
+            let allowed = tolerance.clone()
+                * if noise < finite_scale {
+                    noise
+                } else {
+                    finite_scale.clone()
+                };
             let norm = p.norm(value);
-            if norm > tolerance {
+            if norm > allowed {
                 // log10(a / b), saturating outside the f64 range.
                 let digits = |a: &Float, b: &Float| (a.clone() / b.clone()).to_f64().log10();
-                let magnitude = &magnitudes[&(power.clone(), *log)];
                 divergence = Some(Divergence {
                     message: format!(
-                        "uncancelled physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, tolerance {tolerance:.3e}"
+                        "uncancelled physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, allowed {allowed:.3e} (tolerance {tolerance:.3e})"
                     ),
                     cancelled_digits: digits(magnitude, &norm).max(0.0),
-                    excess_digits: digits(&norm, &tolerance),
+                    excess_digits: digits(&norm, &allowed),
                 });
                 break;
             }

@@ -6,6 +6,7 @@
 //! from the local transport tolerance and the series order. If the check fails
 //! there, the match retreats geometrically outward on the same contour before
 //! the outer starting point is retained.
+use crate::frobenius::defect::{DefectRows, defect_deficit};
 use crate::{ComplexFloat as C, Error, FlowOptions, Precision, Result, frobenius::FrobeniusBasis};
 use symbolica::domains::float::Float;
 use symbolica::prelude::*;
@@ -21,13 +22,53 @@ const RETREAT_FACTOR: i64 = 4;
 /// Ratio between the reference point and the matching point.
 const REFERENCE_FACTOR: i64 = 8;
 
-/// The local decimal tolerance a nearer match must reproduce: the transport
-/// check digits at the evaluation precision of `options`.
-pub(super) fn local_check_digits(options: &FlowOptions) -> Result<u32> {
-    let transport = Precision::decimal(
-        options.digits + options.guard_digits + options.arithmetic_guard_digits,
-    )?;
-    Ok(crate::ode::transport_check_digits(transport, options))
+/// The outer infinity start, kept only where the matched solution's source
+/// defect, every omitted power included, is within `tolerance`. A movable
+/// start retreats outward on its ray by [`RETREAT_FACTOR`], at most
+/// [`MAX_OUTWARD_RETREATS`] times, reporting each move; a sealed one, or one
+/// still failing after the last retreat, is an accuracy error.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn outer_start(
+    rows: &DefectRows,
+    basis: &FrobeniusBasis,
+    parameters: &ahash::HashMap<Atom, C>,
+    constants: &[C],
+    mut start: C,
+    movable: bool,
+    tolerance: &Float,
+    mut moved: impl FnMut(&C, f64) -> Result<()>,
+) -> Result<C> {
+    let p = basis.precision;
+    for outward in 0..=MAX_OUTWARD_RETREATS {
+        let deficit = defect_deficit(
+            rows,
+            basis,
+            parameters,
+            constants,
+            &p.div(&p.i(1), &start),
+            tolerance,
+        )?;
+        if deficit <= 0.0 {
+            return Ok(start);
+        }
+        if !movable || outward == MAX_OUTWARD_RETREATS {
+            return Err(Error::Accuracy(format!(
+                "the infinity series misses its source equation by {deficit:.1} digits at the outer start"
+            )));
+        }
+        start = C::new(
+            start.re.clone() * RETREAT_FACTOR,
+            start.im.clone() * RETREAT_FACTOR,
+        );
+        moved(&start, deficit)?;
+    }
+    unreachable!("the last retreat returns")
+}
+
+/// The local decimal tolerance a nearer match must reproduce: the check
+/// digits of the transport that continues from it, at its precision `pt`.
+pub(super) fn local_check_digits(pt: Precision, options: &FlowOptions) -> u32 {
+    crate::ode::transport_check_digits(pt, options)
 }
 
 /// Matching radius over the outer source radius: an order `order` series
@@ -192,6 +233,11 @@ pub(super) struct Matched {
 /// are evaluated with at least `working` precision (the transport precision),
 /// so rounding in the series sums never consumes the tolerance digits and the
 /// accepted values carry the transport precision.
+///
+/// With the source `rows` (in `u = 1/eta`), a candidate is also accepted
+/// only if the matched solution's source defect there, every omitted power
+/// included, stays within the local tolerance: a gap series agrees with
+/// its longer truncation and is still wrong.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_point(
     original: FrobeniusBasis,
@@ -201,6 +247,7 @@ pub(super) fn check_point(
     regulator: Symbol,
     epsilon: &Rational,
     options: &FlowOptions,
+    rows: Option<&DefectRows>,
     regenerate: impl FnOnce(Precision, usize) -> Result<FrobeniusBasis>,
 ) -> Result<Option<Matched>> {
     if candidates.is_empty() {
@@ -217,7 +264,7 @@ pub(super) fn check_point(
         return Ok(None);
     };
     let nominal_bits = Precision::decimal(options.digits + options.guard_digits)?.bits;
-    let local_digits = local_check_digits(options)?;
+    let local_digits = local_check_digits(working, options);
     let high = Precision { bits };
     let w = Precision {
         bits: bits.max(working.bits),
@@ -250,6 +297,18 @@ pub(super) fn check_point(
             // Refining the Frobenius arithmetic can slightly change its
             // numerical basis. Refit at an independent exterior point before
             // comparing the physical solution to the local transport tolerance.
+            if let Some(rows) = rows
+                && defect_deficit(
+                    rows,
+                    &original,
+                    &params,
+                    constants,
+                    &w.div(&w.i(1), &points.start),
+                    &w.tolerance(local_digits),
+                )? > 0.0
+            {
+                continue;
+            }
             let reference = weighted(w, &matrix_at(&original, &points.reference)?, constants);
             let at_reference = matrix_at(&basis, &points.reference)?;
             let fitted = crate::numeric::solve(w, at_reference.clone(), reference.clone())?;
@@ -308,6 +367,7 @@ mod tests {
                 regulator,
                 &eps,
                 &opts,
+                None,
                 |high, order| {
                     assert_eq!(order, opts.series_order + 16);
                     assert_eq!(high.bits, p.bits + 64);
@@ -327,6 +387,7 @@ mod tests {
             regulator,
             &eps,
             &opts,
+            None,
             |hi, _| {
                 let mut b = column(hi, 1);
                 b.columns[0]
@@ -344,6 +405,7 @@ mod tests {
             regulator,
             &eps,
             &opts,
+            None,
             |_, _| Err(Error::Cancelled),
         );
         assert!(matches!(result, Err(Error::Cancelled)));
@@ -399,7 +461,23 @@ mod tests {
             guard_digits: 104,
             ..Default::default()
         };
-        assert_eq!(local_check_digits(&opts).unwrap(), 114);
+        assert_eq!(
+            local_check_digits(Precision::decimal(124).unwrap(), &opts),
+            114
+        );
+        // The check follows the transport's own precision: 20 digits with no
+        // guard check 28 digits at a 40-digit transport, not the 17 that
+        // the evaluation precision alone would afford.
+        let plain = FlowOptions {
+            digits: 20,
+            guard_digits: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            local_check_digits(Precision::decimal(40).unwrap(), &plain),
+            28
+        );
+        assert!(local_check_digits(Precision::decimal(20).unwrap(), &plain) < 28);
     }
 
     #[test]
@@ -435,7 +513,7 @@ mod tests {
         let opts = FlowOptions::default();
         let eps = Rational::from((1, 160000));
         let regulator = symbol!("amf_anchor_test::eps");
-        let strict = local_check_digits(&opts)?
+        let strict = local_check_digits(p, &opts)
             .max(Precision::decimal(opts.digits + opts.guard_digits)?.bits / 5);
         let candidates = (1..=5)
             .map(|k| {
@@ -473,6 +551,7 @@ mod tests {
             regulator,
             &eps,
             &opts,
+            None,
             |high, _| Ok(basis(high, Some(m))),
         )?
         .unwrap();
@@ -487,6 +566,7 @@ mod tests {
             regulator,
             &eps,
             &opts,
+            None,
             |high, _| Ok(basis(high, Some(1))),
         )?;
         assert!(retained.is_none());
@@ -500,11 +580,133 @@ mod tests {
             regulator,
             &eps,
             &opts,
+            None,
             |high, _| Ok(basis(high, None)),
         )?
         .unwrap();
         assert_eq!(matched.index, 0);
         assert!(matched.values[0].re.prec() >= working.bits);
+        Ok(())
+    }
+
+    /// The reciprocal gap series: y = (1 + 9^96 (1+eta)^-96, 1), i.e.
+    /// A_12 = -96 9^96 / (1+eta)^97. At infinity the order-80 basis is the
+    /// identity; at the outer start |eta| = 8 the omitted u^96 is a factor
+    /// (9/8)^96 too large, four times farther out it is negligible.
+    #[test]
+    fn a_gap_series_at_infinity_fails_its_source_defect_until_far_enough_out() -> Result<()> {
+        let p = Precision::decimal(80)?;
+        let eta = symbol!("amf_gap_test::eta");
+        let regulator = symbol!("amf_gap_test::eps");
+        let system = crate::DifferentialSystem {
+            variable: eta,
+            matrix: vec![
+                vec![
+                    Atom::num(0),
+                    Atom::parse(
+                        "-96*9^96/(1+amf_gap_test::eta)^97",
+                        "amf_gap_test",
+                        Default::default(),
+                    )
+                    .unwrap(),
+                ],
+                vec![Atom::num(0), Atom::num(0)],
+            ],
+        };
+        let eps = Rational::from((1, 160000));
+        let parameters = ahash::HashMap::from_iter([(Atom::var(regulator), p.rational(&eps))]);
+        let compiled = system.compile(p, &parameters)?;
+        let rows = DefectRows::at_infinity(p, &compiled.polynomial_rows);
+        let context = crate::RunContext::default();
+        let prepared = system
+            .invert_variable(symbol!("amf_gap_test::u"))
+            .prepare_frobenius(&context)?;
+        let basis = prepared.evaluate(p, &parameters, 80, &context)?;
+        // The infinity constants are (1, 1).
+        let constants = [p.i(1), p.i(1)];
+        let deficit = |radius: i64| {
+            defect_deficit(
+                &rows,
+                &basis,
+                &parameters,
+                &constants,
+                &p.div(&p.i(1), &p.complex(0, -radius)),
+                &p.tolerance(28),
+            )
+            .unwrap()
+        };
+        assert!(deficit(8) > 20.0, "{}", deficit(8));
+        assert!(deficit(32) <= 0.0, "{}", deficit(32));
+        // A nearer match whose longer truncation agrees is still rejected
+        // by the defect until the candidate lies far enough out.
+        let opts = FlowOptions {
+            series_order: 80,
+            ..Default::default()
+        };
+        let candidates = [8i64, 32]
+            .iter()
+            .map(|&r| MatchingPoints {
+                start: p.complex(0, -r),
+                reference: p.complex(0, -8 * r),
+                first_waypoint: 0,
+            })
+            .collect::<Vec<_>>();
+        let regenerate = |high: Precision, _| prepared.evaluate(high, &parameters, 80, &context);
+        let without = check_point(
+            basis.clone(),
+            &constants,
+            &candidates,
+            p,
+            regulator,
+            &eps,
+            &opts,
+            None,
+            regenerate,
+        )?;
+        assert_eq!(without.map(|m| m.index), Some(0));
+        let with = check_point(
+            basis.clone(),
+            &constants,
+            &candidates,
+            p,
+            regulator,
+            &eps,
+            &opts,
+            Some(&rows),
+            |high: Precision, _| prepared.evaluate(high, &parameters, 80, &context),
+        )?;
+        assert_eq!(with.map(|m| m.index), Some(1));
+        // The outer start: a sealed start at |eta| = 8 is an accuracy error,
+        // a movable one retreats once, to 32, and is kept there.
+        let tolerance = p.tolerance(28);
+        let sealed = outer_start(
+            &rows,
+            &basis,
+            &parameters,
+            &constants,
+            p.complex(0, -8),
+            false,
+            &tolerance,
+            |_, _| unreachable!("a sealed start never moves"),
+        );
+        assert!(matches!(sealed, Err(Error::Accuracy(_))), "{sealed:?}");
+        let mut moves = 0;
+        let start = outer_start(
+            &rows,
+            &basis,
+            &parameters,
+            &constants,
+            p.complex(0, -8),
+            true,
+            &tolerance,
+            |_, deficit| {
+                assert!(deficit > 20.0);
+                moves += 1;
+                Ok(())
+            },
+        )?;
+        assert_eq!(moves, 1);
+        assert!(p.close(&start, &p.complex(0, -32), 60));
         Ok(())
     }
 }

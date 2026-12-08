@@ -35,6 +35,26 @@
     replay time. In this survey that was 132 s for D186 and 147 s for D187 (all exact), against 14-16 s and 9 s
     before. The modular passes themselves were unchanged (D186 part0 in 6.6-9.6 s).
 
+- Matched Frobenius expansions are checked against their source equation, and a divergent endpoint bucket is discarded
+  only when its sum is a genuine cancellation.
+  - A truncated series can agree with a longer truncation and still be wrong: a gap series has no terms between the
+    retained order and a large omitted power. The matched solution now has to satisfy the exact polynomial rows
+    `D theta y = M y` at the matching point, at `eta = 0`, at the nearer `eta = infinity` match and at the outer
+    infinity start. The bound is the evaluated residual plus a no-cancellation majorant of every omitted power, relative
+    to a majorant of the row's own terms. Nearer matches at infinity and the ordinary origin endpoint are held to the
+    transport tolerance, and a failing nearer candidate is skipped. The outer infinity start and the sealed endpoint of
+    supplied and spectral flows were never trusted beyond the requested accuracy, and are held to `digits + 8`. A
+    failing outer start moves four times further out for ordinary flows (at most four times) and otherwise returns an
+    accuracy error, as does a failing sealed endpoint.
+  - A divergent bucket in `project_limit_terms` is accepted as cancelled only if nothing entered it, or if its sum is
+    within the tolerance of both the size that constant noise could leave there (the bucket's summed `|w f|` times the
+    largest `|c|`) and the finite value's scale (at least one). A tiny weight on a nonzero constant, such as
+    `10^-100/eta`, is reported instead of discarded. When precision cannot cancel the bucket it is retried as before.
+    A genuine divergence is now `Error::Accuracy` (was `Error::Numerical`).
+  - `local_check_digits` takes the transport precision, so a check never demands digits the transport cannot carry.
+    `endpoint_radius` forms `10^-e` in MPFR and stays strictly positive for thousands of check digits (it underflowed
+    to zero in `f64`).
+
 ### Changed
 - Sample workers that have finished their own coordinate evaluate the remaining sibling boundary families of
   coordinates still running in the same fit grid, and otherwise the native leaf work those coordinates offer. Near the

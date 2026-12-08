@@ -87,3 +87,95 @@ fn arithmetic_precision_does_not_tighten_the_physical_endpoint_constraint() {
         Err(Error::Numerical(_))
     ));
 }
+
+/// A constant master with a tiny divergent weight is a nonzero divergence,
+/// not a cancelled pole: 10^-100/eta on y = 1 at 50 check digits.
+#[test]
+fn a_tiny_uncancelled_divergent_weight_is_never_discarded() -> Result<()> {
+    let eta = symbol!("projection_divergence_tests::eta");
+    let p = Precision::decimal(120)?;
+    let basis = FrobeniusBasis {
+        precision: p,
+        columns: vec![FrobeniusColumn {
+            exponent: Atom::num(0),
+            coefficients: vec![vec![vec![p.i(1)]], vec![vec![p.zero()]]],
+        }],
+    };
+    let weight =
+        Atom::num(Rational::from((Integer::one(), Integer::from(10).pow(100)))) / Atom::var(eta);
+    let projected = project_limit_terms(
+        &basis,
+        &[p.i(1)],
+        None,
+        std::slice::from_ref(&weight),
+        symbol!("projection_divergence_tests::eps"),
+        eta,
+        &ahash::HashMap::default(),
+        50,
+    )?;
+    let divergence = projected.divergence.expect("a genuine divergence");
+    // Nothing cancelled: not a precision limit to retry.
+    assert!(divergence.cancelled_digits < 1.0, "{divergence:?}");
+    assert!(matches!(
+        project_limit_at_digits(
+            &basis,
+            &[p.i(1)],
+            &[weight],
+            symbol!("projection_divergence_tests::eps"),
+            eta,
+            &ahash::HashMap::default(),
+            50,
+        ),
+        Err(Error::Numerical(_))
+    ));
+    Ok(())
+}
+
+/// A divergent bucket fed only by a numerically zero constant (input noise
+/// at the scale of the largest constant) is still a cancelled zero.
+#[test]
+fn a_numerically_zero_constant_on_a_divergent_weight_is_accepted() -> Result<()> {
+    let eta = symbol!("projection_divergence_tests::eta");
+    let p = Precision::decimal(120)?;
+    // y0 = c0 eta + c1 with c = (1, 1e-80); weight 1/eta on y0.
+    let basis = FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.zero(), p.zero()]], vec![vec![p.i(1), p.zero()]]],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.i(1), p.zero()]], vec![vec![p.zero(), p.zero()]]],
+            },
+        ],
+    };
+    let tiny = C::new(p.tolerance(80), p.real(0));
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::new()];
+    let projected = project_limit_terms(
+        &basis,
+        &[p.i(1), tiny.clone()],
+        None,
+        &weights,
+        symbol!("projection_divergence_tests::eps"),
+        eta,
+        &ahash::HashMap::default(),
+        50,
+    )?;
+    assert!(projected.divergence.is_none(), "{:?}", projected.divergence);
+    assert!(p.close(&projected.value, &p.i(1), 100));
+    // The same divergent amplitude on its own is a genuine divergence.
+    let alone = project_limit_terms(
+        &basis,
+        &[p.zero(), tiny],
+        None,
+        &weights,
+        symbol!("projection_divergence_tests::eps"),
+        eta,
+        &ahash::HashMap::default(),
+        50,
+    )?;
+    assert!(alone.divergence.is_some());
+    Ok(())
+}

@@ -5,14 +5,17 @@
 //! domains (reduction guards) are not singular points of `A`: they constrain
 //! contour planning and Taylor radii, never the endpoint radius. The endpoint
 //! is therefore placed from the poles of `A` alone, sized for the truncation
-//! order, and moved off any nearby guard root. After matching, the truncation
-//! and the linear solve are checked at that endpoint; when the truncation tail
-//! is too large the continuation proceeds inward on the same ray and matches
+//! order, and moved off any nearby guard root. After matching, the truncation,
+//! the matched solution's defect against the untruncated source rows (which
+//! sees omitted powers even when the retained tail vanishes) and the linear
+//! solve are checked at that endpoint; when the truncation or the defect is
+//! too large the continuation proceeds inward on the same ray and matches
 //! again. An inaccurate match is never accepted.
+use crate::frobenius::defect::{DefectRows, defect_deficit};
 use crate::frobenius::{FrobeniusBasis, ProjectedLimit};
 use crate::ode::CompiledSystem;
 use crate::{BoundaryData, ComplexFloat as C, Error, FlowOptions, Precision, Result, RunContext};
-use symbolica::domains::float::Float;
+use symbolica::domains::float::{Float, Real};
 use symbolica::prelude::*;
 
 /// The endpoint must stay within this fraction of the nearest pole of `A`.
@@ -92,11 +95,18 @@ pub(super) fn endpoint_radius(
     let exponent =
         (f64::from(check_digits) + SIZING_MARGIN_DIGITS) / truncated_powers(order) as f64;
     // An exact integer divisor rounded up keeps simple rational endpoints.
+    // Beyond that, 10^-exponent is formed in MPFR: in f64 it underflows to
+    // zero for thousands of check digits at low orders.
     let sized = if exponent <= 18.0 {
         source_inner.clone() / Float::with_val(p.bits, 10f64.powf(exponent).ceil())
     } else {
-        source_inner.clone() * Float::with_val(p.bits, 10f64.powf(-exponent))
+        let scale = (Float::with_val(p.bits, -exponent) * Float::with_val(p.bits, 10).log()).exp();
+        source_inner.clone() * scale
     };
+    assert!(
+        sized > p.real(0) || source_inner.is_zero(),
+        "endpoint radius must stay positive"
+    );
     let proposed = if sized < cap { sized } else { cap };
     clear_radius(p, poles, &proposed, ray).unwrap_or_else(|| inner_source_radius(p, poles) / 8)
 }
@@ -169,6 +179,7 @@ impl EndpointMatch<'_> {
             .ok_or_else(|| Error::InvalidInput("empty endpoint basis".into()))?;
         let cut = truncated_powers(order);
         let tolerance = p.tolerance(self.check_digits);
+        let rows = DefectRows::at_origin(p, &self.compiled.polynomial_rows);
         let mut point = start.point.clone();
         let mut values = start.values.clone();
         for retreat in 0..=MAX_RETREATS {
@@ -186,10 +197,19 @@ impl EndpointMatch<'_> {
                 Ok(reference) => project(&constants, reference)?,
                 Err(_) => project(&constants, &constants)?,
             };
+            // The source defect sees omitted powers that no comparison of
+            // truncations can: a gap series has an identically zero tail.
             let mut deficit = if reference.is_err() {
                 f64::INFINITY
             } else {
-                f64::NEG_INFINITY
+                defect_deficit(
+                    &rows,
+                    self.endpoint,
+                    self.parameters,
+                    &constants,
+                    &point,
+                    &tolerance,
+                )?
             };
             for limit in &projected {
                 let reference = limit.reference.as_ref().ok_or_else(|| {
@@ -573,6 +593,88 @@ mod tests {
                 .iter()
                 .all(|q| p.norm(&p.sub(&point, q)) >= fallback.clone() * 7)
         );
+        Ok(())
+    }
+
+    /// y = (1 + 9^96 (eta/(1+eta))^96, 1): A_12 = 96 9^96 eta^95/(1+eta)^97.
+    /// Up to order 95 the endpoint basis is the identity, so at order 80 every
+    /// truncation agrees and only the source defect sees the omitted power.
+    fn gap_case() -> Case {
+        Case {
+            system: DifferentialSystem {
+                variable: eta(),
+                matrix: vec![
+                    vec![atom("0"), atom("96*9^96*eta^95/(1+eta)^97")],
+                    vec![atom("0"), atom("0")],
+                ],
+            },
+            epsilon: regulator(),
+            exact: |p, z, _| {
+                let ratio = p.div(z, &p.add(&p.i(1), z));
+                vec![
+                    p.add(&p.i(1), &p.mul(&p.powi(&p.i(9), 96), &p.powi(&ratio, 96))),
+                    p.i(1),
+                ]
+            },
+            weights: vec![vec![atom("1"), atom("0")], vec![atom("0"), atom("1")]],
+        }
+    }
+
+    #[test]
+    fn a_gap_series_with_a_vanishing_tail_is_never_accepted() -> Result<()> {
+        let p = Precision::decimal(120)?;
+        for sign in [-1, 1] {
+            // At |eta| = 1/8 the omitted eta^96 tail is about 4e4: the
+            // order-80 truncation cannot see it, the source defect can.
+            match run(&gap_case(), p, sign, &[], 80, Some(p.real(1) / 8)) {
+                Ok(run) => {
+                    assert!(run.retreats >= 1);
+                    assert_close(p, &run.limits[0], &p.i(1), CHECK);
+                    assert_close(p, &run.limits[1], &p.i(1), CHECK);
+                }
+                Err(error) => assert!(matches!(error, Error::Accuracy(_)), "{error:?}"),
+            }
+        }
+        // The defect alone rejects the false match at 1/8.
+        let eps = p.rational(&Rational::from((1, 1000)));
+        let case = gap_case();
+        let parameters = ahash::HashMap::from_iter([(Atom::var(case.epsilon), eps.clone())]);
+        let compiled = case.system.compile(p, &parameters)?;
+        let context = RunContext::default();
+        let basis =
+            case.system
+                .prepare_frobenius(&context)?
+                .evaluate(p, &parameters, 80, &context)?;
+        let point = p.div(&p.complex(0, 1), &p.i(8));
+        let exact = (case.exact)(p, &point, &eps);
+        let constants = basis.match_values(&point, &exact, &parameters)?;
+        // The truncation absorbs the whole tail into the constant of y0.
+        assert_close(p, &constants[0], &exact[0], 50);
+        assert!(p.norm(&p.sub(&exact[0], &p.i(1))) > p.real(10000));
+        let rows = DefectRows::at_origin(p, &compiled.polynomial_rows);
+        let deficit = defect_deficit(
+            &rows,
+            &basis,
+            &parameters,
+            &constants,
+            &point,
+            &p.tolerance(CHECK),
+        )?;
+        // The tail is about 4e4 against a 10^-CHECK tolerance.
+        assert!(deficit > 40.0, "{deficit}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_endpoint_radius_stays_positive_for_thousands_of_check_digits() -> Result<()> {
+        let p = Precision::decimal(3100)?;
+        let ray = |r: &Float| C::new(p.real(0), r.clone());
+        let radius = endpoint_radius(p, &[], &p.real(1), 3000, 8, &ray);
+        assert!(radius > p.real(0));
+        // 3004 digits over 7 powers: 10^-429, far below f64's range.
+        let expected =
+            (Float::with_val(p.bits, -3004.0 / 7.0) * Float::with_val(p.bits, 10).log()).exp();
+        assert!(p.close(&C::new(radius, p.real(0)), &C::new(expected, p.real(0)), 30));
         Ok(())
     }
 
