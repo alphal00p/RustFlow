@@ -105,6 +105,111 @@ fn remote_reduction_guard_preserves_the_analytic_vacuum_value() -> Result<()> {
     Ok(())
 }
 
+/// Records the precisions an ordinary flow hands to its region boundary.
+struct RecordingBoundary<'a> {
+    inner: recursive::RecursiveBoundary<'a>,
+    seen: std::sync::Mutex<Vec<(u32, u32)>>,
+}
+
+impl boundary::BoundaryProvider for RecordingBoundary<'_> {
+    fn matches_complete_regions(&self) -> bool {
+        self.inner.matches_complete_regions()
+    }
+
+    fn constants_with_refinement(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut frobenius::FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<frobenius::FrobeniusBasis>,
+    ) -> Result<Vec<ComplexFloat>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((p.bits, solutions.precision.bits));
+        self.inner
+            .constants_with_refinement(family, basis, shifted, epsilon, p, solutions, refine)
+    }
+
+    fn leading(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        epsilon: &Rational,
+        p: Precision,
+    ) -> Result<Vec<boundary::LeadingBoundary>> {
+        self.inner.leading(family, basis, epsilon, p)
+    }
+}
+
+#[test]
+fn ordinary_flows_build_the_infinity_basis_at_transport_precision() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let eps = Rational::from((1, 10));
+    // Defaults: 20 digits and 40 guard digits. The transport adds 60 scratch
+    // digits to its 50 nominal check digits.
+    let p = Precision::decimal(60)?;
+    let pt = Precision::decimal(110)?;
+    let options = FlowOptions {
+        mass_mode: MassMode::Propagators(vec![0]),
+        ..Default::default()
+    };
+    let backend = RustRedBackend::default();
+    let (matched, retained) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (m, r) = (matched.clone(), retained.clone());
+    let context = RunContext {
+        progress: Some(Arc::new(move |event| {
+            if let Progress::Stage { name } = event {
+                if name.starts_with("matching the infinity solution on the guarded contour") {
+                    m.fetch_add(1, Ordering::Relaxed);
+                }
+                if name.starts_with("retaining the outer infinity match") {
+                    r.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })),
+        ..Default::default()
+    };
+    let mut flow = PreparedFlow::new(
+        &sunset(),
+        &[Integral(vec![1, 1, 1])],
+        &KinematicPoint::default(),
+        &backend,
+        &options,
+        &context,
+    )?;
+    // A root on the vacuum ray: the guarded contour detours around it, and
+    // the nearer infinity match is checked on its exterior part.
+    flow.reduced
+        .nonzero_conditions
+        .push(Atom::var(flow.system.variable) - Atom::num(1_000_000));
+    let provider = RecordingBoundary {
+        inner: recursive::RecursiveBoundary::new(&backend, &options, &context),
+        seen: Default::default(),
+    };
+    let value = flow.evaluate(&eps, &options, &provider, &context)?;
+    // The region data and every recursive child stay at the evaluation
+    // precision; only the differential-equation basis is evaluated at the
+    // transport precision.
+    assert_eq!(*provider.seen.lock().unwrap(), [(p.bits, pt.bits)]);
+    assert_eq!(matched.load(Ordering::Relaxed), 1);
+    assert_eq!(retained.load(Ordering::Relaxed), 0);
+    let reference = vacuum::single_mass_sunset([1, 1, 1], &p.i(3), &Rational::from((19, 5)), p)?;
+    assert!(
+        p.close(&value[0], &reference, 40),
+        "{} != {reference}",
+        value[0]
+    );
+    Ok(())
+}
+
 #[test]
 fn product_of_tadpoles_uses_recursive_soft_and_hard_families() {
     let mut family = sunset();

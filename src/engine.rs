@@ -376,7 +376,7 @@ impl PreparedFlow {
         // guarded endpoint rule and one precision. Ordinary flows place the
         // endpoint from the poles of A only and check the match there, and
         // transport (and match) with automatic scratch precision and order.
-        // Boundary constants keep the evaluation precision `p`.
+        // Boundary data and recursive children keep the evaluation precision `p`.
         let ordinary = spectral.is_none() && self.supplied.is_none();
         let pt = if ordinary {
             Precision::decimal(transport_profile::transport_digits(options, digits))?
@@ -444,9 +444,21 @@ impl PreparedFlow {
             .frobenius_preparations
             .get(&self.system, true, context)?;
         let allow_unmatched = self.family.loops.len() > 1 && boundary.matches_complete_regions();
-        let mut infinity = preparation.evaluate(p, &parameters, options.series_order, context)?;
+        // An ordinary flow matched by complete regions evaluates its infinity
+        // basis at the transport precision, like the physical endpoint: a
+        // near-resonant recurrence can cancel tens of digits, and the basis
+        // feeds both the transported start and the nearer-match check. The
+        // region data, recursive children and constraint tolerances keep `p`.
+        // Other providers check their constants at the basis precision.
+        let (pi, infinity_parameters) = if ordinary && boundary.matches_complete_regions() {
+            (pt, &transport_parameters)
+        } else {
+            (p, &parameters)
+        };
+        let mut infinity =
+            preparation.evaluate(pi, infinity_parameters, options.series_order, context)?;
         let unmatched = self.lift_exponents(&mut infinity, allow_unmatched)?;
-        ensure_generic_indicial(&infinity, &parameters)?;
+        ensure_generic_indicial(&infinity, infinity_parameters)?;
         stage("generating and matching native asymptotic boundary regions")?;
         let regenerate =
             |precision: Precision, order: usize| -> Result<frobenius::FrobeniusBasis> {
@@ -542,13 +554,13 @@ impl PreparedFlow {
                 Vec::new()
             };
         let initial = {
-            let at_start = infinity.evaluate(&p.div(&p.i(1), &start), &parameters)?;
+            let at_start = infinity.evaluate(&pi.div(&pi.i(1), &start), infinity_parameters)?;
             at_start
                 .iter()
                 .map(|row| {
                     row.iter()
                         .zip(&constants)
-                        .fold(p.zero(), |s, (v, c)| p.add(&s, &p.mul(v, c)))
+                        .fold(pi.zero(), |s, (v, c)| pi.add(&s, &pi.mul(v, c)))
                 })
                 .collect::<Vec<_>>()
         };

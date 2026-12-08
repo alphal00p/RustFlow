@@ -3,6 +3,24 @@
 ## Unreleased
 
 ### Changed
+- An ordinary auxiliary-mass solve matched by complete boundary regions now evaluates its infinity Frobenius basis at
+  the transport precision, as the physical endpoint already was. A near-resonant recurrence can cancel tens of digits,
+  and that basis feeds both the transported start and the nearer-match check. Boundary region data, recursive children
+  and the constraint tolerances keep the evaluation precision. Providers that check their constants at the basis
+  precision (one-loop, cut and test providers) are unchanged.
+
+  Measured on D186/D187 (guard 0, order 80, two workers, same-time reruns against the previous release):
+  - First attempt (eps = +-1/160000): D187 kept no outer start (was 6) and needed no endpoint retry (was 2). Its
+    transport time per coordinate fell from 227 s and 235 s to 129 s and 130 s, and its process time from 1598 s to
+    1323 s. D186 also kept no outer start (was 2), and its time stayed within noise (1586 s to 1576 s). Peak RSS
+    changed from 0.98 GB to 1.01 GB (D186) and from 0.70 GB to 0.70 GB (D187).
+  - Second attempt (eps = 1/900000): D187 kept no outer start (was 3) and needed no retry (was 1). Its transport time
+    fell from 365 s to 219 s, and its process time from 1488 s to 1254 s. D186 transport fell from 218 s to 194 s
+    (1474 s to 1401 s). Peak RSS went from 1.08 GB to 1.09 GB and from 0.74 GB to 0.80 GB.
+  - Values agree with the previous release to 92 (D186) and 77 (D187) digits at the second attempt. At the first
+    attempt, both releases agree with second-attempt references to the same 58.6 digits on D186. On D187 they agree to
+    55.0 digits (this release) and 51.4 digits (previous release), so the first-attempt differences are the previous
+    release's own error. The two releases' references agree with each other to 97 (D186) and 76 (D187) digits.
 - The nearer infinity match of an ordinary auxiliary-mass solve is sized from its tolerance and retreats outward on
   failure. An order-N infinity series truncates at about `ratio^-(N+1)` at `ratio` times the outer source radius. The
   first matching radius is therefore `ceil(10^((local_digits + 6) / N))` source radii, at least 8 as before. It is
