@@ -3,6 +3,38 @@
 ## Unreleased
 
 ### Changed
+- Taylor transport proposes each identity-coordinate chart's first step from the chart's own tail
+  (`StepSizeStrategy::Predicted`, now the default in the library and the `rustflow` CLI). Over 99% of the rejected
+  trials of the halving default failed the Taylor-tail predicate, which the chart's last six retained coefficients
+  determine, and accepted steps sat between one half and all of the largest passing step.
+  - The proposal is the largest step, within half the nearest-pole distance, at which every component's tail
+    estimate (exactly as the acceptance check forms it) meets 2^-16 of its tolerance. The margin keeps the endpoint
+    and whole-segment defects, which carry the derivative of the same tail, mostly within their budgets; at series
+    orders of 140-170 it shortens steps by about 7%.
+  - Acceptance is unchanged: every proposal passes the same tail, endpoint, whole-segment, conditioning and state
+    checks, and a rejected proposal is halved exactly as under `Halving`. Shrinking by 3/4 instead let the
+    large-cancellation regression in `tests/conditioning.rs` return a wrong value (as the optional `Bracketed`
+    strategy does), because per-step conditioning does not follow gradual cancellation across many steps; halving
+    keeps that error report.
+  - `"predicted"` is accepted by `options.step_size_strategy`; `"halving"` and `"bracketed"` are unchanged.
+
+  - At low series orders the six retained tail powers reach down towards the constant term, so the margin
+    shortens predicted steps much more there; such transports may prefer `Halving`.
+
+  Measured on cold 16-worker D186/D187 full fits (guard 0, order 80, `CPUQuota=1600%`, `MemoryMax=5e9`,
+  `MemorySwapMax=0`) against the previous release, on a shared host whose load varied widely. The measured build also
+  carried the bit-identical conditioning register kernels below, so chart, rejection and Taylor counts belong to this
+  change alone, while the wall times include both:
+  - D186 accepted charts fell from 106,005/113,936 (first/second grid) to 68,246/74,575, and rejected trials from
+    121,776/141,163 to 3,791/4,585, with no Taylor-tail rejections. Taylor recurrences took 665/1180 thread-seconds
+    instead of 1008/1605. The fit took 880 s (grids 534 s and 345 s), against 958 s (569 s and 388 s) for the
+    previous release, with a 3.78 GB peak.
+  - With a smaller, order-dependent margin (about 2^-9), D187 accepted charts fell from 95,051/102,878 to
+    60,167/65,732.
+  - A quarter-tolerance margin left 7,384/10,276 defect rejections in D186, costing 769/1315 thread-seconds: a
+    rejected trial costs about ten accepted ones.
+  - Coefficients agree with the sealed Cycle 3 fits to 43.3/43.5 digits at `eps^-1` and 34.2/34.2 at `eps^0`, as
+    before, with 20 verified digits, and with the previous release's fits to 83-89 digits.
 - Concurrent coordinates of a fit wait less for one another's shared symbolic reduction graph builds, and those builds
   use their helpers better. Graphs, guards and values are unchanged.
   - A recursive boundary defers a sibling request whose family another worker is building and evaluates its other

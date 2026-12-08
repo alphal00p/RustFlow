@@ -68,7 +68,27 @@ Severe non-dyadic cancellation can still exhaust the bounded precision budget.
 
 ## Step proposals and retained evidence
 
-`StepSizeStrategy::Halving` remains the default. The optional `Bracketed`
+`StepSizeStrategy::Predicted` is the default. It chooses only the first
+proposal of an identity-coordinate Taylor chart: the chart's last six retained
+coefficients give the largest step at which the tail estimate of every
+component meets 2^-16 of its tolerance, capped at half the nearest-pole radius.
+The predicted step then passes the complete acceptance checks, and a rejected
+proposal is halved exactly as under `Halving`. When neither a pole nor the tail
+shortens the proposal, the chart therefore follows the halving path step for
+step. The margin keeps the endpoint and whole-segment defects, which carry the
+derivative of the same tail, mostly below their budgets.
+
+Halving every rejected proposal matters for one known limitation. Per-step
+conditioning is a local diagnostic: a path whose solution cancels gradually,
+over many partially cancelling steps, is not tracked as one global error. In
+the large-cancellation regression in `tests/conditioning.rs` (a 60-digit
+transport of `10^100` down to `1 + 2i`), halving proposals crawl toward the
+target until a step rounds back to its center and report insufficient
+precision. Geometric shrinking by 3/4 instead accepted a wrong value, as does
+the optional `Bracketed` strategy. The independent precision refinement of a
+fit is the global check.
+
+`StepSizeStrategy::Halving` halves the pole-based proposal. The optional `Bracketed`
 strategy first obtains a passing step by halving and then tests at most two
 larger steps in the same chart. Each candidate passes the same checks; acceptance
 is not assumed to be monotone in the step length. Only the selected candidate
@@ -76,7 +96,8 @@ updates the solution, root state, observer or saved trajectory.
 
 
 With identity coordinates, Bracketed starts at up to three quarters of the
-nearest-pole radius; Halving retains its one-third-radius proposal. Failed
+nearest-pole radius, Predicted at up to one half, and Halving retains its
+one-third-radius proposal. Failed
 proposals still backtrack through the same acceptance checks. Mapped-coordinate
 and entire-system proposals are unchanged.
 

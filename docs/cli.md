@@ -372,8 +372,13 @@ continues to reject explicit shearing rather than silently ignoring the option.
 
 ## Taylor step proposals
 
-`options.step_size_strategy` accepts `"halving"` (the default) or `"bracketed"`.
-Both use the same Taylor-tail, midpoint/endpoint defect, domain and branch checks.
+`options.step_size_strategy` accepts `"predicted"` (the default), `"halving"` or
+`"bracketed"`. All use the same Taylor-tail, midpoint/endpoint defect, domain and
+branch checks. Predicted transport starts each identity-coordinate Taylor chart
+at the largest step whose retained Taylor tail meets 2^-16 of the tolerance,
+within half the distance to the nearest pole, and halves a rejected proposal as
+halving transport does. Mapped-coordinate and Padé charts keep the halving
+proposals.
 Bracketed transport can test up to two larger steps after a first successful
 halving, reusing that Taylor chart. It is opt-in while broader performance
 coverage is gathered; its measured improvement on one five-point leg is not a

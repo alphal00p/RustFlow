@@ -252,10 +252,10 @@ fn fatal_optional_error_is_not_replaced_by_earlier_success() {
 }
 
 #[test]
-fn default_halving_and_multiple_waypoint_budget_are_explicit() -> Result<()> {
+fn default_predicted_and_multiple_waypoint_budget_are_explicit() -> Result<()> {
     assert_eq!(
         FlowOptions::default().step_size_strategy,
-        StepSizeStrategy::Halving
+        StepSizeStrategy::Predicted
     );
     let system = Mock::new();
     let p = system.p;
@@ -264,6 +264,7 @@ fn default_halving_and_multiple_waypoint_budget_are_explicit() -> Result<()> {
         guard_digits: 10,
         series_order: 8,
         max_steps: 6,
+        step_size_strategy: StepSizeStrategy::Halving,
         ..Default::default()
     };
     let boundary = BoundaryData {

@@ -61,7 +61,7 @@ impl Default for Settings {
             residual_arithmetic: "ball".into(),
             boundary_error_strategy: "automatic".into(),
             max_steps: f.max_steps,
-            step_size_strategy: "halving".into(),
+            step_size_strategy: "predicted".into(),
             local_coordinate: "identity".into(),
             max_precision_attempts: f.max_precision_attempts,
             max_boundary_attempts: f.max_boundary_attempts,
@@ -96,9 +96,12 @@ impl Settings {
             boundary_error_strategy: self.boundary_error_strategy.parse()?,
             max_steps: self.max_steps,
             step_size_strategy: match self.step_size_strategy.as_str() {
+                "predicted" => StepSizeStrategy::Predicted,
                 "halving" => StepSizeStrategy::Halving,
                 "bracketed" => StepSizeStrategy::Bracketed,
-                _ => return Err("step_size_strategy must be halving or bracketed".into()),
+                _ => {
+                    return Err("step_size_strategy must be predicted, halving or bracketed".into());
+                }
             },
             local_coordinate: match self.local_coordinate.as_str() {
                 "identity" => LocalCoordinate::Identity,
@@ -1251,8 +1254,9 @@ mod step_size_settings_tests {
     #[test]
     fn step_strategy_is_explicit_and_unknown_values_are_rejected() {
         let defaults = Settings::default().options(Path::new(".")).unwrap();
-        assert_eq!(defaults.step_size_strategy, StepSizeStrategy::Halving);
+        assert_eq!(defaults.step_size_strategy, StepSizeStrategy::Predicted);
         for (text, expected) in [
+            ("predicted", StepSizeStrategy::Predicted),
             ("halving", StepSizeStrategy::Halving),
             ("bracketed", StepSizeStrategy::Bracketed),
         ] {

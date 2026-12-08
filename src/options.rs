@@ -156,12 +156,17 @@ impl MassMode {
     }
 }
 
-/// Proposal policy for ordinary continuation. Both policies use the same
+/// Proposal policy for ordinary continuation. All policies use the same
 /// candidate-specific differential-defect, conditioning, domain and branch checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StepSizeStrategy {
-    /// Halve the geometric proposal until every acceptance check passes.
+    /// Start each identity-coordinate Taylor chart at the largest step, within
+    /// half the distance to the nearest pole, whose retained Taylor tail meets
+    /// 2^-16 of the tolerance; halve a rejected proposal as `Halving` does.
+    /// Mapped-coordinate and Padé charts keep the halving proposals.
     #[default]
+    Predicted,
+    /// Halve the geometric proposal until every acceptance check passes.
     Halving,
     /// After a successful halving, test up to two larger steps in the same
     /// Taylor chart. Each extra predicate evaluation consumes the step budget.
@@ -253,7 +258,7 @@ impl Default for FlowOptions {
             boundary_error_strategy: BoundaryErrorStrategy::Automatic,
             local_coordinate: crate::local_coordinates::LocalCoordinate::Identity,
             max_steps: 1000,
-            step_size_strategy: StepSizeStrategy::Halving,
+            step_size_strategy: StepSizeStrategy::Predicted,
             max_precision_attempts: 3,
             max_boundary_attempts: 8,
             workers: 1,

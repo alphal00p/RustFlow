@@ -4,6 +4,7 @@ use symbolica_amflow::algebraic::{AlgebraicSystem, RootSeed, SquareRoot};
 use symbolica_amflow::diffexp::{EpsilonBoundary, EpsilonSystem};
 use symbolica_amflow::{
     BoundaryData, DifferentialSystem, Error, FlowOptions, Precision, Prescription, RunContext,
+    StepSizeStrategy,
 };
 
 fn definitions() -> (Symbol, Symbol, Vec<SquareRoot>) {
@@ -54,12 +55,18 @@ fn ordinary_winding_tracks_sheets_and_refines() {
             values: vec![p.i(1)],
         };
         let seeds = BTreeMap::from([(r, RootSeed::Principal)]);
+        // Halving proposals start at the pole cap, so this winding also
+        // exercises rejected charts on every sheet.
+        let halving = FlowOptions {
+            step_size_strategy: StepSizeStrategy::Halving,
+            ..options(working, order)
+        };
         let one = compiled
             .transport_ordinary(
                 &boundary,
                 &winding(p),
                 &seeds,
-                &options(working, order),
+                &halving,
                 &RunContext::default(),
                 true,
             )

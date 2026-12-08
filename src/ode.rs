@@ -24,6 +24,8 @@ mod compression;
 pub(crate) mod fundamental;
 #[path = "ode/prepared.rs"]
 pub(crate) mod prepared;
+#[path = "ode/step_prediction.rs"]
+mod step_prediction;
 pub use compression::{CompiledStateCompression, StateCompression};
 #[cfg(test)]
 #[path = "ode/compression_tests.rs"]
@@ -1854,6 +1856,11 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 }
             };
             let mut step = delta.clone();
+            // Only identity-coordinate Taylor charts predict their first
+            // proposal; mapped and Padé charts keep the halving proposals.
+            let predicted = options.step_size_strategy == StepSizeStrategy::Predicted
+                && matches!(coordinate, TaylorCoordinate::Identity)
+                && options.pade.is_none();
             context.cancellation.check()?;
             let (coefficients, chart) = if matches!(coordinate, TaylorCoordinate::Identity) {
                 let radius = system
@@ -1867,13 +1874,14 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                             "path reached a differential-equation pole".into(),
                         ));
                     }
-                    // Bracketed continuation can start farther inside the same
-                    // convergence disk: a failed proposal still uses the shared
-                    // backtracking and candidate-specific acceptance checks.
-                    let safe = if options.step_size_strategy == StepSizeStrategy::Bracketed {
-                        radius * 3 / 4
-                    } else {
-                        radius / 3
+                    // Bracketed and predicted continuation can start farther
+                    // inside the same convergence disk: a failed proposal still
+                    // uses the shared backtracking and candidate-specific
+                    // acceptance checks.
+                    let safe = match options.step_size_strategy {
+                        StepSizeStrategy::Bracketed => radius * 3 / 4,
+                        StepSizeStrategy::Predicted if predicted => radius / 2,
+                        StepSizeStrategy::Predicted | StepSizeStrategy::Halving => radius / 3,
                     };
                     if distance > safe {
                         step = p.mul(
@@ -1935,6 +1943,21 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             // Regulator fitting and endpoint matching consume guard digits too.
             // Keep the same truncation target under either proposal policy.
             let tolerance = p.tolerance(transport_check_digits(p, options));
+            if predicted {
+                // Start at the largest step whose retained Taylor tail meets
+                // 2^-16 of the tolerance, within the pole-based proposal.
+                // This chooses a proposal only; acceptance is unchanged.
+                let cap = p.norm(&step);
+                if let Some(radius) =
+                    step_prediction::tail_radius(&coefficients, &values, &tolerance, &cap)
+                    && radius < cap
+                {
+                    step = p.mul(
+                        &step,
+                        &p.div(&C::new(radius, p.real(0)), &C::new(cap, p.real(0))),
+                    );
+                }
+            }
             let conditioning = ConditioningChart::new(p, &coefficients)?;
             let pade = if let Some(pade_options) = &options.pade {
                 match system.pade_candidate(
@@ -1994,6 +2017,9 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 if bracketed {
                     failed_upper = Some(step.clone());
                 }
+                // Every policy halves a rejected proposal. A prediction only
+                // chooses the first proposal: when neither a pole nor the tail
+                // shortens it, a predicted chart follows exactly the halving path.
                 step = p.scale(&step, 1, 2);
                 diagnostics.rejected_steps += 1;
                 if diagnostics.predicate_evaluations >= options.max_steps {
@@ -2164,7 +2190,9 @@ pub(crate) fn evaluate_taylor(
 ) -> (Vec<C>, Vec<Float>) {
     let n = coefficients[0].len();
     let mut tail = vec![p.real(0); n];
-    let start = coefficients.len().saturating_sub(6);
+    let start = coefficients
+        .len()
+        .saturating_sub(step_prediction::TAIL_TERMS);
     #[cfg(feature = "native")]
     let out = {
         use crate::numeric::kernel::{Kernel, Raw};
