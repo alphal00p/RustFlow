@@ -18,7 +18,7 @@ python_api = ["dep:pyo3", "dep:feynkit-py", "symbolica/python_export"]
 # Preserve the existing full native Python feature and add a browser entry.
 python = ["python_api", "native", "automatic"]
 python_wasm = ["python_api", "wasm", "automatic"]
-python_stubgen = ["python", "dep:pyo3-stub-gen", "symbolica/python_stubgen", "feynkit-py/python_stubgen"]
+python_stubgen = ["python", "dep:pyo3-stub-gen", "symbolica/python_stubgen", "feynkit-py/python-stubs"]
 
 [[bin]]
 name = "rustflow"
@@ -39,18 +39,18 @@ bincode = { version = "2.0.1", features = ["serde"] }
 
 # Match the host source identities; Cargo.lock pins standalone builds.
 # Required owner-level HEPKit fixes: docs/hepkit-integration.md.
-feynkit-amplitude = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false }
-feynkit-generator = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false }
-feynkit-graph = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false }
-feynkit-model = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false }
-feynkit-kinematics = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false }
-feynkit-tensor = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false }
-linnet = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false, features = ["serde", "bincode", "nodestore-vec"] }
-spenso = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false, features = ["shadowing"] }
-idenso = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", default-features = false }
+feynkit-amplitude = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false }
+feynkit-generator = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false }
+feynkit-graph = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false }
+feynkit-model = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false }
+feynkit-kinematics = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false }
+feynkit-tensor = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false }
+linnet = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false, features = ["serde", "bincode"] }
+spenso = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false, features = ["symbolica"] }
+idenso = { git = "https://github.com/alphal00p/gammaloop", branch = "main", default-features = false }
 
 pyo3 = { version = "0.28", optional = true, features = ["multiple-pymethods"] }
-feynkit-py = { git = "https://github.com/alphal00p/gammaloop", branch = "feynkit", optional = true, default-features = false }
+feynkit-py = { git = "https://github.com/alphal00p/gammaloop", branch = "main", optional = true, default-features = false }
 pyo3-stub-gen = { version = "0.17", optional = true, default-features = false, features = ["infer_signature"] }
 
 [build-dependencies]

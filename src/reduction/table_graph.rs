@@ -1,17 +1,14 @@
 //! Per-call native graph planning for exact caller-supplied reduction tables.
 use super::{LinearCombination, Reduction};
 use crate::{Error, Integral, Result};
-use linnet::{
-    half_edge::{
-        HedgeGraph, NoData, NodeIndex, algorithms::DirectionBasis, builder::HedgeGraphBuilder,
-        involution::Flow,
-    },
-    tree::{Forest, child_vec::ChildVecStore},
+use linnet::half_edge::{
+    HedgeGraph, NoData, NodeIndex, algorithms::DirectionBasis, builder::HedgeGraphBuilder,
+    involution::Flow,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 
-type Graph<'a> = HedgeGraph<(), &'a Integral, NoData, Forest<&'a Integral, ChildVecStore<()>>>;
+type Graph<'a> = HedgeGraph<(), &'a Integral, NoData>;
 
 /// Expand all requested roots through one current snapshot of the table.
 /// Duplicate targets share an output. Mutable public rules are never cached

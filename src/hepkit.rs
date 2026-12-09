@@ -384,6 +384,7 @@ impl GraphIntegral {
         let projected = self
             .diagram
             .numerator()
+            .map_err(input_error)?
             .multiply(self.diagram.projector())
             .and_then(|t| t.multiply(self.diagram.numerator_prefactor()))
             .map_err(input_error)?;
@@ -515,7 +516,10 @@ impl GraphIntegral {
             // Retain an empty term map for a vanishing numerator: the weighted
             // solver returns its exact zero with the family's Laurent range.
             let mut converted = converted;
-            converted.name = format!("{}::part{index}", self.diagram.name());
+            converted.name = format!(
+                "{}::part{index}",
+                self.diagram.name().unwrap_or("diagram")
+            );
             groups.push((converted, terms));
         }
         Ok(groups)
