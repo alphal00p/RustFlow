@@ -137,15 +137,10 @@ pub(super) struct CheckedLimits {
     pub(super) retreats: usize,
 }
 
+/// `log10(numerator / denominator)`, computed in MPFR so that a ratio
+/// beyond the `f64` range neither underflows to a pass nor overflows.
 fn log10_ratio(numerator: &Float, denominator: &Float) -> f64 {
-    let ratio = (numerator.clone() / denominator.clone()).to_f64();
-    if ratio.is_finite() && ratio > 0.0 {
-        ratio.log10()
-    } else if ratio == 0.0 {
-        f64::NEG_INFINITY
-    } else {
-        f64::INFINITY
-    }
+    crate::frobenius::defect::log10_ratio(numerator, denominator)
 }
 
 impl EndpointMatch<'_> {
@@ -470,6 +465,7 @@ mod tests {
                             eta(),
                             &parameters,
                             CHECK,
+                            None,
                         )
                     })
                     .collect()

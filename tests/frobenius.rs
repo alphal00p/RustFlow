@@ -336,7 +336,7 @@ fn endpoint_projection_combines_divergences_and_handles_half_powers() {
     assert_eq!(limit, vec![p.i(1), p.i(1)]);
     assert!(matches!(
         basis.physical_limit(&[p.i(1), p.zero()], symbol!("endpoint_eps")),
-        Err(Error::Numerical(_))
+        Err(Error::Accuracy(_))
     ));
     let half = FrobeniusBasis {
         precision: p,

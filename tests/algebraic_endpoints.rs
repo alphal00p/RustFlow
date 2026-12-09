@@ -296,7 +296,7 @@ fn domain_cancellation_limits_and_cancellation_are_explicit() {
         .unwrap();
     assert!(matches!(
         expansion.coefficient_limits(),
-        Err(Error::Numerical(_))
+        Err(Error::Accuracy(_))
     ));
 }
 
@@ -482,6 +482,6 @@ fn expanded_epsilon_sectors_are_not_misidentified_as_dimensional_limits() {
         45
     ));
     assert!(
-        matches!(expansion.coefficient_limits(), Err(Error::Numerical(message)) if message.contains("divergence"))
+        matches!(expansion.coefficient_limits(), Err(Error::Accuracy(message)) if message.contains("divergence"))
     );
 }

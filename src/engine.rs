@@ -21,6 +21,60 @@ mod spectral;
 use spectral::{SpectralArmValues, SpectralRequest};
 pub use spectral::{SpectralExpansion, SpectralSample};
 
+/// What a repeated evaluation concluded about an ambiguous divergent
+/// bucket ([`frobenius::Divergence::ambiguous`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Resolution {
+    /// It shrank with the added precision like rounding: a numerical zero.
+    Zero,
+    /// Repeat at higher precision.
+    Retry,
+    /// It persisted, or no retry remains: a divergence that cannot be shown
+    /// to vanish.
+    Reject,
+}
+
+/// Ambiguous divergent buckets seen by the precision retries of one
+/// ordinary evaluation, by target and bucket: their `log10` norms and the
+/// transport precision they were seen at.
+#[derive(Default)]
+struct Ambiguity {
+    /// Whether a failure of this attempt is retried at higher precision.
+    retry: std::cell::Cell<bool>,
+    seen: std::cell::RefCell<Vec<(usize, (Rational, usize), f64, u32)>>,
+}
+
+impl Ambiguity {
+    /// Decide an ambiguous bucket of `target` at `bits` of transport
+    /// precision. First seen, it is retried at higher precision while a
+    /// retry remains. Seen before at lower precision, it is a numerical zero
+    /// if its norm fell by at least half the added decimal digits (and at
+    /// least one), and rejected if it stayed within a factor of ten.
+    fn resolve(&self, target: usize, divergence: &frobenius::Divergence, bits: u32) -> Resolution {
+        let mut seen = self.seen.borrow_mut();
+        let amplitude = divergence.amplitude_digits;
+        let earlier = seen
+            .iter()
+            .rev()
+            .find(|(t, bucket, _, b)| *t == target && *bucket == divergence.bucket && *b < bits)
+            .map(|(_, _, a, b)| (*a, *b));
+        if let Some((before, at)) = earlier {
+            let added = f64::from(bits - at) * std::f64::consts::LOG10_2;
+            if amplitude <= before - (added / 2.0).max(1.0) {
+                return Resolution::Zero;
+            }
+            if amplitude >= before - 1.0 {
+                return Resolution::Reject;
+            }
+        }
+        if !self.retry.get() {
+            return Resolution::Reject;
+        }
+        seen.push((target, divergence.bucket.clone(), amplitude, bits));
+        Resolution::Retry
+    }
+}
+
 pub struct PreparedFlow {
     pub family: IntegralFamily,
     pub reduced: ReducedSystem,
@@ -315,11 +369,15 @@ impl PreparedFlow {
         spectral: Option<SpectralRequest<'_>>,
     ) -> Result<(Vec<ComplexFloat>, Option<SpectralArmValues>)> {
         if spectral.is_some() || self.supplied.is_some() {
-            return self.evaluate_once(eps, options, boundary, context, spectral);
+            return self.evaluate_once(eps, options, boundary, context, spectral, None);
         }
         let mut current = std::borrow::Cow::Borrowed(options);
+        let ambiguity = Ambiguity::default();
         for retry in 0.. {
-            match self.evaluate_once(eps, &current, boundary, context, None) {
+            ambiguity
+                .retry
+                .set(retry < transport_profile::LOCAL_PRECISION_RETRIES);
+            match self.evaluate_once(eps, &current, boundary, context, None, Some(&ambiguity)) {
                 Err(Error::InsufficientPrecision {
                     minimum_bits,
                     context: reason,
@@ -346,6 +404,7 @@ impl PreparedFlow {
         boundary: &dyn BoundaryProvider,
         context: &RunContext,
         spectral: Option<SpectralRequest<'_>>,
+        ambiguity: Option<&Ambiguity>,
     ) -> Result<(Vec<ComplexFloat>, Option<SpectralArmValues>)> {
         self.validate_supplied_contract(options)?;
         crate::vacuum_peel::validate_principal_mass_constraints(
@@ -701,6 +760,30 @@ impl PreparedFlow {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        // The endpoint basis at more bits, built only if a divergent bucket
+        // fails at `pt`: an analytically zero basis entry shrinks with the
+        // precision, a genuine pole does not.
+        let refined_endpoint = std::cell::OnceCell::new();
+        let refine = || -> Result<&frobenius::FrobeniusBasis> {
+            if let Some(basis) = refined_endpoint.get() {
+                return Ok(basis);
+            }
+            let fine = Precision {
+                bits: pt
+                    .bits
+                    .checked_add((pt.bits / 2).max(64))
+                    .ok_or_else(|| Error::Limit("refined endpoint precision overflow".into()))?,
+            };
+            let parameters =
+                ahash::HashMap::from_iter([(Atom::var(self.family.epsilon), fine.rational(eps))]);
+            stage("refining the physical endpoint expansion to check a divergent power")?;
+            let mut basis = self
+                .frobenius_preparations
+                .get(&self.system, false, context)?
+                .evaluate(fine, &parameters, options.series_order, context)?;
+            self.lift_exponents(&mut basis, false)?;
+            Ok(refined_endpoint.get_or_init(|| basis))
+        };
         let values = if ordinary {
             let checked = endpoint_match::EndpointMatch {
                 endpoint: &endpoint,
@@ -731,6 +814,7 @@ impl PreparedFlow {
                                 self.system.variable,
                                 &transport_parameters,
                                 endpoint_check_digits,
+                                Some(&refine),
                             )
                         })
                         .collect()
@@ -740,7 +824,31 @@ impl PreparedFlow {
             checked
                 .values
                 .into_iter()
-                .map(|limit| match limit.divergence {
+                .enumerate()
+                .map(|(target, limit)| match limit.divergence {
+                    // Neither cancelled nor within the constants' own
+                    // uncertainty, yet within what imprecise constants could
+                    // leave: repeat at higher precision, where a numerical
+                    // zero shrinks and a genuine pole persists.
+                    Some(divergence) if divergence.ambiguous => {
+                        match ambiguity.map_or(Resolution::Reject, |a| {
+                            a.resolve(target, &divergence, pt.bits)
+                        }) {
+                            Resolution::Zero => Ok(p.round(&limit.value)),
+                            Resolution::Retry => Err(Error::InsufficientPrecision {
+                                minimum_bits: pt.bits.saturating_add(
+                                    transport_profile::bits_for_digits(
+                                        divergence.excess_digits + 8.0,
+                                    ),
+                                ),
+                                context: divergence.message,
+                            }),
+                            Resolution::Reject => Err(Error::Accuracy(format!(
+                                "{} (persists at {} bits, or no precision retry remains)",
+                                divergence.message, pt.bits
+                            ))),
+                        }
+                    }
                     // Terms that cancelled through many digits and still miss
                     // the tolerance carry rounding, not a physical divergence:
                     // ask for more digits at the same tolerance.
@@ -1750,6 +1858,78 @@ fn fit_samples_with_attempt(
 
 #[cfg(test)]
 mod projection_tests;
+
+#[cfg(test)]
+mod ambiguity_tests {
+    use super::*;
+
+    fn divergence(target_digits: f64) -> frobenius::Divergence {
+        frobenius::Divergence {
+            message: String::new(),
+            cancelled_digits: 0.0,
+            excess_digits: 5.0,
+            ambiguous: true,
+            bucket: (Rational::from(-1), 0),
+            amplitude_digits: target_digits,
+        }
+    }
+
+    /// An ambiguous bucket is retried once at higher precision; a numerical
+    /// zero that shrank with the added digits is accepted, a persistent
+    /// amplitude is rejected, and none is ever accepted without a retry.
+    #[test]
+    fn ambiguous_buckets_are_retried_and_resolved_by_persistence() {
+        // 10^-100 / eta, unchanged at higher precision: rejected.
+        let persistent = Ambiguity::default();
+        persistent.retry.set(true);
+        assert_eq!(
+            persistent.resolve(0, &divergence(-100.0), 400),
+            Resolution::Retry
+        );
+        assert_eq!(
+            persistent.resolve(0, &divergence(-100.3), 600),
+            Resolution::Reject
+        );
+        // A rounding zero falls with the 60 added digits: accepted.
+        let rounding = Ambiguity::default();
+        rounding.retry.set(true);
+        assert_eq!(
+            rounding.resolve(0, &divergence(-90.0), 400),
+            Resolution::Retry
+        );
+        assert_eq!(
+            rounding.resolve(0, &divergence(-150.0), 600),
+            Resolution::Zero
+        );
+        // Another target's bucket is judged on its own.
+        assert_eq!(
+            rounding.resolve(1, &divergence(-150.0), 600),
+            Resolution::Retry
+        );
+        // Without a remaining retry nothing is accepted.
+        let last = Ambiguity::default();
+        assert_eq!(
+            last.resolve(0, &divergence(-100.0), 400),
+            Resolution::Reject
+        );
+        // A partial fall retries while it can, then rejects.
+        let partial = Ambiguity::default();
+        partial.retry.set(true);
+        assert_eq!(
+            partial.resolve(0, &divergence(-90.0), 400),
+            Resolution::Retry
+        );
+        assert_eq!(
+            partial.resolve(0, &divergence(-95.0), 600),
+            Resolution::Retry
+        );
+        partial.retry.set(false);
+        assert_eq!(
+            partial.resolve(0, &divergence(-97.0), 800),
+            Resolution::Reject
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

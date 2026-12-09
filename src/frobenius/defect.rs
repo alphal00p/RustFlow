@@ -12,10 +12,19 @@
 //!
 //! The check bounds, per row, the defect at the matching point by its
 //! evaluated value plus a no-cancellation majorant of every omitted power,
-//! `|z^lambda| sum |rho_{m,l}| |z|^m |log z|^l`, which also bounds it on the
-//! whole circle `|z| = |z_*|`. It must stay below the tolerance times the
-//! scale of the row's terms, `|D|(|z|) (|theta y| + |y|) + sum_j |M_ij|(|z|)
-//! |y_j|`, all as majorants.
+//! `|z^lambda| sum |rho_{m,l}| |z|^m |log z|^l`. The majorant uses the
+//! whole-circle bounds `|z^lambda| <= |z|^Re(lambda) e^(pi |Im lambda|)` and
+//! `|log z| <= |ln |z|| + pi`, so it bounds the omitted powers anywhere on
+//! `|z| = |z_*|`.
+//!
+//! The defect must stay below the tolerance times the solution's own scale
+//! in that row, `|D_i(z)| max_j max(|y_j(z)|, |theta y_j(z)|)`: the size of
+//! `D_i theta y_i` a solution of this size has. It is never measured against
+//! the uncancelled terms `|M_ij| |y_j|`, which a cancelling coupling such as
+//! `H z (b - c)` with `H = 10^60` would inflate until an omitted unit term
+//! looked negligible. A row that fails only because its evaluated residual
+//! is within the rounding of those terms, with its omitted powers in
+//! tolerance, asks for more arithmetic precision instead.
 use super::{C, Error, FrobeniusBasis, Precision, Result};
 use crate::ode::PolynomialRow;
 use symbolica::domains::float::Float;
@@ -186,9 +195,41 @@ fn classes(
         .collect())
 }
 
+/// `log10(numerator / denominator)` evaluated in MPFR, so a ratio far
+/// outside the `f64` range (`10^-600`, say) keeps its sign instead of
+/// rounding to zero or infinity: `-inf` for a zero numerator, `+inf` for a
+/// zero or nonfinite denominator. Its sign agrees with the MPFR comparison
+/// of the operands.
+pub(crate) fn log10_ratio(numerator: &Float, denominator: &Float) -> f64 {
+    let zero = Float::with_val(numerator.prec().max(53), 0);
+    if *numerator == zero {
+        return f64::NEG_INFINITY;
+    }
+    if !denominator.is_finite() || *denominator == zero || !numerator.is_finite() {
+        return f64::INFINITY;
+    }
+    let bits = numerator.prec().max(denominator.prec()).max(64);
+    let ratio = numerator.clone() / denominator.clone();
+    let digits = (ratio.log() / Float::with_val(bits, 10).log()).to_f64();
+    // Keep the sign of the exact comparison where `log10` rounds to zero.
+    if numerator > denominator {
+        digits.max(f64::MIN_POSITIVE)
+    } else {
+        digits.min(0.0)
+    }
+}
+
+/// `x` enlarged past the rounding of a few operations at `p`, so a
+/// majorant built from nearest-rounded MPFR values stays an upper bound.
+fn round_up(p: Precision, x: Float) -> Float {
+    let epsilon = p.powi(&p.i(2), 8 - i64::from(p.bits)).re;
+    x * (p.real(1) + epsilon)
+}
+
 /// `log10` of the largest per-row ratio of the matched solution's source
-/// defect at `z` to `tolerance` times the row's term scale; at most zero
-/// passes.
+/// defect at `z` to `tolerance` times the row's solution scale; at most
+/// zero passes. A failure caused only by the rounding of the evaluated
+/// residual is `Error::InsufficientPrecision`.
 pub(crate) fn defect_deficit(
     rows: &DefectRows,
     basis: &FrobeniusBasis,
@@ -197,6 +238,79 @@ pub(crate) fn defect_deficit(
     z: &C,
     tolerance: &Float,
 ) -> Result<f64> {
+    Ok(defect_report(rows, basis, parameters, constants, z, tolerance)?.deficit()?)
+}
+
+/// Per-row parts of a source-defect check.
+#[derive(Clone, Debug)]
+pub(crate) struct DefectRow {
+    /// `|D theta y - M y|` evaluated at the point.
+    pub(crate) residual: Float,
+    /// Whole-circle majorant of the omitted powers.
+    pub(crate) omitted: Float,
+    /// `tolerance |D_i(z)| max_j max(|y_j|, |theta y_j|)`.
+    pub(crate) budget: Float,
+    /// Rounding bound of the evaluated residual: the unit roundoff times
+    /// the operation count times the row's uncancelled term majorant.
+    pub(crate) noise: Float,
+}
+
+/// A source-defect check at one point.
+#[derive(Clone, Debug)]
+pub(crate) struct DefectReport {
+    pub(crate) bits: u32,
+    pub(crate) rows: Vec<DefectRow>,
+}
+
+impl DefectReport {
+    /// `log10` of the largest `(residual + omitted) / budget`, compared in
+    /// MPFR; or `InsufficientPrecision` if every failing row has its
+    /// omitted powers within budget and a residual the rounding explains.
+    pub(crate) fn deficit(&self) -> Result<f64> {
+        let mut worst = f64::NEG_INFINITY;
+        let mut limited = true;
+        let mut needed = 0f64;
+        for row in &self.rows {
+            let defect = row.residual.clone() + &row.omitted;
+            let deficit = log10_ratio(&defect, &row.budget);
+            worst = worst.max(deficit);
+            if defect <= row.budget {
+                continue;
+            }
+            if row.omitted <= row.budget && row.residual <= row.noise {
+                needed = needed.max(log10_ratio(&row.noise, &row.budget));
+            } else {
+                limited = false;
+            }
+        }
+        if worst > 0.0 && limited {
+            let digits = needed.max(0.0) + 8.0;
+            let extra = (digits * std::f64::consts::LOG2_10).ceil();
+            let extra = if extra.is_finite() && extra < f64::from(u32::MAX) {
+                extra as u32
+            } else {
+                u32::MAX
+            };
+            return Err(Error::InsufficientPrecision {
+                minimum_bits: self.bits.saturating_add(extra.max(64)),
+                context: format!(
+                    "the matched source defect is within rounding of its cancelling terms, {worst:.1} digits above the solution's tolerance"
+                ),
+            });
+        }
+        Ok(worst)
+    }
+}
+
+/// The parts of [`defect_deficit`] row by row.
+pub(crate) fn defect_report(
+    rows: &DefectRows,
+    basis: &FrobeniusBasis,
+    parameters: &ahash::HashMap<Atom, C>,
+    constants: &[C],
+    z: &C,
+    tolerance: &Float,
+) -> Result<DefectReport> {
     let p = basis.precision;
     let n = basis.columns.len();
     if rows.rows() != n || constants.len() != n {
@@ -209,16 +323,27 @@ pub(crate) fn defect_deficit(
     }
     let log = p.log(z);
     let r = p.norm(z);
-    let lr = p.norm(&log);
+    // |log z| <= |ln |z|| + pi anywhere on the circle |z| = r.
+    let pi = p.log(&p.i(-1)).im.norm();
+    let lr = round_up(p, p.norm(&p.log(&C::new(r.clone(), p.real(0)))) + &pi);
     let classes = classes(basis, parameters, constants)?;
     let mut y = vec![p.zero(); n];
     let mut theta = vec![p.zero(); n];
     let mut y_major = vec![p.real(0); n];
     let mut theta_major = vec![p.real(0); n];
     let mut omitted = vec![p.real(0); n];
+    let mut operations = 0usize;
     for class in &classes {
         let prefactor = p.exp(&p.mul(&class.lambda, &log));
-        let weight = p.norm(&prefactor);
+        // |z^lambda| <= r^Re(lambda) e^(pi |Im lambda|) on the circle.
+        let weight = round_up(
+            p,
+            p.norm(&p.exp(&C::new(
+                class.lambda.re.clone() * p.log(&C::new(r.clone(), p.real(0))).re
+                    + class.lambda.im.clone().norm() * &pi,
+                p.real(0),
+            ))),
+        );
         // Point values and majorants of y and theta y.
         let mut zk = p.i(1);
         let mut rk = p.real(1);
@@ -226,6 +351,7 @@ pub(crate) fn defect_deficit(
             let mut ll = p.i(1);
             let mut lrl = p.real(1);
             for l in 0..logs.len() {
+                operations += 1;
                 let factor = p.mul(&zk, &ll);
                 let size = rk.clone() * &lrl;
                 for i in 0..n {
@@ -289,25 +415,257 @@ pub(crate) fn defect_deficit(
             }
         }
     }
-    let mut worst = f64::NEG_INFINITY;
+    // The solution's own scale: the largest component of y or theta y.
+    let mut solution = p.real(0);
+    for v in y.iter().chain(&theta) {
+        let size = p.norm(v);
+        if size > solution {
+            solution = size;
+        }
+    }
+    let width = rows
+        .derivative
+        .iter()
+        .map(Vec::len)
+        .chain(rows.entries.iter().flatten().map(|(_, m)| m.len()))
+        .max()
+        .unwrap_or(0);
+    // Unit roundoff times a generous operation count of one residual.
+    let roundoff =
+        p.powi(&p.i(2), 1 - i64::from(p.bits)).re * p.real((operations + width + n + 8) as i64);
+    let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let mut residual = p.mul(&horner(p, &rows.derivative[i], z), &theta[i]);
-        let mut scale =
+        let derivative = horner(p, &rows.derivative[i], z);
+        let mut residual = p.mul(&derivative, &theta[i]);
+        let mut terms =
             majorant(p, &rows.derivative[i], &r) * (theta_major[i].clone() + &y_major[i]);
         for (j, entry) in &rows.entries[i] {
             residual = p.sub(&residual, &p.mul(&horner(p, entry, z), &y[*j]));
-            scale += majorant(p, entry, &r) * &y_major[*j];
+            terms += majorant(p, entry, &r) * &y_major[*j];
         }
-        let defect = p.norm(&residual) + &omitted[i];
-        if defect == p.real(0) {
-            continue;
-        }
-        let ratio = (defect / (tolerance.clone() * scale)).to_f64();
-        worst = worst.max(if ratio.is_finite() && ratio > 0.0 {
-            ratio.log10()
-        } else {
-            f64::INFINITY
+        out.push(DefectRow {
+            residual: p.norm(&residual),
+            omitted: omitted[i].clone(),
+            budget: tolerance.clone() * p.norm(&derivative) * &solution,
+            noise: roundoff.clone() * terms,
         });
     }
-    Ok(worst)
+    Ok(DefectReport {
+        bits: p.bits,
+        rows: out,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DifferentialSystem;
+
+    fn atom(text: &str) -> Atom {
+        Atom::parse(
+            &text.replace("eta", "defect_tests::eta"),
+            "defect_tests",
+            Default::default(),
+        )
+        .unwrap()
+    }
+
+    /// `theta a = 8 H z (b - c) + K (8 z)^K b`, `theta b = theta c = 0` with
+    /// `H = 10^60` and `K = 128`: for `a(0) = b = c = 1` the solution is
+    /// `a = 1 + (8 z)^128`, a unit omitted term at `z = 1/8` that orders 80
+    /// and 96 both truncate to `a = 1`. The uncancelled coupling terms
+    /// `|8 H z| (|b| + |c|) = 2 H` would make it look like 10^-59 of the
+    /// row; against the solution's own scale it is 22 digits beyond a
+    /// 10^-20 tolerance, at `eta = 0` and at `eta = infinity` alike.
+    #[test]
+    fn a_cancelling_coupling_never_hides_an_omitted_unit_term() -> Result<()> {
+        let p = Precision::decimal(120)?;
+        let eta = symbol!("defect_tests::eta");
+        let eps = symbol!("defect_tests::eps");
+        let parameters =
+            ahash::HashMap::from_iter([(Atom::var(eps), p.rational(&Rational::from((1, 160000))))]);
+        let context = crate::RunContext::default();
+        let zero = || vec![atom("0"), atom("0"), atom("0")];
+        // At eta = 0, a' = 8 H (b - c) + K 8^K eta^(K-1) b.
+        let origin = DifferentialSystem {
+            variable: eta,
+            matrix: vec![
+                vec![
+                    atom("0"),
+                    atom("8*10^60 + 128*8^128*eta^127"),
+                    atom("-8*10^60"),
+                ],
+                zero(),
+                zero(),
+            ],
+        };
+        // In u = 1/eta (theta_u = -theta_eta) the same row:
+        // a' = -8 H (b - c) / eta^2 - K 8^K b / eta^(K+1).
+        let infinity = DifferentialSystem {
+            variable: eta,
+            matrix: vec![
+                vec![
+                    atom("0"),
+                    atom("-8*10^60/eta^2 - 128*8^128/eta^129"),
+                    atom("8*10^60/eta^2"),
+                ],
+                zero(),
+                zero(),
+            ],
+        };
+        let ones = [p.i(1), p.i(1), p.i(1)];
+        let tolerance = p.tolerance(20);
+        let z = C::new(p.real(1) / 8, p.real(0));
+        let origin_rows =
+            DefectRows::at_origin(p, &origin.compile(p, &parameters)?.polynomial_rows);
+        let infinity_rows =
+            DefectRows::at_infinity(p, &infinity.compile(p, &parameters)?.polynomial_rows);
+        let origin_prepared = origin.prepare_frobenius(&context)?;
+        let infinity_prepared = infinity
+            .invert_variable(symbol!("defect_tests::u"))
+            .prepare_frobenius(&context)?;
+        for order in [80, 96] {
+            for (rows, prepared) in [
+                (&origin_rows, &origin_prepared),
+                (&infinity_rows, &infinity_prepared),
+            ] {
+                let basis = prepared.evaluate(p, &parameters, order, &context)?;
+                // The truncated solution is a = b = c = 1 at z.
+                let constants = basis.match_values(&z, &ones, &parameters)?;
+                let report = defect_report(rows, &basis, &parameters, &constants, &z, &tolerance)?;
+                let row = &report.rows[0];
+                // The residual is the omitted K (8z)^K = 128 ...
+                assert!(row.residual > p.real(100), "{row:?}");
+                assert!(row.omitted > p.real(100), "{row:?}");
+                // ... against a budget of the solution's own size.
+                assert!(row.budget < tolerance.clone() * 2, "{row:?}");
+                // Not a precision limit: an accuracy failure by 22 digits.
+                let deficit = report.deficit()?;
+                assert!(deficit > 21.0, "order {order}: {deficit}");
+                assert_eq!(
+                    defect_deficit(rows, &basis, &parameters, &constants, &z, &tolerance)?,
+                    deficit
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The omitted-power majorant holds on the whole circle `|z| = r`: for a
+    /// complex exponent `lambda = i` it uses `|z^i| <= e^pi` and for a log
+    /// power `|log z| <= |ln r| + pi`, even at a positive real point where
+    /// `|z^i| = 1` and `|log z| = |ln r|`.
+    #[test]
+    fn the_omitted_majorant_bounds_the_whole_circle() -> Result<()> {
+        let p = Precision::decimal(60)?;
+        let k = 4usize;
+        // theta y = (i + z^K) y: rho_K = -a_0 for a truncation below K.
+        let mut entry = vec![p.zero(); k + 1];
+        entry[0] = p.complex(0, 1);
+        entry[k] = p.i(1);
+        let rows = DefectRows {
+            derivative: vec![vec![p.i(1)]],
+            entries: vec![vec![(0, entry)]],
+        };
+        // y = z^i (1 + log z), truncated at order 2: both log powers have
+        // the omitted power K, each of size 1.
+        let basis = FrobeniusBasis {
+            precision: p,
+            columns: vec![super::super::FrobeniusColumn {
+                exponent: Atom::parse("𝑖", "defect_tests", Default::default()).unwrap(),
+                coefficients: vec![
+                    vec![vec![p.i(1)], vec![p.i(1)]],
+                    vec![vec![p.zero()], vec![p.zero()]],
+                ],
+            }],
+        };
+        let parameters = ahash::HashMap::default();
+        let r = p.real(1) / 2;
+        let ln_r = p.norm(&p.log(&C::new(r.clone(), p.real(0))));
+        let pi = p.log(&p.i(-1)).im;
+        let e_pi = p.exp(&C::new(pi.clone(), p.real(0))).re;
+        // The bound for both log powers at radius r.
+        let whole = e_pi.clone()
+            * p.powi(&C::new(r.clone(), p.real(0)), k as i64).re
+            * (p.real(1) + ln_r.clone() + &pi);
+        for z in [
+            C::new(r.clone(), p.real(0)),
+            C::new(-r.clone(), p.real(0)),
+            C::new(p.real(0), r.clone()),
+        ] {
+            let report =
+                defect_report(&rows, &basis, &parameters, &[p.i(1)], &z, &p.tolerance(20))?;
+            let omitted = &report.rows[0].omitted;
+            assert!(
+                *omitted >= whole.clone() * (p.real(1) - p.tolerance(40)),
+                "{omitted} < {whole}"
+            );
+            assert!(
+                *omitted <= whole.clone() * (p.real(1) + p.tolerance(10)),
+                "{omitted} > {whole}"
+            );
+        }
+        // At the positive real point the point values alone are e^pi times
+        // smaller in z^i and miss pi in |log z|.
+        let point = p.powi(&C::new(r.clone(), p.real(0)), k as i64).re * (p.real(1) + ln_r);
+        assert!(whole > point * 23);
+        Ok(())
+    }
+
+    /// A defect ratio far below the `f64` range passes; it neither
+    /// underflows to zero nor is mapped to an infinite deficit.
+    #[test]
+    fn a_tiny_positive_defect_ratio_passes() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        let tiny = p.tolerance(600);
+        assert_eq!(tiny.to_f64(), 0.0);
+        let report = DefectReport {
+            bits: p.bits,
+            rows: vec![DefectRow {
+                residual: tiny.clone(),
+                omitted: p.real(0),
+                budget: p.real(1),
+                noise: p.real(0),
+            }],
+        };
+        let deficit = report.deficit()?;
+        assert!(
+            deficit <= 0.0 && (deficit + 600.0).abs() < 1e-6,
+            "{deficit}"
+        );
+        assert!((log10_ratio(&p.real(1), &tiny) - 600.0).abs() < 1e-6);
+        assert_eq!(log10_ratio(&p.real(0), &tiny), f64::NEG_INFINITY);
+        assert_eq!(log10_ratio(&tiny, &p.real(0)), f64::INFINITY);
+        // A ratio of exactly one rounds to zero digits and passes; one ulp
+        // above fails with a positive deficit.
+        assert!(log10_ratio(&p.real(1), &p.real(1)) <= 0.0);
+        let above = p.real(1) + p.tolerance(40);
+        assert!(log10_ratio(&above, &p.real(1)) > 0.0);
+        Ok(())
+    }
+
+    /// A failure explained only by the rounding of cancelling terms, with
+    /// the omitted powers in tolerance, asks for more precision; one with
+    /// an omitted power beyond tolerance does not.
+    #[test]
+    fn a_rounding_limited_defect_asks_for_precision() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        let row = |residual: i64, omitted: i64, noise: i64| DefectRow {
+            residual: p.real(residual),
+            omitted: p.real(omitted),
+            budget: p.real(1),
+            noise: p.real(noise),
+        };
+        let report = |rows| DefectReport { bits: p.bits, rows };
+        assert!(matches!(
+            report(vec![row(5, 0, 1000)]).deficit(),
+            Err(Error::InsufficientPrecision { minimum_bits, .. }) if minimum_bits > p.bits + 30
+        ));
+        let genuine = report(vec![row(5, 0, 1000), row(5, 5, 1000)]).deficit()?;
+        assert!(genuine > 0.9, "{genuine}");
+        let unexplained = report(vec![row(5, 0, 2)]).deficit()?;
+        assert!(unexplained > 0.0);
+        assert!(report(vec![row(0, 1, 1000)]).deficit()? <= 0.0);
+        Ok(())
+    }
 }

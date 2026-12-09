@@ -1031,9 +1031,12 @@ pub(crate) fn project_limit_at_digits(
         eta,
         parameters,
         check_digits,
+        None,
     )?;
+    // A sealed projection has no precision retry to resolve an ambiguous
+    // bucket: every uncancelled divergence is an accuracy failure.
     match projected.divergence {
-        Some(divergence) => Err(Error::Numerical(divergence.message)),
+        Some(divergence) => Err(Error::Accuracy(divergence.message)),
         None => Ok(projected.value),
     }
 }
@@ -1047,6 +1050,18 @@ pub(crate) struct Divergence {
     pub(crate) cancelled_digits: f64,
     /// Decimal digits by which the coefficient norm exceeds the tolerance.
     pub(crate) excess_digits: f64,
+    /// The bucket is within what noise in the constants at the transport
+    /// tolerance could leave there (`|w f| max|c|`), but neither cancelled
+    /// through the check digits nor within the constants' own arithmetic
+    /// and truncation uncertainty: it might be a numerical zero carried
+    /// from imprecise boundary data or a genuine tiny pole such as
+    /// `10^-100 / eta`. Only a higher-precision repetition can tell: a
+    /// numerical zero shrinks, a pole persists.
+    pub(crate) ambiguous: bool,
+    /// Identity of the bucket (`power`, `log`) and `log10` of its norm, to
+    /// compare across precision retries.
+    pub(crate) bucket: (Rational, usize),
+    pub(crate) amplitude_digits: f64,
 }
 
 /// A physical limit together with the same projection of an independent
@@ -1062,10 +1077,34 @@ pub(crate) struct ProjectedLimit {
     pub(crate) divergence: Option<Divergence>,
 }
 
+/// The same endpoint basis evaluated at a higher precision, built on first
+/// use: a projection asks for it only when a divergent bucket fails.
+pub(crate) type RefinedBasis<'a> = &'a dyn Fn() -> Result<&'a FrobeniusBasis>;
+
+/// Per-bucket sums of one projection.
+struct BucketSums {
+    terms: BTreeMap<(Rational, usize), C>,
+    magnitudes: BTreeMap<(Rational, usize), Float>,
+    factors: BTreeMap<(Rational, usize), Float>,
+    uncertainties: BTreeMap<(Rational, usize), Float>,
+    largest: Float,
+    reference_value: C,
+    scale: Float,
+}
+
 /// Project `constants` (and, in the same pass, `reference`) onto the
 /// physical limit. Divergence cancellation is checked for `constants` only
 /// and reported rather than raised, so a caller can first decide whether
 /// the constants themselves were accurate.
+///
+/// A numerical endpoint basis entry that vanishes analytically is left at
+/// the rounding of the recurrence and basis transformation that built it;
+/// times a nonzero constant it looks like a pole. With a `refined` basis, a
+/// bucket that fails at the working precision is projected again on the
+/// basis evaluated at more bits, with the same constants: it is the basis's
+/// rounding, and zero, if it shrank by at least half the added bits. A
+/// genuine pole (a nonzero entry, or a tiny nonzero constant) does not
+/// shrink and is classified as before.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_limit_terms(
     basis: &FrobeniusBasis,
@@ -1076,8 +1115,142 @@ pub(crate) fn project_limit_terms(
     eta: Symbol,
     parameters: &ahash::HashMap<Atom, C>,
     check_digits: u32,
+    refined: Option<RefinedBasis<'_>>,
 ) -> Result<ProjectedLimit> {
     basis.validate()?;
+    let p = basis.precision;
+    let BucketSums {
+        mut terms,
+        magnitudes,
+        factors,
+        uncertainties,
+        largest,
+        reference_value,
+        scale,
+    } = bucket_sums(
+        basis, constants, reference, weights, epsilon, eta, parameters,
+    )?;
+    let mut refined_terms: Option<(u32, BTreeMap<(Rational, usize), C>)> = None;
+    // A divergent bucket is accepted as zero only if nothing entered it,
+    // or its sum is within the tolerance of the physical value's scale (at
+    // least one) and either
+    // - cancelled through the check digits among its own terms, or
+    // - within its constants' own uncertainty (working-precision rounding
+    //   relative to the largest constant, or the change from the reference
+    //   constants).
+    // A sum within only what noise at the tolerance in every constant
+    // could leave (`|w f| max|c|`) is ambiguous: a tiny weight on a nonzero
+    // constant, such as `10^-100/eta` beside a unit constant, looks the
+    // same as an imprecise zero. It is reported as such, and the caller
+    // repeats it at higher precision or rejects it.
+    let tolerance = p.tolerance(check_digits);
+    let finite_scale = if scale > p.real(1) {
+        scale.clone()
+    } else {
+        p.real(1)
+    };
+    let smaller = |a: &Float, b: &Float| if a < b { a.clone() } else { b.clone() };
+    let mut divergence = None;
+    for ((power, log), value) in &terms {
+        if *power < Rational::zero() || *log > 0 {
+            let key = (power.clone(), *log);
+            let magnitude = &magnitudes[&key];
+            if *magnitude == p.real(0) {
+                continue;
+            }
+            let zero = p.real(0);
+            let noise = factors
+                .get(&key)
+                .map_or_else(|| p.real(0), |f| f.clone() * &largest);
+            let uncertainty = uncertainties.get(&key).unwrap_or(&zero);
+            let ceiling = tolerance.clone() * &finite_scale;
+            let cancelled = smaller(&(tolerance.clone() * magnitude), &ceiling);
+            let own = smaller(uncertainty, &ceiling);
+            let allowed = smaller(&(tolerance.clone() * &noise), &ceiling);
+            let norm = p.norm(value);
+            if norm <= cancelled || norm <= own {
+                continue;
+            }
+            if let Some(refine) = refined {
+                if refined_terms.is_none() {
+                    let fine = refine()?;
+                    refined_terms = Some(
+                        if fine.precision.bits > p.bits
+                            && fine.columns.len() == basis.columns.len()
+                            && fine
+                                .columns
+                                .iter()
+                                .zip(&basis.columns)
+                                .all(|(a, b)| a.exponent == b.exponent)
+                        {
+                            let sums = bucket_sums(
+                                fine, constants, None, weights, epsilon, eta, parameters,
+                            )?;
+                            (fine.precision.bits, sums.terms)
+                        } else {
+                            (p.bits, BTreeMap::new())
+                        },
+                    );
+                }
+                if let Some((bits, fine)) = &refined_terms
+                    && *bits > p.bits
+                {
+                    let shrink = p.powi(&p.i(2), -i64::from((bits - p.bits) / 2)).re;
+                    let fine = fine.get(&key).map_or_else(|| p.real(0), |v| p.norm(v));
+                    if fine <= norm.clone() * &shrink {
+                        continue;
+                    }
+                }
+            }
+            let ambiguous = norm <= allowed;
+            let reference = if ambiguous {
+                if own > cancelled {
+                    own.clone()
+                } else {
+                    cancelled.clone()
+                }
+            } else {
+                allowed.clone()
+            };
+            let digits = crate::frobenius::defect::log10_ratio;
+            divergence = Some(Divergence {
+                message: format!(
+                    "{} physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, cancelled to {cancelled:.3e}, own uncertainty {own:.3e}, allowed {allowed:.3e} (tolerance {tolerance:.3e})",
+                    if ambiguous {
+                        "unresolved"
+                    } else {
+                        "uncancelled"
+                    }
+                ),
+                cancelled_digits: digits(magnitude, &norm).max(0.0),
+                excess_digits: digits(&norm, &reference),
+                ambiguous,
+                amplitude_digits: digits(&norm, &p.real(1)),
+                bucket: key,
+            });
+            break;
+        }
+    }
+    Ok(ProjectedLimit {
+        value: terms
+            .remove(&(Rational::zero(), 0))
+            .unwrap_or_else(|| p.zero()),
+        reference: reference.map(|_| reference_value),
+        scale,
+        divergence,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bucket_sums(
+    basis: &FrobeniusBasis,
+    constants: &[C],
+    reference: Option<&[C]>,
+    weights: &[Atom],
+    epsilon: Symbol,
+    eta: Symbol,
+    parameters: &ahash::HashMap<Atom, C>,
+) -> Result<BucketSums> {
     let p = basis.precision;
     if constants.len() != basis.columns.len()
         || weights.len() != basis.columns.len()
@@ -1090,6 +1263,24 @@ pub(crate) fn project_limit_terms(
     // Per divergent bucket, the sum of |weight * basis| factors: times the
     // largest constant, the size an input-noise zero could leave there.
     let mut factors: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
+    // Per divergent bucket, `sum |weight * basis| delta_j` with `delta_j`
+    // constant `j`'s own uncertainty: the rounding of the working precision
+    // relative to the largest constant, or its change from the reference
+    // constants (the truncation it carries), whichever is larger.
+    let mut uncertainties: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
+    let largest = constants
+        .iter()
+        .map(|c| p.norm(c))
+        .fold(p.real(0), |a, b| if b > a { b } else { a });
+    let roundoff = p.powi(&p.i(2), 16 - i64::from(p.bits)).re * &largest;
+    let own = |j: usize| -> Float {
+        let change = reference.map_or_else(|| p.real(0), |r| p.norm(&p.sub(&constants[j], &r[j])));
+        if change > roundoff {
+            change
+        } else {
+            roundoff.clone()
+        }
+    };
     let mut reference_value = p.zero();
     let mut scale = p.real(0);
     // Several endpoint columns share an exponent. A target's rational
@@ -1100,6 +1291,7 @@ pub(crate) fn project_limit_terms(
     for (j, (column, constant)) in basis.columns.iter().zip(constants).enumerate() {
         let alternative = reference.map(|r| &r[j]);
         let primary = *constant != p.zero();
+        let uncertainty = own(j);
         if (!primary && alternative.is_none_or(|r| *r == p.zero()))
             || !column.exponent.derivative(epsilon).is_zero()
         {
@@ -1179,9 +1371,13 @@ pub(crate) fn project_limit_terms(
                         if finite && l == 0 {
                             scale += &magnitude;
                         } else {
+                            let size = p.norm(&factor);
+                            *uncertainties
+                                .entry((exponent.clone(), l))
+                                .or_insert_with(|| p.real(0)) += size.clone() * &uncertainty;
                             *factors
                                 .entry((exponent.clone(), l))
-                                .or_insert_with(|| p.real(0)) += p.norm(&factor);
+                                .or_insert_with(|| p.real(0)) += size;
                         }
                         *magnitudes
                             .entry((exponent.clone(), l))
@@ -1195,60 +1391,14 @@ pub(crate) fn project_limit_terms(
             }
         }
     }
-    // A divergent bucket is a cancelled zero only if nothing entered it, or
-    // its sum is within the tolerance both of what input noise in the
-    // constants could leave there (`|w f| max|c|` summed) and of the
-    // physical value's own scale (at least one). Tiny weights on nonzero
-    // constants are thus never mistaken for cancellation.
-    let tolerance = p.tolerance(check_digits);
-    let largest = constants
-        .iter()
-        .map(|c| p.norm(c))
-        .fold(p.real(0), |a, b| if b > a { b } else { a });
-    let finite_scale = if scale > p.real(1) {
-        scale.clone()
-    } else {
-        p.real(1)
-    };
-    let mut divergence = None;
-    for ((power, log), value) in &terms {
-        if *power < Rational::zero() || *log > 0 {
-            let key = (power.clone(), *log);
-            let magnitude = &magnitudes[&key];
-            if *magnitude == p.real(0) {
-                continue;
-            }
-            let noise = factors
-                .get(&key)
-                .map_or_else(|| p.real(0), |f| f.clone() * &largest);
-            let allowed = tolerance.clone()
-                * if noise < finite_scale {
-                    noise
-                } else {
-                    finite_scale.clone()
-                };
-            let norm = p.norm(value);
-            if norm > allowed {
-                // log10(a / b), saturating outside the f64 range.
-                let digits = |a: &Float, b: &Float| (a.clone() / b.clone()).to_f64().log10();
-                divergence = Some(Divergence {
-                    message: format!(
-                        "uncancelled physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, allowed {allowed:.3e} (tolerance {tolerance:.3e})"
-                    ),
-                    cancelled_digits: digits(magnitude, &norm).max(0.0),
-                    excess_digits: digits(&norm, &allowed),
-                });
-                break;
-            }
-        }
-    }
-    Ok(ProjectedLimit {
-        value: terms
-            .remove(&(Rational::zero(), 0))
-            .unwrap_or_else(|| p.zero()),
-        reference: reference.map(|_| reference_value),
+    Ok(BucketSums {
+        terms,
+        magnitudes,
+        factors,
+        uncertainties,
+        largest,
+        reference_value,
         scale,
-        divergence,
     })
 }
 

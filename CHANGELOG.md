@@ -3,6 +3,33 @@
 ## Unreleased
 
 ### Fixed
+- Frobenius matches and physical-limit projections judge defects and divergent buckets by the solution itself.
+  - The source defect `rho = D theta y - M y` is compared with `tol |D_i(z)| max_j max(|y_j|, |theta y_j|)` instead of
+    with the size of its own terms. A cancelling coupling such as `theta a = 8 H z (b - c) + K (8 z)^K b` (`H = 10^60`,
+    `K = 128`) made the terms huge while the solution and the omitted unit term stayed small, so a truncation that
+    missed that term passed at `eta = 0` and at `eta = infinity`. The omitted-power majorant uses
+    `|ln r| + pi` and `exp(Re lambda ln r + |Im lambda| pi)`, rounded upward, so it bounds the whole circle rather
+    than the positive real ray.
+  - Defect ratios are compared as MPFR logarithms (`defect::log10_ratio`, shared with the endpoint match), so a ratio
+    of `10^-600` no longer underflows `f64` to zero and a positive excess never reads as a pass. A defect that fails
+    only where every failing row is within its rounding noise asks for more working bits
+    (`InsufficientPrecision`) instead of rejecting the match.
+  - A divergent bucket is accepted as zero only when it cancelled through the check digits among its own terms, or
+    lies within its constants' own uncertainty (working-precision rounding relative to the largest constant, the change
+    from the reference constants), each capped at the tolerance times the finite scale. A sum within only what noise
+    at the tolerance in every constant could leave is ambiguous: constants `(10^-100, 1)` with weights `(1/eta, 1)`
+    previously projected to `1`. The ordinary physical limit repeats an ambiguous bucket at higher precision
+    (`InsufficientPrecision`), accepts it as zero once its amplitude shrank by at least half the added digits, and
+    otherwise rejects it with `Error::Accuracy`. The sealed `project_limit_at_digits` has no such retry and maps every
+    divergence to `Error::Accuracy`.
+  - An analytically zero entry of the numerical endpoint basis is left at the rounding of the recurrence and basis
+    transformation that built it, and times a nonzero constant it looked like a pole. The sampled AMF limits of D186
+    and D187 (`1/160000`, 488 and 595 bits) failed this way, also at 42f5ecf2: entries of `10^-138` at order 1 of
+    shifted `eta^-2` columns, multiplying constants of `10^7`. When a bucket fails at the working precision, the
+    ordinary physical limit now evaluates the endpoint basis once more at `max(64, bits / 2)` more bits and projects
+    the same constants on it (`project_limit_terms(.., refined)`). The bucket is the basis's rounding, and zero, if it
+    shrank by at least half the added bits. A nonzero entry or a tiny constant does not shrink and is classified as
+    before. Transport is not repeated.
 - Modular replay proofs use checked arithmetic, release their atom maps, and plan within their budget.
   - Atom exponents and proven degrees are summed, negated and multiplied with checked arithmetic throughout bounding
     (`sum`, `cofactor`, `Atoms::part`, the integer-atom refinement, `coprime_base`, `row_bounds` and the per-row

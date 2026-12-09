@@ -198,6 +198,7 @@ mod tests {
                 eta,
                 &parameters,
                 59,
+                None,
             )
         };
         // A 1e-40 remainder of terms of size 1e10 cancelled through 50 digits.

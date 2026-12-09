@@ -458,8 +458,10 @@ mod tests {
             logarithmic_flow(options, true, genuine_log, genuine_pole, &context)
         };
         for (genuine_log, genuine_pole) in [(false, false), (true, false), (false, true)] {
+            // A sealed projection's divergence is an accuracy failure, which
+            // recovery treats like any numerical one.
             let error = simulate(&nominal, genuine_log, genuine_pole).unwrap_err();
-            assert!(matches!(error, Error::Numerical(_)));
+            assert!(matches!(error, Error::Accuracy(_)), "{error:?}");
             let grid = RecoveryGrid::new(&base, -8, 0, 0);
             let result = grid.sample().evaluate(
                 &nominal,
@@ -477,7 +479,7 @@ mod tests {
                 error,
             );
             if genuine_log || genuine_pole {
-                assert!(matches!(result, Err(Error::Numerical(_))));
+                assert!(matches!(result, Err(Error::Accuracy(_))));
             } else {
                 let (values, receipt) = result?;
                 let p = Precision::decimal(nominal.digits + nominal.guard_digits)?;
