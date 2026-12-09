@@ -735,6 +735,9 @@ impl PreparedFlow {
                 candidate.len()
             ))?;
         }
+        // Nothing past the infinity match reads its source rows: release
+        // them before the transport, endpoint basis and its refinement.
+        drop(infinity_rows);
         stage("transporting the auxiliary-mass solution")?;
         let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
         stage("constructing the physical endpoint expansion")?;
@@ -776,11 +779,23 @@ impl PreparedFlow {
             };
             let parameters =
                 ahash::HashMap::from_iter([(Atom::var(self.family.epsilon), fine.rational(eps))]);
-            stage("refining the physical endpoint expansion to check a divergent power")?;
+            // A projection reads only the low orders of each column; the
+            // recurrence is causal, so they are the same at any longer order.
+            let order = frobenius::limit_projection_order(
+                &endpoint,
+                &weights,
+                self.family.epsilon,
+                self.system.variable,
+                options.series_order,
+            );
+            stage(&format!(
+                "refining the physical endpoint expansion to check a divergent power (order {order} of {})",
+                options.series_order
+            ))?;
             let mut basis = self
                 .frobenius_preparations
                 .get(&self.system, false, context)?
-                .evaluate(fine, &parameters, options.series_order, context)?;
+                .evaluate(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
             Ok(refined_endpoint.get_or_init(|| basis))
         };
@@ -901,6 +916,9 @@ impl PreparedFlow {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        // The spectral arm needs neither endpoint basis.
+        drop(refined_endpoint);
+        drop(endpoint);
         let arm = spectral
             .map(|prepared| {
                 stage("transporting along the spectral arm")?;

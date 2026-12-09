@@ -174,7 +174,6 @@ impl EndpointMatch<'_> {
             .ok_or_else(|| Error::InvalidInput("empty endpoint basis".into()))?;
         let cut = truncated_powers(order);
         let tolerance = p.tolerance(self.check_digits);
-        let rows = DefectRows::at_origin(p, &self.compiled.polynomial_rows);
         let mut point = start.point.clone();
         let mut values = start.values.clone();
         for retreat in 0..=MAX_RETREATS {
@@ -197,8 +196,10 @@ impl EndpointMatch<'_> {
             let mut deficit = if reference.is_err() {
                 f64::INFINITY
             } else {
+                // Built per check, after the projection: the source rows are
+                // not held while a divergent bucket refines the basis.
                 defect_deficit(
-                    &rows,
+                    &DefectRows::at_origin(p, &self.compiled.polynomial_rows),
                     self.endpoint,
                     self.parameters,
                     &constants,

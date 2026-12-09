@@ -1349,6 +1349,7 @@ fn prefetched_reductions_are_bounded_per_backend() {
             bytes: reduction_bytes(&reduction),
             reduction,
             report: ReplayReport::default(),
+            charge: None,
         }
     };
     let held = |backend: &DagBackend<'_>| {
@@ -1403,6 +1404,101 @@ fn prefetched_reductions_are_bounded_per_backend() {
             .unwrap()
     );
     assert_eq!(held(&backend).iter().map(|h| h.0).collect::<Vec<_>>(), [2]);
+}
+
+/// All backends of one table (the fit's sample workers) share one prefetch
+/// budget: a backend makes room by dropping only its own older predictions,
+/// a prediction other backends leave no room for is not kept, and every
+/// byte returns when a prediction is taken, dropped or its backend ends.
+#[test]
+fn prefetched_reductions_are_bounded_across_backends() {
+    let inner = RustRedBackend::default();
+    let profile = inner.native_dag_profile().unwrap();
+    let reduction = |rules: usize| Reduction {
+        rules: (0..rules)
+            .map(|k| {
+                (
+                    Integral(vec![k as i16, 1]),
+                    LinearCombination::from([(Integral(vec![1, 1]), Atom::num(k as i64))]),
+                )
+            })
+            .collect(),
+        residuals: vec![Integral(vec![1, 1])],
+        nonzero_conditions: Vec::new(),
+    };
+    let unit = reduction_bytes(&reduction(10));
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX).with_prefetch_budget(2 * unit + unit / 2));
+    let backend = |numerator| {
+        DagBackend::new(
+            &inner,
+            profile,
+            Rational::from((numerator, 10)),
+            dags.clone(),
+        )
+    };
+    let (first, second) = (backend(1), backend(2));
+    let families = [sunrise(), bubble()];
+    let entries = families
+        .iter()
+        .map(|f| dags.entry(f, "prefetch-table").unwrap())
+        .collect::<Vec<_>>();
+    let live = Arc::new(RawDag::new(
+        RawGraph::new(reduction(1), BTreeSet::new()).unwrap(),
+        BTreeSet::new(),
+    ));
+    let prefetched = |entry: &Arc<DagEntry>, rules: usize| {
+        let reduction = reduction(rules);
+        Prefetched {
+            entry: entry.clone(),
+            key: [rules as u8; 32],
+            snapshot: Arc::downgrade(&live),
+            bytes: reduction_bytes(&reduction),
+            reduction,
+            report: ReplayReport::default(),
+            charge: None,
+        }
+    };
+    // Within the per-backend budget, beyond the table's: never kept.
+    assert!(!first.store_prefetched(prefetched(&entries[0], 30)).unwrap());
+    assert_eq!(dags.prefetched_bytes(), 0);
+    assert!(first.store_prefetched(prefetched(&entries[0], 10)).unwrap());
+    assert!(first.store_prefetched(prefetched(&entries[1], 10)).unwrap());
+    assert_eq!(dags.prefetched_bytes(), 2 * unit);
+    // The second backend holds nothing of its own to drop: not kept, and
+    // the first backend's predictions stay.
+    assert!(
+        !second
+            .store_prefetched(prefetched(&entries[0], 10))
+            .unwrap()
+    );
+    assert_eq!(dags.prefetched_bytes(), 2 * unit);
+    assert_eq!(dags.stats().peak_prefetched, 2 * unit);
+    // A taken prediction returns its bytes; then the second backend fits.
+    *entries[1].snapshot.lock().unwrap() = Some(live.clone());
+    assert!(
+        first
+            .take_prefetched(&entries[1], &[10; 32])
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(dags.prefetched_bytes(), unit);
+    assert!(
+        second
+            .store_prefetched(prefetched(&entries[1], 10))
+            .unwrap()
+    );
+    assert_eq!(dags.prefetched_bytes(), 2 * unit);
+    // A backend makes room by dropping its own oldest prediction only.
+    assert!(!first.store_prefetched(prefetched(&entries[1], 16)).unwrap());
+    assert_eq!(dags.prefetched_bytes(), unit);
+    assert!(first.store_prefetched(prefetched(&entries[0], 5)).unwrap());
+    assert!(dags.prefetched_bytes() <= 2 * unit + unit / 2);
+    assert!(dags.stats().peak_prefetched <= 2 * unit + unit / 2);
+    // An ended backend returns everything it held.
+    drop(first);
+    assert_eq!(dags.prefetched_bytes(), unit);
+    drop(second);
+    assert_eq!(dags.prefetched_bytes(), 0);
 }
 
 /// Large replays wait for the estimated working sets of the running ones;

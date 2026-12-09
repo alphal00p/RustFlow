@@ -37,7 +37,7 @@ use crate::native::{
     ReplayCost, ReplayMode, ReplayReport,
 };
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 
 #[cfg(test)]
@@ -165,6 +165,11 @@ const MAX_FOLLOW: usize = 256;
 /// Bytes of predicted reductions one backend (one fiber) keeps waiting for
 /// their request; a larger joint replay is not kept.
 const MAX_PREFETCH_BYTES: usize = 32 << 20;
+/// Bytes of predicted reductions all backends of one table (one fit, every
+/// sample worker) hold at once. A worker preparing a flow holds them beside
+/// other workers' transports and endpoint bases; past this a prediction is
+/// not kept and its request replays alone.
+const MAX_TABLE_PREFETCH_BYTES: usize = 64 << 20;
 
 /// Approximate heap and inline bytes of a predicted request.
 fn targets_bytes(targets: &[Integral]) -> usize {
@@ -261,6 +266,21 @@ struct Prefetched {
     report: ReplayReport,
     /// [`reduction_bytes`] of `reduction`.
     bytes: usize,
+    /// Its share of the table's prefetch budget, once kept.
+    charge: Option<PrefetchCharge>,
+}
+
+/// Bytes a kept prediction holds of its table's prefetch budget, returned
+/// when the prediction is taken or dropped.
+struct PrefetchCharge {
+    held: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for PrefetchCharge {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 /// Per backend (one fiber): the last request of each family, and joint
@@ -289,9 +309,11 @@ pub(crate) struct DagStats {
     /// request, and requests served by them.
     pub(crate) joint_replays: usize,
     pub(crate) joint_hits: usize,
-    /// Joint replays whose predicted reduction exceeded the per-backend
-    /// prefetch budget and was not kept.
+    /// Joint replays whose predicted reduction exceeded the per-backend or
+    /// the table's prefetch budget and was not kept.
     pub(crate) joint_oversized: usize,
+    /// The most bytes of predicted reductions held at once by all backends.
+    pub(crate) peak_prefetched: usize,
     pub(crate) fallbacks: usize,
     /// Replays charged to the large-replay budget, those that waited for
     /// it, and the most that ran at once.
@@ -343,6 +365,9 @@ pub struct SymbolicDags {
     replay_released: Condvar,
     replay_budget: usize,
     replay: ReplayMode,
+    // Bytes of predicted reductions held by every backend of the table.
+    prefetched: Arc<AtomicUsize>,
+    prefetch_budget: usize,
     tick: AtomicU64,
     stats: Mutex<DagStats>,
     // Leaf searches offered to blocked and idle sample workers.
@@ -376,6 +401,8 @@ impl SymbolicDags {
             replay_released: Condvar::new(),
             replay_budget: REPLAY_BYTES,
             replay: test_replay().unwrap_or_default(),
+            prefetched: Default::default(),
+            prefetch_budget: MAX_TABLE_PREFETCH_BYTES,
             tick: AtomicU64::new(0),
             stats: Default::default(),
             board: Default::default(),
@@ -516,6 +543,45 @@ impl SymbolicDags {
             cost,
             retained,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_prefetch_budget(mut self, bytes: usize) -> Self {
+        self.prefetch_budget = bytes;
+        self
+    }
+
+    /// Bytes of predicted reductions the table's backends hold now.
+    #[cfg(test)]
+    pub(crate) fn prefetched_bytes(&self) -> usize {
+        self.prefetched.load(Ordering::Acquire)
+    }
+
+    /// Charge `bytes` of a kept prediction to the table's prefetch budget,
+    /// unless they do not fit beside those already held.
+    fn charge_prefetch(&self, bytes: usize) -> Option<PrefetchCharge> {
+        let mut held = self.prefetched.load(Ordering::Acquire);
+        loop {
+            let total = held.checked_add(bytes)?;
+            if total > self.prefetch_budget {
+                return None;
+            }
+            match self.prefetched.compare_exchange_weak(
+                held,
+                total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.record(|stats| stats.peak_prefetched = stats.peak_prefetched.max(total));
+                    return Some(PrefetchCharge {
+                        held: self.prefetched.clone(),
+                        bytes,
+                    });
+                }
+                Err(current) => held = current,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -740,20 +806,31 @@ impl<'a> DagBackend<'a> {
     }
 
     /// Keep a predicted reduction for its request, within this backend's
-    /// prefetch budget: the family's earlier prediction and predictions on
-    /// evicted graphs are dropped, then the oldest until it fits. One
-    /// larger than the whole budget is not kept. Whether it was kept.
-    fn store_prefetched(&self, prefetched: Prefetched) -> Result<bool> {
+    /// prefetch budget and the table's: the family's earlier prediction and
+    /// predictions on evicted graphs are dropped, then this backend's oldest
+    /// until it fits both. One larger than either whole budget, or for
+    /// which other backends leave no room, is not kept. Whether it was kept.
+    fn store_prefetched(&self, mut prefetched: Prefetched) -> Result<bool> {
         let mut requests = self.requests.lock().map_err(poisoned)?;
         requests
             .prefetched
             .retain(|p| !Arc::ptr_eq(&p.entry, &prefetched.entry) && p.snapshot.strong_count() > 0);
-        if prefetched.bytes > self.prefetch_budget {
+        if prefetched.bytes > self.prefetch_budget || prefetched.bytes > self.dags.prefetch_budget {
             return Ok(false);
         }
         let mut held = requests.prefetched.iter().map(|p| p.bytes).sum::<usize>();
         while held + prefetched.bytes > self.prefetch_budget {
             held -= requests.prefetched.remove(0).bytes;
+        }
+        loop {
+            if let Some(charge) = self.dags.charge_prefetch(prefetched.bytes) {
+                prefetched.charge = Some(charge);
+                break;
+            }
+            if requests.prefetched.is_empty() {
+                return Ok(false);
+            }
+            requests.prefetched.remove(0);
         }
         requests.prefetched.push(prefetched);
         Ok(true)
@@ -948,6 +1025,7 @@ impl<'a> DagBackend<'a> {
                 bytes: reduction_bytes(&later),
                 reduction: later,
                 report: report.clone(),
+                charge: None,
             })?;
             self.dags.record(|stats| {
                 stats.joint_replays += 1;

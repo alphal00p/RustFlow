@@ -9,6 +9,8 @@ mod endpoint_support;
 mod evaluate;
 pub(crate) mod exact;
 #[cfg(test)]
+mod projection_order_tests;
+#[cfg(test)]
 mod projection_tests;
 mod recurrence;
 mod streaming;
@@ -1080,6 +1082,72 @@ pub(crate) struct ProjectedLimit {
 /// The same endpoint basis evaluated at a higher precision, built on first
 /// use: a projection asks for it only when a divergent bucket fails.
 pub(crate) type RefinedBasis<'a> = &'a dyn Fn() -> Result<&'a FrobeniusBasis>;
+
+/// The lowest series order at which [`PreparedFrobenius::evaluate`] gives a
+/// basis whose projection onto every target in `weights` is identical to
+/// that of an evaluation at `maximum`, never more than `maximum`.
+///
+/// A projection reads, per column of physical exponent `lambda` and target
+/// weight of `eta`-valuation `v`, only the coefficients of index
+/// `0..=floor(-lambda) - v`: higher indices land at positive powers. The
+/// recurrence, the basis transformation and the exponent lifting are causal
+/// (index `m` of an evaluation at order `N >= m` is computed from indices
+/// `<= m` only, by the same operations in the same order), so every index
+/// up to the returned order is bit-identical to the evaluation at
+/// `maximum`. The retained length exceeds each index read, so the
+/// projection's length check passes exactly when it did on `basis`.
+///
+/// Columns and weights are skipped as the projection skips them: exponents
+/// depending on `epsilon`, nonphysical exponents and zero weights. Any
+/// quantity the projection itself could not index falls back to `maximum`.
+pub(crate) fn limit_projection_order(
+    basis: &FrobeniusBasis,
+    weights: &[Vec<Atom>],
+    epsilon: Symbol,
+    eta: Symbol,
+    maximum: usize,
+) -> usize {
+    let mut valuations = Vec::new();
+    for weight in weights.iter().flatten() {
+        if weight.is_zero() {
+            continue;
+        }
+        match valuation(weight, eta) {
+            Ok(value) => valuations.push(value),
+            Err(_) => return maximum,
+        }
+    }
+    let Some(&lowest) = valuations.iter().min() else {
+        return 0;
+    };
+    let mut order = 0_usize;
+    for column in &basis.columns {
+        if !column.exponent.derivative(epsilon).is_zero() {
+            continue;
+        }
+        let Ok(lambda) = physical_exponent(&column.exponent) else {
+            continue;
+        };
+        let Ok(through) = (-lambda).floor().to_string().parse::<i64>() else {
+            return maximum;
+        };
+        // The lowest valuation reads the most coefficients of this column.
+        let Some(needed) = through.checked_sub(lowest) else {
+            return maximum;
+        };
+        if needed < 0 {
+            continue;
+        }
+        let Ok(needed) = usize::try_from(needed) else {
+            return maximum;
+        };
+        order = order.max(needed);
+        if order >= maximum {
+            return maximum;
+        }
+    }
+    order
+}
 
 /// Per-bucket sums of one projection.
 struct BucketSums {

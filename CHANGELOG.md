@@ -3,6 +3,20 @@
 ## Unreleased
 
 ### Fixed
+- Trim refined endpoint evaluations, release finished defect rows early, and share a table-wide prefetch memory budget.
+  - When a divergent physical-limit bucket triggers the higher-precision endpoint basis check
+    (`project_limit_terms(.., refined)`), the refined basis is evaluated only through
+    `frobenius::limit_projection_order` — the deepest series index `floor(-lambda) - min_v` any target projection
+    reads, capped at `options.series_order` — instead of the full transport series order. Because the Frobenius
+    recurrence and basis transformation are causal (`low <= 0`), every projected coefficient is bit-identical to the
+    full-order evaluation while avoiding 891-bit order-80 allocations on large resonant endpoint systems (such as
+    D187's 54-master and 35-master families across 16 workers).
+  - `DefectRows::at_infinity` is dropped immediately after the infinity match before ODE transport and endpoint
+    projection, `DefectRows::at_origin` is built per defect check instead of held across projection/refinement, and
+    the endpoint bases are released before any spectral arm.
+  - All `DagBackend` workers sharing a `SymbolicDags` table now share a 64 MiB table-wide prefetch budget
+    (`MAX_TABLE_PREFETCH_BYTES`) via an atomic RAII charge in addition to the per-backend cap, preventing 16
+    concurrent workers from hoarding up to 512 MiB of prefetched reductions across recursion levels.
 - Large replays of a shared symbolic graph run within a memory budget. When sixteen workers waited for the D186 `part0`
   build (132,988 retained nodes), all of them replayed it at once as it was published, each with a modular attempt
   and an exact replay of about 420 MB: the 5 GB cgroup killed the fit. D187 reached its 5 GB limit the same way.
