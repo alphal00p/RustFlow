@@ -1179,6 +1179,34 @@ fn probe_point_override_dag_child() {
             &expected.expand(target).unwrap(),
         );
     }
+    // An override set by the request's own `Progress::Reduction` callback,
+    // after the entry check, is seen before the warm graph (or a prefetched
+    // replay) is read: the request reduces unshared, and the table and its
+    // counters are untouched.
+    let before = dags.stats();
+    let warm = only_entry(&dags).current().unwrap().unwrap();
+    let late = RunContext {
+        progress: Some(Arc::new(|event| {
+            if let Progress::Reduction { .. } = event {
+                // SAFETY: single-threaded child process.
+                unsafe { std::env::set_var("RUSTRED_PROBE_POINT", "1,0,0,0") };
+            }
+        })),
+        ..Default::default()
+    };
+    let unshared = shared.reduce(&family, &targets, &late).unwrap();
+    set(None);
+    assert_eq!(dags.stats(), before);
+    assert!(Arc::ptr_eq(
+        &only_entry(&dags).current().unwrap().unwrap(),
+        &warm
+    ));
+    for target in &targets {
+        assert_same_combination(
+            &unshared.expand(target).unwrap(),
+            &expected.expand(target).unwrap(),
+        );
+    }
     println!("dag-probe-child-ok");
 }
 
@@ -1232,4 +1260,147 @@ fn a_detached_search_keeps_the_callers_budget() {
         .unwrap();
     assert!(inside);
     assert_eq!(thread.as_deref(), Some("rustflow-symbolic-reduction"));
+}
+
+/// Predicted next requests are charged to the table's budget, capped per
+/// family, and forgotten with their family's graph.
+#[test]
+fn predicted_requests_are_charged_capped_and_evicted() {
+    let dags = SymbolicDags::new(1, usize::MAX);
+    let first = dags.entry(&sunrise(), "predictions").unwrap();
+    let second = dags.entry(&bubble(), "predictions").unwrap();
+    let targets = sunrise_targets();
+    for k in 0..300u32 {
+        let mut previous = [0u8; 32];
+        previous[..4].copy_from_slice(&k.to_le_bytes());
+        assert!(first.record_next_request(previous, &targets).unwrap());
+    }
+    let follow = first.follow.lock().unwrap();
+    // The 257th prediction restarted the map: never more than the cap.
+    assert!(follow.next.len() <= MAX_FOLLOW, "{}", follow.next.len());
+    assert_eq!(follow.next.len(), 300 - MAX_FOLLOW);
+    assert_eq!(follow.bytes, follow.next.len() * targets_bytes(&targets));
+    drop(follow);
+    let bytes = first.predictor_bytes().unwrap();
+    assert!(bytes > 0);
+    // Repeating a prediction holds no more bytes.
+    let mut previous = [0u8; 32];
+    previous[..4].copy_from_slice(&299u32.to_le_bytes());
+    assert!(!first.record_next_request(previous, &targets).unwrap());
+    assert_eq!(first.predictor_bytes().unwrap(), bytes);
+    // Charged to the table: within budget they stay...
+    assert_eq!(dags.evict(&second).unwrap(), (0, bytes));
+    assert_eq!(first.predictor_bytes().unwrap(), bytes);
+    // ...and beyond it they are evicted with the family.
+    // Room for one prediction: the least recently used family's go.
+    let tight = SymbolicDags::new(1, targets_bytes(&targets));
+    let held = tight.entry(&sunrise(), "predictions").unwrap();
+    let other = tight.entry(&bubble(), "predictions").unwrap();
+    held.record_next_request([1; 32], &targets).unwrap();
+    other.record_next_request([2; 32], &targets).unwrap();
+    let (_, total) = tight.evict(&other).unwrap();
+    assert_eq!(held.predictor_bytes().unwrap(), 0);
+    assert!(held.next_request(&[1; 32]).unwrap().is_none());
+    assert_eq!(total, targets_bytes(&targets));
+    assert_eq!(tight.stats().bytes, total);
+}
+
+/// A backend keeps predicted reductions within its prefetch budget: one
+/// larger than the budget is not kept, older ones are dropped to fit, and
+/// those on evicted graphs are dropped.
+#[test]
+fn prefetched_reductions_are_bounded_per_backend() {
+    let inner = RustRedBackend::default();
+    let profile = inner.native_dag_profile().unwrap();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let mut backend = DagBackend::new(&inner, profile, Rational::from((1, 10)), dags.clone());
+    let reduction = |rules: usize| Reduction {
+        rules: (0..rules)
+            .map(|k| {
+                (
+                    Integral(vec![k as i16, 1]),
+                    LinearCombination::from([(Integral(vec![1, 1]), Atom::num(k as i64))]),
+                )
+            })
+            .collect(),
+        residuals: vec![Integral(vec![1, 1])],
+        nonzero_conditions: Vec::new(),
+    };
+    let unit = reduction_bytes(&reduction(10));
+    backend.prefetch_budget = 2 * unit + unit / 2;
+    let families = [sunrise(), bubble()];
+    let entries = families
+        .iter()
+        .map(|f| dags.entry(f, "prefetch").unwrap())
+        .collect::<Vec<_>>();
+    let graph = |rules| {
+        Arc::new(RawDag::new(
+            RawGraph::new(reduction(rules), BTreeSet::new()).unwrap(),
+            BTreeSet::new(),
+        ))
+    };
+    let live = graph(1);
+    let prefetched = |entry: &Arc<DagEntry>, snapshot: &Arc<RawDag>, rules: usize| {
+        let reduction = reduction(rules);
+        Prefetched {
+            entry: entry.clone(),
+            key: [rules as u8; 32],
+            snapshot: Arc::downgrade(snapshot),
+            bytes: reduction_bytes(&reduction),
+            reduction,
+            report: ReplayReport::default(),
+        }
+    };
+    let held = |backend: &DagBackend<'_>| {
+        let requests = backend.requests.lock().unwrap();
+        requests
+            .prefetched
+            .iter()
+            .map(|p| (p.key[0] as usize, p.bytes))
+            .collect::<Vec<_>>()
+    };
+    // Larger than the whole budget: never kept.
+    assert!(
+        !backend
+            .store_prefetched(prefetched(&entries[0], &live, 30))
+            .unwrap()
+    );
+    assert!(held(&backend).is_empty());
+    assert!(
+        backend
+            .store_prefetched(prefetched(&entries[0], &live, 10))
+            .unwrap()
+    );
+    assert!(
+        backend
+            .store_prefetched(prefetched(&entries[1], &live, 10))
+            .unwrap()
+    );
+    assert_eq!(held(&backend).len(), 2);
+    // The family's own earlier prediction is replaced, and the oldest
+    // other one dropped to fit.
+    assert!(
+        backend
+            .store_prefetched(prefetched(&entries[0], &live, 12))
+            .unwrap()
+    );
+    assert_eq!(
+        held(&backend).iter().map(|h| h.0).collect::<Vec<_>>(),
+        [10, 12]
+    );
+    assert!(held(&backend).iter().map(|h| h.1).sum::<usize>() <= backend.prefetch_budget);
+    // A prediction on an evicted graph is dropped at the next store.
+    let evicted = graph(2);
+    assert!(
+        backend
+            .store_prefetched(prefetched(&entries[1], &evicted, 1))
+            .unwrap()
+    );
+    drop(evicted);
+    assert!(
+        backend
+            .store_prefetched(prefetched(&entries[0], &live, 2))
+            .unwrap()
+    );
+    assert_eq!(held(&backend).iter().map(|h| h.0).collect::<Vec<_>>(), [2]);
 }

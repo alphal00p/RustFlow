@@ -30,6 +30,17 @@
     the same constants on it (`project_limit_terms(.., refined)`). The bucket is the basis's rounding, and zero, if it
     shrank by at least half the added bits. A nonzero entry or a tiny constant does not shrink and is classified as
     before. Transport is not repeated.
+- Symbolic DAG predictions, prefetches, probe overrides and native helpers respect their limits.
+  - A `Progress::Reduction` callback that installs a probe override now sends that reduction to the inner backend,
+    as an override installed before the call already did; the shared table neither serves nor records it.
+  - The follow predictor keeps at most 256 predicted next requests per family. Their bytes are charged to the table's
+    memory budget and evict with it, and an evicted family forgets its predictions. Prefetched joint reductions are
+    held per backend within 32 MiB: an entry larger than that is not stored, a newer entry replaces older ones of the
+    same family or of dead snapshots, and the oldest are dropped to fit.
+  - When concurrent sibling coordinates fail, the failure of the earliest sibling wins even if it was deferred because
+    another worker was building it; the walk waits for earlier deferred siblings before returning a later failure.
+  - A helping waiter whose own job was cancelled leaves after the item it is running instead of draining the whole
+    shared board.
 - Modular replay proofs use checked arithmetic, release their atom maps, and plan within their budget.
   - Atom exponents and proven degrees are summed, negated and multiplied with checked arithmetic throughout bounding
     (`sum`, `cofactor`, `Atoms::part`, the integer-atom refinement, `coprime_base`, `row_bounds` and the per-row

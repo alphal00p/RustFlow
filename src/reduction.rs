@@ -13,6 +13,8 @@ pub(crate) use sibling_help::{SiblingBoard, map_until_failure};
 mod symbolic_dag;
 mod table_graph;
 pub use scoped_tables::ScopedTableBackend;
+#[cfg(test)]
+pub(crate) use symbolic_dag::BUSY_SHARED_GRAPH;
 pub(crate) use symbolic_dag::{
     DagBackend, is_busy_shared_graph, trim_allocator, with_busy_deferral,
 };

@@ -82,9 +82,14 @@ impl Share {
         self.next.load(Ordering::Relaxed) < self.len
     }
 
-    /// Claim items until none remain.
-    fn drain(&self, job: &Job<'_>) {
+    /// Claim items until none remain, or until `stop` holds between two
+    /// items (a cancelled helper finishes its current item, then leaves;
+    /// the owner claims what it leaves).
+    fn drain(&self, job: &Job<'_>, stop: &dyn Fn() -> bool) {
         loop {
+            if stop() {
+                return;
+            }
             let index = self.next.fetch_add(1, Ordering::Relaxed);
             if index >= self.len {
                 return;
@@ -93,8 +98,9 @@ impl Share {
         }
     }
 
-    /// Run items as a helper if the share is still open and admits one more.
-    fn help(&self) -> bool {
+    /// Run items as a helper if the share is still open and admits one more,
+    /// until `stop` holds between two items.
+    fn help(&self, stop: &dyn Fn() -> bool) -> bool {
         {
             let Ok(mut state) = self.state.lock() else {
                 return false;
@@ -122,7 +128,7 @@ impl Share {
         tests::HELPED.with(|helped| helped.set(helped.get() + 1));
         // SAFETY: registered as active while open; see `Share::job`.
         let job = unsafe { &*self.job };
-        self.budget.run_captured(|| self.drain(job));
+        self.budget.run_captured(|| self.drain(job, stop));
         true
     }
 }
@@ -183,16 +189,20 @@ impl Board {
         }
     }
 
-    /// Run items of any open share. Returns whether any item ran.
-    fn help_any(&self) -> bool {
+    /// Run items of any open share until `stop` holds between two items.
+    /// Returns whether any item ran.
+    fn help_any(&self, stop: &dyn Fn() -> bool) -> bool {
         let mut ran = false;
         loop {
+            if stop() {
+                return ran;
+            }
             let share = match self.open.lock() {
                 Ok(open) => open.iter().find(|s| s.has_work()).cloned(),
                 Err(_) => None,
             };
             match share {
-                Some(share) if share.help() => {
+                Some(share) if share.help(stop) => {
                     #[cfg(test)]
                     self.helped.fetch_add(1, Ordering::Relaxed);
                     ran = true;
@@ -205,12 +215,13 @@ impl Board {
     /// Run offered leaf work on an idle sample worker that holds no lock or
     /// state of its own. Returns whether any item ran.
     pub(crate) fn help_idle(&self) -> bool {
-        self.help_any()
+        self.help_any(&|| false)
     }
 
-    /// Help with offered work, or sleep briefly if none is offered.
-    fn help_or_wait(&self) {
-        if self.help_any() {
+    /// Help with offered work, or sleep briefly if none is offered. A
+    /// cancelled waiter stops helping after its current item.
+    fn help_or_wait(&self, cancellation: &crate::CancellationToken) {
+        if self.help_any(&|| cancellation.is_cancelled()) {
             return;
         }
         if let Ok(open) = self.open.lock()
@@ -233,7 +244,7 @@ impl Board {
             match mutex.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
-                Err(TryLockError::WouldBlock) => self.help_or_wait(),
+                Err(TryLockError::WouldBlock) => self.help_or_wait(cancellation),
             }
         }
     }
@@ -267,7 +278,7 @@ impl Board {
             }
             drop(guard);
             cancellation.check()?;
-            self.help_any();
+            self.help_any(&|| cancellation.is_cancelled());
         }
     }
 
@@ -347,7 +358,7 @@ impl Board {
             pool.spawn(move || {
                 queued.fetch_sub(1, Ordering::Relaxed);
                 if let Some(board) = board.upgrade() {
-                    board.help_any();
+                    board.help_any(&|| false);
                 }
             });
         }
@@ -417,7 +428,8 @@ impl<'a> Workers<'a> {
                 board,
             };
             board.offer(&share);
-            share.drain(&run);
+            // The owner claims every item a helper left.
+            share.drain(&run, &|| false);
         }
         slots
             .into_iter()
@@ -719,6 +731,49 @@ mod tests {
                 Err(crate::Error::Cancelled)
             ));
         });
+    }
+
+    /// A cancelled waiter helping a share finishes the item it is running,
+    /// then leaves the rest to the owner and returns `Cancelled`.
+    #[test]
+    fn a_cancelled_helping_waiter_leaves_after_its_current_item() {
+        let board = Arc::new(Board::default());
+        let lock = Mutex::new(());
+        let token = crate::CancellationToken::default();
+        let held = lock.lock().unwrap();
+        let items = (0..40).collect::<Vec<u64>>();
+        let helper = std::sync::OnceLock::new();
+        let helped = AtomicUsize::new(0);
+        let owner_waited = std::sync::atomic::AtomicBool::new(false);
+        let started = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let _ = helper.set(std::thread::current().id());
+                board.lock_helping(&lock, &token).map(|_| ())
+            });
+            let out = Workers::new(Some(&board), 1).map(&items, |value| {
+                if Some(&std::thread::current().id()) == helper.get() {
+                    if helped.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Cancel while the waiter runs its first item.
+                        started.wait();
+                        token.cancel();
+                    }
+                } else if !owner_waited.swap(true, Ordering::SeqCst) {
+                    // The owner's first item waits until the waiter helps.
+                    started.wait();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                *value
+            });
+            assert_eq!(out, items);
+            assert!(matches!(
+                waiter.join().unwrap(),
+                Err(crate::Error::Cancelled)
+            ));
+        });
+        drop(held);
+        // The waiter ran its one item and claimed no other.
+        assert_eq!(helped.load(Ordering::SeqCst), 1);
     }
 
     #[test]

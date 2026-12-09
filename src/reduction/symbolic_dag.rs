@@ -133,11 +133,57 @@ struct DagEntry {
     costs: Mutex<ahash::HashMap<[u8; 32], ReplayCost>>,
     // The target set requested next after each target set on earlier
     // fibers, replayed jointly with it on later ones.
-    follow: Mutex<ahash::HashMap<[u8; 32], Arc<Vec<Integral>>>>,
+    follow: Mutex<Follow>,
 }
 
-/// Target sets whose replay costs, or next requests, one entry remembers.
+/// Predicted next requests of one family and the bytes they hold, charged
+/// to the table's budget with the family's graph.
+#[derive(Default)]
+struct Follow {
+    next: ahash::HashMap<[u8; 32], Arc<Vec<Integral>>>,
+    bytes: usize,
+}
+
+/// Target sets whose replay costs one entry remembers.
 const MAX_COSTS: usize = 4096;
+/// Target sets whose next request one entry remembers. A D186 or D187
+/// family sees two to five distinct request sets.
+const MAX_FOLLOW: usize = 256;
+/// Bytes of predicted reductions one backend (one fiber) keeps waiting for
+/// their request; a larger joint replay is not kept.
+const MAX_PREFETCH_BYTES: usize = 32 << 20;
+
+/// Approximate heap and inline bytes of a predicted request.
+fn targets_bytes(targets: &[Integral]) -> usize {
+    // The key, the map slot, the `Arc` and the vector.
+    let fixed = 32 + 64 + std::mem::size_of::<Vec<Integral>>();
+    fixed
+        + targets
+            .iter()
+            .map(|t| std::mem::size_of::<Integral>() + t.0.len() * std::mem::size_of::<i16>())
+            .sum::<usize>()
+}
+
+/// Approximate heap and inline bytes of a reduction (64 bytes per ordered
+/// map entry).
+fn reduction_bytes(reduction: &Reduction) -> usize {
+    let integral =
+        |i: &Integral| std::mem::size_of::<Integral>() + i.0.len() * std::mem::size_of::<i16>();
+    let atom = |a: &Atom| std::mem::size_of::<Atom>() + a.as_view().get_data().len();
+    reduction
+        .rules
+        .iter()
+        .map(|(target, terms)| {
+            64 + integral(target)
+                + terms
+                    .iter()
+                    .map(|(i, c)| 64 + integral(i) + atom(c))
+                    .sum::<usize>()
+        })
+        .sum::<usize>()
+        + reduction.residuals.iter().map(integral).sum::<usize>()
+        + reduction.nonzero_conditions.iter().map(atom).sum::<usize>()
+}
 
 impl DagEntry {
     fn current(&self) -> Result<Option<Arc<RawDag>>> {
@@ -159,18 +205,35 @@ impl DagEntry {
     }
 
     fn next_request(&self, key: &[u8; 32]) -> Result<Option<Arc<Vec<Integral>>>> {
-        Ok(self.follow.lock().map_err(poisoned)?.get(key).cloned())
+        Ok(self.follow.lock().map_err(poisoned)?.next.get(key).cloned())
     }
 
-    fn record_next_request(&self, previous: [u8; 32], targets: &[Integral]) -> Result<()> {
+    /// Remember `targets` as the request after `previous`; whether the
+    /// held bytes grew.
+    fn record_next_request(&self, previous: [u8; 32], targets: &[Integral]) -> Result<bool> {
         let mut follow = self.follow.lock().map_err(poisoned)?;
-        if follow.get(&previous).is_some_and(|t| **t == targets) {
-            return Ok(());
+        if follow.next.get(&previous).is_some_and(|t| **t == targets) {
+            return Ok(false);
         }
-        if follow.len() >= MAX_COSTS && !follow.contains_key(&previous) {
-            follow.clear();
+        if follow.next.len() >= MAX_FOLLOW && !follow.next.contains_key(&previous) {
+            *follow = Follow::default();
         }
-        follow.insert(previous, Arc::new(targets.to_vec()));
+        let added = targets_bytes(targets);
+        if let Some(replaced) = follow.next.insert(previous, Arc::new(targets.to_vec())) {
+            follow.bytes -= targets_bytes(&replaced);
+        }
+        follow.bytes += added;
+        Ok(true)
+    }
+
+    /// Bytes of the remembered next requests.
+    fn predictor_bytes(&self) -> Result<usize> {
+        Ok(self.follow.lock().map_err(poisoned)?.bytes)
+    }
+
+    /// Forget the next requests, with the family's evicted graph.
+    fn forget_predictions(&self) -> Result<()> {
+        *self.follow.lock().map_err(poisoned)? = Follow::default();
         Ok(())
     }
 }
@@ -183,6 +246,8 @@ struct Prefetched {
     snapshot: std::sync::Weak<RawDag>,
     reduction: Reduction,
     report: ReplayReport,
+    /// [`reduction_bytes`] of `reduction`.
+    bytes: usize,
 }
 
 /// Per backend (one fiber): the last request of each family, and joint
@@ -211,6 +276,9 @@ pub(crate) struct DagStats {
     /// request, and requests served by them.
     pub(crate) joint_replays: usize,
     pub(crate) joint_hits: usize,
+    /// Joint replays whose predicted reduction exceeded the per-backend
+    /// prefetch budget and was not kept.
+    pub(crate) joint_oversized: usize,
     pub(crate) fallbacks: usize,
     pub(crate) evictions: usize,
     pub(crate) bytes: usize,
@@ -362,22 +430,21 @@ impl SymbolicDags {
         Ok(Permit(self))
     }
 
-    /// Drop least recently used graphs above the budget. Entries being built
-    /// are skipped; dropping a snapshot only forces a later search again.
+    /// Drop least recently used graphs, with their families' predicted
+    /// next requests, above the budget. Entries being built are skipped;
+    /// dropping a snapshot only forces a later search again.
     fn evict(&self, keep: &Arc<DagEntry>) -> Result<(usize, usize)> {
         let entries = self.entries.lock().map_err(poisoned)?;
         let mut held = Vec::new();
         let mut graphs = 0usize;
         let mut total = 0usize;
         for (_, _, entry) in entries.values().flatten() {
-            if let Some(dag) = entry.current()? {
-                total += dag.bytes;
-                graphs += 1;
-                held.push((
-                    entry.last_use.load(Ordering::Relaxed),
-                    entry.clone(),
-                    dag.bytes,
-                ));
+            let dag = entry.current()?;
+            let bytes = dag.as_ref().map_or(0, |dag| dag.bytes) + entry.predictor_bytes()?;
+            graphs += usize::from(dag.is_some());
+            if bytes > 0 {
+                total += bytes;
+                held.push((entry.last_use.load(Ordering::Relaxed), entry.clone(), bytes));
             }
         }
         held.sort_by_key(|(tick, _, _)| *tick);
@@ -390,9 +457,10 @@ impl SymbolicDags {
                 continue;
             }
             if let Ok(_building) = entry.build.try_lock() {
-                *entry.snapshot.lock().map_err(poisoned)? = None;
+                let had = entry.snapshot.lock().map_err(poisoned)?.take().is_some();
+                entry.forget_predictions()?;
                 total -= bytes;
-                evicted += 1;
+                evicted += usize::from(had);
             }
         }
         drop(entries);
@@ -465,6 +533,8 @@ pub(crate) struct DagBackend<'a> {
     identity: String,
     degenerate: AtomicBool,
     requests: Mutex<Requests>,
+    /// [`MAX_PREFETCH_BYTES`], lowered by tests.
+    prefetch_budget: usize,
 }
 
 impl<'a> DagBackend<'a> {
@@ -482,6 +552,7 @@ impl<'a> DagBackend<'a> {
             dags,
             degenerate: AtomicBool::new(false),
             requests: Default::default(),
+            prefetch_budget: MAX_PREFETCH_BYTES,
         }
     }
 
@@ -500,8 +571,13 @@ impl<'a> DagBackend<'a> {
             .find(|(e, _)| Arc::ptr_eq(e, entry))
         {
             Some((_, last)) => {
-                entry.record_next_request(*last, targets)?;
+                let grew = entry.record_next_request(*last, targets)?;
                 *last = key;
+                drop(requests);
+                if grew {
+                    // Predictions are charged to the table's budget.
+                    self.dags.evict(entry)?;
+                }
             }
             None => requests.last.push((entry.clone(), key)),
         }
@@ -533,13 +609,24 @@ impl<'a> DagBackend<'a> {
         Ok(same.then_some((prefetched.reduction, prefetched.report)))
     }
 
-    fn store_prefetched(&self, prefetched: Prefetched) -> Result<()> {
+    /// Keep a predicted reduction for its request, within this backend's
+    /// prefetch budget: the family's earlier prediction and predictions on
+    /// evicted graphs are dropped, then the oldest until it fits. One
+    /// larger than the whole budget is not kept. Whether it was kept.
+    fn store_prefetched(&self, prefetched: Prefetched) -> Result<bool> {
         let mut requests = self.requests.lock().map_err(poisoned)?;
         requests
             .prefetched
-            .retain(|p| !Arc::ptr_eq(&p.entry, &prefetched.entry));
+            .retain(|p| !Arc::ptr_eq(&p.entry, &prefetched.entry) && p.snapshot.strong_count() > 0);
+        if prefetched.bytes > self.prefetch_budget {
+            return Ok(false);
+        }
+        let mut held = requests.prefetched.iter().map(|p| p.bytes).sum::<usize>();
+        while held + prefetched.bytes > self.prefetch_budget {
+            held -= requests.prefetched.remove(0).bytes;
+        }
         requests.prefetched.push(prefetched);
-        Ok(())
+        Ok(true)
     }
 
     /// Whether a guard or denominator vanished on this fiber, so the caller
@@ -732,14 +819,18 @@ impl<'a> DagBackend<'a> {
             && let RawReplay::Reduced(later) = later
         {
             entry.record_cost(key, &report)?;
-            self.store_prefetched(Prefetched {
+            let kept = self.store_prefetched(Prefetched {
                 entry: entry.clone(),
                 key: request_key(next),
                 snapshot: Arc::downgrade(dag),
+                bytes: reduction_bytes(&later),
                 reduction: later,
                 report: report.clone(),
             })?;
-            self.dags.record(|stats| stats.joint_replays += 1);
+            self.dags.record(|stats| {
+                stats.joint_replays += 1;
+                stats.joint_oversized += usize::from(!kept);
+            });
         }
         Ok(Some((first, report)))
     }
@@ -762,9 +853,20 @@ impl<'a> DagBackend<'a> {
         for target in targets {
             family.validate_integral(target)?;
         }
+        let overrides = crate::native::probe_override_events();
         context.emit(Progress::Reduction {
             integrals: targets.len(),
         })?;
+        // A synchronous progress callback may have set the override after
+        // the check above: check again before any prefetched or shared graph
+        // is read.
+        if crate::native::probe_override_active()
+            || crate::native::probe_override_events() != overrides
+        {
+            return self
+                .inner
+                .reduce_at_epsilon(family, targets, &self.epsilon, context);
+        }
         let entry = self.dags.entry(family, &self.identity)?;
         let fiber = EpsilonFiber {
             symbol: family.epsilon,

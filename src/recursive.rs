@@ -899,48 +899,32 @@ impl RecursiveBoundary<'_> {
             Some((index, total)) => spread_sibling_offset(index, total, requests.len()),
             None => hashed_sibling_offset(epsilon, requests.len()),
         };
-        let mut queue = requests[start..]
+        let queue = requests[start..]
             .iter()
             .chain(&requests[..start])
             .collect::<Vec<_>>();
         let dags = self.context.symbolic_dags();
-        while !queue.is_empty() {
-            // Workers that finished their own coordinate may evaluate
-            // siblings of this pass. A failure stops the pass from starting
-            // later siblings; siblings before it still run, so the first
-            // failure in walk order is returned, as if the walk had stopped
-            // there, whichever thread failed first.
-            let outcomes = crate::reduction::map_until_failure(
-                dags.as_deref().map(|dags| dags.siblings()),
-                &queue,
-                |request| evaluate(request, true),
-                |outcome| {
-                    outcome
-                        .as_ref()
-                        .is_err_and(|error| !crate::reduction::is_busy_shared_graph(error))
-                },
-            );
-            let mut deferred = Vec::new();
-            let mut progressed = false;
-            for (request, outcome) in queue.into_iter().zip(outcomes) {
-                match outcome {
-                    Some(Err(error)) if crate::reduction::is_busy_shared_graph(&error) => {
-                        deferred.push(request);
-                    }
-                    Some(result) => {
-                        values.extend(result?);
-                        progressed = true;
-                    }
-                    // Only siblings after a failure are skipped.
-                    None => deferred.push(request),
-                }
-            }
-            if !progressed && let Some(first) = deferred.first() {
-                // Every remaining sibling waits for another worker's build.
-                values.extend(evaluate(first, false)?);
-                deferred.remove(0);
-            }
-            queue = deferred;
+        // Workers that finished their own coordinate may evaluate siblings
+        // of each pass. A failure stops the pass from starting later
+        // siblings; siblings before it still run.
+        let walked = walk_siblings(
+            queue,
+            |queue| {
+                crate::reduction::map_until_failure(
+                    dags.as_deref().map(|dags| dags.siblings()),
+                    queue,
+                    |request| evaluate(request, true),
+                    |outcome| {
+                        outcome
+                            .as_ref()
+                            .is_err_and(|error| !crate::reduction::is_busy_shared_graph(error))
+                    },
+                )
+            },
+            |request| evaluate(request, false),
+        )?;
+        for evaluated in walked {
+            values.extend(evaluated);
         }
         for (component, region, jacobian, terms) in pending {
             for (k, products) in terms.coefficients.iter().enumerate() {
@@ -961,6 +945,57 @@ impl RecursiveBoundary<'_> {
         }
         Ok(data)
     }
+}
+
+/// Evaluate sibling families in walk order, `pass` running a whole queue
+/// (each sibling may be deferred because another worker builds its shared
+/// graph) and `wait` one sibling, waiting for (and helping) such a build.
+/// Deferred siblings run in later passes; when every remaining one is
+/// deferred, the first is waited for. The first failure in walk order is
+/// returned whichever siblings were busy: before a failure is returned,
+/// every sibling deferred ahead of it is waited for, and its failure wins.
+fn walk_siblings<'r, R, T>(
+    mut queue: Vec<&'r R>,
+    pass: impl Fn(&[&'r R]) -> Vec<Option<Result<T>>>,
+    wait: impl Fn(&'r R) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    while !queue.is_empty() {
+        let outcomes = pass(&queue);
+        let mut deferred = Vec::new();
+        let mut progressed = false;
+        let mut failure = None;
+        for (request, outcome) in queue.into_iter().zip(outcomes) {
+            match outcome {
+                Some(Err(error)) if crate::reduction::is_busy_shared_graph(&error) => {
+                    deferred.push(request);
+                }
+                Some(Ok(value)) => {
+                    out.push(value);
+                    progressed = true;
+                }
+                Some(Err(error)) => {
+                    failure = Some(error);
+                    break;
+                }
+                // Only siblings after a failure are skipped.
+                None => deferred.push(request),
+            }
+        }
+        if let Some(error) = failure {
+            for request in deferred {
+                out.push(wait(request)?);
+            }
+            return Err(error);
+        }
+        if !progressed && let Some(first) = deferred.first() {
+            // Every remaining sibling waits for another worker's build.
+            out.push(wait(first)?);
+            deferred.remove(0);
+        }
+        queue = deferred;
+    }
+    Ok(out)
 }
 
 /// A deterministic starting sibling for a coordinate without a grid index.
@@ -1370,6 +1405,83 @@ mod arithmetic_guard_tests {
             ..FlowOptions::default()
         };
         assert!(overflow.validate().is_err());
+    }
+
+    /// An earlier sibling deferred on a busy graph is resolved before a
+    /// later sibling's failure is returned: its own failure wins whether it
+    /// was busy or not, so the first failure in walk order is returned
+    /// whatever the timing.
+    #[test]
+    fn a_deferred_earlier_sibling_failure_wins_over_a_later_one() {
+        let busy = || Error::Reduction(format!("{}: test", crate::reduction::BUSY_SHARED_GRAPH));
+        let siblings = ["a", "b", "c"];
+        let queue = siblings.iter().collect::<Vec<_>>();
+        let wait = |name: &&str| -> Result<&'static str> {
+            match *name {
+                "a" => Err(Error::Accuracy("a failed".into())),
+                _ => Ok("value"),
+            }
+        };
+        let failure = |result: Result<Vec<&str>>| match result {
+            Err(Error::Accuracy(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        // `a` was free and failed; `b` and `c` never started.
+        let free = walk_siblings(
+            queue.clone(),
+            |queue| {
+                assert_eq!(queue.len(), 3);
+                vec![Some(Err(Error::Accuracy("a failed".into()))), None, None]
+            },
+            wait,
+        );
+        assert_eq!(failure(free), "a failed");
+        // `a` was busy and `b` failed first: `a` is waited for and wins.
+        let deferred = walk_siblings(
+            queue.clone(),
+            |_| {
+                vec![
+                    Some(Err(busy())),
+                    Some(Err(Error::Accuracy("b failed".into()))),
+                    None,
+                ]
+            },
+            wait,
+        );
+        assert_eq!(failure(deferred), "a failed");
+        // A deferred sibling that succeeds lets the later failure through.
+        let passing = |name: &&'static str| -> Result<&'static str> { Ok(*name) };
+        let later = walk_siblings(
+            queue.clone(),
+            |_| {
+                vec![
+                    Some(Err(busy())),
+                    Some(Err(Error::Accuracy("b failed".into()))),
+                    None,
+                ]
+            },
+            passing,
+        );
+        assert_eq!(failure(later), "b failed");
+        // Without failures, deferred siblings run in later passes and the
+        // first is waited for once every remaining one is busy.
+        let passes = std::cell::Cell::new(0);
+        let values = walk_siblings(
+            queue,
+            |queue| {
+                passes.set(passes.get() + 1);
+                queue
+                    .iter()
+                    .map(|name| match (passes.get(), **name) {
+                        (1, "b") => Some(Ok("b")),
+                        _ => Some(Err(busy())),
+                    })
+                    .collect()
+            },
+            passing,
+        )
+        .unwrap();
+        assert_eq!(values, ["b", "a", "c"]);
     }
 
     #[test]
