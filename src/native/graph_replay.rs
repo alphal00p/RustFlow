@@ -239,6 +239,7 @@ fn fiber_guards(graph: &RawGraph, fiber: &EpsilonFiber, context: &RunContext) ->
 
 /// Flatten `targets` through a compact raw graph on one exact regulator
 /// fiber, like [`replay_raw`], spending at most `budget` on a modular proof.
+#[cfg(test)]
 pub(crate) fn replay_graph(
     graph: &RawGraph,
     targets: &[Integral],
@@ -264,6 +265,8 @@ pub(crate) fn replay_graph(
 /// their subgraphs. A target's row is its canonical flattening through the
 /// graph, whichever other targets replay with it, so each group's replay
 /// equals its own [`replay_graph`] replay; `budget` applies to the union.
+/// [`prepare_replay`] lays the groups out first, before the budget is set.
+#[cfg(test)]
 pub(crate) fn replay_graph_groups(
     graph: &RawGraph,
     groups: &[&[Integral]],
@@ -308,7 +311,42 @@ pub(crate) fn prepare_replay<'a>(
     })
 }
 
+/// Peak bytes per retained node or distinct retained coefficient of a
+/// replay: measured over 16 concurrent replays of D186 `part0` (132,988
+/// retained nodes, 122,281 coefficients) at 628 and 373 bytes, with a
+/// modular attempt (which plans its proof before it may decline) and
+/// exactly; single replays of D187 `part0` and `06ce0523bd1f` need less.
+const MODULAR_UNIT_BYTES: usize = 640;
+const EXACT_UNIT_BYTES: usize = 384;
+
+/// Whether a replay of `shape` in `mode` with `budget` attempts a modular
+/// replay before any exact one.
+fn attempts_modular(shape: &Shape, mode: ReplayMode, budget: ReplayBudget) -> bool {
+    let eligible = match mode {
+        ReplayMode::Modular { minimum_nodes } => {
+            shape.retained() >= minimum_nodes && shape.roots.iter().all(Option::is_some)
+        }
+        ReplayMode::Exact => false,
+    };
+    eligible && matches!(budget, ReplayBudget::Work(_))
+}
+
 impl PreparedReplay<'_> {
+    /// Retained nodes of the union: rules on a path to a leaf, and leaves.
+    pub(crate) fn retained(&self) -> usize {
+        self.shape.retained()
+    }
+
+    /// Estimated peak bytes of [`Self::replay`] in `mode` with `budget`.
+    pub(crate) fn working_set(&self, mode: ReplayMode, budget: ReplayBudget) -> usize {
+        let units = self.shape.retained() + self.shape.used.len();
+        units.saturating_mul(if attempts_modular(&self.shape, mode, budget) {
+            MODULAR_UNIT_BYTES
+        } else {
+            EXACT_UNIT_BYTES
+        })
+    }
+
     /// Replay every group on one fiber.
     pub(crate) fn replay(
         self,
@@ -370,12 +408,8 @@ fn replay_rows(
     compact::with_workers(context, |workers| {
         let started = std::time::Instant::now();
         let variables = compact::Variables::new(graph, shape, fiber, context)?;
-        let modular = match mode {
-            ReplayMode::Modular { minimum_nodes } => {
-                shape.retained() >= minimum_nodes && shape.roots.iter().all(Option::is_some)
-            }
-            ReplayMode::Exact => false,
-        };
+        // Eligible for a modular attempt, whatever the budget.
+        let modular = attempts_modular(shape, mode, ReplayBudget::Work(0));
         let mut exact_started = None;
         let coefficients = match budget {
             ReplayBudget::Work(max_work) if modular => {
@@ -406,7 +440,7 @@ fn replay_rows(
                 compact::convert(specialized, workers, context)?
             }
             _ => {
-                report.skipped = modular;
+                report.skipped = modular && budget == ReplayBudget::Skip;
                 compact::coefficients(graph, shape, &variables, workers, context)?
             }
         };

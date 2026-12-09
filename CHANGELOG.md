@@ -3,6 +3,22 @@
 ## Unreleased
 
 ### Fixed
+- Large replays of a shared symbolic graph run within a memory budget. When sixteen workers waited for the D186 `part0`
+  build (132,988 retained nodes), all of them replayed it at once as it was published, each with a modular attempt
+  and an exact replay of about 420 MB: the 5 GB cgroup killed the fit. D187 reached its 5 GB limit the same way.
+  - A replay of at least 4,096 retained nodes is admitted by its estimated working set, 640 bytes per retained node or
+    distinct coefficient with a modular attempt and 384 bytes exactly (16 concurrent compact replays of D186 `part0`
+    peaked at 628 and 373). Up to 768 MiB of such estimates run at once: four D186 `part0` replays with a modular
+    attempt, seven exact ones, and all sixteen of D187 `part0` or `06ce0523bd1f`. An estimate above the budget is
+    clamped to it, so any replay runs, alone at worst; smaller replays never wait.
+  - Waiters hold no lock and help with offered leaf work (coefficient conversion and forward rows of the running
+    replays, native searches) instead of sleeping, and return `Cancelled` when their run is. A permit returns its
+    share when dropped, also on an error or panic.
+  - The modular-or-exact budget is read when the replay is admitted, and a replay records its measured cost before
+    returning its share: replays of the same target set that waited for it skip a modular attempt measured costlier
+    instead of planning its proof again.
+  - When the last large replay ends after one of at least 32,768 retained nodes, freed pages are returned to the
+    operating system (`malloc_trim`).
 - Frobenius matches and physical-limit projections judge defects and divergent buckets by the solution itself.
   - The source defect `rho = D theta y - M y` is compared with `tol |D_i(z)| max_j max(|y_j|, |theta y_j|)` instead of
     with the size of its own terms. A cancelling coupling such as `theta a = 8 H z (b - c) + K (8 z)^K b` (`H = 10^60`,

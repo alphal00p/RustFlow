@@ -1404,3 +1404,190 @@ fn prefetched_reductions_are_bounded_per_backend() {
     );
     assert_eq!(held(&backend).iter().map(|h| h.0).collect::<Vec<_>>(), [2]);
 }
+
+/// Large replays wait for the estimated working sets of the running ones;
+/// small ones never wait; a replay estimated above the whole budget runs
+/// alone, and every share returns.
+#[test]
+fn large_replays_share_a_bounded_budget() {
+    use std::sync::atomic::AtomicUsize;
+    let dags = SymbolicDags::new(1, usize::MAX).with_replay_budget(100);
+    let context = RunContext::default();
+    let running = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let _permit = dags.admit_replay(LARGE_REPLAY, || 30, &context).unwrap();
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    assert!(peak.load(Ordering::SeqCst) <= 3);
+    let stats = dags.stats();
+    assert_eq!(stats.large_replays, 8);
+    assert!(
+        stats.peak_large_replays <= 3 && stats.replay_waits > 0,
+        "{stats:?}"
+    );
+    // Clamped to the whole budget, it waits only for the others.
+    let alone = dags
+        .admit_replay(LARGE_REPLAY, || usize::MAX, &context)
+        .unwrap();
+    assert_eq!(dags.replays.lock().unwrap().free, 0);
+    // Small replays are neither estimated nor charged.
+    let small = dags
+        .admit_replay(
+            LARGE_REPLAY - 1,
+            || panic!("a small replay is not estimated"),
+            &context,
+        )
+        .unwrap();
+    drop(small);
+    drop(alone);
+    let gate = dags.replays.lock().unwrap();
+    assert_eq!((gate.free, gate.active), (100, 0));
+}
+
+/// A cancelled waiter returns `Cancelled` instead of waiting for a share,
+/// and a replay that panics or fails returns its share.
+#[test]
+fn replay_waiters_stop_when_cancelled_and_failures_release_shares() {
+    let dags = SymbolicDags::new(1, usize::MAX).with_replay_budget(100);
+    let held = dags
+        .admit_replay(LARGE_REPLAY, || 100, &RunContext::default())
+        .unwrap();
+    let token = crate::CancellationToken::default();
+    let cancellable = RunContext {
+        cancellation: token.clone(),
+        progress: None,
+    };
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| dags.admit_replay(LARGE_REPLAY, || 1, &cancellable).err());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        token.cancel();
+        assert!(matches!(waiter.join().unwrap(), Some(Error::Cancelled)));
+    });
+    drop(held);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _permit = dags
+            .admit_replay(LARGE_REPLAY, || 60, &RunContext::default())
+            .unwrap();
+        panic!("replay failed");
+    }));
+    assert!(panicked.is_err());
+    let failed = (|| -> Result<()> {
+        let _permit = dags.admit_replay(LARGE_REPLAY, || 60, &RunContext::default())?;
+        Err(Error::Reduction("replay failed".into()))
+    })();
+    assert!(failed.is_err());
+    let gate = dags.replays.lock().unwrap();
+    assert_eq!((gate.free, gate.active), (100, 0));
+}
+
+/// A worker waiting for a replay share helps with work another replay
+/// offers, and is admitted once that replay ends.
+#[test]
+fn replay_waiters_help_offered_work() {
+    let dags = SymbolicDags::with_helpers(1, usize::MAX, 2).with_replay_budget(100);
+    let context = RunContext::default();
+    let held = dags.admit_replay(LARGE_REPLAY, || 100, &context).unwrap();
+    let waiter_id = Mutex::new(None);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            *waiter_id.lock().unwrap() = Some(std::thread::current().id());
+            dags.admit_replay(LARGE_REPLAY, || 50, &context).map(drop)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let workers = crate::native::parallel::Workers::new(Some(dags.board()), 2);
+        let items = (0..200).collect::<Vec<u64>>();
+        let threads = workers.map(&items, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::current().id()
+        });
+        let waiter_id = waiter_id.lock().unwrap().unwrap();
+        assert!(threads.contains(&waiter_id));
+        drop(held);
+        waiter.join().unwrap().unwrap();
+    });
+    assert_eq!(dags.stats().replay_waits, 1);
+}
+
+/// A replay admitted after another of the same target set recorded its
+/// costs uses them: here, it skips the modular attempt measured costlier.
+#[test]
+fn admitted_replays_use_the_costs_recorded_while_they_waited() {
+    let pair = |a: i16, b: i16| Integral(vec![a, b]);
+    let atom = |text: &str| Atom::parse(text, "symbolic_dag_gate", Default::default()).unwrap();
+    let mut rules = BTreeMap::new();
+    let chain = 5_000;
+    for k in 1..chain {
+        rules.insert(
+            pair(1, k),
+            BTreeMap::from([
+                (pair(1, k - 1), atom("1")),
+                (
+                    pair(0, k % 4),
+                    atom(["x/(x+1)", "eps", "-1/2"][k as usize % 3]),
+                ),
+            ]),
+        );
+    }
+    rules.insert(pair(1, 0), BTreeMap::from([(pair(0, 0), atom("x"))]));
+    let visited = rules
+        .iter()
+        .flat_map(|(lhs, terms)| std::iter::once(lhs).chain(terms.keys()))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let reduction = Reduction {
+        rules,
+        residuals: (0..4).map(|k| pair(0, k)).collect(),
+        ..Default::default()
+    };
+    let graph = RawGraph::new(reduction, visited).unwrap();
+    let targets = [pair(1, chain - 1), pair(1, chain - 2)];
+    let key = request_key(&targets);
+    let fiber = EpsilonFiber {
+        symbol: atom("eps").get_symbol().unwrap(),
+        value: Rational::from((1, 7)),
+    };
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX).with_replay_budget(1));
+    let rustred = backend();
+    let backend = DagBackend::new(
+        &rustred,
+        rustred.native_dag_profile().unwrap(),
+        fiber.value.clone(),
+        dags.clone(),
+    );
+    let entry = DagEntry::default();
+    let context = RunContext::default();
+    let held = dags.admit_replay(LARGE_REPLAY, || 1, &context).unwrap();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let prepared = crate::native::prepare_replay(&graph, &[&targets], &context).unwrap();
+            assert!(prepared.retained() >= LARGE_REPLAY);
+            backend
+                .replay_admitted(&entry, prepared, key, &fiber, &context)
+                .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        entry.costs.lock().unwrap().insert(
+            key,
+            ReplayCost {
+                exact: Some(1.0),
+                modular: Some(2.0),
+                estimate: None,
+            },
+        );
+        drop(held);
+        let (replays, report) = waiter.join().unwrap();
+        assert!(report.skipped && !report.modular, "{report}");
+        assert!(matches!(replays[..], [RawReplay::Reduced(_)]));
+    });
+    // The replay's own cost was recorded before its share returned.
+    assert_ne!(entry.cost(&key).unwrap().exact, Some(1.0));
+    assert_eq!(dags.stats().large_replays, 2);
+}

@@ -18,11 +18,11 @@ const SHARED_SECTOR_WAVE: usize = 8;
 use crate::family::{ConvertedFamily, substitute};
 use crate::reduction::{LinearCombination, Reduction, RustRedBackend};
 use crate::{Error, Integral, IntegralFamily, Progress, Result, RunContext};
-#[cfg(test)]
-pub(crate) use graph_replay::ReplayBudget;
 pub(crate) use graph_replay::{
-    ReplayCost, ReplayMode, ReplayReport, replay_graph, replay_graph_groups,
+    PreparedReplay, ReplayBudget, ReplayCost, ReplayMode, ReplayReport, prepare_replay,
 };
+#[cfg(test)]
+pub(crate) use graph_replay::{replay_graph, replay_graph_groups};
 pub(crate) use parametric::memo::Memo as RayMemo;
 #[cfg(test)]
 pub(crate) use parametric::memo::Telemetry;

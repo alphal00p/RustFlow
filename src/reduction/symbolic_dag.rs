@@ -33,8 +33,8 @@
 //! pool, so waiting cannot deadlock.
 use super::*;
 use crate::native::{
-    EpsilonFiber, ExactSubstitution, RawGraph, RawReplay, RawSearch, ReplayCost, ReplayMode,
-    ReplayReport,
+    EpsilonFiber, ExactSubstitution, PreparedReplay, RawGraph, RawReplay, RawSearch, ReplayBudget,
+    ReplayCost, ReplayMode, ReplayReport,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +85,19 @@ pub(crate) fn with_busy_deferral<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
 const MAX_EXTENSIONS: usize = 4;
 /// Trim the allocator after a build adding at least this many rules.
 const TRIM_RULES: usize = 10_000;
+/// Replays of fewer retained nodes run at once: their working sets are a
+/// few megabytes.
+const LARGE_REPLAY: usize = 4_096;
+/// Estimated peak bytes of the large replays that run at once
+/// ([`crate::native::PreparedReplay::working_set`]). Sixteen workers that
+/// finish a D186 `part0` build together each replay its 132,988 retained
+/// nodes, 160 MB each with a modular attempt: four run at once (seven
+/// exactly once their target set's measured costs skip modular replay),
+/// next to all sixteen of D187 `part0` and `06ce0523bd1f` at about 40 MB.
+const REPLAY_BYTES: usize = 768 << 20;
+/// After a replay of at least this many retained nodes, the last large
+/// replay to finish returns freed pages to the operating system.
+const TRIM_REPLAY: usize = 32_768;
 
 /// A raw symbolic graph: unflattened rules with symbolic regulator, all guards
 /// of every search, and every searched integral, in compact form.
@@ -280,6 +293,11 @@ pub(crate) struct DagStats {
     /// prefetch budget and was not kept.
     pub(crate) joint_oversized: usize,
     pub(crate) fallbacks: usize,
+    /// Replays charged to the large-replay budget, those that waited for
+    /// it, and the most that ran at once.
+    pub(crate) large_replays: usize,
+    pub(crate) replay_waits: usize,
+    pub(crate) peak_large_replays: usize,
     pub(crate) evictions: usize,
     pub(crate) bytes: usize,
     pub(crate) peak_bytes: usize,
@@ -305,12 +323,25 @@ fn test_replay() -> Option<ReplayMode> {
 
 type Bucket = Vec<(IntegralFamily, String, Arc<DagEntry>)>;
 
+/// The large replays running at once and the bytes left for others.
+struct ReplayGate {
+    free: usize,
+    active: usize,
+    /// Whether a replay that finished since the last trim was large enough
+    /// to trim after.
+    trim: bool,
+}
+
 /// A fit-scoped table of shared raw symbolic reduction graphs.
 pub struct SymbolicDags {
     entries: Mutex<BTreeMap<String, Bucket>>,
     permits: Mutex<usize>,
     released: Condvar,
     budget: usize,
+    // Estimated working sets of the large replays running at once.
+    replays: Mutex<ReplayGate>,
+    replay_released: Condvar,
+    replay_budget: usize,
     replay: ReplayMode,
     tick: AtomicU64,
     stats: Mutex<DagStats>,
@@ -337,6 +368,13 @@ impl SymbolicDags {
             permits: Mutex::new(builds.max(1)),
             released: Condvar::new(),
             budget,
+            replays: Mutex::new(ReplayGate {
+                free: REPLAY_BYTES,
+                active: 0,
+                trim: false,
+            }),
+            replay_released: Condvar::new(),
+            replay_budget: REPLAY_BYTES,
             replay: test_replay().unwrap_or_default(),
             tick: AtomicU64::new(0),
             stats: Default::default(),
@@ -430,6 +468,67 @@ impl SymbolicDags {
         Ok(Permit(self))
     }
 
+    /// Admit a replay of `retained` nodes whose working set `bytes`
+    /// estimates (called under the budget's lock whenever it is checked).
+    /// A small replay runs at once. A larger one waits until its estimate,
+    /// at most the whole budget, fits next to the running ones, helping
+    /// with offered work and holding no other lock meanwhile; a replay
+    /// larger than the budget thus runs alone. A cancelled waiter returns
+    /// [`Error::Cancelled`]. The permit returns its bytes when dropped, also
+    /// on an error or panic.
+    pub(crate) fn admit_replay(
+        &self,
+        retained: usize,
+        bytes: impl Fn() -> usize,
+        context: &RunContext,
+    ) -> Result<ReplayPermit<'_>> {
+        if retained < LARGE_REPLAY {
+            return Ok(ReplayPermit {
+                dags: self,
+                cost: 0,
+                retained,
+            });
+        }
+        let cost = Cell::new(0);
+        let checks = Cell::new(0usize);
+        let mut gate = self.board.wait_helping(
+            &self.replays,
+            &self.replay_released,
+            |gate| {
+                checks.set(checks.get() + 1);
+                cost.set(bytes().clamp(1, self.replay_budget));
+                gate.free >= cost.get()
+            },
+            &context.cancellation,
+        )?;
+        let cost = cost.get();
+        gate.free -= cost;
+        gate.active += 1;
+        let active = gate.active;
+        drop(gate);
+        self.record(|stats| {
+            stats.large_replays += 1;
+            stats.replay_waits += usize::from(checks.get() > 1);
+            stats.peak_large_replays = stats.peak_large_replays.max(active);
+        });
+        Ok(ReplayPermit {
+            dags: self,
+            cost,
+            retained,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_replay_budget(mut self, bytes: usize) -> Self {
+        self.replays = Mutex::new(ReplayGate {
+            free: bytes,
+            active: 0,
+            trim: false,
+        });
+        self.replay_budget = bytes;
+        self
+    }
+
     /// Drop least recently used graphs, with their families' predicted
     /// next requests, above the budget. Entries being built are skipped;
     /// dropping a snapshot only forces a later search again.
@@ -470,6 +569,37 @@ impl SymbolicDags {
             stats.evictions += evicted;
         });
         Ok((graphs - evicted, total))
+    }
+}
+
+/// A replay's share of the large-replay budget.
+pub(crate) struct ReplayPermit<'a> {
+    dags: &'a SymbolicDags,
+    cost: usize,
+    retained: usize,
+}
+
+impl Drop for ReplayPermit<'_> {
+    fn drop(&mut self) {
+        if self.cost == 0 {
+            return;
+        }
+        let trim = {
+            let mut gate = match self.dags.replays.lock() {
+                Ok(gate) => gate,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            gate.free += self.cost;
+            gate.active -= 1;
+            gate.trim |= self.retained >= TRIM_REPLAY;
+            gate.active == 0 && std::mem::take(&mut gate.trim)
+        };
+        self.dags.replay_released.notify_all();
+        if trim {
+            // The replays' coefficients and rows are freed; return their
+            // pages before the flows that use the rows grow again.
+            trim_allocator();
+        }
     }
 }
 
@@ -790,15 +920,8 @@ impl<'a> DagBackend<'a> {
     ) -> Result<Option<(RawReplay, ReplayReport)>> {
         let union = targets.iter().chain(next).cloned().collect::<Vec<_>>();
         let key = request_key(&union);
-        let replayed = crate::native::replay_graph_groups(
-            &dag.graph,
-            &[targets, next],
-            fiber,
-            self.profile.substitution,
-            context,
-            self.dags.replay,
-            entry.cost(&key)?.budget(),
-        );
+        let replayed = crate::native::prepare_replay(&dag.graph, &[targets, next], context)
+            .and_then(|prepared| self.replay_admitted(entry, prepared, key, fiber, context));
         let (mut replays, report) = match replayed {
             Ok(replayed) => replayed,
             Err(error) => {
@@ -818,7 +941,6 @@ impl<'a> DagBackend<'a> {
         if matches!(first, RawReplay::Reduced(_))
             && let RawReplay::Reduced(later) = later
         {
-            entry.record_cost(key, &report)?;
             let kept = self.store_prefetched(Prefetched {
                 entry: entry.clone(),
                 key: request_key(next),
@@ -833,6 +955,47 @@ impl<'a> DagBackend<'a> {
             });
         }
         Ok(Some((first, report)))
+    }
+
+    /// Replay `prepared` once the table admits its working set, with the
+    /// budget its target set's measured costs give at that moment: replays
+    /// admitted after others of the same set finished use their costs. The
+    /// cost of a complete replay is recorded before its permit returns.
+    fn replay_admitted(
+        &self,
+        entry: &DagEntry,
+        prepared: PreparedReplay<'_>,
+        key: [u8; 32],
+        fiber: &EpsilonFiber,
+        context: &RunContext,
+    ) -> Result<(Vec<RawReplay>, ReplayReport)> {
+        let mode = self.dags.replay;
+        // A small replay is admitted without checking its estimate.
+        let budget = Cell::new(entry.cost(&key)?.budget());
+        let permit = self.dags.admit_replay(
+            prepared.retained(),
+            || {
+                budget.set(
+                    entry
+                        .cost(&key)
+                        .map_or_else(|_| ReplayBudget::default(), |c| c.budget()),
+                );
+                prepared.working_set(mode, budget.get())
+            },
+            context,
+        )?;
+        let (replays, report) = prepared.replay(
+            fiber,
+            self.profile.substitution,
+            context,
+            mode,
+            budget.get(),
+        )?;
+        if replays.iter().all(|r| matches!(r, RawReplay::Reduced(_))) {
+            entry.record_cost(key, &report)?;
+        }
+        drop(permit);
+        Ok((replays, report))
     }
 
     fn reduce_shared(
@@ -908,20 +1071,13 @@ impl<'a> DagBackend<'a> {
             let (replayed, report) = match joint {
                 Some(joint) => joint,
                 None => {
-                    let (replayed, report) = crate::native::replay_graph(
-                        &dag.graph,
-                        targets,
-                        &fiber,
-                        self.profile.substitution,
-                        context,
-                        self.dags.replay,
-                        entry.cost(&key)?.budget(),
-                    )
-                    .map_err(|e| self.fail(e))?;
-                    if matches!(replayed, RawReplay::Reduced(_)) {
-                        entry.record_cost(key, &report)?;
-                    }
-                    (replayed, report)
+                    let mut replays =
+                        crate::native::prepare_replay(&dag.graph, &[targets], context)
+                            .and_then(|prepared| {
+                                self.replay_admitted(&entry, prepared, key, &fiber, context)
+                            })
+                            .map_err(|e| self.fail(e))?;
+                    (replays.0.pop().expect("one group"), replays.1)
                 }
             };
             drop(dag);
