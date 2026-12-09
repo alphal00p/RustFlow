@@ -74,6 +74,15 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The adaptive exact-substitution planner prices unweighted forward visits below a non-constant edge as heavy, like
+  visits carrying a non-constant start weight: an unweighted row starts from the constant one, but every value below
+  such an edge carries its poles and degree. The upper bound of the early relative-products check prices every
+  unweighted visit so when any retained edge is non-constant; the refinement propagates heaviness along the edges.
+  Weighted plans, calibrated separately, are unchanged, and either direction returns the same rows.
+  - On the 62 dumped D186/D187 replay graphs, every plan that went forward on the unpriced bound (backward products
+    up to 5.3 times the forward visits) ran 1.2 to 35 times faster backward, with identical rows. Each now plans
+    backward: D187 `8c07322c6b16` 50 s to 1.4 s per request, D186 `778fd6b877db-29` 20 s to 2.1 s, `085f016d02df`
+    8 s to 0.9 s, `655a49405da7-2` 7 s to 1.0 s, `d54e36ae0558` 5.3 s to 0.6 s.
 - A family's shared symbolic graph replays each request together with the request that followed it on earlier fibers
   (the next differential-closure round: derivatives of the basis after the targets), and serves that request from
   the joint replay. A target's row is its canonical flattening through the graph whichever targets replay with it,

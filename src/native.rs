@@ -3857,6 +3857,69 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_substitution_prices_unweighted_visits_below_variable_edges() {
+        // Four branches of one root meet in a hub of 64 terminals. Unpriced,
+        // backward substitution multiplies 8 times as many coefficients as
+        // forward visits edges, so constant edges go forward. Below a
+        // non-constant root edge every forward value carries its pole, and
+        // the priced forward visits exceed half the backward products.
+        let i = |n| Integral(vec![n]);
+        let x = parse!("variable_edges::x");
+        let root = i(1000);
+        let hub = i(999);
+        for variable in [false, true] {
+            let mut reduction = Reduction::default();
+            reduction.nonzero_conditions.push(x.clone());
+            reduction.rules.insert(
+                hub.clone(),
+                (1..=64).map(|n| (i(n), Atom::num(1))).collect(),
+            );
+            reduction.rules.insert(
+                root.clone(),
+                (600..604)
+                    .map(|n| {
+                        let c = if variable {
+                            (&x + Atom::num(n)) / (&x - Atom::num(n))
+                        } else {
+                            Atom::num(n)
+                        };
+                        (i(n), c)
+                    })
+                    .collect(),
+            );
+            for n in 600..604 {
+                reduction
+                    .rules
+                    .insert(i(n), BTreeMap::from([(hub.clone(), Atom::num(1))]));
+            }
+            let context = RunContext::default();
+            let mut adaptive = Expander::new(&reduction, &context)
+                .unwrap()
+                .with_substitution(ExactSubstitution::Adaptive);
+            let roots = std::slice::from_ref(&root);
+            let plan = adaptive.fresh_plan(roots, 0).unwrap();
+            if variable {
+                assert_eq!(plan.direction, Direction::Backward);
+            } else {
+                assert!(
+                    matches!(
+                        plan.direction,
+                        Direction::Forward(ForwardReason::RelativeProducts(_))
+                    ),
+                    "{:?}",
+                    plan.direction
+                );
+            }
+            let rows = adaptive.expand_plan(roots, plan).unwrap();
+            let mut forced = Expander::new(&reduction, &context)
+                .unwrap()
+                .with_max_backward_frontier(usize::MAX);
+            assert_expansions_equal(&rows, &forced.expand_many(roots, 0).unwrap());
+            assert_eq!(rows[&root].len(), 64);
+        }
+    }
+
+    #[test]
     fn adaptive_substitution_limits_simultaneously_live_wide_rows() {
         let i = |n| Integral(vec![n]);
         let root = i(1000);
@@ -4226,12 +4289,12 @@ mod tests {
         assert!(72 * HEAVY >= 325 && 72 < 325);
         let mut roots = (1..=9).map(i).collect::<Vec<_>>();
         roots.push(root.clone());
+        // Unweighted, the hub's values carry the branch edges' poles, so its
+        // 64 edge visits are heavy: 8 + 64 * HEAVY priced products are more
+        // than half of the 576 backward products.
+        assert!(8 + 64 * HEAVY >= 288);
         let plan = expander.fresh_plan(&roots, 1).unwrap();
-        let Direction::Forward(ForwardReason::RelativeProducts(work)) = plan.direction else {
-            panic!("unexpected unweighted direction: {:?}", plan.direction);
-        };
-        assert_eq!(work.forward_products_bound, 72);
-        assert_eq!(work.backward_products, 576);
+        assert_eq!(plan.direction, Direction::Backward);
         for light in [&one, &huge_scalar, &negative_scalar] {
             let inputs = single(light);
             let Direction::Forward(ForwardReason::RelativeProducts(work)) =

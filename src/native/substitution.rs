@@ -3,6 +3,7 @@ use crate::reduction::LinearCombination;
 use crate::{CancellationToken, Integral, Result};
 use std::collections::{BTreeMap, BTreeSet, hash_map::Entry};
 use std::ops::{Deref, DerefMut};
+use symbolica::prelude::AtomView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExactSubstitution {
@@ -250,6 +251,7 @@ impl AdaptivePlan<'_> {
         // keeps a requested row available when it is also another row's child.
         let mut rows = ahash::HashMap::<&Integral, Row>::default();
         let mut retained_edges = 0usize;
+        let mut variable_edges = false;
         for (index, root) in self.roots.iter().enumerate() {
             self.check_edge(index)?;
             if self.retained.contains(root) {
@@ -263,11 +265,12 @@ impl AdaptivePlan<'_> {
                 if let Some(reason) = edge_limit(edges) {
                     return Ok(Direction::Forward(reason));
                 }
-                for (index, child) in terms.keys().enumerate() {
+                for (index, (child, coefficient)) in terms.iter().enumerate() {
                     self.check_edge(index)?;
                     if self.retained.contains(child) {
                         rows.entry(child).or_default().remaining_uses += 1;
                         retained_edges += 1;
+                        variable_edges |= !matches!(coefficient.as_view(), AtomView::Num(_));
                     }
                 }
             }
@@ -276,8 +279,18 @@ impl AdaptivePlan<'_> {
         // A forward traversal visits at most one copy of each retained edge
         // per output. Avoid backward expansion when it would multiply far
         // more coefficients by replicating broad rows along shared paths.
+        // An unweighted visit below a non-constant edge is priced as a
+        // heavy one ([`Self::cheaper_forward_bound`]), so with such edges
+        // the upper bound prices every visit so.
         let requested_outputs = self.weighted.map_or(self.roots.len(), BTreeMap::len);
-        let forward_products_bound = retained_edges.saturating_mul(requested_outputs);
+        let visit_price = if self.weighted.is_none() && variable_edges {
+            HEAVY_WEIGHT_PRODUCTS
+        } else {
+            1
+        };
+        let forward_products_bound = retained_edges
+            .saturating_mul(requested_outputs)
+            .saturating_mul(visit_price);
 
         let max_live_rows = MAX_LIVE_WORDS / words;
         let mut live_rows = 0usize;
@@ -392,8 +405,11 @@ impl AdaptivePlan<'_> {
 
     /// Count, per output, the retained edges forward substitution visits,
     /// pricing visits that carry a non-constant start weight as
-    /// `HEAVY_WEIGHT_PRODUCTS` products. Returns the bound only if it is below
-    /// `minimum_products`, within `remaining_work` word operations.
+    /// `HEAVY_WEIGHT_PRODUCTS` products. An unweighted row starts from the
+    /// constant one, but below a non-constant edge its values carry that
+    /// coefficient's poles and degree, so those visits are priced alike.
+    /// Returns the bound only if it is below `minimum_products`, within
+    /// `remaining_work` word operations.
     fn cheaper_forward_bound(
         &self,
         edges: usize,
@@ -516,6 +532,25 @@ impl AdaptivePlan<'_> {
                 heavy_batches = batch_is_heavy;
             }
         }
+        // Unweighted rows: allocate the heavy masks; per batch clear and read
+        // each one, and per raw edge classify its coefficient and write at
+        // most one heavy word. Every measured unweighted D186/D187 replay
+        // plan that went forward on the unpriced bound (by a factor of up to
+        // 5.3) ran 1.2 to 35 times faster backward.
+        let unweighted = self.weighted.is_none();
+        if unweighted
+            && charge(
+                retained_count.saturating_add(
+                    batches.saturating_mul(
+                        retained_count
+                            .saturating_mul(2)
+                            .saturating_add(raw_edges.saturating_mul(2)),
+                    ),
+                ),
+            )
+        {
+            heavy_batches = vec![true; batches];
+        }
         let pricing = !heavy_batches.is_empty();
 
         let mut reach = Bits::new(retained_count);
@@ -591,14 +626,26 @@ impl AdaptivePlan<'_> {
                         (HEAVY_WEIGHT_PRODUCTS - 1)
                             .saturating_mul(heavy_mask.count_ones() as usize),
                     );
-                    for (edge, child) in terms.keys().enumerate() {
+                    for (edge, (child, coefficient)) in terms.iter().enumerate() {
                         self.check_edge(edge)?;
                         touch(1);
                         if let Some(&child_index) = indices.get(child) {
                             reach[child_index] |= mask;
-                            if heavy_mask != 0 {
+                            // Below a non-constant edge every unweighted
+                            // value of these outputs is non-constant.
+                            let carried = if heavy_batch && unweighted {
                                 touch(1);
-                                heavy[child_index] |= heavy_mask;
+                                if matches!(coefficient.as_view(), AtomView::Num(_)) {
+                                    heavy_mask
+                                } else {
+                                    mask
+                                }
+                            } else {
+                                heavy_mask
+                            };
+                            if carried != 0 {
+                                touch(1);
+                                heavy[child_index] |= carried;
                             }
                             unpriced = unpriced.saturating_add(copies);
                             priced = priced.saturating_add(priced_copies);
