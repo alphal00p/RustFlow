@@ -768,10 +768,23 @@ fn replay_costs_admit_only_proofs_cheaper_than_exact_replay() {
     wasted.record(&report);
     assert_eq!(wasted.modular, Some(3.5));
     assert_eq!(wasted.budget(), ReplayBudget::Skip);
-    // Tiny exact replays never lower the default budget.
+    // A measured exact cost caps the proof directly: 10 ms exact admits
+    // 0.8 * 10 ms of proof work, below the default for unknown costs.
+    let mut small = ReplayCost::default();
+    small.record(&exact(0.01));
+    assert_eq!(work(&small), (0.8 * 0.01 / 12e-9) as u128);
+    assert!(work(&small) < work(&unknown));
     let mut tiny = ReplayCost::default();
     tiny.record(&exact(1e-6));
-    assert_eq!(tiny.budget(), ReplayBudget::default());
+    assert_eq!(work(&tiny), (0.8 * 1e-6 / 12e-9) as u128);
+    // Bounds that overflow or exceed proof memory are never retried.
+    for reason in ["Overflow", "ProofMemory"] {
+        let mut report = declined(10.0, u128::MAX);
+        report.declined = Some(reason.into());
+        let mut cost = ReplayCost::default();
+        cost.record(&report);
+        assert_eq!(cost.budget(), ReplayBudget::Skip, "{reason}");
+    }
 }
 
 /// A target set measured cheaper to replay exactly skips modular replay on

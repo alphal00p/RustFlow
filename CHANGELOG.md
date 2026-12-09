@@ -3,6 +3,24 @@
 ## Unreleased
 
 ### Fixed
+- Modular replay proofs use checked arithmetic, release their atom maps, and plan within their budget.
+  - Atom exponents and proven degrees are summed, negated and multiplied with checked arithmetic throughout bounding
+    (`sum`, `cofactor`, `Atoms::part`, the integer-atom refinement, `coprime_base`, `row_bounds` and the per-row
+    `requirement`). A chain `P * (P^(2^14))^(2^17)` reached `P^(2^31 + 1)`, which wrapped to a negative `i32`
+    exponent and moved `P` into the denominator bound. Any overflow now declines the modular replay
+    (`Decline::Overflow`), and the replay runs exactly.
+  - `row_bounds` counts each node's parent references and drops a child's atom map after its last parent (roots keep
+    theirs). Live bytes of the maps, the atom table and per-node scratch are priced with checked arithmetic before each
+    allocation against 128 MiB per bounding (`Decline::ProofMemory`). A 36,000-edge chain of distinct factors `x - j`
+    previously held every map at once (5.2 GB on one worker) before admission ran.
+  - Planning checks each row's primes (at most 2^12), points (at most 2^14) and finite height before the first round,
+    so a billion-bit row declines at once. Rows are planned in decreasing prime order (one pass instead of two scans
+    per round), the cancellation check runs every 64 rounds, and planning stops once the work exceeds the budget.
+    Bounds that overflow, exceed proof memory or exceed the per-row limits are recorded as unbounded work and skipped on
+    later fibers of the same target set.
+  - A measured exact replay caps the proof budget directly at 0.8 of its cost (2.0 once a modular replay was measured
+    faster). The fixed 2^22-unit default applies only while the exact cost is unknown. Previously it was also a floor,
+    so a 10 ms exact replay still admitted about 50 ms of proof work.
 - Modular replays of shared symbolic graphs are accepted only with a deductive proof; otherwise the replay is exact.
   Previously a reconstruction was accepted after agreeing with two further primes at fresh points, so an entry whose
   exact value vanishes modulo every sampled prime (for instance `p q1 q2` behind a 128-rule unit chain) came back as

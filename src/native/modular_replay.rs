@@ -140,6 +140,11 @@ pub(super) enum Decline {
     Verification,
     /// The proven bounds need more points, primes or work than allowed.
     Proof,
+    /// An atom exponent or a proven degree overflows its integer type.
+    Overflow,
+    /// Bounding the rows would hold more than
+    /// [`proof::MAX_PROOF_BYTES`] of atom maps.
+    ProofMemory,
 }
 
 /// Counters for progress reports.
@@ -1166,9 +1171,17 @@ pub(super) fn replay(
         return Ok(Err(Decline::Memory));
     }
     let started = std::time::Instant::now();
-    let bounds = proof::row_bounds(program, check)?;
+    let bounds = proof::row_bounds(program, &mut telemetry.proof, check)?;
     telemetry.proof.bounds_seconds = started.elapsed().as_secs_f64();
-    if let Err(decline) = proof::admit(program, &bounds, &mut telemetry.proof, max_work) {
+    let bounds = match bounds {
+        Ok(bounds) => bounds,
+        Err(decline) => {
+            // Bounds that cannot be formed cannot be proven on any budget.
+            telemetry.proof.work = u128::MAX;
+            return Ok(Err(decline));
+        }
+    };
+    if let Err(decline) = proof::admit(program, &bounds, &mut telemetry.proof, max_work, check)? {
         return Ok(Err(decline));
     }
     telemetry.admitted = true;

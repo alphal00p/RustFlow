@@ -115,15 +115,17 @@ struct Splitter {
 }
 
 impl Splitter {
-    /// Sorted atom exponents of a nonzero polynomial, up to its sign.
-    fn split(&mut self, atoms: &mut Atoms, polynomial: &[Integer]) -> Vec<(u32, i32)> {
+    /// Sorted atom exponents of a nonzero polynomial, up to its sign;
+    /// `None` if an exponent overflows.
+    fn split(&mut self, atoms: &mut Atoms, polynomial: &[Integer]) -> Option<Vec<(u32, i32)>> {
         let mut polynomial = polynomial.to_vec();
         polynomial.truncate(degree(&polynomial) + 1);
         if let Some(found) = self.split.get(&polynomial) {
-            return found.clone();
+            return Some(found.clone());
         }
         let mut exponents = ahash::HashMap::<u32, i32>::default();
         let index = &mut self.index;
+        let mut overflow = false;
         let mut add = |key: Vec<Integer>, exponent: usize| {
             let next = index.len() as u32;
             let id = *index.entry(key.clone()).or_insert_with(|| {
@@ -131,7 +133,14 @@ impl Splitter {
                 atoms.bits.push(norm_bits(&key));
                 next
             });
-            *exponents.entry(id).or_default() += exponent as i32;
+            let slot = exponents.entry(id).or_default();
+            match i32::try_from(exponent)
+                .ok()
+                .and_then(|e| slot.checked_add(e))
+            {
+                Some(e) => *slot = e,
+                None => overflow = true,
+            }
         };
         let content = polynomial
             .iter()
@@ -143,7 +152,7 @@ impl Splitter {
                 break;
             }
             let p = Integer::from(p);
-            let mut e = 0;
+            let mut e = 0usize;
             loop {
                 let (q, r) = rest.quot_rem(&p);
                 if !r.is_zero() {
@@ -190,15 +199,19 @@ impl Splitter {
                 add(dense, exponent);
             }
         }
+        if overflow {
+            return None;
+        }
         let mut list = exponents.into_iter().collect::<Vec<_>>();
         list.sort_unstable();
         self.split.insert(polynomial, list.clone());
-        list
+        Some(list)
     }
 }
 
 impl Atoms {
-    fn new(program: &Program, check: &dyn Fn() -> Result<()>) -> Result<Self> {
+    /// The atoms of every coefficient; `None` if an exponent overflows.
+    fn new(program: &Program, check: &dyn Fn() -> Result<()>) -> Result<Option<Self>> {
         let mut atoms = Self {
             degree: Vec::new(),
             bits: Vec::new(),
@@ -220,13 +233,16 @@ impl Atoms {
                 atoms.of.push(Vec::new());
                 continue;
             }
-            let numerator = splitter.split(&mut atoms, &fraction.numerator);
-            let denominator = splitter.split(&mut atoms, &fraction.denominator);
-            let negated = denominator
-                .iter()
-                .map(|&(a, e)| (a, -e))
-                .collect::<Vec<_>>();
-            atoms.of.push(sum(&numerator, &negated));
+            let (Some(numerator), Some(denominator)) = (
+                splitter.split(&mut atoms, &fraction.numerator),
+                splitter.split(&mut atoms, &fraction.denominator),
+            ) else {
+                return Ok(None);
+            };
+            let Some(quotient) = negate(&denominator).and_then(|d| sum(&numerator, &d)) else {
+                return Ok(None);
+            };
+            atoms.of.push(quotient);
         }
         let integers = splitter
             .index
@@ -234,8 +250,22 @@ impl Atoms {
             .filter(|(key, _)| key.len() == 1)
             .map(|(key, &id)| (id, key[0].clone()))
             .collect::<Vec<_>>();
-        atoms.refine_integers(integers, check)?;
-        Ok(atoms)
+        if atoms.refine_integers(integers, check)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(atoms))
+    }
+
+    /// Bytes held by the atom table.
+    fn bytes(&self) -> usize {
+        let entry = std::mem::size_of::<(u32, i32)>();
+        self.degree.capacity() * std::mem::size_of::<usize>()
+            + self.bits.capacity() * std::mem::size_of::<f64>()
+            + self
+                .of
+                .iter()
+                .map(|of| of.capacity() * entry + std::mem::size_of::<Vec<(u32, i32)>>())
+                .sum::<usize>()
     }
 
     /// Rewrite the integer atoms over a pairwise coprime base. Integer
@@ -248,15 +278,16 @@ impl Atoms {
     /// Soundness needs only that every atom is an integer polynomial and
     /// that each coefficient is a unit times its atoms' product: every
     /// decomposition is multiplied back and compared before it is used.
+    /// `None` if an exponent overflows (the table is then unusable).
     fn refine_integers(
         &mut self,
         mut integers: Vec<(u32, Integer)>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<()>> {
         integers.sort_unstable_by_key(|(id, _)| *id);
         let values = integers.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
         let Some((base, decompositions)) = coprime_base(&values, check)? else {
-            return Ok(());
+            return Ok(Some(()));
         };
         let first = self.degree.len() as u32;
         for b in &base {
@@ -283,7 +314,14 @@ impl Atoms {
             let mut out = Vec::with_capacity(of.len());
             for &(a, e) in of.iter() {
                 match map.get(&a) {
-                    Some(parts) => out.extend(parts.iter().map(|&(b, k)| (b, k * e))),
+                    Some(parts) => {
+                        for &(b, k) in parts {
+                            let Some(e) = k.checked_mul(e) else {
+                                return Ok(None);
+                            };
+                            out.push((b, e));
+                        }
+                    }
                     None => out.push((a, e)),
                 }
             }
@@ -291,28 +329,33 @@ impl Atoms {
             let mut merged: Vec<(u32, i32)> = Vec::with_capacity(out.len());
             for (a, e) in out {
                 match merged.last_mut() {
-                    Some(last) if last.0 == a => last.1 += e,
+                    Some(last) if last.0 == a => {
+                        let Some(e) = last.1.checked_add(e) else {
+                            return Ok(None);
+                        };
+                        last.1 = e;
+                    }
                     _ => merged.push((a, e)),
                 }
             }
             merged.retain(|(_, e)| *e != 0);
             *of = merged;
         }
-        Ok(())
+        Ok(Some(()))
     }
 
     /// Degree and `log2` norm bound of the atoms with positive (`sign = 1`)
-    /// or negative (`sign = -1`) exponents.
-    fn part(&self, map: &[(u32, i32)], sign: i32) -> (usize, f64) {
+    /// or negative (`sign = -1`) exponents; `None` if the degree overflows.
+    fn part(&self, map: &[(u32, i32)], sign: i32) -> Option<(usize, f64)> {
         let (mut degree, mut bits) = (0usize, 0f64);
         for &(a, e) in map {
-            let e = e * sign;
+            let e = e.checked_mul(sign)?;
             if e > 0 {
-                degree += self.degree[a as usize] * e as usize;
+                degree = degree.checked_add(self.degree[a as usize].checked_mul(e as usize)?)?;
                 bits += self.bits[a as usize] * e as f64;
             }
         }
-        (degree, up(bits))
+        Some((degree, up(bits)))
     }
 }
 
@@ -429,14 +472,17 @@ pub(super) fn coprime_base(
                 if !g.quot_rem(b).1.is_zero() {
                     continue;
                 }
-                let mut exponent = 0;
+                let mut exponent = 0i32;
                 loop {
                     let (q, r) = rest.quot_rem(b);
                     if !r.is_zero() {
                         break;
                     }
                     rest = q;
-                    exponent += 1;
+                    let Some(next) = exponent.checked_add(1) else {
+                        return Ok(None);
+                    };
+                    exponent = next;
                 }
                 parts.push((j, exponent));
             }
@@ -461,8 +507,17 @@ pub(super) fn coprime_base(
     Ok(Some((base, decompositions)))
 }
 
-/// Atom-wise sum of two sorted signed exponent maps, zeros dropped.
-fn sum(a: &[(u32, i32)], b: &[(u32, i32)]) -> Vec<(u32, i32)> {
+/// Atom-wise negation of a signed exponent map; `None` on overflow.
+fn negate(a: &[(u32, i32)]) -> Option<Vec<(u32, i32)>> {
+    a.iter()
+        .map(|&(atom, e)| Some((atom, e.checked_neg()?)))
+        .collect()
+}
+
+/// Atom-wise sum of two sorted signed exponent maps, zeros dropped; `None`
+/// if an exponent overflows. A wrapped exponent would move an atom between
+/// numerator and denominator and make every later bound unsound.
+pub(super) fn sum(a: &[(u32, i32)], b: &[(u32, i32)]) -> Option<Vec<(u32, i32)>> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
@@ -473,7 +528,7 @@ fn sum(a: &[(u32, i32)], b: &[(u32, i32)]) -> Vec<(u32, i32)> {
             out.push(b[j]);
             j += 1;
         } else {
-            let e = a[i].1 + b[j].1;
+            let e = a[i].1.checked_add(b[j].1)?;
             if e != 0 {
                 out.push((a[i].0, e));
             }
@@ -481,7 +536,7 @@ fn sum(a: &[(u32, i32)], b: &[(u32, i32)]) -> Vec<(u32, i32)> {
             j += 1;
         }
     }
-    out
+    Some(out)
 }
 
 /// Atom-wise minimum of two sorted signed exponent maps, an absent atom
@@ -509,24 +564,73 @@ fn floor(a: &[(u32, i32)], b: &[(u32, i32)]) -> Vec<(u32, i32)> {
 }
 
 /// Degree and `log2` norm bound of the polynomial `A_e / A_v`, for `A_v`
-/// below `A_e` atom-wise.
-fn cofactor(atoms: &Atoms, e: &[(u32, i32)], v: &[(u32, i32)]) -> (usize, f64) {
-    let quotient = sum(e, &v.iter().map(|&(a, x)| (a, -x)).collect::<Vec<_>>());
+/// below `A_e` atom-wise; `None` on overflow.
+fn cofactor(atoms: &Atoms, e: &[(u32, i32)], v: &[(u32, i32)]) -> Option<(usize, f64)> {
+    let quotient = sum(e, &negate(v)?)?;
     debug_assert!(quotient.iter().all(|&(_, x)| x > 0));
     atoms.part(&quotient, 1)
 }
 
-/// Proven bounds of every root's row.
+/// Bytes of live proof state (atom maps, the atom table and scratch) one
+/// bounding may hold. Without release, a 36,000-edge chain of distinct
+/// factors would hold every node's map at once (5 GB); with release it
+/// holds the maps still referenced by unprocessed parents.
+pub(super) const MAX_PROOF_BYTES: usize = 128 << 20;
+
+/// Proven bounds of every root's row, or a decline if an exponent or
+/// degree overflows ([`Decline::Overflow`]) or the live atom maps would
+/// exceed [`MAX_PROOF_BYTES`] ([`Decline::ProofMemory`]).
 pub(super) fn row_bounds(
     program: &Program,
+    telemetry: &mut ProofTelemetry,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<RowBound>> {
-    let atoms = Atoms::new(program, check)?;
+) -> Result<std::result::Result<Vec<RowBound>, Decline>> {
+    row_bounds_within(program, MAX_PROOF_BYTES, telemetry, check)
+}
+
+/// [`row_bounds`] within `max_bytes` of live proof state. A node's atom map
+/// is released after its last parent is processed (roots keep theirs), and
+/// every allocation is priced against the budget before it is made.
+pub(super) fn row_bounds_within(
+    program: &Program,
+    max_bytes: usize,
+    telemetry: &mut ProofTelemetry,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<std::result::Result<Vec<RowBound>, Decline>> {
+    let entry = std::mem::size_of::<(u32, i32)>();
     let nodes = program.leaf.len();
+    // Per-node scalars: references, degree, bits and an empty map.
+    let fixed = nodes.checked_mul(
+        std::mem::size_of::<u32>()
+            + std::mem::size_of::<usize>()
+            + std::mem::size_of::<f64>()
+            + std::mem::size_of::<Vec<(u32, i32)>>(),
+    );
+    if fixed.is_none_or(|b| b > max_bytes) {
+        return Ok(Err(Decline::ProofMemory));
+    }
+    let Some(atoms) = Atoms::new(program, check)? else {
+        return Ok(Err(Decline::Overflow));
+    };
+    let Some(mut live) = fixed.and_then(|f| f.checked_add(atoms.bytes())) else {
+        return Ok(Err(Decline::ProofMemory));
+    };
+    telemetry.bounds_peak_bytes = live;
+    if live > max_bytes {
+        return Ok(Err(Decline::ProofMemory));
+    }
+    // Remaining parent references of every node; roots hold one more.
+    let mut references = vec![0u32; nodes];
+    for &child in &program.children {
+        references[child as usize] = references[child as usize].saturating_add(1);
+    }
+    for &root in &program.roots {
+        references[root as usize] = references[root as usize].saturating_add(1);
+    }
     let mut factors: Vec<Vec<(u32, i32)>> = vec![Vec::new(); nodes];
     let mut degrees = vec![0usize; nodes];
     let mut bits = vec![f64::NEG_INFINITY; nodes];
-    let mut edges = Vec::new();
+    let mut edges: Vec<(usize, Vec<(u32, i32)>)> = Vec::new();
     for node in 0..nodes {
         if node & 1023 == 1023 {
             check()?;
@@ -536,8 +640,11 @@ pub(super) fn row_bounds(
             continue;
         }
         edges.clear();
+        // Bytes of this node's scratch: edge maps and their running floor.
+        let mut scratch = 0usize;
         let mut common: Option<Vec<(u32, i32)>> = None;
-        for edge in program.offsets[node] as usize..program.offsets[node + 1] as usize {
+        let range = program.offsets[node] as usize..program.offsets[node + 1] as usize;
+        for edge in range.clone() {
             let child = program.children[edge] as usize;
             let c = program.coefficient[edge] as usize;
             if program.coefficients[c]
@@ -549,39 +656,79 @@ pub(super) fn row_bounds(
                 // A zero coefficient or an identically zero child.
                 continue;
             }
-            let a = sum(&atoms.of[c], &factors[child]);
-            common = Some(match common {
+            // `sum` allocates at most both lengths, and the floor at most
+            // the longer of its inputs.
+            let needed = (atoms.of[c].len() + factors[child].len())
+                .checked_mul(2 * entry)
+                .and_then(|b| b.checked_add(live))
+                .and_then(|b| b.checked_add(scratch));
+            match needed {
+                Some(b) if b <= max_bytes => {
+                    telemetry.bounds_peak_bytes = telemetry.bounds_peak_bytes.max(b)
+                }
+                _ => return Ok(Err(Decline::ProofMemory)),
+            }
+            let Some(a) = sum(&atoms.of[c], &factors[child]) else {
+                return Ok(Err(Decline::Overflow));
+            };
+            let previous = common.as_ref().map_or(0, Vec::capacity);
+            let next = match common {
                 None => a.clone(),
                 Some(common) => floor(&common, &a),
-            });
+            };
+            scratch = scratch - previous * entry + (a.capacity() + next.capacity()) * entry;
+            common = Some(next);
             edges.push((child, a));
         }
         let common = common.unwrap_or_default();
         let (mut degree, mut total) = (0usize, f64::NEG_INFINITY);
         for (child, a) in &edges {
-            let (cd, cb) = cofactor(&atoms, a, &common);
-            degree = degree.max(cd + degrees[*child]);
+            let Some((cd, cb)) = cofactor(&atoms, a, &common) else {
+                return Ok(Err(Decline::Overflow));
+            };
+            let Some(d) = cd.checked_add(degrees[*child]) else {
+                return Ok(Err(Decline::Overflow));
+            };
+            degree = degree.max(d);
             total = log2_add(total, up(cb + bits[*child]));
         }
+        edges.clear();
+        live += common.capacity() * entry;
         factors[node] = common;
         degrees[node] = degree;
         bits[node] = total;
-    }
-    Ok(program
-        .roots
-        .iter()
-        .map(|&r| {
-            let a = &factors[r as usize];
-            let (pd, pb) = atoms.part(a, 1);
-            let (dd, db) = atoms.part(a, -1);
-            RowBound {
-                denominator_degree: dd,
-                denominator_bits: db,
-                numerator_degree: pd + degrees[r as usize],
-                numerator_bits: up(pb + bits[r as usize]),
+        // Release every child map on its last use, and this node's map if
+        // nothing refers to it.
+        for edge in range {
+            let child = program.children[edge] as usize;
+            references[child] -= 1;
+            if references[child] == 0 {
+                live -= factors[child].capacity() * entry;
+                drop(std::mem::take(&mut factors[child]));
             }
-        })
-        .collect())
+        }
+        if references[node] == 0 {
+            live -= factors[node].capacity() * entry;
+            drop(std::mem::take(&mut factors[node]));
+        }
+    }
+    let mut out = Vec::with_capacity(program.roots.len());
+    for &r in &program.roots {
+        let a = &factors[r as usize];
+        let (Some((pd, pb)), Some((dd, db))) = (atoms.part(a, 1), atoms.part(a, -1)) else {
+            return Ok(Err(Decline::Overflow));
+        };
+        let Some(numerator_degree) = pd.checked_add(degrees[r as usize]) else {
+            return Ok(Err(Decline::Overflow));
+        };
+        out.push(RowBound {
+            denominator_degree: dd,
+            denominator_bits: db,
+            numerator_degree,
+            numerator_bits: up(pb + bits[r as usize]),
+        });
+    }
+    Ok(Ok(out))
 }
 
 /// One candidate entry `n / q` scaled to integer polynomials: degrees and
@@ -599,19 +746,21 @@ fn entry_size(f: &Function) -> (usize, f64, usize, f64) {
 }
 
 /// Degree and `log2` height bounds of `G = q N_t - D_t n` over a whole row,
-/// zero entries (`n = 0`, `q = 1`) included.
-pub(super) fn requirement(bound: &RowBound, row: &[(u32, Function)]) -> (usize, f64) {
+/// zero entries (`n = 0`, `q = 1`) included; `None` if a degree overflows.
+pub(super) fn requirement(bound: &RowBound, row: &[(u32, Function)]) -> Option<(usize, f64)> {
     let mut degree = bound.numerator_degree;
     let mut bits = bound.numerator_bits;
     for (_, f) in row {
         let (nd, nb, qd, qb) = entry_size(f);
-        degree = degree.max((qd + bound.numerator_degree).max(bound.denominator_degree + nd));
+        degree = degree
+            .max(qd.checked_add(bound.numerator_degree)?)
+            .max(bound.denominator_degree.checked_add(nd)?);
         bits = bits.max(log2_add(
             up(qb + bound.numerator_bits),
             up(bound.denominator_bits + nb),
         ));
     }
-    (degree, bits)
+    Some((degree, bits))
 }
 
 /// Proof primes: 62-bit primes disjoint from the reconstruction primes,
@@ -656,36 +805,83 @@ pub(in crate::native) struct ProofTelemetry {
     pub(in crate::native) passes: usize,
     /// Planned work units ([`plan`]) of the last admission or proof.
     pub(in crate::native) work: u128,
+    /// Peak bytes of live proof state while bounding the rows.
+    pub(in crate::native) bounds_peak_bytes: usize,
     /// Seconds spent bounding the rows, and checking them.
     pub(in crate::native) bounds_seconds: f64,
     pub(in crate::native) check_seconds: f64,
 }
 
-/// The planned cost of proving rows with these requirements: proof primes
-/// needed by each row and the total work, in edge-lane evaluations, of the
-/// passes, the candidate comparisons and each prime's coefficient images.
-fn plan(program: &Program, requirements: &[(usize, f64)], entries: &[usize]) -> (Vec<usize>, u128) {
-    let primes = requirements
+/// Proof primes each row needs, or `None` if a row needs more than
+/// [`MAX_PROOF_PRIMES`] primes or [`MAX_PROOF_POINTS`] points, or has an
+/// unbounded height. Checked row by row before any planning, so an absurd
+/// height declines at once instead of planning one round per prime.
+pub(super) fn needed_primes(requirements: &[(usize, f64)]) -> Option<Vec<usize>> {
+    let limit = (MAX_PROOF_PRIMES as f64) * PRIME_BITS;
+    requirements
         .iter()
-        .map(|(_, bits)| (bits.max(0.0) / PRIME_BITS).floor() as usize + 1)
-        .collect::<Vec<_>>();
-    let rounds = primes.iter().copied().max().unwrap_or(0);
+        .map(|&(degree, bits)| {
+            // Zero rows have `-inf` bits and need one prime.
+            if degree >= MAX_PROOF_POINTS || bits.is_nan() || bits >= limit {
+                return None;
+            }
+            let primes = (bits.max(0.0) / PRIME_BITS).floor() as usize + 1;
+            (primes <= MAX_PROOF_PRIMES).then_some(primes)
+        })
+        .collect()
+}
+
+/// The planned cost of proving rows with these requirements, which need
+/// `primes` proof primes each ([`needed_primes`]): the total work, in
+/// edge-lane evaluations, of the passes, the candidate comparisons and each
+/// prime's coefficient images. Planning stops as soon as the work exceeds
+/// `max_work` and returns the work so far.
+pub(super) fn plan(
+    program: &Program,
+    requirements: &[(usize, f64)],
+    primes: &[usize],
+    entries: &[usize],
+    max_work: u128,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<u128> {
+    // Rows by decreasing primes: the rows active in a round are a prefix.
+    let mut order = (0..requirements.len()).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&r| std::cmp::Reverse(primes[r]));
+    let mut points = Vec::with_capacity(order.len());
+    let mut compared = Vec::with_capacity(order.len());
+    for &r in &order {
+        let p = points
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(requirements[r].0 + 1);
+        let c = compared.last().copied().unwrap_or(0u128) + entries[r] as u128;
+        points.push(p);
+        compared.push(c);
+    }
+    let rounds = order.first().map_or(0, |&r| primes[r]);
     let edges = program.children.len().max(1) as u128;
+    let images = program.coefficients.len() as u128;
+    let mut active = order.len();
     let mut work = 0u128;
     for round in 0..rounds {
-        let active = || {
-            requirements
-                .iter()
-                .zip(&primes)
-                .zip(entries)
-                .filter(|((_, p), _)| **p > round)
-        };
-        let points = active().map(|(((d, _), _), _)| d + 1).max().unwrap_or(0);
-        let compared = active().map(|(_, e)| *e as u128).sum::<u128>();
-        work += (points.div_ceil(LANES) * LANES) as u128 * (edges + compared)
-            + program.coefficients.len() as u128;
+        if round & 63 == 63 {
+            check()?;
+        }
+        while active > 0 && primes[order[active - 1]] <= round {
+            active -= 1;
+        }
+        let lanes = (points[active - 1].div_ceil(LANES) * LANES) as u128;
+        work = work.saturating_add(
+            lanes
+                .saturating_mul(edges.saturating_add(compared[active - 1]))
+                .saturating_add(images),
+        );
+        if work > max_work {
+            break;
+        }
     }
-    (primes, work)
+    Ok(work)
 }
 
 /// Whether rows bounded by `bounds` can be proven within `max_work` units,
@@ -697,7 +893,8 @@ pub(super) fn admit(
     bounds: &[RowBound],
     telemetry: &mut ProofTelemetry,
     max_work: u128,
-) -> std::result::Result<(), Decline> {
+    check: &dyn Fn() -> Result<()>,
+) -> Result<std::result::Result<(), Decline>> {
     let requirements = bounds
         .iter()
         .map(|b| (b.numerator_degree, b.numerator_bits))
@@ -710,28 +907,32 @@ pub(super) fn admit(
         &vec![program.leaves; requirements.len()],
         telemetry,
         max_work,
+        check,
     )
+    .map(|planned| planned.map(|_| ()))
 }
 
+/// The primes every row needs, if its proof fits the limits and `max_work`.
+/// A row beyond the per-row limits records unbounded work, so the measured
+/// replay cost never admits it again.
 fn affordable(
     program: &Program,
     requirements: &[(usize, f64)],
     entries: &[usize],
     telemetry: &mut ProofTelemetry,
     max_work: u128,
-) -> std::result::Result<(), Decline> {
-    if requirements
-        .iter()
-        .any(|(d, b)| *d + 1 > MAX_PROOF_POINTS || !b.is_finite() && *b > 0.0)
-    {
-        return Err(Decline::Proof);
-    }
-    let (needed, work) = plan(program, requirements, entries);
+    check: &dyn Fn() -> Result<()>,
+) -> Result<std::result::Result<Vec<usize>, Decline>> {
+    let Some(needed) = needed_primes(requirements) else {
+        telemetry.work = u128::MAX;
+        return Ok(Err(Decline::Proof));
+    };
+    let work = plan(program, requirements, &needed, entries, max_work, check)?;
     telemetry.work = work;
-    if needed.iter().any(|p| *p > MAX_PROOF_PRIMES) || work > max_work {
-        return Err(Decline::Proof);
+    if work > max_work {
+        return Ok(Err(Decline::Proof));
     }
-    Ok(())
+    Ok(Ok(needed))
 }
 
 /// Marks a candidate entry that is zero.
@@ -782,18 +983,21 @@ fn prove_rows(
     max_work: u128,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<(), Decline>> {
-    let requirements = bounds
+    let Some(requirements) = bounds
         .iter()
         .zip(rows)
         .map(|(b, row)| requirement(b, row))
-        .collect::<Vec<_>>();
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(Err(Decline::Overflow));
+    };
     telemetry.max_degree = requirements.iter().map(|r| r.0).max().unwrap_or(0);
     telemetry.max_bits = requirements.iter().map(|r| r.1).fold(0.0, f64::max);
     let entries = rows.iter().map(Vec::len).collect::<Vec<_>>();
-    if let Err(decline) = affordable(program, &requirements, &entries, telemetry, max_work) {
-        return Ok(Err(decline));
-    }
-    let (needed, _) = plan(program, &requirements, &entries);
+    let needed = match affordable(program, &requirements, &entries, telemetry, max_work, check)? {
+        Ok(needed) => needed,
+        Err(decline) => return Ok(Err(decline)),
+    };
     let mut proven = vec![0usize; rows.len()];
     let mut roots = (0..rows.len()).collect::<Vec<_>>();
     let mut current: Option<(Program, Vec<u32>, Pass)> = None;

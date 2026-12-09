@@ -93,8 +93,10 @@ impl ReplayCost {
             }
             None => ADMIT_SHARE,
         };
-        let work = (share * exact / SECONDS_PER_WORK).min(u128::MAX as f64) as u128;
-        ReplayBudget::Work(work.max(modular::proof::MAX_PROOF_WORK))
+        // The measured share is the whole budget: the fixed default
+        // applies only while the exact cost is unknown, so a 10 ms exact
+        // replay never admits a 50 ms proof.
+        ReplayBudget::Work((share * exact / SECONDS_PER_WORK).min(u128::MAX as f64) as u128)
     }
 
     /// Record how a replay ran.
@@ -107,7 +109,10 @@ impl ReplayCost {
         self.exact = Some(report.exact_seconds);
         if report.admitted {
             self.modular = Some(report.modular_seconds + report.exact_seconds);
-        } else if report.declined.as_deref() == Some("Proof") {
+        } else if matches!(
+            report.declined.as_deref(),
+            Some("Proof" | "Overflow" | "ProofMemory")
+        ) {
             self.estimate = Some(report.proof.work as f64 * SECONDS_PER_WORK);
         }
     }

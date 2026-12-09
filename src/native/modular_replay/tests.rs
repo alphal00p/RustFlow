@@ -132,9 +132,16 @@ fn ok() -> Result<()> {
     Ok(())
 }
 
+fn bounds(program: &Program) -> Vec<proof::RowBound> {
+    let mut telemetry = proof::ProofTelemetry::default();
+    proof::row_bounds(program, &mut telemetry, &ok)
+        .unwrap()
+        .unwrap()
+}
+
 fn proves(program: &Program, rows: &Rows) -> bool {
     let mut telemetry = proof::ProofTelemetry::default();
-    let bounds = proof::row_bounds(program, &ok).unwrap();
+    let bounds = bounds(program);
     proof::prove(
         program,
         &bounds,
@@ -362,7 +369,7 @@ fn row_bounds_dominate_exact_rows() {
         &[2, 3, 4],
         2,
     );
-    let bounds = proof::row_bounds(&case.program, &ok).unwrap();
+    let bounds = bounds(&case.program);
     for (bound, row) in bounds.iter().zip(case.exact()) {
         for entry in row.iter().filter(|q| !q.is_zero()) {
             let n = dense(&entry.numerator, Some(0)).unwrap();
@@ -479,7 +486,7 @@ fn shared_residual_primes_are_bounded_once() {
         &[2, 3],
         2,
     );
-    let bounds = proof::row_bounds(&case.program, &ok).unwrap();
+    let bounds = bounds(&case.program);
     let lcm = (4099f64 * 4111.0 * 4127.0).log2();
     assert!(
         (bounds[0].denominator_bits - lcm).abs() < 1e-6,
@@ -499,4 +506,152 @@ fn shared_residual_primes_are_bounded_once() {
         .unwrap();
     case.assert_rows(&rows);
     assert!(proves(&case.program, &rows));
+}
+
+/// A chain whose atom exponent passes `i32::MAX` declines instead of
+/// wrapping. Node 1 is `2^(2^14) L0 - 2^(2^14) L0` (exactly zero, but
+/// bounded with atom `2` to the power `2^14`); each of the next `2^17 - 1`
+/// edges multiplies by `2^(2^14)`, so the chain's exponent reaches `2^31`.
+/// A wrapped `-2^31` would put `2^(2^31)` into the root's denominator
+/// bound; the root `chain + L1` must keep its nonzero master `L1`.
+#[test]
+fn exponent_overflow_declines_modular_replay() {
+    assert_eq!(proof::sum(&[(0, i32::MAX)], &[(0, 1)]), None);
+    assert_eq!(proof::sum(&[(0, i32::MIN)], &[(0, -1)]), None);
+    assert_eq!(
+        proof::sum(&[(0, i32::MAX - 1)], &[(0, 1)]),
+        Some(vec![(0, i32::MAX)])
+    );
+    let chain = 1usize << 17;
+    let mut nodes = vec![Node::Leaf(0), Node::Leaf(1)];
+    let first = [(0u32, 0usize), (0, 1)];
+    nodes.push(Node::Rule(&first));
+    let links = (0..chain - 1)
+        .map(|k| [(2 + k as u32, 0usize)])
+        .collect::<Vec<_>>();
+    nodes.extend(links.iter().map(|l| Node::Rule(l)));
+    let last = (nodes.len() - 1) as u32;
+    let root = [(last, 2usize), (1, 2)];
+    nodes.push(Node::Rule(&root));
+    let root = (nodes.len() - 1) as u32;
+    let case = program(&nodes, &["2^16384", "-2^16384", "1"], &[root], 2);
+    let mut telemetry = proof::ProofTelemetry::default();
+    assert_eq!(
+        proof::row_bounds(&case.program, &mut telemetry, &ok).unwrap(),
+        Err(Decline::Overflow)
+    );
+    let mut telemetry = Telemetry::default();
+    let outcome = replay(&case.program, &mut telemetry, u128::MAX, &ok).unwrap();
+    assert_eq!(outcome, Err(Decline::Overflow));
+    assert!(!telemetry.admitted);
+    // Overflowing bounds are never admitted on a later budget.
+    assert_eq!(telemetry.proof.work, u128::MAX);
+    // The exact replay the caller falls back to keeps the master.
+    let exact = case.exact();
+    assert!(exact[0][0].is_zero());
+    assert_eq!(exact[0][1], parse("1"));
+}
+
+/// Bounding releases each node's atom map after its last parent: a chain
+/// of distinct factors `x - j` holds `O(n)` live pairs, not `O(n^2)`, and a
+/// budget below the live state declines before allocating past it.
+#[test]
+fn proof_bounds_release_atom_maps_and_respect_a_byte_budget() {
+    let n = 1500usize;
+    let coefficients = (0..n).map(|j| format!("x-{}", j + 1)).collect::<Vec<_>>();
+    let coefficients = coefficients.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut nodes = vec![Node::Leaf(0)];
+    let links = (0..n).map(|j| [(j as u32, j)]).collect::<Vec<_>>();
+    nodes.extend(links.iter().map(|l| Node::Rule(l)));
+    let case = program(&nodes, &coefficients, &[n as u32], 1);
+    let mut telemetry = proof::ProofTelemetry::default();
+    let bounds = proof::row_bounds(&case.program, &mut telemetry, &ok)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bounds[0].numerator_degree, n);
+    // Holding every map would take sum_j 8 j = 9 MB; released, a few
+    // maps of at most 8 n bytes remain live.
+    let retained = 8 * n * (n + 1) / 2;
+    assert!(
+        telemetry.bounds_peak_bytes < retained / 20,
+        "{} of {retained}",
+        telemetry.bounds_peak_bytes
+    );
+    // A budget below the chain's live state declines for proof memory.
+    let mut small = proof::ProofTelemetry::default();
+    let budget = telemetry.bounds_peak_bytes - 1;
+    assert_eq!(
+        proof::row_bounds_within(&case.program, budget, &mut small, &ok).unwrap(),
+        Err(Decline::ProofMemory)
+    );
+    assert!(small.bounds_peak_bytes <= budget);
+}
+
+/// An absurd height declines before planning one round per prime, and
+/// planning stops once the work exceeds the budget and consults the
+/// cancellation check.
+#[test]
+fn proof_planning_declines_absurd_rows_at_once() {
+    let case = program(&[Node::Leaf(0), Node::Rule(&[(0, 0)])], &["x+1"], &[1], 1);
+    let huge = proof::RowBound {
+        denominator_degree: 0,
+        denominator_bits: 0.0,
+        numerator_degree: 1,
+        numerator_bits: 1e9,
+    };
+    let bounds = vec![huge; 10_000];
+    let started = std::time::Instant::now();
+    let mut telemetry = proof::ProofTelemetry::default();
+    let admitted = proof::admit(&case.program, &bounds, &mut telemetry, u128::MAX, &ok).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(5));
+    assert_eq!(admitted, Err(Decline::Proof));
+    assert_eq!(telemetry.work, u128::MAX);
+    for bits in [f64::INFINITY, f64::NAN, 4096.0 * 62.0] {
+        assert_eq!(proof::needed_primes(&[(1, bits)]), None, "{bits}");
+    }
+    assert_eq!(
+        proof::needed_primes(&[(proof::MAX_PROOF_POINTS, 0.0)]),
+        None
+    );
+    assert_eq!(
+        proof::needed_primes(&[(1, f64::NEG_INFINITY), (1, 124.0)]),
+        Some(vec![1, 3])
+    );
+    // 4,000 primes per row within the limits: planning stops after the
+    // first round beyond the budget.
+    let rows = vec![(100usize, 4000.0 * 62.0 - 1.0); 1000];
+    let primes = proof::needed_primes(&rows).unwrap();
+    let rounds = std::cell::Cell::new(0usize);
+    let counting = || {
+        rounds.set(rounds.get() + 1);
+        Ok(())
+    };
+    let work = proof::plan(&case.program, &rows, &primes, &vec![1; 1000], 1, &counting).unwrap();
+    assert!(work > 1);
+    assert_eq!(rounds.get(), 0, "stopped in the first round");
+    let work = proof::plan(
+        &case.program,
+        &rows,
+        &primes,
+        &vec![1; 1000],
+        u128::MAX,
+        &counting,
+    )
+    .unwrap();
+    assert_eq!(rounds.get(), 4000 / 64, "checked every 64 rounds");
+    // Matches the per-round formula: 104 points (13 lane groups) over one
+    // edge and 1000 compared entries, plus one coefficient image.
+    assert_eq!(work, 4000 * (104 * 1001 + 1));
+    let cancelled = || Err(crate::Error::Cancelled);
+    assert!(
+        proof::plan(
+            &case.program,
+            &rows,
+            &primes,
+            &vec![1; 1000],
+            u128::MAX,
+            &cancelled
+        )
+        .is_err()
+    );
 }
