@@ -135,9 +135,16 @@ fn ok() -> Result<()> {
 fn proves(program: &Program, rows: &Rows) -> bool {
     let mut telemetry = proof::ProofTelemetry::default();
     let bounds = proof::row_bounds(program, &ok).unwrap();
-    proof::prove(program, &bounds, rows, &mut telemetry, &ok)
-        .unwrap()
-        .is_ok()
+    proof::prove(
+        program,
+        &bounds,
+        rows,
+        &mut telemetry,
+        proof::MAX_PROOF_WORK,
+        &ok,
+    )
+    .unwrap()
+    .is_ok()
 }
 
 #[test]
@@ -172,7 +179,9 @@ fn reconstructs_tricky_rational_rows_exactly() {
         3,
     );
     let mut telemetry = Telemetry::default();
-    let rows = replay(&case.program, &mut telemetry, &ok).unwrap().unwrap();
+    let rows = replay(&case.program, &mut telemetry, proof::MAX_PROOF_WORK, &ok)
+        .unwrap()
+        .unwrap();
     case.assert_rows(&rows);
     assert!(telemetry.primes >= 3, "{telemetry:?}");
     assert!(telemetry.max_degree >= 20, "{telemetry:?}");
@@ -192,7 +201,9 @@ fn reconstructs_constant_fibers() {
         2,
     );
     let mut telemetry = Telemetry::default();
-    let rows = replay(&case.program, &mut telemetry, &ok).unwrap().unwrap();
+    let rows = replay(&case.program, &mut telemetry, proof::MAX_PROOF_WORK, &ok)
+        .unwrap()
+        .unwrap();
     case.assert_rows(&rows);
     assert_eq!(telemetry.max_degree, 0);
 }
@@ -289,7 +300,9 @@ fn singular_points_are_skipped() {
         1,
     );
     let mut telemetry = Telemetry::default();
-    let rows = replay(&case.program, &mut telemetry, &ok).unwrap().unwrap();
+    let rows = replay(&case.program, &mut telemetry, proof::MAX_PROOF_WORK, &ok)
+        .unwrap()
+        .unwrap();
     case.assert_rows(&rows);
 }
 
@@ -312,7 +325,7 @@ fn entries_vanishing_modulo_every_sampled_prime_are_never_dropped() {
     for coefficients in [vec![leaf.as_str(), "1"], vec![&format!("{product}*x"), "1"]] {
         let case = program(&nodes, &coefficients, &[129], 1);
         let mut telemetry = Telemetry::default();
-        match replay(&case.program, &mut telemetry, &ok).unwrap() {
+        match replay(&case.program, &mut telemetry, proof::MAX_PROOF_WORK, &ok).unwrap() {
             Ok(rows) => case.assert_rows(&rows),
             Err(decline) => assert_eq!(decline, Decline::Verification, "{telemetry:?}"),
         }
@@ -398,7 +411,7 @@ fn huge_leaf_counts_are_priced_before_allocation() {
     let pass = Pass::new(&case.program, &ok).unwrap();
     assert!(pass.forward);
     let mut telemetry = Telemetry::default();
-    let outcome = replay(&case.program, &mut telemetry, &ok).unwrap();
+    let outcome = replay(&case.program, &mut telemetry, proof::MAX_PROOF_WORK, &ok).unwrap();
     assert_eq!(outcome, Err(Decline::Memory));
     assert_eq!(value_bytes(&case.program, usize::MAX), None);
 }
@@ -481,7 +494,9 @@ fn shared_residual_primes_are_bounded_once() {
         bounds[1]
     );
     let mut telemetry = Telemetry::default();
-    let rows = replay(&case.program, &mut telemetry, &ok).unwrap().unwrap();
+    let rows = replay(&case.program, &mut telemetry, proof::MAX_PROOF_WORK, &ok)
+        .unwrap()
+        .unwrap();
     case.assert_rows(&rows);
     assert!(proves(&case.program, &rows));
 }

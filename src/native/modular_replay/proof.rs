@@ -637,13 +637,14 @@ const PRIME_BITS: f64 = 62.0;
 pub(super) const MAX_PROOF_POINTS: usize = 1 << 14;
 /// Proof primes per row above which it is not proven modularly.
 pub(super) const MAX_PROOF_PRIMES: usize = 1 << 12;
-/// Work units ([`plan`]) a proof may spend; beyond it the replay runs
-/// exactly. Measured on every dumped D186 and D187 graph, deductive bounds
-/// are loose wherever IBP sums cancel, and a proof never cost less than the
-/// exact replay it replaces (a 94-prime proof took 3.5 s against 0.37 s
-/// exact, a 7,040-node one 60 s against 54 s). Only proofs costing a few
-/// hundredths of a second are attempted.
-pub(super) const MAX_PROOF_WORK: u128 = 1 << 22;
+/// Work units ([`plan`]) a proof may spend when nothing is known about the
+/// exact replay it replaces; beyond it the replay runs exactly. Deductive
+/// bounds are loose wherever IBP sums cancel, and on most dumped D186 and
+/// D187 graphs a proof costs more than the exact replay (a 94-prime proof
+/// took 3.5 s against 0.37 s exact), so without a measurement only proofs
+/// costing a few hundredths of a second are attempted. Callers that have
+/// timed the exact replay pass a budget derived from it instead.
+pub(in crate::native) const MAX_PROOF_WORK: u128 = 1 << 22;
 
 /// Statistics of a proof, for progress reports.
 #[derive(Clone, Copy, Debug, Default)]
@@ -653,6 +654,8 @@ pub(in crate::native) struct ProofTelemetry {
     pub(in crate::native) primes: usize,
     pub(in crate::native) points: usize,
     pub(in crate::native) passes: usize,
+    /// Planned work units ([`plan`]) of the last admission or proof.
+    pub(in crate::native) work: u128,
     /// Seconds spent bounding the rows, and checking them.
     pub(in crate::native) bounds_seconds: f64,
     pub(in crate::native) check_seconds: f64,
@@ -685,14 +688,15 @@ fn plan(program: &Program, requirements: &[(usize, f64)], entries: &[usize]) -> 
     (primes, work)
 }
 
-/// Whether rows bounded by `bounds` can be proven within the budget, judged
-/// before reconstruction from the requirements of zero candidates, which no
-/// candidate lowers. A declined replay runs exactly without first paying for
-/// the modular passes.
+/// Whether rows bounded by `bounds` can be proven within `max_work` units,
+/// judged before reconstruction from the requirements of zero candidates,
+/// which no candidate lowers. A declined replay runs exactly without first
+/// paying for the modular passes.
 pub(super) fn admit(
     program: &Program,
     bounds: &[RowBound],
     telemetry: &mut ProofTelemetry,
+    max_work: u128,
 ) -> std::result::Result<(), Decline> {
     let requirements = bounds
         .iter()
@@ -704,6 +708,8 @@ pub(super) fn admit(
         program,
         &requirements,
         &vec![program.leaves; requirements.len()],
+        telemetry,
+        max_work,
     )
 }
 
@@ -711,6 +717,8 @@ fn affordable(
     program: &Program,
     requirements: &[(usize, f64)],
     entries: &[usize],
+    telemetry: &mut ProofTelemetry,
+    max_work: u128,
 ) -> std::result::Result<(), Decline> {
     if requirements
         .iter()
@@ -719,7 +727,8 @@ fn affordable(
         return Err(Decline::Proof);
     }
     let (needed, work) = plan(program, requirements, entries);
-    if needed.iter().any(|p| *p > MAX_PROOF_PRIMES) || work > MAX_PROOF_WORK {
+    telemetry.work = work;
+    if needed.iter().any(|p| *p > MAX_PROOF_PRIMES) || work > max_work {
         return Err(Decline::Proof);
     }
     Ok(())
@@ -750,16 +759,17 @@ fn invert_all(field: &Zp64, values: &mut [E], prefix: &mut Vec<E>) -> bool {
 }
 
 /// Prove every row of `rows` equal to the graph's exact rows, bounded by
-/// `bounds` ([`row_bounds`]), or decline.
+/// `bounds` ([`row_bounds`]) within `max_work` units, or decline.
 pub(super) fn prove(
     program: &Program,
     bounds: &[RowBound],
     rows: &Rows,
     telemetry: &mut ProofTelemetry,
+    max_work: u128,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<(), Decline>> {
     let started = std::time::Instant::now();
-    let outcome = prove_rows(program, bounds, rows, telemetry, check);
+    let outcome = prove_rows(program, bounds, rows, telemetry, max_work, check);
     telemetry.check_seconds += started.elapsed().as_secs_f64();
     outcome
 }
@@ -769,6 +779,7 @@ fn prove_rows(
     bounds: &[RowBound],
     rows: &Rows,
     telemetry: &mut ProofTelemetry,
+    max_work: u128,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<(), Decline>> {
     let requirements = bounds
@@ -779,7 +790,7 @@ fn prove_rows(
     telemetry.max_degree = requirements.iter().map(|r| r.0).max().unwrap_or(0);
     telemetry.max_bits = requirements.iter().map(|r| r.1).fold(0.0, f64::max);
     let entries = rows.iter().map(Vec::len).collect::<Vec<_>>();
-    if let Err(decline) = affordable(program, &requirements, &entries) {
+    if let Err(decline) = affordable(program, &requirements, &entries, telemetry, max_work) {
         return Ok(Err(decline));
     }
     let (needed, _) = plan(program, &requirements, &entries);

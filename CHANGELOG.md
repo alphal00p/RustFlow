@@ -74,6 +74,18 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- Shared symbolic graphs choose between modular and exact replay from measured costs. Each family's graph remembers,
+  per requested target set, the seconds of its last exact replay, of its last admitted modular replay, and the
+  estimated seconds (planned proof work at 12 ns per unit, the reconstruction included) of a proof that admission
+  declined. Until the exact replay has been timed, a proof may plan the fixed 2^22 work units as before; afterwards
+  one is attempted only if estimated below 0.8 of the exact replay (or up to twice it once a modular replay of the
+  set was measured faster), and modular replay, bounding included, is skipped once measured or estimated slower.
+  Choosing a path never changes a result: an accepted modular replay is proven equal to the exact one.
+  - On the dumped D187 graphs this admits the proofs of `8c07322c6b16` (projected 45 s against 78 s and 86 s exact)
+    and `778fd6b877db-29` (18 s against 29 s), and skips the bounds of D186 part0 (a 271 s proof against 74 s
+    exact) on every coordinate after the first.
+  - Stage messages report a skipped modular replay and a declined proof's planned work; table statistics count
+    skips.
 - The deductive bounds of modular replay proofs count each prime of the edges' integer contents once. Contents are
   split into primes below 2^12 and one residual, and residuals of different coefficients share large primes (values
   of the same regulator polynomials, such as 79999 or 239999 at eps = 1/160000). As separate atoms, the node-wise

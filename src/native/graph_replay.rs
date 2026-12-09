@@ -5,6 +5,8 @@
 //! Larger univariate (or constant) subgraphs use the certified multi-prime
 //! replay of [`super::modular_replay`], which returns the same canonical
 //! coefficients; whenever it declines, the subgraph is replayed exactly.
+//! Which path runs is a cost decision only ([`ReplayCost`]): an accepted
+//! modular replay is proven equal to the exact one.
 use super::modular_replay::{self as modular, Fraction, NO_LEAF, Program};
 use super::raw_graph::RawGraph;
 use super::*;
@@ -36,12 +38,94 @@ impl Default for ReplayMode {
     }
 }
 
+/// What a replay may spend on proving a modular replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayBudget {
+    /// Replay exactly without bounding or reconstructing.
+    Skip,
+    /// Plan at most this many proof work units.
+    Work(u128),
+}
+
+impl Default for ReplayBudget {
+    fn default() -> Self {
+        Self::Work(modular::proof::MAX_PROOF_WORK)
+    }
+}
+
+/// Measured seconds per planned proof work unit, the reconstruction
+/// included (10 to 13 ns on the dumped D186 and D187 graphs).
+const SECONDS_PER_WORK: f64 = 12e-9;
+/// Share of the measured exact replay a proof may be estimated to need.
+const ADMIT_SHARE: f64 = 0.8;
+/// Share of the measured exact replay a proof may plan once a modular
+/// replay of the same target set was measured faster than the exact one.
+const MEASURED_SHARE: f64 = 2.0;
+
+/// The measured cost of replaying one target set of one graph, which
+/// chooses how the next replay of the same set runs. Choosing never changes
+/// the result: an accepted modular replay is proven equal to the exact one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ReplayCost {
+    /// Seconds of the last exact expansion.
+    pub(crate) exact: Option<f64>,
+    /// Seconds of the last modular replay that passed admission, plus the
+    /// exact expansion that followed if it declined after all.
+    pub(crate) modular: Option<f64>,
+    /// Seconds estimated for a proof that admission declined.
+    pub(crate) estimate: Option<f64>,
+}
+
+impl ReplayCost {
+    /// The budget of the next replay: the fixed default until the exact
+    /// replay has been timed; then a modular replay only if one was measured
+    /// faster, or, before any was measured, if its proof is estimated well
+    /// below the exact replay.
+    pub(crate) fn budget(&self) -> ReplayBudget {
+        let Some(exact) = self.exact else {
+            return ReplayBudget::default();
+        };
+        let share = match self.modular {
+            Some(modular) if modular < exact => MEASURED_SHARE,
+            Some(_) => return ReplayBudget::Skip,
+            None if self.estimate.is_some_and(|e| e > ADMIT_SHARE * exact) => {
+                return ReplayBudget::Skip;
+            }
+            None => ADMIT_SHARE,
+        };
+        let work = (share * exact / SECONDS_PER_WORK).min(u128::MAX as f64) as u128;
+        ReplayBudget::Work(work.max(modular::proof::MAX_PROOF_WORK))
+    }
+
+    /// Record how a replay ran.
+    pub(crate) fn record(&mut self, report: &ReplayReport) {
+        if report.modular {
+            self.modular = Some(report.modular_seconds);
+            self.estimate = None;
+            return;
+        }
+        self.exact = Some(report.exact_seconds);
+        if report.admitted {
+            self.modular = Some(report.modular_seconds + report.exact_seconds);
+        } else if report.declined.as_deref() == Some("Proof") {
+            self.estimate = Some(report.proof.work as f64 * SECONDS_PER_WORK);
+        }
+    }
+}
+
 /// How one replay ran, for progress reports.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReplayReport {
     pub(crate) retained: usize,
     pub(crate) modular: bool,
     pub(crate) declined: Option<String>,
+    /// Whether the budget skipped the modular replay.
+    pub(crate) skipped: bool,
+    /// Whether the proof's planned work was admitted.
+    pub(crate) admitted: bool,
+    /// Seconds of the modular attempt and of the exact expansion.
+    pub(crate) modular_seconds: f64,
+    pub(crate) exact_seconds: f64,
     pub(crate) points: usize,
     pub(crate) primes: usize,
     pub(crate) max_degree: usize,
@@ -60,6 +144,8 @@ pub(crate) struct ProofSummary {
     pub(crate) bits: f64,
     pub(crate) primes: usize,
     pub(crate) points: usize,
+    /// Planned work units of the admission or the proof.
+    pub(crate) work: u128,
     /// Seconds spent bounding the rows, and checking them.
     pub(crate) bounds_seconds: f64,
     pub(crate) check_seconds: f64,
@@ -89,11 +175,21 @@ impl std::fmt::Display for ReplayReport {
                 self.proof.points,
                 self.seconds[4],
             )
+        } else if self.skipped {
+            write!(
+                f,
+                "exact: {} nodes, modular skipped (measured costlier)",
+                self.retained
+            )
         } else if let Some(reason) = &self.declined {
             write!(
                 f,
-                "exact: {} nodes, modular declined ({reason}; proof degree {}, {:.0} bits, bounds {:.3} s)",
-                self.retained, self.proof.degree, self.proof.bits, self.proof.bounds_seconds
+                "exact: {} nodes, modular declined ({reason}; proof degree {}, {:.0} bits, ~{:.1e} work, bounds {:.3} s)",
+                self.retained,
+                self.proof.degree,
+                self.proof.bits,
+                self.proof.work as f64,
+                self.proof.bounds_seconds
             )
         } else {
             write!(f, "exact: {} nodes", self.retained)
@@ -145,7 +241,7 @@ fn post_order(graph: &RawGraph, roots: &[u32], context: &RunContext) -> Result<V
 }
 
 /// Flatten `targets` through a compact raw graph on one exact regulator
-/// fiber, like [`replay_raw`].
+/// fiber, like [`replay_raw`], spending at most `budget` on a modular proof.
 pub(crate) fn replay_graph(
     graph: &RawGraph,
     targets: &[Integral],
@@ -153,6 +249,7 @@ pub(crate) fn replay_graph(
     substitution: ExactSubstitution,
     context: &RunContext,
     mode: ReplayMode,
+    budget: ReplayBudget,
 ) -> Result<(RawReplay, ReplayReport)> {
     context.cancellation.check()?;
     let guards = fiber_guards(graph, fiber, context)?;
@@ -174,22 +271,31 @@ pub(crate) fn replay_graph(
         && retained.len() >= minimum_nodes
         && roots.len() == targets.len()
     {
-        match modular_rows(
-            graph,
-            targets,
-            &order,
-            &retained,
-            fiber,
-            context,
-            &mut report,
-        )? {
-            Ok(rows) => {
-                report.modular = true;
-                return Ok((assemble(graph, targets, rows, guards)?, report));
+        if let ReplayBudget::Work(max_work) = budget {
+            let started = std::time::Instant::now();
+            let rows = modular_rows(
+                graph,
+                targets,
+                &order,
+                &retained,
+                fiber,
+                context,
+                max_work,
+                &mut report,
+            )?;
+            report.modular_seconds = started.elapsed().as_secs_f64();
+            match rows {
+                Ok(rows) => {
+                    report.modular = true;
+                    return Ok((assemble(graph, targets, rows, guards)?, report));
+                }
+                Err(reason) => report.declined = Some(reason),
             }
-            Err(reason) => report.declined = Some(reason),
+        } else {
+            report.skipped = true;
         }
     }
+    let started = std::time::Instant::now();
     let reduction = graph.rules_of(order.iter().copied());
     let mut expander =
         Expander::on_fiber(&reduction, context, Some(fiber))?.with_substitution(substitution);
@@ -205,6 +311,7 @@ pub(crate) fn replay_graph(
             (integral, terms)
         })
         .collect::<BTreeMap<_, _>>();
+    report.exact_seconds = started.elapsed().as_secs_f64();
     Ok((assemble(graph, targets, rows, guards)?, report))
 }
 
@@ -254,6 +361,7 @@ fn modular_rows(
     retained: &ahash::HashSet<u32>,
     fiber: &EpsilonFiber,
     context: &RunContext,
+    max_work: u128,
     report: &mut ReplayReport,
 ) -> Result<std::result::Result<ExactRows, String>> {
     // Distinct coefficients of retained edges, specialized exactly once.
@@ -393,18 +501,20 @@ fn modular_rows(
     let mut telemetry = modular::Telemetry::default();
     let check = || context.cancellation.check();
     let started = std::time::Instant::now();
-    let replayed = modular::replay(&program, &mut telemetry, &check)?;
+    let replayed = modular::replay(&program, &mut telemetry, max_work, &check)?;
     let total = started.elapsed().as_secs_f64();
     report.points = telemetry.points;
     report.primes = telemetry.primes;
     report.max_degree = telemetry.max_degree;
     report.restrictions = telemetry.restrictions;
     report.forward = telemetry.forward;
+    report.admitted = telemetry.admitted;
     report.proof = ProofSummary {
         degree: telemetry.proof.max_degree,
         bits: telemetry.proof.max_bits,
         primes: telemetry.proof.primes,
         points: telemetry.proof.points,
+        work: telemetry.proof.work,
         bounds_seconds: telemetry.proof.bounds_seconds,
         check_seconds: telemetry.proof.check_seconds,
     };

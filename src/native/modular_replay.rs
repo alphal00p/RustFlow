@@ -157,6 +157,9 @@ pub(super) struct Telemetry {
     pub(super) lifting: f64,
     /// The acceptance proof's bounds and work.
     pub(super) proof: proof::ProofTelemetry,
+    /// Whether the proof's planned work was admitted, so that
+    /// reconstruction ran.
+    pub(super) admitted: bool,
 }
 
 /// Coefficient images modulo one prime, flattened.
@@ -1148,10 +1151,13 @@ pub(super) fn reconstruct(
     Ok(Ok(out))
 }
 
-/// Reconstruct and prove; `Err(Decline)` asks for exact replay.
+/// Reconstruct and prove, planning at most `max_work` proof work units
+/// ([`proof::MAX_PROOF_WORK`] when the exact replay's cost is unknown);
+/// `Err(Decline)` asks for exact replay.
 pub(super) fn replay(
     program: &Program,
     telemetry: &mut Telemetry,
+    max_work: u128,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<Rows, Decline>> {
     // Per-entry tables are allocated before the first point is sampled;
@@ -1162,14 +1168,22 @@ pub(super) fn replay(
     let started = std::time::Instant::now();
     let bounds = proof::row_bounds(program, check)?;
     telemetry.proof.bounds_seconds = started.elapsed().as_secs_f64();
-    if let Err(decline) = proof::admit(program, &bounds, &mut telemetry.proof) {
+    if let Err(decline) = proof::admit(program, &bounds, &mut telemetry.proof, max_work) {
         return Ok(Err(decline));
     }
+    telemetry.admitted = true;
     let rows = match reconstruct(program, telemetry, check)? {
         Ok(rows) => rows,
         Err(decline) => return Ok(Err(decline)),
     };
-    if let Err(decline) = proof::prove(program, &bounds, &rows, &mut telemetry.proof, check)? {
+    if let Err(decline) = proof::prove(
+        program,
+        &bounds,
+        &rows,
+        &mut telemetry.proof,
+        max_work,
+        check,
+    )? {
         return Ok(Err(decline));
     }
     Ok(Ok(rows))

@@ -633,6 +633,7 @@ fn modular_replay_reproduces_exact_replay_atom_for_atom() {
                     substitution,
                     &context,
                     mode,
+                    crate::native::ReplayBudget::default(),
                 )
                 .unwrap()
             };
@@ -653,6 +654,169 @@ fn modular_replay_reproduces_exact_replay_atom_for_atom() {
         }
     }
     assert_eq!(modular, 3 * fibers().len());
+}
+
+/// Every proof budget, from skipping modular replay to an unlimited proof,
+/// returns the rows of exact replay; only the path differs.
+#[test]
+fn every_proof_budget_returns_the_exact_rows() {
+    use crate::native::ReplayBudget;
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    prepare(&family, &targets, &Rational::from((1, 10)), &shared);
+    let dag = only_entry(&dags).current().unwrap().unwrap();
+    let (reduction, _) = dag.graph.to_parts();
+    let all = reduction.rules.keys().cloned().collect::<Vec<_>>();
+    let context = RunContext::default();
+    let substitution = backend().native_dag_profile().unwrap().substitution;
+    let modular = ReplayMode::Modular { minimum_nodes: 0 };
+    for epsilon in fibers() {
+        let fiber = EpsilonFiber {
+            symbol: family.epsilon,
+            value: epsilon.clone(),
+        };
+        let replay = |mode, budget| {
+            let (replayed, report) = crate::native::replay_graph(
+                &dag.graph,
+                &all,
+                &fiber,
+                substitution,
+                &context,
+                mode,
+                budget,
+            )
+            .unwrap();
+            let RawReplay::Reduced(reduction) = replayed else {
+                panic!("uncovered replay at epsilon={epsilon}");
+            };
+            (reduction, report)
+        };
+        let (exact, report) = replay(ReplayMode::Exact, ReplayBudget::default());
+        assert!(!report.modular && !report.skipped && report.exact_seconds > 0.0);
+        let (skipped, report) = replay(modular, ReplayBudget::Skip);
+        assert!(
+            report.skipped && !report.modular && !report.admitted,
+            "{report}"
+        );
+        assert_eq!(report.declined, None);
+        let (starved, report) = replay(modular, ReplayBudget::Work(0));
+        assert!(!report.modular && !report.admitted, "{report}");
+        assert_eq!(report.declined.as_deref(), Some("Proof"));
+        assert!(report.proof.work > 0);
+        let (proven, report) = replay(modular, ReplayBudget::Work(u128::MAX));
+        assert!(report.modular && report.admitted, "{report}");
+        assert!(report.modular_seconds > 0.0 && report.exact_seconds == 0.0);
+        for other in [&skipped, &starved, &proven] {
+            assert_eq!(exact.rules, other.rules, "epsilon={epsilon}");
+            assert_eq!(exact.residuals, other.residuals);
+            assert_eq!(exact.nonzero_conditions, other.nonzero_conditions);
+        }
+    }
+}
+
+/// The replay-cost policy: the fixed budget until the exact replay is
+/// timed, then a proof only if estimated well below it or measured faster.
+#[test]
+fn replay_costs_admit_only_proofs_cheaper_than_exact_replay() {
+    use crate::native::{ReplayBudget, ReplayCost, ReplayReport};
+    let exact = |seconds| ReplayReport {
+        exact_seconds: seconds,
+        ..Default::default()
+    };
+    let declined = |seconds, work| {
+        let mut report = exact(seconds);
+        report.declined = Some("Proof".into());
+        report.proof.work = work;
+        report
+    };
+    let modular = |seconds| ReplayReport {
+        modular: true,
+        admitted: true,
+        modular_seconds: seconds,
+        ..Default::default()
+    };
+    let unknown = ReplayCost::default();
+    assert_eq!(unknown.budget(), ReplayBudget::default());
+    let work = |cost: &ReplayCost| match cost.budget() {
+        ReplayBudget::Work(work) => work,
+        ReplayBudget::Skip => 0,
+    };
+    // A proof estimated at 1.2 s (1e8 units) against 10 s exact is
+    // attempted within 0.8 of the exact replay; at 120 s it is not.
+    let mut cheap = ReplayCost::default();
+    cheap.record(&declined(10.0, 100_000_000));
+    assert_eq!(work(&cheap), (0.8 * 10.0 / 12e-9) as u128);
+    let mut dear = ReplayCost::default();
+    dear.record(&declined(10.0, 10_000_000_000));
+    assert_eq!(dear.budget(), ReplayBudget::Skip);
+    // A proven replay measured faster keeps its budget; slower skips.
+    cheap.record(&modular(4.0));
+    assert_eq!(cheap.estimate, None);
+    assert_eq!(work(&cheap), (2.0 * 10.0 / 12e-9) as u128);
+    let mut slow = cheap;
+    slow.record(&modular(11.0));
+    assert_eq!(slow.budget(), ReplayBudget::Skip);
+    // An admitted replay that declined after reconstruction cost more
+    // than the exact replay alone.
+    let mut wasted = ReplayCost::default();
+    let mut report = exact(3.0);
+    report.admitted = true;
+    report.modular_seconds = 0.5;
+    report.declined = Some("Verification".into());
+    wasted.record(&report);
+    assert_eq!(wasted.modular, Some(3.5));
+    assert_eq!(wasted.budget(), ReplayBudget::Skip);
+    // Tiny exact replays never lower the default budget.
+    let mut tiny = ReplayCost::default();
+    tiny.record(&exact(1e-6));
+    assert_eq!(tiny.budget(), ReplayBudget::default());
+}
+
+/// A target set measured cheaper to replay exactly skips modular replay on
+/// later fibers, and still reduces like a fresh sampled reduction.
+#[test]
+fn measured_costs_choose_the_replay_path_on_later_fibers() {
+    TEST_REPLAY.set(Some(ReplayMode::Modular { minimum_nodes: 0 }));
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    TEST_REPLAY.set(None);
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let fibers = fibers();
+    prepare(&family, &targets, &fibers[0], &shared);
+    let entry = only_entry(&dags);
+    let recorded = entry.costs.lock().unwrap().clone();
+    assert!(!recorded.is_empty());
+    assert!(
+        recorded.values().all(|c| c.modular.is_some()),
+        "{recorded:?}"
+    );
+    // Pretend every target set replayed far faster exactly than modularly.
+    for cost in entry.costs.lock().unwrap().values_mut() {
+        cost.exact = Some(1e-9);
+        cost.modular = Some(f64::INFINITY);
+    }
+    let before = dags.stats();
+    for epsilon in &fibers[1..] {
+        let replayed = prepare(&family, &targets, epsilon, &shared);
+        let fresh = prepare(&family, &targets, epsilon, &RunContext::default());
+        assert_same_system(&replayed, &fresh);
+    }
+    let after = dags.stats();
+    // Seeded target sets replay exactly from now on; target sets first met
+    // on a later fiber start from the default budget.
+    let costs = entry.costs.lock().unwrap();
+    for key in recorded.keys() {
+        assert_eq!(costs[key].modular, Some(f64::INFINITY), "{:?}", costs[key]);
+    }
+    assert!(after.modular_skips > before.modular_skips, "{after:?}");
+    assert_eq!(
+        after.modular_skips - before.modular_skips + after.modular_replays - before.modular_replays,
+        after.replays - before.replays,
+        "{after:?}"
+    );
 }
 
 /// The compact graph converts back to the searched rules losslessly.

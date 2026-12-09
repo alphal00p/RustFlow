@@ -32,7 +32,9 @@
 //! operation: it never touches another family's entry or the sample workers'
 //! pool, so waiting cannot deadlock.
 use super::*;
-use crate::native::{EpsilonFiber, ExactSubstitution, RawGraph, RawReplay, RawSearch, ReplayMode};
+use crate::native::{
+    EpsilonFiber, ExactSubstitution, RawGraph, RawReplay, RawSearch, ReplayCost, ReplayMode,
+};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
@@ -125,11 +127,31 @@ struct DagEntry {
     last_use: AtomicU64,
     // The family name and a short digest of its typed key, for reports.
     label: String,
+    // Measured replay costs by target set ([`request_key`]), which choose
+    // between modular and exact replay on later fibers.
+    costs: Mutex<ahash::HashMap<[u8; 32], ReplayCost>>,
 }
+
+/// Target sets whose replay costs one entry remembers.
+const MAX_COSTS: usize = 4096;
 
 impl DagEntry {
     fn current(&self) -> Result<Option<Arc<RawDag>>> {
         Ok(self.snapshot.lock().map_err(poisoned)?.clone())
+    }
+
+    fn cost(&self, key: &[u8; 32]) -> Result<ReplayCost> {
+        let costs = self.costs.lock().map_err(poisoned)?;
+        Ok(costs.get(key).copied().unwrap_or_default())
+    }
+
+    fn record_cost(&self, key: [u8; 32], report: &crate::native::ReplayReport) -> Result<()> {
+        let mut costs = self.costs.lock().map_err(poisoned)?;
+        if costs.len() >= MAX_COSTS && !costs.contains_key(&key) {
+            costs.clear();
+        }
+        costs.entry(key).or_default().record(report);
+        Ok(())
     }
 }
 
@@ -145,6 +167,8 @@ pub(crate) struct DagStats {
     pub(crate) replays: usize,
     pub(crate) modular_replays: usize,
     pub(crate) modular_declines: usize,
+    /// Replays that skipped modular replay, measured costlier.
+    pub(crate) modular_skips: usize,
     pub(crate) fallbacks: usize,
     pub(crate) evictions: usize,
     pub(crate) bytes: usize,
@@ -589,6 +613,8 @@ impl<'a> DagBackend<'a> {
             symbol: family.epsilon,
             value: self.epsilon.clone(),
         };
+        let key = request_key(targets);
+        let budget = entry.cost(&key)?.budget();
         let mut requested = targets.to_vec();
         for _ in 0..=MAX_EXTENSIONS {
             let dag = self.covering(&entry, family, &requested, &fiber, context)?;
@@ -600,15 +626,18 @@ impl<'a> DagBackend<'a> {
                 self.profile.substitution,
                 context,
                 self.dags.replay,
+                budget,
             )
             .map_err(|e| self.fail(e))?;
             drop(dag);
             match replayed {
                 RawReplay::Reduced(reduction) => {
+                    entry.record_cost(key, &report)?;
                     self.dags.record(|stats| {
                         stats.replays += 1;
                         stats.modular_replays += usize::from(report.modular);
                         stats.modular_declines += usize::from(report.declined.is_some());
+                        stats.modular_skips += usize::from(report.skipped);
                     });
                     context.emit(Progress::Stage {
                         name: format!(
