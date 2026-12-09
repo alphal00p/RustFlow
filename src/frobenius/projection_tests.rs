@@ -500,3 +500,220 @@ fn refined_basis_does_not_accept_a_bucket_above_the_check_ceiling() -> Result<()
     assert_eq!(projected.divergences[0].bucket, (Rational::from(-1), 0));
     Ok(())
 }
+
+/// `y0 = c0 eta + c1 f` on the weight `1/eta`: the finite part is `c0`
+/// and the `eta^-1` bucket is `c1 f`.
+fn zero_constant_basis(p: Precision, f: i64) -> FrobeniusBasis {
+    FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.zero(), p.zero()]], vec![vec![p.i(1), p.zero()]]],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.i(f), p.zero()]], vec![vec![p.zero(), p.zero()]]],
+            },
+        ],
+    }
+}
+
+/// Endpoint constants matched from values accurate to the evaluation's
+/// working precision (not to its arithmetic precision) carry that accuracy:
+/// an analytically zero constant below it is zero, one above it stays
+/// ambiguous with a retry sized from the accuracy, and the same tiny
+/// amplitude alone is still a genuine divergence.
+#[test]
+fn a_constant_below_the_accuracy_target_is_zero_and_above_it_stays_ambiguous() -> Result<()> {
+    let eta = symbol!("projection_accuracy_tests::eta");
+    let eps = symbol!("projection_accuracy_tests::eps");
+    let p = Precision::decimal(150)?;
+    let accuracy = Precision::decimal(60)?.bits;
+    let basis = zero_constant_basis(p, 1);
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::new()];
+    let project = |constants: &[C], accuracy: Option<u32>| {
+        project_limit_terms_at_accuracy(
+            &basis,
+            constants,
+            None,
+            &weights,
+            eps,
+            eta,
+            &ahash::HashMap::default(),
+            50,
+            None,
+            accuracy,
+        )
+    };
+    let below = C::new(p.tolerance(80), p.real(0));
+    // Exact constants: 10^-80 is far above the 150-digit rounding.
+    let exact = project(&[p.i(1), below.clone()], None)?;
+    assert!(exact.divergences.len() == 1 && exact.divergences[0].ambiguous);
+    // An accuracy at or above the basis precision changes nothing.
+    let same = project(&[p.i(1), below.clone()], Some(p.bits + 100))?;
+    assert!(same.divergences.len() == 1 && same.divergences[0].ambiguous);
+    // At a 60-digit working precision, 10^-80 cannot be told from zero.
+    let accepted = project(&[p.i(1), below.clone()], Some(accuracy))?;
+    assert!(
+        accepted.divergences.is_empty(),
+        "{:?}",
+        accepted.divergences
+    );
+    assert!(p.close(&accepted.value, &p.i(1), 100));
+    // 10^-55 is above the working precision: still ambiguous, and its retry
+    // asks for the digits above the target, not for the check digits.
+    let above = C::new(p.tolerance(55), p.real(0));
+    let ambiguous = project(&[p.i(1), above.clone()], Some(accuracy))?;
+    assert!(ambiguous.divergences.len() == 1 && ambiguous.divergences[0].ambiguous);
+    let excess = ambiguous.divergences[0].excess_digits;
+    assert!(excess > 3.0 && excess < 8.0, "{excess}");
+    let arithmetic = project(&[p.i(1), above], None)?;
+    assert!(arithmetic.divergences[0].excess_digits > 49.0);
+    // The same tiny amplitude as the only constant is a genuine divergence.
+    let alone = project(&[p.zero(), below], Some(accuracy))?;
+    assert!(alone.divergences.len() == 1 && !alone.divergences[0].ambiguous);
+    Ok(())
+}
+
+/// The working precision never discards a tiny divergent weight on a nonzero
+/// constant (`10^-100/eta` on `y = 1`), keeps `(10^-100, 1)` on
+/// `(1/eta, 1)` ambiguous whenever the target resolves `10^-100`, and is
+/// capped at the check ceiling.
+#[test]
+fn the_accuracy_target_keeps_tiny_weights_and_resolvable_constants_divergent() -> Result<()> {
+    let eta = symbol!("projection_accuracy_tests::eta");
+    let eps = symbol!("projection_accuracy_tests::eps");
+    let p = Precision::decimal(150)?;
+    // A tiny weight: its own uncertainty scales with the weight.
+    let single = FrobeniusBasis {
+        precision: p,
+        columns: vec![FrobeniusColumn {
+            exponent: Atom::num(0),
+            coefficients: vec![vec![vec![p.i(1)]], vec![vec![p.zero()]]],
+        }],
+    };
+    let tiny_weight =
+        Atom::num(Rational::from((Integer::one(), Integer::from(10).pow(100)))) / Atom::var(eta);
+    for digits in [20, 60, 120] {
+        let projected = project_limit_terms_at_accuracy(
+            &single,
+            &[p.i(1)],
+            None,
+            std::slice::from_ref(&tiny_weight),
+            eps,
+            eta,
+            &ahash::HashMap::default(),
+            50,
+            None,
+            Some(Precision::decimal(digits)?.bits),
+        )?;
+        assert_eq!(projected.divergences.len(), 1);
+        assert!(!projected.divergences[0].ambiguous);
+        assert!(projected.divergences[0].cancelled_digits < 1.0);
+    }
+    // A lone tiny constant beside a larger one.
+    let identity = |i: usize| FrobeniusColumn {
+        exponent: Atom::num(0),
+        coefficients: vec![
+            vec![(0..2).map(|j| p.i(i64::from(i == j))).collect()],
+            vec![vec![p.zero(), p.zero()]],
+        ],
+    };
+    let pair = FrobeniusBasis {
+        precision: p,
+        columns: vec![identity(0), identity(1)],
+    };
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
+    let constants = [C::new(p.tolerance(100), p.real(0)), p.i(1)];
+    let project = |accuracy: u32| {
+        project_limit_terms_at_accuracy(
+            &pair,
+            &constants,
+            Some(&constants),
+            &weights,
+            eps,
+            eta,
+            &ahash::HashMap::default(),
+            50,
+            None,
+            Some(accuracy),
+        )
+    };
+    for digits in [102, 120] {
+        let resolved = project(Precision::decimal(digits)?.bits)?;
+        assert!(resolved.divergences.len() == 1 && resolved.divergences[0].ambiguous);
+        assert!(resolved.divergences[0].cancelled_digits < 1.0);
+    }
+    // At 98 digits, 10^-100 is just below the working precision.
+    assert!(
+        project(Precision::decimal(98)?.bits)?
+            .divergences
+            .is_empty()
+    );
+    // An evaluation accurate to 60 digits cannot resolve 10^-100; its
+    // finite value 1 is the same whether that constant is 0 or 10^-100.
+    let unresolved = project(Precision::decimal(60)?.bits)?;
+    assert!(
+        unresolved.divergences.is_empty(),
+        "{:?}",
+        unresolved.divergences
+    );
+    assert!(p.close(&unresolved.value, &p.i(1), 100));
+    // A coarse target is capped at the ceiling: 10^-45 at 50 check digits
+    // is above it and remains a definite divergence.
+    let coarse = project_limit_terms_at_accuracy(
+        &zero_constant_basis(p, 1),
+        &[p.i(1), C::new(p.tolerance(45), p.real(0))],
+        None,
+        &[Atom::num(1) / Atom::var(eta), Atom::new()],
+        eps,
+        eta,
+        &ahash::HashMap::default(),
+        50,
+        None,
+        Some(Precision::decimal(10)?.bits),
+    )?;
+    assert!(coarse.divergences.len() == 1 && !coarse.divergences[0].ambiguous);
+    Ok(())
+}
+
+/// D144 at `da02de85` (sector protocol, first fit grid): 124 working
+/// digits, 160 arithmetic guard digits, 85 check digits. An analytically
+/// zero endpoint constant left at `~10^-131` of the largest one, on a
+/// pole factor of `7.4 10^5`, gives a `~10^-125` bucket that no arithmetic
+/// retry shrinks. Judged by the arithmetic rounding it was ambiguous with
+/// an 85-digit excess; judged by the working precision it is zero.
+#[test]
+fn an_analytically_zero_constant_at_the_transport_accuracy_is_zero() -> Result<()> {
+    let eta = symbol!("projection_accuracy_tests::eta");
+    let eps = symbol!("projection_accuracy_tests::eps");
+    let p = Precision::decimal(124 + 160)?;
+    let accuracy = Precision::decimal(124)?.bits;
+    let check_digits = accuracy / 5;
+    assert_eq!(check_digits, 85);
+    let basis = zero_constant_basis(p, 740_000);
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::new()];
+    let constants = [p.i(1), C::new(p.tolerance(131), p.real(0))];
+    let project = |accuracy: Option<u32>| {
+        project_limit_terms_at_accuracy(
+            &basis,
+            &constants,
+            Some(&constants),
+            &weights,
+            eps,
+            eta,
+            &ahash::HashMap::default(),
+            check_digits,
+            None,
+            accuracy,
+        )
+    };
+    let before = project(None)?;
+    assert!(before.divergences.len() == 1 && before.divergences[0].ambiguous);
+    assert!(before.divergences[0].excess_digits > 84.0);
+    let after = project(Some(accuracy))?;
+    assert!(after.divergences.is_empty(), "{:?}", after.divergences);
+    assert!(p.close(&after.value, &p.i(1), 120));
+    Ok(())
+}

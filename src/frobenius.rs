@@ -1060,7 +1060,7 @@ pub(crate) struct Divergence {
     pub(crate) excess_digits: f64,
     /// The bucket is within what noise in the constants at the transport
     /// tolerance could leave there (`|w f| max|c|`), but neither cancelled
-    /// through the check digits nor within the constants' own arithmetic
+    /// through the check digits nor within the constants' own accuracy
     /// and truncation uncertainty: it might be a numerical zero carried
     /// from imprecise boundary data or a genuine tiny pole such as
     /// `10^-100 / eta`. Only a higher-precision repetition can tell: a
@@ -1182,6 +1182,10 @@ struct BucketSums {
 /// ceiling or a genuine pole (a nonzero entry, or a tiny nonzero constant)
 /// does not pass and is classified as before. Every remaining failing
 /// divergent bucket is reported in `divergences`.
+///
+/// The constants' own uncertainty is the rounding of the basis precision:
+/// constants given exactly. See [`project_limit_terms_at_accuracy`] for
+/// constants that are only as accurate as an evaluation's working precision.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_limit_terms(
     basis: &FrobeniusBasis,
@@ -1194,6 +1198,61 @@ pub(crate) fn project_limit_terms(
     check_digits: u32,
     refined: Option<RefinedBasis<'_>>,
 ) -> Result<ProjectedLimit> {
+    project_limit_terms_at_accuracy(
+        basis,
+        constants,
+        reference,
+        weights,
+        epsilon,
+        eta,
+        parameters,
+        check_digits,
+        refined,
+        None,
+    )
+}
+
+/// [`project_limit_terms`] for constants matched from values that are
+/// accurate only to `accuracy` bits relative to the largest constant: the
+/// working precision (`digits + guard_digits`) of an ordinary evaluation.
+/// Its transport is checked at `max(digits + 8, digits + guard_digits - 10)`
+/// digits, and its arithmetic guard digits are scratch that never tighten a
+/// target. Each constant's own uncertainty is then at least
+/// `2^(16 - accuracy) max|c|` (`10^-working max|c|`, since
+/// [`Precision::decimal`] adds 16 bits) rather than the rounding of the
+/// larger arithmetic precision.
+///
+/// An analytically zero constant matched from such values is left at the
+/// accuracy of the transport and boundary data, not at the arithmetic
+/// rounding: more arithmetic digits do not shrink it, and a refined basis
+/// (same constants) does not either. Within that uncertainty no evaluation
+/// at this accuracy can tell it from zero, so the bucket it feeds is
+/// accepted exactly as a bucket within the arithmetic rounding always was.
+///
+/// The acceptance is still `|bucket| <= sum_j |w f_j| delta_j`, capped at
+/// the check ceiling, with `delta_j` only ever larger than before and the
+/// projected value untouched. A tiny weight on a nonzero constant
+/// (`10^-100/eta` on `y = 1`) stays uncancelled: its own uncertainty scales
+/// with the same tiny weight. A tiny nonzero constant on a divergent weight
+/// (`(10^-100, 1)` on `(1/eta, 1)`) is accepted as a numerical zero only
+/// below the working precision, such as in a 60-digit evaluation, whose
+/// finite value is the same either way; above it, it stays ambiguous and
+/// is retried by its excess over the working precision.
+/// `None`, or an `accuracy` at or above the basis precision, is
+/// [`project_limit_terms`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_limit_terms_at_accuracy(
+    basis: &FrobeniusBasis,
+    constants: &[C],
+    reference: Option<&[C]>,
+    weights: &[Atom],
+    epsilon: Symbol,
+    eta: Symbol,
+    parameters: &ahash::HashMap<Atom, C>,
+    check_digits: u32,
+    refined: Option<RefinedBasis<'_>>,
+    accuracy: Option<u32>,
+) -> Result<ProjectedLimit> {
     basis.validate()?;
     let p = basis.precision;
     let BucketSums {
@@ -1205,16 +1264,17 @@ pub(crate) fn project_limit_terms(
         reference_value,
         scale,
     } = bucket_sums(
-        basis, constants, reference, weights, epsilon, eta, parameters,
+        basis, constants, reference, weights, epsilon, eta, parameters, accuracy,
     )?;
     let mut refined_terms: Option<(u32, BTreeMap<(Rational, usize), C>)> = None;
     // A divergent bucket is accepted as zero only if nothing entered it,
     // or its sum is within the tolerance of the physical value's scale (at
     // least one) and either
     // - cancelled through the check digits among its own terms, or
-    // - within its constants' own uncertainty (working-precision rounding
-    //   relative to the largest constant, or the change from the reference
-    //   constants).
+    // - within its constants' own uncertainty (the rounding of the basis
+    //   precision, or of the evaluation's working precision when `accuracy`
+    //   is given, relative to the largest constant, or the change from the
+    //   reference constants).
     // A sum within only what noise at the tolerance in every constant
     // could leave (`|w f| max|c|`) is ambiguous: a tiny weight on a nonzero
     // constant, such as `10^-100/eta` beside a unit constant, looks the
@@ -1263,7 +1323,7 @@ pub(crate) fn project_limit_terms(
                                 .all(|(a, b)| a.exponent == b.exponent)
                         {
                             let sums = bucket_sums(
-                                fine, constants, None, weights, epsilon, eta, parameters,
+                                fine, constants, None, weights, epsilon, eta, parameters, None,
                             )?;
                             (fine.precision.bits, sums.terms)
                         } else {
@@ -1328,6 +1388,7 @@ fn bucket_sums(
     epsilon: Symbol,
     eta: Symbol,
     parameters: &ahash::HashMap<Atom, C>,
+    accuracy: Option<u32>,
 ) -> Result<BucketSums> {
     let p = basis.precision;
     if constants.len() != basis.columns.len()
@@ -1342,15 +1403,17 @@ fn bucket_sums(
     // largest constant, the size an input-noise zero could leave there.
     let mut factors: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
     // Per divergent bucket, `sum |weight * basis| delta_j` with `delta_j`
-    // constant `j`'s own uncertainty: the rounding of the working precision
-    // relative to the largest constant, or its change from the reference
-    // constants (the truncation it carries), whichever is larger.
+    // constant `j`'s own uncertainty: the rounding of the basis precision,
+    // or of the coarser `accuracy` the constants were matched at, relative
+    // to the largest constant, or its change from the reference constants
+    // (the truncation it carries), whichever is larger.
     let mut uncertainties: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
     let largest = constants
         .iter()
         .map(|c| p.norm(c))
         .fold(p.real(0), |a, b| if b > a { b } else { a });
-    let roundoff = p.powi(&p.i(2), 16 - i64::from(p.bits)).re * &largest;
+    let rounding_bits = accuracy.map_or(p.bits, |bits| bits.min(p.bits));
+    let roundoff = p.powi(&p.i(2), 16 - i64::from(rounding_bits)).re * &largest;
     let own = |j: usize| -> Float {
         let change = reference.map_or_else(|| p.real(0), |r| p.norm(&p.sub(&constants[j], &r[j])));
         if change > roundoff {

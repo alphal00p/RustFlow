@@ -824,8 +824,15 @@ impl PreparedFlow {
             .evaluate(pt, &transport_parameters, options.series_order, context)?;
         self.lift_exponents(&mut endpoint, false)?;
         ensure_generic_indicial(&endpoint, &transport_parameters)?;
-        let endpoint_check_digits =
-            Precision::decimal(digits - options.arithmetic_guard_digits)?.bits / 5;
+        // The working precision of this evaluation (`digits + guard_digits`).
+        // Transport is checked at `max(digits + 8, digits + guard_digits -
+        // 10)` digits and the arithmetic guard digits are scratch: matched
+        // endpoint constants are no more accurate than about this, whatever
+        // the arithmetic precision.
+        // A divergent bucket below it is a numerical zero (see
+        // `frobenius::project_limit_terms_at_accuracy`).
+        let accuracy = Precision::decimal(digits - options.arithmetic_guard_digits)?;
+        let endpoint_check_digits = accuracy.bits / 5;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
         let weights = self
@@ -897,7 +904,7 @@ impl PreparedFlow {
                     weights
                         .iter()
                         .map(|weights| {
-                            frobenius::project_limit_terms(
+                            frobenius::project_limit_terms_at_accuracy(
                                 &endpoint,
                                 constants,
                                 Some(reference),
@@ -907,6 +914,7 @@ impl PreparedFlow {
                                 &transport_parameters,
                                 endpoint_check_digits,
                                 Some(&refine),
+                                Some(accuracy.bits),
                             )
                         })
                         .collect()
