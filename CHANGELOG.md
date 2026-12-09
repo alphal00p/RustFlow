@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Fixed
+- Check every divergent bucket of every target before accepting a physical limit, and cap the refined-basis shortcut at the check ceiling.
+  - `frobenius::project_limit_terms` now collects every failing divergent bucket (`ProjectedLimit::divergences`) instead of stopping at the first, and requires `norm <= tol * max(scale, 1)` (with at least two added bits) before accepting a refined-basis shrinkage. An earlier ambiguous bucket that resolves to zero on retry can no longer hide a later genuine pole or second ambiguous bucket on the same target, and basis rounding above the check ceiling cannot mask a pole or pass an out-of-tolerance coarse finite part.
+  - `PreparedFlow::evaluate_once` (`resolve_projected_limits`) evaluates every divergent bucket across all targets before returning: any definite accuracy failure takes precedence over a precision retry, and ambiguous buckets on multiple targets are recorded together so they resolve in a single precision retry instead of consuming one retry per target.
 - Trim refined endpoint evaluations, release finished defect rows early, and share a table-wide prefetch memory budget.
   - When a divergent physical-limit bucket triggers the higher-precision endpoint basis check
     (`project_limit_terms(.., refined)`), the refined basis is evaluated only through

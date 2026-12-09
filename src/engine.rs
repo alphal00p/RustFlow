@@ -75,6 +75,83 @@ impl Ambiguity {
     }
 }
 
+/// Decide every divergent bucket of every projected target limit before
+/// accepting the finite parts. A definite accuracy failure on any bucket
+/// takes precedence over a precision retry, and every target's ambiguous
+/// buckets are resolved in the same pass so multi-target ambiguities share
+/// one retry.
+fn resolve_projected_limits(
+    limits: Vec<frobenius::ProjectedLimit>,
+    p: Precision,
+    transport_bits: u32,
+    ambiguity: Option<&Ambiguity>,
+) -> Result<Vec<ComplexFloat>> {
+    let mut values = Vec::with_capacity(limits.len());
+    let mut reject: Option<String> = None;
+    let mut retry: Option<(u32, String)> = None;
+    let mut record_retry = |divergence: &frobenius::Divergence| {
+        let minimum_bits = transport_bits.saturating_add(transport_profile::bits_for_digits(
+            divergence.excess_digits + 8.0,
+        ));
+        match &mut retry {
+            Some((bits, context)) => {
+                if minimum_bits > *bits {
+                    *bits = minimum_bits;
+                    *context = divergence.message.clone();
+                }
+            }
+            None => retry = Some((minimum_bits, divergence.message.clone())),
+        }
+    };
+    for (target, limit) in limits.into_iter().enumerate() {
+        for divergence in &limit.divergences {
+            if divergence.ambiguous {
+                // Neither cancelled nor within the constants' own
+                // uncertainty, yet within what imprecise constants could
+                // leave: repeat at higher precision, where a numerical
+                // zero shrinks and a genuine pole persists.
+                match ambiguity.map_or(Resolution::Reject, |a| {
+                    a.resolve(target, divergence, transport_bits)
+                }) {
+                    Resolution::Zero => {}
+                    Resolution::Retry => record_retry(divergence),
+                    Resolution::Reject => {
+                        reject.get_or_insert_with(|| {
+                            format!(
+                                "{} (persists at {} bits, or no precision retry remains)",
+                                divergence.message, transport_bits
+                            )
+                        });
+                    }
+                }
+            } else if divergence.cancelled_digits
+                >= transport_profile::PRECISION_LIMITED_CANCELLATION_DIGITS
+            {
+                // Terms that cancelled through many digits and still miss
+                // the tolerance carry rounding, not a physical divergence:
+                // ask for more digits at the same tolerance.
+                record_retry(divergence);
+            } else {
+                // Too little cancellation for rounding: a genuine
+                // divergence of the target, never a finite part.
+                reject.get_or_insert_with(|| divergence.message.clone());
+            }
+        }
+        // Return values at the evaluation precision.
+        values.push(p.round(&limit.value));
+    }
+    if let Some(message) = reject {
+        return Err(Error::Accuracy(message));
+    }
+    if let Some((minimum_bits, context)) = retry {
+        return Err(Error::InsufficientPrecision {
+            minimum_bits,
+            context,
+        });
+    }
+    Ok(values)
+}
+
 pub struct PreparedFlow {
     pub family: IntegralFamily,
     pub reduced: ReducedSystem,
@@ -836,55 +913,7 @@ impl PreparedFlow {
                 },
                 stage,
             )?;
-            checked
-                .values
-                .into_iter()
-                .enumerate()
-                .map(|(target, limit)| match limit.divergence {
-                    // Neither cancelled nor within the constants' own
-                    // uncertainty, yet within what imprecise constants could
-                    // leave: repeat at higher precision, where a numerical
-                    // zero shrinks and a genuine pole persists.
-                    Some(divergence) if divergence.ambiguous => {
-                        match ambiguity.map_or(Resolution::Reject, |a| {
-                            a.resolve(target, &divergence, pt.bits)
-                        }) {
-                            Resolution::Zero => Ok(p.round(&limit.value)),
-                            Resolution::Retry => Err(Error::InsufficientPrecision {
-                                minimum_bits: pt.bits.saturating_add(
-                                    transport_profile::bits_for_digits(
-                                        divergence.excess_digits + 8.0,
-                                    ),
-                                ),
-                                context: divergence.message,
-                            }),
-                            Resolution::Reject => Err(Error::Accuracy(format!(
-                                "{} (persists at {} bits, or no precision retry remains)",
-                                divergence.message, pt.bits
-                            ))),
-                        }
-                    }
-                    // Terms that cancelled through many digits and still miss
-                    // the tolerance carry rounding, not a physical divergence:
-                    // ask for more digits at the same tolerance.
-                    Some(divergence)
-                        if divergence.cancelled_digits
-                            >= transport_profile::PRECISION_LIMITED_CANCELLATION_DIGITS =>
-                    {
-                        Err(Error::InsufficientPrecision {
-                            minimum_bits: pt.bits.saturating_add(
-                                transport_profile::bits_for_digits(divergence.excess_digits + 8.0),
-                            ),
-                            context: divergence.message,
-                        })
-                    }
-                    // Too little cancellation for rounding: a genuine
-                    // divergence of the target, never a finite part.
-                    Some(divergence) => Err(Error::Accuracy(divergence.message)),
-                    // Return values at the evaluation precision.
-                    None => Ok(p.round(&limit.value)),
-                })
-                .collect::<Result<Vec<_>>>()?
+            resolve_projected_limits(checked.values, p, pt.bits, ambiguity)?
         } else {
             let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
             let deficit = frobenius::defect::defect_deficit(
@@ -1946,6 +1975,174 @@ mod ambiguity_tests {
             partial.resolve(0, &divergence(-97.0), 800),
             Resolution::Reject
         );
+    }
+
+    fn bucket_divergence(
+        power: i64,
+        ambiguous: bool,
+        amplitude_digits: f64,
+        excess_digits: f64,
+    ) -> frobenius::Divergence {
+        frobenius::Divergence {
+            message: format!("bucket eta^{power}"),
+            cancelled_digits: 0.0,
+            excess_digits,
+            ambiguous,
+            bucket: (Rational::from(power), 0),
+            amplitude_digits,
+        }
+    }
+
+    fn limit_with(
+        p: Precision,
+        value: i64,
+        divergences: Vec<frobenius::Divergence>,
+    ) -> frobenius::ProjectedLimit {
+        frobenius::ProjectedLimit {
+            value: p.i(value),
+            reference: None,
+            scale: p.real(1),
+            divergences,
+        }
+    }
+
+    /// A shrinking ambiguous bucket must never hide a later genuine pole or
+    /// persistent ambiguous bucket on the same target.
+    #[test]
+    fn resolved_ambiguous_bucket_never_hides_later_divergences_on_same_target() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        // Counterexample 1: ambiguous (-2, 0) before a definite O(1) pole (-1, 0).
+        let ambiguity = Ambiguity::default();
+        ambiguity.retry.set(true);
+        let result = resolve_projected_limits(
+            vec![limit_with(
+                p,
+                7,
+                vec![
+                    bucket_divergence(-2, true, -90.0, 5.0),
+                    bucket_divergence(-1, false, 0.0, 50.0),
+                ],
+            )],
+            p,
+            400,
+            Some(&ambiguity),
+        );
+        assert!(matches!(result, Err(Error::Accuracy(_))), "{result:?}");
+
+        // Counterexample 2: two ambiguous buckets on the same target; (-2, 0)
+        // shrinks like rounding while (-1, 0) persists.
+        let ambiguity = Ambiguity::default();
+        ambiguity.retry.set(true);
+        let attempt0 = resolve_projected_limits(
+            vec![limit_with(
+                p,
+                7,
+                vec![
+                    bucket_divergence(-2, true, -90.0, 4.0),
+                    bucket_divergence(-1, true, -100.0, 9.0),
+                ],
+            )],
+            p,
+            400,
+            Some(&ambiguity),
+        );
+        assert!(
+            matches!(attempt0, Err(Error::InsufficientPrecision { .. })),
+            "{attempt0:?}"
+        );
+        let attempt1 = resolve_projected_limits(
+            vec![limit_with(
+                p,
+                7,
+                vec![
+                    bucket_divergence(-2, true, -150.0, 4.0),
+                    bucket_divergence(-1, true, -100.1, 9.0),
+                ],
+            )],
+            p,
+            600,
+            Some(&ambiguity),
+        );
+        assert!(matches!(attempt1, Err(Error::Accuracy(_))), "{attempt1:?}");
+
+        // When both ambiguous buckets shrink with the added precision, the
+        // finite part is accepted.
+        let both_shrink = Ambiguity::default();
+        both_shrink.retry.set(true);
+        assert!(matches!(
+            resolve_projected_limits(
+                vec![limit_with(
+                    p,
+                    7,
+                    vec![
+                        bucket_divergence(-2, true, -90.0, 4.0),
+                        bucket_divergence(-1, true, -100.0, 9.0),
+                    ],
+                )],
+                p,
+                400,
+                Some(&both_shrink),
+            ),
+            Err(Error::InsufficientPrecision { .. })
+        ));
+        both_shrink.retry.set(false);
+        let values = resolve_projected_limits(
+            vec![limit_with(
+                p,
+                7,
+                vec![
+                    bucket_divergence(-2, true, -150.0, 4.0),
+                    bucket_divergence(-1, true, -160.0, 9.0),
+                ],
+            )],
+            p,
+            600,
+            Some(&both_shrink),
+        )?;
+        assert_eq!(values, vec![p.i(7)]);
+        Ok(())
+    }
+
+    /// Ambiguous buckets on several targets are recorded in the same pass and
+    /// resolve together on one precision retry.
+    #[test]
+    fn ambiguous_buckets_across_targets_share_a_single_retry() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        let ambiguity = Ambiguity::default();
+        ambiguity.retry.set(true);
+        let attempt0 = resolve_projected_limits(
+            vec![
+                limit_with(p, 11, vec![bucket_divergence(-1, true, -90.0, 3.0)]),
+                limit_with(p, 13, vec![bucket_divergence(-2, true, -95.0, 12.0)]),
+                limit_with(p, 17, vec![bucket_divergence(-1, true, -88.0, 5.0)]),
+            ],
+            p,
+            400,
+            Some(&ambiguity),
+        );
+        match attempt0 {
+            Err(Error::InsufficientPrecision { minimum_bits, .. }) => {
+                assert_eq!(
+                    minimum_bits,
+                    400 + transport_profile::bits_for_digits(12.0 + 8.0)
+                );
+            }
+            other => panic!("expected combined retry, got {other:?}"),
+        }
+        // One retry suffices for all three targets even with no further retry.
+        ambiguity.retry.set(false);
+        let values = resolve_projected_limits(
+            vec![
+                limit_with(p, 11, vec![bucket_divergence(-1, true, -150.0, 3.0)]),
+                limit_with(p, 13, vec![bucket_divergence(-2, true, -155.0, 12.0)]),
+                limit_with(p, 17, vec![bucket_divergence(-1, true, -148.0, 5.0)]),
+            ],
+            p,
+            600,
+            Some(&ambiguity),
+        )?;
+        assert_eq!(values, vec![p.i(11), p.i(13), p.i(17)]);
+        Ok(())
     }
 }
 

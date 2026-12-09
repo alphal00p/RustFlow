@@ -161,11 +161,11 @@ fn same_projection(a: &Result<ProjectedLimit>, b: &Result<ProjectedLimit>) -> bo
                     (None, None) => true,
                     _ => false,
                 }
-                && match (&a.divergence, &b.divergence) {
-                    (Some(x), Some(y)) => x.message == y.message && x.bucket == y.bucket,
-                    (None, None) => true,
-                    _ => false,
-                }
+                && a.divergences.len() == b.divergences.len()
+                && a.divergences
+                    .iter()
+                    .zip(&b.divergences)
+                    .all(|(x, y)| x.message == y.message && x.bucket == y.bucket)
         }
         (Err(a), Err(b)) => a.to_string() == b.to_string(),
         _ => false,

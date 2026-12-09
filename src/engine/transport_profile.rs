@@ -203,18 +203,26 @@ mod tests {
         };
         // A 1e-40 remainder of terms of size 1e10 cancelled through 50 digits.
         let remainder = p.sub(&p.i(-(10_i64.pow(10))), &C::new(p.tolerance(40), p.real(0)));
-        let rounding = project(remainder)?.divergence.expect("above the tolerance");
+        let rounding = project(remainder)?
+            .divergences
+            .into_iter()
+            .next()
+            .expect("above the tolerance");
         assert!(rounding.cancelled_digits > 49.0 && rounding.cancelled_digits < 51.0);
         assert!(rounding.excess_digits > 18.0 && rounding.excess_digits < 20.0);
         assert!(rounding.cancelled_digits >= PRECISION_LIMITED_CANCELLATION_DIGITS);
         assert!(bits_for_digits(rounding.excess_digits + 8.0) >= 64);
         // Uncancelled terms are a genuine divergence.
-        let genuine = project(p.i(3))?.divergence.expect("divergent");
+        let genuine = project(p.i(3))?
+            .divergences
+            .into_iter()
+            .next()
+            .expect("divergent");
         assert!(genuine.cancelled_digits < 1.0);
         assert!(genuine.cancelled_digits < PRECISION_LIMITED_CANCELLATION_DIGITS);
         // Exact cancellation passes with the finite part 1 + 1.
         let exact = project(p.i(-(10_i64.pow(10))))?;
-        assert!(exact.divergence.is_none());
+        assert!(exact.divergences.is_empty());
         assert!(p.close(&exact.value, &p.i(2), 90));
         Ok(())
     }

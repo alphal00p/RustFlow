@@ -1036,11 +1036,17 @@ pub(crate) fn project_limit_at_digits(
         None,
     )?;
     // A sealed projection has no precision retry to resolve an ambiguous
-    // bucket: every uncancelled divergence is an accuracy failure.
-    match projected.divergence {
-        Some(divergence) => Err(Error::Accuracy(divergence.message)),
-        None => Ok(projected.value),
+    // bucket: every uncancelled divergence is an accuracy failure. Prefer a
+    // definite divergence in the message when both are present.
+    if let Some(divergence) = projected
+        .divergences
+        .iter()
+        .find(|d| !d.ambiguous)
+        .or_else(|| projected.divergences.first())
+    {
+        return Err(Error::Accuracy(divergence.message.clone()));
     }
+    Ok(projected.value)
 }
 
 /// An uncancelled divergent coefficient of a physical-limit projection.
@@ -1075,8 +1081,9 @@ pub(crate) struct ProjectedLimit {
     /// Sum of the magnitudes of all terms added into `value`, the scale of
     /// its cancellation.
     pub(crate) scale: Float,
-    /// The uncancelled divergence of `value` above the check tolerance.
-    pub(crate) divergence: Option<Divergence>,
+    /// Uncancelled divergences of `value` above the check tolerance, in
+    /// `(power, log)` order.
+    pub(crate) divergences: Vec<Divergence>,
 }
 
 /// The same endpoint basis evaluated at a higher precision, built on first
@@ -1168,11 +1175,13 @@ struct BucketSums {
 /// A numerical endpoint basis entry that vanishes analytically is left at
 /// the rounding of the recurrence and basis transformation that built it;
 /// times a nonzero constant it looks like a pole. With a `refined` basis, a
-/// bucket that fails at the working precision is projected again on the
-/// basis evaluated at more bits, with the same constants: it is the basis's
-/// rounding, and zero, if it shrank by at least half the added bits. A
-/// genuine pole (a nonzero entry, or a tiny nonzero constant) does not
-/// shrink and is classified as before.
+/// bucket that fails at the working precision yet lies within the check
+/// ceiling (`tol * max(scale, 1)`) is projected again on the basis evaluated
+/// at more bits, with the same constants: it is the basis's rounding, and
+/// zero, if it shrank by at least half the added bits. A bucket above the
+/// ceiling or a genuine pole (a nonzero entry, or a tiny nonzero constant)
+/// does not pass and is classified as before. Every remaining failing
+/// divergent bucket is reported in `divergences`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_limit_terms(
     basis: &FrobeniusBasis,
@@ -1218,7 +1227,7 @@ pub(crate) fn project_limit_terms(
         p.real(1)
     };
     let smaller = |a: &Float, b: &Float| if a < b { a.clone() } else { b.clone() };
-    let mut divergence = None;
+    let mut divergences = Vec::new();
     for ((power, log), value) in &terms {
         if *power < Rational::zero() || *log > 0 {
             let key = (power.clone(), *log);
@@ -1239,11 +1248,13 @@ pub(crate) fn project_limit_terms(
             if norm <= cancelled || norm <= own {
                 continue;
             }
-            if let Some(refine) = refined {
+            if norm <= ceiling
+                && let Some(refine) = refined
+            {
                 if refined_terms.is_none() {
                     let fine = refine()?;
                     refined_terms = Some(
-                        if fine.precision.bits > p.bits
+                        if fine.precision.bits >= p.bits + 2
                             && fine.columns.len() == basis.columns.len()
                             && fine
                                 .columns
@@ -1261,7 +1272,7 @@ pub(crate) fn project_limit_terms(
                     );
                 }
                 if let Some((bits, fine)) = &refined_terms
-                    && *bits > p.bits
+                    && *bits >= p.bits + 2
                 {
                     let shrink = p.powi(&p.i(2), -i64::from((bits - p.bits) / 2)).re;
                     let fine = fine.get(&key).map_or_else(|| p.real(0), |v| p.norm(v));
@@ -1281,7 +1292,7 @@ pub(crate) fn project_limit_terms(
                 allowed.clone()
             };
             let digits = crate::frobenius::defect::log10_ratio;
-            divergence = Some(Divergence {
+            divergences.push(Divergence {
                 message: format!(
                     "{} physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, cancelled to {cancelled:.3e}, own uncertainty {own:.3e}, allowed {allowed:.3e} (tolerance {tolerance:.3e})",
                     if ambiguous {
@@ -1296,7 +1307,6 @@ pub(crate) fn project_limit_terms(
                 amplitude_digits: digits(&norm, &p.real(1)),
                 bucket: key,
             });
-            break;
         }
     }
     Ok(ProjectedLimit {
@@ -1305,7 +1315,7 @@ pub(crate) fn project_limit_terms(
             .unwrap_or_else(|| p.zero()),
         reference: reference.map(|_| reference_value),
         scale,
-        divergence,
+        divergences,
     })
 }
 

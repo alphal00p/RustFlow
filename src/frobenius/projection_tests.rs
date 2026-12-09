@@ -114,7 +114,8 @@ fn a_tiny_uncancelled_divergent_weight_is_never_discarded() -> Result<()> {
         50,
         None,
     )?;
-    let divergence = projected.divergence.expect("a genuine divergence");
+    assert_eq!(projected.divergences.len(), 1);
+    let divergence = &projected.divergences[0];
     // Nothing cancelled: not a precision limit to retry.
     assert!(divergence.cancelled_digits < 1.0, "{divergence:?}");
     assert!(matches!(
@@ -172,26 +173,33 @@ fn a_numerically_zero_constant_on_a_divergent_weight_is_accepted() -> Result<()>
     // Rounding at the working precision: 2^(8 - bits).
     let rounding = C::new(p.powi(&p.i(2), 8 - i64::from(p.bits)).re, p.real(0));
     let projected = project(&[p.i(1), rounding.clone()], None)?;
-    assert!(projected.divergence.is_none(), "{:?}", projected.divergence);
+    assert!(
+        projected.divergences.is_empty(),
+        "{:?}",
+        projected.divergences
+    );
     assert!(p.close(&projected.value, &p.i(1), 100));
     // A constant that changed by as much under truncation is within its
     // own uncertainty.
     let tiny = C::new(p.tolerance(80), p.real(0));
     let truncated = [p.i(1), p.zero()];
     let projected = project(&[p.i(1), tiny.clone()], Some(&truncated))?;
-    assert!(projected.divergence.is_none(), "{:?}", projected.divergence);
+    assert!(
+        projected.divergences.is_empty(),
+        "{:?}",
+        projected.divergences
+    );
     // Without that evidence, 10^-80 is ambiguous.
-    let ambiguous = project(&[p.i(1), tiny.clone()], None)?
-        .divergence
-        .expect("an unresolved bucket");
+    let projected = project(&[p.i(1), tiny.clone()], None)?;
+    assert_eq!(projected.divergences.len(), 1);
+    let ambiguous = &projected.divergences[0];
     assert!(ambiguous.ambiguous, "{ambiguous:?}");
     assert!((ambiguous.amplitude_digits + 80.0).abs() < 1e-6);
     assert_eq!(ambiguous.bucket, (Rational::from(-1), 0));
     // The same divergent amplitude on its own is a genuine divergence.
-    let alone = project(&[p.zero(), tiny], None)?
-        .divergence
-        .expect("divergent");
-    assert!(!alone.ambiguous);
+    let alone = project(&[p.zero(), tiny], None)?;
+    assert_eq!(alone.divergences.len(), 1);
+    assert!(!alone.divergences[0].ambiguous);
     Ok(())
 }
 
@@ -228,7 +236,8 @@ fn a_lone_tiny_divergent_constant_beside_a_larger_one_is_not_discarded() -> Resu
         50,
         None,
     )?;
-    let divergence = projected.divergence.expect("not a cancelled zero");
+    assert_eq!(projected.divergences.len(), 1);
+    let divergence = &projected.divergences[0];
     assert!(divergence.ambiguous, "{divergence:?}");
     assert!(divergence.cancelled_digits < 1.0);
     // The same basis at more bits leaves the bucket where it was: a tiny
@@ -266,9 +275,9 @@ fn a_lone_tiny_divergent_constant_beside_a_larger_one_is_not_discarded() -> Resu
         Some(&refine),
     )?;
     assert!(
-        refined.divergence.as_ref().is_some_and(|d| d.ambiguous),
+        refined.divergences.len() == 1 && refined.divergences[0].ambiguous,
         "{:?}",
-        refined.divergence
+        refined.divergences
     );
     // The sealed wrapper has no retry: an accuracy failure, not `1`.
     let sealed = project_limit_at_digits(
@@ -337,13 +346,14 @@ fn rounding_level_basis_entries_on_divergent_weights_shrink_on_a_refined_basis()
         )
     };
     let coarse = project(None)?;
-    let divergence = coarse.divergence.expect("rounding reads as a pole");
+    assert_eq!(coarse.divergences.len(), 1);
+    let divergence = &coarse.divergences[0];
     assert!(!divergence.ambiguous, "{divergence:?}");
     let fine_precision = Precision::decimal(250)?;
     let fine = basis_at(fine_precision, rounding(fine_precision));
     let refine = || -> Result<&FrobeniusBasis> { Ok(&fine) };
     let refined = project(Some(&refine))?;
-    assert!(refined.divergence.is_none(), "{:?}", refined.divergence);
+    assert!(refined.divergences.is_empty(), "{:?}", refined.divergences);
     // Finite part: 3 c_0 from the order-1 entry of component 1, plus c_1.
     assert!(p.close(&refined.value, &p.i(30_000_001), 100));
     // A genuine tiny entry is the same at every precision: still divergent.
@@ -355,8 +365,138 @@ fn rounding_level_basis_entries_on_divergent_weights_shrink_on_a_refined_basis()
     let persistent = project(Some(&refine))?;
     assert!(
         persistent
-            .divergence
-            .is_some_and(|d| d.bucket.0 == Rational::from(-1))
+            .divergences
+            .iter()
+            .any(|d| d.bucket.0 == Rational::from(-1))
     );
+    Ok(())
+}
+
+/// Every failing divergent bucket of a target is reported, so an earlier
+/// ambiguous bucket at a deeper pole never hides a later genuine pole.
+#[test]
+fn all_divergent_buckets_of_a_target_are_reported() -> Result<()> {
+    let eta = symbol!("projection_multi_bucket_tests::eta");
+    let p = Precision::decimal(150)?;
+    let z = Atom::var(eta);
+    // Component 0 has constant 10^-80 with weight 1/eta^2 (ambiguous at 50
+    // check digits alongside unit constant 1); component 1 has constant 1
+    // with weight 1/eta (genuine O(1) pole).
+    let basis = FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![
+                    vec![vec![p.i(1), p.zero()]],
+                    vec![vec![p.zero(), p.zero()]],
+                    vec![vec![p.zero(), p.zero()]],
+                ],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![
+                    vec![vec![p.zero(), p.i(1)]],
+                    vec![vec![p.zero(), p.i(5)]],
+                    vec![vec![p.zero(), p.zero()]],
+                ],
+            },
+        ],
+    };
+    let weights = [Atom::num(1) / z.pow(2), Atom::num(1) / &z];
+    let constants = [C::new(p.tolerance(80), p.real(0)), p.i(1)];
+    let projected = project_limit_terms(
+        &basis,
+        &constants,
+        Some(&constants),
+        &weights,
+        symbol!("projection_multi_bucket_tests::eps"),
+        eta,
+        &ahash::HashMap::default(),
+        50,
+        None,
+    )?;
+    assert_eq!(
+        projected.divergences.len(),
+        2,
+        "{:?}",
+        projected.divergences
+    );
+    assert_eq!(projected.divergences[0].bucket, (Rational::from(-2), 0));
+    assert!(projected.divergences[0].ambiguous);
+    assert_eq!(projected.divergences[1].bucket, (Rational::from(-1), 0));
+    assert!(!projected.divergences[1].ambiguous);
+    let err = project_limit_at_digits(
+        &basis,
+        &constants,
+        &weights,
+        symbol!("projection_multi_bucket_tests::eps"),
+        eta,
+        &ahash::HashMap::default(),
+        50,
+    )
+    .expect_err("genuine pole must fail");
+    assert!(
+        err.to_string().contains("uncancelled") && err.to_string().contains("-1"),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// The refined-basis shrink acceptance is capped by the check ceiling
+/// `tol * max(scale, 1)`: a coarse bucket above the ceiling is never
+/// accepted even if it shrinks on a higher-precision basis.
+#[test]
+fn refined_basis_does_not_accept_a_bucket_above_the_check_ceiling() -> Result<()> {
+    let eta = symbol!("projection_refined_ceiling_tests::eta");
+    let basis_at = |p: Precision, entry: C| FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(-1),
+                coefficients: vec![
+                    vec![vec![p.zero(), p.zero()]],
+                    vec![vec![entry, p.i(1)]],
+                    vec![vec![p.zero(), p.zero()]],
+                ],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.zero(), p.i(1)]], vec![vec![p.zero(), p.zero()]]],
+            },
+        ],
+    };
+    let p = Precision::decimal(150)?;
+    let fine_precision = Precision::decimal(250)?;
+    // At 50 check digits with finite scale ~ 2, ceiling is ~ 2e-50.
+    // A coarse bucket of 1e-40 exceeds the ceiling even though the refined
+    // basis shrinks it to 1e-100 (well below 2^-(extra/2) * 1e-40).
+    let basis = basis_at(p, C::new(p.tolerance(40), p.real(0)));
+    let fine = basis_at(
+        fine_precision,
+        C::new(fine_precision.tolerance(100), fine_precision.real(0)),
+    );
+    let refine = || -> Result<&FrobeniusBasis> { Ok(&fine) };
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
+    let constants = [p.i(1), p.i(1)];
+    let projected = project_limit_terms(
+        &basis,
+        &constants,
+        Some(&constants),
+        &weights,
+        symbol!("projection_refined_ceiling_tests::eps"),
+        eta,
+        &ahash::HashMap::default(),
+        50,
+        Some(&refine),
+    )?;
+    assert_eq!(
+        projected.divergences.len(),
+        1,
+        "{:?}",
+        projected.divergences
+    );
+    assert!(!projected.divergences[0].ambiguous);
+    assert_eq!(projected.divergences[0].bucket, (Rational::from(-1), 0));
     Ok(())
 }

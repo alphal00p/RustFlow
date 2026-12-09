@@ -477,7 +477,7 @@ mod tests {
             .values
             .into_iter()
             .map(|limit| {
-                assert!(limit.divergence.is_none(), "{:?}", limit.divergence);
+                assert!(limit.divergences.is_empty(), "{:?}", limit.divergences);
                 limit.value
             })
             .collect();
