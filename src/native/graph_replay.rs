@@ -251,6 +251,63 @@ pub(crate) fn replay_graph(
     mode: ReplayMode,
     budget: ReplayBudget,
 ) -> Result<(RawReplay, ReplayReport)> {
+    let (mut replays, report) = replay_graph_groups(
+        graph,
+        &[targets],
+        fiber,
+        substitution,
+        context,
+        mode,
+        budget,
+    )?;
+    Ok((replays.pop().expect("one group"), report))
+}
+
+/// [`replay_graph`] of several target groups in one pass over the union of
+/// their subgraphs. A target's row is its canonical flattening through the
+/// graph, whichever other targets replay with it, so each group's replay
+/// equals its own [`replay_graph`] replay; `budget` applies to the union.
+pub(crate) fn replay_graph_groups(
+    graph: &RawGraph,
+    groups: &[&[Integral]],
+    fiber: &EpsilonFiber,
+    substitution: ExactSubstitution,
+    context: &RunContext,
+    mode: ReplayMode,
+    budget: ReplayBudget,
+) -> Result<(Vec<RawReplay>, ReplayReport)> {
+    let mut unique = BTreeSet::new();
+    let targets = groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .filter(|t| unique.insert(*t))
+        .cloned()
+        .collect::<Vec<_>>();
+    let (rows, guards, report) =
+        replay_rows(graph, &targets, fiber, substitution, context, mode, budget)?;
+    let replays = groups
+        .iter()
+        .map(|group| {
+            let rows = group
+                .iter()
+                .filter_map(|t| rows.get(t).map(|r| (t.clone(), r.clone())))
+                .collect();
+            assemble(graph, group, rows, guards.clone())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((replays, report))
+}
+
+/// The rows of `targets` and the graph's guards on the fiber.
+fn replay_rows(
+    graph: &RawGraph,
+    targets: &[Integral],
+    fiber: &EpsilonFiber,
+    substitution: ExactSubstitution,
+    context: &RunContext,
+    mode: ReplayMode,
+    budget: ReplayBudget,
+) -> Result<(ExactRows, Vec<Atom>, ReplayReport)> {
     context.cancellation.check()?;
     let guards = fiber_guards(graph, fiber, context)?;
     let mut report = ReplayReport::default();
@@ -287,7 +344,7 @@ pub(crate) fn replay_graph(
             match rows {
                 Ok(rows) => {
                     report.modular = true;
-                    return Ok((assemble(graph, targets, rows, guards)?, report));
+                    return Ok((rows, guards, report));
                 }
                 Err(reason) => report.declined = Some(reason),
             }
@@ -312,7 +369,7 @@ pub(crate) fn replay_graph(
         })
         .collect::<BTreeMap<_, _>>();
     report.exact_seconds = started.elapsed().as_secs_f64();
-    Ok((assemble(graph, targets, rows, guards)?, report))
+    Ok((rows, guards, report))
 }
 
 /// Exact rows keyed by target, nonzero entries only.

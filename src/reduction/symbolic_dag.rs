@@ -34,6 +34,7 @@
 use super::*;
 use crate::native::{
     EpsilonFiber, ExactSubstitution, RawGraph, RawReplay, RawSearch, ReplayCost, ReplayMode,
+    ReplayReport,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -130,9 +131,12 @@ struct DagEntry {
     // Measured replay costs by target set ([`request_key`]), which choose
     // between modular and exact replay on later fibers.
     costs: Mutex<ahash::HashMap<[u8; 32], ReplayCost>>,
+    // The target set requested next after each target set on earlier
+    // fibers, replayed jointly with it on later ones.
+    follow: Mutex<ahash::HashMap<[u8; 32], Arc<Vec<Integral>>>>,
 }
 
-/// Target sets whose replay costs one entry remembers.
+/// Target sets whose replay costs, or next requests, one entry remembers.
 const MAX_COSTS: usize = 4096;
 
 impl DagEntry {
@@ -153,6 +157,40 @@ impl DagEntry {
         costs.entry(key).or_default().record(report);
         Ok(())
     }
+
+    fn next_request(&self, key: &[u8; 32]) -> Result<Option<Arc<Vec<Integral>>>> {
+        Ok(self.follow.lock().map_err(poisoned)?.get(key).cloned())
+    }
+
+    fn record_next_request(&self, previous: [u8; 32], targets: &[Integral]) -> Result<()> {
+        let mut follow = self.follow.lock().map_err(poisoned)?;
+        if follow.get(&previous).is_some_and(|t| **t == targets) {
+            return Ok(());
+        }
+        if follow.len() >= MAX_COSTS && !follow.contains_key(&previous) {
+            follow.clear();
+        }
+        follow.insert(previous, Arc::new(targets.to_vec()));
+        Ok(())
+    }
+}
+
+/// The replay of a predicted next request, made jointly with the previous
+/// one on the same graph snapshot.
+struct Prefetched {
+    entry: Arc<DagEntry>,
+    key: [u8; 32],
+    snapshot: std::sync::Weak<RawDag>,
+    reduction: Reduction,
+    report: ReplayReport,
+}
+
+/// Per backend (one fiber): the last request of each family, and joint
+/// replays awaiting their request.
+#[derive(Default)]
+struct Requests {
+    last: Vec<(Arc<DagEntry>, [u8; 32])>,
+    prefetched: Vec<Prefetched>,
 }
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> Error {
@@ -169,6 +207,10 @@ pub(crate) struct DagStats {
     pub(crate) modular_declines: usize,
     /// Replays that skipped modular replay, measured costlier.
     pub(crate) modular_skips: usize,
+    /// Replays of a predicted next request made jointly with the previous
+    /// request, and requests served by them.
+    pub(crate) joint_replays: usize,
+    pub(crate) joint_hits: usize,
     pub(crate) fallbacks: usize,
     pub(crate) evictions: usize,
     pub(crate) bytes: usize,
@@ -422,6 +464,7 @@ pub(crate) struct DagBackend<'a> {
     dags: Arc<SymbolicDags>,
     identity: String,
     degenerate: AtomicBool,
+    requests: Mutex<Requests>,
 }
 
 impl<'a> DagBackend<'a> {
@@ -438,7 +481,65 @@ impl<'a> DagBackend<'a> {
             epsilon,
             dags,
             degenerate: AtomicBool::new(false),
+            requests: Default::default(),
         }
+    }
+
+    /// Note `targets` as the family's latest request on this fiber, and as
+    /// the next request after the previous one.
+    fn note_request(
+        &self,
+        entry: &Arc<DagEntry>,
+        key: [u8; 32],
+        targets: &[Integral],
+    ) -> Result<()> {
+        let mut requests = self.requests.lock().map_err(poisoned)?;
+        match requests
+            .last
+            .iter_mut()
+            .find(|(e, _)| Arc::ptr_eq(e, entry))
+        {
+            Some((_, last)) => {
+                entry.record_next_request(*last, targets)?;
+                *last = key;
+            }
+            None => requests.last.push((entry.clone(), key)),
+        }
+        Ok(())
+    }
+
+    /// The joint replay of exactly this request, if made on the family's
+    /// current graph snapshot: the replay this request would make now.
+    fn take_prefetched(
+        &self,
+        entry: &Arc<DagEntry>,
+        key: &[u8; 32],
+    ) -> Result<Option<(Reduction, ReplayReport)>> {
+        let mut requests = self.requests.lock().map_err(poisoned)?;
+        let Some(index) = requests
+            .prefetched
+            .iter()
+            .position(|p| Arc::ptr_eq(&p.entry, entry) && p.key == *key)
+        else {
+            return Ok(None);
+        };
+        let prefetched = requests.prefetched.swap_remove(index);
+        let current = entry.current()?;
+        let same = prefetched
+            .snapshot
+            .upgrade()
+            .zip(current)
+            .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b));
+        Ok(same.then_some((prefetched.reduction, prefetched.report)))
+    }
+
+    fn store_prefetched(&self, prefetched: Prefetched) -> Result<()> {
+        let mut requests = self.requests.lock().map_err(poisoned)?;
+        requests
+            .prefetched
+            .retain(|p| !Arc::ptr_eq(&p.entry, &prefetched.entry));
+        requests.prefetched.push(prefetched);
+        Ok(())
     }
 
     /// Whether a guard or denominator vanished on this fiber, so the caller
@@ -587,6 +688,62 @@ impl<'a> DagBackend<'a> {
         Ok(dag)
     }
 
+    /// Replay `targets` together with the predicted next request `next`,
+    /// which `dag` covers, keeping the latter's replay for its request. Any
+    /// failure of the joint replay but cancellation falls back to replaying
+    /// `targets` alone, as without a prediction.
+    fn replay_jointly(
+        &self,
+        entry: &Arc<DagEntry>,
+        dag: &Arc<RawDag>,
+        targets: &[Integral],
+        next: &[Integral],
+        fiber: &EpsilonFiber,
+        context: &RunContext,
+    ) -> Result<Option<(RawReplay, ReplayReport)>> {
+        let union = targets.iter().chain(next).cloned().collect::<Vec<_>>();
+        let key = request_key(&union);
+        let replayed = crate::native::replay_graph_groups(
+            &dag.graph,
+            &[targets, next],
+            fiber,
+            self.profile.substitution,
+            context,
+            self.dags.replay,
+            entry.cost(&key)?.budget(),
+        );
+        let (mut replays, report) = match replayed {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                context.cancellation.check()?;
+                context.emit(Progress::Stage {
+                    name: format!(
+                        "joint replay of the shared symbolic reduction graph {} failed at epsilon={} ({error}); replaying the request alone",
+                        entry.label, self.epsilon
+                    ),
+                })?;
+                return Ok(None);
+            }
+        };
+        let (Some(later), Some(first)) = (replays.pop(), replays.pop()) else {
+            unreachable!("two groups");
+        };
+        if matches!(first, RawReplay::Reduced(_))
+            && let RawReplay::Reduced(later) = later
+        {
+            entry.record_cost(key, &report)?;
+            self.store_prefetched(Prefetched {
+                entry: entry.clone(),
+                key: request_key(next),
+                snapshot: Arc::downgrade(dag),
+                reduction: later,
+                report: report.clone(),
+            })?;
+            self.dags.record(|stats| stats.joint_replays += 1);
+        }
+        Ok(Some((first, report)))
+    }
+
     fn reduce_shared(
         &self,
         family: &IntegralFamily,
@@ -614,25 +771,60 @@ impl<'a> DagBackend<'a> {
             value: self.epsilon.clone(),
         };
         let key = request_key(targets);
-        let budget = entry.cost(&key)?.budget();
+        if let Some((reduction, report)) = self.take_prefetched(&entry, &key)? {
+            self.note_request(&entry, key, targets)?;
+            self.dags.record(|stats| {
+                stats.replays += 1;
+                stats.joint_hits += 1;
+                // Classified like the joint replay that served it.
+                stats.modular_replays += usize::from(report.modular);
+                stats.modular_skips += usize::from(report.skipped);
+            });
+            context.emit(Progress::Stage {
+                name: format!(
+                    "replayed the shared symbolic reduction graph {} at epsilon={}: {} targets, {} leaves, jointly with the previous request",
+                    entry.label,
+                    self.epsilon,
+                    targets.len(),
+                    reduction.residuals.len(),
+                ),
+            })?;
+            return Ok(reduction);
+        }
+        self.note_request(&entry, key, targets)?;
+        let next = entry.next_request(&key)?;
         let mut requested = targets.to_vec();
         for _ in 0..=MAX_EXTENSIONS {
             let dag = self.covering(&entry, family, &requested, &fiber, context)?;
             let started = std::time::Instant::now();
-            let (replayed, report) = crate::native::replay_graph(
-                &dag.graph,
-                targets,
-                &fiber,
-                self.profile.substitution,
-                context,
-                self.dags.replay,
-                budget,
-            )
-            .map_err(|e| self.fail(e))?;
+            let joint = match next.as_deref() {
+                Some(next) if !next.is_empty() && dag.covers(next) => {
+                    self.replay_jointly(&entry, &dag, targets, next, &fiber, context)?
+                }
+                _ => None,
+            };
+            let (replayed, report) = match joint {
+                Some(joint) => joint,
+                None => {
+                    let (replayed, report) = crate::native::replay_graph(
+                        &dag.graph,
+                        targets,
+                        &fiber,
+                        self.profile.substitution,
+                        context,
+                        self.dags.replay,
+                        entry.cost(&key)?.budget(),
+                    )
+                    .map_err(|e| self.fail(e))?;
+                    if matches!(replayed, RawReplay::Reduced(_)) {
+                        entry.record_cost(key, &report)?;
+                    }
+                    (replayed, report)
+                }
+            };
             drop(dag);
             match replayed {
                 RawReplay::Reduced(reduction) => {
-                    entry.record_cost(key, &report)?;
                     self.dags.record(|stats| {
                         stats.replays += 1;
                         stats.modular_replays += usize::from(report.modular);

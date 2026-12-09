@@ -785,7 +785,11 @@ fn measured_costs_choose_the_replay_path_on_later_fibers() {
     let family = sunrise();
     let targets = sunrise_targets();
     let fibers = fibers();
-    prepare(&family, &targets, &fibers[0], &shared);
+    // The first fiber replays each request alone, the second jointly with
+    // the request that followed it.
+    for epsilon in &fibers[..2] {
+        prepare(&family, &targets, epsilon, &shared);
+    }
     let entry = only_entry(&dags);
     let recorded = entry.costs.lock().unwrap().clone();
     assert!(!recorded.is_empty());
@@ -799,7 +803,7 @@ fn measured_costs_choose_the_replay_path_on_later_fibers() {
         cost.modular = Some(f64::INFINITY);
     }
     let before = dags.stats();
-    for epsilon in &fibers[1..] {
+    for epsilon in &fibers[2..] {
         let replayed = prepare(&family, &targets, epsilon, &shared);
         let fresh = prepare(&family, &targets, epsilon, &RunContext::default());
         assert_same_system(&replayed, &fresh);
@@ -817,6 +821,148 @@ fn measured_costs_choose_the_replay_path_on_later_fibers() {
         after.replays - before.replays,
         "{after:?}"
     );
+}
+
+/// Target groups replayed jointly reduce exactly as replayed one by one,
+/// overlapping groups and leaves included, exactly and modularly.
+#[test]
+fn joint_replays_equal_replays_one_group_at_a_time() {
+    use crate::native::ReplayBudget;
+    let family = sunrise();
+    let targets = sunrise_targets();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    prepare(&family, &targets, &Rational::from((1, 10)), &shared);
+    let dag = only_entry(&dags).current().unwrap().unwrap();
+    let (reduction, _) = dag.graph.to_parts();
+    let all = reduction.rules.keys().cloned().collect::<Vec<_>>();
+    let leaf = reduction.residuals[0].clone();
+    let h = all.len() / 2;
+    assert!(h > 4);
+    let mut tail = all[h - 3..].to_vec();
+    tail.push(leaf);
+    let context = RunContext::default();
+    let substitution = backend().native_dag_profile().unwrap().substitution;
+    for epsilon in fibers() {
+        let fiber = EpsilonFiber {
+            symbol: family.epsilon,
+            value: epsilon.clone(),
+        };
+        for mode in [ReplayMode::Exact, ReplayMode::Modular { minimum_nodes: 0 }] {
+            for groups in [[&all[..h], &all[h..]], [&all[..h + 3], &tail[..]]] {
+                let (joint, _) = crate::native::replay_graph_groups(
+                    &dag.graph,
+                    &groups,
+                    &fiber,
+                    substitution,
+                    &context,
+                    mode,
+                    ReplayBudget::default(),
+                )
+                .unwrap();
+                for (group, joint) in groups.iter().zip(joint) {
+                    let (alone, _) = crate::native::replay_graph(
+                        &dag.graph,
+                        group,
+                        &fiber,
+                        substitution,
+                        &context,
+                        mode,
+                        ReplayBudget::default(),
+                    )
+                    .unwrap();
+                    match (alone, joint) {
+                        (RawReplay::Reduced(a), RawReplay::Reduced(b)) => {
+                            assert_eq!(a.rules, b.rules, "epsilon={epsilon} {mode:?}");
+                            assert_eq!(a.residuals, b.residuals);
+                            assert_eq!(a.nonzero_conditions, b.nonzero_conditions);
+                        }
+                        _ => panic!("uncovered replay at epsilon={epsilon}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Later fibers replay a request together with the request that followed
+/// it on earlier ones, and serve the latter from that joint replay; every
+/// system matches a fresh sampled reduction.
+#[test]
+fn predicted_requests_replay_jointly_on_later_fibers() {
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let shared = RunContext::default().with_symbolic_dags(&dags);
+    let family = sunrise();
+    let targets = sunrise_targets();
+    for epsilon in fibers() {
+        let replayed = prepare(&family, &targets, &epsilon, &shared);
+        let fresh = prepare(&family, &targets, &epsilon, &RunContext::default());
+        assert_same_system(&replayed, &fresh);
+    }
+    let stats = dags.stats();
+    assert!(stats.joint_hits > 0, "{stats:?}");
+    assert!(stats.joint_replays >= stats.joint_hits, "{stats:?}");
+}
+
+/// A joint replay is served only on the graph snapshot it was made on: once
+/// the family's graph is replaced, the request replays again.
+#[test]
+fn a_joint_replay_is_served_only_on_its_own_graph_snapshot() {
+    let family = sunrise();
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let context = RunContext::default();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let targets = sunrise_targets();
+    let fibers = fibers();
+    let fiber = |k: usize| DagBackend::new(&inner, profile, fibers[k].clone(), dags.clone());
+    let first = fiber(0);
+    first.reduce(&family, &targets, &context).unwrap();
+    let entry = only_entry(&dags);
+    let (reduction, _) = entry.current().unwrap().unwrap().graph.to_parts();
+    let next = reduction
+        .rules
+        .keys()
+        .filter(|i| !targets.contains(i))
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(next.len(), 5);
+    first.reduce(&family, &next, &context).unwrap();
+    let check = |k: usize, served: bool, replace: bool| {
+        let backend = fiber(k);
+        let before = dags.stats();
+        backend.reduce(&family, &targets, &context).unwrap();
+        assert_eq!(dags.stats().joint_replays, before.joint_replays + 1);
+        if replace {
+            let old = entry.current().unwrap().unwrap();
+            let (reduction, visited) = old.graph.to_parts();
+            let copy = RawDag::new(
+                RawGraph::new(reduction, visited).unwrap(),
+                old.requests.clone(),
+            );
+            *entry.snapshot.lock().unwrap() = Some(Arc::new(copy));
+        }
+        let replayed = backend.reduce(&family, &next, &context).unwrap();
+        let after = dags.stats();
+        assert_eq!(after.joint_hits, before.joint_hits + usize::from(served));
+        assert_eq!(after.replays, before.replays + 2);
+        let reference = SampledBackend {
+            backend: &inner,
+            epsilon: fibers[k].clone(),
+        }
+        .reduce(&family, &next, &context)
+        .unwrap();
+        for target in &next {
+            assert_same_combination(
+                &replayed.expand(target).unwrap(),
+                &reference.expand(target).unwrap(),
+            );
+        }
+    };
+    check(1, true, false);
+    check(2, false, true);
+    check(3, true, false);
 }
 
 /// The compact graph converts back to the searched rules losslessly.
@@ -896,6 +1042,11 @@ mod modular_everywhere {
     #[test]
     fn concurrent_fits() {
         forced(super::concurrent_fits_reproduce_the_single_worker_fit_bit_for_bit);
+    }
+
+    #[test]
+    fn joint_replays() {
+        forced(super::predicted_requests_replay_jointly_on_later_fibers);
     }
 
     #[test]

@@ -74,6 +74,16 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A family's shared symbolic graph replays each request together with the request that followed it on earlier fibers
+  (the next differential-closure round: derivatives of the basis after the targets), and serves that request from
+  the joint replay. A target's row is its canonical flattening through the graph whichever targets replay with it,
+  so each group's rows are those of its own replay; the joint replay is used only if the graph already covers the
+  predicted request, and served only on the same graph snapshot (any extension in between replays the request
+  again). A failed joint replay falls back to replaying the request alone.
+  - On the dumped D187 graph `8c07322c6b16` the two requests (3 targets, then 20 derivatives, 7,045 shared nodes)
+    replayed exactly in 54 s and 63 s; jointly in 2.3 s, with identical rows. Every joint replay of consecutive
+    dumped requests matched the separate replays.
+  - Table statistics count joint replays and the requests they served.
 - Shared symbolic graphs choose between modular and exact replay from measured costs. Each family's graph remembers,
   per requested target set, the seconds of its last exact replay, of its last admitted modular replay, and the
   estimated seconds (planned proof work at 12 ns per unit, the reconstruction included) of a proof that admission
