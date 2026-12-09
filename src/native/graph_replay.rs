@@ -7,13 +7,27 @@
 //! coefficients; whenever it declines, the subgraph is replayed exactly.
 //! Which path runs is a cost decision only ([`ReplayCost`]): an accepted
 //! modular replay is proven equal to the exact one.
+//!
+//! Both paths run directly on the compact graph ([`compact`]): the retained
+//! subgraph is laid out once over dense ranks, every distinct coefficient of
+//! a retained edge is specialized exactly once (shared by a declined modular
+//! attempt and the exact replay that follows it), and the exact replay adds
+//! the same products in the same order as the expander on the copied rules,
+//! so its rows are identical. Its direction is planned on the same ranks
+//! ([`plan`]).
+use super::coefficient::{Coefficient, CoefficientField};
 use super::modular_replay::{self as modular, Fraction, NO_LEAF, Program};
 use super::raw_graph::RawGraph;
 use super::*;
+use compact::{Polynomial, Shape};
 use symbolica::domains::factorized_rational_polynomial::{
     FactorizedRationalPolynomial, FromNumeratorAndFactorizedDenominator,
 };
-use symbolica::domains::rational_polynomial::RationalPolynomial;
+
+mod compact;
+mod plan;
+#[cfg(test)]
+mod tests;
 
 /// How to flatten a raw graph on a fiber.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +150,8 @@ pub(crate) struct ReplayReport {
     pub(crate) max_degree: usize,
     pub(crate) restrictions: usize,
     pub(crate) forward: bool,
+    /// Whether the exact replay substituted forward.
+    pub(crate) exact_forward: bool,
     pub(crate) seconds: [f64; 5],
     /// The acceptance proof: proven degree and height bounds, and the
     /// primes and points it checked.
@@ -183,21 +199,28 @@ impl std::fmt::Display for ReplayReport {
         } else if self.skipped {
             write!(
                 f,
-                "exact: {} nodes, modular skipped (measured costlier)",
-                self.retained
+                "exact: {} nodes{}, modular skipped (measured costlier)",
+                self.retained,
+                if self.exact_forward { ", forward" } else { "" },
             )
         } else if let Some(reason) = &self.declined {
             write!(
                 f,
-                "exact: {} nodes, modular declined ({reason}; proof degree {}, {:.0} bits, ~{:.1e} work, bounds {:.3} s)",
+                "exact: {} nodes{}, modular declined ({reason}; proof degree {}, {:.0} bits, ~{:.1e} work, bounds {:.3} s)",
                 self.retained,
+                if self.exact_forward { ", forward" } else { "" },
                 self.proof.degree,
                 self.proof.bits,
                 self.proof.work as f64,
                 self.proof.bounds_seconds
             )
         } else {
-            write!(f, "exact: {} nodes", self.retained)
+            write!(
+                f,
+                "exact: {} nodes{}",
+                self.retained,
+                if self.exact_forward { ", forward" } else { "" },
+            )
         }
     }
 }
@@ -212,37 +235,6 @@ fn fiber_guards(graph: &RawGraph, fiber: &EpsilonFiber, context: &RunContext) ->
         }
     }
     Ok(guards.into_iter().collect())
-}
-
-/// Reachable nodes of `roots` in post-order (children first).
-fn post_order(graph: &RawGraph, roots: &[u32], context: &RunContext) -> Result<Vec<u32>> {
-    let mut state = ahash::HashMap::<u32, u8>::default();
-    let mut stack = roots.iter().rev().map(|r| (*r, false)).collect::<Vec<_>>();
-    let mut order = Vec::new();
-    while let Some((node, finish)) = stack.pop() {
-        if order.len() & 4095 == 4095 {
-            context.cancellation.check()?;
-        }
-        if finish {
-            state.insert(node, 2);
-            order.push(node);
-            continue;
-        }
-        match state.get(&node) {
-            Some(2) => continue,
-            Some(1) => {
-                return Err(Error::IncompleteReduction("cyclic native reduction".into()));
-            }
-            _ => {}
-        }
-        state.insert(node, 1);
-        stack.push((node, true));
-        if graph.has_rule(node) {
-            let children = graph.rule(node).map(|(c, _)| c).collect::<Vec<_>>();
-            stack.extend(children.into_iter().rev().map(|c| (c, false)));
-        }
-    }
-    Ok(order)
 }
 
 /// Flatten `targets` through a compact raw graph on one exact regulator
@@ -281,6 +273,25 @@ pub(crate) fn replay_graph_groups(
     mode: ReplayMode,
     budget: ReplayBudget,
 ) -> Result<(Vec<RawReplay>, ReplayReport)> {
+    prepare_replay(graph, groups, context)?.replay(fiber, substitution, context, mode, budget)
+}
+
+/// Target groups laid out on a graph for replay: the retained subgraph of
+/// their union is known before any coefficient is specialized, so a caller
+/// can bound concurrent large replays by it.
+pub(crate) struct PreparedReplay<'a> {
+    graph: &'a RawGraph,
+    groups: Vec<Vec<Integral>>,
+    targets: Vec<Integral>,
+    shape: Shape,
+}
+
+/// Lay out the union of `groups` on `graph`.
+pub(crate) fn prepare_replay<'a>(
+    graph: &'a RawGraph,
+    groups: &[&[Integral]],
+    context: &RunContext,
+) -> Result<PreparedReplay<'a>> {
     let mut unique = BTreeSet::new();
     let targets = groups
         .iter()
@@ -288,25 +299,62 @@ pub(crate) fn replay_graph_groups(
         .filter(|t| unique.insert(*t))
         .cloned()
         .collect::<Vec<_>>();
-    let (rows, guards, report) =
-        replay_rows(graph, &targets, fiber, substitution, context, mode, budget)?;
-    let replays = groups
-        .iter()
-        .map(|group| {
-            let rows = group
-                .iter()
-                .filter_map(|t| rows.get(t).map(|r| (t.clone(), r.clone())))
-                .collect();
-            assemble(graph, group, rows, guards.clone())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((replays, report))
+    let shape = Shape::new(graph, &targets, context)?;
+    Ok(PreparedReplay {
+        graph,
+        groups: groups.iter().map(|g| g.to_vec()).collect(),
+        targets,
+        shape,
+    })
+}
+
+impl PreparedReplay<'_> {
+    /// Replay every group on one fiber.
+    pub(crate) fn replay(
+        self,
+        fiber: &EpsilonFiber,
+        substitution: ExactSubstitution,
+        context: &RunContext,
+        mode: ReplayMode,
+        budget: ReplayBudget,
+    ) -> Result<(Vec<RawReplay>, ReplayReport)> {
+        let Self {
+            graph,
+            groups,
+            targets,
+            shape,
+        } = self;
+        let (rows, guards, report) = replay_rows(
+            graph,
+            &targets,
+            &shape,
+            fiber,
+            substitution,
+            context,
+            mode,
+            budget,
+        )?;
+        drop(shape);
+        let replays = groups
+            .iter()
+            .map(|group| {
+                let rows = group
+                    .iter()
+                    .filter_map(|t| rows.get(t).map(|r| (t.clone(), r.clone())))
+                    .collect();
+                assemble(graph, group, rows, guards.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((replays, report))
+    }
 }
 
 /// The rows of `targets` and the graph's guards on the fiber.
+#[allow(clippy::too_many_arguments)]
 fn replay_rows(
     graph: &RawGraph,
     targets: &[Integral],
+    shape: &Shape,
     fiber: &EpsilonFiber,
     substitution: ExactSubstitution,
     context: &RunContext,
@@ -315,70 +363,151 @@ fn replay_rows(
 ) -> Result<(ExactRows, Vec<Atom>, ReplayReport)> {
     context.cancellation.check()?;
     let guards = fiber_guards(graph, fiber, context)?;
-    let mut report = ReplayReport::default();
-    let ids = targets
-        .iter()
-        .map(|t| graph.id(t))
-        .collect::<Option<Vec<_>>>();
-    let roots = ids.unwrap_or_else(|| targets.iter().filter_map(|t| graph.id(t)).collect());
-    let order = post_order(graph, &roots, context)?;
-    let mut retained = ahash::HashSet::<u32>::default();
-    for &node in &order {
-        if !graph.has_rule(node) || graph.rule(node).any(|(c, _)| retained.contains(&c)) {
-            retained.insert(node);
-        }
-    }
-    report.retained = retained.len();
-    if let ReplayMode::Modular { minimum_nodes } = mode
-        && retained.len() >= minimum_nodes
-        && roots.len() == targets.len()
-    {
-        if let ReplayBudget::Work(max_work) = budget {
-            let started = std::time::Instant::now();
-            let rows = modular_rows(
-                graph,
-                targets,
-                &order,
-                &retained,
-                fiber,
-                context,
-                max_work,
-                &mut report,
-            )?;
-            report.modular_seconds = started.elapsed().as_secs_f64();
-            match rows {
-                Ok(rows) => {
-                    report.modular = true;
-                    return Ok((rows, guards, report));
-                }
-                Err(reason) => report.declined = Some(reason),
+    let mut report = ReplayReport {
+        retained: shape.retained(),
+        ..Default::default()
+    };
+    compact::with_workers(context, |workers| {
+        let started = std::time::Instant::now();
+        let variables = compact::Variables::new(graph, shape, fiber, context)?;
+        let modular = match mode {
+            ReplayMode::Modular { minimum_nodes } => {
+                shape.retained() >= minimum_nodes && shape.roots.iter().all(Option::is_some)
             }
-        } else {
-            report.skipped = true;
-        }
-    }
-    let started = std::time::Instant::now();
-    let reduction = graph.rules_of(order.iter().copied());
-    let mut expander =
-        Expander::on_fiber(&reduction, context, Some(fiber))?.with_substitution(substitution);
-    let expansions = expander.expand_many(targets, 0)?;
-    drop(expander);
-    let rows = expansions
-        .into_iter()
-        .map(|(integral, terms)| {
-            let terms = terms
-                .iter()
-                .map(|(i, c)| (i.clone(), coefficient_atom(c)))
-                .collect::<LinearCombination>();
-            (integral, terms)
-        })
-        .collect::<BTreeMap<_, _>>();
-    report.exact_seconds = started.elapsed().as_secs_f64();
-    Ok((rows, guards, report))
+            ReplayMode::Exact => false,
+        };
+        let mut exact_started = None;
+        let coefficients = match budget {
+            ReplayBudget::Work(max_work) if modular => {
+                // The modular attempt and, if it declines, the exact replay
+                // use the same specialized coefficients.
+                let specialized = compact::specialize(graph, shape, &variables, workers, context)?;
+                let specialization = started.elapsed().as_secs_f64();
+                let rows = modular_rows(
+                    graph,
+                    targets,
+                    shape,
+                    &specialized,
+                    &variables.variables,
+                    context,
+                    max_work,
+                    &mut report,
+                )?;
+                report.modular_seconds = started.elapsed().as_secs_f64();
+                match rows {
+                    Ok(rows) => {
+                        report.modular = true;
+                        return Ok((rows, guards, report));
+                    }
+                    Err(reason) => report.declined = Some(reason),
+                }
+                // An exact replay alone specializes too.
+                exact_started = Some((specialization, std::time::Instant::now()));
+                compact::convert(specialized, workers, context)?
+            }
+            _ => {
+                report.skipped = modular;
+                compact::coefficients(graph, shape, &variables, workers, context)?
+            }
+        };
+        let rows = exact_rows(
+            graph,
+            targets,
+            shape,
+            coefficients,
+            &variables,
+            substitution,
+            workers,
+            context,
+            &mut report,
+        )?;
+        report.exact_seconds = match exact_started {
+            Some((specialization, converting)) => {
+                specialization + converting.elapsed().as_secs_f64()
+            }
+            None => started.elapsed().as_secs_f64(),
+        };
+        Ok((rows, guards, report))
+    })
 }
 
 /// Exact rows keyed by target, nonzero entries only.
 type ExactRows = BTreeMap<Integral, LinearCombination>;
+
+/// The exact rows of `targets` from the converted local coefficients of
+/// `shape`, in the direction the expander's `substitution` would choose.
+#[allow(clippy::too_many_arguments)]
+fn exact_rows(
+    graph: &RawGraph,
+    targets: &[Integral],
+    shape: &Shape,
+    coefficients: Vec<Coefficient>,
+    variables: &compact::Variables,
+    substitution: ExactSubstitution,
+    workers: parallel::Workers<'_>,
+    context: &RunContext,
+    report: &mut ReplayReport,
+) -> Result<ExactRows> {
+    // A requested integral that is not interned is its own leaf.
+    let missing = shape.roots.iter().filter(|r| r.is_none()).count();
+    let terminals = shape.terminals.len() + missing;
+    let direction = compact::direction(
+        graph,
+        shape,
+        substitution,
+        targets.len(),
+        terminals,
+        context,
+    )?;
+    context.emit(Progress::SubstitutionPlan {
+        roots: targets.len(),
+        retained_nodes: shape.retained() + missing,
+        terminals,
+        minimum_lines: 0,
+        backward: direction.is_backward(),
+        weighted: false,
+    })?;
+    report.exact_forward = !direction.is_backward();
+    let field = CoefficientField::new(variables.variables.clone());
+    let ranks = shape
+        .roots
+        .iter()
+        .filter_map(|r| shape.root_rank(*r))
+        .collect::<Vec<_>>();
+    let rows = if direction.is_backward() {
+        compact::backward(shape, &coefficients, &field, &ranks, context)?
+    } else {
+        compact::forward_rows(
+            shape,
+            &coefficients,
+            &variables.variables,
+            &ranks,
+            workers,
+            context,
+        )?
+    };
+    drop(coefficients);
+    let leaf = |t: u32| graph.integral(shape.nodes[shape.terminals[t as usize] as usize]);
+    let terms = workers.map(&rows, |row| {
+        row.iter()
+            .map(|(t, c)| (leaf(*t), coefficient_atom(c)))
+            .collect::<LinearCombination>()
+    });
+    drop(rows);
+    let mut terms = terms.into_iter();
+    let mut out = ExactRows::new();
+    for (target, root) in targets.iter().zip(&shape.roots) {
+        let row = match root {
+            None => LinearCombination::from([(target.clone(), coefficient_atom(&field.one()))]),
+            Some(_) if shape.root_rank(*root).is_some() => {
+                terms.next().expect("one row per retained root")
+            }
+            Some(_) => LinearCombination::new(),
+        };
+        out.insert(target.clone(), row);
+    }
+    Ok(out)
+}
 
 fn assemble(
     graph: &RawGraph,
@@ -414,75 +543,22 @@ fn assemble(
     Ok(RawReplay::Reduced(out))
 }
 
-/// The modular rows of `targets`, or why the subgraph must replay exactly.
+/// The modular rows of `targets` from their specialized local
+/// coefficients, or why the subgraph must replay exactly.
 #[allow(clippy::too_many_arguments)]
 fn modular_rows(
     graph: &RawGraph,
     targets: &[Integral],
-    order: &[u32],
-    retained: &ahash::HashSet<u32>,
-    fiber: &EpsilonFiber,
+    shape: &Shape,
+    specialized: &[Vec<(Polynomial, Polynomial)>],
+    variables: &Arc<Vec<PolyVariable>>,
     context: &RunContext,
     max_work: u128,
     report: &mut ReplayReport,
 ) -> Result<std::result::Result<ExactRows, String>> {
-    // Distinct coefficients of retained edges, specialized exactly once.
-    let mut local = ahash::HashMap::<u32, u32>::default();
-    let mut used = Vec::new();
-    for &node in order.iter().filter(|n| retained.contains(*n)) {
-        for (child, c) in graph.rule(node) {
-            if retained.contains(&child) {
-                local.entry(c).or_insert_with(|| {
-                    used.push(c);
-                    used.len() as u32 - 1
-                });
-            }
-        }
-    }
-    let mut symbols = BTreeSet::new();
-    for &c in &used {
-        crate::family::scalar_symbols(graph.coefficient(c).as_view(), &mut symbols)?;
-    }
-    let conversion = symbols
-        .into_iter()
-        .map(|a| match a.as_view() {
-            AtomView::Var(v) => PolyVariable::Symbol(v.get_symbol()),
-            _ => unreachable!(),
-        })
-        .collect::<Vec<_>>();
-    let regulator = conversion
-        .iter()
-        .position(|v| *v == PolyVariable::Symbol(fiber.symbol));
-    let variables = Arc::new(
-        conversion
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != regulator)
-            .map(|(_, v)| v.clone())
-            .collect::<Vec<_>>(),
-    );
-    let conversion = Arc::new(conversion);
-    let mut specialized = Vec::with_capacity(used.len());
     let mut active = BTreeSet::new();
-    for (k, &c) in used.iter().enumerate() {
-        if k & 255 == 255 {
-            context.cancellation.check()?;
-        }
-        let polynomial: RationalPolynomial<IntegerRing, u16> = graph
-            .coefficient(c)
-            .try_to_rational_polynomial(&Q, &Z, Some(conversion.clone()))
-            .map_err(|e| Error::Reduction(e.to_string()))?;
-        let (numerator, denominator) = match regulator {
-            Some(index) => specialize_fraction(
-                &polynomial.numerator,
-                &polynomial.denominator,
-                index,
-                &fiber.value,
-                &variables,
-            )?,
-            None => (polynomial.numerator, polynomial.denominator),
-        };
-        for polynomial in [&numerator, &denominator]
+    for (numerator, denominator) in specialized.iter().flatten() {
+        for polynomial in [numerator, denominator]
             .into_iter()
             .filter(|p| p.nvars() > 0)
         {
@@ -496,7 +572,6 @@ fn modular_rows(
                 );
             }
         }
-        specialized.push((numerator, denominator));
     }
     if active.len() > 1 {
         return Ok(Err(format!("{} variables", active.len())));
@@ -504,16 +579,18 @@ fn modular_rows(
     let variable = active.first().copied();
     let coefficients = specialized
         .iter()
+        .flatten()
         .map(|(n, d)| Fraction {
             numerator: modular::dense(n, variable).expect("one active variable"),
             denominator: modular::dense(d, variable).expect("one active variable"),
         })
         .collect::<Vec<_>>();
 
-    // The retained subgraph as a post-ordered program; leaves in integral
-    // order.
-    let mut position = ahash::HashMap::<u32, u32>::default();
-    let mut leaf_ids = Vec::new();
+    // The retained subgraph as a post-ordered program (first children
+    // first); leaves in integral order.
+    let ids = shape.roots.iter().flatten().copied().collect::<Vec<_>>();
+    let order = compact::post_order(graph, &ids, false, context)?;
+    let mut position = vec![compact::NONE; shape.retained()];
     let mut program = Program {
         offsets: vec![0],
         leaf: Vec::new(),
@@ -521,44 +598,41 @@ fn modular_rows(
         coefficient: Vec::new(),
         coefficients,
         roots: Vec::new(),
-        leaves: 0,
+        leaves: shape.terminals.len(),
     };
-    let mut leaves = order
-        .iter()
-        .filter(|n| retained.contains(*n) && !graph.has_rule(**n))
-        .copied()
-        .collect::<Vec<_>>();
-    leaves.sort_unstable();
-    let leaf_index = leaves
-        .iter()
-        .enumerate()
-        .map(|(k, id)| (*id, k as u32))
-        .collect::<ahash::HashMap<_, _>>();
-    for &node in order.iter().filter(|n| retained.contains(*n)) {
-        position.insert(node, program.leaf.len() as u32);
-        if graph.has_rule(node) {
+    for &node in &order {
+        let r = shape.rank[node as usize];
+        if r == compact::NONE {
+            continue;
+        }
+        position[r as usize] = program.leaf.len() as u32;
+        let terminal = shape.terminal[r as usize];
+        if terminal == compact::NONE {
             program.leaf.push(NO_LEAF);
-            for (child, c) in graph.rule(node) {
-                if retained.contains(&child) {
-                    program.children.push(position[&child]);
-                    program.coefficient.push(local[&c]);
-                }
+            for e in shape.edges(r) {
+                program.children.push(position[shape.children[e] as usize]);
+                program.coefficient.push(shape.coefficient[e]);
             }
         } else {
-            program.leaf.push(leaf_index[&node]);
+            program.leaf.push(terminal);
         }
         program.offsets.push(program.children.len() as u32);
     }
-    program.leaves = leaves.len();
-    leaf_ids.extend(leaves);
-    let mut unique = BTreeSet::new();
-    let mut roots = Vec::new();
-    for target in targets {
-        if unique.insert(target.clone()) {
-            let id = graph.id(target).expect("interned target");
-            roots.push((target.clone(), position.get(&id).copied()));
-        }
-    }
+    drop(order);
+    let leaf_ids = shape
+        .terminals
+        .iter()
+        .map(|r| shape.nodes[*r as usize])
+        .collect::<Vec<_>>();
+    let roots = targets
+        .iter()
+        .zip(&shape.roots)
+        .map(|(target, root)| {
+            let position = shape.root_rank(*root).map(|r| position[r as usize]);
+            (target.clone(), position)
+        })
+        .collect::<Vec<_>>();
+    drop(position);
     program.roots = roots.iter().filter_map(|(_, p)| *p).collect();
     let mut telemetry = modular::Telemetry::default();
     let check = || context.cancellation.check();
@@ -596,10 +670,9 @@ fn modular_rows(
 
     // Canonical coefficients, sharing denominator factorizations.
     let mut converter = Converter {
-        variables: if variable.is_some() {
-            Arc::new(vec![variables[variable.unwrap()].clone()])
-        } else {
-            Arc::new(Vec::new())
+        variables: match variable {
+            Some(variable) => Arc::new(vec![variables[variable].clone()]),
+            None => Arc::new(Vec::new()),
         },
         factors: Default::default(),
     };
@@ -621,8 +694,6 @@ fn modular_rows(
     report.seconds[4] = started.elapsed().as_secs_f64();
     Ok(Ok(out))
 }
-
-type Polynomial = MultivariatePolynomial<IntegerRing, u16>;
 
 /// Converts reconstructed functions into the canonical factorized form of
 /// exact replay, factoring each distinct denominator once.

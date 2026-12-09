@@ -130,6 +130,29 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- Shared symbolic graphs replay exactly on their compact form. The retained subgraph of a request is laid out once as
+  compressed rows over dense ranks (terminals in integral order, distinct coefficients of retained edges as dense
+  local identifiers), instead of copying the reachable rules into ordered maps (`RawGraph::rules_of`) and expanding
+  them with a fresh expander that hashed every integral and coefficient expression. Backward substitution adds every
+  terminal's products in child order and forward substitution visits pending ranks in the expander's reverse
+  post-order, so each coefficient sum receives the same terms in the same order: the rows equal the copied-rules
+  replay atom for atom, in either direction.
+  - Each distinct coefficient is specialized on the fiber once and shared by a declined modular attempt and the exact
+    replay after it (before, both specialized it). Specialization, conversion, forward rows and the final atom
+    conversion are shared with blocked and idle fit workers, each with variable maps and a field of its own.
+  - The direction is planned on the same ranks with the adaptive plan's estimates and, up to 65,536 reachable nodes,
+    its limits, choosing the same direction. Beyond that node limit, where the adaptive plan always substituted
+    forward, backward is chosen unless it needs more than twice the priced forward products, more than 262,144
+    simultaneously live entries or 32 million products. The planner's work is linear in the retained edges times the
+    terminal words (31 ms on D186 `part0`).
+  - Dumped D186 `part0` (190,855 rules, 132,988 retained nodes, 860 terminals, 184 targets): 50-53 s forward with
+    the copied rules (10.5-12.3 s when forced backward) and +228-244 MB peak RSS; 6.8-7.6 s backward and +44-46 MB
+    compact. Sixteen concurrent exact replays: 60 s and +5.3 GB before, 8.0 s and +1.5 GB now. D187 `part0`
+    (31,853 retained nodes) 1.9-2.2 s and +55 MB to 1.2-1.3 s and +11 MB; D187 `06ce0523bd1f` (22,475) 4.4-4.9 s and
+    +74 MB to 3.4-3.7 s and +20 MB. Rows of every direction, compact and copied, were identical on all of them.
+  - A coefficient of a retained edge whose denominator vanishes on the fiber is reported as a degenerate
+    fiber even if a serial forward replay would never have multiplied by it, as the modular attempt and the parallel
+    forward replay already did.
 - The adaptive exact-substitution planner prices unweighted forward visits below a non-constant edge as heavy, like
   visits carrying a non-constant start weight: an unweighted row starts from the constant one, but every value below
   such an edge carries its poles and degree. The upper bound of the early relative-products check prices every

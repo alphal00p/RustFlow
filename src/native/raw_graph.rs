@@ -136,6 +136,11 @@ impl RawGraph {
         None
     }
 
+    /// The number of interned integrals; identifiers are below it.
+    pub(crate) fn len(&self) -> usize {
+        self.flags.len()
+    }
+
     pub(crate) fn powers_of(&self, id: u32) -> &[i16] {
         let start = id as usize * self.arity;
         &self.powers[start..start + self.arity]
