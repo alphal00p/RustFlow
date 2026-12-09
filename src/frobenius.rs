@@ -1231,9 +1231,13 @@ pub(crate) fn project_limit_terms(
 ///
 /// The acceptance is still `|bucket| <= sum_j |w f_j| delta_j`, capped at
 /// the check ceiling, with `delta_j` only ever larger than before and the
-/// projected value untouched. A tiny weight on a nonzero constant
-/// (`10^-100/eta` on `y = 1`) stays uncancelled: its own uncertainty scales
-/// with the same tiny weight. A tiny nonzero constant on a divergent weight
+/// projected value untouched. A tiny weight on a nonzero constant that is
+/// the only term of its bucket (`10^-100/eta` on `y = 1`) stays uncancelled:
+/// its own uncertainty scales with the same tiny weight. If another weight
+/// of the bucket multiplies a constant that is zero to working precision
+/// (`(10^-100/eta, 1/eta)` on `(1, ~0)`), that constant's uncertainty
+/// `10^-working max|c|` covers the tiny pole below the working precision,
+/// the same accepted semantics as the next case. A tiny nonzero constant on a divergent weight
 /// (`(10^-100, 1)` on `(1/eta, 1)`) is accepted as a numerical zero only
 /// below the working precision, such as in a 60-digit evaluation, whose
 /// finite value is the same either way; above it, it stays ambiguous and

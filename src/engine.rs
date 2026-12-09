@@ -50,6 +50,14 @@ impl Ambiguity {
     /// retry remains. Seen before at lower precision, it is a numerical zero
     /// if its norm fell by at least half the added decimal digits (and at
     /// least one), and rejected if it stayed within a factor of ten.
+    ///
+    /// The retry is sized by the bucket's excess over its own uncertainty,
+    /// which on the ordinary path is floored at the working precision. A
+    /// bucket whose first attempt was dominated by arithmetic rounding `e`
+    /// digits above that floor can therefore be resolved as zero while a
+    /// persistent residue up to about `e/2 - 4` digits above the floor
+    /// remains. Such a residue is still at least ten digits below the check
+    /// ceiling and far below the requested accuracy.
     fn resolve(&self, target: usize, divergence: &frobenius::Divergence, bits: u32) -> Resolution {
         let mut seen = self.seen.borrow_mut();
         let amplitude = divergence.amplitude_digits;
@@ -831,7 +839,7 @@ impl PreparedFlow {
         // the arithmetic precision.
         // A divergent bucket below it is a numerical zero (see
         // `frobenius::project_limit_terms_at_accuracy`).
-        let accuracy = Precision::decimal(digits - options.arithmetic_guard_digits)?;
+        let accuracy = transport_profile::working_precision(options)?;
         let endpoint_check_digits = accuracy.bits / 5;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.

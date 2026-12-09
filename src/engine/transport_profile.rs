@@ -66,6 +66,20 @@ pub(super) fn transport_order(options: &FlowOptions, check_digits: u32) -> usize
     options.series_order.max(automatic)
 }
 
+/// The working precision of an ordinary evaluation, `digits + guard_digits`:
+/// the precision its matched endpoint constants are checked to, whatever its
+/// `arithmetic_guard_digits`. It is the accuracy floor of divergent endpoint
+/// buckets (`frobenius::project_limit_terms_at_accuracy`) and is unchanged
+/// by [`retry_options`].
+pub(super) fn working_precision(options: &FlowOptions) -> Result<Precision> {
+    Precision::decimal(
+        options
+            .digits
+            .checked_add(options.guard_digits)
+            .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?,
+    )
+}
+
 /// Options for a retry after `minimum_bits` were reported insufficient for
 /// an evaluation at `options`: the same targets with more arithmetic digits,
 /// strictly above the transport precision that failed.
@@ -111,6 +125,38 @@ mod tests {
             ..FlowOptions::default()
         };
         assert_eq!(transport_digits(&small, 24), 88);
+    }
+
+    /// The divergent-bucket accuracy floor is the working precision: it
+    /// ignores the arithmetic guard and survives every precision retry, so
+    /// added arithmetic digits never tighten it (the D144 failure mode).
+    #[test]
+    fn working_precision_ignores_arithmetic_guard_and_retries() -> Result<()> {
+        let sector = FlowOptions {
+            guard_digits: 40,
+            arithmetic_guard_digits: 160,
+            ..FlowOptions::default()
+        };
+        let working = working_precision(&sector)?;
+        assert_eq!(working.bits, Precision::decimal(60)?.bits);
+        let unguarded = FlowOptions {
+            arithmetic_guard_digits: 0,
+            ..sector.clone()
+        };
+        assert_eq!(working_precision(&unguarded)?.bits, working.bits);
+        let mut current = sector;
+        for minimum_bits in [1_000, 2_000] {
+            let retry = retry_options(&current, minimum_bits)?;
+            assert!(retry.arithmetic_guard_digits > current.arithmetic_guard_digits);
+            assert_eq!(working_precision(&retry)?.bits, working.bits);
+            let transport = transport_digits(
+                &retry,
+                retry.digits + retry.guard_digits + retry.arithmetic_guard_digits,
+            );
+            assert!(Precision::decimal(transport)?.bits > working.bits);
+            current = retry;
+        }
+        Ok(())
     }
 
     #[test]
