@@ -2,12 +2,13 @@
 //!
 //! Every edge coefficient is split once into atoms: irreducible primitive
 //! factors of its numerator and denominator, and the prime-power and
-//! residual parts of their integer contents. A coefficient is then a unit
-//! times a product of atoms with signed exponents. Along post-order each
-//! node's exact row is written as `row_v = A_v R_v`, with `A_v` a product of
-//! atoms with signed exponents and `R_v` a row of integer polynomials: an
-//! edge contributes `A_e = a_e A_child` (exponents add, so a numerator atom
-//! cancels a denominator atom), the node takes, atom by atom, the smallest
+//! residual parts of their integer contents, the integer atoms refined into a
+//! pairwise coprime base. A coefficient is then a unit times a product of
+//! atoms with signed exponents. Along post-order each node's exact row is
+//! written as `row_v = A_v R_v`, with `A_v` a product of atoms with signed
+//! exponents and `R_v` a row of integer polynomials: an edge contributes
+//! `A_e = a_e A_child` (exponents add, so a numerator atom cancels a
+//! denominator atom), the node takes, atom by atom, the smallest
 //! exponent over its edges (zero where an edge lacks the atom), and
 //! `R_v = sum_e (A_e / A_v) R_child` with every `A_e / A_v` a polynomial.
 //! This bounds `deg R_v` exactly and `log2 |R_v|_1` from above (the L1 norm
@@ -227,7 +228,77 @@ impl Atoms {
                 .collect::<Vec<_>>();
             atoms.of.push(sum(&numerator, &negated));
         }
+        let integers = splitter
+            .index
+            .iter()
+            .filter(|(key, _)| key.len() == 1)
+            .map(|(key, &id)| (id, key[0].clone()))
+            .collect::<Vec<_>>();
+        atoms.refine_integers(integers, check)?;
         Ok(atoms)
+    }
+
+    /// Rewrite the integer atoms over a pairwise coprime base. Integer
+    /// contents beyond the small primes are split only into a residual, and
+    /// residuals of different coefficients share large primes (values of
+    /// the same regulator polynomials); as separate atoms, the node-wise
+    /// minimum counts a shared prime once per residual holding it. Over a
+    /// coprime base the minimum is taken prime by prime.
+    ///
+    /// Soundness needs only that every atom is an integer polynomial and
+    /// that each coefficient is a unit times its atoms' product: every
+    /// decomposition is multiplied back and compared before it is used.
+    fn refine_integers(
+        &mut self,
+        mut integers: Vec<(u32, Integer)>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        integers.sort_unstable_by_key(|(id, _)| *id);
+        let values = integers.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        let Some((base, decompositions)) = coprime_base(&values, check)? else {
+            return Ok(());
+        };
+        let first = self.degree.len() as u32;
+        for b in &base {
+            self.degree.push(0);
+            self.bits.push(norm_bits(std::slice::from_ref(b)));
+        }
+        let mut map = ahash::HashMap::<u32, Vec<(u32, i32)>>::default();
+        for ((id, _), decomposition) in integers.iter().zip(&decompositions) {
+            map.insert(
+                *id,
+                decomposition
+                    .iter()
+                    .map(|&(j, k)| (first + j as u32, k))
+                    .collect(),
+            );
+        }
+        for (k, of) in self.of.iter_mut().enumerate() {
+            if k & 1023 == 1023 {
+                check()?;
+            }
+            if !of.iter().any(|(a, _)| map.contains_key(a)) {
+                continue;
+            }
+            let mut out = Vec::with_capacity(of.len());
+            for &(a, e) in of.iter() {
+                match map.get(&a) {
+                    Some(parts) => out.extend(parts.iter().map(|&(b, k)| (b, k * e))),
+                    None => out.push((a, e)),
+                }
+            }
+            out.sort_unstable();
+            let mut merged: Vec<(u32, i32)> = Vec::with_capacity(out.len());
+            for (a, e) in out {
+                match merged.last_mut() {
+                    Some(last) if last.0 == a => last.1 += e,
+                    _ => merged.push((a, e)),
+                }
+            }
+            merged.retain(|(_, e)| *e != 0);
+            *of = merged;
+        }
+        Ok(())
     }
 
     /// Degree and `log2` norm bound of the atoms with positive (`sign = 1`)
@@ -243,6 +314,151 @@ impl Atoms {
         }
         (degree, up(bits))
     }
+}
+
+/// Products of adjacent pairs, the last element carried.
+fn pair_products(level: &[Integer]) -> Vec<Integer> {
+    level
+        .chunks(2)
+        .map(|pair| match pair {
+            [a, b] => a * b,
+            [a] => a.clone(),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+/// For each of `ys` (each above one), `gcd(y, prod of the others)`: the part
+/// of `y` it shares with the others. With `P` the product of all, a
+/// remainder tree gives `P mod y^2 = y ((P / y) mod y)`.
+fn shared_parts(ys: &[Integer], check: &dyn Fn() -> Result<()>) -> Result<Vec<Integer>> {
+    if ys.len() < 2 {
+        return Ok(vec![Integer::one(); ys.len()]);
+    }
+    let mut squares = vec![ys.iter().map(|y| y * y).collect::<Vec<_>>()];
+    while squares.last().unwrap().len() > 1 {
+        check()?;
+        let next = pair_products(squares.last().unwrap());
+        squares.push(next);
+    }
+    let mut product = ys.to_vec();
+    while product.len() > 1 {
+        check()?;
+        product = pair_products(&product);
+    }
+    // P < prod y^2, so the root remainder is P itself.
+    let mut remainders = product;
+    for level in squares.iter().rev().skip(1) {
+        check()?;
+        remainders = level
+            .iter()
+            .enumerate()
+            .map(|(k, modulus)| remainders[k / 2].quot_rem(modulus).1)
+            .collect();
+    }
+    Ok(ys
+        .iter()
+        .zip(remainders)
+        .map(|(y, r)| y.gcd(&r.quot_rem(y).0))
+        .collect())
+}
+
+/// Insert `x` into the pairwise coprime `base`, splitting elements that
+/// share a factor with it.
+fn refine_base(base: &mut Vec<Integer>, x: Integer) {
+    let mut pending = vec![x];
+    while let Some(y) = pending.pop() {
+        if y.is_one() {
+            continue;
+        }
+        let found = base
+            .iter()
+            .enumerate()
+            .find_map(|(k, b)| Some((k, y.gcd(b))).filter(|(_, g)| !g.is_one()));
+        match found {
+            None => base.push(y),
+            Some((k, g)) => {
+                let b = base.swap_remove(k);
+                pending.push(b.quot_rem(&g).0);
+                pending.push(y.quot_rem(&g).0);
+                pending.push(g);
+            }
+        }
+    }
+}
+
+/// A pairwise coprime base of the integers `ys` (each above one) and each
+/// input's exponents over it, every decomposition checked by multiplying it
+/// back; `None` if one fails, and the integers then stay as they are.
+///
+/// An input coprime to all others is its own base element. The parts the
+/// others share are refined into a base among themselves, divided out, and
+/// what remains is coprime to every other input.
+#[allow(clippy::type_complexity)]
+pub(super) fn coprime_base(
+    ys: &[Integer],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<(Vec<Integer>, Vec<Vec<(usize, i32)>>)>> {
+    if ys
+        .iter()
+        .any(|y| y.is_negative() || y.is_zero() || y.is_one())
+    {
+        return Ok(None);
+    }
+    let shared = shared_parts(ys, check)?;
+    let mut base = Vec::new();
+    let mut distinct = shared.iter().filter(|g| !g.is_one()).collect::<Vec<_>>();
+    distinct.sort_unstable();
+    distinct.dedup();
+    for (k, g) in distinct.into_iter().enumerate() {
+        if k & 63 == 63 {
+            check()?;
+        }
+        refine_base(&mut base, g.clone());
+    }
+    let common = base.len();
+    let mut decompositions = Vec::with_capacity(ys.len());
+    for (k, (y, g)) in ys.iter().zip(&shared).enumerate() {
+        if k & 255 == 255 {
+            check()?;
+        }
+        let mut rest = y.clone();
+        let mut parts = Vec::new();
+        if !g.is_one() {
+            for (j, b) in base[..common].iter().enumerate() {
+                if !g.quot_rem(b).1.is_zero() {
+                    continue;
+                }
+                let mut exponent = 0;
+                loop {
+                    let (q, r) = rest.quot_rem(b);
+                    if !r.is_zero() {
+                        break;
+                    }
+                    rest = q;
+                    exponent += 1;
+                }
+                parts.push((j, exponent));
+            }
+            // What remains must share nothing with the other inputs.
+            if !rest.gcd(g).is_one() {
+                return Ok(None);
+            }
+        }
+        if !rest.is_one() {
+            parts.push((base.len(), 1));
+            base.push(rest);
+        }
+        let mut back = Integer::one();
+        for &(j, e) in &parts {
+            back = &back * &base[j].pow(e as u64);
+        }
+        if &back != y {
+            return Ok(None);
+        }
+        decompositions.push(parts);
+    }
+    Ok(Some((base, decompositions)))
 }
 
 /// Atom-wise sum of two sorted signed exponent maps, zeros dropped.

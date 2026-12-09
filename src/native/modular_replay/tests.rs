@@ -402,3 +402,86 @@ fn huge_leaf_counts_are_priced_before_allocation() {
     assert_eq!(outcome, Err(Decline::Memory));
     assert_eq!(value_bytes(&case.program, usize::MAX), None);
 }
+
+/// Integer contents sharing large primes are refined into a pairwise
+/// coprime base, and every decomposition reproduces its input.
+#[test]
+fn integer_atoms_are_refined_into_a_coprime_base() {
+    let product = |factors: &[i64]| {
+        factors
+            .iter()
+            .fold(Integer::one(), |a, b| &a * &Integer::from(*b))
+    };
+    let ys = [
+        product(&[4099, 4111]),
+        product(&[4099, 4127]),
+        product(&[4111, 4111, 4153]),
+        product(&[4157]),
+        product(&[4099, 4111, 4127]),
+    ];
+    let (base, decompositions) = proof::coprime_base(&ys, &ok).unwrap().unwrap();
+    for (i, a) in base.iter().enumerate() {
+        for b in &base[i + 1..] {
+            assert!(a.gcd(b).is_one(), "{a} and {b}");
+        }
+    }
+    for (y, parts) in ys.iter().zip(&decompositions) {
+        let back = parts
+            .iter()
+            .fold(Integer::one(), |a, &(j, e)| &a * &base[j].pow(e as u64));
+        assert_eq!(&back, y);
+    }
+    let mut sorted = base.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        [4099, 4111, 4127, 4153, 4157].map(Integer::from).to_vec()
+    );
+    // Units and non-positive inputs are left alone.
+    assert!(
+        proof::coprime_base(&[Integer::one(), Integer::from(6)], &ok)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        proof::coprime_base(&[Integer::from(-6), Integer::from(6)], &ok)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Residual integer contents sharing a prime count it once in the proven
+/// denominator: the bound of `1/(p q) a + 1/(p r) b` is `p q r`, not
+/// `p^2 q r`. The rows are still proven exact.
+#[test]
+fn shared_residual_primes_are_bounded_once() {
+    let case = program(
+        &[
+            Node::Leaf(0),
+            Node::Leaf(1),
+            Node::Rule(&[(0, 0), (1, 1)]),
+            Node::Rule(&[(2, 2), (1, 1)]),
+        ],
+        &["1/(4099*4111)", "x/(4099*4127)", "(x+1)/(4111*4127)"],
+        &[2, 3],
+        2,
+    );
+    let bounds = proof::row_bounds(&case.program, &ok).unwrap();
+    let lcm = (4099f64 * 4111.0 * 4127.0).log2();
+    assert!(
+        (bounds[0].denominator_bits - lcm).abs() < 1e-6,
+        "{:?}",
+        bounds[0]
+    );
+    // Node 3 adds 4111 * 4127 through node 2's cofactor: 4099 4111^2 4127^2.
+    let deeper = (4099f64 * 4111.0 * 4111.0 * 4127.0 * 4127.0).log2();
+    assert!(
+        bounds[1].denominator_bits <= deeper + 1e-6,
+        "{:?}",
+        bounds[1]
+    );
+    let mut telemetry = Telemetry::default();
+    let rows = replay(&case.program, &mut telemetry, &ok).unwrap().unwrap();
+    case.assert_rows(&rows);
+    assert!(proves(&case.program, &rows));
+}

@@ -74,6 +74,20 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The deductive bounds of modular replay proofs count each prime of the edges' integer contents once. Contents are
+  split into primes below 2^12 and one residual, and residuals of different coefficients share large primes (values
+  of the same regulator polynomials, such as 79999 or 239999 at eps = 1/160000). As separate atoms, the node-wise
+  minimum counted a shared prime once per residual holding it. Integer atoms are now refined into a pairwise coprime
+  base: a remainder tree gives each atom's part shared with the others, only those parts are refined against each
+  other, and every decomposition is multiplied back and checked before it is used (soundness only needs atoms to
+  be integer polynomials whose product is the coefficient).
+  - On the 47 dumped D186/D187 programs the proven height drops 15-50%, and the planned proof work with it (D187
+    `8c07322c6b16`: 14,194 to 11,733 bits; `778fd6b877db-29`: 10,536 to 6,757; D186 part0: 121,972 to 68,274). The
+    proven degree is unchanged. Refining takes at most 0.2 s, except 4 s on D186 part0's 28,178 integer atoms.
+  - A measurement of the remaining bound: on the unit circle, `log2 |D_t|` is within 1% of its L1 bound on
+    every graph and dominates the height (integer content and spurious polynomial atoms), while the graph's
+    absolute-value sum is 50-5,000 bits. Ball arithmetic on the numerator can therefore not shorten these proofs.
+
 - Sample workers that have finished their own coordinate evaluate the remaining sibling boundary families of
   coordinates still running in the same fit grid, and otherwise the native leaf work those coordinates offer. Near the
   end of a grid most workers used to sit idle while a few walked long sibling lists alone.
