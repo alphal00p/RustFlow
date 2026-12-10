@@ -313,6 +313,13 @@ impl PyLaurentExpansion {
     fn refinements(&self) -> usize {
         self.inner.refinements
     }
+    /// Powers `(first, last)` fitted by a narrow fit. Coefficients below the
+    /// window are zeros bounded by their comparison errors, not fitted
+    /// values. `None` when every power was fitted.
+    #[getter]
+    fn fit_window(&self) -> Option<(i32, i32)> {
+        self.inner.fit_window
+    }
     #[getter]
     fn comparison_errors(&self) -> BTreeMap<i32, PythonMultiPrecisionFloat> {
         self.inner
