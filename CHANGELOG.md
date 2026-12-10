@@ -668,6 +668,13 @@
   `2.2e-29` (D187) and `6.6e-28` (D186) of the largest coefficient, against `1.3e-30` and `5.7e-30` with two terms: the
   certified 60 transport digits are unchanged, but longer charts leave less accuracy beyond them for the endpoint
   projection. Four terms (order 240) agreed to `3e-31` and `1e-31` but took 1137 s and 1319 s.
+  - On the fixed-width Taylor kernel with the fit comparison two digits beyond the request (check 63 digits, order 189
+    against 126), one CPU, all 16 samples: transport 1648 s -> 1386 s (D187) and 1392 s -> 1217 s (D186), charts 71924
+    -> 60002 and 63705 -> 50989, user CPU 4438 s -> 4226 s and 4256 s -> 3960 s, local precision retries unchanged (16
+    and 0); together with the guard-root radii and the infinity-match room, transport 1720 s -> 1386 s and 1552 s ->
+    1217 s. Paired 16-worker production fits of D186/D187 without and with the three transport changes: 3083 -> 2998
+    and 3493 -> 3275 CPU-s, wall 435 -> 448 s and 546 -> 558 s (within the load noise of a shared machine), peak memory
+    3.19 -> 3.03 and 3.08 -> 3.03 GB; values agree with the sealed references to `4.6e-29` and `1.6e-30`.
 
 ### Added
 - Opt-in transport trace: with `RUSTFLOW_TRANSPORT_TRACE=<dir>` every certified Taylor transport writes JSON lines
