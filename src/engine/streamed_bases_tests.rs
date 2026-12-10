@@ -15,7 +15,7 @@ fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
         let p = Precision::decimal(digits)?;
         for values in samples(parameter, p) {
             let label = format!("system {index}, {values:?}");
-            let full = prepared.evaluate(p, &values, order, &context)?;
+            let full = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
             let compiled = system.compile(p, &values)?;
             let top = DefectRows::top_orders_at_origin(&compiled.polynomial_rows);
             let rows = DefectRows::at_origin(p, &compiled.polynomial_rows);
@@ -118,7 +118,7 @@ fn streamed_check_points_are_the_full_basis_values() -> Result<()> {
             let streamed =
                 stream_points(&prepared, p, &values, order, &context, &z, w, &wide, |_| Ok(()))?
                     .expect("complex points stream");
-            let mut full = prepared.evaluate(p, &values, order, &context)?;
+            let mut full = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
             full.precision = w;
             let full = CheckBasis::Full(full);
             assert_eq!(streamed.exponents(), full.exponents(), "{label}");

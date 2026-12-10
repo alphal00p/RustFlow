@@ -17,6 +17,8 @@ mod solve_any_tests;
 #[cfg(all(test, feature = "native"))]
 mod solve_any_adversarial_tests;
 #[cfg(test)]
+mod exact_zero_tests;
+#[cfg(test)]
 mod reuse_adversarial_tests;
 #[cfg(test)]
 mod projection_tests;
@@ -734,7 +736,23 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
     ) -> Result<FrobeniusBasis> {
-        self.evaluate_with_policy(p, values, order, context, false)
+        self.evaluate_with_policy(p, values, order, context, false, false)
+    }
+
+    /// [`Self::evaluate`] with the recurrence's right-hand sides summed in
+    /// fixed-width arithmetic where they fit. The coefficients are as
+    /// accurate but round differently: one that `evaluate` leaves an exact
+    /// zero can be a nonzero below the rounding. For a basis whose readers
+    /// judge coefficients against tolerances or a refined basis, never for
+    /// one read by an exact-zero test such as [`project_limit`]'s.
+    pub(crate) fn evaluate_with_fixed_sums(
+        &self,
+        p: Precision,
+        values: &ahash::HashMap<Atom, C>,
+        order: usize,
+        context: &RunContext,
+    ) -> Result<FrobeniusBasis> {
+        self.evaluate_with_policy(p, values, order, context, false, true)
     }
 
     /// Endpoint admission must not erase a small divergent logarithmic sector.
@@ -748,7 +766,7 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
     ) -> Result<FrobeniusBasis> {
-        self.evaluate_with_policy(p, values, order, context, true)
+        self.evaluate_with_policy(p, values, order, context, true, false)
     }
 
     fn evaluate_with_policy(
@@ -758,6 +776,7 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
         strict: bool,
+        fixed_sums: bool,
     ) -> Result<FrobeniusBasis> {
         let mut admission = FullBasisAdmission::new(self, p, order, strict);
         let (rows, source_values) =
@@ -769,6 +788,7 @@ impl PreparedFrobenius {
             order,
             context,
             strict,
+            fixed_sums,
             &rows.prepared,
             &admission,
         )

@@ -213,7 +213,7 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
         )
     };
     let selected = |p: Precision,
-                    strict: bool,
+                    fixed_sums: bool,
                     rows: &[RecurrenceRow<C>],
                     sparse: &[SparseRow],
                     coefficients: &[Vec<Vec<C>>],
@@ -222,7 +222,7 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
         let fixed = std::cell::OnceCell::new();
         let rhs = rhs_for_domain(
             p,
-            strict,
+            fixed_sums,
             &fixed,
             rows.len(),
             sparse,
@@ -234,8 +234,9 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
         );
         (rhs, fixed.get().map(Option::is_some))
     };
-    // A strict domain at a fixed width: the registers, rows never converted.
-    // A non-strict one: the fixed-width sums.
+    // A domain without fixed sums (a strict one, or a basis read by an
+    // exact-zero test) at a fixed width: the registers, rows never
+    // converted. One with them: the fixed-width sums.
     let p = Precision { bits: 249 };
     let (rows, coefficients) = system(p, 17, 5, 20);
     let sparse = sparse_rows(p, &rows);
@@ -243,12 +244,12 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
     for k in 1..coefficients.len() {
         let logs = coefficients[..k].iter().map(Vec::len).max().unwrap();
         let expected = registers(p, &rows, &sparse, &coefficients[..k], k, logs);
-        let (strict, converted) = selected(p, true, &rows, &sparse, &coefficients[..k], k, logs);
+        let (strict, converted) = selected(p, false, &rows, &sparse, &coefficients[..k], k, logs);
         assert_eq!(converted, None);
         for (a, e) in strict.iter().zip(&expected) {
             assert_identical(a, e);
         }
-        let (loose, converted) = selected(p, false, &rows, &sparse, &coefficients[..k], k, logs);
+        let (loose, converted) = selected(p, true, &rows, &sparse, &coefficients[..k], k, logs);
         assert_eq!(converted, Some(true));
         let direct = fixed
             .rhs(p, &coefficients[..k], k, &exponent_of(p), 5, logs)
@@ -263,7 +264,7 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
         let (rows, coefficients) = system(p, 19, 5, 20);
         let sparse = sparse_rows(p, &rows);
         assert!(fixed_rhs::FixedRows::new(p, &sparse).is_none());
-        let (rhs, converted) = selected(p, false, &rows, &sparse, &coefficients[..4], 4, 3);
+        let (rhs, converted) = selected(p, true, &rows, &sparse, &coefficients[..4], 4, 3);
         assert_eq!(converted, Some(false));
         for (a, e) in rhs
             .iter()
@@ -300,7 +301,7 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
                 .is_none()
         );
         if wide {
-            let (rhs, _) = selected(p, false, &rows, &sparse, &coefficients[..4], 4, logs);
+            let (rhs, _) = selected(p, true, &rows, &sparse, &coefficients[..4], 4, logs);
             for (a, e) in rhs
                 .iter()
                 .zip(&registers(p, &rows, &sparse, &coefficients[..4], 4, logs))

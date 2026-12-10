@@ -40,7 +40,7 @@ fn streamed_consumers_see_the_full_basis() -> Result<()> {
             let w = Precision { bits: p.bits + 64 };
             for values in samples(parameter, p) {
                 let label = format!("system {index}, {digits} digits, order {order}, {values:?}");
-                let full = prepared.evaluate(p, &values, order, &context)?;
+                let full = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
                 let stream = prepared
                     .stream(p, &values, order, &context)?
                     .expect("the transformation evaluates");

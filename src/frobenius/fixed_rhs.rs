@@ -15,12 +15,19 @@
 //! sum, a bound of about `(T + 1) u Σ |a|₁ |b|₁`; the values differ from them
 //! in the last bits but are never less accurate.
 //!
-//! Only non-strict domains use it: their every decision on a coefficient is a
-//! magnitude test against `p.tolerance(p.bits / 4)` or a check at the working
-//! precision. A strict domain decides log truncation and resonant closure by
-//! exact zeros, which depend on how each value was rounded, and keeps the
-//! MPFR registers. Exact zeros among the stored coefficients are skipped as
-//! before, and an entry without products is an exact positive zero.
+//! A sum of exact products keeps what MPFR's rounded products can cancel:
+//! `-7 - 3 · round(-7/3)` is an exact zero in the MPFR registers, where the
+//! rounded product is `-7`, and a nonzero below the rounding here. So only
+//! domains none of whose readers decides by an exact zero use it (the
+//! domain's `fixed_sums`): the streamed bases and the full bases of the
+//! ordinary flow, whose every decision on a coefficient is a magnitude test
+//! against a tolerance, a check at the working precision or a comparison
+//! with a refined basis. A strict domain decides log truncation and resonant
+//! closure by exact zeros, and a basis read by the sealed endpoint
+//! projection has its divergent buckets skipped only when they are exactly
+//! empty: both keep the MPFR registers. Exact zeros among the stored
+//! coefficients are skipped as before, and an entry without products is an
+//! exact positive zero.
 //!
 //! `None` sends the caller to the MPFR registers: a width outside 2 to 16
 //! limbs, an operand that is not finite, is wider than the working limbs or

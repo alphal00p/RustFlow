@@ -597,7 +597,9 @@ impl PreparedFlow {
         let planning = boundary
             .planning_order()
             .filter(|&order| order < options.series_order);
-        let mut infinity = preparation.evaluate(
+        // The infinity basis is read through the boundary match's tolerances
+        // and defect checks, like its streamed completion: fixed-width sums.
+        let mut infinity = preparation.evaluate_with_fixed_sums(
             pi,
             infinity_parameters,
             planning.unwrap_or(options.series_order),
@@ -612,7 +614,8 @@ impl PreparedFlow {
                     Atom::var(self.family.epsilon),
                     precision.rational(eps),
                 )]);
-                let mut refined = preparation.evaluate(precision, &parameters, order, context)?;
+                let mut refined =
+                    preparation.evaluate_with_fixed_sums(precision, &parameters, order, context)?;
                 if self.lift_exponents(&mut refined, allow_unmatched)? != unmatched {
                     return Err(Error::Numerical(
                         "infinity exponent classes changed under arithmetic refinement".into(),
@@ -1114,12 +1117,25 @@ impl PreparedFlow {
         let full_endpoint = if streamed.is_some() {
             None
         } else {
-            let mut endpoint = endpoint_preparation.evaluate(
-                pt,
-                &transport_parameters,
-                options.series_order,
-                context,
-            )?;
+            // An ordinary match checks its divergent buckets against a
+            // refined basis. The sealed projection of the other flows skips
+            // a divergent bucket only when it is exactly empty, which needs
+            // the exact zeros of the MPFR sums.
+            let mut endpoint = if ordinary {
+                endpoint_preparation.evaluate_with_fixed_sums(
+                    pt,
+                    &transport_parameters,
+                    options.series_order,
+                    context,
+                )?
+            } else {
+                endpoint_preparation.evaluate(
+                    pt,
+                    &transport_parameters,
+                    options.series_order,
+                    context,
+                )?
+            };
             self.lift_exponents(&mut endpoint, false)?;
             ensure_generic_indicial(&endpoint, &transport_parameters)?;
             Some(endpoint)
@@ -1176,7 +1192,7 @@ impl PreparedFlow {
             let mut basis = self
                 .frobenius_preparations
                 .get(&self.system, false, context)?
-                .evaluate(fine, &parameters, order, context)?;
+                .evaluate_with_fixed_sums(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
             Ok(refined_endpoint.get_or_init(|| basis))
         };

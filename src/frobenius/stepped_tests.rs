@@ -248,6 +248,8 @@ fn run(
             admission: NumericalAdmission::Full(&admission),
             tolerance: p.tolerance(p.bits / 4),
             #[cfg(feature = "native")]
+            fixed_sums: true,
+            #[cfg(feature = "native")]
             sparse: Default::default(),
             #[cfg(feature = "native")]
             fixed: Default::default(),

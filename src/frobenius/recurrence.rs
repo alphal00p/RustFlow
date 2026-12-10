@@ -156,6 +156,13 @@ struct NumericalDomain<'a> {
     /// with the address and length of the rows they were read from.
     #[cfg(feature = "native")]
     sparse: std::cell::OnceCell<((usize, usize), Vec<SparseRow>)>,
+    /// Whether the right-hand sides are summed in fixed-width arithmetic
+    /// ([`fixed_rhs`]) where they fit. Its values are as accurate as the
+    /// MPFR registers' but round differently, so a coefficient those leave
+    /// an exact zero can come out a nonzero below the rounding: only for a
+    /// basis none of whose readers decides by an exact zero.
+    #[cfg(feature = "native")]
+    fixed_sums: bool,
     /// The same rows at the width of `p` for fixed-width sums
     /// ([`fixed_rhs`]); `None` when they do not convert.
     #[cfg(feature = "native")]
@@ -310,7 +317,7 @@ impl CoefficientDomain for NumericalDomain<'_> {
         if *owner != slice {
             return Some(rhs_for_domain(
                 self.p,
-                self.strict,
+                self.fixed_sums,
                 &Default::default(),
                 rows.len(),
                 &sparse_rows(self.p, rows),
@@ -323,7 +330,7 @@ impl CoefficientDomain for NumericalDomain<'_> {
         }
         Some(rhs_for_domain(
             self.p,
-            self.strict,
+            self.fixed_sums,
             &self.fixed,
             rows.len(),
             sparse,
@@ -393,6 +400,7 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
         strict: bool,
+        #[cfg_attr(not(feature = "native"), allow(unused_variables))] fixed_sums: bool,
         prepared_rows: &crate::ode::prepared::PreparedRows,
         admission: &FullBasisAdmission,
     ) -> Result<FrobeniusBasis> {
@@ -403,6 +411,8 @@ impl PreparedFrobenius {
             prepared_rows,
             admission: NumericalAdmission::Full(admission),
             tolerance: p.tolerance(p.bits / 4),
+            #[cfg(feature = "native")]
+            fixed_sums: fixed_sums && !strict,
             #[cfg(feature = "native")]
             sparse: Default::default(),
             #[cfg(feature = "native")]
@@ -442,6 +452,9 @@ impl PreparedFrobenius {
             prepared_rows,
             admission: NumericalAdmission::Stream(admission),
             tolerance: p.tolerance(p.bits / 4),
+            // A streamed basis is read through tolerances and refinements.
+            #[cfg(feature = "native")]
+            fixed_sums: true,
             #[cfg(feature = "native")]
             sparse: Default::default(),
             #[cfg(feature = "native")]
@@ -492,6 +505,9 @@ impl PreparedFrobenius {
             prepared_rows,
             admission: NumericalAdmission::Full(admission),
             tolerance: p.tolerance(p.bits / 4),
+            // A streamed basis is read through tolerances and refinements.
+            #[cfg(feature = "native")]
+            fixed_sums: !strict,
             #[cfg(feature = "native")]
             sparse: Default::default(),
             #[cfg(feature = "native")]
@@ -1396,13 +1412,13 @@ fn nonzero(value: &C) -> bool {
 }
 
 /// The numerical right-hand side of order `k`: fixed-width sums
-/// ([`fixed_rhs`]) for a non-strict domain whose rows and coefficients fit,
+/// ([`fixed_rhs`]) for a domain that takes them and whose rows and coefficients fit,
 /// otherwise the MPFR registers of [`numerical_polynomial_rhs`].
 #[cfg(feature = "native")]
 #[allow(clippy::too_many_arguments)]
 fn rhs_for_domain(
     p: Precision,
-    strict: bool,
+    fixed_sums: bool,
     fixed: &std::cell::OnceCell<Option<fixed_rhs::FixedRows>>,
     row_count: usize,
     rows: &[SparseRow],
@@ -1414,7 +1430,7 @@ fn rhs_for_domain(
 ) -> Vec<Vec<C>> {
     // The generic loop indexes `rhs[l][i]` for every row: keep its panic.
     assert!(row_count <= n, "Frobenius recurrence row out of range");
-    if !strict
+    if fixed_sums
         && let Some(rows) = fixed.get_or_init(|| fixed_rhs::FixedRows::new(p, rows))
         && let Some(rhs) = rows.rhs(p, coefficients, k, exponent, n, logs)
     {
