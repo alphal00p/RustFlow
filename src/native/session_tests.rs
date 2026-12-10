@@ -298,6 +298,7 @@ fn production_solver<'a, const N: usize>(
         sector,
         SectorConfig {
             numerical_exact_backend: NumericalExactBackend::SparseFactorized,
+            symbolic_exact_backend: rustred::solver::SymbolicExactBackend::SparseFactorized,
             ..Default::default()
         },
     )

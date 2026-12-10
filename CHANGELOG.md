@@ -174,6 +174,15 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- Symbolic native searches lift their exact rows with RustRed's factorized sparse backend
+  (`SymbolicExactBackend::SparseFactorized`), as numeric-case searches already did (`ensure_solver`). Both backends
+  eliminate the same rows with the same pivots; the factorized one keeps coefficient denominators factored during the
+  lift and restores canonical (cancelled, normalised) rational coefficients before rule extraction, so the rules are
+  equal term for term. Exact lifts were about two thirds of RustRed's CPU time in the shared builds. In the offline
+  16-thread build bench of the 141 recorded requests of D187's `amflow_boundary_single_mass_child#06ce0523bd1f`
+  (RustRed 7142e80e) the build took 105.7 s instead of 132.2 s and 200 CPU-s instead of 248, with the same 25,649
+  rules, 185,798 terms and 6,671 guards and the same 606 MB peak. `factorized_symbolic_lifts_give_the_sparse_lifts_rules`
+  compares a four-line generic domain's rules under both backends.
 - A shared native search starts the generic numerator-domain search of a four-line sector as soon as one of the
   sector's integrals enters its structural frontier, on blocked and idle fit workers, while the search is still
   levels above it (`parallel::Workers::ahead`, `AheadGenerics`). A generic search depends only on its sector's solver,

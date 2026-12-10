@@ -576,6 +576,45 @@ fn four_line_domains_are_reused_while_three_line_sectors_keep_rays() {
     assert_eq!((bank.domains, bank.domain_hits, bank.generated), (0, 0, 1));
 }
 
+/// Production lifts symbolic searches with RustRed's factorized sparse
+/// backend. Its rules equal the plain sparse backend's term for term: both
+/// eliminate the same rows with the same pivots, and both return canonical
+/// (cancelled, normalised) rational coefficients.
+#[test]
+fn factorized_symbolic_lifts_give_the_sparse_lifts_rules() {
+    use rustred::solver::{NumericalExactBackend, SymbolicExactBackend};
+    let sources = setup();
+    let four = [true, true, false, false, true, false, true, false, false];
+    let rules = |symbolic_exact_backend| {
+        let config = SectorConfig {
+            numerical_exact_backend: NumericalExactBackend::SparseFactorized,
+            symbolic_exact_backend,
+            ..Default::default()
+        };
+        let solver = SectorSolver::new(&sources, four, config).unwrap();
+        let (rules, deterministic) = generic_rules(&solver, 3, usize::MAX);
+        assert!(deterministic);
+        rules
+            .iter()
+            .map(|rule| {
+                let candidate = &rule.candidate;
+                format!(
+                    "{:?} {:?} {:?} {:?} {:?} {:?}",
+                    candidate.case,
+                    candidate.target,
+                    candidate.rhs,
+                    candidate.sources,
+                    rule.exceptions,
+                    rule.dispatch_policy
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let sparse = rules(SymbolicExactBackend::Sparse);
+    assert!(!sparse.is_empty());
+    assert_eq!(rules(SymbolicExactBackend::SparseFactorized), sparse);
+}
+
 #[test]
 fn only_complete_or_case_budget_domains_are_deterministic() {
     let sources = setup();

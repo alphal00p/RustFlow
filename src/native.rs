@@ -151,6 +151,7 @@ fn ensure_solver<'s, const N: usize>(
                     .expect("bubble permutation arity")
             }),
             numerical_exact_backend: NumericalExactBackend::SparseFactorized,
+            symbolic_exact_backend: rustred::solver::SymbolicExactBackend::SparseFactorized,
             ..Default::default()
         };
         configs.insert(sector, config.clone());
