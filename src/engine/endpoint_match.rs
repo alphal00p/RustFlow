@@ -33,7 +33,7 @@ pub(super) fn tail_powers(order: usize) -> usize {
 }
 
 /// The retained powers below the compared tail.
-fn truncated_powers(order: usize) -> usize {
+pub(super) fn truncated_powers(order: usize) -> usize {
     order.saturating_sub(tail_powers(order)).max(1)
 }
 
@@ -111,9 +111,68 @@ pub(super) fn endpoint_radius(
     clear_radius(p, poles, &proposed, ray).unwrap_or_else(|| inner_source_radius(p, poles) / 8)
 }
 
+/// The endpoint basis as a checked match reads it: the series' length, its
+/// values at a point split at a power, and the source defect of a matched
+/// solution at that point.
+pub(super) trait EndpointBasis {
+    fn precision(&self) -> Precision;
+    /// The number of orders of the shortest column.
+    fn orders(&self) -> Result<usize>;
+    /// As [`FrobeniusBasis::evaluate_split`].
+    fn split(
+        &self,
+        point: &C,
+        parameters: &ahash::HashMap<Atom, C>,
+        cut: usize,
+    ) -> Result<(Vec<Vec<C>>, Vec<Vec<C>>)>;
+    /// As [`defect_deficit`] of this basis at `point`.
+    fn deficit(
+        &self,
+        rows: &DefectRows,
+        parameters: &ahash::HashMap<Atom, C>,
+        constants: &[C],
+        point: &C,
+        tolerance: &Float,
+    ) -> Result<f64>;
+}
+
+impl EndpointBasis for FrobeniusBasis {
+    fn precision(&self) -> Precision {
+        self.precision
+    }
+
+    fn orders(&self) -> Result<usize> {
+        self.columns
+            .iter()
+            .map(|c| c.coefficients.len())
+            .min()
+            .ok_or_else(|| Error::InvalidInput("empty endpoint basis".into()))
+    }
+
+    fn split(
+        &self,
+        point: &C,
+        parameters: &ahash::HashMap<Atom, C>,
+        cut: usize,
+    ) -> Result<(Vec<Vec<C>>, Vec<Vec<C>>)> {
+        self.evaluate_split(point, parameters, cut)
+    }
+
+    fn deficit(
+        &self,
+        rows: &DefectRows,
+        parameters: &ahash::HashMap<Atom, C>,
+        constants: &[C],
+        point: &C,
+        tolerance: &Float,
+    ) -> Result<f64> {
+        defect_deficit(rows, self, parameters, constants, point, tolerance)
+    }
+}
+
 /// Inputs of a checked endpoint match.
 pub(super) struct EndpointMatch<'a> {
-    pub(super) endpoint: &'a FrobeniusBasis,
+    pub(super) endpoint: &'a dyn EndpointBasis,
     pub(super) compiled: &'a CompiledSystem,
     pub(super) parameters: &'a ahash::HashMap<Atom, C>,
     pub(super) options: &'a FlowOptions,
@@ -164,21 +223,15 @@ impl EndpointMatch<'_> {
         project: impl Fn(&[C], &[C]) -> Result<Vec<ProjectedLimit>>,
         stage: impl Fn(&str) -> Result<()>,
     ) -> Result<CheckedLimits> {
-        let p = self.endpoint.precision;
-        let order = self
-            .endpoint
-            .columns
-            .iter()
-            .map(|c| c.coefficients.len())
-            .min()
-            .ok_or_else(|| Error::InvalidInput("empty endpoint basis".into()))?;
+        let p = self.endpoint.precision();
+        let order = self.endpoint.orders()?;
         let cut = truncated_powers(order);
         let tolerance = p.tolerance(self.check_digits);
         let mut point = start.point.clone();
         let mut values = start.values.clone();
         for retreat in 0..=MAX_RETREATS {
             self.context.cancellation.check()?;
-            let (low, high) = self.endpoint.evaluate_split(&point, self.parameters, cut)?;
+            let (low, high) = self.endpoint.split(&point, self.parameters, cut)?;
             let full = low
                 .iter()
                 .zip(&high)
@@ -198,9 +251,8 @@ impl EndpointMatch<'_> {
             } else {
                 // Built per check, after the projection: the source rows are
                 // not held while a divergent bucket refines the basis.
-                defect_deficit(
+                self.endpoint.deficit(
                     &DefectRows::at_origin(p, &self.compiled.polynomial_rows),
-                    self.endpoint,
                     self.parameters,
                     &constants,
                     &point,
@@ -277,7 +329,7 @@ impl EndpointMatch<'_> {
         values: &[C],
         tolerance: &Float,
     ) -> Result<()> {
-        let p = self.endpoint.precision;
+        let p = self.endpoint.precision();
         let mut worst = f64::NEG_INFINITY;
         for (row, value) in matrix.iter().zip(values) {
             let mut sum = p.zero();

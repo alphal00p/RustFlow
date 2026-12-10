@@ -1,0 +1,145 @@
+//! The streamed endpoint and check bases answer their consumers as the
+//! full basis does: the same orders, prefix and point values bit for bit,
+//! including after a retreat to another point, and a source-defect
+//! decision that agrees away from the rounding level.
+use super::*;
+use crate::frobenius::stream::tests::{same_matrix, samples, systems};
+
+#[test]
+fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
+    let context = RunContext::default();
+    let mut passes = 0;
+    for (index, (system, parameter)) in systems().into_iter().enumerate() {
+        let prepared = system.prepare_frobenius(&context)?;
+        let (digits, order) = (50, 20);
+        let p = Precision::decimal(digits)?;
+        for values in samples(parameter, p) {
+            let label = format!("system {index}, {values:?}");
+            let full = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
+            let compiled = system.compile(p, &values)?;
+            let top = DefectRows::top_orders_at_origin(&compiled.polynomial_rows);
+            let rows = DefectRows::at_origin(p, &compiled.polynomial_rows);
+            let point = C::new(p.real(1) / 7, p.real(1) / 11);
+            let nearer = C::new(p.real(1) / 13, p.real(-1) / 17);
+            let streamed = StreamedEndpoint::new(
+                &prepared,
+                p,
+                &values,
+                order,
+                &context,
+                top,
+                &point,
+                |_| Ok(()),
+                |_| 2,
+            )?
+            .expect("a complex point streams");
+            let orders = full.orders()?;
+            assert_eq!(streamed.orders()?, orders, "{label}");
+            let span = orders - (order + 1);
+            for (x, y) in streamed.prefix.columns.iter().zip(&full.columns) {
+                assert_eq!(x.exponent, y.exponent, "{label}");
+                assert_eq!(x.coefficients.len(), (3 + span).min(orders), "{label}");
+                for (u, v) in x.coefficients.iter().zip(&y.coefficients) {
+                    assert!(same_matrix(u, v), "{label}");
+                }
+            }
+            // The first point, a retreat to a nearer one at a lower cut, and
+            // back: each streams the same coefficients again.
+            for (at, cut) in [
+                (&point, truncated_powers(orders)),
+                (&nearer, truncated_powers(orders) / 2),
+                (&point, truncated_powers(orders)),
+            ] {
+                let (a, b) = streamed.split(at, &values, cut)?;
+                let (c, d) = full.split(at, &values, cut)?;
+                assert!(same_matrix(&a, &c) && same_matrix(&b, &d), "{label}");
+                let ones = vec![p.i(1); full.columns.len()];
+                let constants = full.match_values(at, &ones, &values)?;
+                for tolerance in [p.tolerance(digits / 2), p.tolerance(4)] {
+                    let e = full.deficit(&rows, &values, &constants, at, &tolerance);
+                    let s = streamed.deficit(&rows, &values, &constants, at, &tolerance);
+                    match (&e, &s) {
+                        (Ok(e), Ok(s)) if e.abs() > 1.0 || s.abs() > 1.0 => {
+                            assert_eq!(*e > 0.0, *s > 0.0, "{label}: {e} {s}");
+                        }
+                        _ => assert_eq!(e.is_ok(), s.is_ok(), "{label}: {e:?} {s:?}"),
+                    }
+                }
+                passes += 1;
+            }
+            // The defect is read at the latest matching point only.
+            assert!(
+                streamed
+                    .deficit(&rows, &values, &vec![p.i(1); full.columns.len()], &nearer, &p.tolerance(4))
+                    .is_err()
+            );
+            // A real unit coordinate or an exponent that does not lift keeps
+            // the full basis.
+            let real = C::new(p.real(1) / 2, p.real(0));
+            let kept = |point: &C, fails: bool| {
+                StreamedEndpoint::new(
+                    &prepared,
+                    p,
+                    &values,
+                    order,
+                    &context,
+                    top,
+                    point,
+                    |_| if fails { Err(Error::Numerical("unlifted".into())) } else { Ok(()) },
+                    |_| 2,
+                )
+                .map(|s| s.is_none())
+            };
+            assert!(kept(&real, false)?, "{label}");
+            assert!(kept(&point, true)?, "{label}");
+        }
+    }
+    assert!(passes > 30);
+    Ok(())
+}
+
+#[test]
+fn streamed_check_points_are_the_full_basis_values() -> Result<()> {
+    let context = RunContext::default();
+    let mut compared = 0;
+    for (index, (system, parameter)) in systems().into_iter().enumerate() {
+        let prepared = system.prepare_frobenius(&context)?;
+        let (digits, order) = (40, 16);
+        let p = Precision::decimal(digits)?;
+        let w = Precision { bits: p.bits + 96 };
+        for values in samples(parameter, p) {
+            let label = format!("system {index}, {values:?}");
+            let wide = values
+                .iter()
+                .map(|(k, v)| (k.clone(), C::new(w.real(0) + &v.re, w.real(0) + &v.im)))
+                .collect::<ahash::HashMap<_, _>>();
+            let z = [(1, 7, 1, 11), (-1, 5, 1, 9), (1, 3, -1, 4), (0, 1, 1, 8)]
+                .map(|(a, b, c, d)| C::new(w.real(a) / b, w.real(c) / d));
+            let streamed =
+                stream_points(&prepared, p, &values, order, &context, &z, w, &wide, |_| Ok(()))?
+                    .expect("complex points stream");
+            let mut full = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
+            full.precision = w;
+            let full = CheckBasis::Full(full);
+            assert_eq!(streamed.exponents(), full.exponents(), "{label}");
+            for (i, z) in z.iter().enumerate() {
+                assert!(
+                    same_matrix(&streamed.matrix(i, z, &wide)?, &full.matrix(i, z, &wide)?),
+                    "{label}, point {i}"
+                );
+                compared += 1;
+            }
+            let real = [C::new(w.real(1) / 2, w.real(0))];
+            let none = |z: &[C], fails: bool| {
+                stream_points(&prepared, p, &values, order, &context, z, w, &wide, |_| {
+                    if fails { Err(Error::Numerical("unlifted".into())) } else { Ok(()) }
+                })
+                .map(|s| s.is_none())
+            };
+            assert!(none(&real, false)?, "{label}");
+            assert!(none(&z, true)?, "{label}");
+        }
+    }
+    assert!(compared > 40);
+    Ok(())
+}

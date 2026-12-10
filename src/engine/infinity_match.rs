@@ -6,6 +6,7 @@
 //! from the local transport tolerance and the series order. If the check fails
 //! there, the match retreats geometrically outward on the same contour before
 //! the outer starting point is retained.
+use super::streamed_bases::{CheckBasis, StreamedInfinity};
 use crate::frobenius::defect::{DefectRows, defect_deficit};
 use crate::{ComplexFloat as C, Error, FlowOptions, Precision, Result, frobenius::FrobeniusBasis};
 use symbolica::domains::float::Float;
@@ -155,7 +156,7 @@ pub(super) fn nearer_point(
 
 pub(super) struct MatchingPoints {
     pub(super) start: C,
-    reference: C,
+    pub(super) reference: C,
     pub(super) first_waypoint: usize,
 }
 
@@ -225,6 +226,24 @@ pub(super) struct Matched {
     pub(super) values: Vec<C>,
 }
 
+/// The points at which [`check_point_at`] reads its regenerated basis: the
+/// coordinates `z = 1/eta` of each candidate's start and reference, in
+/// candidate order, evaluated at `w` with `parameters`.
+pub(super) struct CheckPoints<'a> {
+    pub(super) z: &'a [C],
+    pub(super) w: Precision,
+    pub(super) parameters: &'a ahash::HashMap<Atom, C>,
+}
+
+/// The nearer-match candidates the outer basis and the regenerated check
+/// basis are first streamed to. A later candidate is read only when every
+/// earlier one was rejected; both bases then stream again, to all the
+/// remaining candidates, with the same recurrences and so the same values.
+/// Every check of the D187 fits accepts its first candidate, while each
+/// streamed candidate costs two point sums and a source-defect sum per
+/// coefficient in both bases.
+pub(super) const STREAMED_CANDIDATES: usize = 1;
+
 /// Compare the matched solution at a cut to a second continuation from a
 /// distinct point farther out on the very same guarded contour. Keep both
 /// nominal error budgets; higher basis precision does not change either.
@@ -238,9 +257,17 @@ pub(super) struct Matched {
 /// only if the matched solution's source defect there, every omitted power
 /// included, stays within the local tolerance: a gap series agrees with
 /// its longer truncation and is still wrong.
+///
+/// `regenerate(high, order, points)` builds the refined basis; it may hold
+/// only its values at the stated `points`, the only ones the check reads.
+/// It is called for the first [`STREAMED_CANDIDATES`] candidates and, when
+/// they are all rejected, for the remaining ones (a full basis serves all).
+/// `original` is the infinity basis, or its values streamed at the
+/// candidates' points at [`check_precision`]; `rest(index)` gives the basis
+/// for the candidates from `index` on when the streamed one holds fewer.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_point(
-    original: FrobeniusBasis,
+pub(super) fn check_point_at(
+    original: impl Into<OuterBasis>,
     constants: &[C],
     candidates: &[MatchingPoints],
     working: Precision,
@@ -248,14 +275,17 @@ pub(super) fn check_point(
     epsilon: &Rational,
     options: &FlowOptions,
     rows: Option<&DefectRows>,
-    regenerate: impl FnOnce(Precision, usize) -> Result<FrobeniusBasis>,
+    mut regenerate: impl FnMut(Precision, usize, &CheckPoints<'_>) -> Result<CheckBasis>,
+    rest: impl FnOnce(usize) -> Result<OuterBasis>,
 ) -> Result<Option<Matched>> {
     if candidates.is_empty() {
         return Ok(None);
     }
-    let Some(bits) = original.precision.bits.checked_add(64) else {
+    let mut original = original.into();
+    let Some(w) = check_precision(original.precision(), working) else {
         return Ok(None);
     };
+    let bits = original.precision().bits + 64;
     let Some(order) = options
         .series_order
         .checked_add(16)
@@ -266,31 +296,84 @@ pub(super) fn check_point(
     let nominal_bits = Precision::decimal(options.digits + options.guard_digits)?.bits;
     let local_digits = local_check_digits(working, options);
     let high = Precision { bits };
-    let w = Precision {
-        bits: bits.max(working.bits),
-    };
-    let params = ahash::HashMap::from_iter([(Atom::var(regulator), w.rational(epsilon))]);
-    let matrix_at =
-        |basis: &FrobeniusBasis, point: &C| basis.evaluate(&w.div(&w.i(1), point), &params);
+    let params = check_parameters(w, regulator, epsilon);
     let agrees = |a: &[C], b: &[C], digits| {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| w.close(x, y, digits))
     };
-    let mut original = original;
-    original.precision = w;
-    let check = || -> Result<Option<Matched>> {
-        let exponents: Vec<_> = original
-            .columns
-            .iter()
-            .map(|c| c.exponent.clone())
-            .collect();
-        let mut basis = regenerate(high, order)?;
-        if basis.columns.iter().map(|c| &c.exponent).ne(&exponents) {
-            return Ok(None);
-        }
+    if let OuterBasis::Full(basis) = &mut original {
         basis.precision = w;
+    }
+    let matrix_at = |original: &OuterBasis, index: usize, reference: bool, point: &C| match original {
+        OuterBasis::Full(basis) => basis.evaluate(&w.div(&w.i(1), point), &params),
+        OuterBasis::Streamed(streamed) => streamed.digest.matrix(
+            streamed
+                .candidate_point(index, reference)
+                .ok_or_else(|| Error::Numerical("a nearer candidate was not streamed".into()))?,
+        ),
+    };
+    let check = || -> Result<Option<Matched>> {
+        let exponents: Vec<_> = original.exponents().cloned().collect();
+        let z = candidates
+            .iter()
+            .flat_map(|points| {
+                [
+                    w.div(&w.i(1), &points.start),
+                    w.div(&w.i(1), &points.reference),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut rest = Some(rest);
+        // The regenerated basis and the candidates it holds.
+        let mut regenerated: Option<(std::ops::Range<usize>, CheckBasis)> = None;
         for (index, points) in candidates.iter().enumerate() {
-            let low = weighted(w, &matrix_at(&original, &points.start)?, constants);
-            let at_cut = matrix_at(&basis, &points.start)?;
+            if let OuterBasis::Streamed(streamed) = &original
+                && !streamed.candidates.contains(&index)
+            {
+                let rest = rest
+                    .take()
+                    .ok_or_else(|| Error::Numerical("nearer candidates streamed twice".into()))?;
+                original = rest(index)?;
+                if let OuterBasis::Full(basis) = &mut original {
+                    basis.precision = w;
+                }
+                if original.exponents().ne(exponents.iter()) {
+                    return Ok(None);
+                }
+            }
+            if !regenerated
+                .as_ref()
+                .is_some_and(|(held, _)| held.contains(&index))
+            {
+                let end = if index == 0 {
+                    STREAMED_CANDIDATES.clamp(1, candidates.len())
+                } else {
+                    candidates.len()
+                };
+                let mut basis = regenerate(
+                    high,
+                    order,
+                    &CheckPoints {
+                        z: &z[2 * index..2 * end],
+                        w,
+                        parameters: &params,
+                    },
+                )?;
+                if basis.exponents().into_iter().ne(&exponents) {
+                    return Ok(None);
+                }
+                let held = match &mut basis {
+                    CheckBasis::Full(basis) => {
+                        basis.precision = w;
+                        0..candidates.len()
+                    }
+                    CheckBasis::Points { .. } => index..end,
+                };
+                regenerated = Some((held, basis));
+            }
+            let (held, basis) = regenerated.as_ref().expect("the regenerated basis");
+            let regenerated_at = |i: usize| basis.matrix(i - 2 * held.start, &z[i], &params);
+            let low = weighted(w, &matrix_at(&original, index, false, &points.start)?, constants);
+            let at_cut = regenerated_at(2 * index)?;
             if !agrees(&weighted(w, &at_cut, constants), &low, nominal_bits / 5) {
                 continue;
             }
@@ -298,19 +381,32 @@ pub(super) fn check_point(
             // numerical basis. Refit at an independent exterior point before
             // comparing the physical solution to the local transport tolerance.
             if let Some(rows) = rows
-                && defect_deficit(
-                    rows,
-                    &original,
-                    &params,
-                    constants,
-                    &w.div(&w.i(1), &points.start),
-                    &w.tolerance(local_digits),
-                )? > 0.0
+                && match &original {
+                    OuterBasis::Full(basis) => defect_deficit(
+                        rows,
+                        basis,
+                        &params,
+                        constants,
+                        &w.div(&w.i(1), &points.start),
+                        &w.tolerance(local_digits),
+                    )?,
+                    OuterBasis::Streamed(streamed) => streamed
+                        .digest
+                        .defect(
+                            streamed.candidate_defect(index).ok_or_else(|| {
+                                Error::Numerical("a nearer candidate was not streamed".into())
+                            })?,
+                            rows,
+                            constants,
+                            &w.tolerance(local_digits),
+                        )?
+                        .deficit()?,
+                } > 0.0
             {
                 continue;
             }
-            let reference = weighted(w, &matrix_at(&original, &points.reference)?, constants);
-            let at_reference = matrix_at(&basis, &points.reference)?;
+            let reference = weighted(w, &matrix_at(&original, index, true, &points.reference)?, constants);
+            let at_reference = regenerated_at(2 * index + 1)?;
             let fitted = crate::numeric::solve(w, at_reference.clone(), reference.clone())?;
             if agrees(
                 &weighted(w, &at_reference, &fitted),
@@ -333,6 +429,83 @@ pub(super) fn check_point(
         ) => Ok(None),
         result => result,
     }
+}
+
+/// The precision a nearer match checks a basis of `original` precision at:
+/// 64 bits more, and at least the `working` (transport) precision. `None`
+/// when the check is not run.
+pub(super) fn check_precision(original: Precision, working: Precision) -> Option<Precision> {
+    let bits = original.bits.checked_add(64)?;
+    Some(Precision {
+        bits: bits.max(working.bits),
+    })
+}
+
+/// The flow parameters at the check precision `w`.
+pub(super) fn check_parameters(
+    w: Precision,
+    regulator: Symbol,
+    epsilon: &Rational,
+) -> ahash::HashMap<Atom, C> {
+    ahash::HashMap::from_iter([(Atom::var(regulator), w.rational(epsilon))])
+}
+
+/// The infinity basis a nearer match reads: the full basis, or its values
+/// streamed at the candidates' points ([`StreamedInfinity`] with its
+/// candidate requests).
+pub(super) enum OuterBasis {
+    Full(FrobeniusBasis),
+    Streamed(StreamedInfinity),
+}
+
+impl From<FrobeniusBasis> for OuterBasis {
+    fn from(basis: FrobeniusBasis) -> Self {
+        Self::Full(basis)
+    }
+}
+
+impl OuterBasis {
+    fn precision(&self) -> Precision {
+        match self {
+            Self::Full(basis) => basis.precision,
+            Self::Streamed(streamed) => streamed.precision,
+        }
+    }
+
+    fn exponents(&self) -> Box<dyn Iterator<Item = &Atom> + '_> {
+        match self {
+            Self::Full(basis) => Box::new(basis.columns.iter().map(|c| &c.exponent)),
+            Self::Streamed(streamed) => Box::new(streamed.exponents.iter()),
+        }
+    }
+}
+
+/// [`check_point_at`] with a full regenerated basis.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_point(
+    original: FrobeniusBasis,
+    constants: &[C],
+    candidates: &[MatchingPoints],
+    working: Precision,
+    regulator: Symbol,
+    epsilon: &Rational,
+    options: &FlowOptions,
+    rows: Option<&DefectRows>,
+    mut regenerate: impl FnMut(Precision, usize) -> Result<FrobeniusBasis>,
+) -> Result<Option<Matched>> {
+    check_point_at(
+        original,
+        constants,
+        candidates,
+        working,
+        regulator,
+        epsilon,
+        options,
+        rows,
+        |high, order, _| regenerate(high, order).map(CheckBasis::Full),
+        |_| Err(Error::Numerical("a full outer basis holds every candidate".into())),
+    )
 }
 
 #[cfg(test)]
@@ -676,6 +849,144 @@ mod tests {
             |high: Precision, _| prepared.evaluate(high, &parameters, 80, &context),
         )?;
         assert_eq!(with.map(|m| m.index), Some(1));
+        // A regenerated basis streamed to the candidate points decides alike.
+        // The first candidate's points stream first, the remaining ones only
+        // once it is rejected.
+        for (rows, expected) in [(None, 0), (Some(&rows), 1)] {
+            let mut streams = Vec::new();
+            let streamed = check_point_at(
+                basis.clone(),
+                &constants,
+                &candidates,
+                p,
+                regulator,
+                &eps,
+                &opts,
+                rows,
+                |high, order, points| {
+                    streams.push(points.z.len());
+                    Ok(super::super::streamed_bases::stream_points(
+                        &prepared,
+                        high,
+                        &parameters,
+                        order.min(80),
+                        &context,
+                        points.z,
+                        points.w,
+                        points.parameters,
+                        |_| Ok(()),
+                    )?
+                    .expect("imaginary candidate points stream"))
+                },
+                |_| Err(Error::Numerical("a full outer basis holds every candidate".into())),
+            )?;
+            assert_eq!(streamed.map(|m| m.index), Some(expected));
+            assert_eq!(
+                streams,
+                if expected == 0 {
+                    vec![2 * STREAMED_CANDIDATES]
+                } else {
+                    vec![2 * STREAMED_CANDIDATES, 2 * (candidates.len() - STREAMED_CANDIDATES)]
+                }
+            );
+        }
+        // The infinity basis itself streamed to the outer start and to the
+        // candidates: the same values there, the same source defect at the
+        // start, and the same decisions and values.
+        let start = p.complex(0, -8);
+        let exponents = basis
+            .columns
+            .iter()
+            .map(|c| c.exponent.clone())
+            .collect::<Vec<_>>();
+        let retention = crate::frobenius::stream::Retention {
+            dense: vec![0; exponents.len()],
+            rows: vec![Vec::new(); exponents.len()],
+            exponents,
+        };
+        let points = |with_start: bool, streamed: std::ops::Range<usize>| {
+            super::super::streamed_bases::InfinityPoints {
+                start: with_start.then_some(&start),
+                parameters: &parameters,
+                candidates: &candidates,
+                streamed,
+                check: check_precision(p, p).map(|w| (w, check_parameters(w, regulator, &eps))),
+                top: rows.top_orders(),
+            }
+        };
+        for check_rows in [None, Some(&rows)] {
+            let (_, outer) = super::super::streamed_bases::stream_infinity(
+                &prepared,
+                p,
+                &parameters,
+                80,
+                &context,
+                &retention,
+                &points(true, 0..STREAMED_CANDIDATES),
+                |_| Ok(()),
+            )?
+            .expect("imaginary points stream");
+            assert_eq!(outer.candidates, 0..STREAMED_CANDIDATES);
+            assert_eq!(
+                format!("{:?}", outer.digest.matrix(0)?),
+                format!("{:?}", basis.evaluate(&p.div(&p.i(1), &start), &parameters)?)
+            );
+            let at_start = outer
+                .digest
+                .defect(0, &rows, &constants, &p.tolerance(28))?
+                .deficit()?;
+            assert!(at_start > 20.0, "{at_start}");
+            let full = check_point(
+                basis.clone(),
+                &constants,
+                &candidates,
+                p,
+                regulator,
+                &eps,
+                &opts,
+                check_rows,
+                |high, _| prepared.evaluate(high, &parameters, 80, &context),
+            )?;
+            // A rejected first candidate streams the basis again to the rest.
+            let mut rests = 0;
+            let streamed = check_point_at(
+                OuterBasis::Streamed(outer),
+                &constants,
+                &candidates,
+                p,
+                regulator,
+                &eps,
+                &opts,
+                check_rows,
+                |high, _, _| {
+                    prepared
+                        .evaluate(high, &parameters, 80, &context)
+                        .map(CheckBasis::Full)
+                },
+                |index| {
+                    rests += 1;
+                    let rest = super::super::streamed_bases::stream_candidates(
+                        &prepared,
+                        p,
+                        &parameters,
+                        80,
+                        &context,
+                        &retention.exponents,
+                        &points(false, index..candidates.len()),
+                        |_| Ok(()),
+                    )?
+                    .expect("imaginary points stream");
+                    assert_eq!(rest.candidates, index..candidates.len());
+                    Ok(OuterBasis::Streamed(rest))
+                },
+            )?;
+            assert_eq!(rests, usize::from(check_rows.is_some()));
+            assert!(full.is_some());
+            assert_eq!(
+                format!("{:?}", streamed.map(|m| (m.index, m.values))),
+                format!("{:?}", full.map(|m| (m.index, m.values)))
+            );
+        }
         // The outer start: a sealed start at |eta| = 8 is an accuracy error,
         // a movable one retreats once, to 32, and is kept there.
         let tolerance = p.tolerance(28);

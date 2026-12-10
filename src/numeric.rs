@@ -69,6 +69,15 @@ pub struct Precision {
     pub bits: u32,
 }
 
+/// `x` is a zero of either sign: numerica's `Float::is_zero`, which compares
+/// with the `f64` zero through `mpfr_cmp_d` (converting the zero into a
+/// temporary each time), as MPFR's `mpfr_zero_p`, which reads the exponent
+/// field. Both are false for a NaN, so every branch taken is the same.
+#[inline]
+pub(crate) fn exactly_zero(x: &Float) -> bool {
+    x.as_raw().is_zero()
+}
+
 impl Precision {
     /// Sample the physical midpoint without discarding higher-precision input
     /// coordinates before averaging. This need not be an exact dyadic midpoint
@@ -167,13 +176,13 @@ impl Precision {
         // Real coefficients occur throughout the Taylor and Frobenius solves;
         // multiplying their exact zero imaginary part only allocates temporaries.
         // Nonfinite operands retain the general IEEE zero-times-infinity behavior.
-        if b.im.is_zero() && self.finite(a) && self.finite(b) {
+        if exactly_zero(&b.im) && self.finite(a) && self.finite(b) {
             return Complex::new(
                 a.re.mul_round(&b.re, self.bits, Nearest),
                 a.im.mul_round(&b.re, self.bits, Nearest),
             );
         }
-        if a.im.is_zero() && self.finite(a) && self.finite(b) {
+        if exactly_zero(&a.im) && self.finite(a) && self.finite(b) {
             return Complex::new(
                 a.re.mul_round(&b.re, self.bits, Nearest),
                 a.re.mul_round(&b.im, self.bits, Nearest),
@@ -189,7 +198,7 @@ impl Precision {
         )
     }
     pub fn div(&self, a: &ComplexFloat, b: &ComplexFloat) -> ComplexFloat {
-        if b.im.is_zero() && !b.re.is_zero() && self.finite(a) && self.finite(b) {
+        if exactly_zero(&b.im) && !exactly_zero(&b.re) && self.finite(a) && self.finite(b) {
             // Divide each component directly by the real denominator. This
             // gives the correctly rounded quotient without intermediate
             // products or the extra rounding of the conjugate formula.
@@ -221,7 +230,7 @@ impl Precision {
         self.div(&self.mul(a, &self.i(n)), &self.i(d))
     }
     pub fn norm(&self, a: &ComplexFloat) -> Float {
-        if a.im.is_zero() && self.finite(a) {
+        if exactly_zero(&a.im) && self.finite(a) {
             return Float::with_val(self.bits, a.re.as_raw()).norm();
         }
         if self.finite(a) {
@@ -352,6 +361,14 @@ impl Precision {
 #[path = "numeric/precision_tests.rs"]
 mod precision_tests;
 
+#[cfg(test)]
+#[path = "numeric/constraint_tests.rs"]
+mod constraint_tests;
+
+#[cfg(test)]
+#[path = "numeric/constraint_adversarial_tests.rs"]
+mod constraint_adversarial_tests;
+
 #[cfg(feature = "native")]
 #[path = "numeric/kernel.rs"]
 pub(crate) mod kernel;
@@ -359,6 +376,14 @@ pub(crate) mod kernel;
 #[cfg(all(test, feature = "native"))]
 #[path = "numeric/kernel_tests.rs"]
 mod kernel_tests;
+
+#[cfg(feature = "native")]
+#[path = "numeric/fixed.rs"]
+pub(crate) mod fixed;
+
+#[cfg(all(test, feature = "native"))]
+#[path = "numeric/fixed_tests.rs"]
+mod fixed_tests;
 
 /// Pivoted elimination, with all arithmetic at the chosen working precision.
 pub fn solve(
@@ -440,7 +465,238 @@ impl From<Error> for ConstraintFailure {
     }
 }
 
+/// One constraint row by its entries in increasing column order. Columns
+/// not listed are zero; listed entries may also be zero.
+pub(crate) type ConstraintRow = Vec<(usize, ComplexFloat)>;
+
 pub(crate) fn solve_constraints_with_precision_hint(
+    p: Precision,
+    a: Vec<Vec<ComplexFloat>>,
+    b: Vec<ComplexFloat>,
+    columns: usize,
+    check_digits: u32,
+) -> std::result::Result<Vec<ComplexFloat>, ConstraintFailure> {
+    if a.len() != b.len() || a.iter().any(|r| r.len() != columns) {
+        return Err(Error::InvalidInput("constraint dimensions".into()).into());
+    }
+    let rows = a
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .enumerate()
+                .filter(|(_, v)| !(v.re.is_zero() && v.im.is_zero()))
+                .collect()
+        })
+        .collect();
+    solve_sparse_constraints(p, rows, b, columns, check_digits)
+}
+
+/// [`solve_constraints_with_precision_hint`] of sparse rows.
+///
+/// Gauss-Jordan elimination never combines two rows unless one has a
+/// nonzero entry in the other's pivot column, so the columns split into
+/// the connected components of the rows' supports, and the elimination is
+/// that of each component's dense block. The blocks are eliminated in the
+/// original column order with the original row positions: a pivot is the
+/// last row position of largest norm in its column, and a row swap moves
+/// the same rows as in the full matrix. Every entry inside a block takes
+/// the same arithmetic in the same order as in the full matrix; outside the
+/// blocks the full elimination only adds or subtracts zeros, which leaves
+/// every value unchanged. The solution and every residual are therefore the
+/// full matrix's values; only the sign of an exact zero can differ.
+///
+/// That holds for finite operands of the precision `p`. The full
+/// elimination rounds a wider operand to `p` when it first subtracts a zero
+/// from it, which a block reaches later or never, so wider and non-finite
+/// operands take the full elimination itself.
+///
+/// Memory is that of the blocks and the sparse equations instead of two
+/// dense copies of the full matrix, and the work that of the blocks.
+pub(crate) fn solve_sparse_constraints(
+    p: Precision,
+    rows: Vec<ConstraintRow>,
+    mut b: Vec<ComplexFloat>,
+    columns: usize,
+    check_digits: u32,
+) -> std::result::Result<Vec<ComplexFloat>, ConstraintFailure> {
+    let m = rows.len();
+    if m != b.len()
+        || rows
+            .iter()
+            .any(|row| row.windows(2).any(|w| w[0].0 >= w[1].0) || row.last().is_some_and(|e| e.0 >= columns))
+    {
+        return Err(Error::InvalidInput("constraint dimensions".into()).into());
+    }
+    let native =
+        |v: &ComplexFloat| p.finite(v) && v.re.prec() == p.bits && v.im.prec() == p.bits;
+    if !(rows.iter().flatten().all(|(_, v)| native(v)) && b.iter().all(native)) {
+        // Infinities and NaNs propagate through zero products in the full
+        // elimination, and operands of another precision are rounded by
+        // them; keep its exact course.
+        let dense = rows
+            .iter()
+            .map(|row| {
+                let mut dense = vec![p.zero(); columns];
+                for (j, v) in row {
+                    dense[*j] = v.clone();
+                }
+                dense
+            })
+            .collect();
+        return solve_dense_constraints(p, dense, b, columns, check_digits);
+    }
+    let zero = |v: &ComplexFloat| v.re.is_zero() && v.im.is_zero();
+    // Connected components of the columns linked by a row's nonzero entries.
+    let mut parent = (0..columns).collect::<Vec<_>>();
+    fn find(parent: &mut [usize], mut j: usize) -> usize {
+        while parent[j] != j {
+            parent[j] = parent[parent[j]];
+            j = parent[j];
+        }
+        j
+    }
+    for row in &rows {
+        let mut entries = row.iter().filter(|(_, v)| !zero(v));
+        if let Some(&(first, _)) = entries.next() {
+            let root = find(&mut parent, first);
+            for &(j, _) in entries {
+                let other = find(&mut parent, j);
+                if other != root {
+                    parent[other] = root;
+                }
+            }
+        }
+    }
+    let mut component_of_root = vec![usize::MAX; columns];
+    let mut component_columns: Vec<Vec<usize>> = Vec::new();
+    let mut component = vec![0; columns];
+    let mut local = vec![0; columns];
+    for j in 0..columns {
+        let root = find(&mut parent, j);
+        if component_of_root[root] == usize::MAX {
+            component_of_root[root] = component_columns.len();
+            component_columns.push(Vec::new());
+        }
+        let c = component_of_root[root];
+        component[j] = c;
+        local[j] = component_columns[c].len();
+        component_columns[c].push(j);
+    }
+    // Each nonzero row joins the block of its columns, densely.
+    let mut component_rows: Vec<Vec<usize>> = vec![Vec::new(); component_columns.len()];
+    let mut block_row = vec![usize::MAX; m];
+    let mut blocks: Vec<Vec<ComplexFloat>> = (0..m).map(|_| Vec::new()).collect();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(&(first, _)) = row.iter().find(|(_, v)| !zero(v)) else {
+            continue;
+        };
+        let c = component[first];
+        block_row[i] = c;
+        component_rows[c].push(i);
+        let mut dense = vec![p.zero(); component_columns[c].len()];
+        for (j, v) in row {
+            if !zero(v) {
+                dense[local[*j]] = v.clone();
+            }
+        }
+        blocks[i] = dense;
+    }
+    let equations = (rows, b.clone());
+    let tolerance = p.tolerance(check_digits);
+    let mut row_at = (0..m).collect::<Vec<_>>();
+    let mut position = (0..m).collect::<Vec<_>>();
+    let mut row = 0;
+    let mut pivots = Vec::new();
+    let mut pivot_rows = Vec::new();
+    for col in 0..columns {
+        if row >= m {
+            break;
+        }
+        let c = component[col];
+        let k = local[col];
+        // The full matrix's pivot: among positions from `row` on, the last of
+        // largest norm. Rows outside the block are zero in this column.
+        let mut best: Option<(usize, Float)> = None;
+        for &i in &component_rows[c] {
+            if position[i] < row {
+                continue;
+            }
+            let norm = p.norm(&blocks[i][k]);
+            let better = match &best {
+                None => true,
+                Some((current, largest)) => match norm.partial_cmp(largest).unwrap() {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => position[i] > position[*current],
+                    std::cmp::Ordering::Less => false,
+                },
+            };
+            if better {
+                best = Some((i, norm));
+            }
+        }
+        let Some((pivot, norm)) = best else {
+            continue;
+        };
+        if norm <= tolerance {
+            continue;
+        }
+        // Swap positions `row` and that of the pivot.
+        let displaced = row_at[row];
+        let from = position[pivot];
+        row_at[row] = pivot;
+        row_at[from] = displaced;
+        position[pivot] = row;
+        position[displaced] = from;
+        // Columns of the block from `col` on, in column order.
+        let tail = &component_columns[c][k..];
+        let divisor = blocks[pivot][k].clone();
+        for t in k..k + tail.len() {
+            blocks[pivot][t] = p.div(&blocks[pivot][t], &divisor);
+        }
+        b[pivot] = p.div(&b[pivot], &divisor);
+        let pivot_block = std::mem::take(&mut blocks[pivot]);
+        for &i in &component_rows[c] {
+            if i == pivot {
+                continue;
+            }
+            let factor = blocks[i][k].clone();
+            for t in k..k + tail.len() {
+                blocks[i][t] = p.sub(&blocks[i][t], &p.mul(&factor, &pivot_block[t]));
+            }
+            b[i] = p.sub(&b[i], &p.mul(&factor, &b[pivot]));
+        }
+        blocks[pivot] = pivot_block;
+        pivots.push(col);
+        pivot_rows.push(pivot);
+        row += 1;
+    }
+    drop(blocks);
+    if pivots.len() != columns {
+        return Err(Error::IncompleteReduction(format!(
+            "boundary data fix {} of {columns} constants",
+            pivots.len()
+        ))
+        .into());
+    }
+    let mut out = vec![p.zero(); columns];
+    for (&j, &i) in pivots.iter().zip(&pivot_rows) {
+        out[j] = b[i].clone();
+    }
+    let check = ConstraintResiduals::sparse(p, &equations.0, &equations.1, &out);
+    let large = || {
+        let one = p.real(1);
+        equations
+            .0
+            .iter()
+            .map(|row| row.iter().any(|(_, c)| p.norm(c) > one))
+            .collect::<Vec<_>>()
+    };
+    finish_constraints(p, check, large, &equations.1, out, &tolerance, columns)
+}
+
+/// The full Gauss-Jordan elimination of [`solve_sparse_constraints`], kept
+/// for constraints with nonfinite entries.
+fn solve_dense_constraints(
     p: Precision,
     mut a: Vec<Vec<ComplexFloat>>,
     mut b: Vec<ComplexFloat>,
@@ -494,16 +750,39 @@ pub(crate) fn solve_constraints_with_precision_hint(
         out[j] = b[i].clone();
     }
     let check = ConstraintResiduals::new(p, &equations.0, &equations.1, &out);
-    let violated = check.violated(&tolerance);
+    let large = || {
+        let one = p.real(1);
+        equations
+            .0
+            .iter()
+            .map(|row| row.iter().any(|c| p.norm(c) > one))
+            .collect::<Vec<_>>()
+    };
+    finish_constraints(p, check, large, &equations.1, out, &tolerance, columns)
+}
+
+/// Accept a solution whose every equation holds to the tolerance, or report
+/// the violation with a refined precision when it may help. `large()[k]` is
+/// whether equation `k` has a coefficient of norm above one.
+fn finish_constraints(
+    p: Precision,
+    check: ConstraintResiduals,
+    large: impl FnOnce() -> Vec<bool>,
+    rhs: &[ComplexFloat],
+    out: Vec<ComplexFloat>,
+    tolerance: &Float,
+    columns: usize,
+) -> std::result::Result<Vec<ComplexFloat>, ConstraintFailure> {
+    let violated = check.violated(tolerance);
     if violated > 0 {
         let max_relative = check.max_relative();
-        let refined_precision = check.refinement_precision(&equations.0, &equations.1, &tolerance);
+        let refined_precision = check.refinement_precision(&large(), rhs, tolerance);
         return Err(ConstraintFailure {
             error: Error::Numerical(format!(
                 "inconsistent asymptotic boundary constraints ({violated} of {} equations violated; \
                  max relative residual {:.3e}, tolerance {:.3e}, max absolute residual {:.3e}, \
                  max |constant| {:.3e}, {columns} constants, {} bits)",
-                equations.0.len(),
+                rhs.len(),
                 max_relative.to_f64(),
                 tolerance.to_f64(),
                 check.max_absolute().to_f64(),
@@ -530,6 +809,56 @@ struct ConstraintResiduals {
     relative: Vec<Float>,
 }
 impl ConstraintResiduals {
+    /// The residuals of sparse equations: the values of [`Self::new`] for
+    /// their dense rows with finite `x`, whose zero terms leave every sum and
+    /// maximum unchanged.
+    fn sparse(
+        p: Precision,
+        a: &[ConstraintRow],
+        b: &[ComplexFloat],
+        x: &[ComplexFloat],
+    ) -> Self {
+        if !x.iter().all(|v| p.finite(v)) {
+            let dense = a
+                .iter()
+                .map(|row| {
+                    let mut dense = vec![p.zero(); x.len()];
+                    for (j, v) in row {
+                        dense[*j] = v.clone();
+                    }
+                    dense
+                })
+                .collect::<Vec<_>>();
+            return Self::new(p, &dense, b, x);
+        }
+        let one = p.real(1);
+        let mut absolute = Vec::with_capacity(b.len());
+        let mut relative = Vec::with_capacity(b.len());
+        for (coefficients, value) in a.iter().zip(b) {
+            let mut scale = p.norm(value);
+            let mut residual = value.clone();
+            for (j, c) in coefficients {
+                if c.re.is_zero() && c.im.is_zero() {
+                    continue;
+                }
+                let term = p.mul(c, &x[*j]);
+                let size = p.norm(&term);
+                if size > scale {
+                    scale = size;
+                }
+                residual = p.sub(&residual, &term);
+            }
+            let scale = if scale > one { scale } else { one.clone() };
+            let size = p.norm(&residual);
+            relative.push(p.norm(&p.div(&residual, &ComplexFloat::new(scale, p.real(0)))));
+            absolute.push(size);
+        }
+        Self {
+            p,
+            absolute,
+            relative,
+        }
+    }
     fn new(p: Precision, a: &[Vec<ComplexFloat>], b: &[ComplexFloat], x: &[ComplexFloat]) -> Self {
         let one = p.real(1);
         let mut absolute = Vec::with_capacity(b.len());
@@ -559,26 +888,23 @@ impl ConstraintResiduals {
     fn violated(&self, tolerance: &Float) -> usize {
         self.relative.iter().filter(|r| *r > tolerance).count()
     }
+    /// `large[k]`: whether equation `k` has a coefficient of norm above one.
     fn refinement_precision(
         &self,
-        rows: &[Vec<ComplexFloat>],
+        large: &[bool],
         rhs: &[ComplexFloat],
         tolerance: &Float,
     ) -> Option<Precision> {
-        let one = self.p.real(1);
         // A large Frobenius coefficient in a homogeneous equation can amplify
         // roundoff in the generated basis. The recorded RHS is zero.
         // Keep this a retry hint; every equation must pass at the same tolerance.
         let fails_homogeneous_rows =
             self.relative
                 .iter()
-                .zip(rows)
+                .zip(large)
                 .zip(rhs)
-                .all(|((residual, coefficients), value)| {
-                    residual <= tolerance
-                        || (value.re.is_zero()
-                            && value.im.is_zero()
-                            && coefficients.iter().any(|c| self.p.norm(c) > one))
+                .all(|((residual, &large), value)| {
+                    residual <= tolerance || (value.re.is_zero() && value.im.is_zero() && large)
                 });
         if !fails_homogeneous_rows {
             return None;
@@ -628,6 +954,18 @@ fn block_owners(n: usize, blocks: &[Vec<usize>]) -> Vec<usize> {
 /// Partially pivoted LU of one diagonal block, in place.
 fn factor_block(
     p: Precision,
+    lu: Vec<Vec<ComplexFloat>>,
+) -> Result<(Vec<Vec<ComplexFloat>>, Vec<usize>)> {
+    #[cfg(feature = "native")]
+    if let Some(factored) = factor_block_registers(p, &lu) {
+        return factored;
+    }
+    factor_block_allocating(p, lu)
+}
+
+/// [`factor_block`] on allocating values.
+fn factor_block_allocating(
+    p: Precision,
     mut lu: Vec<Vec<ComplexFloat>>,
 ) -> Result<(Vec<Vec<ComplexFloat>>, Vec<usize>)> {
     let size = lu.len();
@@ -652,6 +990,67 @@ fn factor_block(
         }
     }
     Ok((lu, permutation))
+}
+
+/// [`factor_block`] with every quotient and update in reusable registers
+/// ([`kernel`] replicas of the same operations, in the same order), so only
+/// the pivot norms and the returned factors are allocated. `None` when an
+/// entry is not a finite value of exactly the working precision.
+#[cfg(feature = "native")]
+fn factor_block_registers(
+    p: Precision,
+    entries: &[Vec<ComplexFloat>],
+) -> Option<Result<(Vec<Vec<ComplexFloat>>, Vec<usize>)>> {
+    use kernel::{Kernel, Raw};
+    let size = entries.len();
+    let mut lu = Vec::with_capacity(size);
+    for row in entries {
+        let mut registers = Vec::with_capacity(row.len());
+        for value in row {
+            let mut register = Raw::zero(p);
+            if !register.load(value) {
+                return None;
+            }
+            registers.push(register);
+        }
+        lu.push(registers);
+    }
+    let mut kernel = Kernel::new(p);
+    let mut quotient = Raw::zero(p);
+    let mut permutation = (0..size).collect::<Vec<_>>();
+    for k in 0..size {
+        // The norms `factor_block` compares, each computed once.
+        let norms = lu[k..]
+            .iter()
+            .map(|row: &Vec<Raw>| p.norm(&row[k].to_complex()))
+            .collect::<Vec<_>>();
+        let pivot = k + (0..norms.len())
+            .max_by(|&i, &j| norms[i].partial_cmp(&norms[j]).unwrap())
+            .unwrap();
+        if lu[pivot][k].is_zero() {
+            return Some(Err(Error::Numerical("singular Frobenius block".into())));
+        }
+        lu.swap(k, pivot);
+        permutation.swap(k, pivot);
+        let (head, rest) = lu.split_at_mut(k + 1);
+        let pivot_row = &head[k];
+        for row in rest {
+            if row[k].is_zero() {
+                continue;
+            }
+            kernel.div(&mut quotient, &row[k], &pivot_row[k]);
+            std::mem::swap(&mut row[k], &mut quotient);
+            let (left, right) = row.split_at_mut(k + 1);
+            for (entry, upper) in right.iter_mut().zip(&pivot_row[k + 1..]) {
+                kernel.mul_sub(entry, &left[k], upper);
+            }
+        }
+    }
+    let lu = lu
+        .into_iter()
+        .map(|row| row.into_iter().map(Raw::into_complex).collect())
+        .collect();
+    Some(Ok((lu, permutation)))
 }
 
 pub(crate) struct BlockSolve {
@@ -771,8 +1170,9 @@ impl BlockSolve {
         }
         let mut kernel = Kernel::new(p);
         let mut quotient = Raw::zero(p);
-        let zero = p.zero();
-        let mut out = vec![zero.clone(); rhs.len()];
+        // Rows of no block keep the zero `solve_allocating` starts from; a
+        // predecessor always lies in an earlier block and is set.
+        let mut out: Vec<Option<ComplexFloat>> = vec![None; rhs.len()];
         for (block, lu, permutation) in &self.factors {
             let x = &mut x[..block.len()];
             // `b` in the permuted order: each entry reads only earlier blocks.
@@ -780,8 +1180,10 @@ impl BlockSolve {
                 let i = block[r];
                 register.load(&rhs[i]);
                 for (j, coefficient) in &self.predecessors[i] {
-                    if out[*j] != zero {
-                        kernel.mul_sub(register, coefficient, &out[*j]);
+                    if let Some(value) = &out[*j]
+                        && !(exactly_zero(&value.re) && exactly_zero(&value.im))
+                    {
+                        kernel.mul_sub(register, coefficient, value);
                     }
                 }
             }
@@ -800,10 +1202,10 @@ impl BlockSolve {
                 std::mem::swap(&mut head[i], &mut quotient);
             }
             for (&i, x) in block.iter().zip(x.iter()) {
-                out[i] = x.to_complex();
+                out[i] = Some(x.to_complex());
             }
         }
-        Some(out)
+        Some(out.into_iter().map(|value| value.unwrap_or_else(|| p.zero())).collect())
     }
 }
 
@@ -889,6 +1291,27 @@ pub(crate) mod block_solve_tests {
     use super::*;
 
     #[test]
+    fn the_mpfr_zero_test_agrees_with_the_float_comparison() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        let tiny = Float::with_val(p.bits, f64::MIN_POSITIVE) / (1i64 << 52);
+        let values = [
+            p.real(0),
+            -p.real(0),
+            p.real(1),
+            -p.real(3),
+            tiny.clone(),
+            -tiny,
+            Float::with_val(p.bits, f64::NAN),
+            Float::with_val(p.bits, f64::INFINITY),
+            Float::with_val(p.bits, f64::NEG_INFINITY),
+        ];
+        for x in &values {
+            assert_eq!(exactly_zero(x), x.is_zero(), "{x:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sparse_substitution_keeps_permuted_blocks_and_complex_predecessors() -> Result<()> {
         let p = Precision::decimal(40)?;
         let z = p.zero();
@@ -947,6 +1370,55 @@ pub(crate) mod block_solve_tests {
             1 => p.neg(&p.zero()),
             _ => p.scale(&p.complex(r % 97 - 48, (r / 97) % 89 - 44), 1, 2 * (r % 13) + 3),
         }
+    }
+
+    #[test]
+    fn register_factorizations_match_allocating_ones() -> Result<()> {
+        let (mut factored, mut singular) = (0, 0);
+        for bits in [64, 201, 1000] {
+            let p = Precision { bits };
+            let mut seed = u64::from(bits) + 17;
+            for size in 1..6 {
+                for case in 0..8 {
+                    let mut block = (0..size)
+                        .map(|_| (0..size).map(|_| entry(p, &mut seed)).collect::<Vec<_>>())
+                        .collect::<Vec<_>>();
+                    match case {
+                        // Exact zeros below and on the diagonal.
+                        1 => block.iter_mut().for_each(|row| row[0] = p.zero()),
+                        2 => block[size - 1] = vec![p.zero(); size],
+                        // Pivot candidates of equal norm, real and complex.
+                        3 => block.iter_mut().for_each(|row| row[0] = p.i(2)),
+                        4 => block
+                            .iter_mut()
+                            .enumerate()
+                            .for_each(|(i, row)| row[0] = if i % 2 == 0 { p.complex(0, 3) } else { p.i(-3) }),
+                        // A negative zero and a singular block.
+                        5 => block[0][0] = p.neg(&p.zero()),
+                        6 if size > 1 => block[1] = block[0].clone(),
+                        _ => {}
+                    }
+                    let expected = factor_block_allocating(p, block.clone());
+                    let actual = factor_block(p, block);
+                    match (&expected, &actual) {
+                        (Ok((a, pa)), Ok((b, pb))) => {
+                            assert_eq!(pa, pb);
+                            for (x, y) in a.iter().zip(b) {
+                                assert_identical(x, y);
+                            }
+                            factored += 1;
+                        }
+                        (Err(a), Err(b)) => {
+                            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                            singular += 1;
+                        }
+                        _ => panic!("{expected:?} vs {actual:?}"),
+                    }
+                }
+            }
+        }
+        assert!(factored >= 30 && singular >= 3, "{factored} factored, {singular} singular");
+        Ok(())
     }
 
     #[test]

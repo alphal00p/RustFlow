@@ -1,10 +1,16 @@
 //! Boundary providers and matching of asymptotic data to a Frobenius basis.
 use crate::frobenius::FrobeniusBasis;
+use crate::frobenius::stream::{RetainedBasis, Retention};
 use crate::numeric::{
-    ConstraintFailure, solve_constraints_at_digits, solve_constraints_with_precision_hint,
+    ConstraintFailure, ConstraintRow, solve_constraints_at_digits, solve_sparse_constraints,
 };
 use crate::{ComplexFloat as C, Error, Integral, IntegralFamily, Precision, Result};
 use symbolica::prelude::*;
+
+mod exponents;
+use exponents::Exponents;
+#[cfg(test)]
+mod retention_tests;
 
 #[derive(Clone, Debug)]
 pub struct LeadingBoundary {
@@ -85,6 +91,31 @@ pub trait BoundaryProvider: Send + Sync {
     ) -> Result<Vec<C>> {
         *solutions = refine(solutions.precision)?;
         self.constants_with_refinement(family, basis, shifted, epsilon, p, solutions, refine)
+    }
+
+    /// As [`Self::constants_with_planning_prefix`], with `retained` able to
+    /// build the complete basis as a stream that keeps only what a
+    /// [`Retention`] states (`Ok(None)` when it must be built in full).
+    /// Returns the constants and, when they were matched on a retained
+    /// basis, that basis; `solutions` is then not the complete basis. The
+    /// constants are those [`Self::constants_with_planning_prefix`] returns.
+    /// The retained types are crate internal: other providers keep this
+    /// default.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments, private_interfaces)]
+    fn constants_with_retained_basis(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
+        _retained: &dyn Fn(Precision, &Retention) -> Result<Option<RetainedBasis>>,
+    ) -> Result<(Vec<C>, Option<RetainedBasis>)> {
+        self.constants_with_planning_prefix(family, basis, shifted, epsilon, p, solutions, refine)
+            .map(|constants| (constants, None))
     }
 
     fn constants(
@@ -319,131 +350,161 @@ impl FrobeniusBasis {
         rhs_precision: Precision,
         check_digits: u32,
     ) -> std::result::Result<Vec<C>, ConstraintFailure> {
-        let p = self.precision;
-        let n = self.columns.len();
-        if data.len() != n {
-            return Err(Error::InvalidInput("region boundary dimension".into()).into());
-        }
-        let zero = p.zero();
-        let mut offsets = ExponentOffsets::<1>::default();
-        let mut rows = Vec::new();
-        let mut rhs = Vec::new();
-        for (i, regions) in data.iter().enumerate() {
-            let mut powers = std::collections::BTreeSet::new();
-            for region in regions {
-                for k in 0..region.coefficients.len() {
-                    powers.insert((&region.exponent + Atom::num(k as i64)).together().cancel());
-                }
-            }
-            // A region starts at its stated leading power. Lower powers in
-            // the same indicial class are known zeros, not missing data.
-            let end_powers: Vec<_> = regions
-                .iter()
-                .map(|r| &r.exponent + Atom::num(r.coefficients.len() as i64 - 1))
-                .collect();
-            for column in &self.columns {
-                let end = regions
-                    .iter()
-                    .zip(&end_powers)
-                    .filter_map(|(r, end_power)| {
-                        let end = offsets.index(end_power, &column.exponent)?;
-                        // An uncomputed region states its leading power only.
-                        // Use available lower known-zero coefficients without
-                        // demanding a longer expansion for an unused component.
-                        Some(if r.coefficients.is_empty() {
-                            end.min(column.coefficients.len().saturating_sub(1))
-                        } else {
-                            end
-                        })
-                    })
-                    .max();
-                if let Some(end) = end {
-                    if end >= column.coefficients.len() {
-                        return Err(Error::Accuracy("insufficient boundary series".into()).into());
-                    }
-                    for k in 0..=end {
-                        powers.insert((&column.exponent + Atom::num(k as i64)).together().cancel());
-                    }
-                }
-            }
-            // A class absent in this component is identically zero even when
-            // it is allowed in another component. These constraints can fix
-            // constants without evaluating any region integral here.
-            for column in &self.columns {
-                if !regions
-                    .iter()
-                    .any(|r| offsets.signed(&r.exponent, &column.exponent).is_some())
-                {
-                    for (k, logs) in column.coefficients.iter().enumerate() {
-                        if logs.iter().any(|row| row[i] != zero) {
-                            powers.insert(
-                                (&column.exponent + Atom::num(k as i64)).together().cancel(),
-                            );
-                        }
-                    }
-                }
-            }
-            'powers: for exponent in powers {
-                let absent_class = !regions
-                    .iter()
-                    .any(|r| offsets.signed(&exponent, &r.exponent).is_some());
-                // Do not mistake an uncomputed subleading term of another
-                // region in the same class for a known zero.
-                if regions.iter().any(|r| {
-                    offsets
-                        .index(&exponent, &r.exponent)
-                        .is_some_and(|k| k >= r.coefficients.len())
-                }) {
-                    continue;
-                }
-                let mut desired = rhs_precision.zero();
-                for region in regions {
-                    if let Some(k) = offsets.index(&exponent, &region.exponent)
-                        && let Some(value) = region.coefficients.get(k)
-                    {
-                        desired = rhs_precision.add(&desired, value);
-                    }
-                }
-                let mut logarithms = vec![vec![p.zero(); n]];
-                for (j, column) in self.columns.iter().enumerate() {
-                    if let Some(k) = offsets.index(&exponent, &column.exponent) {
-                        let Some(terms) = column.coefficients.get(k) else {
-                            if absent_class {
-                                continue 'powers;
-                            }
-                            return Err(Error::Accuracy(
-                                "insufficient Frobenius boundary order".into(),
-                            )
-                            .into());
-                        };
-                        if logarithms.len() < terms.len() {
-                            logarithms.resize_with(terms.len(), || vec![zero.clone(); n]);
-                        }
-                        for (l, row) in terms.iter().enumerate() {
-                            logarithms[l][j] = row[i].clone();
-                        }
-                    }
-                }
-                for (l, row) in logarithms.into_iter().enumerate() {
-                    rows.push(row);
-                    rhs.push(if l == 0 { desired.clone() } else { p.zero() });
-                }
-            }
-        }
-        for (j, column) in self.columns.iter().enumerate() {
-            if !data
-                .iter()
-                .flatten()
-                .any(|r| offsets.signed(&r.exponent, &column.exponent).is_some())
-            {
-                let mut row = vec![p.zero(); n];
-                row[j] = p.i(1);
-                rows.push(row);
-                rhs.push(p.zero());
-            }
-        }
-        solve_constraints_with_precision_hint(p, rows, rhs, n, check_digits)
+        match_regions_with_precision_hint(self, data, rhs_precision, check_digits)
     }
+}
+
+/// [`FrobeniusBasis::match_regions_with_precision_hint`] of any basis a
+/// boundary reads.
+pub(crate) fn match_regions_with_precision_hint<B: BoundaryBasis + ?Sized>(
+    basis: &B,
+    data: &[Vec<RegionBoundary>],
+    rhs_precision: Precision,
+    check_digits: u32,
+) -> std::result::Result<Vec<C>, ConstraintFailure> {
+    let p = basis.precision();
+    let n = basis.columns();
+    if data.len() != n {
+        return Err(Error::InvalidInput("region boundary dimension".into()).into());
+    }
+    let mut exponents = Exponents::default();
+    let columns = (0..n)
+        .map(|j| exponents.id(basis.exponent(j)))
+        .collect::<Vec<_>>();
+    let regions_of = data
+        .iter()
+        .map(|regions| {
+            regions
+                .iter()
+                .map(|r| exponents.id(&r.exponent))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut rows = Vec::new();
+    let mut rhs = Vec::new();
+    for (i, regions) in data.iter().enumerate() {
+        let region_ids = &regions_of[i];
+        // The powers of this component in atom order, each once.
+        let mut powers = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut insert = |id: usize| {
+            if seen.insert(id) {
+                powers.push(id);
+            }
+        };
+        for (region, &r) in regions.iter().zip(region_ids) {
+            for k in 0..region.coefficients.len() {
+                insert(exponents.shifted(r, k));
+            }
+        }
+        // A region starts at its stated leading power. Lower powers in
+        // the same indicial class are known zeros, not missing data.
+        let end_powers: Vec<_> = regions
+            .iter()
+            .map(|r| {
+                exponents.id(&(&r.exponent + Atom::num(r.coefficients.len() as i64 - 1)))
+            })
+            .collect();
+        for (j, &c) in columns.iter().enumerate() {
+            let orders = basis.orders(j);
+            let end = regions
+                .iter()
+                .zip(&end_powers)
+                .filter_map(|(r, &end_power)| {
+                    let end = exponents.index(end_power, c)?;
+                    // An uncomputed region states its leading power only.
+                    // Use available lower known-zero coefficients without
+                    // demanding a longer expansion for an unused component.
+                    Some(if r.coefficients.is_empty() {
+                        end.min(orders.saturating_sub(1))
+                    } else {
+                        end
+                    })
+                })
+                .max();
+            if let Some(end) = end {
+                if end >= orders {
+                    return Err(Error::Accuracy("insufficient boundary series".into()).into());
+                }
+                for k in 0..=end {
+                    insert(exponents.shifted(c, k));
+                }
+            }
+        }
+        // A class absent in this component is identically zero even when
+        // it is allowed in another component. These constraints can fix
+        // constants without evaluating any region integral here.
+        for (j, &c) in columns.iter().enumerate() {
+            if !region_ids
+                .iter()
+                .any(|&r| exponents.signed(r, c).is_some())
+            {
+                basis.nonzero_orders(j, i, &mut |k| insert(exponents.shifted(c, k)))?;
+            }
+        }
+        // The order and identity of an ordered set of the atoms.
+        powers.sort_by(|&a, &b| exponents.atom(a).cmp(exponents.atom(b)));
+        powers.dedup_by(|a, b| exponents.atom(*a).cmp(exponents.atom(*b)).is_eq());
+        'powers: for exponent in powers {
+            let absent_class = !region_ids
+                .iter()
+                .any(|&r| exponents.signed(exponent, r).is_some());
+            // Do not mistake an uncomputed subleading term of another
+            // region in the same class for a known zero.
+            if regions.iter().zip(region_ids).any(|(region, &r)| {
+                exponents
+                    .index(exponent, r)
+                    .is_some_and(|k| k >= region.coefficients.len())
+            }) {
+                continue;
+            }
+            let mut desired = rhs_precision.zero();
+            for (region, &r) in regions.iter().zip(region_ids) {
+                if let Some(k) = exponents.index(exponent, r)
+                    && let Some(value) = region.coefficients.get(k)
+                {
+                    desired = rhs_precision.add(&desired, value);
+                }
+            }
+            // Sparse rows: the entries of the columns in this class, in
+            // column order.
+            let mut logarithms: Vec<ConstraintRow> = vec![Vec::new()];
+            for (j, &c) in columns.iter().enumerate() {
+                if let Some(k) = exponents.index(exponent, c) {
+                    let Some(logs) = basis.logs(j, k) else {
+                        if absent_class {
+                            continue 'powers;
+                        }
+                        return Err(Error::Accuracy(
+                            "insufficient Frobenius boundary order".into(),
+                        )
+                        .into());
+                    };
+                    if logarithms.len() < logs {
+                        logarithms.resize_with(logs, Vec::new);
+                    }
+                    for (l, row) in logarithms.iter_mut().enumerate().take(logs) {
+                        row.push((j, basis.value(j, k, l, i)?.clone()));
+                    }
+                }
+            }
+            for (l, row) in logarithms.into_iter().enumerate() {
+                rows.push(row);
+                rhs.push(if l == 0 { desired.clone() } else { p.zero() });
+            }
+        }
+    }
+    for (j, &c) in columns.iter().enumerate() {
+        if !regions_of
+            .iter()
+            .flatten()
+            .any(|&r| exponents.signed(r, c).is_some())
+        {
+            rows.push(vec![(j, p.i(1))]);
+            rhs.push(p.zero());
+        }
+    }
+    solve_sparse_constraints(p, rows, rhs, n, check_digits)
 }
 
 // Greedy row-rank analysis of the Frobenius solution determines which region
@@ -463,8 +524,7 @@ impl FrobeniusBasis {
         max_half_order: usize,
         check_digits: u32,
     ) -> Result<Vec<Vec<Option<usize>>>> {
-        self.plan_region_orders(powers, max_half_order, check_digits)
-            .map(|plan| plan.orders)
+        region_orders_at_digits(self, powers, max_half_order, check_digits)
     }
 
     /// [`Self::region_orders_at_digits`] of the complete basis, planned from
@@ -489,29 +549,35 @@ impl FrobeniusBasis {
         max_half_order: usize,
         check_digits: u32,
     ) -> Result<Option<Vec<Vec<Option<usize>>>>> {
-        let plan = match self.plan_region_orders(powers, max_half_order, check_digits) {
-            Ok(plan) => plan,
-            Err(Error::IncompleteReduction(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        let mut exponents = Exponents::default();
+        let plan =
+            match plan_region_orders(self, &mut exponents, powers, max_half_order, check_digits) {
+                Ok(plan) => plan,
+                Err(Error::IncompleteReduction(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
         if plan.incomplete {
             return Ok(None);
         }
-        let mut half_offsets = ExponentOffsets::<2>::default();
+        let power_ids = powers
+            .iter()
+            .map(|regions| regions.iter().map(|p| exponents.id(p)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
         for column in &self.columns {
-            if !powers
+            let c = exponents.id(&column.exponent);
+            if !power_ids
                 .iter()
                 .flatten()
-                .any(|power| half_offsets.signed(power, &column.exponent).is_some())
+                .any(|&power| exponents.half_signed(power, c).is_some())
             {
                 continue;
             }
             let missing = i64::try_from(column.coefficients.len())
                 .map_err(|_| Error::InvalidInput("Frobenius prefix length".into()))?;
-            for regions in powers {
+            for regions in &power_ids {
                 let mut cost = None;
-                for power in regions {
-                    if let Some(offset) = half_offsets.signed(&column.exponent, power) {
+                for &power in regions {
+                    if let Some(offset) = exponents.half_signed(c, power) {
                         let offset = offset.saturating_add(missing.saturating_mul(2));
                         if offset >= 0 {
                             cost = Some(cost.unwrap_or(0).max(offset));
@@ -526,133 +592,337 @@ impl FrobeniusBasis {
         Ok(Some(plan.orders))
     }
 
-    fn plan_region_orders(
-        &self,
-        powers: &[Vec<Atom>],
-        max_half_order: usize,
-        check_digits: u32,
-    ) -> Result<RegionOrderPlan> {
-        use std::collections::BTreeMap;
-        let p = self.precision;
-        let n = self.columns.len();
-        if powers.len() != n
-            || self.columns.iter().any(|column| {
-                column
-                    .coefficients
-                    .iter()
-                    .flatten()
-                    .any(|row| row.len() != n)
-            })
-        {
-            return Err(Error::InvalidInput("region planning dimension".into()));
-        }
-        let zero = p.zero();
-        let mut orders: Vec<Vec<Option<usize>>> = powers
+}
+
+/// [`FrobeniusBasis::region_orders_at_digits`] of any basis a boundary
+/// reads.
+pub(crate) fn region_orders_at_digits<B: BoundaryBasis + ?Sized>(
+    basis: &B,
+    powers: &[Vec<Atom>],
+    max_half_order: usize,
+    check_digits: u32,
+) -> Result<Vec<Vec<Option<usize>>>> {
+    plan_region_orders(
+        basis,
+        &mut Exponents::default(),
+        powers,
+        max_half_order,
+        check_digits,
+    )
+    .map(|plan| plan.orders)
+}
+
+fn plan_region_orders<B: BoundaryBasis + ?Sized>(
+    basis: &B,
+    exponents: &mut Exponents,
+    powers: &[Vec<Atom>],
+    max_half_order: usize,
+    check_digits: u32,
+) -> Result<RegionOrderPlan> {
+    let p = basis.precision();
+    let n = basis.columns();
+    if powers.len() != n || !basis.square() {
+        return Err(Error::InvalidInput("region planning dimension".into()));
+    }
+    let zero = p.zero();
+    let mut orders: Vec<Vec<Option<usize>>> = powers
+        .iter()
+        .map(|regions| vec![None; regions.len()])
+        .collect();
+    let mut independent = IndependentBoundaryRows::new(p, check_digits);
+    let columns = (0..n)
+        .map(|j| exponents.id(basis.exponent(j)))
+        .collect::<Vec<_>>();
+    let power_ids = powers
+        .iter()
+        .map(|regions| regions.iter().map(|p| exponents.id(p)).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    // Classes absent from every region have zero integration constants.
+    for (j, &c) in columns.iter().enumerate() {
+        if !power_ids
             .iter()
-            .map(|regions| vec![None; regions.len()])
-            .collect();
-        let mut independent = IndependentBoundaryRows::new(p, check_digits);
-        let mut half_offsets = ExponentOffsets::<2>::default();
-        let mut offsets = ExponentOffsets::<1>::default();
-        // Classes absent from every region have zero integration constants.
-        for (j, column) in self.columns.iter().enumerate() {
-            if !powers
+            .flatten()
+            .any(|&power| exponents.half_signed(power, c).is_some())
+        {
+            let mut row = vec![zero.clone(); n];
+            row[j] = p.i(1);
+            independent.insert(row);
+        }
+    }
+    // A candidate is a coefficient in one component of the full solution.
+    // Store only its identity; dense rows are built lazily after sorting.
+    // Candidates are ordered and deduplicated like an ordered set of
+    // (component, exponent atom) pairs.
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (j, &c) in columns.iter().enumerate() {
+        for k in 0..basis.orders(j) {
+            let mut shifted = None;
+            basis.nonzero_components(j, k, &mut |i| {
+                let exponent = *shifted.get_or_insert_with(|| exponents.shifted(c, k));
+                if seen.insert((i, exponent)) {
+                    candidates.push((i, exponent));
+                }
+            });
+        }
+    }
+    drop(seen);
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| exponents.atom(a.1).cmp(exponents.atom(b.1)))
+    });
+    candidates.dedup_by(|a, b| {
+        a.0 == b.0 && exponents.atom(a.1).cmp(exponents.atom(b.1)).is_eq()
+    });
+    let mut candidates = candidates
+        .into_iter()
+        .filter_map(|(i, exponent)| {
+            let required = power_ids[i]
                 .iter()
-                .flatten()
-                .any(|power| half_offsets.signed(power, &column.exponent).is_some())
-            {
-                let mut row = vec![zero.clone(); n];
-                row[j] = p.i(1);
-                independent.insert(row);
-            }
-        }
-        // A candidate is a coefficient in one component of the full solution.
-        // Store only its identity; dense rows are built lazily after sorting.
-        let mut candidates = BTreeMap::<(usize, Atom), ()>::new();
-        for column in &self.columns {
-            for (k, logs) in column.coefficients.iter().enumerate() {
-                let exponent = (&column.exponent + Atom::num(k as i64)).together().cancel();
-                for i in 0..n {
-                    if logs.iter().any(|row| row[i] != zero) {
-                        candidates.insert((i, exponent.clone()), ());
-                    }
-                }
-            }
-        }
-        let mut candidates = candidates
-            .into_keys()
-            .filter_map(|(i, exponent)| {
-                let required = powers[i]
-                    .iter()
-                    .map(|power| {
-                        half_offsets
-                            .signed(&exponent, power)
-                            .and_then(|k| usize::try_from(k).ok())
-                    })
-                    .collect::<Vec<_>>();
-                let cost = required.iter().flatten().copied().max().unwrap_or(0);
-                (cost <= max_half_order).then_some((cost, i, exponent, required))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-        // The cost of the last processed candidate, and whether any
-        // processed candidate lacked a coefficient of some column.
-        let mut last_cost = -1;
-        let mut incomplete = false;
-        for (cost, i, exponent, required) in candidates {
-            if independent.rows.len() == n {
-                return Ok(RegionOrderPlan {
-                    orders,
-                    last_cost,
-                    incomplete,
-                });
-            }
-            last_cost = cost as i64;
-            let mut rows = vec![vec![zero.clone(); n]];
-            let mut complete = true;
-            for (j, column) in self.columns.iter().enumerate() {
-                let Some(k) = offsets.index(&exponent, &column.exponent) else {
-                    continue;
-                };
-                let Some(logs) = column.coefficients.get(k) else {
-                    complete = false;
-                    break;
-                };
-                if rows.len() < logs.len() {
-                    rows.resize_with(logs.len(), || vec![zero.clone(); n]);
-                }
-                for (l, values) in logs.iter().enumerate() {
-                    rows[l][j] = values[i].clone();
-                }
-            }
-            if !complete {
-                incomplete = true;
-                continue;
-            }
-            let mut useful = false;
-            for row in rows {
-                useful |= independent.insert(row);
-            }
-            if useful {
-                for (order, needed) in orders[i].iter_mut().zip(required) {
-                    if let Some(needed) = needed {
-                        *order = Some(order.unwrap_or(0).max(needed));
-                    }
-                }
-            }
-        }
+                .map(|&power| {
+                    exponents
+                        .half_signed(exponent, power)
+                        .and_then(|k| usize::try_from(k).ok())
+                })
+                .collect::<Vec<_>>();
+            let cost = required.iter().flatten().copied().max().unwrap_or(0);
+            (cost <= max_half_order).then_some((cost, i, exponent, required))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then_with(|| exponents.atom(a.2).cmp(exponents.atom(b.2)))
+    });
+    // The cost of the last processed candidate, and whether any
+    // processed candidate lacked a coefficient of some column.
+    let mut last_cost = -1;
+    let mut incomplete = false;
+    for (cost, i, exponent, required) in candidates {
         if independent.rows.len() == n {
-            Ok(RegionOrderPlan {
+            return Ok(RegionOrderPlan {
                 orders,
                 last_cost,
                 incomplete,
-            })
-        } else {
-            Err(Error::IncompleteReduction(format!(
-                "boundary coefficients through half-order {max_half_order} fix {} of {n} constants; increase the Frobenius order or boundary limit",
-                independent.rows.len()
-            )))
+            });
         }
+        last_cost = cost as i64;
+        let mut rows = vec![vec![zero.clone(); n]];
+        let mut complete = true;
+        for (j, &c) in columns.iter().enumerate() {
+            let Some(k) = exponents.index(exponent, c) else {
+                continue;
+            };
+            let Some(logs) = basis.logs(j, k) else {
+                complete = false;
+                break;
+            };
+            if rows.len() < logs {
+                rows.resize_with(logs, || vec![zero.clone(); n]);
+            }
+            for (l, row) in rows.iter_mut().enumerate().take(logs) {
+                row[j] = basis.value(j, k, l, i)?.clone();
+            }
+        }
+        if !complete {
+            incomplete = true;
+            continue;
+        }
+        let mut useful = false;
+        for row in rows {
+            useful |= independent.insert(row);
+        }
+        if useful {
+            for (order, needed) in orders[i].iter_mut().zip(required) {
+                if let Some(needed) = needed {
+                    *order = Some(order.unwrap_or(0).max(needed));
+                }
+            }
+        }
+    }
+    if independent.rows.len() == n {
+        Ok(RegionOrderPlan {
+            orders,
+            last_cost,
+            incomplete,
+        })
+    } else {
+        Err(Error::IncompleteReduction(format!(
+            "boundary coefficients through half-order {max_half_order} fix {} of {n} constants; increase the Frobenius order or boundary limit",
+            independent.rows.len()
+        )))
+    }
+}
+
+/// The coefficients of a basis at auxiliary-mass infinity that a boundary
+/// plan or match reads: a full basis, or what a [`Retention`] kept of a
+/// streamed one ([`region_retention`]).
+pub(crate) trait BoundaryBasis {
+    fn precision(&self) -> Precision;
+    fn columns(&self) -> usize;
+    fn exponent(&self, column: usize) -> &Atom;
+    /// The number of orders of `column`.
+    fn orders(&self, column: usize) -> usize;
+    /// The logarithm count of order `k` of `column`, `None` past its end.
+    fn logs(&self, column: usize, k: usize) -> Option<usize>;
+    /// Coefficient `[k][l][i]` of `column`, `l` below [`Self::logs`]. An
+    /// error if it was not kept.
+    fn value(&self, column: usize, k: usize, l: usize, i: usize) -> Result<&C>;
+    /// Calls `f(i)` for each component `i`, increasing, that is nonzero in
+    /// some logarithm at order `k` of `column`. A retained basis visits only
+    /// the components it kept at that order; a plan reads no other there.
+    fn nonzero_components(&self, column: usize, k: usize, f: &mut dyn FnMut(usize));
+    /// Calls `f(k)` for each order `k`, increasing, at which component `i`
+    /// of `column` is nonzero in some logarithm. An error if the component
+    /// was not kept at every order.
+    fn nonzero_orders(&self, column: usize, i: usize, f: &mut dyn FnMut(usize)) -> Result<()>;
+    /// Whether every coefficient row has one entry per column.
+    fn square(&self) -> bool;
+}
+
+impl BoundaryBasis for FrobeniusBasis {
+    fn precision(&self) -> Precision {
+        self.precision
+    }
+    fn columns(&self) -> usize {
+        self.columns.len()
+    }
+    fn exponent(&self, column: usize) -> &Atom {
+        &self.columns[column].exponent
+    }
+    fn orders(&self, column: usize) -> usize {
+        self.columns[column].coefficients.len()
+    }
+    fn logs(&self, column: usize, k: usize) -> Option<usize> {
+        self.columns[column].coefficients.get(k).map(Vec::len)
+    }
+    fn value(&self, column: usize, k: usize, l: usize, i: usize) -> Result<&C> {
+        Ok(&self.columns[column].coefficients[k][l][i])
+    }
+    fn nonzero_components(&self, column: usize, k: usize, f: &mut dyn FnMut(usize)) {
+        let zero = self.precision.zero();
+        let logs = &self.columns[column].coefficients[k];
+        for i in 0..self.columns.len() {
+            if logs.iter().any(|row| row[i] != zero) {
+                f(i);
+            }
+        }
+    }
+    fn nonzero_orders(&self, column: usize, i: usize, f: &mut dyn FnMut(usize)) -> Result<()> {
+        let zero = self.precision.zero();
+        for (k, logs) in self.columns[column].coefficients.iter().enumerate() {
+            if logs.iter().any(|row| row[i] != zero) {
+                f(k);
+            }
+        }
+        Ok(())
+    }
+    fn square(&self) -> bool {
+        let n = self.columns.len();
+        !self.columns.iter().any(|column| {
+            column
+                .coefficients
+                .iter()
+                .flatten()
+                .any(|row| row.len() != n)
+        })
+    }
+}
+
+fn retention_miss() -> Error {
+    Error::Numerical(crate::frobenius::stream::RETENTION_MISS.into())
+}
+
+impl BoundaryBasis for RetainedBasis {
+    fn precision(&self) -> Precision {
+        self.precision
+    }
+    fn columns(&self) -> usize {
+        RetainedBasis::columns(self)
+    }
+    fn exponent(&self, column: usize) -> &Atom {
+        RetainedBasis::exponent(self, column)
+    }
+    fn orders(&self, column: usize) -> usize {
+        RetainedBasis::orders(self, column)
+    }
+    fn logs(&self, column: usize, k: usize) -> Option<usize> {
+        RetainedBasis::logs(self, column, k)
+    }
+    fn value(&self, column: usize, k: usize, l: usize, i: usize) -> Result<&C> {
+        RetainedBasis::value(self, column, k, l, i).ok_or_else(retention_miss)
+    }
+    fn nonzero_components(&self, column: usize, k: usize, f: &mut dyn FnMut(usize)) {
+        RetainedBasis::nonzero_components(self, column, k, f)
+    }
+    fn nonzero_orders(&self, column: usize, i: usize, f: &mut dyn FnMut(usize)) -> Result<()> {
+        if RetainedBasis::nonzero_orders(self, column, i, f) {
+            Ok(())
+        } else {
+            Err(retention_miss())
+        }
+    }
+    fn square(&self) -> bool {
+        self.components() == RetainedBasis::columns(self)
+    }
+}
+
+/// The coefficients of a basis with column `exponents` that a plan of the
+/// region `powers` (one list per component) up to `max_half_order`, and a
+/// match of the regions it plans, read.
+///
+/// For a component `i` and a column `c`:
+/// - If `c` differs by an integer from no region power of `i`, the match
+///   reads every order of component `i` where `c` is nonzero (an absent
+///   class), so all its nonzero coefficients are kept. A plan's candidates
+///   from such a pair cost nothing or are half-integer related; they too
+///   are among these.
+/// - Otherwise a plan reads order `k` of `c` at component `i` only through
+///   a candidate of cost `max(0, top + 2k)` at most `max_half_order`, where
+///   `top` is the largest half-integer offset of `c` above a region power of
+///   `i`; the cost never decreases with `k`. A match reads region powers up
+///   to the planned region orders, which such candidates set, and the
+///   column orders below them. So the lowest `(max_half_order - top) / 2 +
+///   1` orders are kept for every component.
+///
+/// A read outside this set fails with
+/// [`RETENTION_MISS`](crate::frobenius::stream::RETENTION_MISS) and its
+/// reader falls back to the full basis.
+pub(crate) fn region_retention(
+    exponents: &[Atom],
+    powers: &[Vec<Atom>],
+    max_half_order: usize,
+) -> Retention {
+    let mut ids = Exponents::default();
+    let columns = exponents.iter().map(|e| ids.id(e)).collect::<Vec<_>>();
+    let power_ids = powers
+        .iter()
+        .map(|regions| regions.iter().map(|p| ids.id(p)).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let max = i64::try_from(max_half_order).unwrap_or(i64::MAX);
+    let mut dense = vec![0; columns.len()];
+    let mut rows = vec![Vec::new(); columns.len()];
+    for (j, &c) in columns.iter().enumerate() {
+        for (i, regions) in power_ids.iter().enumerate() {
+            if !regions.iter().any(|&r| ids.signed(r, c).is_some()) {
+                rows[j].push(i);
+                continue;
+            }
+            let Some(top) = regions.iter().filter_map(|&r| ids.half_signed(c, r)).max() else {
+                continue;
+            };
+            if top <= max {
+                let kept = usize::try_from((max - top) / 2)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1);
+                dense[j] = dense[j].max(kept);
+            }
+        }
+    }
+    Retention {
+        exponents: exponents.to_vec(),
+        dense,
+        rows,
     }
 }
 
@@ -667,6 +937,7 @@ struct RegionOrderPlan {
 
 /// Region and Frobenius columns often share exponents across components and log rows.
 /// Cache the normalized difference while the encoded keys and entry allowance fit.
+/// [`Exponents`] uses this for exponents that are not affine.
 #[derive(Default)]
 struct ExponentOffsets<const SCALE: u8> {
     values: std::collections::HashMap<Atom, std::collections::HashMap<Atom, Option<i128>>>,
@@ -708,10 +979,12 @@ impl<const SCALE: u8> ExponentOffsets<SCALE> {
         value
     }
 
+    #[cfg(test)]
     fn signed(&mut self, a: &Atom, b: &Atom) -> Option<i64> {
         i64::try_from(self.get(a, b)?).ok()
     }
 
+    #[cfg(test)]
     fn index(&mut self, a: &Atom, b: &Atom) -> Option<usize> {
         usize::try_from(self.get(a, b)?).ok()
     }

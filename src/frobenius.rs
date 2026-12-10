@@ -11,8 +11,19 @@ pub(crate) mod exact;
 #[cfg(test)]
 mod projection_order_tests;
 #[cfg(test)]
+mod reuse_tests;
+#[cfg(all(test, feature = "native"))]
+mod solve_any_tests;
+#[cfg(all(test, feature = "native"))]
+mod solve_any_adversarial_tests;
+#[cfg(test)]
+mod exact_zero_tests;
+#[cfg(test)]
+mod reuse_adversarial_tests;
+#[cfg(test)]
 mod projection_tests;
 mod recurrence;
+pub(crate) mod stream;
 mod streaming;
 pub use exact::{ExactEliminationMode, ExactFrobeniusBasis, ExactFrobeniusLimits};
 
@@ -51,6 +62,33 @@ pub struct PreparedFrobenius {
     blocks: Vec<Vec<usize>>,
     eigenspaces: Vec<PreparedEigenspace>,
     nonzero_conditions: Vec<Atom>,
+    /// The exact finite source rows, built by the first numerical evaluation.
+    rows: ExactRowsCell,
+}
+
+/// The exact finite rows `x·M(x)` of the normal system with their storage
+/// estimates. They depend only on the preparation, so every numerical
+/// evaluation of it (planning prefix, complete basis, precision checks and
+/// refinements) reads the same rows.
+struct ExactRows {
+    prepared: crate::ode::prepared::PreparedRows,
+    /// Four times the dense polynomial storage of the rows.
+    source_values: u128,
+    /// The longest coefficient list of a nonzero condition.
+    condition_values: u128,
+}
+
+/// A lock-free, write-once slot for [`ExactRows`]. Concurrent first readers
+/// each build the same rows and the first stored copy is kept, so no reader
+/// waits for another. A failed or cancelled build stores nothing.
+#[derive(Clone, Default)]
+struct ExactRowsCell(std::sync::OnceLock<std::sync::Arc<ExactRows>>);
+
+impl std::fmt::Debug for ExactRowsCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Derived data; the preparation's identity is its exact fields.
+        f.write_str("ExactRowsCell")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -224,6 +262,15 @@ pub(crate) fn valuation(a: &Atom, x: Symbol) -> Result<i64> {
     if a.is_zero() {
         return Ok(i64::MAX / 4);
     }
+    // A rational function's trailing exponent, without expanding it.
+    if let Some(order) = algebra::rational_valuation(a, x) {
+        return Ok(order);
+    }
+    series_valuation(a, x)
+}
+
+/// [`valuation`] of a nonzero atom by its Laurent series.
+pub(crate) fn series_valuation(a: &Atom, x: Symbol) -> Result<i64> {
     let s = a
         .series(x, 0, 1)
         .map_err(|e| Error::Unsupported(e.to_string()))?;
@@ -494,6 +541,7 @@ impl DifferentialSystem {
             blocks,
             eigenspaces,
             nonzero_conditions,
+            rows: ExactRowsCell::default(),
         })
     }
 
@@ -688,7 +736,23 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
     ) -> Result<FrobeniusBasis> {
-        self.evaluate_with_policy(p, values, order, context, false)
+        self.evaluate_with_policy(p, values, order, context, false, false)
+    }
+
+    /// [`Self::evaluate`] with the recurrence's right-hand sides summed in
+    /// fixed-width arithmetic where they fit. The coefficients are as
+    /// accurate but round differently: one that `evaluate` leaves an exact
+    /// zero can be a nonzero below the rounding. For a basis whose readers
+    /// judge coefficients against tolerances or a refined basis, never for
+    /// one read by an exact-zero test such as [`project_limit`]'s.
+    pub(crate) fn evaluate_with_fixed_sums(
+        &self,
+        p: Precision,
+        values: &ahash::HashMap<Atom, C>,
+        order: usize,
+        context: &RunContext,
+    ) -> Result<FrobeniusBasis> {
+        self.evaluate_with_policy(p, values, order, context, false, true)
     }
 
     /// Endpoint admission must not erase a small divergent logarithmic sector.
@@ -702,7 +766,7 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
     ) -> Result<FrobeniusBasis> {
-        self.evaluate_with_policy(p, values, order, context, true)
+        self.evaluate_with_policy(p, values, order, context, true, false)
     }
 
     fn evaluate_with_policy(
@@ -712,9 +776,10 @@ impl PreparedFrobenius {
         order: usize,
         context: &RunContext,
         strict: bool,
+        fixed_sums: bool,
     ) -> Result<FrobeniusBasis> {
         let mut admission = FullBasisAdmission::new(self, p, order, strict);
-        let (prepared_rows, source_values) =
+        let (rows, source_values) =
             self.numerical_rows(p, values, order, context, strict, Some(&admission))?;
         admission.source_values = source_values;
         self.numerical_recurrence(
@@ -723,7 +788,8 @@ impl PreparedFrobenius {
             order,
             context,
             strict,
-            &prepared_rows,
+            fixed_sums,
+            &rows.prepared,
             &admission,
         )
     }
@@ -736,7 +802,7 @@ impl PreparedFrobenius {
         context: &RunContext,
         strict: bool,
         full_basis: Option<&FullBasisAdmission>,
-    ) -> Result<(crate::ode::prepared::PreparedRows, u128)> {
+    ) -> Result<(std::sync::Arc<ExactRows>, u128)> {
         phase(context, "evaluating the prepared Frobenius recurrence")?;
         let solution_peak = if let Some(admission) = full_basis {
             admission.peak_bytes(0)
@@ -758,32 +824,8 @@ impl PreparedFrobenius {
         // Reuse the finite-row owner for a dense source-storage estimate before
         // any high-precision coefficient conversion. Sparse high polynomial
         // powers can otherwise dwarf the retained solution series.
-        let x = Atom::var(self.normal.variable);
-        let rows = self
-            .normal
-            .matrix
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|entry| (entry * &x).together().cancel())
-                    .collect()
-            })
-            .collect::<Vec<Vec<_>>>();
-        let prepared_rows =
-            crate::ode::prepared::PreparedRows::new(self.normal.variable, &rows, context)?;
-        let source_values = prepared_rows
-            .polynomial_storage_values(context)?
-            .saturating_mul(4);
-        let mut condition_values = 0_u128;
-        for condition in &self.nonzero_conditions {
-            context.cancellation.check()?;
-            let length = crate::ode::polynomial_coefficient_terms(condition, self.source.variable)?
-                .iter()
-                .map(|(degree, _)| *degree as u128 + 1)
-                .max()
-                .unwrap_or(1);
-            condition_values = condition_values.max(length);
-        }
+        let rows = self.exact_rows(context)?;
+        let (source_values, condition_values) = (rows.source_values, rows.condition_values);
         crate::series_limits::admit_bytes(
             order,
             solution_peak.saturating_add(
@@ -809,15 +851,66 @@ impl PreparedFrobenius {
         if !strict {
             ensure_generic_exponents(&self.exponents().collect::<Vec<_>>(), p, values)?;
         }
-        Ok((
-            prepared_rows,
-            source_values.saturating_add(condition_values),
-        ))
+        Ok((rows, source_values.saturating_add(condition_values)))
+    }
+
+    /// The exact rows of [`Self::numerical_rows`], built once per preparation.
+    fn exact_rows(&self, context: &RunContext) -> Result<std::sync::Arc<ExactRows>> {
+        if let Some(rows) = self.rows.0.get() {
+            return Ok(rows.clone());
+        }
+        let x = Atom::var(self.normal.variable);
+        let rows = self
+            .normal
+            .matrix
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|entry| (entry * &x).together().cancel())
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        let prepared = crate::ode::prepared::PreparedRows::new(self.normal.variable, &rows, context)?;
+        drop(rows);
+        let source_values = prepared
+            .polynomial_storage_values(context)?
+            .saturating_mul(4);
+        let mut condition_values = 0_u128;
+        for condition in &self.nonzero_conditions {
+            context.cancellation.check()?;
+            let length = crate::ode::polynomial_coefficient_terms(condition, self.source.variable)?
+                .iter()
+                .map(|(degree, _)| *degree as u128 + 1)
+                .max()
+                .unwrap_or(1);
+            condition_values = condition_values.max(length);
+        }
+        let rows = std::sync::Arc::new(ExactRows {
+            prepared,
+            source_values,
+            condition_values,
+        });
+        Ok(self.rows.0.get_or_init(|| rows).clone())
     }
 }
 
 /// RREF with free parameters set to zero, used only at exact detected resonances.
 fn solve_any(
+    p: Precision,
+    a: Vec<Vec<C>>,
+    b: Vec<C>,
+    context: &RunContext,
+    strict: bool,
+) -> Result<Vec<C>> {
+    #[cfg(feature = "native")]
+    if let Some(solved) = solve_any_registers(p, &a, &b, context, strict) {
+        return solved;
+    }
+    solve_any_allocating(p, a, b, context, strict)
+}
+
+/// [`solve_any`] on allocating values.
+fn solve_any_allocating(
     p: Precision,
     mut a: Vec<Vec<C>>,
     mut b: Vec<C>,
@@ -880,6 +973,117 @@ fn solve_any(
         result[j] = b[i].clone();
     }
     Ok(result)
+}
+
+/// [`solve_any`] with every quotient and update in reusable registers
+/// ([`crate::numeric::kernel`] replicas of the same operations, in the same
+/// order), so only pivot norms, multipliers and the result are allocated.
+/// `None` when an entry is not a finite value of exactly the working
+/// precision.
+#[cfg(feature = "native")]
+fn solve_any_registers(
+    p: Precision,
+    entries: &[Vec<C>],
+    rhs: &[C],
+    context: &RunContext,
+    strict: bool,
+) -> Option<Result<Vec<C>>> {
+    use crate::numeric::kernel::{Kernel, Raw};
+    let load = |value: &C| {
+        let mut register = Raw::zero(p);
+        register.load(value).then_some(register)
+    };
+    let mut a = entries
+        .iter()
+        .map(|row| row.iter().map(load).collect::<Option<Vec<_>>>())
+        .collect::<Option<Vec<_>>>()?;
+    let mut b = rhs.iter().map(load).collect::<Option<Vec<_>>>()?;
+    let n = b.len();
+    if a.len() != n || a.iter().any(|row| row.len() != n) {
+        return None;
+    }
+    let mut kernel = Kernel::new(p);
+    let mut quotient = Raw::zero(p);
+    let mut row = 0;
+    let mut pivots = Vec::new();
+    let tol = p.tolerance(p.bits / 4);
+    for col in 0..n {
+        if let Err(error) = context.cancellation.check() {
+            return Some(Err(error));
+        }
+        // The norms `solve_any` compares, each computed once.
+        let norms = a[row..]
+            .iter()
+            .map(|r: &Vec<Raw>| p.norm(&r[col].to_complex()))
+            .collect::<Vec<_>>();
+        let Some(offset) = (0..norms.len()).max_by(|&i, &j| norms[i].partial_cmp(&norms[j]).unwrap())
+        else {
+            break;
+        };
+        let pivot = row + offset;
+        if if strict {
+            a[pivot][col].is_zero()
+        } else {
+            norms[offset] < tol
+        } {
+            continue;
+        }
+        a.swap(row, pivot);
+        b.swap(row, pivot);
+        // Each entry of the pivot row is divided by the pivot's value before
+        // the division: the pivot itself last.
+        let v = a[row][col].to_complex();
+        for j in col..n {
+            kernel.div(&mut quotient, &a[row][j], &v);
+            std::mem::swap(&mut a[row][j], &mut quotient);
+        }
+        kernel.div(&mut quotient, &b[row], &v);
+        std::mem::swap(&mut b[row], &mut quotient);
+        let pivot_row = std::mem::take(&mut a[row]);
+        let (pivot_b, b_rest) = {
+            let (head, tail) = b.split_at_mut(row);
+            let (pivot_b, tail) = tail.split_first_mut().expect("pivot row");
+            (pivot_b as &Raw, (head, tail))
+        };
+        for (i, current) in a.iter_mut().enumerate() {
+            if i == row || current[col].is_zero() {
+                continue;
+            }
+            let f = current[col].to_complex();
+            for (entry, upper) in current[col..].iter_mut().zip(&pivot_row[col..]) {
+                kernel.mul_sub(entry, &f, upper);
+            }
+            let target = if i < row {
+                &mut b_rest.0[i]
+            } else {
+                &mut b_rest.1[i - row - 1]
+            };
+            kernel.mul_sub(target, &f, pivot_b);
+        }
+        a[row] = pivot_row;
+        pivots.push(col);
+        row += 1;
+        if row == n {
+            break;
+        }
+    }
+    if b[row..].iter().any(|v| {
+        if strict {
+            !v.is_zero()
+        } else {
+            p.norm(&v.to_complex()) > tol
+        }
+    }) {
+        return Some(Err(Error::Numerical(
+            "inconsistent resonant Frobenius recurrence".into(),
+        )));
+    }
+    let mut b = b.into_iter().map(Some).collect::<Vec<_>>();
+    let mut result = vec![p.zero(); n];
+    for (i, &j) in pivots.iter().enumerate() {
+        result[j] = b[i].take().expect("pivot value").into_complex();
+    }
+    Some(Ok(result))
 }
 
 impl FrobeniusBasis {

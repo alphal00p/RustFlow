@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Fixed
+- Keep the MPFR sums for Frobenius bases that an exact-zero test reads.
+  - The fixed-width right-hand sides sum exact products and round once, so they do not reproduce the exact zeros that MPFR's rounded products leave: `-7 - 3 round(-7/3)` is zero in the registers, where the rounded product is `-7`, and a residual below the rounding in the fixed-width sum. The sealed endpoint projection (`project_limit_at_digits`: spectral and supplied-connection flows, `ft`, `linear`, the algebraic and sampled-recovery paths) skips a divergent bucket only when it is exactly empty. On such a basis it reported an uncancelled divergence where it used to pass, at 128, 250 and 400 bits on a 3x3 example from review: an accuracy error, never a wrong value, and not seen on D186, D187, D216, D21 or the sector graphs.
+  - `PreparedFrobenius::evaluate` takes the MPFR sums again. `evaluate_with_fixed_sums` is the fixed-width form, used for the streamed bases and for the ordinary flow's infinity basis, its refinements and its full endpoint basis, whose readers judge coefficients against tolerances, the working precision or a refined basis. The ordinary flow computes what it did before.
+  - The module note that every decision of a non-strict domain is a magnitude test is corrected, and the 3x3 example is a test.
+  - Known from the same review and unchanged: the streamed defect check combines per-column sums, so within about a digit of its threshold it can decide differently from the materialized check, on the conservative side (the bit identity of the streamed and materialized fits is an observation on the tested graphs, not a guarantee); a refined retained basis rounds its start coordinate at the basis precision; a real point in a cut request is an error instead of a fallback to the full basis, which the engine cannot reach; and `RetainedBasis::nonzero_components` skips unkept components without recording a miss.
+- Close the inputs on which the exact-fraction and block-solve paths could leave the paths they replace. None is reached by the engine's own callers; all were found by review.
+  - `numeric::solve_sparse_constraints` takes the full elimination for operands that are not finite or not of the working precision. The full elimination rounds a wider right-hand side or entry when it first subtracts a zero from it, a block only when it is eliminated, so the block solve differed in the last bits on such systems (173 of 400 with 160-bit right-hand sides in a 64-bit solve).
+  - `algebra::matmul` leaves shapes that do not multiply to the atom product, which rejects them. The fraction product returned a truncated matrix for a 2x3 times 2x2 product.
+  - `DifferentialSystem::change_basis` reports an exactly singular basis as the inverse's error even when the zero pivot is hidden in how an entry is written (`1/(1-x) + 1/(x-1)`). The fractions decide singularity; the atom fallback could accept such a basis, as the atom path always could.
+  - The numerical Frobenius domain no longer trusts a slice address alone: the grouped transformation terms are checked against the structure of the terms they are applied to, and the sparse recurrence rows serve only the slice they were read from, any other being read on its own.
+  - New tests fuzz the constraint solve (interleaved blocks, cross-block rows, pivots at and below the tolerance, wider operands), the fraction products, basis changes, determinants and reductions on entries that are not normalized (sign-reversed, non-primitive and reducible denominators, hidden zeros), the exponent offsets on random expression trees, the register solves on rank-deficient systems, and the shared exact rows under a concurrent and a cancelled first use.
+  - Known from the same review and unchanged: columns stepped together share the admission's logarithm width, so a run within that margin of its memory limit can be refused earlier than column by column (values never change); and the shared exact rows live as long as the preparation without being counted by any budget.
 - Keep the records of the shared-graph request dump (`RUSTFLOW_DAG_DUMP`) whole lines when sample workers request the same family at once.
   - A record was formatted straight into the file, which issues many small writes; concurrent requests of one family interleaved them, and 25 of the 166 lines of D187's `amflow_boundary_single_mass_child_06ce0523bd1f` dump could not be parsed, so the offline build bench refused the file. Each record is now formatted first and appended in one write under a process-wide lock (`dump::append_line`). A unit test appends 320 records of 20–59 kB from 8 threads and parses every line back.
   - Diagnostic only: nothing in a run reads the dump.
@@ -174,14 +186,243 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- Generate the Taylor coefficients of rational charts in fixed-width arithmetic (`numeric::fixed`), 2.3 to 3.1 times cheaper per chart at the production widths, without changing what the recurrence certificate or any other check accepts.
+  - Form: every stored row coefficient and Taylor coefficient is converted exactly to an inline `L`-limb significand with its own MPFR exponent and sign (`L = ceil(bits / 64)`, 2 to 16 limbs, one monomorphised kernel per width; no per-number headers and no allocation in the loop). Each derivative coefficient `Q_k` is the sum of its products in a two's-complement fixed-point register of `L + 2` limbs that follows the largest product exponent; each product adds its top limbs from a short product (columns `L - 2` and up, spelled out per width so that every width compiles to straight-line code). The sum is rounded once, to nearest-even at the working precision, and `P_{k+1} = Q_k / (k + 1)` is the correctly rounded quotient (bit for bit MPFR's). Results convert back to MPFR numbers exactly.
+  - Error bound (proved in the module, checked by tests): `|Q_stored - Q_exact|_1 <= (1 + (L + 1) T 2^-62) u sum |a|_1 |b|_1` over the products of the stored row coefficients and stored values, below `2u sum |a|_1 |b|_1`. The recurrence certificate's a-priori generator model (`bounds`, `certify`, `guard_legacy_arithmetic`) charges `2(M + 2)u` times the same sum (at least `4u`) and `2u` for the division, so it holds for the new generator with room to spare. Every other check (Taylor tail, endpoint and midpoint defects, the integer and ball whole-segment residuals and their recertification, conditioning, the certificate's row discrepancy against the exact source, endpoint matching and precision retries) reads the stored coefficients after the fact.
+  - Rounding: stored coefficients are no longer bit-identical to those of the MPFR kernel (one rounding per coefficient instead of one per operation, so their worst-case error bound is no larger); results agree with the MPFR kernel to the working precision less the propagation of its own rounding. Charts the fixed form cannot hold exactly (nonfinite values, seeds wider than the working limbs, one-limb precisions, results outside MPFR's exponent range) use the MPFR kernel unchanged. `ode::recurrence::tests::rounded_cancellation_leaves_a_low_degree_defect` forces the MPFR kernel for its rounded cancellation and checks that the fixed kernel computes the same sum exactly.
+  - Speed, per complex multiply-add (`numeric::fixed_tests::fixed_and_mpfr_sums_per_width`, 30-term sums, one Socket-1 core of the shared host): MPFR kernel versus fixed kernel 305 to 66 ns at 249 bits (4 limbs, 4.6 times), 362 to 90 ns at 300 bits (4.0), 381 to 117 ns at 380 bits (3.3), 473 to 141 ns at 415 bits (3.4), 469 to 175 ns at 462 bits (2.7), 545 to 209 ns at 545 bits (2.6), 668 to 290 ns at 674 bits (2.3), 733 to 468 ns at 840 bits (14 limbs, 1.6) and 945 to 586 ns at 1024 bits (1.6); 8-term sums gain 4.0 to 1.5 times over the same widths. Per chart, on transports captured from the D186 and D187 production samples at 6cd1e2ce (`ode::chart_bench`, thread CPU time, best of 3, one core each): at 415 bits (20 digits, 7 limbs) the recurrence is 2.5 to 3.1 times cheaper for systems of 21 to 54 masters (n = 28: 33.1 ms to 12.1 ms, in a chart of 62.8 ms before) and 1.6 times for the 70-master system; at 462 bits (30 digits, 8 limbs) 2.3 to 2.6 times; at the D187 auxiliary-mass retry widths 502 and 588 bits 2.8 and 2.6 times, at 840 bits (14 limbs) 1.6 to 1.7 times. Row set-up plus recurrence falls from 40-59% of a chart to 22-37% at 415 and 462 bits, and replaying the captured transports takes 1.3 to 1.6 times less CPU (1.1 times for the 70-master system).
+- Sum the right-hand sides of the numerical Frobenius recurrence in fixed-width arithmetic (`frobenius::recurrence::fixed_rhs`, on `numeric::fixed`) for non-strict evaluations.
+  - Each entry of order `k` sums the row coefficients times stored coefficients of earlier orders, minus the denominator terms times the derivative terms. The products and operands are those of the MPFR registers: the derivative terms are still formed in MPFR, the row coefficients are converted once per evaluation and the earlier orders when first read in an order. Each sum is accumulated in an `(L + 2)`-limb register and rounded once to the working precision, dispatched on `L = ceil(p / 64)` from 2 to 16 limbs.
+  - Error: with `T` real products the one-norm error is at most `(1 + (1 + u)(L + 1) T 2^-62) u Σ |a|₁ |b|₁`, `u = 2^-p` (the bound of `numeric::fixed`), against about `(T + 1) u Σ |a|₁ |b|₁` for the registers that round every product and partial sum. Values change in the last bits and are never less accurate than that bound.
+  - Checks: a non-strict evaluation judges every coefficient by magnitude, against `p.tolerance(p.bits / 4)` (resonance, log truncation, singular solves) or at the working precision (defects, divergent buckets, the infinity check at 64 more bits, which runs the same sums at its own width). Exact zeros among the stored coefficients are skipped as before, and an entry without products is an exact positive zero. A strict evaluation (`evaluate_endpoint`) decides log truncation and resonant closure by exact zeros, which depend on how each value was rounded, and keeps the MPFR registers, as does any order with an operand that is not finite, is wider than the working limbs or has an exponent beyond `numeric::fixed::MAX_OPERAND_EXPONENT` (`2^26`) in magnitude, or a sum outside MPFR's exponent range; rows whose sums could exceed `MAX_SUM_WORK` are not converted. Every sum starts from operands converted from MPFR, so no exponent chain is longer than one sum.
+  - Tests: every entry at 2 to 16 limbs (100 to 1024 bits, products spread over `2^±40`) is within the bound of the exact sum of the same stored operands; a strict domain gives the registers' values bit for bit without converting its rows; 1 and 17 limbs, a stored coefficient of 600 bits at 249, infinite operands and exponents one beyond the limit either way fall back to the registers, while exponents at the limit convert.
+- A nearer infinity match streams its candidates one chunk at a time: the first, then the rest only if it is rejected.
+  - The streamed outer basis and the regenerated check basis held two point sums and a source-defect sum for every
+    candidate (about five per check in D187), while every D187 check accepts its first candidate.
+  - Both bases now stream the first `infinity_match::STREAMED_CANDIDATES` (one) candidate. When every candidate
+    held is rejected, the check streams the outer basis again to the remaining candidates
+    (`streamed_bases::stream_candidates`, with the same recurrence and so the same values) and regenerates the
+    check basis at them. A full basis serves every candidate.
+  - Each candidate's point and defect sums are independent of the other requests, so every value, decision and
+    error is unchanged; only a rejection costs a second pass.
+  - Tests: the gap-series check streams one candidate and, when the source defect rejects it, the rest, deciding
+    as the full basis does; a regenerated basis is streamed to the first candidate's points, then to the rest.
+- A streamed basis accumulates its point values and source-defect sums in allocation-free registers.
+  - Every order of every column added `p.add(&sum, &p.mul(a, b))` for each component, each logarithm and each
+    requested point or defect check, allocating the product and the sum.
+  - `stream::Sums` holds these sums in `numeric::kernel` registers (`Kernel::mul_add`), the same operations in
+    the same order, so the values are the same bits, signed zeros included; without the native kernel it keeps
+    the allocating formula. A faster kernel changes only this type.
+  - The defect's `theta` operand and the no-cancellation majorants keep their allocating formulas.
+  - Test: the register sums equal the allocating sums bit for bit, signed zeros included, for operands of the
+    basis precision summed at the wider check precision.
+- A recursive boundary streams the complete infinity basis instead of holding it, keeping only what its plan and match read.
+  - The complete basis was the last full basis of an ordinary flow: built once per flow after the recursive
+    children (3,360 times in D187) and held through the match, the compile, the outer-start check and a nearer
+    match.
+  - `boundary::region_retention` states what a region plan of the planned powers, and the match of the regions
+    it plans, read:
+    - every component of each column's lowest orders, up to the last order whose candidate cost
+      `max(0, top + 2k)` stays within `MAX_REGION_HALF_ORDER` (`top` is the column's largest half-integer offset
+      above a region power of the component);
+    - for a component whose regions no column power reaches by an integer step (an absent class), the nonzero
+      coefficients of that component at every order.
+  - `Digest::with_retention` keeps exactly these while the basis streams (`RetainedBasis`). The plan and match
+    read a basis through `boundary::BoundaryBasis`, which the full basis and the retained one implement. The
+    retained one reports any read outside what it kept, and the provider then matches on the full basis.
+  - `BoundaryProvider::constants_with_retained_basis` (crate internal, defaulting to the planning prefix) lets
+    `RecursiveBoundary` complete the basis this way for any region plan the prefix certifies. A boundary
+    without recursive values checks the prefix plan against the complete basis exactly as planning on the
+    complete basis would. A precision-limited match streams again at the higher precision.
+  - The same pass streams the other reads of the basis:
+    - the values and the source-defect parts at the outer start;
+    - with a nearer match, the values at each candidate's start and reference and the defect parts at its
+      start, at the check precision (`infinity_match::check_precision`).
+  - The transport set-up these points need (compile, outer start, endpoint, path and candidates) is built when
+    the basis first streams, after the children, or after the constants as before.
+  - The outer start, the initial values and a nearer match read the streamed values, which are the same bits as
+    `evaluate` of the full basis. Streaming falls back to the full basis, which then continues exactly as
+    before, when:
+    - the outer-start defect check fails or does not evaluate (a retreat);
+    - a point is real;
+    - the exponents differ;
+    - the coefficients would be rejected;
+    - a spectral arm reads the basis.
+  - The defect checks sum per column before applying the constants, as the streamed endpoint does: the residual
+    can differ by the rounding bounds, and the streamed bound is never smaller. A start or candidate that passed
+    with the full basis can therefore be retreated from, or skipped, only within those rounding bounds.
+  - Tests:
+    - 160 synthetic bases (mixed classes, logarithms and components) plan and match identically from the
+      retained basis without a read outside it, and most retain fewer values;
+    - reads outside a retention are reported;
+    - the streamed outer start and candidates of the gap series give the same values, defect decision and
+      match;
+    - a recursive sunset evaluates bit for bit as with full bases, with no missed read.
+- The numerical Frobenius recurrence can stream its basis order by order to consumers that state what they read.
+  - `RecurrenceSink` takes each order of a column as soon as it is final. With polynomial rows, the order-`k`
+    right-hand side reads orders `k - depth .. k - 1` only, so a streaming recurrence releases older orders.
+  - All columns of a multi-column eigenspace, resonant ones included, step through the orders together with one
+    factorization or one resonant system per order. Each column performs the same operations in the same order as
+    on its own. An error is that of the lowest failing column.
+  - `PreparedFrobenius::stream` runs the admission and row checks of `evaluate` and evaluates the basis
+    transformation's terms. `BasisStream::run` applies the transformation per order: transformed order `m` is
+    final after normal order `m`, and the top `span` partial orders follow at the column's end. A transformation
+    that fails to evaluate returns `None`, and the caller evaluates the full basis, which raises the error in its
+    own order.
+  - `frobenius::stream::Digest` keeps what its consumers request:
+    - Values at points, optionally split at a cut. These are forward sums, the operations of
+      `FrobeniusBasis::evaluate` and `evaluate_split` in the same order, so they are bit-identical.
+    - A prefix of the lowest orders, bit-identical.
+    - Per-column parts of a source-defect check.
+  - A point where `evaluate` would take its real reverse-Horner form (`z` real in `(0, 1]`) is not streamed; the
+    caller keeps the full basis.
+  - Dimension and finiteness failures surface at the first read, as `FrobeniusBasis::validate` raises them.
+  - The defect's omitted powers are bit-identical. The top `DefectRows::top_orders` orders of each column are
+    combined with the constants exactly as before.
+  - The evaluated parts (`y`, `theta y` and their majorants) are summed per column and then combined. This
+    reorders floating-point sums: the residual differs from the materialized one by at most the sum of both
+    rounding bounds.
+  - The streamed rounding bound sums `|c| M_c` per column. By the triangle inequality, it is never smaller than
+    the bound of the combined sum.
+  - Pass or fail still compares residual plus omitted powers with the budget, so a decision can change only
+    within rounding of the budget.
+  - The larger bound can only move a failure from "accuracy" to "insufficient precision", and the D186 and D187
+    runs show no new precision retry.
+- An ordinary flow streams its physical endpoint basis instead of holding it.
+  - The checked endpoint match reads the basis only through `endpoint_match::EndpointBasis`: its order count, its
+    values at the matching point split at the match's cut, and its source defect there.
+  - The projection reads the lowest `limit_projection_order + 1 + span` orders. `StreamedEndpoint` streams the
+    basis once with these requests and keeps only that prefix.
+  - A retreat to a nearer matching point streams the same recurrence again. It has the same coefficients, so the
+    values there are bit-identical too.
+  - The full basis is still evaluated when the exponents do not lift, the transformation fails to evaluate, or the
+    point is real in `(0, 1]`.
+- A nearer infinity match streams its regenerated check basis to the candidate points.
+  - `infinity_match::check_point_at` states the coordinates it reads, the start and reference of each candidate
+    at the check precision. `streamed_bases::stream_points` then streams the +64-bit, order+16 basis to those
+    points instead of holding it.
+  - The values are bit-identical to `evaluate` of the full basis. A real coordinate, an exponent that does not
+    lift or a transformation that fails to evaluate regenerates the full basis as before.
+- The per-order work of a numerical Frobenius recurrence runs on in-place register arithmetic.
+  - `numeric::factor_block` (the nonresonant per-order block factorization), `frobenius::solve_any` (the
+    resonant elimination) and the basis transformation's per-order products load their entries once and use
+    `kernel::Kernel::{mul_add, mul_sub, div}` in place, instead of allocating a fresh value for every product and
+    sum. Each pivot column's norms are computed once.
+  - The kernel operations reproduce the `Precision` operations bit for bit, and every loop keeps its operation
+    order, pivot choice and tolerances, so the results are bit-identical. An entry that is not finite or not at
+    the working precision falls back to the allocating code, which is kept for builds without the `native`
+    feature.
+  - The transformation groups its terms by row and shift once per domain, keeping their order.
+  - `BlockSolve::solve_registers` reads its predecessor values without cloning them.
+  - Tests compare each register path with the allocating one: factorizations at 64, 201 and 1000 bits with
+    zeros, equal-norm pivots, negative zeros and singular blocks; resonant systems with singular blocks,
+    consistent and inconsistent right-hand sides, strict and non-strict; and the transformation of random
+    terms.
+- Numerical Frobenius recurrences read only the nonzero terms of their polynomial rows.
+  - The order-`k` right-hand side visited every coefficient of every row entry and tested it against zero.
+    `frobenius::recurrence::sparse_rows` now reads an evaluation's rows once into their nonzero terms of positive
+    power, in the order `polynomial_rhs` visits them, and `numerical_polynomial_rhs` iterates those. A term is left
+    out exactly when it compares equal to zero, so the visited terms, products and sums are the same, in the same
+    order.
+  - `Precision::mul`, `div` and `norm` test exact zero parts with MPFR's zero predicate (`numeric::exactly_zero`)
+    instead of a comparison with the `f64` zero through `mpfr_cmp_d`. Both agree on every value, NaN and infinities
+    included, so every branch taken is the same.
+  - Bit-identical. The comparison of `numerical_polynomial_rhs` with the generic `polynomial_rhs` runs on sparse
+    rows, and `the_mpfr_zero_test_agrees_with_the_float_comparison` checks the predicate.
 - Size automatic Laurent fits from the requested digits: a narrow window on two 8-node grids evaluated in one batch, with an automatic, bounded fallback to the previous wide design (`FlowOptions::epsilon_fit`, default `EpsilonFitDesign::Narrow { pole_depth: 2 }`; `wide` keeps the old design; CLI and Python `epsilon_fit = "narrow" | "narrow:<depth>" | "wide"`).
-  - Window: powers `max(bound, min(-depth, last - 1))..=last`, so at least two powers and never below the caller's proven pole bound. Nodes: `n = max(8, 2w + 2)` balanced exact rationals. Radius: the largest `1/({1,2,5} 10^D)` whose modelled truncation, with powers above the window bounded by `|c_p| <= |c_k| 10^(k-p)` (an assumed nearest regulator singularity at 1/10; measured four-loop and three-loop systems have 0.11–0.17), is `10^-(d+4)` relative. The second grid uses `8/45` of that radius and disjoint nodes. Digits: `d + max(4 + margin + ceil(log10 N), guard)` with `N` the exact coefficient noise gain of the nodes for unit window coefficients and `margin = interpolation_margin_digits` the allowance for transport and endpoint losses; the second grid takes at least one digit more and 16 more series terms. At 20 digits and the production margin 32 this is `epsilon^-2..epsilon^0` on radii `1/100000` and `1/562500` at 68 and 70 digits, against 16 nodes at 92 and 116 digits before; at 30 digits radii `1/5000000` and `1/28125000` at 81 and 84 digits.
-  - Acceptance (all targets): both grids agree on every fitted power at the requested digits (relative, or absolute below `10^-d`, as before); a union fit of both grids over every power from the bound (at most `2n` powers) agrees with the second grid on the window; and every omitted power in the union is an absolute zero at `d` digits whose leakage `|U_k| |G_B(k -> j)|` into each fitted power stays within a quarter of that power's tolerance. Every omitted power leaks into a fitted one (gain `~r^-(j-k)`), because the window has at least two powers. The union fit catches omitted poles whose leaks cancel between the grids.
-  - Ladder: a rejected pair is followed by at most one more pair, then the wide design. A relevant omitted power (the deepest the union fit found) widens the window of the next pair; otherwise its radius is ten times smaller. A disagreement `e` digits beyond the tolerance adds `max(8, min(e, 32) + 4)` digits, to a widened pair too: the union fit interpolates both grids, so it also explains noise in one grid or truncation by omitted powers. The next pair runs only while its modelled cost (nodes times digits squared; the measured cost grows like digits^1.85) is at most half that of the wide design's first two attempts at the same floor. A widened pair is tried with the extra digits, then without them, then replaced by the smaller radius with the extra digits. An evaluation or fit failure that more digits may cure raises both grids of the next pair (`InsufficientPrecision` by its demand, otherwise by 32) and the wide design's first attempt. Cost at 20 digits relative to the old fit (16 nodes at 92 + 16 at 116 digits): 0.25 for an accepted pair; 0.25 + 0.31 when the second pair (8 + 8 nodes at 78 and 80 digits) is accepted; at most 0.25 + 0.5 + the wide design otherwise. In the tests, noise in one grid and a regulator singularity at 1/300 are cured by the smaller radius, a genuine `epsilon^-4` by the window `epsilon^-4..0` on 12 + 12 nodes, and poles at `epsilon^-3` and `epsilon^-5` (whose window would need 14 + 14 nodes) by the wide design.
-  - Output: every power from the bound is reported. Omitted powers are exact zeros; their comparison error is the larger of the union estimate and the smallest single coefficient the two-grid comparison could miss, `min_j tol_j / |G_A(k -> j) - G_B(k -> j)|` (about `10^-33` of the simple pole for `epsilon^-3` at 20 digits). Fitted powers record the larger change against the first grid and against the union fit. `LaurentExpansion::fit_window` names the fitted powers (`None` for the wide design), and the `rustflow` CLI writes it as `fit_window`. `samples` counts the nodes of both grids and `validation_samples` those of the union fit (16 and 16 for the production pair), which determines every reported power, so consumers requiring at least as many nodes as powers accept narrow fits unchanged.
+  - Window: powers `max(bound, min(-depth, last - 1))..=last`, so at least two powers and never below the caller's proven pole bound. Nodes: `n = max(8, 2w + 2, ceil((P + 6) / 2))` balanced exact rationals, rounded up to an even count, where `P` counts the powers from the bound: the union fit of both grids then keeps at least six nodes beyond the powers it fits (a proven bound of `epsilon^-12` takes 10 + 10 nodes; with 8 + 8 the union fit's own truncation exceeded the tolerance a thousandfold and rejected every first pair). The four-loop bound `epsilon^-8` keeps 8 + 8. Radius: the largest `1/({1,2,5} 10^D)` whose modelled truncation, with powers above the window bounded by `|c_p| <= |c_k| 10^(k-p)` (an assumed nearest regulator singularity at 1/10; measured four-loop and three-loop systems have 0.11–0.17), is `10^-(d+4)` relative. The second grid uses `8/45` of that radius and disjoint nodes. Digits: `d + max(4 + margin + ceil(log10 N), guard)`, where `d` is the compared accuracy, two digits beyond the requested one (see acceptance), with `N` the exact coefficient noise gain of the nodes for unit window coefficients and `margin = interpolation_margin_digits` the allowance for transport and endpoint losses; the second grid takes at least one digit more and 16 more series terms. At 20 requested digits and the production margin 32 this is `epsilon^-2..epsilon^0` on radii `1/200000` and `1/1125000` at 71 and 73 digits, against 16 nodes at 92 and 116 digits before; at 30 requested digits radii `1/10000000` and `1/56250000` at 84 and 86 digits.
+  - Acceptance (all targets), every comparison at `d = requested digits + 2` in both designs: agreement at exactly the requested digits bounds a reported coefficient only to about one unit of its last requested digit (omitted `epsilon^-3`, `epsilon^-5` and `epsilon^-7` each leaking 0.24 of the tolerance would pass with an error of 0.72 units), so the wide design compares its two attempts two digits beyond the request as well. Both grids agree on every fitted power at `d` digits (relative, or absolute below `10^-d`); a union fit of both grids over every power from the bound (at most `2n` powers) agrees with the second grid on the window; and every omitted power in the union is an absolute zero at `d` digits whose leakage `|U_k| |G_B(k -> j)|` into each fitted power stays within a quarter of that power's tolerance. Every omitted power leaks into a fitted one (gain `~r^-(j-k)`), because the window has at least two powers. The union fit catches omitted poles whose leaks cancel between the grids.
+  - Ladder: a rejected pair is followed by at most one more pair, then the wide design. A relevant omitted power (the deepest the union fit found) widens the window of the next pair; otherwise its radius is ten times smaller. A disagreement `e` digits beyond the tolerance adds `max(8, min(e, 32) + 4)` digits, to a widened pair too: the union fit interpolates both grids, so it also explains noise in one grid or truncation by omitted powers. The next pair runs only while its modelled cost (nodes times digits squared; the measured cost grows like digits^1.85) is at most half that of the wide design's first two attempts at the same floor. A widened pair is tried with the extra digits, then without them, then replaced by the smaller radius with the extra digits. An evaluation or fit failure that more digits may cure raises both grids of the next pair (`InsufficientPrecision` by its demand, otherwise by 32) and the wide design's first attempt. Modelled cost at 20 digits relative to the old fit (16 nodes at 92 + 16 at 116 digits): 0.24 for an accepted pair (8 + 8 nodes at 71 and 73 digits); at most 0.24 + 0.5 for a second pair; the wide design after that. A first pair that cannot be built (a limit or a failed node separation) leaves the fit to the wide design. In the tests, noise in one grid and a regulator singularity at 1/300 are cured by the smaller radius, a genuine `epsilon^-4` by the window `epsilon^-4..0` on 12 + 12 nodes, and poles at `epsilon^-3` and `epsilon^-5` (whose window would need 14 + 14 nodes) by the wide design.
+  - Output: every power from the bound is reported. Omitted powers are exact zeros; their comparison error is the larger of the union estimate and the smallest single coefficient the two-grid comparison could miss, `min_j tol_j / |G_A(k -> j) - G_B(k -> j)|` (about `10^-33` of the simple pole for `epsilon^-3` at 20 digits). Fitted powers record the larger change against the first grid and against the union fit. `LaurentExpansion::fit_window` names the fitted powers (`None` for the wide design); the `rustflow` CLI writes it as `fit_window` and Python exposes `LaurentExpansion.fit_window`. `samples` and `validation_samples` both count the nodes of both grids (16 and 16 for the production pair), so consumers requiring at least as many nodes as powers accept narrow fits unchanged: the reported coefficients are the second grid's fit, the first grid is the independent determination, and the union fit of both tests every power from the bound.
   - Both grids of a pair form one batch on the sample worker pool (`fit_sample_grids`, `RecoveryGrid::evaluate_batch`): the most precise grid is fed first, coordinates are spread over the recursive sibling walks by their batch position, and one failed coordinate stops admission and local retries in the whole batch. A failed coordinate of a narrow grid retries at the digits its failure demands (+32 for accuracy and numerical failures) with 16 more series terms, as wide grids do. Sampled checkpoint keys bind the grid slot (`["narrow", n]`, or the wide attempt as before).
   - Offline validation on the stored D186 and D187 production samples (replayed through the unchanged 50e62768 checkpoints) and 387 reconstructed four-loop and three-loop functions: at 20 digits all in-window functions pass with union window errors of `10^-24`–`10^-26`; the window `epsilon^-1..0` flagged every one of 147 true `epsilon^-2` functions; no function was accepted wrongly at a loss of 32, 40 or 48 digits, or at 10, 30 and 40 digits. A synthetic `epsilon^-3` is detected down to `10^-32` of the simple pole and harmless below `10^-38`; cancelling `epsilon^-3`/`epsilon^-5` pairs pass the two-grid test and are always caught by the union fit.
-  - Remaining assumptions: the truncation model (a regulator singularity much nearer than 1/10 is caught by the comparisons and costs the ladder, as tested at 1/2000 and 1/20000); the union fit sees omitted powers only down to `last - 2n + 1` (deeper ones are bounded by the two-grid comparison alone); agreement of two independent determinations is taken as accuracy, as before.
+  - Remaining assumptions: the truncation model (a regulator singularity much nearer than 1/10 is caught by the comparisons and costs the ladder, as tested at 1/2000 and 1/20000); a singularity many orders of magnitude inside the smallest node is beyond any sampling design (in a scan of this design before the two-digit guard, a simple pole of unit residue at `1/D` was rejected for every `D` from 64 to `1.8e11`, where the wide design stopped rejecting at `1.7e8`); agreement of two independent determinations is taken as accuracy, as before.
+- The rest of the exact Frobenius preparation of a rational system also runs off atom arithmetic.
+  - Valuations (`frobenius::valuation`), asked for every entry of every intermediate system by Moser reduction and
+    diagonal shearing, expanded each entry as a Laurent series. For a nonzero rational function of `x` with rational
+    coefficients the valuation is now the lowest power of its normalized numerator less that of its denominator, the
+    series' trailing exponent; any other entry keeps the series.
+  - `algebra::rref` of a matrix of real rational numbers runs the same Gauss-Jordan elimination (`row_reduce`) on exact
+    rationals. On numbers every step on atoms is the exact rational operation, so pivots, swaps and the numbers
+    written back are the same.
+  - `algebra::determinant` (indicial characteristic polynomials among others) of rational functions of at most one
+    symbol takes the same fraction-free elimination on Symbolica's fractions and writes the normalized result,
+    `f.together().cancel()`, which depends only on the function.
+  - Fractions carry 32-bit exponents: Symbolica panics on an exponent beyond the type, and Fuchsian shearing alone
+    allows powers up to 10000.
+  - Tests compare valuations with the series' trailing exponent for 300 random rational entries times `x^-4` to
+    `x^7` and for poles, high zeros (`x^1000`, `x^70000`) and constants; 200 reductions of rational matrices (rank
+    deficient, repeated and scaled rows, zero columns, large numbers) and the kernels built from them; and 120
+    determinants of rational-function, number and characteristic matrices with repeated eigenvalues, each with the
+    atom path by atom and printed form. Other entries (other symbols, functions, non-integer powers, complex and
+    floating-point numbers, functions that are zero without being an atomic zero) keep the atom path.
+  - On the D187 sample above, the exact preparation (`prepare_frobenius`) fell from 753 to 407 profile samples
+    (1,177 at `50e62768`): valuations 189 to 30, determinants 135 to 58, reductions 125 to 14. The sample is
+    byte-identical.
+- Exact matrix products and basis changes of rational functions of one symbol run on Symbolica's normalized
+  fractions (`algebra::fractions`). `algebra::matmul` and `DifferentialSystem::change_basis` normalized every
+  intermediate sum and product as an atom (`together().cancel()`, converting between atoms and polynomials each time),
+  about 11% of a D187 sample's CPU in `fuchsian_form` alone. When every entry is a rational function of at most one
+  symbol with rational coefficients, they now read the entries once as fractions, compute exactly (the basis change
+  `T^-1 (A T - dT/dx)` with a fraction Gauss-Jordan inverse that never escapes), and write each result as
+  `f.together().cancel()`. For such functions that atom depends only on the function (numerator over the fully
+  factored common denominator, common factors removed), so the results equal the atom path's normalized results. Any
+  other entry (a second symbol, a function, a complex or non-rational coefficient) keeps the arithmetic on atoms.
+  - Tests compare over 400 products (with cancellations) and 48 basis changes of rational systems of dimension 2 to 6
+    (Moser balances `1 - P + P/x`, diagonal powers of `x`, unipotent constant bases and lower-triangular rational
+    gauges) with the atom path, by atom and printed form, and check that other entries keep the atom path.
+  - On the D187 sample above, `fuchsian_form` fell from 910 to 489 profile samples (`change_basis` 520 to 107, all
+    matrix products 653 to 163) and the sample's CPU from 163.9 to 151.8 s with the sparse constraint solve; the sample
+    is byte-identical.
+- A full Frobenius basis steps the columns of an eigenspace together through the orders. The columns of a
+  multi-column eigenspace share the shifted residue factorization at each order, which the column-by-column recurrence
+  kept for every order (`(order + 1) n^2` values per eigenspace, about 41.5 MB for a 54-master system at 402 bits and
+  order 80, held by each of 16 workers). Without a resonance at any order, the columns now advance one order at a time
+  with one factorization live; each column takes the same operations in the same order as on its own. An error is
+  that of the lowest failing column, as when the columns run one after another, and a resonance (or an error deciding
+  one) keeps the column-by-column course.
+  - Tests compare stepped columns bit for bit with columns computed one by one (without retained factorizations) on
+    five systems (semisimple, symbolic, Jordan, mixed and resonant eigenspaces) at three precision/order pairs and
+    three parameter values, with at most one live factorization; and compare errors and visited columns under
+    rejected rows and refused columns, including failures of a later column before an earlier one.
+  - The D187 sample above is byte-identical.
+- The boundary constraint solve works on sparse rows. `FrobeniusBasis::match_region_constants` builds each constraint
+  row from the entries of the columns in its exponent class (`numeric::ConstraintRow`) instead of a dense row over all
+  columns, and `numeric::solve_sparse_constraints` eliminates each connected block of columns densely instead of the
+  whole matrix and its copy for the residual check. Gauss-Jordan elimination combines two rows only through a nonzero
+  entry in a pivot column, so the full elimination is that of the blocks: pivots (the last row of largest norm),
+  row swaps and every block entry's arithmetic are those of the full matrix, and outside the blocks it only adds or
+  subtracts zeros. Solutions, residuals, failures and refinement hints are unchanged; only the sign of an exact zero
+  could differ. Constraints with nonfinite entries keep the full elimination.
+  - Tests compare the sparse solve and the dense entry point with the full elimination value for value on shuffled
+    block systems with unit, zero, duplicated and equal-norm rows at 30 and 120 digits, and on ties, rank deficiency,
+    early ends, inconsistent systems with and without a refinement hint, and explicit zero entries.
+  - On the D187 sample above, the constraint solve fell from 156 to 24 profile samples and the whole match from 163 to
+    38; the sample is byte-identical. Memory is that of the blocks and sparse rows instead of two dense `m x n` copies.
+- One Frobenius preparation serves all of its numerical evaluations. The exact recurrence rows (`x A` normalised and
+  prepared as polynomial rows) and their storage estimates are built on first use and shared by every later
+  evaluation of the preparation, at any precision, order or parameter value (lock-free: concurrent first users each
+  build, the first stored set is kept). The resonance and log-truncation tolerance is computed once per evaluation.
+  Resonances between complex-rational exponents are decided by their exact difference: an integer difference is
+  resonant, and a difference at least `1/1024` from every integer (in real or imaginary part) is not, without the
+  numerical test, which provably agrees from 16 bits. Other exponents keep the symbolic and numerical tests.
+  - Bases are unchanged: tests evaluate shared preparations bit for bit like fresh ones (bases and endpoint bases at
+    three parameter values, three precision/order pairs, with resonant rational and symbolic exponents, several
+    eigenspaces, a Jordan block and a balanced higher pole), let concurrent first evaluations share one row set, and
+    check the rational decision against the symbolic and numerical test at 16 to 2000 bits.
+  - On the D187 sample above, the numerical Frobenius evaluation fell from 1,254 to 1,059 profile samples (about 4
+    CPU-s), with resonance tests from 168 to 24 and row preparation from 85 to 50; the sample is byte-identical.
+- Boundary region planning compares Frobenius exponents by exact rational arithmetic. Each match interns its
+  exponents and their shifted powers once (`boundary::exponents::Exponents`). The offset of two affine exponents (a
+  rational constant plus rational multiples of symbols, the form of lifted exponents `base + slope*eps`) is the
+  difference of their constants when the slopes agree, instead of the normal form of `(a - b).together().cancel()`
+  read back from its printed form. Any other exponent keeps that symbolic offset. The prefix plan and its check share
+  one table, and candidate powers keep the order and identity of the former ordered atom set.
+  - Plans, powers and constraints are unchanged. A D187 sample (`d34f86cd…`, one thread) is byte-identical to its
+    `50e62768` receipt, and `plan_region_orders` fell from 9.1% to 1.1% of its CPU profile (838 to 93 profile
+    samples at 49 Hz, about 15 CPU-s per sample).
+  - Tests compare every offset, signed offset, index and half-offset with the symbolic normal form for rational,
+    affine, multi-symbol, non-affine and out-of-range exponents, and the shifted powers with the normalised sums.
 - A fit returns freed pages to the operating system (`malloc_trim`) right after releasing the search memos before a
   later grid, while every sample worker is idle. The trim after the previous grid ran before that release, so the
   memos' pages stayed resident into the next grid. A profiled cold 16-worker D187 fit with this change and the two
@@ -637,6 +878,7 @@
   eps = 1/160000 (guard 160, order 80): identical values to 57/66 digits, transport 353 s -> 225 s and 729 s -> 436 s.
 
 ### Added
+- Chart measurements on real production transports: `ode::transport_capture` writes and reads self-contained snapshots of one certified transport (exact source rows with their numeric parameter values and nonzero domains, boundary data, waypoints and the options that select the chart and its checks; nothing in the solver writes them unless a measurement build adds an explicit call to `write`), and the ignored test `ode::chart_bench::chart_split_on_captured_transports` replays a directory of them (`RUSTFLOW_CHART_CAPTURES`, `RUSTFLOW_CHART_REPS`) and times each accepted chart piece by piece on the thread CPU clock: row set-up, the MPFR and the fixed-width recurrence, the recurrence certificate, the conditioning chart and one complete trial, plus the whole transport with either generator. `RUSTFLOW_CHART_ONLY=kernel` (or `fixed`) repeats only that recurrence, for a clean profile of the generator.
 - `RUSTFLOW_DAG_DUMP=<directory>` records every request a shared symbolic-graph backend receives, one JSON line per
   request in `<directory>/<family label>.jsonl`: the family (Symbolica atoms in their exported binary form, hex
   encoded), the native search options, the regulator fiber and the targets, with a time stamp. Nothing reads the

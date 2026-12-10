@@ -18,6 +18,15 @@ mod recurrence;
 #[path = "ode/source.rs"]
 pub(crate) mod source;
 use residual::{OrdinaryResidualChart, RationalResidualChart};
+#[cfg(all(test, feature = "native"))]
+#[path = "ode/chart_bench.rs"]
+mod chart_bench;
+#[cfg(all(test, feature = "native"))]
+#[path = "ode/fixed_recurrence_tests.rs"]
+mod fixed_recurrence_tests;
+#[cfg(all(test, feature = "native"))]
+#[path = "ode/fixed_adversarial_recurrence_tests.rs"]
+mod fixed_adversarial_recurrence_tests;
 #[path = "ode/compression.rs"]
 mod compression;
 #[path = "ode/fundamental.rs"]
@@ -26,6 +35,9 @@ pub(crate) mod fundamental;
 pub(crate) mod prepared;
 #[path = "ode/step_prediction.rs"]
 mod step_prediction;
+#[cfg(feature = "native")]
+#[path = "ode/transport_capture.rs"]
+pub(crate) mod transport_capture;
 pub use compression::{CompiledStateCompression, StateCompression};
 #[cfg(test)]
 #[path = "ode/compression_tests.rs"]
@@ -438,6 +450,19 @@ impl DifferentialSystem {
                 "basis transformation dimensions".into(),
             ));
         }
+        if let Some(matrix) =
+            crate::algebra::rational_change_basis(&self.matrix, transformation, self.variable)
+        {
+            return Ok(Self {
+                variable: self.variable,
+                matrix: matrix?,
+            });
+        }
+        self.change_basis_on_atoms(transformation)
+    }
+
+    /// [`Self::change_basis`] with every operation on normalized atoms.
+    pub(crate) fn change_basis_on_atoms(&self, transformation: &[Vec<Atom>]) -> Result<Self> {
         let inverse = crate::algebra::inverse(transformation)?;
         let mut product = crate::algebra::matmul(&self.matrix, transformation);
         for (i, row) in product.iter_mut().enumerate() {
@@ -633,31 +658,14 @@ impl CompiledSystem {
             .coefficients)
     }
 
-    fn taylor_recurrence(
-        &self,
-        center: &C,
-        values: &[C],
-        order: usize,
-        channels: usize,
-    ) -> Result<TaylorRecurrence> {
+    /// Translate every row to `center` and normalize it by its constant
+    /// denominator coefficient, keeping that divisor.
+    fn normalized_rows(&self, center: &C, order: usize) -> Result<Vec<NormalizedTaylorRow>> {
         let p = self.p;
-        let n = self.dimension();
-        let size = n
-            .checked_mul(channels)
-            .ok_or_else(|| Error::Limit("series channel dimension overflow".into()))?;
-        if channels == 0 || values.len() != size {
-            return Err(Error::InvalidInput("boundary channel dimensions".into()));
-        }
-        crate::series_limits::admit_bytes(
-            order,
-            self.taylor_workspace_bytes(order, channels),
-            "rational Taylor chart",
-        )?;
         let zero = p.zero();
         // Translate only the finite polynomial degrees needed at this order;
         // no rational matrix entry is expanded into an order-long power series.
-        let rows = self
-            .polynomial_rows
+        self.polynomial_rows
             .iter()
             .map(|row| {
                 let mut denominator = shift_polynomial(
@@ -698,7 +706,59 @@ impl CompiledSystem {
                     divisor,
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+    }
+
+    fn taylor_recurrence(
+        &self,
+        center: &C,
+        values: &[C],
+        order: usize,
+        channels: usize,
+    ) -> Result<TaylorRecurrence> {
+        #[cfg(test)]
+        let fixed_width = !FORCE_MPFR_RECURRENCE.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let fixed_width = true;
+        self.taylor_recurrence_with(center, values, order, channels, fixed_width)
+    }
+
+    /// [`Self::taylor_recurrence`], generated in fixed-width arithmetic where
+    /// `fixed_width` and that applies, otherwise by the MPFR kernel.
+    fn taylor_recurrence_with(
+        &self,
+        center: &C,
+        values: &[C],
+        order: usize,
+        channels: usize,
+        fixed_width: bool,
+    ) -> Result<TaylorRecurrence> {
+        let p = self.p;
+        let n = self.dimension();
+        let size = n
+            .checked_mul(channels)
+            .ok_or_else(|| Error::Limit("series channel dimension overflow".into()))?;
+        if channels == 0 || values.len() != size {
+            return Err(Error::InvalidInput("boundary channel dimensions".into()));
+        }
+        crate::series_limits::admit_bytes(
+            order,
+            self.taylor_workspace_bytes(order, channels),
+            "rational Taylor chart",
+        )?;
+        let zero = p.zero();
+        let rows = self.normalized_rows(center, order)?;
+        #[cfg(feature = "native")]
+        if fixed_width
+            && let Some((coefficients, derivative)) =
+                fixed_recurrence(p, &rows, n, channels, order, values)
+        {
+            return Ok(TaylorRecurrence {
+                coefficients,
+                derivative,
+                rows,
+            });
+        }
         let mut y = vec![vec![zero.clone(); size]; order + 1];
         // Store y' coefficients as well as y. Then the denominator convolution
         // does not repeatedly multiply y_k by its integer derivative weight.
@@ -852,6 +912,216 @@ impl CompiledSystem {
     ) -> Result<FlowResult> {
         transport_series(self, boundary, waypoints, options, context, None)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Benchmarks compare the generators by forcing the MPFR kernel.
+    pub(crate) static FORCE_MPFR_RECURRENCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The Taylor recurrence of [`recurrence_kernel`] in fixed-width arithmetic
+/// ([`crate::numeric::fixed`]), or `None` when it does not apply: a width
+/// outside 2 to 16 limbs, a nonfinite value, a seed wider than the working
+/// limbs, or a result outside MPFR's exponent range.
+///
+/// Each stored derivative coefficient is the sum of the same products of
+/// stored values as in the MPFR kernel, accumulated in a wide fixed-point
+/// register and rounded once to the working precision; the stored Taylor
+/// coefficient is that value divided by `k + 1`, correctly rounded. Its error
+/// is at most `(1 + (1 + u)(L + 1) T 2^-62) u Σ|a|₁|b|₁` for `T` real
+/// products (see the module), within the per-operation bound of the
+/// recurrence certificate.
+#[cfg(feature = "native")]
+fn fixed_recurrence(
+    p: Precision,
+    rows: &[NormalizedTaylorRow],
+    n: usize,
+    channels: usize,
+    order: usize,
+    values: &[C],
+) -> Option<(Vec<Vec<C>>, Vec<Vec<C>>)> {
+    let limbs = (p.bits as usize).div_ceil(64);
+    macro_rules! widths {
+        ($($l:literal => $a:literal),*) => {
+            match limbs {
+                $($l => fixed_recurrence_width::<$l, $a>(p, rows, n, channels, order, values),)*
+                _ => None,
+            }
+        };
+    }
+    widths!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18)
+}
+
+/// [`fixed_recurrence`] at `L` limbs, with accumulators of `A = L + 2` limbs.
+#[cfg(feature = "native")]
+fn fixed_recurrence_width<const L: usize, const A: usize>(
+    p: Precision,
+    rows: &[NormalizedTaylorRow],
+    n: usize,
+    channels: usize,
+    order: usize,
+    values: &[C],
+) -> Option<(Vec<Vec<C>>, Vec<Vec<C>>)> {
+    use crate::numeric::fixed::{
+        Complex, ComplexAcc, MAX_OPERAND_EXPONENT, MAX_SUM_WORK, div_small,
+    };
+    /// Orders beyond this decline: with operand exponents within
+    /// [`MAX_OPERAND_EXPONENT`], the exponents of fewer than `2^16` chained
+    /// coefficients stay below `2^43` in magnitude and cannot wrap.
+    const MAX_ORDER: usize = 1 << 16;
+    if order > MAX_ORDER {
+        return None;
+    }
+    /// One product of a normalized row coefficient and a stored value, in
+    /// increasing power `l` within each output.
+    #[derive(Clone, Copy)]
+    struct Term {
+        l: usize,
+        coefficient: usize,
+        source: usize,
+    }
+    let bits = p.bits;
+    let size = n * channels;
+    // An operand the fixed form cannot hold exactly, or whose exponent
+    // could carry a later sum out of range, declines the whole chart.
+    let convert = |z: &C| {
+        Complex::<L>::from_mpfr(z.re.as_raw(), z.im.as_raw()).filter(|z| {
+            [&z.re, &z.im]
+                .into_iter()
+                .all(|x| x.is_zero() || x.e.unsigned_abs() <= MAX_OPERAND_EXPONENT as u64)
+        })
+    };
+    let mut coefficients = Vec::new();
+    let mut push = |z: &C| -> Option<usize> {
+        coefficients.push(convert(z)?);
+        Some(coefficients.len() - 1)
+    };
+    // Per row: entries as (shift, component, [(l, coefficient)]) and the
+    // denominator terms of power one and higher, both without zeros.
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut denominator_terms = Vec::new();
+    let mut denominator_starts = vec![0];
+    for row in rows {
+        let row = &row.polynomials;
+        let mut row_entries = Vec::with_capacity(row.entries.len());
+        for (column, polynomial) in &row.entries {
+            let mut powers = Vec::new();
+            for (l, a) in polynomial.iter().enumerate().take(order) {
+                if !(a.re.is_zero() && a.im.is_zero()) {
+                    powers.push((l, push(a)?));
+                }
+            }
+            row_entries.push((column / n, column % n, powers));
+        }
+        entries.push(row_entries);
+        for (l, a) in row
+            .denominator
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(order.saturating_sub(1))
+        {
+            if !(a.re.is_zero() && a.im.is_zero()) {
+                denominator_terms.push(Term {
+                    l,
+                    coefficient: push(a)?,
+                    source: 0,
+                });
+            }
+        }
+        denominator_starts.push(denominator_terms.len());
+    }
+    // Per output `e * n + i`: the entry terms of the channels it couples to,
+    // sorted by power so that the terms of order k form a prefix.
+    let mut terms = Vec::new();
+    let mut starts = Vec::with_capacity(size + 1);
+    starts.push(0);
+    for e in 0..channels {
+        for row_entries in &entries {
+            let first = terms.len();
+            for (shift, component, powers) in row_entries {
+                if *shift > e {
+                    continue;
+                }
+                let source = (e - shift) * n + component;
+                terms.extend(powers.iter().map(|&(l, coefficient)| Term {
+                    l,
+                    coefficient,
+                    source,
+                }));
+            }
+            terms[first..].sort_by_key(|t| t.l);
+            starts.push(terms.len());
+        }
+    }
+    // Each complex term puts two real products into each register.
+    debug_assert!(
+        2 * (L as u128 + 1) * (terms.len() + denominator_terms.len()) as u128 <= MAX_SUM_WORK
+    );
+    let mut y = Vec::with_capacity((order + 1) * size);
+    for value in values {
+        y.push(convert(value)?);
+    }
+    y.resize((order + 1) * size, Complex::ZERO);
+    let mut q = vec![Complex::<L>::ZERO; order * size];
+    let mut acc = ComplexAcc::<A>::default();
+    for k in 0..order {
+        let divisor = (k + 1) as u64;
+        for out in 0..size {
+            acc.clear();
+            for t in &terms[starts[out]..starts[out + 1]] {
+                if t.l > k {
+                    break;
+                }
+                acc.mul_add(
+                    &coefficients[t.coefficient],
+                    &y[(k - t.l) * size + t.source],
+                    false,
+                );
+            }
+            let i = out % n;
+            for t in &denominator_terms[denominator_starts[i]..denominator_starts[i + 1]] {
+                if t.l > k {
+                    break;
+                }
+                acc.mul_add(
+                    &coefficients[t.coefficient],
+                    &q[(k - t.l) * size + out],
+                    true,
+                );
+            }
+            let derivative: Complex<L> = acc.round(bits);
+            q[k * size + out] = derivative;
+            y[(k + 1) * size + out] = Complex {
+                re: div_small(&derivative.re, divisor, bits),
+                im: div_small(&derivative.im, divisor, bits),
+            };
+        }
+    }
+    if !q.iter().chain(&y[size..]).all(|z| z.fits(bits)) {
+        return None;
+    }
+    let complex = |z: &Complex<L>| {
+        C::new(
+            Float::from_raw(z.re.to_mpfr(bits)),
+            Float::from_raw(z.im.to_mpfr(bits)),
+        )
+    };
+    let mut coefficients = Vec::with_capacity(order + 1);
+    coefficients.push(values.to_vec());
+    coefficients.extend(
+        y[size..]
+            .chunks(size)
+            .map(|power| power.iter().map(complex).collect()),
+    );
+    let derivative = q
+        .chunks(size)
+        .map(|power| power.iter().map(complex).collect())
+        .collect();
+    Some((coefficients, derivative))
 }
 
 /// Native Taylor recurrence with the reference operation order.
@@ -2468,7 +2738,10 @@ mod recurrence_tests {
                 p.parse("-0.5", "0.75").unwrap(),
             ] {
                 for order in [0, 1, 7, 30] {
-                    let actual = system.taylor_recurrence(&center, &values, order, 1).unwrap();
+                    // The MPFR kernel; the fixed-width one has its own tests.
+                    let actual = system
+                        .taylor_recurrence_with(&center, &values, order, 1, false)
+                        .unwrap();
                     let (y, derivative) =
                         system.taylor_recurrence_reference(&center, &values, order, 1).unwrap();
                     for (a, b) in actual.coefficients.iter().flatten().zip(y.iter().flatten()) {

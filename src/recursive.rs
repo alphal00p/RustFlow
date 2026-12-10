@@ -1,6 +1,7 @@
 //! Recursive AMF boundary evaluation with exact region and tensor algebra.
 use crate::boundary::{BoundaryProvider, LeadingBoundary, OneLoopBoundary, RegionBoundary};
 use crate::frobenius::FrobeniusBasis;
+use crate::frobenius::stream::{RetainedBasis, Retention};
 use crate::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -653,9 +654,123 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
             precision,
         };
         let planned = (pending.powers.clone(), pending.orders.clone());
-        let mut data = self.collect_regions(pending, epsilon, p)?;
+        let data = self.collect_regions(pending, epsilon, p)?;
         // The children ran without any basis; build the complete one once.
         *solutions = refine(precision)?;
+        self.match_planned(
+            family,
+            basis,
+            shifted,
+            epsilon,
+            p,
+            solutions,
+            refine,
+            planned,
+            data,
+            check_digits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, private_interfaces)]
+    fn constants_with_retained_basis(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
+        retained: &dyn Fn(Precision, &Retention) -> Result<Option<RetainedBasis>>,
+    ) -> Result<(Vec<ComplexFloat>, Option<RetainedBasis>)> {
+        // As the planning prefix, for any region plan the prefix certifies:
+        // the complete basis streams once the children have run, keeping
+        // what the plan and match read. A boundary without recursive values
+        // checks the prefix plan against the complete basis exactly as the
+        // complete basis would have planned. Any read the retention did not
+        // keep falls back to the complete basis.
+        let pending =
+            match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, true)? {
+                BoundaryPlan::Regions(pending) => pending,
+                _ => {
+                    return self
+                        .constants_with_planning_prefix(
+                            family, basis, shifted, epsilon, p, solutions, refine,
+                        )
+                        .map(|constants| (constants, None));
+                }
+            };
+        let check_digits = pending.check_digits;
+        let precision = solutions.precision;
+        let exponents = solutions
+            .columns
+            .iter()
+            .map(|column| column.exponent.clone())
+            .collect::<Vec<_>>();
+        let retention = crate::boundary::region_retention(
+            &exponents,
+            &pending.powers,
+            MAX_REGION_HALF_ORDER,
+        );
+        *solutions = FrobeniusBasis {
+            columns: Vec::new(),
+            precision,
+        };
+        let planned = (pending.powers.clone(), pending.orders.clone());
+        let data = self.collect_regions(pending, epsilon, p)?;
+        if let Some(kept) = retained(precision, &retention)? {
+            let matched = self.match_retained(
+                family,
+                basis,
+                shifted,
+                epsilon,
+                p,
+                kept,
+                retained,
+                &retention,
+                &planned,
+                &data,
+                check_digits,
+            )?;
+            if let Some((constants, kept)) = matched {
+                return Ok((constants, Some(kept)));
+            }
+        }
+        *solutions = refine(precision)?;
+        self.match_planned(
+            family,
+            basis,
+            shifted,
+            epsilon,
+            p,
+            solutions,
+            refine,
+            planned,
+            data,
+            check_digits,
+        )
+        .map(|constants| (constants, None))
+    }
+}
+
+impl RecursiveBoundary<'_> {
+    /// The end of [`BoundaryProvider::constants_with_planning_prefix`] once
+    /// the complete basis is built: check the plan, plan and collect again
+    /// should it differ, and match.
+    #[allow(clippy::too_many_arguments)]
+    fn match_planned(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
+        planned: (Vec<Vec<Atom>>, Vec<Vec<Option<usize>>>),
+        mut data: Vec<Vec<RegionBoundary>>,
+        check_digits: u32,
+    ) -> Result<Vec<ComplexFloat>> {
         // The plan depends on the basis only through these orders, which
         // the prefix certified for a basis with the same lowest orders.
         // Should the complete basis plan others, plan and collect again:
@@ -680,6 +795,82 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
             *solutions = refined;
         }
         Ok(constants)
+    }
+
+    /// [`Self::match_planned`] on a retained basis: the constants and the
+    /// basis they were matched on (refined if the match was precision
+    /// limited), or `None` if a read missed what the retention kept, or a
+    /// retained refinement was declined, and the complete basis must match
+    /// instead. Every other outcome is the complete basis's.
+    #[allow(clippy::too_many_arguments)]
+    fn match_retained(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        kept: RetainedBasis,
+        retained: &dyn Fn(Precision, &Retention) -> Result<Option<RetainedBasis>>,
+        retention: &Retention,
+        planned: &(Vec<Vec<Atom>>, Vec<Vec<Option<usize>>>),
+        data: &[Vec<RegionBoundary>],
+        check_digits: u32,
+    ) -> Result<Option<(Vec<ComplexFloat>, RetainedBasis)>> {
+        let (powers, orders) = planned;
+        let replanned = match crate::boundary::region_orders_at_digits(
+            &kept,
+            powers,
+            MAX_REGION_HALF_ORDER,
+            check_digits,
+        ) {
+            Ok(complete) if &complete == orders => None,
+            Ok(_) => {
+                match self.plan_boundary_from(
+                    family,
+                    basis,
+                    shifted,
+                    epsilon,
+                    p,
+                    PlanBasis::Retained(&kept),
+                ) {
+                    Ok(BoundaryPlan::Regions(pending)) => {
+                        Some(self.collect_regions(pending, epsilon, p)?)
+                    }
+                    Ok(_) => return Ok(None),
+                    Err(_) if kept.missed() => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(_) if kept.missed() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let data = replanned.as_deref().unwrap_or(data);
+        let rhs = kept.precision;
+        match crate::boundary::match_regions_with_precision_hint(&kept, data, rhs, check_digits) {
+            Ok(constants) => Ok(Some((constants, kept))),
+            Err(_) if kept.missed() => Ok(None),
+            Err(failure) => {
+                let Some(precision) = failure.refined_precision else {
+                    return Err(failure.error);
+                };
+                // As `match_region_constants`: regenerate only the basis and
+                // check the same region inventory at the original tolerance.
+                let Some(refined) = retained(precision, retention)? else {
+                    return Ok(None);
+                };
+                match crate::boundary::match_regions_with_precision_hint(
+                    &refined,
+                    data,
+                    rhs,
+                    check_digits,
+                ) {
+                    Ok(constants) => Ok(Some((constants, refined))),
+                    Err(_) if refined.missed() => Ok(None),
+                    Err(failure) => Err(failure.error),
+                }
+            }
+        }
     }
 }
 
@@ -709,6 +900,15 @@ struct PendingRegions {
     requests: Vec<BoundaryRequestFamily>,
 }
 
+/// The basis a plan reads.
+#[derive(Clone, Copy)]
+enum PlanBasis<'a> {
+    /// The lowest orders: a plan they cannot certify is truncated.
+    Prefix(&'a FrobeniusBasis),
+    Complete(&'a FrobeniusBasis),
+    Retained(&'a RetainedBasis),
+}
+
 enum BoundaryPlan {
     Leading(Vec<ComplexFloat>),
     Regions(PendingRegions),
@@ -732,6 +932,27 @@ impl RecursiveBoundary<'_> {
         solutions: &FrobeniusBasis,
         prefix: bool,
     ) -> Result<BoundaryPlan> {
+        let solutions = if prefix {
+            PlanBasis::Prefix(solutions)
+        } else {
+            PlanBasis::Complete(solutions)
+        };
+        self.plan_boundary_from(family, basis, shifted, epsilon, p, solutions)
+    }
+
+    /// [`Self::plan_boundary`] from a prefix, a complete or a retained
+    /// basis. A retained basis plans as the complete one would, or fails
+    /// with a read it did not keep.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_boundary_from(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: PlanBasis<'_>,
+    ) -> Result<BoundaryPlan> {
         crate::boundary::validate_deformation_mask(family, shifted)?;
         let check_digits = boundary_constraint_digits(self.options, p)?;
         if family.loops.len() == 1
@@ -743,10 +964,11 @@ impl RecursiveBoundary<'_> {
         {
             // The leading match reads every order up to the largest leading
             // offset, which a planning prefix need not reach: match once,
-            // on the complete basis.
-            if prefix {
+            // on the complete basis. A retained basis never plans this
+            // family: it is built after a region plan.
+            let PlanBasis::Complete(solutions) = solutions else {
                 return Ok(BoundaryPlan::Truncated);
-            }
+            };
             return solutions
                 .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits)
                 .map(BoundaryPlan::Leading);
@@ -765,17 +987,24 @@ impl RecursiveBoundary<'_> {
             .iter()
             .map(|powers| powers.powers.clone())
             .collect::<Vec<_>>();
-        let orders = if prefix {
-            match solutions.prefix_region_orders_at_digits(
+        let orders = match solutions {
+            PlanBasis::Prefix(solutions) => match solutions.prefix_region_orders_at_digits(
                 &powers,
                 MAX_REGION_HALF_ORDER,
                 check_digits,
             )? {
                 Some(orders) => orders,
                 None => return Ok(BoundaryPlan::Truncated),
+            },
+            PlanBasis::Complete(solutions) => {
+                solutions.region_orders_at_digits(&powers, MAX_REGION_HALF_ORDER, check_digits)?
             }
-        } else {
-            solutions.region_orders_at_digits(&powers, MAX_REGION_HALF_ORDER, check_digits)?
+            PlanBasis::Retained(kept) => crate::boundary::region_orders_at_digits(
+                kept,
+                &powers,
+                MAX_REGION_HALF_ORDER,
+                check_digits,
+            )?,
         };
         self.context.emit(Progress::BoundaryPlan {
             basis_size: basis.len(),
@@ -1072,6 +1301,58 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     options.series_order += extra as usize * 4 / 5;
     options.refine_rational_order(extra.div_ceil(20) as usize);
     options
+}
+
+#[cfg(all(test, feature = "automatic"))]
+#[test]
+fn retained_infinity_bases_give_the_full_basis_values() -> Result<()> {
+    use crate::frobenius::stream::retention_stats as stats;
+    use std::sync::atomic::Ordering::SeqCst;
+    // Three distinct masses above threshold, so the flow takes the causal
+    // complex contour: the boundary is matched by asymptotic regions and
+    // recursive values. (A Euclidean flow starts on the real axis, where
+    // the full basis is evaluated in its real form and not streamed.)
+    let gram = vec![vec![Atom::num(30)]];
+    let family = IntegralFamily {
+        name: "retained_infinity_sunset".into(),
+        loops: vec!["k".into(), "l".into()],
+        external: vec!["p".into()],
+        external_gram: gram.clone(),
+        propagators: vec![
+            Propagator::quadratic(&[1, 0], &[0], Atom::num(3), &gram)?,
+            Propagator::quadratic(&[0, 1], &[0], Atom::num(2), &gram)?,
+            Propagator::quadratic(&[1, 1], &[-1], Atom::one(), &gram)?,
+            Propagator::quadratic(&[1, 0], &[-1], Atom::new(), &gram)?,
+            Propagator::quadratic(&[0, 1], &[-1], Atom::new(), &gram)?,
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("retained_infinity_sunset::eps"),
+        dimension: 4,
+    };
+    let targets = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![2, 1, 1, 0, 0])];
+    let options = FlowOptions {
+        sampled_reduction: true,
+        ..Default::default()
+    };
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let p = Precision::decimal(60)?;
+    let epsilon = Rational::from((1, 100));
+    let evaluate = || {
+        RecursiveBoundary::new(&backend, &options, &context)
+            .sampled_coordinate()
+            .evaluate_many(&family, &targets, &epsilon, p)
+    };
+    let _serial = stats::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (retained, missed) = (stats::RETAINED.load(SeqCst), stats::MISSED.load(SeqCst));
+    let streamed = evaluate()?;
+    assert!(stats::RETAINED.load(SeqCst) > retained);
+    assert_eq!(stats::MISSED.load(SeqCst), missed);
+    stats::FULL.store(true, SeqCst);
+    let full = evaluate();
+    stats::FULL.store(false, SeqCst);
+    assert_eq!(format!("{streamed:?}"), format!("{:?}", full?));
+    Ok(())
 }
 
 #[cfg(all(test, feature = "automatic"))]
