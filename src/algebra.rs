@@ -3,6 +3,9 @@
 use crate::{Error, Result};
 use symbolica::prelude::*;
 
+mod fractions;
+use fractions::Fractions;
+
 fn exact_atom_field() -> symbolica::domains::atom::AtomField {
     symbolica::domains::atom::AtomField {
         statistical_zero_test: false,
@@ -68,6 +71,26 @@ pub(crate) fn matmul(a: &[Vec<Atom>], b: &[Vec<Atom>]) -> Vec<Vec<Atom>> {
     if columns == 0 {
         return vec![Vec::new(); a.len()];
     }
+    // Every result below is normalized: for rational functions of one
+    // symbol, the same atoms come from normalized fractions.
+    if let Some(product) = Fractions::of(&[a, b]).and_then(|domain| {
+        let (a, b) = (domain.read_matrix(a)?, domain.read_matrix(b)?);
+        Some(Fractions::write_matrix(&domain.matmul(&a, &b)))
+    }) {
+        return product;
+    }
+    matmul_on_atoms(a, b)
+}
+
+/// [`matmul`] with every operation on normalized atoms.
+pub(crate) fn matmul_on_atoms(a: &[Vec<Atom>], b: &[Vec<Atom>]) -> Vec<Vec<Atom>> {
+    if a.is_empty() {
+        return Vec::new();
+    }
+    let columns = b[0].len();
+    if columns == 0 {
+        return vec![Vec::new(); a.len()];
+    }
     let left = symbolica::tensors::matrix::Matrix::from_nested_vec(a.to_vec(), exact_atom_field())
         .expect("internal rectangular matrix");
     let right = symbolica::tensors::matrix::Matrix::from_nested_vec(b.to_vec(), exact_atom_field())
@@ -84,6 +107,29 @@ pub(crate) fn matmul(a: &[Vec<Atom>], b: &[Vec<Atom>]) -> Vec<Vec<Atom>> {
         .chunks(columns)
         .map(|row| row.iter().map(|a| a.together().cancel()).collect())
         .collect()
+}
+
+/// `T^-1 (A T - dT/dx)`, the connection `A` in the basis `T`, as
+/// `matmul(inverse(T), (A T - dT/dx).together().cancel())` normalizes it,
+/// when every entry is a rational function of `x` with rational
+/// coefficients and `T` is invertible; otherwise None.
+pub(crate) fn rational_change_basis(
+    a: &[Vec<Atom>],
+    t: &[Vec<Atom>],
+    x: Symbol,
+) -> Option<Vec<Vec<Atom>>> {
+    let domain = Fractions::of_symbol(&[a, t], x)?;
+    let (a, t) = (domain.read_matrix(a)?, domain.read_matrix(t)?);
+    let inverse = domain.inverse(t.clone())?;
+    let mut product = domain.matmul(&a, &t);
+    for (row, basis) in product.iter_mut().zip(&t) {
+        for (value, entry) in row.iter_mut().zip(basis) {
+            if !entry.is_constant() {
+                *value = domain.sub(value, &domain.derivative(entry));
+            }
+        }
+    }
+    Some(Fractions::write_matrix(&domain.matmul(&inverse, &product)))
 }
 
 pub(crate) fn determinant(a: Vec<Vec<Atom>>) -> Atom {

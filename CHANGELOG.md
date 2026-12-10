@@ -171,6 +171,21 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- Exact matrix products and basis changes of rational functions of one symbol run on Symbolica's normalized
+  fractions (`algebra::fractions`). `algebra::matmul` and `DifferentialSystem::change_basis` normalized every
+  intermediate sum and product as an atom (`together().cancel()`, converting between atoms and polynomials each time),
+  about 11% of a D187 sample's CPU in `fuchsian_form` alone. When every entry is a rational function of at most one
+  symbol with rational coefficients, they now read the entries once as fractions, compute exactly (the basis change
+  `T^-1 (A T - dT/dx)` with a fraction Gauss-Jordan inverse that never escapes), and write each result as
+  `f.together().cancel()`. For such functions that atom depends only on the function (numerator over the fully
+  factored common denominator, common factors removed), so the results equal the atom path's normalized results. Any
+  other entry (a second symbol, a function, a complex or non-rational coefficient) keeps the arithmetic on atoms.
+  - Tests compare over 400 products (with cancellations) and 48 basis changes of rational systems of dimension 2 to 6
+    (Moser balances `1 - P + P/x`, diagonal powers of `x`, unipotent constant bases and lower-triangular rational
+    gauges) with the atom path, by atom and printed form, and check that other entries keep the atom path.
+  - On the D187 sample above, `fuchsian_form` fell from 910 to 489 profile samples (`change_basis` 520 to 107, all
+    matrix products 653 to 163) and the sample's CPU from 163.9 to 151.8 s with the sparse constraint solve; the sample
+    is byte-identical.
 - A full Frobenius basis steps the columns of an eigenspace together through the orders. The columns of a
   multi-column eigenspace share the shifted residue factorization at each order, which the column-by-column recurrence
   kept for every order (`(order + 1) n^2` values per eigenspace, about 41.5 MB for a 54-master system at 402 bits and

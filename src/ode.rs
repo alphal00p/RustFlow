@@ -438,6 +438,19 @@ impl DifferentialSystem {
                 "basis transformation dimensions".into(),
             ));
         }
+        if let Some(matrix) =
+            crate::algebra::rational_change_basis(&self.matrix, transformation, self.variable)
+        {
+            return Ok(Self {
+                variable: self.variable,
+                matrix,
+            });
+        }
+        self.change_basis_on_atoms(transformation)
+    }
+
+    /// [`Self::change_basis`] with every operation on normalized atoms.
+    pub(crate) fn change_basis_on_atoms(&self, transformation: &[Vec<Atom>]) -> Result<Self> {
         let inverse = crate::algebra::inverse(transformation)?;
         let mut product = crate::algebra::matmul(&self.matrix, transformation);
         for (i, row) in product.iter_mut().enumerate() {
