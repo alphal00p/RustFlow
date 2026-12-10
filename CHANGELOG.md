@@ -171,6 +171,28 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The rest of the exact Frobenius preparation of a rational system also runs off atom arithmetic.
+  - Valuations (`frobenius::valuation`), asked for every entry of every intermediate system by Moser reduction and
+    diagonal shearing, expanded each entry as a Laurent series. For a nonzero rational function of `x` with rational
+    coefficients the valuation is now the lowest power of its normalized numerator less that of its denominator, the
+    series' trailing exponent; any other entry keeps the series.
+  - `algebra::rref` of a matrix of real rational numbers runs the same Gauss-Jordan elimination (`row_reduce`) on exact
+    rationals. On numbers every step on atoms is the exact rational operation, so pivots, swaps and the numbers
+    written back are the same.
+  - `algebra::determinant` (indicial characteristic polynomials among others) of rational functions of at most one
+    symbol takes the same fraction-free elimination on Symbolica's fractions and writes the normalized result,
+    `f.together().cancel()`, which depends only on the function.
+  - Fractions carry 32-bit exponents: Symbolica panics on an exponent beyond the type, and Fuchsian shearing alone
+    allows powers up to 10000.
+  - Tests compare valuations with the series' trailing exponent for 300 random rational entries times `x^-4` to
+    `x^7` and for poles, high zeros (`x^1000`, `x^70000`) and constants; 200 reductions of rational matrices (rank
+    deficient, repeated and scaled rows, zero columns, large numbers) and the kernels built from them; and 120
+    determinants of rational-function, number and characteristic matrices with repeated eigenvalues, each with the
+    atom path by atom and printed form. Other entries (other symbols, functions, non-integer powers, complex and
+    floating-point numbers, functions that are zero without being an atomic zero) keep the atom path.
+  - On the D187 sample above, the exact preparation (`prepare_frobenius`) fell from 753 to 407 profile samples
+    (1,177 at `50e62768`): valuations 189 to 30, determinants 135 to 58, reductions 125 to 14. The sample is
+    byte-identical.
 - Exact matrix products and basis changes of rational functions of one symbol run on Symbolica's normalized
   fractions (`algebra::fractions`). `algebra::matmul` and `DifferentialSystem::change_basis` normalized every
   intermediate sum and product as an atom (`together().cancel()`, converting between atoms and polynomials each time),

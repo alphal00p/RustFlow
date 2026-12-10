@@ -15,13 +15,15 @@ use symbolica::prelude::*;
 #[path = "fraction_tests.rs"]
 mod tests;
 
-pub(crate) type Fraction = RationalPolynomial<IntegerRing, u16>;
+// 32-bit exponents: a power beyond the exponent type panics in Symbolica,
+// and Fuchsian shearing alone allows powers up to 10000.
+pub(crate) type Fraction = RationalPolynomial<IntegerRing, u32>;
 
 /// The rational functions of one symbol (or of none) with rational
 /// coefficients, all with the same variable list.
 pub(crate) struct Fractions {
     variables: Arc<Vec<PolyVariable>>,
-    field: RationalPolynomialField<IntegerRing, u16>,
+    field: RationalPolynomialField<IntegerRing, u32>,
 }
 
 impl Fractions {
@@ -37,6 +39,26 @@ impl Fractions {
     pub(crate) fn of_symbol(matrices: &[&[Vec<Atom>]], x: Symbol) -> Option<Self> {
         Self::symbol(matrices, Some(x))?;
         Some(Self::new(vec![PolyVariable::Symbol(x)]))
+    }
+
+    /// The domain of the symbol `x`, if `a` has no other symbol.
+    pub(crate) fn of_entry(a: &Atom, x: Symbol) -> Option<Self> {
+        a.get_all_symbols(true)
+            .into_iter()
+            .all(|symbol| symbol == x)
+            .then(|| Self::new(vec![PolyVariable::Symbol(x)]))
+    }
+
+    /// The order of `f` at zero of the domain's symbol, the exponent of its
+    /// lowest Laurent term: the lowest power of the numerator less that of
+    /// the denominator. None for zero.
+    pub(crate) fn order_at_zero(f: &Fraction) -> Option<i64> {
+        fn lowest(p: &symbolica::poly::polynomial::MultivariatePolynomial<IntegerRing, u32>) -> Option<i64> {
+            p.exponents_iter()
+                .map(|e| e.first().map_or(0, |&e| i64::from(e)))
+                .min()
+        }
+        Some(lowest(&f.numerator)? - lowest(&f.denominator)?)
     }
 
     /// The only symbol of the entries, starting from `known`, if any.
@@ -137,6 +159,15 @@ impl Fractions {
                 out
             })
             .collect()
+    }
+
+    /// The exact determinant (fraction-free elimination), or None if `a` is
+    /// not square.
+    pub(crate) fn determinant(&self, a: Vec<Vec<Fraction>>) -> Option<Fraction> {
+        symbolica::tensors::matrix::Matrix::from_nested_vec(a, self.field.clone())
+            .ok()?
+            .det()
+            .ok()
     }
 
     /// The exact inverse by Gauss-Jordan elimination, or None if `a` is

@@ -262,3 +262,175 @@ fn other_basis_changes_keep_the_atoms() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rational_valuations_equal_series_trailing_exponents() -> crate::Result<()> {
+    use crate::algebra::rational_valuation;
+    use crate::frobenius::{series_valuation, valuation};
+    let variable = symbol!("fraction_tests::x");
+    let x = Atom::var(variable);
+    let mut s = Stream(41);
+    let mut entries = Vec::new();
+    for _ in 0..300 {
+        // Random functions times x^k, from poles of order 4 to zeros of
+        // order 7, as written or normalized.
+        let k = s.int(-4, 7);
+        let entry = function(&mut s, Some(&x)) * x.clone().pow(k);
+        entries.push(if s.int(0, 1) == 0 { entry.together().cancel() } else { entry });
+    }
+    for written in [
+        "1/fraction_tests::x^3 + fraction_tests::x",
+        "fraction_tests::x^1000",
+        "(1 + fraction_tests::x)^-3*fraction_tests::x^9",
+        "(fraction_tests::x^2 + fraction_tests::x^3)/(fraction_tests::x - fraction_tests::x^2)",
+        "2/(fraction_tests::x^2*(1 - fraction_tests::x))",
+        "fraction_tests::x^70000",
+        "3/7",
+        "-1",
+    ] {
+        entries.push(parse!(written));
+    }
+    let mut fast = 0;
+    for entry in &entries {
+        if entry.is_zero() {
+            continue;
+        }
+        let order = rational_valuation(entry, variable);
+        assert!(order.is_some(), "{entry}");
+        assert_eq!(order.unwrap(), series_valuation(entry, variable)?, "{entry}");
+        assert_eq!(valuation(entry, variable)?, order.unwrap(), "{entry}");
+        fast += 1;
+    }
+    assert!(fast > 250, "{fast}");
+    // A function that is zero but not an atomic zero, another symbol, a
+    // function, a non-integer power and a complex coefficient: the series.
+    for other in [
+        "(fraction_tests::x^2 - 1)/(fraction_tests::x - 1) - fraction_tests::x - 1",
+        "fraction_tests::y*fraction_tests::x",
+        "fraction_tests::y",
+        "log(fraction_tests::x)*fraction_tests::x",
+        "fraction_tests::x^(1/2)",
+        "𝑖*fraction_tests::x^-2",
+    ] {
+        let entry = parse!(other);
+        assert!(rational_valuation(&entry, variable).is_none(), "{other}");
+        assert_eq!(
+            valuation(&entry, variable).map_err(|e| e.to_string()),
+            series_valuation(&entry, variable).map_err(|e| e.to_string()),
+            "{other}"
+        );
+    }
+    Ok(())
+}
+
+/// A rational matrix with repeated, scaled and zero rows and columns.
+fn numbers(s: &mut Stream, rows: usize, columns: usize) -> Vec<Vec<Atom>> {
+    let mut m = (0..rows)
+        .map(|_| {
+            (0..columns)
+                .map(|_| match s.int(0, 5) {
+                    0 | 1 => Atom::new(),
+                    2 => Atom::num((s.int(-3, 3), 1)),
+                    3 => Atom::num((s.int(-9, 9), s.int(1, 7))),
+                    // Large numerators and denominators.
+                    _ => Atom::num((s.int(-999_999, 999_999) * 1_000_003, s.int(1, 999_999) * 7)),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    if rows > 2 && s.int(0, 1) == 0 {
+        let factor = Atom::num((s.int(-5, 5), s.int(1, 4)));
+        m[rows - 1] = m[0].iter().map(|v| (v * &factor).together().cancel()).collect();
+    }
+    if rows > 3 && s.int(0, 2) == 0 {
+        m[1] = m[2].clone();
+    }
+    if columns > 1 && s.int(0, 2) == 0 {
+        for row in &mut m {
+            row[columns - 1] = Atom::new();
+        }
+    }
+    m
+}
+
+#[test]
+fn rational_rrefs_equal_rrefs_on_atoms() {
+    use crate::algebra::{nullspace, rref, rref_on_atoms};
+    let mut s = Stream(53);
+    let mut deficient = 0;
+    for trial in 0..200 {
+        let (rows, columns) = (s.int(1, 7) as usize, s.int(1, 7) as usize);
+        let a = numbers(&mut s, rows, columns);
+        let (fast, pivots) = rref(a.clone());
+        let (atoms, atom_pivots) = rref_on_atoms(a.clone());
+        assert_identical(&fast, &atoms, &format!("trial {trial}"));
+        assert_eq!(pivots, atom_pivots, "trial {trial}");
+        deficient += usize::from(pivots.len() < rows.min(columns));
+        // The kernel is built from the reduced rows.
+        for v in nullspace(a.clone()) {
+            for row in &a {
+                let sum = row.iter().zip(&v).fold(Atom::new(), |sum, (a, b)| sum + a * b);
+                assert!(sum.expand().is_zero(), "trial {trial}");
+            }
+        }
+    }
+    assert!(deficient > 40, "{deficient}");
+    // Symbols, complex and floating-point numbers keep the atoms.
+    let x = parse!("fraction_tests::x");
+    for other in [x.clone(), parse!("𝑖/2"), parse!("1.5")] {
+        let a = vec![vec![Atom::num(2), other.clone()], vec![Atom::num(1), Atom::num(3)]];
+        let (fast, pivots) = rref(a.clone());
+        let (atoms, atom_pivots) = rref_on_atoms(a);
+        assert_identical(&fast, &atoms, &other.to_string());
+        assert_eq!(pivots, atom_pivots);
+    }
+}
+
+#[test]
+fn fraction_determinants_equal_determinants_on_atoms() {
+    use crate::algebra::{determinant, determinant_on_atoms};
+    let x = parse!("fraction_tests::x");
+    let lambda = parse!("fraction_tests::lambda");
+    let mut s = Stream(67);
+    let mut cases = 0;
+    for trial in 0..40 {
+        let n = s.int(1, 5) as usize;
+        let zeros = s.int(0, 6);
+        let mut cases_of = vec![matrix(&mut s, Some(&x), n, n, zeros), numbers(&mut s, n, n)];
+        // A characteristic matrix lambda - R of a rational matrix with a
+        // repeated eigenvalue, as for indicial equations.
+        let mut r = numbers(&mut s, n, n);
+        if n > 1 {
+            r[1] = r[0].clone();
+        }
+        cases_of.push(
+            r.iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(j, v)| if i == j { &lambda - v } else { -v.clone() })
+                        .collect()
+                })
+                .collect(),
+        );
+        for a in cases_of {
+            assert_eq!(
+                determinant(a.clone()),
+                determinant_on_atoms(a.clone()),
+                "trial {trial}"
+            );
+            assert_eq!(
+                determinant(a.clone()).to_string(),
+                determinant_on_atoms(a).to_string(),
+                "trial {trial}"
+            );
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 120);
+    // Two symbols keep the atoms.
+    let y = parse!("fraction_tests::y");
+    let a = vec![vec![x.clone(), y.clone()], vec![Atom::num(1), &x + &y]];
+    assert_eq!(determinant(a.clone()), determinant_on_atoms(a));
+}

@@ -253,6 +253,15 @@ pub(crate) fn valuation(a: &Atom, x: Symbol) -> Result<i64> {
     if a.is_zero() {
         return Ok(i64::MAX / 4);
     }
+    // A rational function's trailing exponent, without expanding it.
+    if let Some(order) = algebra::rational_valuation(a, x) {
+        return Ok(order);
+    }
+    series_valuation(a, x)
+}
+
+/// [`valuation`] of a nonzero atom by its Laurent series.
+pub(crate) fn series_valuation(a: &Atom, x: Symbol) -> Result<i64> {
     let s = a
         .series(x, 0, 1)
         .map_err(|e| Error::Unsupported(e.to_string()))?;

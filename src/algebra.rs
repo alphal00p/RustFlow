@@ -17,7 +17,47 @@ fn exact_atom_field() -> symbolica::domains::atom::AtomField {
     }
 }
 
+/// The rational numbers of `a`, if every entry is a real rational number.
+fn rational_entries(a: &[Vec<Atom>]) -> Option<Vec<Vec<Rational>>> {
+    a.iter()
+        .map(|row| {
+            row.iter()
+                .map(|v| Rational::try_from(v.as_view()).ok())
+                .collect()
+        })
+        .collect()
+}
+
 pub(crate) fn rref(a: Vec<Vec<Atom>>) -> (Vec<Vec<Atom>>, Vec<usize>) {
+    if a.is_empty() || a[0].is_empty() {
+        return (a, vec![]);
+    }
+    let columns = a[0].len();
+    // On rational numbers every step of the elimination on atoms is the
+    // exact rational operation (each result normalizes to its number), so
+    // the same elimination on rationals takes the same pivots and swaps and
+    // ends with the same numbers.
+    let rows = if let Some(numbers) = rational_entries(&a) {
+        let mut matrix = symbolica::tensors::matrix::Matrix::from_nested_vec(numbers, Q)
+            .expect("internal rectangular matrix");
+        matrix.row_reduce(columns as u32);
+        matrix
+            .into_vec()
+            .chunks(columns)
+            .map(|r| r.iter().map(|v| Atom::num(v.clone())).collect())
+            .collect::<Vec<_>>()
+    } else {
+        rref_on_atoms(a).0
+    };
+    let pivots = rows
+        .iter()
+        .filter_map(|row| row.iter().position(|v| !v.is_zero()))
+        .collect();
+    (rows, pivots)
+}
+
+/// [`rref`] with every operation on normalized atoms.
+pub(crate) fn rref_on_atoms(a: Vec<Vec<Atom>>) -> (Vec<Vec<Atom>>, Vec<usize>) {
     if a.is_empty() || a[0].is_empty() {
         return (a, vec![]);
     }
@@ -132,7 +172,30 @@ pub(crate) fn rational_change_basis(
     Some(Fractions::write_matrix(&domain.matmul(&inverse, &product)))
 }
 
+/// The order of `a` at `x = 0`, the trailing exponent of its Laurent
+/// series, when `a` is a nonzero rational function of `x` with rational
+/// coefficients; otherwise None.
+pub(crate) fn rational_valuation(a: &Atom, x: Symbol) -> Option<i64> {
+    let domain = Fractions::of_entry(a, x)?;
+    Fractions::order_at_zero(&domain.read(a)?)
+}
+
 pub(crate) fn determinant(a: Vec<Vec<Atom>>) -> Atom {
+    if a.is_empty() {
+        return Atom::num(1);
+    }
+    // The result is normalized: for rational functions of one symbol, the
+    // same atom comes from the normalized fraction.
+    if let Some(value) = Fractions::of(&[&a[..]])
+        .and_then(|domain| domain.determinant(domain.read_matrix(&a)?))
+    {
+        return Fractions::write(&value);
+    }
+    determinant_on_atoms(a)
+}
+
+/// [`determinant`] with every operation on normalized atoms.
+pub(crate) fn determinant_on_atoms(a: Vec<Vec<Atom>>) -> Atom {
     if a.is_empty() {
         return Atom::num(1);
     }
