@@ -552,6 +552,7 @@ impl PyPreparedIntegralFamily {
                     validation_samples: 0,
                     refinements: 0,
                     comparison_errors: BTreeMap::new(),
+                    fit_window: None,
                 },
                 absolute_errors: Some(v.absolute_errors),
             })
