@@ -27,7 +27,9 @@ pub(crate) use graph_replay::{replay_graph, replay_graph_groups};
 pub(crate) use parametric::memo::Memo as RayMemo;
 #[cfg(test)]
 pub(crate) use parametric::memo::Telemetry;
-pub(crate) use parametric::memo::{probe_override_active, probe_override_events};
+pub(crate) use parametric::memo::{
+    MAX_SESSION_BYTES, probe_override_active, probe_override_events,
+};
 pub(crate) use raw_graph::RawGraph;
 use rayon::prelude::*;
 use rustred::sector::{

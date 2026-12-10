@@ -97,6 +97,9 @@ struct Kind {
     hits: AtomicUsize,
     admitted: AtomicUsize,
     refused: AtomicUsize,
+    /// Refusals of entries over `MAX_ENTRY_BYTES` or holding an affine chart,
+    /// which cannot be measured (also counted as refused).
+    oversized: AtomicUsize,
     evicted: AtomicUsize,
 }
 
@@ -467,14 +470,15 @@ impl Memo {
         let kind = |index: usize| {
             let kind = &self.budget.kinds[index];
             format!(
-                "{}/{}/{}",
+                "{}/{}/{}/{}",
                 kind.hits.load(Ordering::Relaxed),
                 kind.admitted.load(Ordering::Relaxed),
-                kind.refused.load(Ordering::Relaxed)
+                kind.refused.load(Ordering::Relaxed),
+                kind.oversized.load(Ordering::Relaxed)
             )
         };
         format!(
-            "{:.1} MB charged; hits/admitted/refused: rays {}, generic {}, batches {}",
+            "{:.1} MB charged; hits/admitted/refused/oversized: rays {}, generic {}, batches {}",
             self.charged() as f64 / 1e6,
             kind(RAYS),
             kind(GENERIC),
@@ -724,6 +728,7 @@ impl<const N: usize> BoundSource<'_, N> {
         let bytes = rule_bytes(&rules, MAX_ENTRY_BYTES);
         if bytes > MAX_ENTRY_BYTES {
             self.budget.count(RAYS, |k| &k.refused);
+            self.budget.count(RAYS, |k| &k.oversized);
             return Rules::Local(rules);
         }
         let effort_per_kib = effort_per_kib(elapsed, bytes);
@@ -806,6 +811,7 @@ impl<const N: usize> BoundSource<'_, N> {
         let bytes = rule_bytes(&rules, MAX_ENTRY_BYTES);
         if bytes > MAX_ENTRY_BYTES {
             self.budget.count(GENERIC, |k| &k.refused);
+            self.budget.count(GENERIC, |k| &k.oversized);
             return Rules::Local(rules);
         }
         let Ok(mut generic) = self.cache.generic.lock() else {
@@ -913,6 +919,7 @@ impl<const N: usize> BoundSource<'_, N> {
         let bytes = key_bytes.saturating_add(payload);
         if bytes > MAX_ENTRY_BYTES {
             self.budget.count(BATCHES, |k| &k.refused);
+            self.budget.count(BATCHES, |k| &k.oversized);
             return;
         }
         let effort = effort_per_kib(elapsed, bytes);

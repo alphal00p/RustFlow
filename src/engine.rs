@@ -1184,6 +1184,7 @@ pub fn solve_integrals(
             last,
             options,
             |samples, refined, attempt, workers| {
+                release_search_memos(attempt, context)?;
                 let recovery = RecoveryGrid::new(options, leading, last, attempt);
                 let evaluate = |(index, epsilon): (usize, &Rational)| {
                     context.emit(Progress::Sample {
@@ -1592,6 +1593,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
         last,
         options,
         |samples, refined, attempt, workers| {
+            release_search_memos(attempt, context)?;
             let recovery = RecoveryGrid::new(options, leading, last, attempt);
             let p = Precision::decimal(refined.digits + refined.guard_digits)?;
             let root_parameters = factors.parameters(p)?;
@@ -1767,6 +1769,15 @@ fn fit_attempt_digits(profile_digits: u32, previous_digits: Option<u32>) -> Resu
     match previous_digits {
         Some(previous) if profile_digits <= previous => next_fit_digits(previous),
         _ => Ok(profile_digits),
+    }
+}
+
+/// Before a later fit grid, release the shared graph table's search memos:
+/// they serve the first grid's builds, and the grids only replay the graphs.
+fn release_search_memos(attempt: usize, context: &RunContext) -> Result<()> {
+    match context.symbolic_dags() {
+        Some(dags) if attempt > 0 => dags.release_search_memos(),
+        _ => Ok(()),
     }
 }
 

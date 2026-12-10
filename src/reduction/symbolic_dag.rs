@@ -154,8 +154,11 @@ struct DagEntry {
     // batches) shared by every raw search of this family, whichever sample
     // worker runs it: an extension re-solves the family's sectors and would
     // otherwise repeat the searches of earlier rounds. Charged to the
-    // table's budget and released with the family's graph.
+    // table's budget and released with the family's graph, or earlier when
+    // idle families' memos exceed the table's memo budget.
     memo: Mutex<Option<Arc<crate::native::RayMemo>>>,
+    // Table tick of the last raw search that took the memo.
+    memo_use: AtomicU64,
 }
 
 /// Predicted next requests of one family and the bytes they hold, charged
@@ -179,6 +182,13 @@ const MAX_PREFETCH_BYTES: usize = 32 << 20;
 /// other workers' transports and endpoint bases; past this a prediction is
 /// not kept and its request replays alone.
 const MAX_TABLE_PREFETCH_BYTES: usize = 64 << 20;
+/// Charged bytes the search memos of families not being searched may keep
+/// together, least recently searched dropped first: two full session
+/// budgets, about 0.25 GB resident (the charge is conservative). Without
+/// it, D187's 177 families kept 0.9 GB charged and its first grid peaked
+/// 0.4 GB higher; a family searched again after its memo was dropped only
+/// repeats its searches.
+const MAX_IDLE_MEMO_BYTES: usize = 2 * crate::native::MAX_SESSION_BYTES;
 
 /// Approximate heap and inline bytes of a predicted request.
 fn targets_bytes(targets: &[Integral]) -> usize {
@@ -403,6 +413,8 @@ pub struct SymbolicDags {
     // Bytes of predicted reductions held by every backend of the table.
     prefetched: Arc<AtomicUsize>,
     prefetch_budget: usize,
+    // Bytes the search memos of families not being searched may keep.
+    memo_budget: usize,
     tick: AtomicU64,
     stats: Mutex<DagStats>,
     // Leaf searches offered to blocked and idle sample workers.
@@ -438,6 +450,7 @@ impl SymbolicDags {
             replay: test_replay().unwrap_or_default(),
             prefetched: Default::default(),
             prefetch_budget: MAX_TABLE_PREFETCH_BYTES,
+            memo_budget: MAX_IDLE_MEMO_BYTES,
             tick: AtomicU64::new(0),
             stats: Default::default(),
             board: Default::default(),
@@ -630,9 +643,25 @@ impl SymbolicDags {
         self
     }
 
+    /// Release the search memos of all families not being searched, keeping
+    /// their graphs. A fit calls this when a later grid starts: the first
+    /// grid's builds cover the requests of later ones (D186 and D187 search
+    /// nothing after it), whose replays then run without the memos' bytes.
+    pub(crate) fn release_search_memos(&self) -> Result<()> {
+        let entries = self.entries.lock().map_err(poisoned)?;
+        for (_, _, entry) in entries.values().flatten() {
+            if let Ok(_building) = entry.build.try_lock() {
+                entry.forget_memo()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drop least recently used graphs, with their families' predicted
-    /// next requests, above the budget. Entries being built are skipped;
-    /// dropping a snapshot only forces a later search again.
+    /// next requests, above the budget, then the search memos of families
+    /// not being searched, least recently searched first, above the memo
+    /// budget. Entries being built are skipped; dropping a snapshot or a
+    /// memo only forces a later search again.
     fn evict(&self, keep: &Arc<DagEntry>) -> Result<(usize, usize)> {
         let entries = self.entries.lock().map_err(poisoned)?;
         let mut held = Vec::new();
@@ -664,6 +693,31 @@ impl SymbolicDags {
                 entry.forget_memo()?;
                 total -= bytes;
                 evicted += usize::from(had);
+            }
+        }
+        // The memos of families being searched, including `keep`'s next
+        // extension, are not idle.
+        let mut memos = Vec::new();
+        let mut memo_total = 0usize;
+        for (_, _, entry) in entries.values().flatten() {
+            if Arc::ptr_eq(entry, keep) || entry.build.try_lock().is_err() {
+                continue;
+            }
+            let bytes = entry.memo_bytes()?;
+            if bytes > 0 {
+                memo_total += bytes;
+                memos.push((entry.memo_use.load(Ordering::Relaxed), entry.clone(), bytes));
+            }
+        }
+        memos.sort_by_key(|(tick, _, _)| *tick);
+        for (_, entry, bytes) in memos {
+            if memo_total <= self.memo_budget {
+                break;
+            }
+            if let Ok(_building) = entry.build.try_lock() {
+                entry.forget_memo()?;
+                memo_total -= bytes;
+                total -= bytes;
             }
         }
         drop(entries);
@@ -967,6 +1021,9 @@ impl<'a> DagBackend<'a> {
         // Every raw search of the family shares one memo, not the requesting
         // sample's session memo.
         let memo = entry.search_memo()?;
+        entry
+            .memo_use
+            .store(self.dags.tick.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         let search_context = context.with_native_ray_memo(&memo);
         let searched = detached(|| {
             let mut raw = RawSearch {

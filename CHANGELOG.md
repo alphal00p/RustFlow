@@ -182,6 +182,15 @@
   serial preparation, whose own call then finds nothing left to search, so the rules, guards, visited set and
   counters equal a serial pass (symmetry and parametric rules never share a target). A level reports
   `level parametric preparation: <sectors> sectors, <domains> generic domains, <rays> rays in <ms> ms`.
+- The search memos of the shared graph table are bounded. Families not being searched keep at most 512 MiB charged
+  between them (`MAX_IDLE_MEMO_BYTES`, two session budgets, about 0.25 GB resident), least recently searched dropped
+  first after each build, and a fit releases every memo when a later grid starts (`SymbolicDags::
+  release_search_memos`), keeping the graphs: the first grid's builds cover the later grids' requests (D186 and D187
+  search nothing after it). Unbounded, D187's 177 families kept 0.9 GB charged, the first grid peaked 0.4 GB higher and
+  the second grid started with 0.72 GB more in use, peaking at 4.63 GB against 4.10 GB before family memos; bounded,
+  the first grid peaks at 3.69 GB and the fit at 4.18 GB. A family searched again after its memo was dropped only
+  repeats its searches. Memo reports also count the refused entries that exceeded the per-entry limit or hold an
+  affine chart (`hits/admitted/refused/oversized`).
 - Every raw search of a family shares one search memo (fixed rays, four-line generic numerator domains and
   `solve_numeric_cases` batches, as a session memo holds them), kept by the family's entry in the shared graph table.
   A raw search used the session memo of whichever sample requested it, so each extension of a family, usually

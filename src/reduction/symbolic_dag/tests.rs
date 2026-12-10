@@ -675,6 +675,52 @@ fn raw_searches_of_a_family_share_one_search_memo() {
     assert!(sunrise_entry.memo.lock().unwrap().is_none());
 }
 
+/// Idle families' search memos above the memo budget are dropped, least
+/// recently searched first; the family just searched keeps its memo, and
+/// both graphs stay. A later fit grid releases all memos.
+#[test]
+fn idle_family_memos_above_the_memo_budget_are_dropped() {
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let memo_of = |dags: &SymbolicDags, name: &str| {
+        let entries = dags.entries.lock().unwrap();
+        let entry = entries
+            .values()
+            .flatten()
+            .find(|(f, _, _)| f.name == name)
+            .map(|(_, _, e)| e.clone())
+            .unwrap();
+        drop(entries);
+        let memo = entry.memo.lock().unwrap().clone();
+        (entry, memo)
+    };
+    let context = RunContext::default();
+    for (budget, kept) in [(0, false), (usize::MAX, true)] {
+        let mut dags = SymbolicDags::new(1, usize::MAX);
+        dags.memo_budget = budget;
+        let dags = Arc::new(dags);
+        DagBackend::new(&inner, profile, Rational::from((1, 10)), dags.clone())
+            .reduce(&sunrise(), &[Integral(vec![2, 1, 1, -1, 0])], &context)
+            .unwrap();
+        let (first, memo) = memo_of(&dags, &sunrise().name);
+        assert!(memo.is_some_and(|memo| memo.charged() > 0));
+        DagBackend::new(&inner, profile, Rational::from((1, 5)), dags.clone())
+            .reduce(&sunset(), &[Integral(vec![2, 2, 1])], &context)
+            .unwrap();
+        let (second, memo) = memo_of(&dags, &sunset().name);
+        assert!(memo.is_some_and(|memo| memo.charged() > 0));
+        assert_eq!(first.memo.lock().unwrap().is_some(), kept);
+        assert!(first.current().unwrap().is_some());
+        assert!(second.current().unwrap().is_some());
+        // A later fit grid releases every memo and keeps the graphs.
+        dags.release_search_memos().unwrap();
+        for entry in [&first, &second] {
+            assert!(entry.memo.lock().unwrap().is_none());
+            assert!(entry.current().unwrap().is_some());
+        }
+    }
+}
+
 /// Cancellation requested while leaf searches are shared stops the search
 /// with a cancellation error and leaves no open share behind.
 #[test]
