@@ -87,6 +87,9 @@ fn exponent_range_is_safe() -> bool {
     // Products and all sums of rounded products preserve the product lattice.
     // Their magnitudes grow by at most twice the term count, including the
     // internal complex addition. The exact integer divisor is at most 256.
+    // The fixed-width generator (`numeric::fixed`) declines operands with
+    // exponents beyond 2^26 and returns only values MPFR holds exactly, or
+    // leaves the chart to this arithmetic.
     //
     // Translation needs a wider range. A source rational starts within 4096
     // magnitude bits in either direction. At most 24 translation products
@@ -531,6 +534,9 @@ impl Certificate {
             // Each scalar monomial contribution sees a product rounding, at
             // most one complex component combination and at most M summation
             // roundings. For (M+2)u <= 1/2, (1+u)^(M+2)-1 <= 2(M+2)u.
+            // The fixed-width generator (`numeric::fixed`) rounds each sum
+            // once instead: its error is at most 2u times the same sum of
+            // magnitudes, inside this charge for every M.
             let mut operations = normalized_denominator.len() - 1;
             let mut entries = Vec::with_capacity(exact.entries.len());
             let mut tail_len = expanded.coefficients().len();

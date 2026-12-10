@@ -9,9 +9,10 @@
 //!
 //! Sums of products go through an [`Acc`]: a two's-complement fixed-point
 //! accumulator of `A = L + 2` limbs that follows the largest product exponent
-//! seen so far. Each real product contributes its exact top `L + 2` limbs
-//! (a short product: partial products below column `L - 2` are skipped), and
-//! the accumulated sum is rounded to `p` bits once, to nearest-even.
+//! seen so far. Each real product contributes its top `L + 2` limbs as a
+//! short product (partial products below column `L - 2` are skipped, which
+//! loses fewer than `L - 2 + 2^-60` units of its last limb), and the
+//! accumulated sum is rounded to `p` bits once, to nearest-even.
 //!
 //! # Error bound
 //!
@@ -36,14 +37,19 @@
 //! bits adds at most `u |S'|`, `u = 2^-p`, and therefore
 //!
 //!   |round(S') - S| <= u |S| + (1 + u)(L + 1) T 2^(2 - 64(L+1)) Σ |x_t y_t|
-//!                   <= u |S| + (L + 1) T 2^-62 u Σ |x_t y_t|.
+//!                   <= u |S| + (1 + u)(L + 1) T 2^-62 u Σ |x_t y_t|.
 //!
 //! A complex sum keeps one accumulator per part. Its four real products per
 //! complex term have `|ar br| + |ai bi| + |ar bi| + |ai br| = |a|₁ |b|₁`, so
-//! the one-norm error is below `(1 + (L + 1) T 2^-62) u Σ |a|₁ |b|₁`. That is
-//! at most `2u Σ |a|₁ |b|₁` whenever `(L + 1) T <= 2^62`, the bound a sequence
-//! of correctly rounded MPFR operations would give for a single product and
-//! its sum.
+//! the one-norm error is at most `(1 + (1 + u)(L + 1) T 2^-62) u Σ |a|₁ |b|₁`.
+//! That is at most `2u Σ |a|₁ |b|₁` whenever `(L + 1) T <= 2^61`
+//! ([`MAX_SUM_WORK`]), the bound a sequence of correctly rounded MPFR
+//! operations would give for a single product and its sum. A sum that long
+//! would need a term table of about `2^60` bytes; callers assert the limit.
+//!
+//! Exponents are plain `i64` sums. Callers keep operand exponents within
+//! [`MAX_OPERAND_EXPONENT`] and the number of chained sums small enough that
+//! no exponent can reach the zero sentinel or wrap.
 //!
 //! [`div_small`] returns the correctly rounded quotient by a positive integer
 //! (the same value as MPFR's division by that integer to nearest).
@@ -51,6 +57,18 @@ use rug::Float as Mpfr;
 
 /// The exponent stored for zero.
 pub(crate) const ZERO: i64 = i64::MIN;
+
+/// The largest `(L + 1) T` for which a sum of `T` real products keeps the
+/// error bound of the module.
+pub(crate) const MAX_SUM_WORK: u128 = 1 << 61;
+
+/// The largest operand exponent magnitude a caller may pass: far beyond
+/// the `2^±1,000,000` the recurrence certificate admits, and inside MPFR's
+/// default range, so that the limit itself can be tested. Exponents of
+/// products and of sums built from such operands stay far inside `i64` for
+/// any chain of fewer than `2^20` sums, so none can wrap onto [`ZERO`]
+/// even when MPFR's exponent range has been widened to its maximum.
+pub(crate) const MAX_OPERAND_EXPONENT: i64 = 1 << 26;
 
 /// A real number `±(m / 2^(64L)) · 2^e` with a normalized `L`-limb `m`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,6 +455,8 @@ pub(crate) const MAX_LIMBS: usize = 16;
 /// a normalized `x` of at most `bits <= 64L` bits and a positive integer `d`.
 pub(crate) fn div_small<const L: usize>(x: &Real<L>, d: u64, bits: u32) -> Real<L> {
     debug_assert!(d > 0 && L <= MAX_LIMBS);
+    // By the precondition `x` already has at most `bits` bits, so its
+    // quotient by one needs no rounding.
     if x.is_zero() || d == 1 {
         return *x;
     }
@@ -536,3 +556,7 @@ impl<const A: usize> ComplexAcc<A> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fixed_adversarial_tests.rs"]
+mod adversarial;

@@ -24,6 +24,9 @@ mod chart_bench;
 #[cfg(all(test, feature = "native"))]
 #[path = "ode/fixed_recurrence_tests.rs"]
 mod fixed_recurrence_tests;
+#[cfg(all(test, feature = "native"))]
+#[path = "ode/fixed_adversarial_recurrence_tests.rs"]
+mod fixed_adversarial_recurrence_tests;
 #[path = "ode/compression.rs"]
 mod compression;
 #[path = "ode/fundamental.rs"]
@@ -954,8 +957,9 @@ thread_local! {
 /// stored values as in the MPFR kernel, accumulated in a wide fixed-point
 /// register and rounded once to the working precision; the stored Taylor
 /// coefficient is that value divided by `k + 1`, correctly rounded. Its error
-/// is below `(1 + (L + 1) T 2^-62) u Σ|a|₁|b|₁` for `T` real products (see
-/// the module), within the per-operation bound of the recurrence certificate.
+/// is at most `(1 + (1 + u)(L + 1) T 2^-62) u Σ|a|₁|b|₁` for `T` real
+/// products (see the module), within the per-operation bound of the
+/// recurrence certificate.
 #[cfg(feature = "native")]
 fn fixed_recurrence(
     p: Precision,
@@ -988,7 +992,16 @@ fn fixed_recurrence_width<const L: usize, const A: usize>(
     order: usize,
     values: &[C],
 ) -> Option<(Vec<Vec<C>>, Vec<Vec<C>>)> {
-    use crate::numeric::fixed::{Complex, ComplexAcc, div_small};
+    use crate::numeric::fixed::{
+        Complex, ComplexAcc, MAX_OPERAND_EXPONENT, MAX_SUM_WORK, div_small,
+    };
+    /// Orders beyond this decline: with operand exponents within
+    /// [`MAX_OPERAND_EXPONENT`], the exponents of fewer than `2^16` chained
+    /// coefficients stay below `2^43` in magnitude and cannot wrap.
+    const MAX_ORDER: usize = 1 << 16;
+    if order > MAX_ORDER {
+        return None;
+    }
     /// One product of a normalized row coefficient and a stored value, in
     /// increasing power `l` within each output.
     #[derive(Clone, Copy)]
@@ -999,7 +1012,15 @@ fn fixed_recurrence_width<const L: usize, const A: usize>(
     }
     let bits = p.bits;
     let size = n * channels;
-    let convert = |z: &C| Complex::<L>::from_mpfr(z.re.as_raw(), z.im.as_raw());
+    // An operand the fixed form cannot hold exactly, or whose exponent
+    // could carry a later sum out of range, declines the whole chart.
+    let convert = |z: &C| {
+        Complex::<L>::from_mpfr(z.re.as_raw(), z.im.as_raw()).filter(|z| {
+            [&z.re, &z.im]
+                .into_iter()
+                .all(|x| x.is_zero() || x.e.unsigned_abs() <= MAX_OPERAND_EXPONENT as u64)
+        })
+    };
     let mut coefficients = Vec::new();
     let mut push = |z: &C| -> Option<usize> {
         coefficients.push(convert(z)?);
@@ -1063,6 +1084,10 @@ fn fixed_recurrence_width<const L: usize, const A: usize>(
             starts.push(terms.len());
         }
     }
+    // Each complex term puts two real products into each register.
+    debug_assert!(
+        2 * (L as u128 + 1) * (terms.len() + denominator_terms.len()) as u128 <= MAX_SUM_WORK
+    );
     let mut y = Vec::with_capacity((order + 1) * size);
     for value in values {
         y.push(convert(value)?);
