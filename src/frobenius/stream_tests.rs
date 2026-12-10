@@ -227,3 +227,53 @@ fn a_failing_column_is_reported_like_the_full_basis() -> Result<()> {
     assert!(matches!(digest.matrix(0), Err(Error::Numerical(_))));
     Ok(())
 }
+
+/// The digest's running sums are the allocating `p.add(&sum, &p.mul(a, b))`
+/// bit for bit, signed zeros included, for operands of the basis precision
+/// summed at a wider request precision as for operands of the request
+/// precision.
+#[test]
+fn digest_sums_are_the_allocating_sums() -> Result<()> {
+    let identical = |a: &C, b: &C| {
+        same(a, b)
+            && a.re.is_sign_negative() == b.re.is_sign_negative()
+            && a.im.is_sign_negative() == b.im.is_sign_negative()
+    };
+    for digits in [20, 40] {
+        let p = Precision::decimal(digits)?;
+        for w in [p, Precision { bits: p.bits + 64 }] {
+            let zero = p.real(0);
+            let negative_zero = -p.real(0);
+            let real = |x: i64, y: i64| p.real(x) / y;
+            let operands = [
+                C::new(real(1, 3), real(-2, 7)),
+                C::new(real(-5, 11), zero.clone()),
+                C::new(zero.clone(), real(3, 13)),
+                C::new(negative_zero.clone(), negative_zero.clone()),
+                C::new(zero.clone(), negative_zero.clone()),
+                C::new(real(7, 1), real(-1, 1)),
+                C::new(real(-1, 3), real(1, 3)),
+            ];
+            let n = 3;
+            let mut sums = Sums::new(w, n);
+            let mut expected = vec![w.zero(); n];
+            for (step, a) in operands.iter().enumerate() {
+                for (offset, b) in operands.iter().enumerate() {
+                    let i = (step + offset) % n;
+                    sums.mul_add(i, a, b);
+                    expected[i] = w.add(&expected[i], &w.mul(a, b));
+                    assert!(identical(&sums.get(i), &expected[i]), "{digits} digits at {} bits", w.bits);
+                }
+            }
+            // A sum of signed zero products only stays the zero the allocating sum is.
+            let mut zeros = Sums::new(w, 1);
+            let mut zero_sum = w.zero();
+            for a in &operands[3..5] {
+                zeros.mul_add(0, a, &operands[1]);
+                zero_sum = w.add(&zero_sum, &w.mul(a, &operands[1]));
+            }
+            assert!(identical(&zeros.get(0), &zero_sum));
+        }
+    }
+    Ok(())
+}

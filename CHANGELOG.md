@@ -171,6 +171,15 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A streamed basis accumulates its point values and source-defect sums in allocation-free registers.
+  - Every order of every column added `p.add(&sum, &p.mul(a, b))` for each component, each logarithm and each
+    requested point or defect check, allocating the product and the sum.
+  - `stream::Sums` holds these sums in `numeric::kernel` registers (`Kernel::mul_add`), the same operations in
+    the same order, so the values are the same bits, signed zeros included; without the native kernel it keeps
+    the allocating formula. A faster kernel changes only this type.
+  - The defect's `theta` operand and the no-cancellation majorants keep their allocating formulas.
+  - Test: the register sums equal the allocating sums bit for bit, signed zeros included, for operands of the
+    basis precision summed at the wider check precision.
 - A recursive boundary streams the complete infinity basis instead of holding it, keeping only what its plan and match read.
   - The complete basis was the last full basis of an ordinary flow: built once per flow after the recursive
     children (3,360 times in D187) and held through the match, the compile, the outer-start check and a nearer

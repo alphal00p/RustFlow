@@ -343,11 +343,65 @@ impl RetainedBasis {
     }
 }
 
+/// Running sums `sum[i] = p.add(&sum[i], &p.mul(a, b))` of one column. With
+/// the native kernel they are held in allocation-free registers
+/// ([`crate::numeric::kernel`], the same operations, so the same values);
+/// a faster kernel changes only this type.
+#[cfg(feature = "native")]
+struct Sums {
+    kernel: crate::numeric::kernel::Kernel,
+    values: Vec<crate::numeric::kernel::Raw>,
+}
+
+#[cfg(feature = "native")]
+impl Sums {
+    fn new(p: Precision, n: usize) -> Self {
+        Self {
+            kernel: crate::numeric::kernel::Kernel::new(p),
+            values: (0..n).map(|_| crate::numeric::kernel::Raw::zero(p)).collect(),
+        }
+    }
+
+    #[inline]
+    fn mul_add(&mut self, i: usize, a: &C, b: &C) {
+        self.kernel.mul_add(&mut self.values[i], a, b);
+    }
+
+    fn get(&self, i: usize) -> C {
+        self.values[i].to_complex()
+    }
+}
+
+#[cfg(not(feature = "native"))]
+struct Sums {
+    p: Precision,
+    values: Vec<C>,
+}
+
+#[cfg(not(feature = "native"))]
+impl Sums {
+    fn new(p: Precision, n: usize) -> Self {
+        Self {
+            p,
+            values: vec![p.zero(); n],
+        }
+    }
+
+    #[inline]
+    fn mul_add(&mut self, i: usize, a: &C, b: &C) {
+        self.values[i] = self.p.add(&self.values[i], &self.p.mul(a, b));
+    }
+
+    fn get(&self, i: usize) -> C {
+        self.values[i].clone()
+    }
+}
+
 struct PointState {
     request: PointRequest,
     log: Result<C>,
     /// Per column: `(power, low, high)`, or the exponent's evaluation error.
-    columns: Vec<Option<Result<(C, Vec<C>, Vec<C>)>>>,
+    columns: Vec<Option<Result<(C, Sums, Sums)>>>,
 }
 
 struct DefectState {
@@ -371,8 +425,8 @@ struct ColumnDefect {
     weight: Float,
     zk: C,
     rk: Float,
-    y: Vec<C>,
-    theta: Vec<C>,
+    y: Sums,
+    theta: Sums,
     y_major: Vec<Float>,
     theta_major: Vec<Float>,
     logs: Vec<usize>,
@@ -517,9 +571,9 @@ impl Digest {
                 .expect("a validated column has its values")
                 .as_ref()
                 .map_err(reraise)?;
-            for (i, (a, b)) in a.iter().zip(b).enumerate() {
-                low[i][j] = a.clone();
-                high[i][j] = b.clone();
+            for i in 0..n {
+                low[i][j] = a.get(i);
+                high[i][j] = b.get(i);
             }
         }
         Ok((low, high))
@@ -596,8 +650,8 @@ impl Digest {
         for (_, constant, column) in &parts {
             let size = p.norm(constant);
             for i in 0..n {
-                y[i] = p.add(&y[i], &p.mul(constant, &column.y[i]));
-                theta[i] = p.add(&theta[i], &p.mul(constant, &column.theta[i]));
+                y[i] = p.add(&y[i], &p.mul(constant, &column.y.get(i)));
+                theta[i] = p.add(&theta[i], &p.mul(constant, &column.theta.get(i)));
                 y_major[i] += size.clone() * &column.y_major[i];
                 theta_major[i] += size.clone() * &column.theta_major[i];
             }
@@ -645,7 +699,7 @@ impl Digest {
         if slot.is_none() {
             *slot = Some(
                 p.eval(exponent, &state.request.parameters)
-                    .map(|exponent| (p.exp(&p.mul(log, &exponent)), vec![p.zero(); n], vec![p.zero(); n])),
+                    .map(|exponent| (p.exp(&p.mul(log, &exponent)), Sums::new(p, n), Sums::new(p, n))),
             );
         }
         let Some(Ok((power, low, high))) = slot else {
@@ -663,8 +717,8 @@ impl Digest {
             } else {
                 p.mul(power, &logpower)
             };
-            for i in 0..n {
-                values[i] = p.add(&values[i], &p.mul(&term_power, &row[i]));
+            for (i, value) in row.iter().enumerate().take(n) {
+                values.mul_add(i, &term_power, value);
             }
             if index + 1 < rows.len() {
                 logpower = p.mul(&logpower, log);
@@ -689,8 +743,8 @@ impl Digest {
                     weight,
                     zk: p.i(1),
                     rk: p.real(1),
-                    y: vec![p.zero(); n],
-                    theta: vec![p.zero(); n],
+                    y: Sums::new(p, n),
+                    theta: Sums::new(p, n),
                     y_major: vec![p.real(0); n],
                     theta_major: vec![p.real(0); n],
                     logs: Vec::new(),
@@ -713,8 +767,8 @@ impl Digest {
                 if let Some(next) = rows.get(l + 1) {
                     b = p.add(&b, &p.scale(&next[i], (l + 1) as i64, 1));
                 }
-                c.y[i] = p.add(&c.y[i], &p.mul(&factor, a));
-                c.theta[i] = p.add(&c.theta[i], &p.mul(&factor, &b));
+                c.y.mul_add(i, &factor, a);
+                c.theta.mul_add(i, &factor, &b);
                 c.y_major[i] += size.clone() * p.norm(a) * &c.weight;
                 c.theta_major[i] += size.clone() * p.norm(&b) * &c.weight;
             }
