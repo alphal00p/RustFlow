@@ -37,9 +37,15 @@ pub(crate) const SINGULARITY_DIGITS: f64 = 1.0;
 pub(crate) const TRUNCATION_MARGIN: f64 = 4.0;
 /// Noise digits demanded beyond the requested accuracy.
 pub(crate) const NOISE_MARGIN: u32 = 4;
-/// Node count of a narrow grid: at least eight, and two more than twice the
-/// window width.
+/// Node count of a narrow grid: at least eight, two more than twice the
+/// window width, and enough for the union fit (see [`UNION_SPARE_NODES`]).
 pub(crate) const MIN_NODES: usize = 8;
+/// Nodes the union fit of both grids keeps beyond the powers it fits from
+/// the proven bound. With too few its own truncation separates it from the
+/// second grid: for a regulator singularity at 1/6, seven spare nodes leave
+/// `10^-11` of the tolerance and five `10^-6`, while three exceed it a
+/// thousandfold and reject every pair.
+const UNION_SPARE_NODES: usize = 6;
 /// Powers above the window included in the truncation model.
 const TRUNCATION_TERMS: usize = 12;
 /// Radius ratio of the second grid. Its nodes `2 r m / 45` never meet the
@@ -181,12 +187,16 @@ impl UnitNodes {
 /// Request served by a narrow pair.
 #[derive(Clone, Debug)]
 pub struct NarrowSpec {
+    /// Digits the pair is sized for: the digits its comparisons run at.
     pub digits: u32,
     pub guard_digits: u32,
     /// Digits allowed for transport and endpoint losses of the samples
     /// (the interpolation margin, at least 32).
     pub loss_digits: u32,
-    /// Lowest power fitted.
+    /// Proven pole bound: the union fit of both grids takes every power
+    /// from it.
+    pub bound: i32,
+    /// Lowest power fitted, at or above the bound.
     pub window_start: i32,
     pub last: i32,
     /// Decades by which a retried pair shrinks its radius.
@@ -220,11 +230,16 @@ pub struct NarrowPair {
 impl NarrowPair {
     pub fn new(spec: &NarrowSpec, earlier: &HashSet<Rational>) -> Result<Self> {
         validate_interpolation_margin(spec.loss_digits)?;
-        if spec.digits == 0 || spec.last < spec.window_start {
+        if spec.digits == 0 || spec.last < spec.window_start || spec.window_start < spec.bound {
             return Err(Error::InvalidInput("narrow epsilon fit parameters".into()));
         }
         let width = (i64::from(spec.last) - i64::from(spec.window_start) + 1) as usize;
-        let count = MIN_NODES.max(2 * width + 2);
+        let powers = (i64::from(spec.last) - i64::from(spec.bound) + 1) as usize;
+        let count = MIN_NODES
+            .max(2 * width + 2)
+            .max(powers.saturating_add(UNION_SPARE_NODES).div_ceil(2));
+        // Balanced nodes come in pairs.
+        let count = count.saturating_add(count % 2);
         if count > 10000 {
             return Err(Error::Limit(
                 "epsilon reconstruction exceeds 10000 samples".into(),
@@ -370,6 +385,7 @@ mod tests {
             digits,
             guard_digits: 40,
             loss_digits: 32,
+            bound: -8,
             window_start,
             last: 0,
             shrink_decades: 0,
@@ -472,6 +488,31 @@ mod tests {
         // One decade costs two noise digits for three powers.
         assert_eq!(raised.grids[0].working_digits, 68 + 2 + 8);
         assert_eq!(raised.grids[1].working_digits, 80);
+        // A deep proven bound takes the nodes its union fit needs: thirteen
+        // powers from epsilon^-12 fit 20 nodes with seven to spare, and the
+        // larger grids afford a larger radius.
+        let deep = NarrowPair::new(
+            &NarrowSpec {
+                bound: -12,
+                ..spec(20, -2)
+            },
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(deep.grids[0].samples.len(), 10);
+        assert_eq!(deep.grids[1].samples.len(), 10);
+        assert!(deep.grids[0].radius > Rational::from((1, 100000)));
+        let odd = NarrowPair::new(
+            &NarrowSpec {
+                bound: -10,
+                ..spec(20, -2)
+            },
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(odd.grids[0].samples.len(), 10);
+        // A window below the bound is refused.
+        assert!(NarrowPair::new(&spec(20, -9), &HashSet::new()).is_err());
         assert!(NarrowPair::new(&spec(0, -2), &HashSet::new()).is_err());
         assert!(
             NarrowPair::new(

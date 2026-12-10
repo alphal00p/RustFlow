@@ -5,16 +5,19 @@
 //! proven pole bound. [`EpsilonFitDesign::Narrow`] fits a window of powers
 //! on two small grids evaluated in one batch, accepts only if
 //!
-//! 1. both grids agree on every window coefficient at the requested digits,
+//! 1. both grids agree on every window coefficient,
 //! 2. a union fit of both grids over every power from the proven bound
 //!    agrees with the second grid on the window, and
-//! 3. every omitted power seen by the union fit is an absolute zero at the
-//!    requested digits and too small to move any reported coefficient by a
-//!    quarter of its tolerance on the second grid, and no single omitted
-//!    power above `10^-digits` could pass the two-grid comparison unseen,
+//! 3. every omitted power seen by the union fit is an absolute zero and too
+//!    small to move any reported coefficient by a quarter of its tolerance
+//!    on the second grid, and no single omitted power above the zero
+//!    tolerance could pass the two-grid comparison unseen,
 //!
 //! and otherwise climbs a bounded ladder: one more pair, then the wide
-//! design. The pair is widened to the deepest omitted power the union fit
+//! design. Every comparison of either design runs at
+//! [`ACCEPTANCE_GUARD_DIGITS`] beyond the requested digits, so that the
+//! last requested digit itself is covered, not only bounded to one unit,
+//! and a narrow pair is sized for the digits it is compared at. The pair is widened to the deepest omitted power the union fit
 //! found relevant, or else drawn on a ten times smaller radius, with more
 //! digits after a disagreement; it runs only while it costs at most
 //! [`WIDE_SHARE`] of the wide design's first two attempts. A widened pair
@@ -31,6 +34,13 @@ use symbolica::prelude::*;
 
 /// Narrow pairs tried before the wide design.
 pub(crate) const NARROW_RUNGS: usize = 2;
+
+/// Digits demanded of every acceptance comparison beyond the requested
+/// ones. Agreement at exactly the requested digits bounds a reported
+/// coefficient only to about one unit of its last requested digit (three
+/// omitted poles each leaking 0.24 of the tolerance would pass with an
+/// error of 0.72 units); two more digits keep that digit itself correct.
+pub(crate) const ACCEPTANCE_GUARD_DIGITS: u32 = 2;
 
 /// The largest modelled cost of a retried narrow pair, relative to the
 /// first two attempts of the wide design that would replace it.
@@ -148,6 +158,13 @@ fn retry_digits(error: &Error, current: u32) -> Option<Result<u32>> {
     }
 }
 
+/// The digits at which fits are compared to deliver `digits`.
+fn acceptance_digits(digits: u32) -> Result<u32> {
+    digits
+        .checked_add(ACCEPTANCE_GUARD_DIGITS)
+        .ok_or_else(|| Error::Limit("epsilon fit acceptance digits overflow".into()))
+}
+
 fn column(rows: &[Vec<ComplexFloat>], target: usize) -> Vec<ComplexFloat> {
     rows.iter().map(|row| row[target].clone()).collect()
 }
@@ -194,6 +211,7 @@ fn wide_fit(
     workers: &SampleWorkers,
     floor_digits: u32,
 ) -> Result<Vec<LaurentExpansion>> {
+    let strict = acceptance_digits(options.digits)?;
     let mut previous: Option<Vec<LaurentExpansion>> = None;
     // Working digits of the previous attempt, and the minimum a failed
     // attempt demands of the next one.
@@ -243,7 +261,7 @@ fn wide_fit(
             && old.iter().zip(&fits).all(|(a, b)| {
                 a.coefficients
                     .iter()
-                    .all(|(k, v)| agreement(p, options.digits, v, &b.coefficients[k]).0)
+                    .all(|(k, v)| agreement(p, strict, v, &b.coefficients[k]).0)
             })
         {
             for (f, previous) in fits.iter_mut().zip(old) {
@@ -319,7 +337,8 @@ enum Assessment {
     },
 }
 
-/// Judge a narrow pair by the three acceptance conditions of this module.
+/// Judge a narrow pair by the three acceptance conditions of this module,
+/// each at [`ACCEPTANCE_GUARD_DIGITS`] beyond the delivered `digits`.
 fn assess(
     pair: &NarrowPair,
     grids: &[FitGrid; 2],
@@ -328,6 +347,7 @@ fn assess(
     digits: u32,
 ) -> Result<Assessment> {
     let (start, last) = pair.window;
+    let strict = acceptance_digits(digits)?;
     let first = grids[0].precision()?;
     let p = grids[1].precision()?;
     let union_samples = grids
@@ -371,8 +391,8 @@ fn assess(
                 &union.coefficients[&k],
             );
             for (pass, excess) in [
-                agreement(p, digits, a_k, b_k),
-                agreement(p, digits, u_k, b_k),
+                agreement(p, strict, a_k, b_k),
+                agreement(p, strict, u_k, b_k),
             ] {
                 if !pass {
                     shortfall = shortfall.max(excess);
@@ -393,10 +413,10 @@ fn assess(
         let tolerances = (start..=last)
             .map(|j| {
                 let b_j = &b.coefficients[&j];
-                (j, scaled_tolerance(p, digits, b_j, b_j))
+                (j, scaled_tolerance(p, strict, b_j, b_j))
             })
             .collect::<Vec<_>>();
-        let zero_tolerance = p.tolerance(digits);
+        let zero_tolerance = p.tolerance(strict);
         for k in leading..start {
             // The smallest single coefficient c_k that the two-grid
             // comparison could miss.
@@ -409,8 +429,8 @@ fn assess(
                 })
                 .reduce(|x, y| if x < y { x } else { y });
             let mut bound = missable.unwrap_or_else(|| zero_tolerance.clone());
-            // A reported zero must be certified at the requested digits,
-            // absolutely, as the wide design certifies a vanishing power.
+            // A reported zero must be certified absolutely, as the wide
+            // design certifies a vanishing power.
             let mut detected = bound > zero_tolerance;
             if k >= union_start {
                 let estimate = p.norm(&union.coefficients[&k]);
@@ -437,8 +457,9 @@ fn assess(
             coefficients,
             verified_digits: Some(digits),
             working_bits: p.bits,
-            // Every node of both grids enters the result; the union fit of
-            // all of them checks every reported power, omitted ones included.
+            // The second grid's fit is reported. The first grid determines
+            // the window independently, and the union fit of both grids
+            // tests every power from the bound, omitted ones included.
             samples: grids[0].samples.len() + grids[1].samples.len(),
             validation_samples: union_samples.len(),
             refinements: grids[1].slot.index(),
@@ -525,6 +546,8 @@ fn narrow_fit(
         shrink_decades: 0,
         raise_digits: 0,
     };
+    // Each pair is sized for the digits its comparisons run at.
+    let strict = acceptance_digits(options.digits)?;
     // Candidate plans of the next pair, in order of preference.
     let mut candidates = vec![first];
     let mut earlier = HashSet::new();
@@ -534,9 +557,10 @@ fn narrow_fit(
         for plan in &candidates {
             let pair = NarrowPair::new(
                 &NarrowSpec {
-                    digits: options.digits,
+                    digits: strict,
                     guard_digits: options.guard_digits,
                     loss_digits: options.interpolation_margin_digits,
+                    bound: leading,
                     window_start: plan.start,
                     last,
                     shrink_decades: plan.shrink_decades,
@@ -544,10 +568,9 @@ fn narrow_fit(
                 },
                 &earlier,
             );
-            // A retried pair that cannot be built leaves the fit to the
-            // wide design.
+            // A pair that cannot be built leaves the fit to the wide design.
             let pair = match pair {
-                Err(Error::Limit(_) | Error::Numerical(_)) if rung > 0 => continue,
+                Err(Error::Limit(_) | Error::Numerical(_)) => continue,
                 pair => pair?,
             };
             let first_digits = pair.grids[0].working_digits.max(floor_digits);
@@ -568,10 +591,13 @@ fn narrow_fit(
             break;
         }
         let Some((plan, pair, first_digits, second_digits)) = chosen else {
+            let reason = if rung == 0 {
+                "the first pair cannot be built".to_string()
+            } else {
+                format!("no retried pair costs at most {WIDE_SHARE} of the wide design")
+            };
             context.emit(Progress::Stage {
-                name: format!(
-                    "Narrow epsilon fit {rung} skipped: no retried pair costs at most {WIDE_SHARE} of the wide design"
-                ),
+                name: format!("Narrow epsilon fit {rung} skipped: {reason}"),
             })?;
             break;
         };
@@ -789,19 +815,95 @@ mod tests {
             // An omitted power records a bound, never zero.
             assert!(fit.comparison_errors[&-3] > p.real(0));
         }
-        // The 20-digit pair is the production design: 68 and 70 digits.
-        let (_, seen) = fit(&options(20), -8, |p, epsilon, _| {
-            Ok(production_like(p, epsilon))
-        });
-        assert_eq!(
+        // The production designs, sized for 22 and 32 compared digits.
+        let design = |digits| {
+            let (_, seen) = fit(&options(digits), -8, |p, epsilon, _| {
+                Ok(production_like(p, epsilon))
+            });
             seen.iter()
                 .map(|grid| (grid.2.clone(), grid.3))
-                .collect::<Vec<_>>(),
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            design(20),
             [
-                (Rational::from((1, 100000)), 68),
-                (Rational::from((1, 562500)), 70)
+                (Rational::from((1, 200000)), 71),
+                (Rational::from((1, 1125000)), 73)
             ]
         );
+        assert_eq!(
+            design(30),
+            [
+                (Rational::from((1, 10000000)), 84),
+                (Rational::from((1, 56250000)), 86)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_deep_pole_bound_takes_the_nodes_its_union_fit_needs() -> Result<()> {
+        // Thirteen powers from epsilon^-12 would leave a 16-node union fit
+        // three spare nodes: its truncation alone would exceed the tolerance
+        // and reject every first pair.
+        let (fits, seen) = fit(&options(20), -12, |p, epsilon, _| {
+            Ok(production_like(p, epsilon))
+        });
+        let fit = &fits?[0];
+        assert_eq!(slots(&seen), [GridSlot::Narrow(0), GridSlot::Narrow(1)]);
+        assert!(seen.iter().all(|grid| grid.1 == 10), "{seen:?}");
+        assert_eq!(fit.fit_window, Some((-2, 0)));
+        let p = Precision::decimal(100)?;
+        assert!(correct(p, &fit.coefficients[&-1], &p.complex(3, -1), 20));
+        assert!(correct(p, &fit.coefficients[&0], &p.complex(-2, 5), 20));
+        assert!((-12..=-3).all(|k| exact_zero(&fit.coefficients[&k])));
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_poles_within_one_unit_of_the_last_digit_are_not_accepted() -> Result<()> {
+        let pair = NarrowPair::new(
+            &NarrowSpec {
+                digits: 20 + ACCEPTANCE_GUARD_DIGITS,
+                guard_digits: 40,
+                loss_digits: 32,
+                bound: -8,
+                window_start: -2,
+                last: 0,
+                shrink_decades: 0,
+                raise_digits: 0,
+            },
+            &HashSet::new(),
+        )?;
+        // epsilon^-3, epsilon^-5 and epsilon^-7 each move the second grid's
+        // epsilon^-1 by 0.24 of its 20-digit tolerance, all in the same
+        // direction: 0.72 units of the last requested digit, which
+        // agreement at exactly 20 digits would accept.
+        let p0 = Precision::decimal(120)?;
+        let share = p0.mul(
+            &p0.rational(&Rational::from((24, 100))),
+            &p0.powi(&p0.i(10), -20),
+        );
+        let moved = p0.mul(&share, &p0.complex(3, -1));
+        let poles = [3, 5, 7].map(|depth: i32| {
+            let gain = pair.leak_gain(1, -depth, -1);
+            (depth, p0.div(&moved, &p0.rational(&gain)))
+        });
+        let (fits, seen) = fit(&options(20), -8, |p, epsilon, _| {
+            let mut value = production_like(p, epsilon);
+            for (depth, coefficient) in &poles {
+                let pole = p.div(&p.round(coefficient), &p.powi(epsilon, i64::from(*depth)));
+                value = p.add(&value, &pole);
+            }
+            Ok(value)
+        });
+        let fit = &fits?[0];
+        // The first pair is rejected, and the result keeps the last
+        // requested digit with a digit to spare.
+        assert!(seen.len() > 2, "{seen:?}");
+        let p = Precision::decimal(100)?;
+        assert!(correct(p, &fit.coefficients[&-1], &p.complex(3, -1), 21));
+        assert!(correct(p, &fit.coefficients[&0], &p.complex(-2, 5), 21));
         Ok(())
     }
 
@@ -838,11 +940,24 @@ mod tests {
             slots(&seen),
             (0..4).map(GridSlot::Narrow).collect::<Vec<_>>()
         );
-        // Five powers take twelve nodes, at the first pair's digits: the
-        // pair raised by the disagreement would cost more than half the
+        // Five powers take twelve nodes, at the digits of their own sizing:
+        // the pair raised by the disagreement would cost more than half the
         // wide design.
         assert_eq!(seen[2].1, 12);
-        assert!(seen[2].3 < seen[0].3 + 8, "{seen:?}");
+        let unraised = NarrowPair::new(
+            &NarrowSpec {
+                digits: 20 + ACCEPTANCE_GUARD_DIGITS,
+                guard_digits: options(20).guard_digits,
+                loss_digits: 32,
+                bound: -8,
+                window_start: -4,
+                last: 0,
+                shrink_decades: 0,
+                raise_digits: 0,
+            },
+            &HashSet::new(),
+        )?;
+        assert!(seen[2].3 < unraised.grids[0].working_digits + 8, "{seen:?}");
         assert_eq!(fit.fit_window, Some((-4, 0)));
         assert_eq!(fit.refinements, 3);
         let p = Precision::decimal(100)?;
@@ -890,9 +1005,10 @@ mod tests {
     fn omitted_poles_that_cancel_between_the_grids_are_caught_by_the_union_fit() -> Result<()> {
         let pair = NarrowPair::new(
             &NarrowSpec {
-                digits: 20,
+                digits: 20 + ACCEPTANCE_GUARD_DIGITS,
                 guard_digits: 40,
                 loss_digits: 32,
+                bound: -8,
                 window_start: -2,
                 last: 0,
                 shrink_decades: 0,
