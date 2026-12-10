@@ -174,6 +174,11 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A fit returns freed pages to the operating system (`malloc_trim`) right after releasing the search memos before a
+  later grid, while every sample worker is idle. The trim after the previous grid ran before that release, so the
+  memos' pages stayed resident into the next grid. A profiled cold 16-worker D187 fit with this change and the two
+  below had a resident set of 1.17 GB and 1.59 GB 3 s and 15 s into the second grid, against 1.47 GB and 2.28 GB
+  without the three, and peaked at 4.00 GB instead of 4.18 GB, with coefficients bit-identical to the 50e62768 receipt.
 - The family search memo retains rules over affine cases, charging each case RustRed's census of its private
   allocations (`AffineCase::native_payload_bytes`, public since RustRed `d006247e` on `hot-ym/builds`; this needs that
   revision). Before, a rule vector holding an affine case was refused as unmeasurable, so a four-line generic domain

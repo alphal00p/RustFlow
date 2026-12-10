@@ -1774,9 +1774,15 @@ fn fit_attempt_digits(profile_digits: u32, previous_digits: Option<u32>) -> Resu
 
 /// Before a later fit grid, release the shared graph table's search memos:
 /// they serve the first grid's builds, and the grids only replay the graphs.
+/// Every sample worker is idle, so the freed pages go back to the operating
+/// system at once (the trim after the previous grid ran before this release).
 fn release_search_memos(attempt: usize, context: &RunContext) -> Result<()> {
     match context.symbolic_dags() {
-        Some(dags) if attempt > 0 => dags.release_search_memos(),
+        Some(dags) if attempt > 0 => {
+            dags.release_search_memos()?;
+            crate::reduction::trim_allocator();
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
