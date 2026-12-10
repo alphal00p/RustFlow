@@ -4,6 +4,10 @@ use std::{collections::BTreeMap, sync::Arc};
 use symbolica::domains::float::FloatField;
 use symbolica::prelude::*;
 
+mod narrow;
+pub(crate) use narrow::NOISE_MARGIN as NARROW_NOISE_MARGIN;
+pub use narrow::{NarrowGrid, NarrowPair, NarrowSpec};
+
 #[derive(Clone, Debug)]
 pub struct LaurentExpansion {
     pub coefficients: BTreeMap<i32, C>,
@@ -11,11 +15,23 @@ pub struct LaurentExpansion {
     /// for resolved nonzero coefficients; absolute digits near numerical zero.
     pub verified_digits: Option<u32>,
     pub working_bits: u32,
+    /// Nodes behind the reported coefficients: the accepted grid of the wide
+    /// design, or both grids of a narrow pair.
     pub samples: usize,
+    /// Nodes of the independent check: the previous wide attempt, or the
+    /// union fit of a narrow pair, which determines every reported power.
     pub validation_samples: usize,
     pub refinements: usize,
     /// Absolute coefficient changes between the last independent fits.
+    /// For a narrow fit (see [`Self::fit_window`]) a fitted power records the
+    /// larger change against the first grid and against the union fit of both
+    /// grids; an omitted power records the larger of its union estimate and
+    /// the smallest single coefficient the two-grid comparison could miss.
     pub comparison_errors: BTreeMap<i32, Float>,
+    /// Powers actually fitted by a narrow fit. Coefficients below the window
+    /// are exact zeros bounded by their comparison errors. `None` when every
+    /// power was fitted.
+    pub fit_window: Option<(i32, i32)>,
 }
 
 /// Fit using all samples, returning powers `leading..=last`.
@@ -149,6 +165,7 @@ pub fn fit_epsilon(
         validation_samples: 0,
         refinements: 0,
         comparison_errors: BTreeMap::new(),
+        fit_window: None,
     })
 }
 

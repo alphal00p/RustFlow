@@ -1,33 +1,69 @@
 //! A failed sampled AMF coordinate can use the next fit profile at the same epsilon.
-use super::{Precision, Rational, SampleWorkers};
+use super::{GridSlot, Precision, Rational, SampleWorkers};
 use crate::{ComplexFloat, Error, FlowOptions, Progress, Result, RunContext};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(crate) struct RecoveryGrid<'a> {
     base: &'a FlowOptions,
     leading: i32,
     last: i32,
-    attempt: usize,
-    failed: AtomicBool,
+    slot: GridSlot,
+    /// Shared by every grid of a batch: one failed coordinate fails the
+    /// batch, so no grid admits new work after it.
+    failed: Arc<AtomicBool>,
+}
+
+/// One coordinate of a batch of grids.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchItem<'a> {
+    /// The grid and the coordinate's index in it.
+    pub(crate) grid: usize,
+    pub(crate) index: usize,
+    /// The coordinate's position among all concurrently evaluated
+    /// coordinates of the batch, and their number.
+    pub(crate) position: usize,
+    pub(crate) total: usize,
+    pub(crate) epsilon: &'a Rational,
 }
 
 impl<'a> RecoveryGrid<'a> {
-    pub(crate) fn new(base: &'a FlowOptions, leading: i32, last: i32, attempt: usize) -> Self {
+    pub(crate) fn new(base: &'a FlowOptions, leading: i32, last: i32, slot: GridSlot) -> Self {
         Self {
             base,
             leading,
             last,
-            attempt,
-            failed: AtomicBool::new(false),
+            slot,
+            failed: Arc::default(),
         }
     }
 
-    pub(crate) fn declaration(&self) -> (&FlowOptions, i32, i32, usize) {
-        (self.base, self.leading, self.last, self.attempt)
+    /// Recovery grids of one batch, sharing their failure flag.
+    pub(crate) fn batch(
+        base: &'a FlowOptions,
+        leading: i32,
+        last: i32,
+        slots: impl IntoIterator<Item = GridSlot>,
+    ) -> Vec<Self> {
+        let failed = Arc::<AtomicBool>::default();
+        slots
+            .into_iter()
+            .map(|slot| Self {
+                failed: failed.clone(),
+                ..Self::new(base, leading, last, slot)
+            })
+            .collect()
     }
 
+    pub(crate) fn declaration(&self) -> (&FlowOptions, i32, i32, GridSlot) {
+        (self.base, self.leading, self.last, self.slot)
+    }
+
+    #[cfg(test)]
     pub(super) fn evaluate_samples(
         &self,
         samples: &[Rational],
@@ -35,60 +71,98 @@ impl<'a> RecoveryGrid<'a> {
         context: &RunContext,
         evaluate: impl Fn((usize, &Rational)) -> Result<Vec<ComplexFloat>> + Sync,
     ) -> Result<Vec<Vec<ComplexFloat>>> {
+        let mut values = Self::evaluate_batch(&[(self, samples)], workers, context, |item| {
+            evaluate((item.index, item.epsilon))
+        })?;
+        Ok(values.pop().expect("one grid"))
+    }
+
+    /// Evaluate the coordinates of several grids as one batch on the sample
+    /// workers. When they outnumber the workers, coordinates are fed in
+    /// canonical order as workers free up, the last (most precise) grid
+    /// first. Returns the values of each grid in sample order, or the error
+    /// of the earliest fed coordinate within the most urgent error category.
+    pub(super) fn evaluate_batch(
+        grids: &[(&RecoveryGrid<'_>, &[Rational])],
+        workers: &SampleWorkers,
+        context: &RunContext,
+        evaluate: impl Fn(BatchItem<'_>) -> Result<Vec<ComplexFloat>> + Sync,
+    ) -> Result<Vec<Vec<Vec<ComplexFloat>>>> {
+        let total = grids.iter().map(|(_, samples)| samples.len()).sum();
+        let items = grids
+            .iter()
+            .enumerate()
+            .rev()
+            .flat_map(|(grid, (_, samples))| {
+                samples
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, epsilon)| (grid, index, epsilon))
+            })
+            .enumerate()
+            .map(|(position, (grid, index, epsilon))| BatchItem {
+                grid,
+                index,
+                position,
+                total,
+                epsilon,
+            })
+            .collect::<Vec<_>>();
         // Workers that finish their own coordinate evaluate the sibling
         // families of coordinates still running, or their native leaf work.
         let dags = context.symbolic_dags();
-        let grid = dags
-            .as_ref()
-            .map(|dags| dags.siblings().grid(samples.len()));
-        let evaluate = |sample| {
-            let running = grid.as_ref().map(|grid| grid.start());
-            if self.failed.load(Ordering::Acquire) {
+        let help = dags.as_ref().map(|dags| dags.siblings().grid(total));
+        let failed = |item: &BatchItem<'_>| &grids[item.grid].0.failed;
+        let evaluate = |item: BatchItem<'_>| {
+            let running = help.as_ref().map(|help| help.start());
+            if failed(&item).load(Ordering::Acquire) {
                 return None;
             }
-            let outcome = evaluate(sample);
+            let outcome = evaluate(item);
             if outcome.is_err() {
                 // Let in-flight work finish, but stop admitting nodes and local
                 // retries once an actual coordinate has failed.
-                self.failed.store(true, Ordering::Release);
+                failed(&item).store(true, Ordering::Release);
             }
             drop(running);
-            if let (Some(grid), Some(dags)) = (&grid, &dags)
-                && !self.failed.load(Ordering::Acquire)
+            if let (Some(help), Some(dags)) = (&help, &dags)
+                && !failed(&item).load(Ordering::Acquire)
             {
-                grid.help_remaining(|| dags.board().help_idle());
+                help.help_remaining(|| dags.board().help_idle());
             }
-            Some(outcome)
+            Some((item.grid, outcome))
         };
         workers.share_with_native_searches(context);
         let outcomes: Vec<_> = match workers.pool() {
-            None => samples.iter().enumerate().map(evaluate).collect(),
+            None => items.iter().copied().map(evaluate).collect(),
             Some(pool) => pool.install(|| {
-                if self.attempt == 0 && samples.len() > pool.current_num_threads() {
-                    // Feed the initial grid in canonical order as workers free up.
-                    // Retain an indexed slot for each sample and its observed error.
+                if items.len() > pool.current_num_threads() {
+                    // Retain an indexed slot for each coordinate and its
+                    // observed error.
                     let mut outcomes = Vec::new();
-                    outcomes.resize_with(samples.len(), || None);
+                    outcomes.resize_with(items.len(), || None);
                     outcomes
                         .iter_mut()
-                        .zip(samples)
-                        .enumerate()
+                        .zip(&items)
                         .par_bridge()
-                        .for_each(|(index, (slot, sample))| {
-                            *slot = evaluate((index, sample));
+                        .for_each(|(slot, item)| {
+                            *slot = evaluate(*item);
                         });
                     outcomes
                 } else {
-                    samples.par_iter().enumerate().map(evaluate).collect()
+                    items.par_iter().copied().map(evaluate).collect()
                 }
             }),
         };
         context.cancellation.check()?;
-        let mut values = Vec::with_capacity(samples.len());
+        let mut values = grids
+            .iter()
+            .map(|(_, samples)| Vec::with_capacity(samples.len()))
+            .collect::<Vec<_>>();
         let mut error = None;
-        for outcome in outcomes.into_iter().flatten() {
+        for (grid, outcome) in outcomes.into_iter().flatten() {
             match outcome {
-                Ok(value) => values.push(value),
+                Ok(value) => values[grid].push(value),
                 Err(candidate) => {
                     // Indexed collection gives the earliest observed input
                     // coordinate precedence within each error category.
@@ -101,28 +175,39 @@ impl<'a> RecoveryGrid<'a> {
                 }
             }
         }
-        error.map_or(Ok(values), Err)
+        if let Some(error) = error {
+            return Err(error);
+        }
+        // Grids were fed last first; samples of each grid stay in order.
+        Ok(values)
     }
 
     fn next_profile(&self, nominal: &FlowOptions, reason: &Reason) -> Result<HigherProfile> {
-        let next = self.attempt + 1;
         let base = self.base;
-        if next > base.max_precision_attempts {
-            return Err(Error::Limit(
-                "sample recovery exceeds epsilon refinement budget".into(),
-            ));
-        }
-        let profile = crate::epsilon::EpsilonFitProfile::with_interpolation_margin(
-            base.digits,
-            base.guard_digits,
-            self.leading,
-            self.last,
-            next,
-            base.interpolation_margin_digits,
-        )?;
-        let working_digits = profile
-            .working_digits
-            .max(reason.next_digits(nominal.digits + nominal.guard_digits)?);
+        let demanded = reason.next_digits(nominal.digits + nominal.guard_digits)?;
+        let working_digits = match self.slot {
+            GridSlot::Wide(attempt) => {
+                let next = attempt + 1;
+                if next > base.max_precision_attempts {
+                    return Err(Error::Limit(
+                        "sample recovery exceeds epsilon refinement budget".into(),
+                    ));
+                }
+                crate::epsilon::EpsilonFitProfile::with_interpolation_margin(
+                    base.digits,
+                    base.guard_digits,
+                    self.leading,
+                    self.last,
+                    next,
+                    base.interpolation_margin_digits,
+                )?
+                .working_digits
+                .max(demanded)
+            }
+            // A narrow grid is sized for its own request; a failed
+            // coordinate retries at the digits its failure demands.
+            GridSlot::Narrow(_) => demanded,
+        };
         HigherProfile::new(nominal, working_digits - base.digits, base.guard_digits)
     }
 
@@ -462,7 +547,7 @@ mod tests {
             // recovery treats like any numerical one.
             let error = simulate(&nominal, genuine_log, genuine_pole).unwrap_err();
             assert!(matches!(error, Error::Accuracy(_)), "{error:?}");
-            let grid = RecoveryGrid::new(&base, -8, 0, 0);
+            let grid = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
             let result = grid.sample().evaluate(
                 &nominal,
                 &epsilon,
@@ -499,7 +584,10 @@ mod tests {
     #[test]
     fn retries_multiple_coordinates_and_requires_a_complete_independent_fit() -> Result<()> {
         let workers = SampleWorkers::new(2)?;
-        let base = base();
+        let base = FlowOptions {
+            epsilon_fit: crate::EpsilonFitDesign::Wide,
+            ..base()
+        };
         let nominal = nominal(&base);
         let p = Precision::decimal(92)?;
         let calls = AtomicUsize::new(0);
@@ -510,7 +598,7 @@ mod tests {
             0,
             &base,
             |nodes, refined, attempt, _| {
-                let recovery = RecoveryGrid::new(&base, -8, 0, attempt);
+                let recovery = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(attempt));
                 recovery.evaluate_samples(nodes, &workers, &context, |(index, epsilon)| {
                     let working = Precision::decimal(refined.digits + refined.guard_digits)?;
                     let value = |p: Precision| {
@@ -550,12 +638,79 @@ mod tests {
     }
 
     #[test]
+    fn narrow_batches_retry_coordinates_of_either_grid_at_their_own_digits() -> Result<()> {
+        let base = base();
+        let calls = AtomicUsize::new(0);
+        let context = RunContext::default();
+        let complete =
+            super::super::fit_sample_grids(1, -8, 0, &base, &context, |grids, workers| {
+                let recovery =
+                    RecoveryGrid::batch(&base, -8, 0, grids.iter().map(|grid| grid.slot));
+                let batch = recovery
+                    .iter()
+                    .zip(grids)
+                    .map(|(recovery, grid)| (recovery, grid.samples.as_slice()))
+                    .collect::<Vec<_>>();
+                RecoveryGrid::evaluate_batch(&batch, workers, &context, |item| {
+                    let grid = &grids[item.grid];
+                    let working = grid.precision()?;
+                    let value = |p: Precision| {
+                        // epsilon^-1 + 3, with known zero higher poles.
+                        vec![p.add(&p.div(&p.i(1), &p.rational(item.epsilon)), &p.i(3))]
+                    };
+                    // Both grids form one batch, the second fed first.
+                    assert_eq!(item.total, 16);
+                    let fed_before = if item.grid == 1 { 0 } else { 8 };
+                    assert_eq!(item.position, fed_before + item.index);
+                    assert_eq!(grid.slot, GridSlot::Narrow(item.grid));
+                    if item.index >= 3 {
+                        return Ok(value(working));
+                    }
+                    let (values, _) = recovery[item.grid].sample().evaluate(
+                        &grid.options,
+                        item.epsilon,
+                        1,
+                        &context,
+                        |_, _, _, _| Ok("test-source".into()),
+                        |high| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            // A narrow grid retries 32 digits above its own.
+                            let expected = Precision::decimal(
+                                grid.options.digits + grid.options.guard_digits + 32,
+                            )?;
+                            assert_eq!(high.working.bits, expected.bits);
+                            assert_eq!(high.root.series_order, grid.options.series_order + 16);
+                            Ok(value(high.working))
+                        },
+                        Error::Accuracy("synthetic lower-profile failure".into()),
+                    )?;
+                    Ok(values)
+                })
+            })?;
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+        let fit = &complete[0];
+        assert_eq!((fit.samples, fit.validation_samples), (16, 16));
+        assert_eq!(fit.fit_window, Some((-2, 0)));
+        assert_eq!(fit.verified_digits, Some(20));
+        let p = Precision::decimal(70)?;
+        assert!(p.close(&fit.coefficients[&0], &p.i(3), 20));
+        assert!(p.close(&fit.coefficients[&-1], &p.i(1), 20));
+        for k in -8..=-3 {
+            assert!(fit.coefficients[&k].re.is_zero() && fit.coefficients[&k].im.is_zero());
+        }
+        let bound = p.tolerance(20);
+        assert!(fit.comparison_errors.values().all(|error| *error <= bound));
+        assert_eq!(fit.comparison_errors.len(), 9);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_branch_errors_and_honors_cancellation_and_retry_limits() -> Result<()> {
         let base = base();
         let nominal = nominal(&base);
         let context = RunContext::default();
         let epsilon = Rational::from((1, 160000));
-        let grid = RecoveryGrid::new(&base, -8, 0, 0);
+        let grid = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
         let mut sample = grid.sample();
         let source = |_: &RecoveryGrid<'_>, _: &FlowOptions, _: &FlowOptions, _: Precision| {
             Ok("test-source".into())
@@ -582,7 +737,8 @@ mod tests {
             ),
             Err(Error::Numerical(_))
         ));
-        let exhausted = RecoveryGrid::new(&base, -8, 0, base.max_precision_attempts);
+        let exhausted =
+            RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(base.max_precision_attempts));
         assert!(matches!(
             exhausted.sample().evaluate(
                 &nominal,
@@ -595,7 +751,7 @@ mod tests {
             ),
             Err(Error::Numerical(_))
         ));
-        let branch = RecoveryGrid::new(&base, -8, 0, 0);
+        let branch = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
         assert!(matches!(
             branch.sample().evaluate(
                 &nominal,
@@ -608,7 +764,7 @@ mod tests {
             ),
             Err(Error::Unsupported(_))
         ));
-        let cancelled = RecoveryGrid::new(&base, -8, 0, 0);
+        let cancelled = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
         assert!(matches!(
             cancelled.sample().evaluate(
                 &nominal,
@@ -644,7 +800,7 @@ mod tests {
         let workers = SampleWorkers::new(2)?;
         let base = base();
         let context = RunContext::default();
-        let grid = RecoveryGrid::new(&base, -8, 0, 0);
+        let grid = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
         let nodes: Vec<_> = (1..=5).map(Rational::from).collect();
         let (later_done, release_first) = std::sync::mpsc::channel();
         let release_first = std::sync::Mutex::new(release_first);
@@ -696,7 +852,7 @@ mod tests {
             ),
             (Error::Cache("earlier".into()), Error::Cancelled, 1),
         ] {
-            let grid = RecoveryGrid::new(&base, -8, 0, 0);
+            let grid = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
             let errors = [earlier, later];
             let expected = errors[expected_index].to_string();
             let errors = errors.map(|error| std::sync::Mutex::new(Some(error)));
@@ -758,7 +914,7 @@ mod tests {
             ),
             (Error::Cache("first".into()), Error::Cancelled),
         ] {
-            let grid = RecoveryGrid::new(&base, -8, 0, 0);
+            let grid = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
             let in_flight = std::sync::Barrier::new(2);
             let first_priority = error_priority(&first);
             let second_priority = error_priority(&second);
@@ -794,7 +950,7 @@ mod tests {
             }
         }
 
-        let grid = RecoveryGrid::new(&base, -8, 0, 0);
+        let grid = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
         let count = AtomicUsize::new(0);
         let in_flight = std::sync::Barrier::new(2);
         let expanded = [
@@ -819,7 +975,7 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 2);
 
         let cancelled = RunContext::default();
-        let grid = RecoveryGrid::new(&base, -8, 0, 0);
+        let grid = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(0));
         let in_flight = std::sync::Barrier::new(2);
         let out = grid.evaluate_samples(&nodes, &workers, &cancelled, |(index, _)| {
             in_flight.wait();
