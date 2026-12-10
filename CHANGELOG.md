@@ -543,6 +543,15 @@
   eps = 1/160000 (guard 160, order 80): identical values to 57/66 digits, transport 353 s -> 225 s and 729 s -> 436 s.
 
 ### Added
+- `RUSTFLOW_DAG_DUMP=<directory>` records every request a shared symbolic-graph backend receives, one JSON line per
+  request in `<directory>/<family label>.jsonl`: the family (Symbolica atoms in their exported binary form, hex
+  encoded), the native search options, the regulator fiber and the targets, with a time stamp. Nothing reads the
+  record back and no search or replay depends on it; a failed write is ignored. The ignored test
+  `reduction::symbolic_dag::bench::bench_dumped_requests` (`RUSTFLOW_DAG_BENCH=<file>.jsonl`, optionally
+  `RUSTFLOW_DAG_BENCH_WORKERS` (16), `RUSTFLOW_DAG_BENCH_ALL`, `RUSTFLOW_DAG_BENCH_LIMIT`) replays one family's
+  distinct requests in time order through a fresh table whose idle helper pool stands in for the blocked sample
+  workers, each fiber with its own session memo, and prints time-stamped progress: the builds of a production fit
+  can be timed and compared without the fit.
 - In-session native reduction reuse: one `ReductionSession` shares exact `solve_numeric_cases` outcomes (identical batches and
   proved rule-free subsets), four-line generic domains and fixed rays in RustRed coordinates under one per-session byte budget
   (256 MiB, 8 MiB per artifact), converted per hit with the caller's typed parameter map. Outputs are unchanged; replayed batches

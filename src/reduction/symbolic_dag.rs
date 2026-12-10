@@ -41,6 +41,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 
 #[cfg(test)]
+mod bench;
+mod dump;
+#[cfg(test)]
 mod tests;
 
 /// The native search policy of a backend that supports shared raw graphs.
@@ -1109,6 +1112,7 @@ impl<'a> DagBackend<'a> {
                 .reduce_at_epsilon(family, targets, &self.epsilon, context);
         }
         let entry = self.dags.entry(family, &self.identity)?;
+        dump::record(&entry.label, family, &self.profile, &self.epsilon, targets);
         let fiber = EpsilonFiber {
             symbol: family.epsilon,
             value: self.epsilon.clone(),
