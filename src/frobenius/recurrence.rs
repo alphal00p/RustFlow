@@ -156,6 +156,10 @@ struct NumericalDomain<'a> {
     /// with the address of the rows they were read from.
     #[cfg(feature = "native")]
     sparse: std::cell::OnceCell<(usize, Vec<SparseRow>)>,
+    /// The same rows at the width of `p` for fixed-width sums
+    /// ([`fixed_rhs`]); `None` when they do not convert.
+    #[cfg(feature = "native")]
+    fixed: std::cell::OnceCell<Option<fixed_rhs::FixedRows>>,
     /// The basis transformation's terms grouped by transformed entry
     /// ([`transform_groups`]), with the address of the terms.
     #[cfg(feature = "native")]
@@ -295,8 +299,10 @@ impl CoefficientDomain for NumericalDomain<'_> {
             rows.as_ptr() as usize,
             "one numerical domain serves one set of recurrence rows"
         );
-        Some(numerical_polynomial_rhs(
+        Some(rhs_for_domain(
             self.p,
+            self.strict,
+            &self.fixed,
             rows.len(),
             sparse,
             coefficients,
@@ -378,6 +384,8 @@ impl PreparedFrobenius {
             #[cfg(feature = "native")]
             sparse: Default::default(),
             #[cfg(feature = "native")]
+            fixed: Default::default(),
+            #[cfg(feature = "native")]
             transform_groups: Default::default(),
         };
         let normal = self.recurrence_normal(&domain, order, context)?;
@@ -414,6 +422,8 @@ impl PreparedFrobenius {
             tolerance: p.tolerance(p.bits / 4),
             #[cfg(feature = "native")]
             sparse: Default::default(),
+            #[cfg(feature = "native")]
+            fixed: Default::default(),
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
         };
@@ -462,6 +472,8 @@ impl PreparedFrobenius {
             tolerance: p.tolerance(p.bits / 4),
             #[cfg(feature = "native")]
             sparse: Default::default(),
+            #[cfg(feature = "native")]
+            fixed: Default::default(),
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
         }
@@ -1360,6 +1372,38 @@ pub(super) fn sparse_rows(p: Precision, rows: &[RecurrenceRow<C>]) -> Vec<Sparse
 fn nonzero(value: &C) -> bool {
     !(crate::numeric::exactly_zero(&value.re) && crate::numeric::exactly_zero(&value.im))
 }
+
+/// The numerical right-hand side of order `k`: fixed-width sums
+/// ([`fixed_rhs`]) for a non-strict domain whose rows and coefficients fit,
+/// otherwise the MPFR registers of [`numerical_polynomial_rhs`].
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+fn rhs_for_domain(
+    p: Precision,
+    strict: bool,
+    fixed: &std::cell::OnceCell<Option<fixed_rhs::FixedRows>>,
+    row_count: usize,
+    rows: &[SparseRow],
+    coefficients: &[Vec<Vec<C>>],
+    k: usize,
+    exponent: &C,
+    n: usize,
+    logs: usize,
+) -> Vec<Vec<C>> {
+    // The generic loop indexes `rhs[l][i]` for every row: keep its panic.
+    assert!(row_count <= n, "Frobenius recurrence row out of range");
+    if !strict
+        && let Some(rows) = fixed.get_or_init(|| fixed_rhs::FixedRows::new(p, rows))
+        && let Some(rhs) = rows.rhs(p, coefficients, k, exponent, n, logs)
+    {
+        return rhs;
+    }
+    numerical_polynomial_rhs(p, row_count, rows, coefficients, k, exponent, n, logs)
+}
+
+#[cfg(feature = "native")]
+#[path = "fixed_rhs.rs"]
+mod fixed_rhs;
 
 /// [`polynomial_rhs`] for numerical coefficients, with each row's sums held
 /// in [`kernel`](crate::numeric::kernel) registers: the same products, sums

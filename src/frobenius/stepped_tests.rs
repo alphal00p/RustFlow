@@ -250,6 +250,8 @@ fn run(
             #[cfg(feature = "native")]
             sparse: Default::default(),
             #[cfg(feature = "native")]
+            fixed: Default::default(),
+            #[cfg(feature = "native")]
             transform_groups: Default::default(),
         },
         live: &live,
