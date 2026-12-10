@@ -376,9 +376,11 @@ continues to reject explicit shearing rather than silently ignoring the option.
 `"bracketed"`. All use the same Taylor-tail, midpoint/endpoint defect, domain and
 branch checks. Predicted transport starts each identity-coordinate Taylor chart
 at the largest step whose retained Taylor tail meets 2^-16 of the tolerance,
-within half the distance to the nearest pole, and halves a rejected proposal as
-halving transport does. Mapped-coordinate and Padé charts keep the halving
-proposals.
+within half the distance to the nearest singular point, and halves a rejected
+proposal as halving transport does. Singular points are the roots of the exactly
+cancelled denominators of the connection; roots of declared nonzero domains
+(guard roots) still shape the contour but do not shorten a chart.
+Mapped-coordinate and Padé charts keep the halving proposals.
 Bracketed transport can test up to two larger steps after a first successful
 halving, reusing that Taylor chart. It is opt-in while broader performance
 coverage is gathered; its measured improvement on one five-point leg is not a

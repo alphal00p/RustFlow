@@ -161,8 +161,9 @@ impl MassMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StepSizeStrategy {
     /// Start each identity-coordinate Taylor chart at the largest step, within
-    /// half the distance to the nearest pole, whose retained Taylor tail meets
-    /// 2^-16 of the tolerance; halve a rejected proposal as `Halving` does.
+    /// half the distance to the nearest singular point (not a guard root),
+    /// whose retained Taylor tail meets 2^-16 of the tolerance; halve a
+    /// rejected proposal as `Halving` does.
     /// Mapped-coordinate and Padé charts keep the halving proposals.
     #[default]
     Predicted,

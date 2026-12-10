@@ -540,8 +540,18 @@ pub(crate) fn compile_rows(
 
 impl CompiledSystem {
     /// Retain declared nonzero polynomial domains, even when the differential
-    /// matrix is regular there. Roots restrict contour planning and Taylor
-    /// radii; the exact polynomials survive local-coordinate recompilation.
+    /// matrix is regular there. Their roots follow the singular points in
+    /// `poles` (`singular_points`, then `guard_roots`); the exact polynomials
+    /// survive local-coordinate recompilation.
+    ///
+    /// A root at which the connection is analytic is not a singular point of
+    /// any solution: `y' = A y` holds on a punctured disk around it and
+    /// continues by analyticity, so identity-coordinate Taylor charts are
+    /// bounded by the singular points alone. Every root still restricts
+    /// [`Self::plan_path`], endpoint placement, the outer infinity start and
+    /// mapped coordinates, so the planned contour and its homotopy class are
+    /// unchanged. A guard root that is also a root of an exactly cancelled
+    /// denominator is a singular point and is not repeated.
     ///
     /// Supply the exact polynomial factors before canceling their assumptions
     /// from a reduction or change of basis. Other symbols must already have
@@ -1992,8 +2002,12 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 && options.pade.is_none();
             context.cancellation.check()?;
             let (coefficients, chart) = if matches!(coordinate, TaylorCoordinate::Identity) {
-                let radius = system
-                    .poles()
+                // Only singular points of the source bound the disk: the
+                // solution is analytic wherever the connection is, also at a
+                // root of a declared nonzero domain (`exclude_polynomials`).
+                let singular =
+                    &system.poles()[..system.source_pole_count().min(system.poles().len())];
+                let radius = singular
                     .iter()
                     .map(|s| p.norm(&p.sub(&center, s)))
                     .min_by(|a, b| a.partial_cmp(b).unwrap());

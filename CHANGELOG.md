@@ -637,6 +637,15 @@
   series tail, must agree to the transport check digits; otherwise the solution continues inward (at most four times)
   and never accepts a truncated match. Spectral arms and supplied connections keep the guarded rule. D186/D187 at
   eps = 1/160000 (guard 160, order 80): identical values to 57/66 digits, transport 353 s -> 225 s and 729 s -> 436 s.
+- Bound identity-coordinate Taylor charts by the singular points of the connection alone, not by guard roots (roots of
+  declared nonzero domains, `exclude_polynomials`). The connection is analytic at a guard root, so every solution of
+  `y' = A y` is too, and the Taylor radius is set by the singular points. Guard roots still restrict `plan_path`, endpoint
+  placement, the outer infinity start and mapped coordinates, so the contour and its homotopy class are unchanged; every
+  chart keeps its tail, residual, enclosure and conditioning certificates with the same tolerances. Tests: a guard root
+  inside a chart no longer shortens it, a singular point next to a guard root still bounds it, and clustered singular
+  points bound it by the nearest. Measured on the merged fit design (one CPU, all 16 samples): D186 transport charts
+  1426 s -> 1407 s and D187 first-precision flows 1346 s -> 1336 s; no flow needed more local precision retries, and the
+  values agree with the sealed references to `1.3e-30` (D187) and `5.7e-30` (D186) of the largest coefficient.
 
 ### Added
 - Opt-in transport trace: with `RUSTFLOW_TRANSPORT_TRACE=<dir>` every certified Taylor transport writes JSON lines
