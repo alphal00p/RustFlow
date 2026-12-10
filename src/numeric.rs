@@ -69,6 +69,15 @@ pub struct Precision {
     pub bits: u32,
 }
 
+/// `x` is a zero of either sign: numerica's `Float::is_zero`, which compares
+/// with the `f64` zero through `mpfr_cmp_d` (converting the zero into a
+/// temporary each time), as MPFR's `mpfr_zero_p`, which reads the exponent
+/// field. Both are false for a NaN, so every branch taken is the same.
+#[inline]
+pub(crate) fn exactly_zero(x: &Float) -> bool {
+    x.as_raw().is_zero()
+}
+
 impl Precision {
     /// Sample the physical midpoint without discarding higher-precision input
     /// coordinates before averaging. This need not be an exact dyadic midpoint
@@ -167,13 +176,13 @@ impl Precision {
         // Real coefficients occur throughout the Taylor and Frobenius solves;
         // multiplying their exact zero imaginary part only allocates temporaries.
         // Nonfinite operands retain the general IEEE zero-times-infinity behavior.
-        if b.im.is_zero() && self.finite(a) && self.finite(b) {
+        if exactly_zero(&b.im) && self.finite(a) && self.finite(b) {
             return Complex::new(
                 a.re.mul_round(&b.re, self.bits, Nearest),
                 a.im.mul_round(&b.re, self.bits, Nearest),
             );
         }
-        if a.im.is_zero() && self.finite(a) && self.finite(b) {
+        if exactly_zero(&a.im) && self.finite(a) && self.finite(b) {
             return Complex::new(
                 a.re.mul_round(&b.re, self.bits, Nearest),
                 a.re.mul_round(&b.im, self.bits, Nearest),
@@ -189,7 +198,7 @@ impl Precision {
         )
     }
     pub fn div(&self, a: &ComplexFloat, b: &ComplexFloat) -> ComplexFloat {
-        if b.im.is_zero() && !b.re.is_zero() && self.finite(a) && self.finite(b) {
+        if exactly_zero(&b.im) && !exactly_zero(&b.re) && self.finite(a) && self.finite(b) {
             // Divide each component directly by the real denominator. This
             // gives the correctly rounded quotient without intermediate
             // products or the extra rounding of the conjugate formula.
@@ -221,7 +230,7 @@ impl Precision {
         self.div(&self.mul(a, &self.i(n)), &self.i(d))
     }
     pub fn norm(&self, a: &ComplexFloat) -> Float {
-        if a.im.is_zero() && self.finite(a) {
+        if exactly_zero(&a.im) && self.finite(a) {
             return Float::with_val(self.bits, a.re.as_raw()).norm();
         }
         if self.finite(a) {
@@ -1185,6 +1194,27 @@ impl ShiftedResidue {
 #[cfg(test)]
 pub(crate) mod block_solve_tests {
     use super::*;
+
+    #[test]
+    fn the_mpfr_zero_test_agrees_with_the_float_comparison() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        let tiny = Float::with_val(p.bits, f64::MIN_POSITIVE) / (1i64 << 52);
+        let values = [
+            p.real(0),
+            -p.real(0),
+            p.real(1),
+            -p.real(3),
+            tiny.clone(),
+            -tiny,
+            Float::with_val(p.bits, f64::NAN),
+            Float::with_val(p.bits, f64::INFINITY),
+            Float::with_val(p.bits, f64::NEG_INFINITY),
+        ];
+        for x in &values {
+            assert_eq!(exactly_zero(x), x.is_zero(), "{x:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn sparse_substitution_keeps_permuted_blocks_and_complex_predecessors() -> Result<()> {

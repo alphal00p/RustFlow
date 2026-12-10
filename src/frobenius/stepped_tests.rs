@@ -247,6 +247,8 @@ fn run(
             prepared_rows: &rows.prepared,
             admission: NumericalAdmission::Full(&admission),
             tolerance: p.tolerance(p.bits / 4),
+            #[cfg(feature = "native")]
+            sparse: Default::default(),
         },
         live: &live,
         peak: &peak,

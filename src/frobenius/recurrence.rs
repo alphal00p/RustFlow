@@ -114,6 +114,10 @@ struct NumericalDomain<'a> {
     admission: NumericalAdmission<'a>,
     /// `p.tolerance(p.bits / 4)`, the resonance and log-truncation threshold.
     tolerance: Float,
+    /// The nonzero terms of the evaluation's polynomial rows, read once,
+    /// with the address of the rows they were read from.
+    #[cfg(feature = "native")]
+    sparse: std::cell::OnceCell<(usize, Vec<SparseRow>)>,
 }
 impl CoefficientDomain for NumericalDomain<'_> {
     type Scalar = C;
@@ -221,9 +225,19 @@ impl CoefficientDomain for NumericalDomain<'_> {
         n: usize,
         logs: usize,
     ) -> Option<Vec<Vec<C>>> {
+        // The rows of one evaluation are fixed: every order reads them.
+        let (address, sparse) = self
+            .sparse
+            .get_or_init(|| (rows.as_ptr() as usize, sparse_rows(self.p, rows)));
+        assert_eq!(
+            *address,
+            rows.as_ptr() as usize,
+            "one numerical domain serves one set of recurrence rows"
+        );
         Some(numerical_polynomial_rhs(
             self.p,
-            rows,
+            rows.len(),
+            sparse,
             coefficients,
             k,
             exponent,
@@ -300,6 +314,8 @@ impl PreparedFrobenius {
             prepared_rows,
             admission: NumericalAdmission::Full(admission),
             tolerance: p.tolerance(p.bits / 4),
+            #[cfg(feature = "native")]
+            sparse: Default::default(),
         };
         let normal = self.recurrence_normal(&domain, order, context)?;
         let columns = self.transform_recurrence(&domain, normal, order, context)?;
@@ -333,6 +349,8 @@ impl PreparedFrobenius {
             prepared_rows,
             admission: NumericalAdmission::Stream(admission),
             tolerance: p.tolerance(p.bits / 4),
+            #[cfg(feature = "native")]
+            sparse: Default::default(),
         };
         self.recurrence_normal_visit(
             &domain,
@@ -1021,14 +1039,64 @@ fn polynomial_rhs<D: CoefficientDomain>(
     rhs
 }
 
+/// The terms of one polynomial row that the right-hand side of a positive
+/// order can read: past the constant term, with zero coefficients left out.
+#[cfg(feature = "native")]
+pub(super) struct SparseRow {
+    /// Per entry, in row order: its column and `(power, coefficient)` pairs
+    /// in increasing power.
+    entries: Vec<(usize, Vec<(usize, C)>)>,
+    /// The denominator's `(power, coefficient)` pairs in increasing power.
+    denominator: Vec<(usize, C)>,
+}
+
+/// The rows' nonzero terms of positive power, in the order
+/// [`polynomial_rhs`] visits them. A coefficient is left out exactly when it
+/// compares equal to zero there (either sign), so every visited term is kept.
+#[cfg(feature = "native")]
+pub(super) fn sparse_rows(p: Precision, rows: &[RecurrenceRow<C>]) -> Vec<SparseRow> {
+    let zero = p.zero();
+    let terms = |polynomial: &[C]| {
+        polynomial
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, value)| *value != &zero)
+            .map(|(j, value)| (j, value.clone()))
+            .collect::<Vec<_>>()
+    };
+    rows.iter()
+        .map(|row| SparseRow {
+            entries: row
+                .entries
+                .iter()
+                .map(|(column, polynomial)| (*column, terms(polynomial)))
+                .collect(),
+            denominator: terms(&row.denominator),
+        })
+        .collect()
+}
+
+/// `value != p.zero()`, by MPFR's zero test of each part: a part compares
+/// equal to the positive zero exactly when it is a zero of either sign.
+#[cfg(feature = "native")]
+#[inline]
+fn nonzero(value: &C) -> bool {
+    !(crate::numeric::exactly_zero(&value.re) && crate::numeric::exactly_zero(&value.im))
+}
+
 /// [`polynomial_rhs`] for numerical coefficients, with each row's sums held
 /// in [`kernel`](crate::numeric::kernel) registers: the same products, sums
 /// and differences in the same order, so the identical values, allocating
-/// only the derivative terms and the returned entries.
+/// only the derivative terms and the returned entries. The rows come as
+/// [`sparse_rows`]: the coefficients `polynomial_rhs` skips as zero are
+/// absent, and the coefficient tests use MPFR's zero predicate.
 #[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
 fn numerical_polynomial_rhs(
     p: Precision,
-    rows: &[RecurrenceRow<C>],
+    row_count: usize,
+    rows: &[SparseRow],
     coefficients: &[Vec<Vec<C>>],
     k: usize,
     exponent: &C,
@@ -1037,7 +1105,7 @@ fn numerical_polynomial_rhs(
 ) -> Vec<Vec<C>> {
     use crate::numeric::kernel::{Kernel, Raw};
     // The generic loop indexes `rhs[l][i]` for every row: keep its panic.
-    assert!(rows.len() <= n, "Frobenius recurrence row out of range");
+    assert!(row_count <= n, "Frobenius recurrence row out of range");
     let zero = p.zero();
     let mut kernel = Kernel::new(p);
     let mut sums = (0..logs).map(|_| Raw::zero(p)).collect::<Vec<_>>();
@@ -1048,21 +1116,22 @@ fn numerical_polynomial_rhs(
         for sum in &mut sums {
             sum.set_zero();
         }
-        for (column, polynomial) in &row.entries {
-            for (j, value) in polynomial.iter().enumerate().skip(1).take(k) {
-                if value == &zero {
-                    continue;
+        for (column, terms) in &row.entries {
+            for (j, value) in terms {
+                if *j > k {
+                    break;
                 }
                 for (l, previous) in coefficients[k - j].iter().enumerate() {
-                    if previous[*column] != zero {
+                    if nonzero(&previous[*column]) {
                         kernel.mul_add(&mut sums[l], value, &previous[*column]);
                     }
                 }
             }
         }
-        for (j, value) in row.denominator.iter().enumerate().skip(1).take(k) {
-            if value == &zero {
-                continue;
+        for (j, value) in &row.denominator {
+            let j = *j;
+            if j > k {
+                break;
             }
             let previous = &coefficients[k - j];
             let weight = weights[j].get_or_insert_with(|| p.add(exponent, &p.i((k - j) as i64)));
@@ -1202,8 +1271,16 @@ mod tests {
                     n,
                     logs,
                 );
-                let actual =
-                    numerical_polynomial_rhs(p, &rows, &coefficients[..k], k, &exponent, n, logs);
+                let actual = numerical_polynomial_rhs(
+                    p,
+                    rows.len(),
+                    &sparse_rows(p, &rows),
+                    &coefficients[..k],
+                    k,
+                    &exponent,
+                    n,
+                    logs,
+                );
                 assert_eq!(actual.len(), expected.len());
                 for (a, e) in actual.iter().zip(&expected) {
                     crate::numeric::block_solve_tests::assert_identical(a, e);
