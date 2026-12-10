@@ -2,6 +2,13 @@ use super::*;
 use crate::numeric::block_solve_tests::assert_identical;
 use rug::Float as R;
 
+/// `3 · 2^e`, whose MPFR exponent is `e + 2`.
+fn power_of_two(p: Precision, e: i64) -> C {
+    let mut x = R::with_val(p.bits, 3);
+    x <<= i32::try_from(e).unwrap();
+    C::new(Float::from_raw(x), p.zero().im)
+}
+
 fn infinite(p: Precision) -> C {
     C::new(
         Float::from_raw(R::with_val(p.bits, rug::float::Special::Infinity)),
@@ -157,10 +164,12 @@ fn fixed_sums_stay_within_one_rounding_of_the_exact_sum() {
                             scale += one_norm(hi, ar, ai) * one_norm(hi, br, bi);
                         }
                         let t = 4 * terms[l][i].len() as u32;
-                        // (1 + (L + 1) T 2^-62) u Σ|a|₁|b|₁ with u = 2^-bits,
-                        // plus the reference's rounding of its partial sums.
-                        let factor =
-                            R::with_val(hi, 1) + (R::with_val(hi, (limbs as u32 + 1) * t) >> 62u32);
+                        // (1 + (1 + u)(L + 1) T 2^-62) u Σ|a|₁|b|₁ with
+                        // u = 2^-bits, plus the reference's rounding of its
+                        // partial sums.
+                        let one_plus_u = R::with_val(hi, 1) + (R::with_val(hi, 1) >> bits);
+                        let factor = R::with_val(hi, 1)
+                            + ((one_plus_u * R::with_val(hi, (limbs as u32 + 1) * t)) >> 62u32);
                         let fixed_bound = (factor * &scale) >> bits;
                         let reference_bound = (R::with_val(hi, 2 * t + 2) * &scale) >> (hi - 4);
                         let bound = fixed_bound + reference_bound;
@@ -263,21 +272,26 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
             assert_identical(a, e);
         }
     }
-    // A stored coefficient wider than the working limbs, or not finite:
-    // that order takes the registers. Row 0 reads order 3 at order 4 through
-    // its first entry's power-one term.
+    // A stored coefficient wider than the working limbs, not finite, or with
+    // an exponent beyond `MAX_OPERAND_EXPONENT` either way: that order takes
+    // the registers. Row 0 reads order 3 at order 4 through its first
+    // entry's power-one term.
     let p = Precision { bits: 249 };
-    for wide in [true, false] {
+    let limit = crate::numeric::fixed::MAX_OPERAND_EXPONENT;
+    for case in 0..4 {
+        let wide = case != 1;
         let (mut rows, mut coefficients) = system(p, 23, 5, 20);
         rows[0].entries[0].1[1] = p.complex(1, 1);
         let column = rows[0].entries[0].0;
         let sparse = sparse_rows(p, &rows);
         let fixed = fixed_rhs::FixedRows::new(p, &sparse).unwrap();
         let q = Precision { bits: 600 };
-        coefficients[3][0][column] = if wide {
-            q.scale(&q.complex(1, 1), 1, 3)
-        } else {
-            infinite(p)
+        coefficients[3][0][column] = match case {
+            0 => q.scale(&q.complex(1, 1), 1, 3),
+            1 => infinite(p),
+            // `3 · 2^e` has MPFR exponent `e + 2`.
+            2 => power_of_two(p, limit - 1),
+            _ => power_of_two(p, -limit - 3),
         };
         let logs = coefficients[..4].iter().map(Vec::len).max().unwrap();
         assert!(
@@ -295,9 +309,18 @@ fn strict_domains_and_unconvertible_operands_keep_the_registers() {
             }
         }
     }
-    // A row coefficient that is not finite leaves the rows unconverted.
-    let (mut rows, _) = system(p, 29, 5, 20);
-    rows[1].denominator[2] = infinite(p);
-    let sparse = sparse_rows(p, &rows);
-    assert!(fixed_rhs::FixedRows::new(p, &sparse).is_none());
+    // A row coefficient that is not finite, or whose exponent is beyond the
+    // limit, leaves the rows unconverted; one at the limit converts.
+    for (value, converts) in [
+        (infinite(p), false),
+        (power_of_two(p, limit - 1), false),
+        (power_of_two(p, limit - 2), true),
+        (power_of_two(p, -limit - 2), true),
+        (power_of_two(p, -limit - 3), false),
+    ] {
+        let (mut rows, _) = system(p, 29, 5, 20);
+        rows[1].denominator[2] = value;
+        let sparse = sparse_rows(p, &rows);
+        assert_eq!(fixed_rhs::FixedRows::new(p, &sparse).is_some(), converts);
+    }
 }

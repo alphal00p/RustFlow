@@ -10,8 +10,8 @@
 //! derivative terms are still formed and rounded in MPFR, and only the sums
 //! of products change. Each sum is accumulated in an `(L + 2)`-limb register
 //! and rounded once to the working precision, so with `T` real products its
-//! one-norm error is below `(1 + (L + 1) T 2^-62) u Σ |a|₁ |b|₁`, `u = 2^-p`
-//! (see the module). The MPFR registers round every product and every partial
+//! one-norm error is at most `(1 + (1 + u)(L + 1) T 2^-62) u Σ |a|₁ |b|₁`,
+//! `u = 2^-p` (see the module). The MPFR registers round every product and every partial
 //! sum, a bound of about `(T + 1) u Σ |a|₁ |b|₁`; the values differ from them
 //! in the last bits but are never less accurate.
 //!
@@ -23,11 +23,15 @@
 //! before, and an entry without products is an exact positive zero.
 //!
 //! `None` sends the caller to the MPFR registers: a width outside 2 to 16
-//! limbs, an operand that is not finite or is wider than the working limbs,
-//! or a sum outside MPFR's exponent range.
+//! limbs, an operand that is not finite, is wider than the working limbs or
+//! has an exponent beyond [`MAX_OPERAND_EXPONENT`] in magnitude (exponents
+//! are unchecked `i64` sums, and zero is stored as `i64::MIN`), rows whose
+//! sums could exceed [`MAX_SUM_WORK`], or a sum outside MPFR's exponent
+//! range. Every sum starts from operands converted from MPFR, so no chain of
+//! fixed-width sums is longer than one.
 
 use super::*;
-use crate::numeric::fixed::{Complex, ComplexAcc};
+use crate::numeric::fixed::{Complex, ComplexAcc, MAX_OPERAND_EXPONENT, MAX_SUM_WORK};
 
 /// One polynomial row's nonzero terms of positive power at `L` limbs, in the
 /// order of [`SparseRow`].
@@ -43,8 +47,14 @@ pub(super) struct Rows<const L: usize> {
     depth: usize,
 }
 
+/// `value` exactly at `L` limbs, or `None` when it does not fit or a part's
+/// exponent exceeds [`MAX_OPERAND_EXPONENT`] in magnitude.
 fn convert<const L: usize>(value: &C) -> Option<Complex<L>> {
-    Complex::from_mpfr(value.re.as_raw(), value.im.as_raw())
+    Complex::from_mpfr(value.re.as_raw(), value.im.as_raw()).filter(|z| {
+        [&z.re, &z.im]
+            .into_iter()
+            .all(|x| x.is_zero() || x.e.unsigned_abs() <= MAX_OPERAND_EXPONENT as u64)
+    })
 }
 
 impl<const L: usize> Rows<L> {
@@ -64,6 +74,17 @@ impl<const L: usize> Rows<L> {
                 entries.push((*column, terms(powers)?));
             }
             depth = depth.max(row.denominator.last().map_or(0, |(j, _)| *j));
+            // A sum takes at most every numerator and denominator term of
+            // its row once, two real products per register each.
+            let terms_per_sum = row
+                .entries
+                .iter()
+                .map(|(_, powers)| powers.len())
+                .sum::<usize>()
+                + row.denominator.len();
+            if 2 * (L as u128 + 1) * terms_per_sum as u128 > MAX_SUM_WORK {
+                return None;
+            }
             converted.push(Row {
                 entries,
                 denominator: terms(&row.denominator)?,
