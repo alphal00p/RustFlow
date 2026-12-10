@@ -129,6 +129,83 @@ fn cut_stage_key(key: String, cuts: Option<&str>) -> String {
         },
     )
 }
+/// Build `sector`'s solver once, with the configuration a level search uses.
+fn ensure_solver<'s, const N: usize>(
+    solvers: &mut BTreeMap<[bool; N], SectorSolver<'s, N>>,
+    configs: &mut BTreeMap<[bool; N], SectorConfig<N>>,
+    sources: &'s SourceSystem<N>,
+    sector: [bool; N],
+    deltas: [bool; N],
+    zero: &Arc<[[bool; N]]>,
+    patterns: &BTreeMap<[bool; N], Option<crate::bubble::Bubble>>,
+) -> Result<()> {
+    if let std::collections::btree_map::Entry::Vacant(entry) = solvers.entry(sector) {
+        #[cfg(test)]
+        level_hooks::built(&level_hooks::SOLVERS, &sector);
+        let config = SectorConfig {
+            deltas,
+            zero_sectors: zero.clone(),
+            permutation: patterns.get(&sector).and_then(|p| p.as_ref()).map(|p| {
+                p.permutation()
+                    .try_into()
+                    .expect("bubble permutation arity")
+            }),
+            numerical_exact_backend: NumericalExactBackend::SparseFactorized,
+            ..Default::default()
+        };
+        configs.insert(sector, config.clone());
+        entry.insert(SectorSolver::new(sources, sector, config).map_err(native_error)?);
+    }
+    Ok(())
+}
+
+/// One generic numerator-domain search started ahead: a sector and the
+/// configuration its level's solver has.
+type AheadItem<const N: usize> = ([bool; N], SectorConfig<N>);
+type AheadJob<const N: usize> =
+    dyn Fn(&AheadItem<N>) -> Option<parametric::GenericSearch<N>> + Send + Sync;
+
+/// Four-line generic numerator-domain searches started on blocked and idle
+/// workers as soon as their sectors enter the structural frontier, levels
+/// before the search reaches them. A generic search depends only on its
+/// sector's solver, not on the targets, and can be the longest single search
+/// of a build (D187's `06ce0523bd1f`: 24 s, after 30 s of five-line levels).
+/// Its level takes the outcome, waiting for it if it still runs, and installs
+/// it exactly as a search of its own.
+struct AheadGenerics<const N: usize> {
+    job: Arc<AheadJob<N>>,
+    batches: Vec<parallel::Ahead<AheadItem<N>, Option<parametric::GenericSearch<N>>>>,
+    started: BTreeMap<[bool; N], (usize, usize)>,
+}
+
+impl<const N: usize> AheadGenerics<N> {
+    fn started(&self, sector: &[bool; N]) -> bool {
+        self.started.contains_key(sector)
+    }
+
+    /// Offer the searches of `items` to the shared workers.
+    fn start(&mut self, shared: &parallel::Workers<'_>, items: Vec<AheadItem<N>>) -> usize {
+        let sectors = items.iter().map(|(sector, _)| *sector).collect::<Vec<_>>();
+        let job = self.job.clone();
+        let Some(batch) = shared.ahead(items, move |item| (*job)(item)) else {
+            return 0;
+        };
+        for (item, sector) in sectors.iter().enumerate() {
+            self.started.insert(*sector, (self.batches.len(), item));
+        }
+        self.batches.push(batch);
+        sectors.len()
+    }
+
+    /// The outcome of `sector`'s search started ahead, run here if no
+    /// worker has started it, else waited for. `None` if none was started,
+    /// it was skipped (cancellation, no source copy) or already taken.
+    fn take(&self, sector: &[bool; N]) -> Option<parametric::GenericSearch<N>> {
+        let &(batch, item) = self.started.get(sector)?;
+        self.batches[batch].take(item).flatten()
+    }
+}
+
 /// `search` on a helper thread with a solver equal to `solver`, built with
 /// `config` over the helper's own copy of the sources ([`parallel::Workers::with_copy`]),
 /// so that its polynomial clones touch no reference count the searching
@@ -173,6 +250,7 @@ fn prepare_level<'a, const N: usize, C>(
     shared: &parallel::Workers<'_>,
     copy_key: [u8; 32],
     copy_sources: &C,
+    ahead: Option<&AheadGenerics<N>>,
     depth: u32,
     context: &RunContext,
 ) -> Result<()>
@@ -184,8 +262,21 @@ where
         .filter(|(_, cases)| !cases.is_empty())
         .map(|(sector, _)| *sector)
         .collect::<Vec<_>>();
-    // One sector's own preparation already searches its rays concurrently.
+    // One sector's own preparation already searches its rays concurrently;
+    // it only takes a generic search started ahead.
     if sectors.len() < 2 {
+        for sector in &sectors {
+            let (Some(ahead), Some(bank)) = (ahead, banks.get_mut(sector)) else {
+                continue;
+            };
+            let solver = &solvers[sector];
+            if ahead.started(sector)
+                && bank.wants_generic(sources, solver, depth)
+                && let Some(searched) = ahead.take(sector)
+            {
+                bank.install_generic(searched, sources, solver, depth);
+            }
+        }
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -206,8 +297,18 @@ where
                 .is_some_and(|bank| bank.wants_generic(sources, &solvers[sector], depth))
         })
         .collect::<Vec<_>>();
-    let generics = shared.map_on(&wanted, |sector, helper| {
+    // Fresh searches first: one started ahead has finished or is the longest
+    // running. Outcomes are installed in sector order below.
+    let started_ahead = |sector: &[bool; N]| ahead.is_some_and(|ahead| ahead.started(sector));
+    let mut order = (0..wanted.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&index| started_ahead(&wanted[index]));
+    let ordered = order.iter().map(|&index| wanted[index]).collect::<Vec<_>>();
+    let taken_ahead = ordered.iter().filter(|sector| started_ahead(sector)).count();
+    let generics = shared.map_on(&ordered, |sector, helper| {
         context.cancellation.check().ok()?;
+        if let Some(searched) = ahead.and_then(|ahead| ahead.take(sector)) {
+            return Some(searched);
+        }
         let solver = &solvers[sector];
         let search = |solver: &SectorSolver<'_, N>| parametric::Bank::search_generic(solver, depth);
         Some(if helper {
@@ -224,7 +325,9 @@ where
             search(solver)
         })
     });
-    for (sector, searched) in wanted.iter().zip(generics) {
+    let mut generics = order.into_iter().zip(generics).collect::<Vec<_>>();
+    generics.sort_by_key(|(index, _)| *index);
+    for (sector, (_, searched)) in wanted.iter().zip(generics) {
         if let (Some(bank), Some(searched)) = (banks.get_mut(sector), searched) {
             bank.install_generic(searched, sources, &solvers[sector], depth);
         }
@@ -272,7 +375,7 @@ where
     }
     context.emit(Progress::Stage {
         name: format!(
-            "level parametric preparation: {} sectors, {} generic domains, {searched_rays} rays in {} ms",
+            "level parametric preparation: {} sectors, {} generic domains, {searched_rays} rays in {} ms; {taken_ahead} domains started ahead",
             sectors.len(),
             wanted.len(),
             started.elapsed().as_millis()
@@ -935,6 +1038,39 @@ fn solve<const N: usize>(
         .map_or_else(parallel::Workers::default, |dags| {
             parallel::Workers::new(Some(dags.board()), dags.helpers())
         });
+    // A generic search started ahead runs on a helper's own copy of the
+    // sources, converted again from the family it was converted from here;
+    // a family converting to a different fingerprint starts none.
+    let mut ahead_generics = shared
+        .board()
+        .filter(|_| options.parametric_rules)
+        .map(|board| {
+            let board = board.clone();
+            let original = original.clone();
+            let epsilon = epsilon.cloned();
+            let fingerprint = family.family.fingerprint().to_owned();
+            let cancellation = context.cancellation.clone();
+            let (lorentz, depth) = (options.include_lorentz, options.max_depth);
+            let job: Arc<AheadJob<N>> = Arc::new(move |(sector, config): &AheadItem<N>| {
+                if cancellation.is_cancelled() {
+                    return None;
+                }
+                let copy = || {
+                    let converted = original.convert_at_epsilon(epsilon.as_ref()).ok()?;
+                    (converted.family.fingerprint() == fingerprint).then_some(())?;
+                    SourceSystem::<N>::from_family_with_lorentz(&converted.family, lorentz).ok()
+                };
+                board.with_copy(copy_key, copy, |copy| {
+                    let solver = SectorSolver::new(copy?, *sector, config.clone()).ok()?;
+                    Some(parametric::Bank::search_generic(&solver, depth))
+                })
+            });
+            AheadGenerics {
+                job,
+                batches: Vec::new(),
+                started: BTreeMap::new(),
+            }
+        });
     let mut last_saved = std::time::Instant::now();
     let mut completed_expansions = None;
     let mut frontier_cache = FrontierCache::default();
@@ -1139,24 +1275,15 @@ fn solve<const N: usize>(
             // so the rules, guards and visited set equal a per-sector pass.
             let mut remaining = Vec::with_capacity(sectors.len());
             for (sector, mut cases) in sectors {
-                if let std::collections::btree_map::Entry::Vacant(entry) = solvers.entry(sector) {
-                    #[cfg(test)]
-                    level_hooks::built(&level_hooks::SOLVERS, &sector);
-                    let config = SectorConfig {
-                        deltas,
-                        zero_sectors: zero.clone(),
-                        permutation: patterns.get(&sector).and_then(|p| p.as_ref()).map(|p| {
-                            p.permutation()
-                                .try_into()
-                                .expect("bubble permutation arity")
-                        }),
-                        numerical_exact_backend: NumericalExactBackend::SparseFactorized,
-                        ..Default::default()
-                    };
-                    solver_configs.insert(sector, config.clone());
-                    entry
-                        .insert(SectorSolver::new(&sources, sector, config).map_err(native_error)?);
-                }
+                ensure_solver(
+                    &mut solvers,
+                    &mut solver_configs,
+                    &sources,
+                    sector,
+                    deltas,
+                    &zero,
+                    &patterns,
+                )?;
                 if let Some(bank) = &mut symmetry_bank {
                     let started = std::time::Instant::now();
                     let before = bank.statistics;
@@ -1234,6 +1361,7 @@ fn solve<const N: usize>(
                     &shared,
                     copy_key,
                     &copy_sources,
+                    ahead_generics.as_ref(),
                     options.max_depth,
                     context,
                 )?;
@@ -1591,6 +1719,61 @@ fn solve<const N: usize>(
                 .iter()
                 .filter(|i| line_count(i) < active_lines && unsearched(i))
                 .count();
+            if let Some(ahead) = ahead_generics.as_mut()
+                && active_lines > 4
+            {
+                let entering = structural
+                    .iter()
+                    .filter(|i| line_count(i) == 4 && unsearched(i))
+                    .filter_map(|i| <[i16; N]>::try_from(i.0.as_slice()).ok())
+                    .map(|powers| powers.map(|n| n > 0))
+                    .filter(|sector| !zero.contains(sector) && !ahead.started(sector))
+                    .collect::<BTreeSet<_>>();
+                let mut items = Vec::new();
+                for sector in entering {
+                    if options.bubble_subloops {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            patterns.entry(sector)
+                        {
+                            entry.insert(crate::bubble::Bubble::find(
+                                original,
+                                &sector,
+                                dimension.clone(),
+                            )?);
+                        }
+                        // Its targets may be reduced by the bubble instead.
+                        if patterns[&sector].is_some() {
+                            continue;
+                        }
+                    }
+                    ensure_solver(
+                        &mut solvers,
+                        &mut solver_configs,
+                        &sources,
+                        sector,
+                        deltas,
+                        &zero,
+                        &patterns,
+                    )?;
+                    let solver = &solvers[&sector];
+                    let bank = parametric_banks.entry(sector).or_insert_with(|| {
+                        #[cfg(test)]
+                        level_hooks::built(&level_hooks::BANKS, &sector);
+                        parametric::Bank::new(&sources, solver, memo)
+                    });
+                    if bank.wants_generic(&sources, solver, options.max_depth) {
+                        items.push((sector, solver_configs[&sector].clone()));
+                    }
+                }
+                if !items.is_empty() {
+                    let count = ahead.start(&shared, items);
+                    context.emit(Progress::Stage {
+                        name: format!(
+                            "started {count} generic domain searches ahead at {active_lines} lines"
+                        ),
+                    })?;
+                }
+            }
             let mut frontier;
             if current_count > options.max_exact_frontier {
                 // Extra searches are safe; unsearched leaves are never returned as

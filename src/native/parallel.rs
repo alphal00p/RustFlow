@@ -49,6 +49,9 @@ type CopySlot = VecDeque<([u8; 32], Arc<dyn Any + Send + Sync>)>;
 
 type Job<'a> = dyn Fn(usize) + Sync + 'a;
 
+/// The per-item closure of a share that owns its inputs ([`Ahead`]).
+type OwnedJob = dyn Fn(usize) + Send + Sync;
+
 #[derive(Default)]
 struct State {
     closed: bool,
@@ -62,10 +65,20 @@ struct Share {
     /// SAFETY: only dereferenced by a thread registered in `state.active`
     /// while `state.closed` was false. The owner closes the share and waits
     /// until `active` is zero before the closure's borrows end, on every path
-    /// including unwinding ([`Close`]).
+    /// including unwinding ([`Close`]). An owned job ([`Ahead`]) borrows
+    /// nothing and lives in `owned` as long as the share.
     job: *const Job<'static>,
+    owned: Option<Arc<OwnedJob>>,
     len: usize,
     next: AtomicUsize,
+    /// Items started by some thread. Helpers claim in item order; the owner
+    /// of an [`Ahead`] may claim a later item first.
+    claimed: Box<[std::sync::atomic::AtomicBool]>,
+    /// Work wanted later ([`Ahead`]): helpers take it only when no share
+    /// with an owner waiting on it has work.
+    background: bool,
+    /// A withdrawn background share starts no further item.
+    withdrawn: std::sync::atomic::AtomicBool,
     /// Threads other than the owner allowed to run items concurrently.
     helpers: usize,
     state: Mutex<State>,
@@ -93,6 +106,9 @@ impl Share {
             let index = self.next.fetch_add(1, Ordering::Relaxed);
             if index >= self.len {
                 return;
+            }
+            if self.claimed[index].swap(true, Ordering::AcqRel) {
+                continue;
             }
             job(index);
         }
@@ -128,7 +144,8 @@ impl Share {
         tests::HELPED.with(|helped| helped.set(helped.get() + 1));
         // SAFETY: registered as active while open; see `Share::job`.
         let job = unsafe { &*self.job };
-        self.budget.run_captured(|| self.drain(job, stop));
+        let stop = || stop() || self.withdrawn.load(Ordering::Relaxed);
+        self.budget.run_captured(|| self.drain(job, &stop));
         true
     }
 }
@@ -197,8 +214,13 @@ impl Board {
             if stop() {
                 return ran;
             }
+            // Work an owner is waiting on comes before work wanted later.
             let share = match self.open.lock() {
-                Ok(open) => open.iter().find(|s| s.has_work()).cloned(),
+                Ok(open) => open
+                    .iter()
+                    .filter(|s| s.has_work())
+                    .min_by_key(|s| s.background)
+                    .cloned(),
                 Err(_) => None,
             };
             match share {
@@ -285,7 +307,7 @@ impl Board {
     /// Run `f` with this thread's exclusive copy keyed by `key`, built by
     /// `make` when the slot it holds has none. No other thread uses the copy
     /// while `f` runs. `f` gets `None` if `make` fails.
-    fn with_copy<T: Any + Send + Sync, R>(
+    pub(crate) fn with_copy<T: Any + Send + Sync, R>(
         &self,
         key: [u8; 32],
         make: impl FnOnce() -> Option<T>,
@@ -415,8 +437,12 @@ impl<'a> Workers<'a> {
         let job = unsafe { std::mem::transmute::<*const Job<'_>, *const Job<'static>>(job) };
         let share = Arc::new(Share {
             job,
+            owned: None,
             len: items.len(),
             next: AtomicUsize::new(0),
+            claimed: items.iter().map(|_| Default::default()).collect(),
+            background: false,
+            withdrawn: Default::default(),
             helpers: self.helpers.min(items.len() - 1),
             state: Mutex::new(State::default()),
             idle: Condvar::new(),
@@ -448,6 +474,60 @@ impl<'a> Workers<'a> {
 }
 
 impl Workers<'_> {
+    /// The fit's board, if this search shares work.
+    pub(crate) fn board(&self) -> Option<&Arc<Board>> {
+        self.board.filter(|_| self.helpers > 0)
+    }
+
+    /// Offer `f` over owned `items` ahead of need: blocked and idle workers
+    /// run them in the background, after any share whose owner is waiting
+    /// on it, while this thread continues. [`Ahead::take`] returns an item's
+    /// outcome. `None` without helpers.
+    pub(crate) fn ahead<T, R>(
+        &self,
+        items: Vec<T>,
+        f: impl Fn(&T) -> R + Send + Sync + 'static,
+    ) -> Option<Ahead<T, R>>
+    where
+        T: Send + Sync + 'static,
+        R: Send + 'static,
+    {
+        let board = self.board().filter(|_| !items.is_empty())?;
+        let state = Arc::new(AheadState {
+            outcomes: Mutex::new(items.iter().map(|_| Outcome::Pending).collect()),
+            finished: Condvar::new(),
+            items,
+        });
+        let run = state.clone();
+        let owned: Arc<OwnedJob> = Arc::new(move |index: usize| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| f(&run.items[index])));
+            lock_ignoring_poison(&run.outcomes)[index] = Outcome::Done(outcome);
+            run.finished.notify_all();
+        });
+        let job: *const OwnedJob = Arc::as_ptr(&owned);
+        let job = job as *const Job<'static>;
+        let len = state.items.len();
+        let share = Arc::new(Share {
+            job,
+            owned: Some(owned),
+            len,
+            next: AtomicUsize::new(0),
+            claimed: (0..len).map(|_| Default::default()).collect(),
+            background: true,
+            withdrawn: Default::default(),
+            helpers: self.helpers,
+            state: Mutex::new(State::default()),
+            idle: Condvar::new(),
+            budget: ResourceBudget::capture_current(),
+        });
+        board.offer(&share);
+        Some(Ahead {
+            board: board.clone(),
+            share,
+            state,
+        })
+    }
+
     /// [`Self::map`] with per-thread state: items on this thread use `owner`,
     /// and each helper uses a state built by `init` that it keeps for its
     /// later items of this map. No state is used by two items at once.
@@ -499,6 +579,77 @@ impl Workers<'_> {
             Some(board) => board.with_copy(key, make, f),
             None => f(None),
         }
+    }
+}
+
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+enum Outcome<R> {
+    Pending,
+    Done(std::thread::Result<R>),
+    Taken,
+}
+
+struct AheadState<T, R> {
+    items: Vec<T>,
+    outcomes: Mutex<Vec<Outcome<R>>>,
+    finished: Condvar,
+}
+
+/// Owned items offered ahead of need ([`Workers::ahead`]). Dropping it
+/// withdraws the items no thread has started; started ones finish on their
+/// helpers, and their outcomes are dropped.
+pub(crate) struct Ahead<T, R> {
+    board: Arc<Board>,
+    share: Arc<Share>,
+    state: Arc<AheadState<T, R>>,
+}
+
+impl<T, R> Ahead<T, R> {
+    #[cfg(test)]
+    pub(crate) fn items(&self) -> &[T] {
+        &self.state.items
+    }
+
+    /// The outcome of item `index`: run on this thread if no thread has
+    /// started it, else waited for. `None` once taken. A panic in the item
+    /// resumes here.
+    pub(crate) fn take(&self, index: usize) -> Option<R> {
+        if !self.share.claimed[index].swap(true, Ordering::AcqRel) {
+            let job = self.share.owned.as_ref().expect("an ahead share owns its job");
+            (**job)(index);
+        }
+        let mut outcomes = lock_ignoring_poison(&self.state.outcomes);
+        loop {
+            match std::mem::replace(&mut outcomes[index], Outcome::Taken) {
+                Outcome::Done(Ok(value)) => return Some(value),
+                Outcome::Done(Err(panic)) => {
+                    drop(outcomes);
+                    resume_unwind(panic)
+                }
+                Outcome::Taken => return None,
+                Outcome::Pending => {
+                    outcomes[index] = Outcome::Pending;
+                    outcomes = self
+                        .state
+                        .finished
+                        .wait(outcomes)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+        }
+    }
+}
+
+impl<T, R> Drop for Ahead<T, R> {
+    fn drop(&mut self) {
+        self.share.withdrawn.store(true, Ordering::Relaxed);
+        lock_ignoring_poison(&self.share.state).closed = true;
+        self.board.withdraw(&self.share);
     }
 }
 
@@ -818,5 +969,84 @@ mod tests {
         assert!(out.iter().all(|(limited, _)| *limited));
         let me = std::thread::current().id();
         assert!(out.iter().any(|(_, t)| *t != me));
+    }
+
+    #[test]
+    fn ahead_items_run_on_idle_workers_and_their_owner_takes_each_outcome_once() {
+        let board = Arc::new(Board::default());
+        let pool = pool(4);
+        board.attach_pool(&pool);
+        let workers = Workers::new(Some(&board), 3);
+        let me = std::thread::current().id();
+        let ahead = workers.ahead((0..32).collect::<Vec<u64>>(), slow).unwrap();
+        assert_eq!(ahead.items().len(), 32);
+        // The owner takes the last item first: it runs it unless a helper
+        // already has, and waits for any item a helper is running.
+        let mut threads = HashSet::new();
+        for index in (0..32).rev() {
+            let (square, thread) = ahead.take(index).unwrap();
+            assert_eq!(square, (index * index) as u64);
+            threads.insert(thread);
+            assert!(ahead.take(index).is_none());
+        }
+        assert!(threads.iter().any(|t| *t != me), "no helper ran an item");
+        drop(ahead);
+        assert!(board.open.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ahead_items_wait_for_their_owner_without_helpers_and_drop_cleanly() {
+        let board = Arc::new(Board::default());
+        let me = std::thread::current().id();
+        // No pool and nobody blocked: the owner runs what it takes.
+        let ahead = Workers::new(Some(&board), 3)
+            .ahead(vec![3u64, 4], slow)
+            .unwrap();
+        assert_eq!(ahead.take(1), Some((16, me)));
+        assert_eq!(board.open.lock().unwrap().len(), 1);
+        // Dropping withdraws the item nobody started.
+        drop(ahead);
+        assert!(board.open.lock().unwrap().is_empty());
+        // Without helpers nothing is offered.
+        assert!(Workers::new(None, 3).ahead(vec![1u64], slow).is_none());
+        assert!(Workers::new(Some(&board), 0).ahead(vec![1u64], slow).is_none());
+    }
+
+    #[test]
+    fn waiting_owners_come_before_work_wanted_later() {
+        let board = Arc::new(Board::default());
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let later = {
+            let ran = ran.clone();
+            Workers::new(Some(&board), 1)
+                .ahead(vec![0u8; 4], move |_| ran.lock().unwrap().push("later"))
+                .unwrap()
+        };
+        // A helper joining while a foreground share is open takes its items
+        // first, then the background ones.
+        let items = (0..8).collect::<Vec<u64>>();
+        let started = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| {
+                started.wait();
+                std::thread::sleep(Duration::from_millis(20));
+                board.help_idle()
+            });
+            let out = Workers::new(Some(&board), 1).map(&items, |value| {
+                if *value == 0 {
+                    started.wait();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                ran.lock().unwrap().push("now");
+                *value
+            });
+            assert_eq!(out, items);
+            assert!(helper.join().unwrap());
+        });
+        let ran = ran.lock().unwrap().clone();
+        let first_later = ran.iter().position(|r| *r == "later").unwrap();
+        assert!(ran[..first_later].iter().all(|r| *r == "now"), "{ran:?}");
+        assert_eq!(ran.iter().filter(|r| **r == "now").count(), 8);
+        drop(later);
     }
 }

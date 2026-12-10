@@ -171,6 +171,22 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A shared native search starts the generic numerator-domain search of a four-line sector as soon as one of the
+  sector's integrals enters its structural frontier, on blocked and idle fit workers, while the search is still
+  levels above it (`parallel::Workers::ahead`, `AheadGenerics`). A generic search depends only on its sector's solver,
+  not on the targets, and can be a build's longest single search: in D187's
+  `amflow_boundary_single_mass_child#06ce0523bd1f` one took 24–30 s on the build's own thread, after about 30 s of
+  five-line levels during which the four-line integrals were already known. The level that needs the domain takes
+  the outcome, waiting for it if it still runs or running it if no worker has started it, and installs it exactly
+  as a search of its own; the level's fresh searches go first and outcomes are installed in sector order. Sectors
+  whose domains the family memo already holds, zero sectors and sectors with a bubble pattern start nothing. The
+  owned work is offered after any work whose owner waits on it, a withdrawn offer starts no further item, and a
+  started search finishes on its worker. Builds report `started <n> generic domain searches ahead at <lines> lines`
+  and each level `; <n> domains started ahead`. In a profiled cold 16-worker D187 fit (with the bounded memos below)
+  the family's first extension started its 14 four-line domains at five lines and its four-line level prepared them
+  with 74 rays in 6.1 s; the extension took 77 s instead of 101 s, the slowest first-grid sample waited 130 s instead
+  of 163 s on builds, the first grid took 389 s instead of 430 s and the fit 656 s instead of 717 s, with
+  bit-identical coefficients. 142 of the 153 domains started ahead were taken by their level.
 - The sectors of one search level prepare their parametric rules together when the search shares work with other fit
   workers. Symmetry rules are applied first for every sector of the level, then every missing four-line generic
   numerator domain of every sector is searched concurrently, then every missing fixed ray of every sector, each set
