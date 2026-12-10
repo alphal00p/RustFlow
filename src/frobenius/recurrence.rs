@@ -153,15 +153,15 @@ struct NumericalDomain<'a> {
     /// `p.tolerance(p.bits / 4)`, the resonance and log-truncation threshold.
     tolerance: Float,
     /// The nonzero terms of the evaluation's polynomial rows, read once,
-    /// with the address of the rows they were read from.
+    /// with the address and length of the rows they were read from.
     #[cfg(feature = "native")]
-    sparse: std::cell::OnceCell<(usize, Vec<SparseRow>)>,
+    sparse: std::cell::OnceCell<((usize, usize), Vec<SparseRow>)>,
     /// The same rows at the width of `p` for fixed-width sums
     /// ([`fixed_rhs`]); `None` when they do not convert.
     #[cfg(feature = "native")]
     fixed: std::cell::OnceCell<Option<fixed_rhs::FixedRows>>,
     /// The basis transformation's terms grouped by transformed entry
-    /// ([`transform_groups`]), with the address of the terms.
+    /// ([`transform_groups`]), with the number of the terms.
     #[cfg(feature = "native")]
     transform_groups: std::cell::OnceCell<(usize, Vec<TransformGroup>)>,
 }
@@ -270,11 +270,20 @@ impl CoefficientDomain for NumericalDomain<'_> {
         logs: &[Vec<C>],
         destination: &mut [Vec<Vec<C>>],
     ) -> Option<Result<()>> {
-        // One evaluation transforms every column with the same terms.
-        let (address, groups) = self
+        // One evaluation transforms every column with the same terms. The
+        // groups hold only their structure, so they serve any terms that
+        // add into the same entries in the same order, which is checked on
+        // the terms themselves and not on where they are stored.
+        let (count, groups) = self
             .transform_groups
-            .get_or_init(|| (terms.as_ptr() as usize, transform_groups(terms)));
-        if *address != terms.as_ptr() as usize {
+            .get_or_init(|| (terms.len(), transform_groups(terms)));
+        let same_structure = *count == terms.len()
+            && groups.iter().all(|(row, shift, members)| {
+                members
+                    .iter()
+                    .all(|&t| terms[t].0 == *row && terms[t].2 == *shift)
+            });
+        if !same_structure {
             return None;
         }
         numerical_transform_order(self.p, terms, groups, low, n, logs, destination);
@@ -290,15 +299,28 @@ impl CoefficientDomain for NumericalDomain<'_> {
         n: usize,
         logs: usize,
     ) -> Option<Vec<Vec<C>>> {
-        // The rows of one evaluation are fixed: every order reads them.
-        let (address, sparse) = self
+        // The rows of one evaluation are fixed: every order reads them. The
+        // rows read once are kept for the slice they were read from; any
+        // other slice is read on its own, so no row set is served another's
+        // values.
+        let slice = (rows.as_ptr() as usize, rows.len());
+        let (owner, sparse) = self
             .sparse
-            .get_or_init(|| (rows.as_ptr() as usize, sparse_rows(self.p, rows)));
-        assert_eq!(
-            *address,
-            rows.as_ptr() as usize,
-            "one numerical domain serves one set of recurrence rows"
-        );
+            .get_or_init(|| (slice, sparse_rows(self.p, rows)));
+        if *owner != slice {
+            return Some(rhs_for_domain(
+                self.p,
+                self.strict,
+                &Default::default(),
+                rows.len(),
+                &sparse_rows(self.p, rows),
+                coefficients,
+                k,
+                exponent,
+                n,
+                logs,
+            ));
+        }
         Some(rhs_for_domain(
             self.p,
             self.strict,

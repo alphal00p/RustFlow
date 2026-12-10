@@ -218,3 +218,7 @@ impl Fractions {
         Some(inverse)
     }
 }
+
+#[cfg(test)]
+#[path = "fraction_adversarial_tests.rs"]
+mod adversarial_tests;

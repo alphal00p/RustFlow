@@ -14,6 +14,10 @@ mod projection_order_tests;
 mod reuse_tests;
 #[cfg(all(test, feature = "native"))]
 mod solve_any_tests;
+#[cfg(all(test, feature = "native"))]
+mod solve_any_adversarial_tests;
+#[cfg(test)]
+mod reuse_adversarial_tests;
 #[cfg(test)]
 mod projection_tests;
 mod recurrence;

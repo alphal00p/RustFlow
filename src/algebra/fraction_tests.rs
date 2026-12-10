@@ -219,7 +219,10 @@ fn rational_basis_changes_equal_those_on_atoms() -> Result<()> {
         };
         for (kind, basis) in bases(&mut s, &x, n).into_iter().enumerate() {
             let label = format!("trial {trial}, basis {kind}");
-            assert!(rational_change_basis(&system.matrix, &basis, variable).is_some(), "{label}");
+            assert!(
+                rational_change_basis(&system.matrix, &basis, variable).is_some_and(|m| m.is_ok()),
+                "{label}"
+            );
             let fast = system.change_basis(&basis)?;
             let atoms = system.change_basis_on_atoms(&basis)?;
             assert_identical(&fast.matrix, &atoms.matrix, &label);
@@ -255,7 +258,7 @@ fn other_basis_changes_keep_the_atoms() -> Result<()> {
     }
     // A singular basis reports the error of the operations on atoms.
     let singular = vec![vec![x.clone(), Atom::num(1)], vec![x.clone(), Atom::num(1)]];
-    assert!(rational_change_basis(&system.matrix, &singular, variable).is_none());
+    assert!(rational_change_basis(&system.matrix, &singular, variable).is_some_and(|m| m.is_err()));
     assert_eq!(
         system.change_basis(&singular).unwrap_err().to_string(),
         system.change_basis_on_atoms(&singular).unwrap_err().to_string()

@@ -455,7 +455,7 @@ impl DifferentialSystem {
         {
             return Ok(Self {
                 variable: self.variable,
-                matrix,
+                matrix: matrix?,
             });
         }
         self.change_basis_on_atoms(transformation)

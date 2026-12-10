@@ -342,3 +342,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "exponent_adversarial_tests.rs"]
+mod adversarial_tests;

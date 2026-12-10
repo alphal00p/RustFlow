@@ -365,6 +365,10 @@ mod precision_tests;
 #[path = "numeric/constraint_tests.rs"]
 mod constraint_tests;
 
+#[cfg(test)]
+#[path = "numeric/constraint_adversarial_tests.rs"]
+mod constraint_adversarial_tests;
+
 #[cfg(feature = "native")]
 #[path = "numeric/kernel.rs"]
 pub(crate) mod kernel;
@@ -501,6 +505,11 @@ pub(crate) fn solve_constraints_with_precision_hint(
 /// every value unchanged. The solution and every residual are therefore the
 /// full matrix's values; only the sign of an exact zero can differ.
 ///
+/// That holds for finite operands of the precision `p`. The full
+/// elimination rounds a wider operand to `p` when it first subtracts a zero
+/// from it, which a block reaches later or never, so wider and non-finite
+/// operands take the full elimination itself.
+///
 /// Memory is that of the blocks and the sparse equations instead of two
 /// dense copies of the full matrix, and the work that of the blocks.
 pub(crate) fn solve_sparse_constraints(
@@ -518,10 +527,12 @@ pub(crate) fn solve_sparse_constraints(
     {
         return Err(Error::InvalidInput("constraint dimensions".into()).into());
     }
-    let finite = rows.iter().flatten().all(|(_, v)| p.finite(v)) && b.iter().all(|v| p.finite(v));
-    if !finite {
+    let native =
+        |v: &ComplexFloat| p.finite(v) && v.re.prec() == p.bits && v.im.prec() == p.bits;
+    if !(rows.iter().flatten().all(|(_, v)| native(v)) && b.iter().all(native)) {
         // Infinities and NaNs propagate through zero products in the full
-        // elimination; keep its exact course.
+        // elimination, and operands of another precision are rounded by
+        // them; keep its exact course.
         let dense = rows
             .iter()
             .map(|row| {
