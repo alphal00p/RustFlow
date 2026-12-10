@@ -68,11 +68,13 @@ fn parallel_refinement_grids_reuse_one_worker_pool() {
     // Each refinement grid has its own sample count. A pool rebuilt for every
     // grid would evaluate the later grids on newly spawned threads. Above 40
     // digits the 32- and 36-node grids differ in size; the first two compact
-    // grids of lower requests share a count.
+    // grids of lower requests share a count. The wide design evaluates its
+    // grids one after another; a narrow pair is a single batch.
     let backend = RustRedBackend::default();
     let options = FlowOptions {
         workers: 2,
         digits: 41,
+        epsilon_fit: EpsilonFitDesign::Wide,
         ..Default::default()
     };
     let solves: [&dyn Fn(&RunContext); 2] = [
@@ -137,7 +139,7 @@ fn parallel_refinement_grids_reuse_one_worker_pool() {
             ..Default::default()
         });
         let grids = state.0.lock().unwrap();
-        assert!(grids.len() >= 2, "expected several refinement grids");
+        assert!(grids.len() >= 2, "expected several refinement grids: {grids:?}");
         let mut sets = grids.values();
         let first = sets.next().unwrap();
         assert_eq!(
