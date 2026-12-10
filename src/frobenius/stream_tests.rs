@@ -1,0 +1,229 @@
+//! A streamed basis gives its consumers what the full basis gives them: the
+//! same exponents, the same prefix and the same point values bit for bit,
+//! and a source-defect check with the same omitted powers whose evaluated
+//! parts agree to the working precision.
+use super::*;
+use crate::frobenius::defect::{DefectRows, defect_report};
+
+pub(crate) fn same(a: &C, b: &C) -> bool {
+    a.re == b.re && a.im == b.im && a.re.prec() == b.re.prec() && a.im.prec() == b.im.prec()
+}
+
+pub(crate) fn same_matrix(a: &[Vec<C>], b: &[Vec<C>]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same(u, v)))
+}
+
+/// Systems with a nontrivial basis transformation, resonances, Jordan
+/// blocks and eigenspaces of several columns.
+pub(crate) fn systems() -> Vec<(DifferentialSystem, Option<Symbol>)> {
+    let mut systems = super::super::reuse_tests::fixtures();
+    systems.extend(super::super::recurrence::stepped_tests::fixtures());
+    systems
+}
+
+pub(crate) fn samples(parameter: Option<Symbol>, p: Precision) -> Vec<ahash::HashMap<Atom, C>> {
+    super::super::recurrence::stepped_tests::samples(parameter, p)
+}
+
+#[test]
+fn streamed_consumers_see_the_full_basis() -> Result<()> {
+    let context = RunContext::default();
+    let mut transformed = 0;
+    let mut defects = 0;
+    for (index, (system, parameter)) in systems().into_iter().enumerate() {
+        let prepared = system.prepare_frobenius(&context)?;
+        for (digits, order) in [(40, 8), (60, 24)] {
+            let p = Precision::decimal(digits)?;
+            let w = Precision { bits: p.bits + 64 };
+            for values in samples(parameter, p) {
+                let label = format!("system {index}, {digits} digits, order {order}, {values:?}");
+                let full = prepared.evaluate(p, &values, order, &context)?;
+                let stream = prepared
+                    .stream(p, &values, order, &context)?
+                    .expect("the transformation evaluates");
+                let exponents = stream.exponents();
+                assert_eq!(
+                    exponents,
+                    full.columns.iter().map(|c| c.exponent.clone()).collect::<Vec<_>>(),
+                    "{label}"
+                );
+                assert!(full.columns.iter().all(|c| c.coefficients.len() == stream.len()), "{label}");
+                if stream.len() > order + 1 {
+                    transformed += 1;
+                }
+                let wide = values
+                    .iter()
+                    .map(|(k, v)| (k.clone(), C::new(w.real(0) + &v.re, w.real(0) + &v.im)))
+                    .collect::<ahash::HashMap<_, _>>();
+                let z = C::new(p.real(1) / 7, p.real(1) / 11);
+                let far = C::new(p.real(-1) / 5, p.real(1) / 9);
+                let cut = order / 2;
+                let compiled = system.compile(p, &values)?;
+                let top = DefectRows::top_orders_at_origin(&compiled.polynomial_rows);
+                assert_eq!(top, DefectRows::at_origin(p, &compiled.polynomial_rows).top_orders());
+                let mut digest = stream::Digest::new(
+                    exponents,
+                    3,
+                    vec![
+                        stream::PointRequest {
+                            precision: p,
+                            parameters: values.clone(),
+                            z: z.clone(),
+                            cut: None,
+                        },
+                        stream::PointRequest {
+                            precision: p,
+                            parameters: values.clone(),
+                            z: far.clone(),
+                            cut: Some(cut),
+                        },
+                        stream::PointRequest {
+                            precision: w,
+                            parameters: wide.clone(),
+                            z: C::new(w.real(0) + &z.re, w.real(0) + &z.im),
+                            cut: None,
+                        },
+                    ],
+                    vec![stream::DefectRequest {
+                        precision: p,
+                        parameters: values.clone(),
+                        z: z.clone(),
+                        top,
+                    }],
+                );
+                stream.run(&mut digest)?;
+                digest.validate()?;
+                assert_eq!(digest.len(), full.columns[0].coefficients.len(), "{label}");
+                // Point values: the same operations in the same order.
+                assert!(same_matrix(&digest.matrix(0)?, &full.evaluate(&z, &values)?), "{label}");
+                let (low, high) = full.evaluate_split(&far, &values, cut)?;
+                let (a, b) = digest.split(1)?;
+                assert!(same_matrix(&a, &low) && same_matrix(&b, &high), "{label}");
+                let mut fine = full.clone();
+                fine.precision = w;
+                assert!(
+                    same_matrix(
+                        &digest.matrix(2)?,
+                        &fine.evaluate(&C::new(w.real(0) + &z.re, w.real(0) + &z.im), &wide)?
+                    ),
+                    "{label}"
+                );
+                // The prefix: the first orders of every column.
+                let prefix = digest.prefix(p);
+                for (x, y) in prefix.columns.iter().zip(&full.columns) {
+                    assert_eq!(x.exponent, y.exponent, "{label}");
+                    assert_eq!(x.coefficients.len(), 3.min(y.coefficients.len()), "{label}");
+                    for (u, v) in x.coefficients.iter().zip(&y.coefficients) {
+                        assert!(same_matrix(u, v), "{label}");
+                    }
+                }
+                // The source defect of the solution matched to unit values
+                // at the point, and of a sparse set of constants.
+                let rows = DefectRows::at_origin(p, &compiled.polynomial_rows);
+                let ones = vec![p.i(1); full.columns.len()];
+                let matched = full.match_values(&z, &ones, &values)?;
+                let mut sparse = vec![p.zero(); full.columns.len()];
+                sparse[0] = p.i(3);
+                for constants in [matched, sparse] {
+                    for tolerance in [p.tolerance(digits / 2), p.tolerance(4)] {
+                        let expected =
+                            defect_report(&rows, &full, &values, &constants, &z, &tolerance)?;
+                        let streamed = digest.defect(0, &rows, &constants, &tolerance)?;
+                        assert_eq!(expected.rows.len(), streamed.rows.len());
+                        for (e, s) in expected.rows.iter().zip(&streamed.rows) {
+                            assert!(e.omitted == s.omitted, "{label}: {e:?} {s:?}");
+                            let floor = p.tolerance(digits);
+                            let scale = if e.budget > floor { e.budget.clone() } else { floor };
+                            let close = |a: &symbolica::domains::float::Float,
+                                         b: &symbolica::domains::float::Float| {
+                                let difference = a.clone() - b;
+                                let difference = if difference < p.real(0) { -difference } else { difference };
+                                difference <= p.tolerance(digits * 4 / 5) * &scale
+                                    + p.tolerance(digits * 4 / 5) * a.clone()
+                            };
+                            // Both residuals are within their rounding bounds
+                            // of the exact one.
+                            let difference = e.residual.clone() - &s.residual;
+                            let difference =
+                                if difference < p.real(0) { -difference } else { difference };
+                            assert!(
+                                difference <= e.noise.clone() + &s.noise,
+                                "{label}: {e:?} {s:?}"
+                            );
+                            assert!(close(&e.budget, &s.budget), "{label}: {e:?} {s:?}");
+                            // The per-column rounding bound is never smaller.
+                            assert!(
+                                s.noise.clone() * (p.real(1) + p.tolerance(digits / 2))
+                                    >= e.noise,
+                                "{label}: {e:?} {s:?}"
+                            );
+                        }
+                        let (e, s) = (expected.deficit(), streamed.deficit());
+                        match (&e, &s) {
+                            // A residual at the rounding level rounds
+                            // differently; a decision away from zero agrees.
+                            (Ok(e), Ok(s)) if e.abs() > 1.0 || s.abs() > 1.0 => {
+                                assert_eq!(*e > 0.0, *s > 0.0, "{label}: {e} {s}");
+                            }
+                            _ => assert_eq!(e.is_ok(), s.is_ok(), "{label}: {e:?} {s:?}"),
+                        }
+                        defects += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(transformed > 0, "a fixture has a nontrivial transformation span");
+    assert!(defects > 50);
+    Ok(())
+}
+
+#[test]
+fn a_real_unit_coordinate_is_reported_for_the_full_basis() -> Result<()> {
+    let p = Precision::decimal(30)?;
+    let request = |z: C| stream::PointRequest {
+        precision: p,
+        parameters: Default::default(),
+        z,
+        cut: None,
+    };
+    assert!(request(C::new(p.real(1) / 2, p.real(0))).may_be_real());
+    assert!(request(C::new(p.real(1), p.real(0))).may_be_real());
+    assert!(!request(C::new(p.real(2), p.real(0))).may_be_real());
+    assert!(!request(C::new(p.real(-1) / 2, p.real(0))).may_be_real());
+    assert!(!request(C::new(p.real(1) / 2, p.real(1) / 1000)).may_be_real());
+    Ok(())
+}
+
+#[test]
+fn a_failing_column_is_reported_like_the_full_basis() -> Result<()> {
+    // A dimension or finiteness failure surfaces at the first read, as
+    // `FrobeniusBasis::validate` does in `evaluate`.
+    let p = Precision::decimal(30)?;
+    let mut digest = stream::Digest::new(
+        vec![Atom::num(0), Atom::num(1)],
+        2,
+        vec![stream::PointRequest {
+            precision: p,
+            parameters: Default::default(),
+            z: C::new(p.real(1) / 3, p.real(1) / 3),
+            cut: None,
+        }],
+        Vec::new(),
+    );
+    use stream::BasisSink;
+    digest.order(0, 0, &[vec![p.i(1), p.zero()]])?;
+    digest.column(0)?;
+    // The second column never finishes.
+    digest.order(1, 0, &[vec![p.zero(), p.i(1)]])?;
+    assert!(matches!(digest.matrix(0), Err(Error::InvalidInput(_))));
+    digest.column(1)?;
+    assert!(digest.matrix(0).is_ok());
+    let nan = C::new(p.real(0) / 0, p.real(0));
+    digest.order(1, 1, &[vec![nan, p.zero()]])?;
+    assert!(matches!(digest.matrix(0), Err(Error::Numerical(_))));
+    Ok(())
+}

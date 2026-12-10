@@ -171,6 +171,45 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The numerical Frobenius recurrence can stream its basis order by order to consumers that state what they read.
+  - `RecurrenceSink` takes each order of a column as soon as it is final. With polynomial rows, the order-`k`
+    right-hand side reads orders `k - depth .. k - 1` only, so a streaming recurrence releases older orders.
+  - All columns of a multi-column eigenspace, resonant ones included, step through the orders together with one
+    factorization or one resonant system per order. Each column performs the same operations in the same order as
+    on its own. An error is that of the lowest failing column.
+  - `PreparedFrobenius::stream` runs the admission and row checks of `evaluate` and evaluates the basis
+    transformation's terms. `BasisStream::run` applies the transformation per order: transformed order `m` is
+    final after normal order `m`, and the top `span` partial orders follow at the column's end. A transformation
+    that fails to evaluate returns `None`, and the caller evaluates the full basis, which raises the error in its
+    own order.
+  - `frobenius::stream::Digest` keeps what its consumers request:
+    - Values at points, optionally split at a cut. These are forward sums, the operations of
+      `FrobeniusBasis::evaluate` and `evaluate_split` in the same order, so they are bit-identical.
+    - A prefix of the lowest orders, bit-identical.
+    - Per-column parts of a source-defect check.
+  - A point where `evaluate` would take its real reverse-Horner form (`z` real in `(0, 1]`) is not streamed; the
+    caller keeps the full basis.
+  - Dimension and finiteness failures surface at the first read, as `FrobeniusBasis::validate` raises them.
+  - The defect's omitted powers are bit-identical. The top `DefectRows::top_orders` orders of each column are
+    combined with the constants exactly as before.
+  - The evaluated parts (`y`, `theta y` and their majorants) are summed per column and then combined. This
+    reorders floating-point sums: the residual differs from the materialized one by at most the sum of both
+    rounding bounds.
+  - The streamed rounding bound sums `|c| M_c` per column. By the triangle inequality, it is never smaller than
+    the bound of the combined sum.
+  - Pass or fail still compares residual plus omitted powers with the budget, so a decision can change only
+    within rounding of the budget.
+  - The larger bound can only move a failure from "accuracy" to "insufficient precision", and the D186 and D187
+    runs show no new precision retry.
+- An ordinary flow streams its physical endpoint basis instead of holding it.
+  - The checked endpoint match reads the basis only through `endpoint_match::EndpointBasis`: its order count, its
+    values at the matching point split at the match's cut, and its source defect there.
+  - The projection reads the lowest `limit_projection_order + 1 + span` orders. `StreamedEndpoint` streams the
+    basis once with these requests and keeps only that prefix.
+  - A retreat to a nearer matching point streams the same recurrence again. It has the same coefficients, so the
+    values there are bit-identical too.
+  - The full basis is still evaluated when the exponents do not lift, the transformation fails to evaluate, or the
+    point is real in `(0, 1]`.
 - Numerical Frobenius recurrences read only the nonzero terms of their polynomial rows.
   - The order-`k` right-hand side visited every coefficient of every row entry and tested it against zero.
     `frobenius::recurrence::sparse_rows` now reads an evaluation's rows once into their nonzero terms of positive

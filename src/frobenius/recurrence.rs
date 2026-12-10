@@ -6,6 +6,33 @@ pub(crate) struct RecurrenceColumn<S> {
     pub(crate) coefficients: Vec<Vec<Vec<S>>>,
 }
 
+/// Receives the columns of a normal-form recurrence. A streaming sink also
+/// takes each order of a column as soon as it is final, and the recurrence
+/// may then release the orders it no longer reads: the column it finally
+/// gets holds only its latest orders.
+pub(super) trait RecurrenceSink<S> {
+    fn streaming(&self) -> bool {
+        false
+    }
+    /// Order `k` of the column starting at basis index `column`.
+    fn order(&mut self, _column: usize, _k: usize, _rows: &[Vec<S>]) -> Result<()> {
+        Ok(())
+    }
+    /// A finished column, or contracted group, covering `indices`.
+    fn column(&mut self, indices: std::ops::Range<usize>, column: RecurrenceColumn<S>) -> Result<()>;
+}
+
+/// A sink of whole columns.
+struct Visit<F>(F);
+
+impl<S, F: FnMut(std::ops::Range<usize>, RecurrenceColumn<S>) -> Result<()>> RecurrenceSink<S>
+    for Visit<F>
+{
+    fn column(&mut self, indices: std::ops::Range<usize>, column: RecurrenceColumn<S>) -> Result<()> {
+        (self.0)(indices, column)
+    }
+}
+
 /// Finite polynomial rows for x D_i(x) y'_i = sum_j P_ij(x) y_j.
 /// The constant coefficient of each D_i is normalized to one.
 pub(super) struct RecurrenceRow<S> {
@@ -381,6 +408,149 @@ impl PreparedFrobenius {
 }
 
 impl PreparedFrobenius {
+    fn numerical_domain<'a>(
+        p: Precision,
+        values: &'a ahash::HashMap<Atom, C>,
+        strict: bool,
+        prepared_rows: &'a crate::ode::prepared::PreparedRows,
+        admission: &'a FullBasisAdmission,
+    ) -> NumericalDomain<'a> {
+        NumericalDomain {
+            p,
+            values,
+            strict,
+            prepared_rows,
+            admission: NumericalAdmission::Full(admission),
+            tolerance: p.tolerance(p.bits / 4),
+            #[cfg(feature = "native")]
+            sparse: Default::default(),
+        }
+    }
+
+    /// The basis transformation of [`Self::numerical_recurrence`].
+    pub(super) fn numerical_transform_terms(
+        &self,
+        p: Precision,
+        values: &ahash::HashMap<Atom, C>,
+        order: usize,
+        context: &RunContext,
+        strict: bool,
+        prepared_rows: &crate::ode::prepared::PreparedRows,
+        admission: &FullBasisAdmission,
+    ) -> Result<TransformTerms<C>> {
+        let domain = Self::numerical_domain(p, values, strict, prepared_rows, admission);
+        self.transform_terms(&domain, order, context)
+    }
+
+    /// [`Self::numerical_recurrence`] streamed to `sink`: the same
+    /// recurrence, eigenspace columns stepped together, and the same basis
+    /// transformation `terms`, applied order by order. Each transformed order
+    /// goes to `sink` once final and is then released, as are the normal-form
+    /// orders the recurrence no longer reads, so no column is ever held whole.
+    /// The sink sees every value [`Self::numerical_recurrence`] would return,
+    /// bit for bit, column by column in increasing order; columns of one
+    /// eigenspace interleave. An error is the one the full recurrence and
+    /// transformation would return.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn numerical_recurrence_stream(
+        &self,
+        p: Precision,
+        values: &ahash::HashMap<Atom, C>,
+        order: usize,
+        context: &RunContext,
+        strict: bool,
+        prepared_rows: &crate::ode::prepared::PreparedRows,
+        admission: &FullBasisAdmission,
+        terms: &TransformTerms<C>,
+        sink: &mut dyn super::stream::BasisSink,
+    ) -> Result<()> {
+        let domain = Self::numerical_domain(p, values, strict, prepared_rows, admission);
+        let mut stage = TransformStream {
+            domain: &domain,
+            terms,
+            n: self.source.matrix.len(),
+            pending: Default::default(),
+            sink,
+            deferred: None,
+        };
+        self.recurrence_normal_stream(&domain, order, context, true, None, &mut stage)?;
+        stage.deferred.map_or(Ok(()), |(_, error)| Err(error))
+    }
+}
+
+/// The basis transformation as a streaming stage. Transformed order `m`
+/// takes normal orders `m - (high - low) ..= m` only, so it is final once
+/// normal order `m` has arrived; the orders past the last normal one are the
+/// partial sums the full transformation keeps as well.
+struct TransformStream<'a, D: CoefficientDomain<Scalar = C>> {
+    domain: &'a D,
+    terms: &'a TransformTerms<C>,
+    n: usize,
+    /// Per column, its next `span + 1` transformed orders, from the next
+    /// one to finish.
+    pending: ahash::HashMap<usize, std::collections::VecDeque<Vec<Vec<C>>>>,
+    sink: &'a mut dyn super::stream::BasisSink,
+    /// The first value or row check failure, by (column, order). The full
+    /// transformation checks after every recurrence has finished, so a
+    /// recurrence error takes precedence.
+    deferred: Option<((usize, usize), Error)>,
+}
+
+impl<D: CoefficientDomain<Scalar = C>> TransformStream<'_, D> {
+    fn defer(&mut self, at: (usize, usize), error: Error) {
+        if self.deferred.as_ref().is_none_or(|(first, _)| at < *first) {
+            self.deferred = Some((at, error));
+        }
+    }
+
+    fn emit(&mut self, column: usize, k: usize, rows: Vec<Vec<C>>) -> Result<()> {
+        if let Err(error) = self.domain.check_rows(&rows) {
+            self.defer((column, k), error);
+        }
+        self.sink.order(column, k, &rows)
+    }
+}
+
+impl<D: CoefficientDomain<Scalar = C>> RecurrenceSink<C> for TransformStream<'_, D> {
+    fn streaming(&self) -> bool {
+        true
+    }
+
+    fn order(&mut self, column: usize, k: usize, rows: &[Vec<C>]) -> Result<()> {
+        let width = self.terms.span() + 1;
+        let (zero, n) = (self.domain.zero(), self.n);
+        let buffer = self.pending.entry(column).or_default();
+        while buffer.len() < width {
+            buffer.push_back(vec![vec![zero.clone(); n]]);
+        }
+        let checked = transform_order(
+            self.domain,
+            &self.terms.terms,
+            self.terms.low,
+            n,
+            rows,
+            buffer.make_contiguous(),
+        );
+        let finished = buffer.pop_front().expect("a pending transformed order");
+        if let Err(error) = checked {
+            self.defer((column, k), error);
+        }
+        self.emit(column, k, finished)
+    }
+
+    fn column(&mut self, indices: std::ops::Range<usize>, column: RecurrenceColumn<C>) -> Result<()> {
+        // The orders past the last normal one, as in the full transformation.
+        let last = column.coefficients.len();
+        if let Some(buffer) = self.pending.remove(&indices.start) {
+            for (offset, rows) in buffer.into_iter().enumerate() {
+                self.emit(indices.start, last + offset, rows)?;
+            }
+        }
+        self.sink.column(indices.start)
+    }
+}
+
+impl PreparedFrobenius {
     pub(super) fn recurrence_normal<D: CoefficientDomain>(
         &self,
         domain: &D,
@@ -402,7 +572,30 @@ impl PreparedFrobenius {
         context: &RunContext,
         retain_solvers: bool,
         constants: Option<&[D::Scalar]>,
-        mut visitor: impl FnMut(std::ops::Range<usize>, RecurrenceColumn<D::Scalar>) -> Result<()>,
+        visitor: impl FnMut(std::ops::Range<usize>, RecurrenceColumn<D::Scalar>) -> Result<()>,
+    ) -> Result<()> {
+        self.recurrence_normal_stream(
+            domain,
+            order,
+            context,
+            retain_solvers,
+            constants,
+            &mut Visit(visitor),
+        )
+    }
+
+    /// The normal-form recurrence, column by column or, for a full basis,
+    /// eigenspace by eigenspace with its columns stepped together. A
+    /// streaming `sink` takes every order as soon as it is final; the
+    /// recurrence then keeps only the orders it still reads.
+    pub(super) fn recurrence_normal_stream<D: CoefficientDomain>(
+        &self,
+        domain: &D,
+        order: usize,
+        context: &RunContext,
+        retain_solvers: bool,
+        constants: Option<&[D::Scalar]>,
+        sink: &mut dyn RecurrenceSink<D::Scalar>,
     ) -> Result<()> {
         let n = self.normal.matrix.len();
         if constants.is_some_and(|values| values.len() != n) {
@@ -461,6 +654,26 @@ impl PreparedFrobenius {
             .iter()
             .map(|space| RationalExponent::read(&space.exponent))
             .collect::<Vec<_>>();
+        // A streaming sink has every order as soon as it is final. The order-k
+        // right-hand side of polynomial rows reads orders k - depth .. k - 1
+        // only (`depth` the longest row polynomial's degree), so older orders
+        // are released. A series right-hand side reads every earlier order.
+        let window = if sink.streaming() {
+            polynomial_rows.as_ref().map(|rows| {
+                rows.iter()
+                    .flat_map(|row| {
+                        row.entries
+                            .iter()
+                            .map(|(_, polynomial)| polynomial.len())
+                            .chain(std::iter::once(row.denominator.len()))
+                    })
+                    .max()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+            })
+        } else {
+            None
+        };
         let mut first_column = 0;
         for (index, space) in self.eigenspaces.iter().enumerate() {
             context.cancellation.check()?;
@@ -493,44 +706,75 @@ impl PreparedFrobenius {
                 }
             }
             // A full basis solves every column of an eigenspace with the same
-            // factorization at each order. Without a resonance, step the
-            // columns together through the orders, so that one factorization
-            // is live instead of one per order. Each column takes the same
-            // operations in the same order as on its own; an error is that
-            // of the lowest failing column, as when the columns run one after
-            // another. A resonance, or an error deciding one, keeps the
-            // column-by-column course.
-            let mut stepped = retain_solvers && !contracted && space.leading.len() > 1;
-            for k in 1..=order {
-                if !stepped {
-                    break;
-                }
-                stepped = matches!(resonance_at(k), Ok(false));
-            }
-            if stepped {
-                let columns = space.leading.len();
-                let mut states = Vec::with_capacity(columns);
+            // factorization, or the same resonant system, at each order: step
+            // the columns together through the orders, so that one
+            // factorization is live instead of one per order. Each column
+            // takes the same operations in the same order as on its own; an
+            // error is that of the lowest failing column, as when the columns
+            // run one after another: a failing column stops, the columns
+            // before it continue, and the columns after it are dropped.
+            let stepped = retain_solvers && !contracted && space.leading.len() > 1;
+            let emitted = if contracted { 1 } else { space.leading.len() };
+            let lanes: Vec<Vec<usize>> = if stepped {
+                vec![(0..emitted).collect()]
+            } else {
+                (0..emitted).map(|column| vec![column]).collect()
+            };
+            for lane in lanes {
+                // (indices, coefficients, logs) of each column still running.
+                let mut states = Vec::with_capacity(lane.len());
                 let mut failure = None;
-                for column in 0..columns {
+                for &column in &lane {
+                    let indices = if contracted {
+                        first_column..first_column + space.leading.len()
+                    } else {
+                        first_column + column..first_column + column + 1
+                    };
                     let state = (|| -> Result<(Vec<Vec<Vec<D::Scalar>>>, usize)> {
                         context.cancellation.check()?;
-                        let mut leading = space.leading[column]
-                            .iter()
-                            .map(|log| {
-                                log.iter()
-                                    .map(|x| domain.evaluate(x))
-                                    .collect::<Result<Vec<_>>>()
-                            })
-                            .collect::<Result<Vec<_>>>()?;
+                        let mut leading = if contracted {
+                            let logs = space.leading.iter().map(Vec::len).max().unwrap_or(1);
+                            // Admit before the temporary combined seed is allocated.
+                            domain.preflight_column(n, order, logs)?;
+                            let mut combined = vec![vec![domain.zero(); n]; logs];
+                            for (offset, vector) in space.leading.iter().enumerate() {
+                                context.cancellation.check()?;
+                                let weight =
+                                    &constants.expect("contracted constants")[first_column + offset];
+                                for (destination, row) in combined.iter_mut().zip(vector) {
+                                    for (sum, entry) in destination.iter_mut().zip(row) {
+                                        *sum = domain
+                                            .add(sum, &domain.mul(weight, &domain.evaluate(entry)?));
+                                        domain.check_value(sum)?;
+                                    }
+                                }
+                            }
+                            combined
+                        } else {
+                            space.leading[column]
+                                .iter()
+                                .map(|log| {
+                                    log.iter()
+                                        .map(|x| domain.evaluate(x))
+                                        .collect::<Result<Vec<_>>>()
+                                })
+                                .collect::<Result<Vec<_>>>()?
+                        };
                         while leading.len() > 1 && leading.last().unwrap().iter().all(|v| v == &zero) {
                             leading.pop();
                         }
                         let logs = leading.len();
                         domain.preflight_column(n, order, logs)?;
                         Ok((vec![leading], logs))
-                    })();
+                    })()
+                    .and_then(|(coefficients, logs)| {
+                        if sink.streaming() {
+                            sink.order(indices.start, 0, &coefficients[0])?;
+                        }
+                        Ok((coefficients, logs))
+                    });
                     match state {
-                        Ok(state) => states.push(state),
+                        Ok((coefficients, logs)) => states.push((indices, coefficients, logs)),
                         Err(error) => {
                             failure = Some(error);
                             break;
@@ -541,12 +785,20 @@ impl PreparedFrobenius {
                     if states.is_empty() {
                         break;
                     }
+                    // The factorization and the resonant system of this order,
+                    // built by the first column that needs them.
                     let mut solver: Option<D::Solver> = None;
+                    let mut singular: Option<Vec<Vec<D::Scalar>>> = None;
                     for c in 0..states.len() {
-                        let (coefficients, logs) = &mut states[c];
+                        let (indices, coefficients, logs) = &mut states[c];
                         let step = (|| -> Result<()> {
                             context.cancellation.check()?;
-                            debug_assert!(!resonance_at(k)?);
+                            let resonance = resonance_at(k)?;
+                            if contracted && resonance {
+                                return Err(Error::Numerical(
+                                    "contracted Frobenius group reached a singular recurrence".into(),
+                                ));
+                            }
                             let mut rhs;
                             if let Some(rows) = &polynomial_rows {
                                 rhs = match domain.polynomial_rhs(
@@ -584,32 +836,95 @@ impl PreparedFrobenius {
                                     }
                                 }
                             }
+                            // Every row is assigned below: by the resonant solve, or by
+                            // the triangular solves from the last logarithm down.
                             let mut next = vec![Vec::new(); *logs];
-                            if solver.is_none() {
-                                let residue = prepared_residue
-                                    .get_or_insert_with(|| domain.residue(&a[0], &self.blocks));
-                                let shift = domain.add(&exponent, &domain.integer(k as i64));
-                                solver = Some(domain.shifted_solver(
-                                    residue,
-                                    &shift,
-                                    &self.blocks,
-                                    context,
-                                )?);
-                            }
-                            let solver = solver.as_ref().unwrap();
-                            for l in (0..*logs).rev() {
-                                if l + 1 < *logs {
-                                    for i in 0..n {
-                                        rhs[l][i] = domain.sub(
-                                            &rhs[l][i],
-                                            &domain.scale(&next[l + 1][i], (l + 1) as i64, 1),
-                                        );
+                            if resonance {
+                                let m = singular.get_or_insert_with(|| {
+                                    let shift = domain.add(&exponent, &domain.integer(k as i64));
+                                    let mut matrix = a[0]
+                                        .iter()
+                                        .map(|row| row.iter().map(|v| domain.neg(v)).collect::<Vec<_>>())
+                                        .collect::<Vec<_>>();
+                                    for (i, row) in matrix.iter_mut().enumerate() {
+                                        row[i] = domain.add(&row[i], &shift);
+                                    }
+                                    matrix
+                                });
+                                let mut result = None;
+                                for extra in 0..=n {
+                                    context.cancellation.check()?;
+                                    let count = *logs + extra;
+                                    let size = n.checked_mul(count).ok_or_else(|| {
+                                        Error::Limit("Frobenius resonant dimension overflow".into())
+                                    })?;
+                                    domain.preflight_matrix(size)?;
+                                    let mut system = vec![vec![domain.zero(); size]; size];
+                                    for l in 0..count {
+                                        for i in 0..n {
+                                            for j in 0..n {
+                                                system[l * n + i][l * n + j] = m[i][j].clone();
+                                            }
+                                            if l + 1 < count {
+                                                system[l * n + i][(l + 1) * n + i] =
+                                                    domain.integer((l + 1) as i64);
+                                            }
+                                        }
+                                    }
+                                    let mut extended = rhs.clone();
+                                    extended.resize(count, vec![domain.zero(); n]);
+                                    match domain.solve_singular(
+                                        system,
+                                        extended.into_iter().flatten().collect(),
+                                        context,
+                                    ) {
+                                        Ok(flat) => {
+                                            result = Some(flat.chunks(n).map(|r| r.to_vec()).collect());
+                                            break;
+                                        }
+                                        Err(Error::Numerical(_)) => continue,
+                                        Err(e) => return Err(e),
                                     }
                                 }
-                                next[l] = domain.solve(solver, &rhs[l])?;
+                                next = result.ok_or_else(|| {
+                                    Error::Numerical(
+                                        "resonant recurrence did not close with sufficient logarithms"
+                                            .into(),
+                                    )
+                                })?;
+                            } else {
+                                if solver.is_none() {
+                                    let residue = prepared_residue
+                                        .get_or_insert_with(|| domain.residue(&a[0], &self.blocks));
+                                    let shift = domain.add(&exponent, &domain.integer(k as i64));
+                                    solver = Some(domain.shifted_solver(
+                                        residue,
+                                        &shift,
+                                        &self.blocks,
+                                        context,
+                                    )?);
+                                }
+                                let solver = solver.as_ref().unwrap();
+                                for l in (0..*logs).rev() {
+                                    if l + 1 < *logs {
+                                        for i in 0..n {
+                                            rhs[l][i] = domain.sub(
+                                                &rhs[l][i],
+                                                &domain.scale(&next[l + 1][i], (l + 1) as i64, 1),
+                                            );
+                                        }
+                                    }
+                                    next[l] = domain.solve(solver, &rhs[l])?;
+                                }
                             }
                             while next.len() > 1
-                                && next.last().unwrap().iter().all(|v| domain.insignificant(v))
+                                && next.last().unwrap().iter().all(|v| {
+                                    if contracted {
+                                        v == &zero
+                                    } else {
+                                        domain.insignificant(v)
+                                    }
+                                })
                             {
                                 next.pop();
                             }
@@ -617,6 +932,14 @@ impl PreparedFrobenius {
                             *logs = (*logs).max(next.len());
                             domain.preflight_column(n, order, *logs)?;
                             coefficients.push(next);
+                            if sink.streaming() {
+                                sink.order(indices.start, k, &coefficients[k])?;
+                                if let Some(depth) = window
+                                    && k >= depth
+                                {
+                                    coefficients[k - depth] = Vec::new();
+                                }
+                            }
                             Ok(())
                         })();
                         if let Err(error) = step {
@@ -627,9 +950,9 @@ impl PreparedFrobenius {
                         }
                     }
                 }
-                for (column, (coefficients, _)) in states.into_iter().enumerate() {
-                    visitor(
-                        first_column + column..first_column + column + 1,
+                for (indices, coefficients, _) in states {
+                    sink.column(
+                        indices,
                         RecurrenceColumn {
                             exponent: lambda.clone(),
                             coefficients,
@@ -639,206 +962,6 @@ impl PreparedFrobenius {
                 if let Some(error) = failure {
                     return Err(error);
                 }
-                first_column += space.leading.len();
-                continue;
-            }
-            let mut solvers = (0..=order)
-                .map(|_| None)
-                .collect::<Vec<Option<D::Solver>>>();
-            let emitted = if contracted { 1 } else { space.leading.len() };
-            for column in 0..emitted {
-                context.cancellation.check()?;
-                let indices = if contracted {
-                    first_column..first_column + space.leading.len()
-                } else {
-                    first_column + column..first_column + column + 1
-                };
-                let mut leading = if contracted {
-                    let logs = space.leading.iter().map(Vec::len).max().unwrap_or(1);
-                    // Admit before the temporary combined seed is allocated.
-                    domain.preflight_column(n, order, logs)?;
-                    let mut combined = vec![vec![domain.zero(); n]; logs];
-                    for (offset, vector) in space.leading.iter().enumerate() {
-                        context.cancellation.check()?;
-                        let weight =
-                            &constants.expect("contracted constants")[first_column + offset];
-                        for (destination, row) in combined.iter_mut().zip(vector) {
-                            for (sum, entry) in destination.iter_mut().zip(row) {
-                                *sum =
-                                    domain.add(sum, &domain.mul(weight, &domain.evaluate(entry)?));
-                                domain.check_value(sum)?;
-                            }
-                        }
-                    }
-                    combined
-                } else {
-                    space.leading[column]
-                        .iter()
-                        .map(|log| {
-                            log.iter()
-                                .map(|x| domain.evaluate(x))
-                                .collect::<Result<Vec<_>>>()
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                };
-                while leading.len() > 1 && leading.last().unwrap().iter().all(|v| v == &zero) {
-                    leading.pop();
-                }
-                let mut logs = leading.len();
-                domain.preflight_column(n, order, logs)?;
-                let mut coefficients = vec![leading];
-                for k in 1..=order {
-                    context.cancellation.check()?;
-                    // A cached factorization already owns everything needed
-                    // to solve this shifted system for another leading vector.
-                    let shifted_residue = || {
-                        let shift = domain.add(&exponent, &domain.integer(k as i64));
-                        let mut matrix = a[0]
-                            .iter()
-                            .map(|row| row.iter().map(|v| domain.neg(v)).collect::<Vec<_>>())
-                            .collect::<Vec<_>>();
-                        for (i, row) in matrix.iter_mut().enumerate() {
-                            row[i] = domain.add(&row[i], &shift);
-                        }
-                        matrix
-                    };
-                    let resonance = resonance_at(k)?;
-                    if contracted && resonance {
-                        return Err(Error::Numerical(
-                            "contracted Frobenius group reached a singular recurrence".into(),
-                        ));
-                    }
-                    let mut rhs;
-                    if let Some(rows) = &polynomial_rows {
-                        rhs =
-                            match domain.polynomial_rhs(rows, &coefficients, k, &exponent, n, logs)
-                            {
-                                Some(rhs) => rhs,
-                                None => polynomial_rhs(
-                                    domain,
-                                    rows,
-                                    &coefficients,
-                                    k,
-                                    &exponent,
-                                    n,
-                                    logs,
-                                ),
-                            };
-                    } else {
-                        rhs = vec![vec![domain.zero(); n]; logs];
-                        for j in 1..=k {
-                            for (l, previous) in coefficients[k - j].iter().enumerate() {
-                                for &(i, column, value) in &sparse[j] {
-                                    if previous[column] != zero {
-                                        rhs[l][i] = domain
-                                            .add(&rhs[l][i], &domain.mul(value, &previous[column]));
-                                        domain.check_value(&rhs[l][i])?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Every row is assigned below: by the resonant solve, or by
-                    // the triangular solves from the last logarithm down.
-                    let mut next = vec![Vec::new(); logs];
-                    if resonance {
-                        let m = shifted_residue();
-                        let mut result = None;
-                        for extra in 0..=n {
-                            context.cancellation.check()?;
-                            let count = logs + extra;
-                            let size = n.checked_mul(count).ok_or_else(|| {
-                                Error::Limit("Frobenius resonant dimension overflow".into())
-                            })?;
-                            domain.preflight_matrix(size)?;
-                            let mut system = vec![vec![domain.zero(); size]; size];
-                            for l in 0..count {
-                                for i in 0..n {
-                                    for j in 0..n {
-                                        system[l * n + i][l * n + j] = m[i][j].clone();
-                                    }
-                                    if l + 1 < count {
-                                        system[l * n + i][(l + 1) * n + i] =
-                                            domain.integer((l + 1) as i64);
-                                    }
-                                }
-                            }
-                            let mut extended = rhs.clone();
-                            extended.resize(count, vec![domain.zero(); n]);
-                            match domain.solve_singular(
-                                system,
-                                extended.into_iter().flatten().collect(),
-                                context,
-                            ) {
-                                Ok(flat) => {
-                                    result = Some(flat.chunks(n).map(|r| r.to_vec()).collect());
-                                    break;
-                                }
-                                Err(Error::Numerical(_)) => continue,
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        next = result.ok_or_else(|| {
-                            Error::Numerical(
-                                "resonant recurrence did not close with sufficient logarithms"
-                                    .into(),
-                            )
-                        })?;
-                    } else {
-                        // Retain a factorization only if another leading vector
-                        // will reuse it. At very high precision a long sequence
-                        // of single-use factorizations is otherwise substantial.
-                        let mut shifted_solver = || {
-                            let residue = prepared_residue
-                                .get_or_insert_with(|| domain.residue(&a[0], &self.blocks));
-                            let shift = domain.add(&exponent, &domain.integer(k as i64));
-                            domain.shifted_solver(residue, &shift, &self.blocks, context)
-                        };
-                        let fresh_solver;
-                        let solver = if !retain_solvers || space.leading.len() == 1 {
-                            fresh_solver = shifted_solver()?;
-                            &fresh_solver
-                        } else {
-                            if solvers[k].is_none() {
-                                solvers[k] = Some(shifted_solver()?);
-                            }
-                            solvers[k].as_ref().unwrap()
-                        };
-                        for l in (0..logs).rev() {
-                            if l + 1 < logs {
-                                for i in 0..n {
-                                    rhs[l][i] = domain.sub(
-                                        &rhs[l][i],
-                                        &domain.scale(&next[l + 1][i], (l + 1) as i64, 1),
-                                    );
-                                }
-                            }
-                            next[l] = domain.solve(solver, &rhs[l])?;
-                        }
-                    }
-                    while next.len() > 1
-                        && next.last().unwrap().iter().all(|v| {
-                            if contracted {
-                                v == &zero
-                            } else {
-                                domain.insignificant(v)
-                            }
-                        })
-                    {
-                        next.pop();
-                    }
-                    domain.check_rows(&next)?;
-                    logs = logs.max(next.len());
-                    domain.preflight_column(n, order, logs)?;
-                    coefficients.push(next);
-                }
-                visitor(
-                    indices,
-                    RecurrenceColumn {
-                        exponent: lambda.clone(),
-                        coefficients,
-                    },
-                )?;
             }
             first_column += space.leading.len();
         }
@@ -923,14 +1046,29 @@ impl RationalExponent {
         }
     }
 }
+/// The exact basis transformation `T(x) = sum_s T_s x^s`, evaluated: its
+/// nonzero terms `(row, column, shift, value)` in row, column and power
+/// order, and the range `low..=high` of their shifts.
+pub(super) struct TransformTerms<S> {
+    pub(super) terms: Vec<(usize, usize, i64, S)>,
+    pub(super) low: i64,
+    pub(super) high: i64,
+}
+
+impl<S> TransformTerms<S> {
+    /// The number of orders one normal-form order spreads over, less one.
+    pub(super) fn span(&self) -> usize {
+        (self.high - self.low) as usize
+    }
+}
+
 impl PreparedFrobenius {
-    pub(super) fn transform_recurrence<D: CoefficientDomain>(
+    pub(super) fn transform_terms<D: CoefficientDomain>(
         &self,
         domain: &D,
-        mut columns: Vec<RecurrenceColumn<D::Scalar>>,
         order: usize,
         context: &RunContext,
-    ) -> Result<Vec<RecurrenceColumn<D::Scalar>>> {
+    ) -> Result<TransformTerms<D::Scalar>> {
         let mut terms = Vec::new();
         let mut low = 0_i64;
         let mut high = 0_i64;
@@ -963,6 +1101,17 @@ impl PreparedFrobenius {
                 .checked_add((high - low) as usize)
                 .ok_or_else(|| Error::Limit("Frobenius normalization order overflow".into()))?,
         )?;
+        Ok(TransformTerms { terms, low, high })
+    }
+
+    pub(super) fn transform_recurrence<D: CoefficientDomain>(
+        &self,
+        domain: &D,
+        mut columns: Vec<RecurrenceColumn<D::Scalar>>,
+        order: usize,
+        context: &RunContext,
+    ) -> Result<Vec<RecurrenceColumn<D::Scalar>>> {
+        let TransformTerms { terms, low, high } = self.transform_terms(domain, order, context)?;
         for column in &mut columns {
             context.cancellation.check()?;
             let mut transformed = vec![
@@ -970,19 +1119,16 @@ impl PreparedFrobenius {
                 column.coefficients.len() + (high - low) as usize
             ];
             for (k, logs) in column.coefficients.iter().enumerate() {
-                for (l, row) in logs.iter().enumerate() {
-                    for (i, j, shift, coefficient) in &terms {
-                        let destination = &mut transformed[(k as i64 + shift - low) as usize];
-                        destination.resize_with(destination.len().max(l + 1), || {
-                            vec![domain.zero(); self.source.matrix.len()]
-                        });
-                        destination[l][*i] =
-                            domain.add(&destination[l][*i], &domain.mul(coefficient, &row[*j]));
-                        domain.check_value(&destination[l][*i])?;
-                    }
-                }
+                transform_order(
+                    domain,
+                    &terms,
+                    low,
+                    self.source.matrix.len(),
+                    logs,
+                    &mut transformed[k..],
+                )?;
             }
-            column.exponent = (&column.exponent + Atom::num(low)).together().cancel();
+            column.exponent = transformed_exponent(&column.exponent, low);
             column.coefficients = transformed;
         }
         for column in &columns {
@@ -992,6 +1138,34 @@ impl PreparedFrobenius {
         }
         Ok(columns)
     }
+}
+
+/// The exponent of a transformed column.
+pub(super) fn transformed_exponent(exponent: &Atom, low: i64) -> Atom {
+    (exponent + Atom::num(low)).together().cancel()
+}
+
+/// Add one normal-form order `logs` into the transformed orders it reaches:
+/// `destination[s - low]` takes the terms of shift `s`, so `destination`
+/// starts at the transformed order of the same index. Each transformed
+/// entry takes its terms in order, normal order by normal order.
+pub(super) fn transform_order<D: CoefficientDomain>(
+    domain: &D,
+    terms: &[(usize, usize, i64, D::Scalar)],
+    low: i64,
+    n: usize,
+    logs: &[Vec<D::Scalar>],
+    destination: &mut [Vec<Vec<D::Scalar>>],
+) -> Result<()> {
+    for (l, row) in logs.iter().enumerate() {
+        for (i, j, shift, coefficient) in terms {
+            let destination = &mut destination[(shift - low) as usize];
+            destination.resize_with(destination.len().max(l + 1), || vec![domain.zero(); n]);
+            destination[l][*i] = domain.add(&destination[l][*i], &domain.mul(coefficient, &row[*j]));
+            domain.check_value(&destination[l][*i])?;
+        }
+    }
+    Ok(())
 }
 
 /// The right-hand side of order `k` from polynomial rows: the shifted
@@ -1156,7 +1330,7 @@ fn numerical_polynomial_rhs(
 
 #[cfg(test)]
 #[path = "stepped_tests.rs"]
-mod stepped_tests;
+pub(super) mod stepped_tests;
 
 #[cfg(all(test, feature = "native"))]
 mod tests {

@@ -10,6 +10,7 @@ mod endpoint_match;
 mod euclidean;
 mod frobenius_cache;
 mod infinity_match;
+mod streamed_bases;
 #[cfg(test)]
 mod sampled_infinity_tests;
 pub(crate) mod sampled_recovery;
@@ -828,21 +829,6 @@ impl PreparedFlow {
         stage("transporting the auxiliary-mass solution")?;
         let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
         stage("constructing the physical endpoint expansion")?;
-        let mut endpoint = self
-            .frobenius_preparations
-            .get(&self.system, false, context)?
-            .evaluate(pt, &transport_parameters, options.series_order, context)?;
-        self.lift_exponents(&mut endpoint, false)?;
-        ensure_generic_indicial(&endpoint, &transport_parameters)?;
-        // The working precision of this evaluation (`digits + guard_digits`).
-        // Transport is checked at `max(digits + 8, digits + guard_digits -
-        // 10)` digits and the arithmetic guard digits are scratch: matched
-        // endpoint constants are no more accurate than about this, whatever
-        // the arithmetic precision.
-        // A divergent bucket below it is a numerical zero (see
-        // `frobenius::project_limit_terms_at_accuracy`).
-        let accuracy = transport_profile::working_precision(options)?;
-        let endpoint_check_digits = accuracy.bits / 5;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
         let weights = self
@@ -857,6 +843,70 @@ impl PreparedFlow {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        let endpoint_preparation = self
+            .frobenius_preparations
+            .get(&self.system, false, context)?;
+        // An ordinary match reads the endpoint basis at its matching points
+        // and the projection reads its lowest orders: stream it past them.
+        let streamed = if ordinary {
+            streamed_bases::StreamedEndpoint::new(
+                &endpoint_preparation,
+                pt,
+                &transport_parameters,
+                options.series_order,
+                context,
+                frobenius::defect::DefectRows::top_orders_at_origin(&compiled.polynomial_rows),
+                &end,
+                |basis| {
+                    self.lift_exponents(basis, false)?;
+                    ensure_generic_indicial(basis, &transport_parameters)
+                },
+                |basis| {
+                    frobenius::limit_projection_order(
+                        basis,
+                        &weights,
+                        self.family.epsilon,
+                        self.system.variable,
+                        options.series_order,
+                    )
+                },
+            )?
+        } else {
+            None
+        };
+        let full_endpoint = if streamed.is_some() {
+            None
+        } else {
+            let mut endpoint = endpoint_preparation.evaluate(
+                pt,
+                &transport_parameters,
+                options.series_order,
+                context,
+            )?;
+            self.lift_exponents(&mut endpoint, false)?;
+            ensure_generic_indicial(&endpoint, &transport_parameters)?;
+            Some(endpoint)
+        };
+        // The basis a projection reads: the full basis, or the streamed
+        // basis's lowest orders.
+        let endpoint: &frobenius::FrobeniusBasis = match (&streamed, &full_endpoint) {
+            (Some(streamed), _) => &streamed.prefix,
+            (None, Some(full)) => full,
+            (None, None) => unreachable!("one endpoint basis is built"),
+        };
+        let matched_endpoint: &dyn endpoint_match::EndpointBasis = match &streamed {
+            Some(streamed) => streamed,
+            None => endpoint,
+        };
+        // The working precision of this evaluation (`digits + guard_digits`).
+        // Transport is checked at `max(digits + 8, digits + guard_digits -
+        // 10)` digits and the arithmetic guard digits are scratch: matched
+        // endpoint constants are no more accurate than about this, whatever
+        // the arithmetic precision.
+        // A divergent bucket below it is a numerical zero (see
+        // `frobenius::project_limit_terms_at_accuracy`).
+        let accuracy = transport_profile::working_precision(options)?;
+        let endpoint_check_digits = accuracy.bits / 5;
         // The endpoint basis at more bits, built only if a divergent bucket
         // fails at `pt`: an analytically zero basis entry shrinks with the
         // precision, a genuine pole does not.
@@ -876,7 +926,7 @@ impl PreparedFlow {
             // A projection reads only the low orders of each column; the
             // recurrence is causal, so they are the same at any longer order.
             let order = frobenius::limit_projection_order(
-                &endpoint,
+                endpoint,
                 &weights,
                 self.family.epsilon,
                 self.system.variable,
@@ -895,7 +945,7 @@ impl PreparedFlow {
         };
         let values = if ordinary {
             let checked = endpoint_match::EndpointMatch {
-                endpoint: &endpoint,
+                endpoint: matched_endpoint,
                 compiled: &compiled,
                 parameters: &transport_parameters,
                 options: &transport_options,
@@ -915,7 +965,7 @@ impl PreparedFlow {
                         .iter()
                         .map(|weights| {
                             frobenius::project_limit_terms_at_accuracy(
-                                &endpoint,
+                                endpoint,
                                 constants,
                                 Some(reference),
                                 weights,
@@ -936,7 +986,7 @@ impl PreparedFlow {
             let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
             let deficit = frobenius::defect::defect_deficit(
                 &frobenius::defect::DefectRows::at_origin(pt, &compiled.polynomial_rows),
-                &endpoint,
+                endpoint,
                 &transport_parameters,
                 &constants,
                 &end,
@@ -952,7 +1002,7 @@ impl PreparedFlow {
                 .iter()
                 .map(|weights| {
                     frobenius::project_limit_at_digits(
-                        &endpoint,
+                        endpoint,
                         &constants,
                         weights,
                         self.family.epsilon,
@@ -965,7 +1015,8 @@ impl PreparedFlow {
         };
         // The spectral arm needs neither endpoint basis.
         drop(refined_endpoint);
-        drop(endpoint);
+        drop(streamed);
+        drop(full_endpoint);
         let arm = spectral
             .map(|prepared| {
                 stage("transporting along the spectral arm")?;

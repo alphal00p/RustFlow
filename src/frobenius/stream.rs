@@ -1,0 +1,600 @@
+//! A full numerical Frobenius basis streamed to the consumers that read it.
+//!
+//! A flow reads its bases at a few points (matching and transport points),
+//! for a source-defect check at a few of them, and through the lowest orders
+//! of every column (projections, boundary plans). Holding the whole basis for
+//! that costs `columns * orders * logs * components` values per basis; for a
+//! 54-master system at series order 80 this is tens of megabytes per worker.
+//!
+//! A [`BasisStream`] runs the recurrence of [`PreparedFrobenius::evaluate`]
+//! and hands every transformed order, once final, to a [`BasisSink`]. A
+//! [`Digest`] is the sink that keeps what its consumers stated up front: the
+//! values of every column at each requested point (optionally split at a
+//! power, as [`FrobeniusBasis::evaluate_split`]), the per-column parts of a
+//! source-defect check at each requested point, and a prefix of orders.
+//!
+//! Point values are accumulated order by order with the operations of
+//! [`FrobeniusBasis::evaluate`] in the same order, so they are the same bits.
+//! A point where `evaluate` would take its real Horner form (a real
+//! coordinate in `(0, 1]`) is not streamed: its caller evaluates the full
+//! basis. The source defect needs the matched constants, which a match
+//! computes from this very pass; the streamed check therefore keeps each
+//! column's evaluated sums and majorants and combines them with the
+//! constants afterwards (see [`DefectReport`] and [`Digest::defect`]).
+use super::defect::{DefectReport, DefectRows};
+use super::recurrence::TransformTerms;
+use super::*;
+use std::collections::VecDeque;
+use symbolica::domains::float::Float;
+
+/// Receives the transformed orders of a full basis: order `k` of column
+/// `column`, its rows by logarithm power, once final. A column's orders
+/// arrive in increasing order; the columns of one eigenspace interleave.
+pub(crate) trait BasisSink {
+    fn order(&mut self, column: usize, k: usize, rows: &[Vec<C>]) -> Result<()>;
+    /// Every order of `column` has arrived.
+    fn column(&mut self, _column: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A full numerical basis ready to stream: the recurrence's rows and the
+/// basis transformation are evaluated, the recurrence has not run.
+pub(crate) struct BasisStream<'a> {
+    prepared: &'a PreparedFrobenius,
+    p: Precision,
+    values: &'a ahash::HashMap<Atom, C>,
+    order: usize,
+    strict: bool,
+    context: &'a RunContext,
+    admission: FullBasisAdmission,
+    rows: std::sync::Arc<ExactRows>,
+    terms: TransformTerms<C>,
+}
+
+impl PreparedFrobenius {
+    /// Prepare to stream the basis [`Self::evaluate`] returns. The same
+    /// admission and row checks run first. `Ok(None)` when the basis
+    /// transformation fails to evaluate: the full evaluation then returns
+    /// the error the recurrence or the transformation raises first.
+    pub(crate) fn stream<'a>(
+        &'a self,
+        p: Precision,
+        values: &'a ahash::HashMap<Atom, C>,
+        order: usize,
+        context: &'a RunContext,
+    ) -> Result<Option<BasisStream<'a>>> {
+        let strict = false;
+        let mut admission = FullBasisAdmission::new(self, p, order, strict);
+        let (rows, source_values) =
+            self.numerical_rows(p, values, order, context, strict, Some(&admission))?;
+        admission.source_values = source_values;
+        let Ok(terms) = self.numerical_transform_terms(
+            p,
+            values,
+            order,
+            context,
+            strict,
+            &rows.prepared,
+            &admission,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(BasisStream {
+            prepared: self,
+            p,
+            values,
+            order,
+            strict,
+            context,
+            admission,
+            rows,
+            terms,
+        }))
+    }
+}
+
+impl BasisStream<'_> {
+    /// The exponents of the basis columns, in column order.
+    pub(crate) fn exponents(&self) -> Vec<Atom> {
+        self.prepared
+            .eigenspaces
+            .iter()
+            .flat_map(|space| {
+                let exponent = super::recurrence::transformed_exponent(&space.exponent, self.terms.low);
+                std::iter::repeat_n(exponent, space.leading.len())
+            })
+            .collect()
+    }
+
+    /// The number of orders of every column.
+    pub(crate) fn len(&self) -> usize {
+        self.order + 1 + self.terms.span()
+    }
+
+    /// Run the recurrence into `sink`.
+    pub(crate) fn run(self, sink: &mut dyn BasisSink) -> Result<()> {
+        self.prepared.numerical_recurrence_stream(
+            self.p,
+            self.values,
+            self.order,
+            self.context,
+            self.strict,
+            &self.rows.prepared,
+            &self.admission,
+            &self.terms,
+            sink,
+        )
+    }
+}
+
+/// Values of the columns at a point, as [`FrobeniusBasis::evaluate`] (or
+/// [`FrobeniusBasis::evaluate_split`] at `cut`) gives them with the basis
+/// precision set to `precision`.
+pub(crate) struct PointRequest {
+    pub(crate) precision: Precision,
+    pub(crate) parameters: ahash::HashMap<Atom, C>,
+    pub(crate) z: C,
+    pub(crate) cut: Option<usize>,
+}
+
+impl PointRequest {
+    /// Whether `evaluate` could take its real Horner form at this point.
+    pub(crate) fn may_be_real(&self) -> bool {
+        let p = self.precision;
+        self.z.im.is_zero() && self.z.re > p.real(0) && self.z.re <= p.real(1)
+    }
+}
+
+/// The per-column parts of a source-defect check at `z`, evaluated with
+/// `precision`. `top` is the number of highest orders the omitted powers
+/// read ([`DefectRows::top_orders`]).
+pub(crate) struct DefectRequest {
+    pub(crate) precision: Precision,
+    pub(crate) parameters: ahash::HashMap<Atom, C>,
+    pub(crate) z: C,
+    pub(crate) top: usize,
+}
+
+/// What a set of consumers reads of one basis, kept while it streams.
+pub(crate) struct Digest {
+    n: usize,
+    exponents: Vec<Atom>,
+    prefix_orders: usize,
+    prefix: Vec<Vec<Vec<Vec<C>>>>,
+    lengths: Vec<usize>,
+    finished: Vec<bool>,
+    dimensions: bool,
+    nonfinite: bool,
+    points: Vec<PointState>,
+    defects: Vec<DefectState>,
+}
+
+struct PointState {
+    request: PointRequest,
+    log: Result<C>,
+    /// Per column: `(power, low, high)`, or the exponent's evaluation error.
+    columns: Vec<Option<Result<(C, Vec<C>, Vec<C>)>>>,
+}
+
+struct DefectState {
+    request: DefectRequest,
+    setup: Result<DefectSetup>,
+    columns: Vec<Option<Result<ColumnDefect>>>,
+}
+
+struct DefectSetup {
+    log: C,
+    r: Float,
+    lr: Float,
+}
+
+/// One column's share of a source-defect check: its evaluated sums of the
+/// solution and of `theta` of it, with their no-cancellation majorants, its
+/// logarithm count per order and its highest orders.
+struct ColumnDefect {
+    lambda: C,
+    prefactor: C,
+    weight: Float,
+    zk: C,
+    rk: Float,
+    y: Vec<C>,
+    theta: Vec<C>,
+    y_major: Vec<Float>,
+    theta_major: Vec<Float>,
+    logs: Vec<usize>,
+    top: VecDeque<Vec<Vec<C>>>,
+}
+
+impl Digest {
+    /// A digest of a basis with these column `exponents` (lifted as its
+    /// consumers read them), keeping the first `prefix_orders` orders.
+    pub(crate) fn new(
+        exponents: Vec<Atom>,
+        prefix_orders: usize,
+        points: Vec<PointRequest>,
+        defects: Vec<DefectRequest>,
+    ) -> Self {
+        let n = exponents.len();
+        Self {
+            n,
+            prefix_orders,
+            prefix: vec![Vec::new(); n],
+            lengths: vec![0; n],
+            finished: vec![false; n],
+            dimensions: false,
+            nonfinite: false,
+            points: points
+                .into_iter()
+                .map(|request| PointState {
+                    log: super::evaluate::logarithm(request.precision, &request.z, 0),
+                    request,
+                    columns: (0..n).map(|_| None).collect(),
+                })
+                .collect(),
+            defects: defects
+                .into_iter()
+                .map(|request| {
+                    let p = request.precision;
+                    let z = &request.z;
+                    let setup = if !p.finite(z) || *z == p.zero() {
+                        Err(Error::InvalidInput(
+                            "source defect at a nonzero matching point".into(),
+                        ))
+                    } else {
+                        let log = p.log(z);
+                        let r = p.norm(z);
+                        let lr = super::defect::circle_log_bound(p, &r);
+                        Ok(DefectSetup { log, r, lr })
+                    };
+                    DefectState {
+                        request,
+                        setup,
+                        columns: (0..n).map(|_| None).collect(),
+                    }
+                })
+                .collect(),
+            exponents,
+        }
+    }
+
+    /// The coefficient checks of [`FrobeniusBasis::validate`].
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.n == 0
+            || self.dimensions
+            || self.lengths.iter().zip(&self.finished).any(|(&l, &f)| l == 0 || !f)
+        {
+            return Err(Error::InvalidInput(
+                "Frobenius coefficient dimensions".into(),
+            ));
+        }
+        if self.nonfinite {
+            return Err(Error::Numerical("nonfinite Frobenius coefficient".into()));
+        }
+        Ok(())
+    }
+
+    /// The number of orders of the shortest column.
+    pub(crate) fn len(&self) -> usize {
+        self.lengths.iter().copied().min().unwrap_or(0)
+    }
+
+    /// The basis truncated to its first `prefix_orders` orders (all of a
+    /// shorter column), at `precision`.
+    pub(crate) fn prefix(&mut self, precision: Precision) -> FrobeniusBasis {
+        FrobeniusBasis {
+            columns: self
+                .exponents
+                .iter()
+                .zip(std::mem::take(&mut self.prefix))
+                .map(|(exponent, coefficients)| FrobeniusColumn {
+                    exponent: exponent.clone(),
+                    coefficients,
+                })
+                .collect(),
+            precision,
+        }
+    }
+
+    /// The point values of request `index`: `(below cut, from cut)`, the
+    /// second all zero without a cut, as [`FrobeniusBasis::evaluate_split`].
+    pub(crate) fn split(&self, index: usize) -> Result<(Vec<Vec<C>>, Vec<Vec<C>>)> {
+        self.validate()?;
+        let state = &self.points[index];
+        let p = state.request.precision;
+        if let Err(error) = &state.log {
+            return Err(reraise(error));
+        }
+        let n = self.n;
+        let mut low = vec![vec![p.zero(); n]; n];
+        let mut high = vec![vec![p.zero(); n]; n];
+        for (j, column) in state.columns.iter().enumerate() {
+            let (_, a, b) = column
+                .as_ref()
+                .expect("a validated column has its values")
+                .as_ref()
+                .map_err(reraise)?;
+            for (i, (a, b)) in a.iter().zip(b).enumerate() {
+                low[i][j] = a.clone();
+                high[i][j] = b.clone();
+            }
+        }
+        Ok((low, high))
+    }
+
+    /// The point values of request `index` without a cut, as
+    /// [`FrobeniusBasis::evaluate`].
+    #[cfg(test)]
+    pub(crate) fn matrix(&self, index: usize) -> Result<Vec<Vec<C>>> {
+        debug_assert!(self.points[index].request.cut.is_none());
+        Ok(self.split(index)?.0)
+    }
+
+    /// The source-defect check of request `index` for `constants`, as
+    /// [`super::defect::defect_report`] of the matched solution, with the
+    /// solution and its majorants summed per column before the constants
+    /// are applied: the omitted powers are the same bits, the evaluated
+    /// residual and the solution scale round differently, and the rounding
+    /// bound is that of the per-column sums.
+    pub(crate) fn defect(
+        &self,
+        index: usize,
+        rows: &DefectRows,
+        constants: &[C],
+        tolerance: &Float,
+    ) -> Result<DefectReport> {
+        let state = &self.defects[index];
+        let p = state.request.precision;
+        let n = self.n;
+        if rows.rows() != n || constants.len() != n {
+            return Err(Error::InvalidInput("source defect dimensions".into()));
+        }
+        let setup = state.setup.as_ref().map_err(reraise)?;
+        if rows.top_orders() > state.request.top {
+            return Err(Error::InvalidInput(
+                "streamed source defect kept too few orders".into(),
+            ));
+        }
+        let zero = p.zero();
+        let mut parts = Vec::new();
+        for (j, constant) in constants.iter().enumerate() {
+            if *constant == zero {
+                continue;
+            }
+            let column = state.columns[j]
+                .as_ref()
+                .ok_or_else(|| Error::InvalidInput("incomplete streamed source defect".into()))?
+                .as_ref()
+                .map_err(reraise)?;
+            parts.push((j, constant, column));
+        }
+        let length = self.len();
+        let classes = super::defect::streamed_classes(
+            p,
+            n,
+            &self.exponents,
+            &parts
+                .iter()
+                .map(|(j, constant, column)| {
+                    (
+                        *j,
+                        *constant,
+                        &column.lambda,
+                        &column.logs,
+                        &column.top,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            length,
+        );
+        let mut y = vec![p.zero(); n];
+        let mut theta = vec![p.zero(); n];
+        let mut y_major = vec![p.real(0); n];
+        let mut theta_major = vec![p.real(0); n];
+        for (_, constant, column) in &parts {
+            let size = p.norm(constant);
+            for i in 0..n {
+                y[i] = p.add(&y[i], &p.mul(constant, &column.y[i]));
+                theta[i] = p.add(&theta[i], &p.mul(constant, &column.theta[i]));
+                y_major[i] += size.clone() * &column.y_major[i];
+                theta_major[i] += size.clone() * &column.theta_major[i];
+            }
+        }
+        let mut operations = parts.len();
+        let mut omitted = vec![p.real(0); n];
+        for class in &classes {
+            operations += class.operations;
+            let weight = &parts[class.first].2.weight;
+            super::defect::omitted_powers(
+                p,
+                rows,
+                &class.values,
+                &class.theta,
+                class.start,
+                length,
+                class.logs,
+                weight,
+                &setup.r,
+                &setup.lr,
+                &mut omitted,
+            );
+        }
+        Ok(super::defect::defect_rows(
+            p,
+            rows,
+            &state.request.z,
+            &setup.r,
+            &y,
+            &theta,
+            &y_major,
+            &theta_major,
+            omitted,
+            operations,
+            tolerance,
+        ))
+    }
+
+    fn point_order(state: &mut PointState, exponent: &Atom, n: usize, column: usize, k: usize, rows: &[Vec<C>]) {
+        let p = state.request.precision;
+        let Ok(log) = &state.log else {
+            return;
+        };
+        let slot = &mut state.columns[column];
+        if slot.is_none() {
+            *slot = Some(
+                p.eval(exponent, &state.request.parameters)
+                    .map(|exponent| (p.exp(&p.mul(log, &exponent)), vec![p.zero(); n], vec![p.zero(); n])),
+            );
+        }
+        let Some(Ok((power, low, high))) = slot else {
+            return;
+        };
+        let values = if state.request.cut.is_some_and(|cut| k >= cut) {
+            high
+        } else {
+            low
+        };
+        let mut logpower = p.i(1);
+        for (index, row) in rows.iter().enumerate() {
+            let term_power = if index == 0 {
+                power.clone()
+            } else {
+                p.mul(power, &logpower)
+            };
+            for i in 0..n {
+                values[i] = p.add(&values[i], &p.mul(&term_power, &row[i]));
+            }
+            if index + 1 < rows.len() {
+                logpower = p.mul(&logpower, log);
+            }
+        }
+        *power = p.mul(power, &state.request.z);
+    }
+
+    fn defect_order(state: &mut DefectState, exponent: &Atom, n: usize, column: usize, k: usize, rows: &[Vec<C>]) {
+        let p = state.request.precision;
+        let Ok(setup) = &state.setup else {
+            return;
+        };
+        let slot = &mut state.columns[column];
+        if slot.is_none() {
+            *slot = Some(p.eval(exponent, &state.request.parameters).map(|lambda| {
+                let prefactor = p.exp(&p.mul(&lambda, &setup.log));
+                let weight = super::defect::circle_power_bound(p, &lambda, &setup.r);
+                ColumnDefect {
+                    lambda,
+                    prefactor,
+                    weight,
+                    zk: p.i(1),
+                    rk: p.real(1),
+                    y: vec![p.zero(); n],
+                    theta: vec![p.zero(); n],
+                    y_major: vec![p.real(0); n],
+                    theta_major: vec![p.real(0); n],
+                    logs: Vec::new(),
+                    top: VecDeque::new(),
+                }
+            }));
+        }
+        let Some(Ok(c)) = slot else {
+            return;
+        };
+        let shift = p.add(&c.lambda, &p.i(k as i64));
+        let mut ll = p.i(1);
+        let mut lrl = p.real(1);
+        for l in 0..rows.len() {
+            let factor = p.mul(&p.mul(&c.prefactor, &c.zk), &ll);
+            let size = c.rk.clone() * &lrl;
+            for i in 0..n {
+                let a = &rows[l][i];
+                let mut b = p.mul(&shift, a);
+                if let Some(next) = rows.get(l + 1) {
+                    b = p.add(&b, &p.scale(&next[i], (l + 1) as i64, 1));
+                }
+                c.y[i] = p.add(&c.y[i], &p.mul(&factor, a));
+                c.theta[i] = p.add(&c.theta[i], &p.mul(&factor, &b));
+                c.y_major[i] += size.clone() * p.norm(a) * &c.weight;
+                c.theta_major[i] += size.clone() * p.norm(&b) * &c.weight;
+            }
+            ll = p.mul(&ll, &setup.log);
+            lrl *= &setup.lr;
+        }
+        c.zk = p.mul(&c.zk, &state.request.z);
+        c.rk *= &setup.r;
+        c.logs.push(rows.len());
+        if state.request.top > 0 {
+            if c.top.len() == state.request.top {
+                c.top.pop_front();
+            }
+            c.top.push_back(rows.to_vec());
+        }
+    }
+}
+
+impl BasisSink for Digest {
+    fn order(&mut self, column: usize, k: usize, rows: &[Vec<C>]) -> Result<()> {
+        let n = self.n;
+        if column >= n || k != self.lengths[column] {
+            self.dimensions = true;
+            return Ok(());
+        }
+        self.lengths[column] += 1;
+        if rows.is_empty() || rows.iter().any(|row| row.len() != n) {
+            self.dimensions = true;
+            return Ok(());
+        }
+        if rows
+            .iter()
+            .flatten()
+            .any(|value| !value.re.is_finite() || !value.im.is_finite())
+        {
+            self.nonfinite = true;
+        }
+        if k < self.prefix_orders {
+            self.prefix[column].push(rows.to_vec());
+        }
+        let exponent = &self.exponents[column];
+        for state in &mut self.points {
+            Self::point_order(state, exponent, n, column, k, rows);
+        }
+        for state in &mut self.defects {
+            Self::defect_order(state, exponent, n, column, k, rows);
+        }
+        Ok(())
+    }
+
+    fn column(&mut self, column: usize) -> Result<()> {
+        if let Some(finished) = self.finished.get_mut(column) {
+            *finished = true;
+        }
+        Ok(())
+    }
+}
+
+/// The same error again: a kept evaluation error is raised by each read
+/// that needs the value, as the full basis raises it at each evaluation.
+fn reraise(error: &Error) -> Error {
+    match error {
+        Error::InvalidInput(m) => Error::InvalidInput(m.clone()),
+        Error::Unsupported(m) => Error::Unsupported(m.clone()),
+        Error::Reduction(m) => Error::Reduction(m.clone()),
+        Error::IncompleteReduction(m) => Error::IncompleteReduction(m.clone()),
+        Error::Numerical(m) => Error::Numerical(m.clone()),
+        Error::Limit(m) => Error::Limit(m.clone()),
+        Error::Accuracy(m) => Error::Accuracy(m.clone()),
+        Error::InsufficientPrecision {
+            minimum_bits,
+            context,
+        } => Error::InsufficientPrecision {
+            minimum_bits: *minimum_bits,
+            context: context.clone(),
+        },
+        Error::Cancelled => Error::Cancelled,
+        Error::Cache(m) => Error::Cache(m.clone()),
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
+    }
+}
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+pub(crate) mod tests;

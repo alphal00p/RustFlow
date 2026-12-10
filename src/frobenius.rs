@@ -15,6 +15,7 @@ mod reuse_tests;
 #[cfg(test)]
 mod projection_tests;
 mod recurrence;
+pub(crate) mod stream;
 mod streaming;
 pub use exact::{ExactEliminationMode, ExactFrobeniusBasis, ExactFrobeniusLimits};
 

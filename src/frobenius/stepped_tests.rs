@@ -18,7 +18,7 @@ fn system(x: Symbol, matrix: &[&[&str]]) -> DifferentialSystem {
 /// Eigenspaces of several columns: a repeated semisimple exponent, a Jordan
 /// block with a symbolic exponent, a Jordan block beside a simple column of
 /// the same exponent, and a repeated exponent with a resonance.
-fn fixtures() -> Vec<(DifferentialSystem, Option<Symbol>)> {
+pub(in crate::frobenius) fn fixtures() -> Vec<(DifferentialSystem, Option<Symbol>)> {
     let x = symbol!("frobenius_stepped::x");
     let e = symbol!("frobenius_stepped::e");
     vec![
@@ -299,7 +299,7 @@ fn assert_same(stepped: &Run, single: &Run, label: &str) {
     }
 }
 
-fn samples(parameter: Option<Symbol>, p: Precision) -> Vec<ahash::HashMap<Atom, C>> {
+pub(in crate::frobenius) fn samples(parameter: Option<Symbol>, p: Precision) -> Vec<ahash::HashMap<Atom, C>> {
     match parameter {
         None => vec![ahash::HashMap::default()],
         Some(e) => [(1, 3), (-2, 7), (5, 11)]
@@ -329,17 +329,15 @@ fn stepped_columns_equal_columns_computed_one_by_one() -> Result<()> {
                 assert!(stepped.error.is_none(), "{label}: {:?}", stepped.error);
                 assert_same(&stepped, &single, &label);
                 // One factorization per order and multi-column eigenspace
-                // instead of one per column and order; at most one is live
-                // besides the one of a single column.
-                if index != 4 {
-                    stepped_spaces += 1;
-                    assert!(stepped.factorizations < single.factorizations, "{label}");
-                    assert_eq!(stepped.peak, 1, "{label}");
-                }
+                // instead of one per column and order, resonant eigenspaces
+                // included; at most one is live at any time.
+                stepped_spaces += 1;
+                assert!(stepped.factorizations < single.factorizations, "{label}");
+                assert_eq!(stepped.peak, 1, "{label}");
             }
         }
     }
-    assert!(stepped_spaces >= 10);
+    assert!(stepped_spaces >= 15);
     Ok(())
 }
 
