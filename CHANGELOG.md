@@ -171,6 +171,48 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A recursive boundary streams the complete infinity basis instead of holding it, keeping only what its plan and match read.
+  - The complete basis was the last full basis of an ordinary flow: built once per flow after the recursive
+    children (3,360 times in D187) and held through the match, the compile, the outer-start check and a nearer
+    match.
+  - `boundary::region_retention` states what a region plan of the planned powers, and the match of the regions
+    it plans, read:
+    - every component of each column's lowest orders, up to the last order whose candidate cost
+      `max(0, top + 2k)` stays within `MAX_REGION_HALF_ORDER` (`top` is the column's largest half-integer offset
+      above a region power of the component);
+    - for a component whose regions no column power reaches by an integer step (an absent class), the nonzero
+      coefficients of that component at every order.
+  - `Digest::with_retention` keeps exactly these while the basis streams (`RetainedBasis`). The plan and match
+    read a basis through `boundary::BoundaryBasis`, which the full basis and the retained one implement. The
+    retained one reports any read outside what it kept, and the provider then matches on the full basis.
+  - `BoundaryProvider::constants_with_retained_basis` (crate internal, defaulting to the planning prefix) lets
+    `RecursiveBoundary` complete the basis this way for any region plan the prefix certifies. A boundary
+    without recursive values checks the prefix plan against the complete basis exactly as planning on the
+    complete basis would. A precision-limited match streams again at the higher precision.
+  - The same pass streams the other reads of the basis:
+    - the values and the source-defect parts at the outer start;
+    - with a nearer match, the values at each candidate's start and reference and the defect parts at its
+      start, at the check precision (`infinity_match::check_precision`).
+  - The transport set-up these points need (compile, outer start, endpoint, path and candidates) is built when
+    the basis first streams, after the children, or after the constants as before.
+  - The outer start, the initial values and a nearer match read the streamed values, which are the same bits as
+    `evaluate` of the full basis. Streaming falls back to the full basis, which then continues exactly as
+    before, when:
+    - the outer-start defect check fails or does not evaluate (a retreat);
+    - a point is real;
+    - the exponents differ;
+    - the coefficients would be rejected;
+    - a spectral arm reads the basis.
+  - The defect checks sum per column before applying the constants, as the streamed endpoint does: the residual
+    can differ by the rounding bounds, and the streamed bound is never smaller. A start or candidate that passed
+    with the full basis can therefore be retreated from, or skipped, only within those rounding bounds.
+  - Tests:
+    - 160 synthetic bases (mixed classes, logarithms and components) plan and match identically from the
+      retained basis without a read outside it, and most retain fewer values;
+    - reads outside a retention are reported;
+    - the streamed outer start and candidates of the gap series give the same values, defect decision and
+      match;
+    - a recursive sunset evaluates bit for bit as with full bases, with no missed read.
 - The numerical Frobenius recurrence can stream its basis order by order to consumers that state what they read.
   - `RecurrenceSink` takes each order of a column as soon as it is final. With polynomial rows, the order-`k`
     right-hand side reads orders `k - depth .. k - 1` only, so a streaming recurrence releases older orders.

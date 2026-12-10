@@ -168,6 +168,179 @@ pub(crate) struct Digest {
     nonfinite: bool,
     points: Vec<PointState>,
     defects: Vec<DefectState>,
+    retained: Option<(Retention, Vec<RetainedColumn>)>,
+}
+
+/// The coefficients a boundary plan and match read of a basis whose columns
+/// have these `exponents`, kept while it streams: every component of the
+/// lowest `dense[j]` orders of column `j`, and at every later order the
+/// nonzero coefficients of its `rows[j]` components (in increasing order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Retention {
+    pub(crate) exponents: Vec<Atom>,
+    pub(crate) dense: Vec<usize>,
+    pub(crate) rows: Vec<Vec<usize>>,
+}
+
+/// What a [`Retention`] kept of a streamed basis.
+#[derive(Debug)]
+pub(crate) struct RetainedBasis {
+    pub(crate) precision: Precision,
+    n: usize,
+    zero: C,
+    columns: Vec<RetainedColumn>,
+    /// Set by any read of a coefficient that was not kept.
+    missed: std::cell::Cell<bool>,
+}
+
+#[derive(Debug, Default)]
+struct RetainedColumn {
+    exponent: Atom,
+    /// `dense[k][l][i]`, all components of the lowest orders.
+    dense: Vec<Vec<Vec<C>>>,
+    /// The components kept at the later orders.
+    rows: Vec<usize>,
+    /// Each later order: its logarithm count, and the nonzero coefficients
+    /// `(component, log, value)` of the kept components, in that order.
+    tail: Vec<(usize, Vec<(usize, usize, C)>)>,
+}
+
+/// Test switch and counters of retained infinity bases: `FULL` makes a flow
+/// build its complete infinity basis in full, `RETAINED` counts boundary
+/// matches on a retained basis and `MISSED` reads outside one. `LOCK`
+/// serializes the tests that set the switch.
+#[cfg(test)]
+pub(crate) mod retention_stats {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    pub(crate) static FULL: AtomicBool = AtomicBool::new(false);
+    pub(crate) static RETAINED: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static MISSED: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
+/// The message of a read outside a [`RetainedBasis`]: the reader falls back
+/// to the full basis.
+pub(crate) const RETENTION_MISS: &str = "a boundary read a coefficient its retained basis did not keep";
+
+impl RetainedBasis {
+    pub(crate) fn columns(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// The number of components of each coefficient row.
+    pub(crate) fn components(&self) -> usize {
+        self.n
+    }
+
+    pub(crate) fn exponent(&self, column: usize) -> &Atom {
+        &self.columns[column].exponent
+    }
+
+    pub(crate) fn orders(&self, column: usize) -> usize {
+        let column = &self.columns[column];
+        column.dense.len() + column.tail.len()
+    }
+
+    /// The logarithm count of order `k` of `column`, `None` past its end.
+    pub(crate) fn logs(&self, column: usize, k: usize) -> Option<usize> {
+        let column = &self.columns[column];
+        match column.dense.get(k) {
+            Some(rows) => Some(rows.len()),
+            None => column.tail.get(k - column.dense.len()).map(|(logs, _)| *logs),
+        }
+    }
+
+    /// Coefficient `[k][l][i]` of `column` (`l` below [`Self::logs`]), or
+    /// `None` (and the miss recorded) if it was not kept.
+    pub(crate) fn value(&self, column: usize, k: usize, l: usize, i: usize) -> Option<&C> {
+        let kept = &self.columns[column];
+        if let Some(rows) = kept.dense.get(k) {
+            return Some(&rows[l][i]);
+        }
+        let Some((_, entries)) = kept.tail.get(k - kept.dense.len()) else {
+            self.miss();
+            return None;
+        };
+        if kept.rows.binary_search(&i).is_err() {
+            self.miss();
+            return None;
+        }
+        Some(
+            match entries.binary_search_by(|(c, log, _)| (*c, *log).cmp(&(i, l))) {
+                Ok(at) => &entries[at].2,
+                Err(_) => &self.zero,
+            },
+        )
+    }
+
+    /// Calls `f(i)` for each component `i`, increasing, nonzero in some
+    /// logarithm at order `k` of `column`. Past the lowest orders only the
+    /// kept components are visited.
+    pub(crate) fn nonzero_components(&self, column: usize, k: usize, f: &mut dyn FnMut(usize)) {
+        let kept = &self.columns[column];
+        if let Some(rows) = kept.dense.get(k) {
+            for i in 0..self.n {
+                if rows.iter().any(|row| row[i] != self.zero) {
+                    f(i);
+                }
+            }
+        } else if let Some((_, entries)) = kept.tail.get(k - kept.dense.len()) {
+            let mut last = None;
+            for (i, _, _) in entries {
+                if last != Some(*i) {
+                    last = Some(*i);
+                    f(*i);
+                }
+            }
+        }
+    }
+
+    /// Calls `f(k)` for each order `k`, increasing, at which component `i`
+    /// of `column` is nonzero in some logarithm. `false` (and the miss
+    /// recorded) if that component was not kept at every order.
+    pub(crate) fn nonzero_orders(&self, column: usize, i: usize, f: &mut dyn FnMut(usize)) -> bool {
+        let kept = &self.columns[column];
+        if !kept.tail.is_empty() && kept.rows.binary_search(&i).is_err() {
+            self.miss();
+            return false;
+        }
+        for (k, rows) in kept.dense.iter().enumerate() {
+            if rows.iter().any(|row| row[i] != self.zero) {
+                f(k);
+            }
+        }
+        for (t, (_, entries)) in kept.tail.iter().enumerate() {
+            if entries.iter().any(|(c, _, _)| *c == i) {
+                f(kept.dense.len() + t);
+            }
+        }
+        true
+    }
+
+    /// Whether a read missed a coefficient that was not kept.
+    pub(crate) fn missed(&self) -> bool {
+        self.missed.get()
+    }
+
+    fn miss(&self) {
+        #[cfg(test)]
+        if !self.missed.get() {
+            retention_stats::MISSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.missed.set(true);
+    }
+
+    /// The number of coefficient values held.
+    #[cfg(test)]
+    pub(crate) fn values(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|c| {
+                c.dense.iter().flatten().map(Vec::len).sum::<usize>()
+                    + c.tail.iter().map(|(_, e)| e.len()).sum::<usize>()
+            })
+            .sum()
+    }
 }
 
 struct PointState {
@@ -255,7 +428,37 @@ impl Digest {
                 })
                 .collect(),
             exponents,
+            retained: None,
         }
+    }
+
+    /// Also keep the coefficients `retention` states; see
+    /// [`Self::retained`].
+    pub(crate) fn with_retention(mut self, retention: Retention) -> Self {
+        let columns = self
+            .exponents
+            .iter()
+            .zip(&retention.rows)
+            .map(|(exponent, rows)| RetainedColumn {
+                exponent: exponent.clone(),
+                rows: rows.clone(),
+                ..Default::default()
+            })
+            .collect();
+        self.retained = Some((retention, columns));
+        self
+    }
+
+    /// The coefficients kept by [`Self::with_retention`], at `precision`.
+    pub(crate) fn retained(&mut self, precision: Precision) -> Option<RetainedBasis> {
+        let (_, columns) = self.retained.take()?;
+        Some(RetainedBasis {
+            precision,
+            n: self.n,
+            zero: precision.zero(),
+            columns,
+            missed: std::cell::Cell::new(false),
+        })
     }
 
     /// The coefficient checks of [`FrobeniusBasis::validate`].
@@ -551,6 +754,25 @@ impl BasisSink for Digest {
         }
         if k < self.prefix_orders {
             self.prefix[column].push(rows.to_vec());
+        }
+        if let Some((retention, columns)) = &mut self.retained
+            && let Some(kept) = columns.get_mut(column)
+        {
+            if k < retention.dense[column] {
+                kept.dense.push(rows.to_vec());
+            } else {
+                // A coefficient equals zero as `value != zero` decides it.
+                let mut entries = Vec::new();
+                for &i in &kept.rows {
+                    for (l, row) in rows.iter().enumerate() {
+                        let value = &row[i];
+                        if !(value.re.is_zero() && value.im.is_zero()) {
+                            entries.push((i, l, value.clone()));
+                        }
+                    }
+                }
+                kept.tail.push((rows.len(), entries));
+            }
         }
         let exponent = &self.exponents[column];
         for state in &mut self.points {

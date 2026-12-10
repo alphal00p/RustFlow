@@ -8,8 +8,9 @@
 //! the full evaluation would take its real Horner form, an exponent that does
 //! not lift, or a transformation that fails to evaluate keeps the full basis.
 use super::endpoint_match::{EndpointBasis, truncated_powers};
+use super::infinity_match::MatchingPoints;
 use crate::frobenius::defect::DefectRows;
-use crate::frobenius::stream::{DefectRequest, Digest, PointRequest};
+use crate::frobenius::stream::{DefectRequest, Digest, PointRequest, RetainedBasis, Retention};
 use crate::frobenius::{FrobeniusBasis, FrobeniusColumn, PreparedFrobenius};
 use crate::{ComplexFloat as C, Error, Precision, Result, RunContext};
 use std::cell::RefCell;
@@ -292,6 +293,115 @@ pub(super) fn stream_points(
     let mut digest = Digest::new(exponents.clone(), 0, requests, Vec::new());
     stream.run(&mut digest)?;
     Ok(Some(CheckBasis::Points { exponents, digest }))
+}
+
+/// The complete infinity basis streamed past a boundary match: its lifted
+/// exponents and its digest at the points of [`InfinityPoints`].
+pub(super) struct StreamedInfinity {
+    pub(super) precision: Precision,
+    pub(super) exponents: Vec<Atom>,
+    pub(super) digest: Digest,
+}
+
+/// Where a flow reads its complete infinity basis besides the boundary
+/// match: at the outer `start` (point and defect request 0, at the basis
+/// precision with `parameters`, as `evaluate` and the outer-start check read
+/// it) and, with `check`, at each nearer-match candidate `i` (point requests
+/// `1 + 2 i` and `2 + 2 i` at its start and reference, defect request
+/// `1 + i` at its start, at the check precision with its parameters).
+pub(super) struct InfinityPoints<'a> {
+    pub(super) start: &'a C,
+    pub(super) parameters: &'a ahash::HashMap<Atom, C>,
+    pub(super) candidates: &'a [MatchingPoints],
+    pub(super) check: Option<(Precision, ahash::HashMap<Atom, C>)>,
+    pub(super) top: usize,
+}
+
+/// Stream the basis [`PreparedFrobenius::evaluate`] gives at `precision`
+/// and `order`, keeping what `retention` states and the values at `points`.
+/// `lift` lifts and checks the exponents of a basis without coefficients;
+/// they must be those the retention was planned for. `Ok(None)` when the
+/// full basis must be evaluated instead: a real coordinate, an exponent
+/// that does not lift or differs, a transformation that fails to evaluate,
+/// or coefficients the full basis would reject.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_infinity(
+    preparation: &PreparedFrobenius,
+    precision: Precision,
+    parameters: &ahash::HashMap<Atom, C>,
+    order: usize,
+    context: &RunContext,
+    retention: &Retention,
+    points: &InfinityPoints<'_>,
+    lift: impl FnOnce(&mut FrobeniusBasis) -> Result<()>,
+) -> Result<Option<(RetainedBasis, StreamedInfinity)>> {
+    let at = |p: Precision, point: &C| p.div(&p.i(1), point);
+    let z = at(precision, points.start);
+    let mut requests = vec![PointRequest {
+        precision,
+        parameters: points.parameters.clone(),
+        z: z.clone(),
+        cut: None,
+    }];
+    let mut defects = vec![DefectRequest {
+        precision,
+        parameters: points.parameters.clone(),
+        z,
+        top: points.top,
+    }];
+    if let Some((w, w_parameters)) = &points.check {
+        for candidate in points.candidates {
+            for point in [&candidate.start, &candidate.reference] {
+                requests.push(PointRequest {
+                    precision: *w,
+                    parameters: w_parameters.clone(),
+                    z: at(*w, point),
+                    cut: None,
+                });
+            }
+            defects.push(DefectRequest {
+                precision: *w,
+                parameters: w_parameters.clone(),
+                z: at(*w, &candidate.start),
+                top: points.top,
+            });
+        }
+    }
+    if requests.iter().any(PointRequest::may_be_real) {
+        return Ok(None);
+    }
+    let Some(stream) = preparation.stream(precision, parameters, order, context)? else {
+        return Ok(None);
+    };
+    let mut lifted = skeleton(stream.exponents(), precision);
+    if lift(&mut lifted).is_err() {
+        return Ok(None);
+    }
+    let exponents = lifted
+        .columns
+        .into_iter()
+        .map(|c| c.exponent)
+        .collect::<Vec<_>>();
+    if exponents != retention.exponents {
+        return Ok(None);
+    }
+    let mut digest = Digest::new(exponents.clone(), 0, requests, defects)
+        .with_retention(retention.clone());
+    stream.run(&mut digest)?;
+    if digest.validate().is_err() {
+        return Ok(None);
+    }
+    let Some(kept) = digest.retained(precision) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        kept,
+        StreamedInfinity {
+            precision,
+            exponents,
+            digest,
+        },
+    )))
 }
 
 #[cfg(test)]
