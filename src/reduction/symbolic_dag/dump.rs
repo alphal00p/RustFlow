@@ -98,11 +98,63 @@ pub(super) fn record(
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect::<String>();
     let _ = std::fs::create_dir_all(directory);
+    append_line(&directory.join(format!("{name}.jsonl")), &line.to_string());
+}
+
+/// Append `line` and a newline to `path`. Concurrent requests append to the
+/// same file, and formatting a JSON value straight into it issues many small
+/// writes, which interleaved; one write per record, under a process-wide
+/// lock, keeps every record a whole line.
+fn append_line(path: &std::path::Path, line: &str) {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let record = format!("{line}\n");
+    let _guard = WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(directory.join(format!("{name}.jsonl")))
+        .open(path)
     {
-        let _ = writeln!(file, "{line}");
+        let _ = file.write_all(record.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn concurrent_records_stay_whole_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "rustflow-dump-lines-{}-{:?}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for index in 0..40 {
+                        let line = serde_json::json!({
+                            "writer": writer,
+                            "index": index,
+                            "payload": "x".repeat(20_000 + 997 * index),
+                        });
+                        super::append_line(path, &line.to_string());
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let mut seen = text
+            .lines()
+            .map(|line| {
+                let value = serde_json::from_str::<serde_json::Value>(line).unwrap();
+                (value["writer"].as_u64().unwrap(), value["index"].as_u64().unwrap())
+            })
+            .collect::<Vec<_>>();
+        seen.sort_unstable();
+        let expected = (0..8)
+            .flat_map(|writer| (0..40).map(move |index| (writer, index)))
+            .collect::<Vec<_>>();
+        assert_eq!(seen, expected);
     }
 }
