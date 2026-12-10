@@ -532,6 +532,67 @@ fn native_searches_shared_with_idle_workers_reproduce_the_serial_graph() {
     }
 }
 
+/// The stage names a context reports, with the context.
+fn staged(context: RunContext) -> (RunContext, Arc<Mutex<Vec<String>>>) {
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let recorded = stages.clone();
+    let progress: Arc<dyn Fn(Progress) + Send + Sync> = Arc::new(move |event| {
+        if let Progress::Stage { name } = event {
+            recorded.lock().unwrap().push(name);
+        }
+    });
+    (
+        RunContext {
+            progress: Some(progress),
+            ..context
+        },
+        stages,
+    )
+}
+
+/// A raw build decides its search frontiers from finite-field images of
+/// the coefficients on its fiber, not from their exact expansion, and builds
+/// the same graph: the same rules, guards and searched integrals, and the
+/// same prepared system.
+#[test]
+fn modular_frontier_support_builds_the_exact_frontier_graph() {
+    let build = |family: &IntegralFamily, targets: &[Integral], exact: bool| {
+        crate::native::EXACT_RAW_SUPPORT.set(exact);
+        let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+        let (context, stages) = staged(RunContext::default());
+        let context = context.with_symbolic_dags(&dags);
+        let flow = prepare(family, targets, &Rational::from((1, 10)), &context);
+        crate::native::EXACT_RAW_SUPPORT.set(false);
+        let dag = only_entry(&dags).current().unwrap().unwrap();
+        let modular = stages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("raw frontier support") && s.contains(", support "))
+            .count();
+        (flow, dag.graph.to_parts(), modular)
+    };
+    for (family, targets) in [
+        (sunrise(), sunrise_targets()),
+        (
+            sunset(),
+            vec![Integral(vec![2, 2, 1]), Integral(vec![1, 2, 2])],
+        ),
+    ] {
+        let (exact_flow, (exact, exact_visited), none) = build(&family, &targets, true);
+        let (flow, (modular, visited), used) = build(&family, &targets, false);
+        assert_eq!(none, 0);
+        assert!(used > 0, "{}: no modular frontier", family.name);
+        assert_eq!(modular.rules, exact.rules);
+        assert_eq!(modular.residuals, exact.residuals);
+        assert_eq!(modular.nonzero_conditions, exact.nonzero_conditions);
+        assert_eq!(visited, exact_visited);
+        assert_eq!(flow.reduced.basis, exact_flow.reduced.basis);
+        assert_eq!(flow.reduced.matrix, exact_flow.reduced.matrix);
+        assert_eq!(flow.reduced.targets, exact_flow.reduced.targets);
+    }
+}
+
 /// Cancellation requested while leaf searches are shared stops the search
 /// with a cancellation error and leaves no open share behind.
 #[test]

@@ -7,6 +7,7 @@ mod modular_replay;
 pub(crate) mod parallel;
 mod parametric;
 mod raw_graph;
+mod raw_support;
 mod substitution;
 mod support_probe;
 mod symmetry;
@@ -1454,6 +1455,44 @@ fn solve<const N: usize>(
                     .into_iter()
                     .filter(|i| line_count(i) < active_lines)
                     .collect();
+            } else if let Some(support) = match fiber.as_ref() {
+                Some(fiber) => {
+                    raw_frontier_support(&result, targets, active_lines, fiber, context)?
+                }
+                None => None,
+            } {
+                // A raw build keeps no coefficients; it needs only their
+                // support on its fiber, which finite-field images decide
+                // without exact arithmetic. Later exact levels restart from
+                // the targets rather than from a cached weighted frontier.
+                frontier_cache.targets = None;
+                frontier_cache.continue_proof = false;
+                frontier = support;
+                let unfinished = frontier
+                    .iter()
+                    .any(|i| line_count(i) == active_lines && unsearched(i));
+                let has_lower = structural.iter().any(|i| line_count(i) < active_lines);
+                if !unfinished && has_lower {
+                    frontier = if lower_count > options.max_exact_frontier {
+                        structural
+                            .into_iter()
+                            .filter(|i| line_count(i) < active_lines)
+                            .collect()
+                    } else {
+                        let fiber = fiber.as_ref().expect("raw frontier fiber");
+                        match raw_frontier_support(&result, targets, 0, fiber, context)? {
+                            Some(support) => support,
+                            None => {
+                                let roots =
+                                    targets.iter().cloned().map(Integral).collect::<Vec<_>>();
+                                Expander::on_fiber(&result, context, Some(fiber))?
+                                    .with_substitution(substitution)
+                                    .expand_frontier(&roots, 0, None, false, |_| false)?
+                                    .0
+                            }
+                        }
+                    };
+                }
             } else {
                 // Fresh derivative searches can reach a long replay before the
                 // periodic save interval. Preserve this exact raw graph once
@@ -2094,6 +2133,110 @@ impl<'a> ForwardPlan<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch deciding every raw frontier by exact expansion.
+    pub(crate) static EXACT_RAW_SUPPORT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The frontier support of a raw build's `targets` over terminal integrals
+/// with at least `minimum_lines` lines on its regulator fiber, decided by
+/// finite-field images ([`raw_support`]), or `None` where the images are
+/// unavailable and the exact expansion decides.
+fn raw_frontier_support(
+    result: &Reduction,
+    targets: &[Vec<i16>],
+    minimum_lines: usize,
+    fiber: &EpsilonFiber,
+    context: &RunContext,
+) -> Result<Option<BTreeSet<Integral>>> {
+    #[cfg(test)]
+    if EXACT_RAW_SUPPORT.get() {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
+    let (order, retained) = dependency_plan(&result.rules, &roots, minimum_lines, context)?;
+    let support = raw_support::raw_support(
+        &result.rules,
+        &order,
+        &retained,
+        &roots,
+        (fiber.symbol, &fiber.value),
+        &context.cancellation,
+    )?;
+    context.emit(Progress::Stage {
+        name: format!(
+            "raw frontier support: minimum_lines {minimum_lines}, retained {}, {} in {} ms",
+            retained.len(),
+            match &support {
+                Ok(support) => format!("support {}", support.len()),
+                Err(skip) => format!("exact ({skip:?})"),
+            },
+            started.elapsed().as_millis()
+        ),
+    })?;
+    Ok(support.ok())
+}
+
+/// The integrals reachable from `integrals` through `rules`, children before
+/// parents, and those on a dependency path to a terminal integral with at
+/// least `minimum_lines` lines.
+fn dependency_plan(
+    rules: &BTreeMap<Integral, LinearCombination>,
+    integrals: &[Integral],
+    minimum_lines: usize,
+    context: &RunContext,
+) -> Result<(Vec<Integral>, BTreeSet<Integral>)> {
+    // Accumulate coefficients in dependency order. Expanding every child
+    // into its own complete residual map stores a quadratic number of
+    // large rational functions on realistic Laporta DAGs. Forward
+    // substitution needs only one coefficient per live integral.
+    let mut state = BTreeMap::<Integral, u8>::new();
+    let mut stack = integrals
+        .iter()
+        .cloned()
+        .map(|i| (i, false))
+        .collect::<Vec<_>>();
+    let mut order = Vec::new();
+    while let Some((node, finish)) = stack.pop() {
+        context.cancellation.check()?;
+        if finish {
+            state.insert(node.clone(), 2);
+            order.push(node);
+            continue;
+        }
+        match state.get(&node) {
+            Some(2) => continue,
+            Some(1) => {
+                return Err(Error::IncompleteReduction("cyclic native reduction".into()));
+            }
+            _ => {}
+        }
+        state.insert(node.clone(), 1);
+        stack.push((node.clone(), true));
+        if let Some(terms) = rules.get(&node) {
+            stack.extend(terms.keys().cloned().map(|child| (child, false)));
+        }
+    }
+    // Retain exactly the dependency paths reaching requested terminal
+    // sectors. This graph test is valid even for a caller's nontriangular
+    // DAG; it does not assume that every rewrite lowers the sector.
+    let mut retained = BTreeSet::new();
+    for node in &order {
+        let keep = if let Some(terms) = rules.get(node) {
+            terms.keys().any(|child| retained.contains(child))
+        } else {
+            node.0.iter().filter(|&&n| n > 0).count() >= minimum_lines
+        };
+        if keep {
+            retained.insert(node.clone());
+        }
+    }
+    Ok((order, retained))
+}
+
 struct Expander<'a> {
     reduction: &'a Reduction,
     context: &'a RunContext,
@@ -2535,52 +2678,12 @@ impl<'a> Expander<'a> {
         integrals: &[Integral],
         minimum_lines: usize,
     ) -> Result<(Vec<Integral>, BTreeSet<Integral>)> {
-        // Accumulate coefficients in dependency order. Expanding every child
-        // into its own complete residual map stores a quadratic number of
-        // large rational functions on realistic Laporta DAGs. Forward
-        // substitution needs only one coefficient per live integral.
-        let mut state = BTreeMap::<Integral, u8>::new();
-        let mut stack = integrals
-            .iter()
-            .cloned()
-            .map(|i| (i, false))
-            .collect::<Vec<_>>();
-        let mut order = Vec::new();
-        while let Some((node, finish)) = stack.pop() {
-            self.context.cancellation.check()?;
-            if finish {
-                state.insert(node.clone(), 2);
-                order.push(node);
-                continue;
-            }
-            match state.get(&node) {
-                Some(2) => continue,
-                Some(1) => {
-                    return Err(Error::IncompleteReduction("cyclic native reduction".into()));
-                }
-                _ => {}
-            }
-            state.insert(node.clone(), 1);
-            stack.push((node.clone(), true));
-            if let Some(terms) = self.reduction.rules.get(&node) {
-                stack.extend(terms.keys().cloned().map(|child| (child, false)));
-            }
-        }
-        // Retain exactly the dependency paths reaching requested terminal
-        // sectors. This graph test is valid even for a caller's nontriangular
-        // DAG; it does not assume that every rewrite lowers the sector.
-        let mut retained = BTreeSet::new();
-        for node in &order {
-            let keep = if let Some(terms) = self.reduction.rules.get(node) {
-                terms.keys().any(|child| retained.contains(child))
-            } else {
-                node.0.iter().filter(|&&n| n > 0).count() >= minimum_lines
-            };
-            if keep {
-                retained.insert(node.clone());
-            }
-        }
-        Ok((order, retained))
+        dependency_plan(
+            &self.reduction.rules,
+            integrals,
+            minimum_lines,
+            self.context,
+        )
     }
 
     /// Apply newly available identities to an exact weighted frontier. Native

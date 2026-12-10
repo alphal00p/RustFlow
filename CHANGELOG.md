@@ -171,6 +171,20 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A raw symbolic build decides its search frontiers from finite-field images of its coefficients instead of their exact
+  expansion (`native::raw_support`). The raw graph keeps no expanded coefficient; the exact frontier expansion (forward
+  or backward substitution of every retained rule as a rational function on the builder's regulator fiber, or the
+  support probe with its exact proof of every zero image) only read off which terminal coefficients of the targets
+  do not vanish. Now the same retained dependency graph is evaluated modulo two word primes at pseudo-random points,
+  the regulator pinned to the image of its fiber value and the roots combined with pseudo-random weights, and the
+  terminals with a nonzero image in either form the frontier. A nonzero image proves a nonzero coefficient; a zero
+  image hides a nonzero one only if both primes divide it at their points. Such an integral would merely not be
+  searched yet: every replay checks that each surviving leaf was searched and reports an unsearched one, and the
+  family's graph is then extended by an exact search, so no reduction is accepted on modular evidence. A singular
+  point tries the next prime, and coefficients that are not rational functions of plain symbols (or two singular
+  primes of three) fall back to the exact expansion. Non-raw (sampled) solves are unchanged. The frontier of D187's
+  `amflow_boundary#8c07322c6b16` extension spent 47 s of its 77 s in exact forward substitution (33 s for one
+  level of 6,753 retained nodes and three roots).
 - Shared symbolic graphs replay exactly on their compact form. The retained subgraph of a request is laid out once as
   compressed rows over dense ranks (terminals in integral order, distinct coefficients of retained edges as dense
   local identifiers), instead of copying the reachable rules into ordered maps (`RawGraph::rules_of`) and expanding
