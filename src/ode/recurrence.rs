@@ -880,8 +880,16 @@ mod tests {
                 vec![zero; 3],
             ],
         )?;
-        let (generated, certificate) = proof(&system, &p.zero(), &vec![p.i(1); 3], 1)?;
+        // The MPFR kernel rounds 2^80 + 1 to 2^80 before subtracting 2^80.
+        crate::ode::FORCE_MPFR_RECURRENCE.with(|force| force.set(true));
+        let rounded = proof(&system, &p.zero(), &vec![p.i(1); 3], 1);
+        crate::ode::FORCE_MPFR_RECURRENCE.with(|force| force.set(false));
+        let (generated, certificate) = rounded?;
         assert_eq!(generated.derivative[0][0], p.zero());
+        assert!(certificate.bounds(p, &p.i(1)).unwrap()[0] >= p.real(1));
+        // The fixed-width generator rounds the whole sum once: it is exact.
+        let (generated, certificate) = proof(&system, &p.zero(), &vec![p.i(1); 3], 1)?;
+        assert_eq!(generated.derivative[0][0], p.i(1));
         assert!(certificate.bounds(p, &p.i(1)).unwrap()[0] >= p.real(1));
         Ok(())
     }
