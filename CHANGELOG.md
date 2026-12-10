@@ -171,6 +171,18 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A full Frobenius basis steps the columns of an eigenspace together through the orders. The columns of a
+  multi-column eigenspace share the shifted residue factorization at each order, which the column-by-column recurrence
+  kept for every order (`(order + 1) n^2` values per eigenspace, about 41.5 MB for a 54-master system at 402 bits and
+  order 80, held by each of 16 workers). Without a resonance at any order, the columns now advance one order at a time
+  with one factorization live; each column takes the same operations in the same order as on its own. An error is
+  that of the lowest failing column, as when the columns run one after another, and a resonance (or an error deciding
+  one) keeps the column-by-column course.
+  - Tests compare stepped columns bit for bit with columns computed one by one (without retained factorizations) on
+    five systems (semisimple, symbolic, Jordan, mixed and resonant eigenspaces) at three precision/order pairs and
+    three parameter values, with at most one live factorization; and compare errors and visited columns under
+    rejected rows and refused columns, including failures of a later column before an earlier one.
+  - The D187 sample above is byte-identical.
 - The boundary constraint solve works on sparse rows. `FrobeniusBasis::match_region_constants` builds each constraint
   row from the entries of the columns in its exponent class (`numeric::ConstraintRow`) instead of a dense row over all
   columns, and `numeric::solve_sparse_constraints` eliminates each connected block of columns densely instead of the

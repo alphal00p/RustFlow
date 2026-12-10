@@ -474,6 +474,156 @@ impl PreparedFrobenius {
                     }
                 }
             }
+            // A full basis solves every column of an eigenspace with the same
+            // factorization at each order. Without a resonance, step the
+            // columns together through the orders, so that one factorization
+            // is live instead of one per order. Each column takes the same
+            // operations in the same order as on its own; an error is that
+            // of the lowest failing column, as when the columns run one after
+            // another. A resonance, or an error deciding one, keeps the
+            // column-by-column course.
+            let mut stepped = retain_solvers && !contracted && space.leading.len() > 1;
+            for k in 1..=order {
+                if !stepped {
+                    break;
+                }
+                stepped = matches!(resonance_at(k), Ok(false));
+            }
+            if stepped {
+                let columns = space.leading.len();
+                let mut states = Vec::with_capacity(columns);
+                let mut failure = None;
+                for column in 0..columns {
+                    let state = (|| -> Result<(Vec<Vec<Vec<D::Scalar>>>, usize)> {
+                        context.cancellation.check()?;
+                        let mut leading = space.leading[column]
+                            .iter()
+                            .map(|log| {
+                                log.iter()
+                                    .map(|x| domain.evaluate(x))
+                                    .collect::<Result<Vec<_>>>()
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        while leading.len() > 1 && leading.last().unwrap().iter().all(|v| v == &zero) {
+                            leading.pop();
+                        }
+                        let logs = leading.len();
+                        domain.preflight_column(n, order, logs)?;
+                        Ok((vec![leading], logs))
+                    })();
+                    match state {
+                        Ok(state) => states.push(state),
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                for k in 1..=order {
+                    if states.is_empty() {
+                        break;
+                    }
+                    let mut solver: Option<D::Solver> = None;
+                    for c in 0..states.len() {
+                        let (coefficients, logs) = &mut states[c];
+                        let step = (|| -> Result<()> {
+                            context.cancellation.check()?;
+                            debug_assert!(!resonance_at(k)?);
+                            let mut rhs;
+                            if let Some(rows) = &polynomial_rows {
+                                rhs = match domain.polynomial_rhs(
+                                    rows,
+                                    coefficients,
+                                    k,
+                                    &exponent,
+                                    n,
+                                    *logs,
+                                ) {
+                                    Some(rhs) => rhs,
+                                    None => polynomial_rhs(
+                                        domain,
+                                        rows,
+                                        coefficients,
+                                        k,
+                                        &exponent,
+                                        n,
+                                        *logs,
+                                    ),
+                                };
+                            } else {
+                                rhs = vec![vec![domain.zero(); n]; *logs];
+                                for j in 1..=k {
+                                    for (l, previous) in coefficients[k - j].iter().enumerate() {
+                                        for &(i, column, value) in &sparse[j] {
+                                            if previous[column] != zero {
+                                                rhs[l][i] = domain.add(
+                                                    &rhs[l][i],
+                                                    &domain.mul(value, &previous[column]),
+                                                );
+                                                domain.check_value(&rhs[l][i])?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let mut next = vec![Vec::new(); *logs];
+                            if solver.is_none() {
+                                let residue = prepared_residue
+                                    .get_or_insert_with(|| domain.residue(&a[0], &self.blocks));
+                                let shift = domain.add(&exponent, &domain.integer(k as i64));
+                                solver = Some(domain.shifted_solver(
+                                    residue,
+                                    &shift,
+                                    &self.blocks,
+                                    context,
+                                )?);
+                            }
+                            let solver = solver.as_ref().unwrap();
+                            for l in (0..*logs).rev() {
+                                if l + 1 < *logs {
+                                    for i in 0..n {
+                                        rhs[l][i] = domain.sub(
+                                            &rhs[l][i],
+                                            &domain.scale(&next[l + 1][i], (l + 1) as i64, 1),
+                                        );
+                                    }
+                                }
+                                next[l] = domain.solve(solver, &rhs[l])?;
+                            }
+                            while next.len() > 1
+                                && next.last().unwrap().iter().all(|v| domain.insignificant(v))
+                            {
+                                next.pop();
+                            }
+                            domain.check_rows(&next)?;
+                            *logs = (*logs).max(next.len());
+                            domain.preflight_column(n, order, *logs)?;
+                            coefficients.push(next);
+                            Ok(())
+                        })();
+                        if let Err(error) = step {
+                            // Later columns would not have started.
+                            states.truncate(c);
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                for (column, (coefficients, _)) in states.into_iter().enumerate() {
+                    visitor(
+                        first_column + column..first_column + column + 1,
+                        RecurrenceColumn {
+                            exponent: lambda.clone(),
+                            coefficients,
+                        },
+                    )?;
+                }
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                first_column += space.leading.len();
+                continue;
+            }
             let mut solvers = (0..=order)
                 .map(|_| None)
                 .collect::<Vec<Option<D::Solver>>>();
@@ -934,6 +1084,10 @@ fn numerical_polynomial_rhs(
     }
     rhs
 }
+
+#[cfg(test)]
+#[path = "stepped_tests.rs"]
+mod stepped_tests;
 
 #[cfg(all(test, feature = "native"))]
 mod tests {
