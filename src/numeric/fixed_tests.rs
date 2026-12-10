@@ -152,7 +152,7 @@ fn round_trip<const L: usize>(bits: u32, seed: u64) {
     assert!(Real::<L>::from_mpfr(&Mpfr::with_val(bits, f64::NAN)).is_none());
     assert!(Real::<L>::from_mpfr(&Mpfr::with_val(bits, f64::INFINITY)).is_none());
     // A narrower value converts exactly, and fits any wider precision.
-    let narrow = random(&mut rng, 70, -3, 3, 0, false);
+    let narrow = random(&mut rng, 70.min(bits), -3, 3, 0, false);
     let fixed = Real::<L>::from_mpfr(&narrow).unwrap();
     assert_eq!(fixed.to_mpfr(bits), narrow);
 }
