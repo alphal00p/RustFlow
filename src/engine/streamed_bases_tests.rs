@@ -1,4 +1,4 @@
-//! The streamed endpoint basis answers its consumers as the
+//! The streamed endpoint and check bases answer their consumers as the
 //! full basis does: the same orders, prefix and point values bit for bit,
 //! including after a retreat to another point, and a source-defect
 //! decision that agrees away from the rounding level.
@@ -95,5 +95,51 @@ fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
         }
     }
     assert!(passes > 30);
+    Ok(())
+}
+
+#[test]
+fn streamed_check_points_are_the_full_basis_values() -> Result<()> {
+    let context = RunContext::default();
+    let mut compared = 0;
+    for (index, (system, parameter)) in systems().into_iter().enumerate() {
+        let prepared = system.prepare_frobenius(&context)?;
+        let (digits, order) = (40, 16);
+        let p = Precision::decimal(digits)?;
+        let w = Precision { bits: p.bits + 96 };
+        for values in samples(parameter, p) {
+            let label = format!("system {index}, {values:?}");
+            let wide = values
+                .iter()
+                .map(|(k, v)| (k.clone(), C::new(w.real(0) + &v.re, w.real(0) + &v.im)))
+                .collect::<ahash::HashMap<_, _>>();
+            let z = [(1, 7, 1, 11), (-1, 5, 1, 9), (1, 3, -1, 4), (0, 1, 1, 8)]
+                .map(|(a, b, c, d)| C::new(w.real(a) / b, w.real(c) / d));
+            let streamed =
+                stream_points(&prepared, p, &values, order, &context, &z, w, &wide, |_| Ok(()))?
+                    .expect("complex points stream");
+            let mut full = prepared.evaluate(p, &values, order, &context)?;
+            full.precision = w;
+            let full = CheckBasis::Full(full);
+            assert_eq!(streamed.exponents(), full.exponents(), "{label}");
+            for (i, z) in z.iter().enumerate() {
+                assert!(
+                    same_matrix(&streamed.matrix(i, z, &wide)?, &full.matrix(i, z, &wide)?),
+                    "{label}, point {i}"
+                );
+                compared += 1;
+            }
+            let real = [C::new(w.real(1) / 2, w.real(0))];
+            let none = |z: &[C], fails: bool| {
+                stream_points(&prepared, p, &values, order, &context, z, w, &wide, |_| {
+                    if fails { Err(Error::Numerical("unlifted".into())) } else { Ok(()) }
+                })
+                .map(|s| s.is_none())
+            };
+            assert!(none(&real, false)?, "{label}");
+            assert!(none(&z, true)?, "{label}");
+        }
+    }
+    assert!(compared > 40);
     Ok(())
 }

@@ -1,12 +1,12 @@
 //! Flow bases streamed to the consumers that read them.
 //!
-//! A flow's physical endpoint basis is read only at its matching points,
-//! through a source-defect check there, and (for the projection) through its
-//! lowest orders. Its consumers state these up front and the basis streams
-//! past them ([`crate::frobenius::stream`]) instead of being held whole. A
-//! point where the full evaluation would take its real Horner form, an
-//! exponent that does not lift, or a transformation that fails to evaluate
-//! keeps the full basis.
+//! A flow's physical endpoint basis and the regenerated basis of a nearer
+//! infinity match are read only at a few points, through a source-defect
+//! check there, and (for the projection) through their lowest orders. Their
+//! consumers state these up front and the basis streams past them
+//! ([`crate::frobenius::stream`]) instead of being held whole. A point where
+//! the full evaluation would take its real Horner form, an exponent that does
+//! not lift, or a transformation that fails to evaluate keeps the full basis.
 use super::endpoint_match::{EndpointBasis, truncated_powers};
 use crate::frobenius::defect::DefectRows;
 use crate::frobenius::stream::{DefectRequest, Digest, PointRequest};
@@ -214,6 +214,84 @@ impl EndpointBasis for StreamedEndpoint<'_> {
         }
         latest.2.defect(0, rows, constants, tolerance)?.deficit()
     }
+}
+
+/// A regenerated basis as a nearer infinity match reads it: its exponents
+/// and its values at the candidate points, or the full basis.
+pub(super) enum CheckBasis {
+    Full(FrobeniusBasis),
+    Points {
+        exponents: Vec<Atom>,
+        digest: Digest,
+    },
+}
+
+impl CheckBasis {
+    pub(super) fn exponents(&self) -> Vec<&Atom> {
+        match self {
+            Self::Full(basis) => basis.columns.iter().map(|c| &c.exponent).collect(),
+            Self::Points { exponents, .. } => exponents.iter().collect(),
+        }
+    }
+
+    /// The values at point `index` of the requested points: at `z` with
+    /// `parameters`, for a full basis at its own precision.
+    pub(super) fn matrix(
+        &self,
+        index: usize,
+        z: &C,
+        parameters: &ahash::HashMap<Atom, C>,
+    ) -> Result<Vec<Vec<C>>> {
+        match self {
+            Self::Full(basis) => basis.evaluate(z, parameters),
+            Self::Points { digest, .. } => digest.matrix(index),
+        }
+    }
+}
+
+/// Stream the basis [`PreparedFrobenius::evaluate`] gives at `precision`
+/// and `order` to the points `z` (evaluated at `w` with `w_parameters`).
+/// `lift` lifts and checks the exponents of a basis without coefficients.
+/// `Ok(None)` when the full basis must be evaluated instead.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_points(
+    preparation: &PreparedFrobenius,
+    precision: Precision,
+    parameters: &ahash::HashMap<Atom, C>,
+    order: usize,
+    context: &RunContext,
+    points: &[C],
+    w: Precision,
+    w_parameters: &ahash::HashMap<Atom, C>,
+    lift: impl FnOnce(&mut FrobeniusBasis) -> Result<()>,
+) -> Result<Option<CheckBasis>> {
+    let requests = points
+        .iter()
+        .map(|z| PointRequest {
+            precision: w,
+            parameters: w_parameters.clone(),
+            z: z.clone(),
+            cut: None,
+        })
+        .collect::<Vec<_>>();
+    if requests.iter().any(PointRequest::may_be_real) {
+        return Ok(None);
+    }
+    let Some(stream) = preparation.stream(precision, parameters, order, context)? else {
+        return Ok(None);
+    };
+    let mut lifted = skeleton(stream.exponents(), precision);
+    if lift(&mut lifted).is_err() {
+        return Ok(None);
+    }
+    let exponents = lifted
+        .columns
+        .into_iter()
+        .map(|c| c.exponent)
+        .collect::<Vec<_>>();
+    let mut digest = Digest::new(exponents.clone(), 0, requests, Vec::new());
+    stream.run(&mut digest)?;
+    Ok(Some(CheckBasis::Points { exponents, digest }))
 }
 
 #[cfg(test)]

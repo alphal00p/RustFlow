@@ -789,7 +789,7 @@ impl PreparedFlow {
         let mut remaining = path.as_slice();
         if candidate.is_empty() {
             drop(infinity);
-        } else if let Some(matched) = infinity_match::check_point(
+        } else if let Some(matched) = infinity_match::check_point_at(
             infinity,
             &constants,
             &candidate,
@@ -798,7 +798,37 @@ impl PreparedFlow {
             eps,
             options,
             Some(&infinity_rows),
-            regenerate,
+            // The check reads the regenerated basis only at its candidate
+            // points: stream it there unless a point needs the full basis.
+            |precision, order, points| {
+                let parameters = ahash::HashMap::from_iter([(
+                    Atom::var(self.family.epsilon),
+                    precision.rational(eps),
+                )]);
+                let streamed = streamed_bases::stream_points(
+                    &preparation,
+                    precision,
+                    &parameters,
+                    order,
+                    context,
+                    points.z,
+                    points.w,
+                    points.parameters,
+                    |basis| {
+                        if self.lift_exponents(basis, allow_unmatched)? != unmatched {
+                            return Err(Error::Numerical(
+                                "infinity exponent classes changed under arithmetic refinement"
+                                    .into(),
+                            ));
+                        }
+                        ensure_generic_indicial(basis, &parameters)
+                    },
+                )?;
+                match streamed {
+                    Some(basis) => Ok(basis),
+                    None => regenerate(precision, order).map(streamed_bases::CheckBasis::Full),
+                }
+            },
         )? {
             let points = &candidate[matched.index];
             let skip = points.first_waypoint;

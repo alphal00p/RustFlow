@@ -6,6 +6,7 @@
 //! from the local transport tolerance and the series order. If the check fails
 //! there, the match retreats geometrically outward on the same contour before
 //! the outer starting point is retained.
+use super::streamed_bases::CheckBasis;
 use crate::frobenius::defect::{DefectRows, defect_deficit};
 use crate::{ComplexFloat as C, Error, FlowOptions, Precision, Result, frobenius::FrobeniusBasis};
 use symbolica::domains::float::Float;
@@ -225,6 +226,15 @@ pub(super) struct Matched {
     pub(super) values: Vec<C>,
 }
 
+/// The points at which [`check_point_at`] reads its regenerated basis: the
+/// coordinates `z = 1/eta` of each candidate's start and reference, in
+/// candidate order, evaluated at `w` with `parameters`.
+pub(super) struct CheckPoints<'a> {
+    pub(super) z: &'a [C],
+    pub(super) w: Precision,
+    pub(super) parameters: &'a ahash::HashMap<Atom, C>,
+}
+
 /// Compare the matched solution at a cut to a second continuation from a
 /// distinct point farther out on the very same guarded contour. Keep both
 /// nominal error budgets; higher basis precision does not change either.
@@ -238,8 +248,11 @@ pub(super) struct Matched {
 /// only if the matched solution's source defect there, every omitted power
 /// included, stays within the local tolerance: a gap series agrees with
 /// its longer truncation and is still wrong.
+///
+/// `regenerate(high, order, points)` builds the refined basis; it may hold
+/// only its values at the stated `points`, the only ones the check reads.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_point(
+pub(super) fn check_point_at(
     original: FrobeniusBasis,
     constants: &[C],
     candidates: &[MatchingPoints],
@@ -248,7 +261,7 @@ pub(super) fn check_point(
     epsilon: &Rational,
     options: &FlowOptions,
     rows: Option<&DefectRows>,
-    regenerate: impl FnOnce(Precision, usize) -> Result<FrobeniusBasis>,
+    regenerate: impl FnOnce(Precision, usize, &CheckPoints<'_>) -> Result<CheckBasis>,
 ) -> Result<Option<Matched>> {
     if candidates.is_empty() {
         return Ok(None);
@@ -283,14 +296,34 @@ pub(super) fn check_point(
             .iter()
             .map(|c| c.exponent.clone())
             .collect();
-        let mut basis = regenerate(high, order)?;
-        if basis.columns.iter().map(|c| &c.exponent).ne(&exponents) {
+        let z = candidates
+            .iter()
+            .flat_map(|points| {
+                [
+                    w.div(&w.i(1), &points.start),
+                    w.div(&w.i(1), &points.reference),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut basis = regenerate(
+            high,
+            order,
+            &CheckPoints {
+                z: &z,
+                w,
+                parameters: &params,
+            },
+        )?;
+        if basis.exponents().into_iter().ne(&exponents) {
             return Ok(None);
         }
-        basis.precision = w;
+        if let CheckBasis::Full(basis) = &mut basis {
+            basis.precision = w;
+        }
+        let regenerated_at = |index: usize| basis.matrix(index, &z[index], &params);
         for (index, points) in candidates.iter().enumerate() {
             let low = weighted(w, &matrix_at(&original, &points.start)?, constants);
-            let at_cut = matrix_at(&basis, &points.start)?;
+            let at_cut = regenerated_at(2 * index)?;
             if !agrees(&weighted(w, &at_cut, constants), &low, nominal_bits / 5) {
                 continue;
             }
@@ -310,7 +343,7 @@ pub(super) fn check_point(
                 continue;
             }
             let reference = weighted(w, &matrix_at(&original, &points.reference)?, constants);
-            let at_reference = matrix_at(&basis, &points.reference)?;
+            let at_reference = regenerated_at(2 * index + 1)?;
             let fitted = crate::numeric::solve(w, at_reference.clone(), reference.clone())?;
             if agrees(
                 &weighted(w, &at_reference, &fitted),
@@ -333,6 +366,33 @@ pub(super) fn check_point(
         ) => Ok(None),
         result => result,
     }
+}
+
+/// [`check_point_at`] with a full regenerated basis.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_point(
+    original: FrobeniusBasis,
+    constants: &[C],
+    candidates: &[MatchingPoints],
+    working: Precision,
+    regulator: Symbol,
+    epsilon: &Rational,
+    options: &FlowOptions,
+    rows: Option<&DefectRows>,
+    regenerate: impl FnOnce(Precision, usize) -> Result<FrobeniusBasis>,
+) -> Result<Option<Matched>> {
+    check_point_at(
+        original,
+        constants,
+        candidates,
+        working,
+        regulator,
+        epsilon,
+        options,
+        rows,
+        |high, order, _| regenerate(high, order).map(CheckBasis::Full),
+    )
 }
 
 #[cfg(test)]
@@ -676,6 +736,35 @@ mod tests {
             |high: Precision, _| prepared.evaluate(high, &parameters, 80, &context),
         )?;
         assert_eq!(with.map(|m| m.index), Some(1));
+        // A regenerated basis streamed to the candidate points decides alike.
+        for (rows, expected) in [(None, 0), (Some(&rows), 1)] {
+            let streamed = check_point_at(
+                basis.clone(),
+                &constants,
+                &candidates,
+                p,
+                regulator,
+                &eps,
+                &opts,
+                rows,
+                |high, order, points| {
+                    assert_eq!(points.z.len(), 2 * candidates.len());
+                    Ok(super::super::streamed_bases::stream_points(
+                        &prepared,
+                        high,
+                        &parameters,
+                        order.min(80),
+                        &context,
+                        points.z,
+                        points.w,
+                        points.parameters,
+                        |_| Ok(()),
+                    )?
+                    .expect("imaginary candidate points stream"))
+                },
+            )?;
+            assert_eq!(streamed.map(|m| m.index), Some(expected));
+        }
         // The outer start: a sealed start at |eta| = 8 is an accuracy error,
         // a movable one retreats once, to 32, and is kept there.
         let tolerance = p.tolerance(28);

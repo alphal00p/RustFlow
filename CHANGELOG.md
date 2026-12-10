@@ -210,6 +210,12 @@
     values there are bit-identical too.
   - The full basis is still evaluated when the exponents do not lift, the transformation fails to evaluate, or the
     point is real in `(0, 1]`.
+- A nearer infinity match streams its regenerated check basis to the candidate points.
+  - `infinity_match::check_point_at` states the coordinates it reads, the start and reference of each candidate
+    at the check precision. `streamed_bases::stream_points` then streams the +64-bit, order+16 basis to those
+    points instead of holding it.
+  - The values are bit-identical to `evaluate` of the full basis. A real coordinate, an exponent that does not
+    lift or a transformation that fails to evaluate regenerates the full basis as before.
 - Numerical Frobenius recurrences read only the nonzero terms of their polynomial rows.
   - The order-`k` right-hand side visited every coefficient of every row entry and tested it against zero.
     `frobenius::recurrence::sparse_rows` now reads an evaluation's rows once into their nonzero terms of positive

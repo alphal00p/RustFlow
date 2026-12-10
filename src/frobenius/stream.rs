@@ -324,7 +324,6 @@ impl Digest {
 
     /// The point values of request `index` without a cut, as
     /// [`FrobeniusBasis::evaluate`].
-    #[cfg(test)]
     pub(crate) fn matrix(&self, index: usize) -> Result<Vec<Vec<C>>> {
         debug_assert!(self.points[index].request.cut.is_none());
         Ok(self.split(index)?.0)
