@@ -373,6 +373,14 @@ pub(crate) mod kernel;
 #[path = "numeric/kernel_tests.rs"]
 mod kernel_tests;
 
+#[cfg(feature = "native")]
+#[path = "numeric/fixed.rs"]
+pub(crate) mod fixed;
+
+#[cfg(all(test, feature = "native"))]
+#[path = "numeric/fixed_tests.rs"]
+mod fixed_tests;
+
 /// Pivoted elimination, with all arithmetic at the chosen working precision.
 pub fn solve(
     p: Precision,
