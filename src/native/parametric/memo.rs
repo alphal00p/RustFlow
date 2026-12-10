@@ -456,6 +456,32 @@ thread_local! {
 }
 
 impl Memo {
+    /// Bytes currently charged to the tables, including the bound source.
+    pub(crate) fn charged(&self) -> usize {
+        self.budget.charged.load(Ordering::Relaxed)
+    }
+
+    /// Charged bytes and the hits, admissions and refusals of each table,
+    /// for progress reports.
+    pub(crate) fn report(&self) -> String {
+        let kind = |index: usize| {
+            let kind = &self.budget.kinds[index];
+            format!(
+                "{}/{}/{}",
+                kind.hits.load(Ordering::Relaxed),
+                kind.admitted.load(Ordering::Relaxed),
+                kind.refused.load(Ordering::Relaxed)
+            )
+        };
+        format!(
+            "{:.1} MB charged; hits/admitted/refused: rays {}, generic {}, batches {}",
+            self.charged() as f64 / 1e6,
+            kind(RAYS),
+            kind(GENERIC),
+            kind(BATCHES)
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn telemetry(&self) -> Telemetry {
         self.budget.telemetry()

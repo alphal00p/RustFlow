@@ -593,6 +593,73 @@ fn modular_frontier_support_builds_the_exact_frontier_graph() {
     }
 }
 
+/// Every raw search of a family shares the family's search memo, whichever
+/// sample (session) requests it: an extension requested by another sample
+/// finds the first build's searches there. The requesting samples' session
+/// memos are left to their own solves, and the family memo is released with
+/// the family's graph.
+#[test]
+fn raw_searches_of_a_family_share_one_search_memo() {
+    let family = sunrise();
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let sessions = [
+        Arc::new(crate::native::RayMemo::default()),
+        Arc::new(crate::native::RayMemo::default()),
+    ];
+    let request = |sample: usize, epsilon: Rational, targets: &[Integral]| {
+        let context = RunContext::default().with_native_ray_memo(&sessions[sample]);
+        DagBackend::new(&inner, profile, epsilon, dags.clone())
+            .reduce(&family, targets, &context)
+            .unwrap()
+    };
+    request(
+        0,
+        Rational::from((1, 10)),
+        &[Integral(vec![2, 1, 1, -1, 0])],
+    );
+    let entry = only_entry(&dags);
+    let memo = entry.memo.lock().unwrap().clone().expect("family memo");
+    let first = memo.telemetry();
+    assert!(
+        first.rays.admitted + first.batches.admitted > 0,
+        "{first:?}"
+    );
+    // Another sample extends the graph with a target of the same rays.
+    request(1, Rational::from((3, 7)), &[Integral(vec![3, 1, 1, -1, 0])]);
+    assert_eq!(dags.stats().extensions, 1);
+    let second = memo.telemetry();
+    assert!(
+        second.rays.hits + second.batches.hits > first.rays.hits + first.batches.hits,
+        "{second:?}"
+    );
+    for session in &sessions {
+        assert_eq!(session.charged(), 0);
+    }
+    assert_eq!(entry.memo_bytes().unwrap(), memo.charged());
+    // An evicted graph releases the family memo with it.
+    drop(memo);
+    let tight = Arc::new(SymbolicDags::new(1, 1));
+    let (outer, sample) = (Rational::from((1, 10)), Rational::from((1, 5)));
+    let context = RunContext::default();
+    DagBackend::new(&inner, profile, outer, tight.clone())
+        .reduce(&family, &[Integral(vec![2, 1, 1, -1, 0])], &context)
+        .unwrap();
+    DagBackend::new(&inner, profile, sample, tight.clone())
+        .reduce(&sunset(), &[Integral(vec![2, 2, 1])], &context)
+        .unwrap();
+    let entries = tight.entries.lock().unwrap();
+    let sunrise_entry = entries
+        .values()
+        .flatten()
+        .find(|(f, _, _)| f.name == family.name)
+        .map(|(_, _, e)| e.clone())
+        .unwrap();
+    assert!(sunrise_entry.current().unwrap().is_none());
+    assert!(sunrise_entry.memo.lock().unwrap().is_none());
+}
+
 /// Cancellation requested while leaf searches are shared stops the search
 /// with a cancellation error and leaves no open share behind.
 #[test]

@@ -150,6 +150,12 @@ struct DagEntry {
     // The target set requested next after each target set on earlier
     // fibers, replayed jointly with it on later ones.
     follow: Mutex<Follow>,
+    // Exact native search outcomes (fixed rays, generic numerator domains,
+    // batches) shared by every raw search of this family, whichever sample
+    // worker runs it: an extension re-solves the family's sectors and would
+    // otherwise repeat the searches of earlier rounds. Charged to the
+    // table's budget and released with the family's graph.
+    memo: Mutex<Option<Arc<crate::native::RayMemo>>>,
 }
 
 /// Predicted next requests of one family and the bytes they hold, charged
@@ -255,6 +261,32 @@ impl DagEntry {
     /// Forget the next requests, with the family's evicted graph.
     fn forget_predictions(&self) -> Result<()> {
         *self.follow.lock().map_err(poisoned)? = Follow::default();
+        Ok(())
+    }
+
+    /// The search memo of this family's raw searches.
+    fn search_memo(&self) -> Result<Arc<crate::native::RayMemo>> {
+        Ok(self
+            .memo
+            .lock()
+            .map_err(poisoned)?
+            .get_or_insert_with(Default::default)
+            .clone())
+    }
+
+    /// Bytes charged to the family's search memo.
+    fn memo_bytes(&self) -> Result<usize> {
+        Ok(self
+            .memo
+            .lock()
+            .map_err(poisoned)?
+            .as_ref()
+            .map_or(0, |memo| memo.charged()))
+    }
+
+    /// Release the search memo, with the family's evicted graph.
+    fn forget_memo(&self) -> Result<()> {
+        self.memo.lock().map_err(poisoned)?.take();
         Ok(())
     }
 }
@@ -608,7 +640,9 @@ impl SymbolicDags {
         let mut total = 0usize;
         for (_, _, entry) in entries.values().flatten() {
             let dag = entry.current()?;
-            let bytes = dag.as_ref().map_or(0, |dag| dag.bytes) + entry.predictor_bytes()?;
+            let bytes = dag.as_ref().map_or(0, |dag| dag.bytes)
+                + entry.predictor_bytes()?
+                + entry.memo_bytes()?;
             graphs += usize::from(dag.is_some());
             if bytes > 0 {
                 total += bytes;
@@ -627,6 +661,7 @@ impl SymbolicDags {
             if let Ok(_building) = entry.build.try_lock() {
                 let had = entry.snapshot.lock().map_err(poisoned)?.take().is_some();
                 entry.forget_predictions()?;
+                entry.forget_memo()?;
                 total -= bytes;
                 evicted += usize::from(had);
             }
@@ -929,6 +964,10 @@ impl<'a> DagBackend<'a> {
         let backend = self.profile.backend;
         let substitution = self.profile.substitution;
         let overrides_before = crate::native::probe_override_events();
+        // Every raw search of the family shares one memo, not the requesting
+        // sample's session memo.
+        let memo = entry.search_memo()?;
+        let search_context = context.with_native_ray_memo(&memo);
         let searched = detached(|| {
             let mut raw = RawSearch {
                 frontier: fiber.clone(),
@@ -936,7 +975,7 @@ impl<'a> DagBackend<'a> {
                 visited: BTreeSet::new(),
             };
             let reduction =
-                backend.search_raw(family, &missing, context, substitution, &mut raw)?;
+                backend.search_raw(family, &missing, &search_context, substitution, &mut raw)?;
             Ok((reduction, raw.visited))
         });
         drop(permit);
@@ -968,7 +1007,7 @@ impl<'a> DagBackend<'a> {
         }
         context.emit(Progress::Stage {
             name: format!(
-                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients",
+                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}",
                 if extending { "extended" } else { "built" },
                 entry.label,
                 fiber.value,
@@ -980,6 +1019,7 @@ impl<'a> DagBackend<'a> {
                 dag.bytes as f64 / 1e6,
                 total as f64 / 1e6,
                 dag.graph.distinct_coefficients(),
+                memo.report(),
             ),
         })?;
         Ok(dag)

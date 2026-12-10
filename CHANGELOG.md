@@ -171,6 +171,16 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- Every raw search of a family shares one search memo (fixed rays, four-line generic numerator domains and
+  `solve_numeric_cases` batches, as a session memo holds them), kept by the family's entry in the shared graph table.
+  A raw search used the session memo of whichever sample requested it, so each extension of a family, usually
+  requested by another sample, searched again what the family's earlier builds had already searched: D187's
+  `amflow_boundary_single_mass_child#06ce0523bd1f` ran the same 24 s generic domain search in each of its three
+  extensions (the last one covered none of its 6 targets), on three different sample workers. The family memo is
+  bound like a session memo (typed family fingerprint, no regulator value, source rows, zero census, depth), so every
+  hit is the exact outcome of an identical search. Its charged bytes count toward the table's 4 GiB graph budget and it
+  is released with the family's graph on eviction. The samples' session memos are left to their own (sampled) solves.
+  A build's progress report ends with the family memo's charge and its hits, admissions and refusals per table.
 - A raw symbolic build decides its search frontiers from finite-field images of its coefficients instead of their exact
   expansion (`native::raw_support`). The raw graph keeps no expanded coefficient; the exact frontier expansion (forward
   or backward substitution of every retained rule as a rational function on the builder's regulator fiber, or the
