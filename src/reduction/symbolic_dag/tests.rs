@@ -495,12 +495,20 @@ fn native_searches_shared_with_idle_workers_reproduce_the_serial_graph() {
     let build = |family: &IntegralFamily, targets: &[Integral], helpers: usize| {
         let dags = Arc::new(SymbolicDags::with_helpers(1, usize::MAX, helpers));
         dags.attach_pool(&pool);
-        let context = RunContext::default().with_symbolic_dags(&dags);
+        let (context, stages) = staged(RunContext::default());
+        let context = context.with_symbolic_dags(&dags);
         let flow = prepare(family, targets, &Rational::from((1, 10)), &context);
         let dag = only_entry(&dags).current().unwrap().unwrap();
         let helped = dags.board().helped.load(Ordering::Relaxed);
         let copies = dags.board().copies_built.load(Ordering::Relaxed);
-        (flow, dag.graph.to_parts(), helped, copies)
+        // Levels whose sectors were prepared together.
+        let levels = stages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("level parametric preparation"))
+            .count();
+        (flow, dag.graph.to_parts(), helped, copies, levels)
     };
     // The sunrise has sectors with several denominator rays; the small
     // vacuum sunset may have nothing to share.
@@ -512,9 +520,16 @@ fn native_searches_shared_with_idle_workers_reproduce_the_serial_graph() {
             false,
         ),
     ] {
-        let (serial_flow, (serial, serial_visited), none, no_copies) = build(&family, &targets, 0);
-        let (flow, (shared, visited), helped, copies) = build(&family, &targets, 3);
-        assert_eq!((none, no_copies), (0, 0));
+        let (serial_flow, (serial, serial_visited), none, no_copies, serial_levels) =
+            build(&family, &targets, 0);
+        let (flow, (shared, visited), helped, copies, levels) = build(&family, &targets, 3);
+        assert_eq!((none, no_copies, serial_levels), (0, 0, 0));
+        // The sunrise's levels have several sectors, prepared together.
+        assert!(
+            !shares || levels > 0,
+            "{}: no level preparation",
+            family.name
+        );
         assert!(!shares || helped > 0, "{}: nothing was shared", family.name);
         // Helpers searched rays with their own copies of the sources.
         assert!(!shares || copies > 0, "{}: no copies", family.name);

@@ -171,6 +171,17 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The sectors of one search level prepare their parametric rules together when the search shares work with other fit
+  workers. Symmetry rules are applied first for every sector of the level, then every missing four-line generic
+  numerator domain of every sector is searched concurrently, then every missing fixed ray of every sector, each set
+  on the owner and any blocked or idle workers (with their own copies of the sources and sector solvers). Before, a
+  level's sectors were prepared one after the other and only one sector's rays ran concurrently, so the level took
+  the sum of its sectors' generic searches and longest rays: in D186's `part0` build 48 s against 9 s for the
+  longest sector of each level. `Bank::prepare` is split into `wants_generic`/`search_generic`/`install_generic`
+  and `missing_rays`/`search_missing_ray`/`install_rays`; outcomes are installed per sector in the order of its
+  serial preparation, whose own call then finds nothing left to search, so the rules, guards, visited set and
+  counters equal a serial pass (symmetry and parametric rules never share a target). A level reports
+  `level parametric preparation: <sectors> sectors, <domains> generic domains, <rays> rays in <ms> ms`.
 - Every raw search of a family shares one search memo (fixed rays, four-line generic numerator domains and
   `solve_numeric_cases` batches, as a session memo holds them), kept by the family's entry in the shared graph table.
   A raw search used the session memo of whichever sample requested it, so each extension of a family, usually

@@ -281,32 +281,69 @@ impl<'a, const N: usize> Bank<'a, N> {
         solver: &SectorSolver<'_, N>,
         depth: u32,
     ) {
+        if self.wants_generic(sources, solver, depth) {
+            let searched = Self::search_generic(solver, depth);
+            self.install_generic(searched, sources, solver, depth);
+        }
+    }
+
+    /// Whether this bank still needs a fresh search of its sector's generic
+    /// numerator domains: a four-line sector whose domains are neither
+    /// installed nor shared by the session. A shared outcome is installed.
+    pub fn wants_generic(
+        &mut self,
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) -> bool {
         // Four-line paper sectors benefit from shared numerator domains as
         // well as shorter RHSs. Three-line measurements instead favored fixed
         // rays, so retain that strategy outside this measured tier.
-        if self.generic.is_none() && solver.ordering().sector().iter().filter(|&&v| v).count() == 4
+        if self.generic.is_some() || solver.ordering().sector().iter().filter(|&&v| v).count() != 4
         {
-            // The session shares only deterministic domain outcomes. `apply`
-            // re-checks every guard and descent for each target, as for rays.
-            let shared = self
-                .memo
-                .as_ref()
-                .filter(|memo| memo.accepts(sources, solver, depth));
-            if let Some(rules) = shared.and_then(|memo| memo.find_generic(&self.order)) {
-                self.generic = Some(memo::Rules::Shared(rules));
-            } else {
-                let started = std::time::Instant::now();
-                let ((rules, deterministic), permit) =
-                    memo::solve_generic_checked(solver, depth, 32);
-                self.domains += 1;
-                self.generic = Some(match (shared, permit) {
-                    (Some(memo), Some(permit)) if deterministic => {
-                        memo.admit_generic(&self.order, rules, started.elapsed(), permit)
-                    }
-                    _ => memo::Rules::Local(rules),
-                });
-            }
+            return false;
         }
+        let shared = self
+            .memo
+            .as_ref()
+            .filter(|memo| memo.accepts(sources, solver, depth));
+        if let Some(rules) = shared.and_then(|memo| memo.find_generic(&self.order)) {
+            self.generic = Some(memo::Rules::Shared(rules));
+            return false;
+        }
+        true
+    }
+
+    /// One fresh, closed search of a sector's generic numerator domains.
+    /// Independent of every bank, so the searches of distinct sectors may
+    /// run concurrently, with solvers equal to the bank's.
+    pub fn search_generic(solver: &SectorSolver<'_, N>, depth: u32) -> GenericSearch<N> {
+        let started = std::time::Instant::now();
+        let searched = memo::solve_generic_checked(solver, depth, 32);
+        (searched, started.elapsed())
+    }
+
+    /// Install the outcome of a fresh generic search. The session shares
+    /// only deterministic domain outcomes; `apply` re-checks every guard and
+    /// descent for each target, as for rays.
+    pub fn install_generic(
+        &mut self,
+        (((rules, deterministic), permit), elapsed): GenericSearch<N>,
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) {
+        let shared = self
+            .memo
+            .as_ref()
+            .filter(|memo| memo.accepts(sources, solver, depth));
+        self.domains += 1;
+        self.generic = Some(match (shared, permit) {
+            (Some(memo), Some(permit)) if deterministic => {
+                memo.admit_generic(&self.order, rules, elapsed, permit)
+            }
+            _ => memo::Rules::Local(rules),
+        });
     }
 
     fn ray_of(solver: &SectorSolver<'_, N>, target: [i16; N]) -> [Option<i16>; N] {
@@ -383,6 +420,23 @@ impl<'a, const N: usize> Bank<'a, N> {
             return Ok(());
         }
         self.ensure_generic(sources, solver, depth);
+        let missing = self.missing_rays(targets, sources, solver, depth)?;
+        self.prepare_rays(missing, sources, solver, depth, map)
+    }
+
+    /// The rays `prepare` would search for `targets`, in its order, once the
+    /// generic domains are prepared: those of targets no generic domain
+    /// covers, neither installed nor shared by the session (shared ones are
+    /// installed). At an invalid generic rule, the rays before that target:
+    /// the serial pass reports the error there.
+    pub fn missing_rays(
+        &mut self,
+        targets: &[[i16; N]],
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) -> Result<Vec<[Option<i16>; N]>, SolverError> {
+        self.check_binding(sources, solver)?;
         let mut missing = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for &target in targets {
@@ -395,8 +449,7 @@ impl<'a, const N: usize> Bank<'a, N> {
                             break;
                         }
                         Ok(None) => {}
-                        // The serial pass reports this error at this target.
-                        Err(_) => return self.prepare_rays(missing, sources, solver, depth, map),
+                        Err(_) => return Ok(missing),
                     }
                 }
                 if covered {
@@ -411,7 +464,23 @@ impl<'a, const N: usize> Bank<'a, N> {
                 missing.push(ray);
             }
         }
-        self.prepare_rays(missing, sources, solver, depth, map)
+        Ok(missing)
+    }
+
+    /// Install the outcomes of fresh searches of `rays` ([`Self::missing_rays`])
+    /// in their order; a skipped search is left to the serial pass.
+    pub fn install_rays(
+        &mut self,
+        rays: impl IntoIterator<Item = ([Option<i16>; N], Option<RaySearch<N>>)>,
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) {
+        for (ray, outcome) in rays {
+            if let Some(outcome) = outcome {
+                self.install(ray, outcome, sources, solver, depth);
+            }
+        }
     }
 
     fn prepare_rays(
@@ -428,20 +497,25 @@ impl<'a, const N: usize> Bank<'a, N> {
         if missing.is_empty() {
             return Ok(());
         }
-        // An invalid ray is left to the serial pass, which reports it.
         // `map` may search with another solver equal to `solver`.
         let search = |solver: &SectorSolver<'_, N>, ray: &[Option<i16>; N]| {
-            let case = CoordinateCase::new(*ray).ok()?;
-            Some(search_ray(solver, case.into(), depth))
+            Self::search_missing_ray(solver, ray, depth)
         };
         let searched = map(&missing, &search);
         // A skipped (invalid or cancelled) search is left to the serial pass.
-        for (ray, outcome) in missing.into_iter().zip(searched) {
-            if let Some(outcome) = outcome {
-                self.install(ray, outcome, sources, solver, depth);
-            }
-        }
+        self.install_rays(missing.into_iter().zip(searched), sources, solver, depth);
         Ok(())
+    }
+
+    /// One fresh search of a missing ray, independent of every bank. An
+    /// invalid ray is not searched: the serial pass reports it.
+    pub fn search_missing_ray(
+        solver: &SectorSolver<'_, N>,
+        ray: &[Option<i16>; N],
+        depth: u32,
+    ) -> Option<RaySearch<N>> {
+        let case = CoordinateCase::new(*ray).ok()?;
+        Some(search_ray(solver, case.into(), depth))
     }
 
     /// The rule `try_reduce` would apply to `target`, without searching:
@@ -531,6 +605,13 @@ pub(super) enum Lookup<const N: usize> {
     /// The target's ray (or the sector's domains) has not been searched.
     Unprepared,
 }
+
+/// The outcome of one fresh generic numerator-domain search (its rules and
+/// whether they are deterministic), its probe provenance and its duration.
+pub(super) type GenericSearch<const N: usize> = (
+    ((Vec<SectorRule<N>>, bool), Option<memo::ProbePermit>),
+    std::time::Duration,
+);
 
 /// The outcome of one fresh ray search and its probe provenance.
 pub(super) type RaySearch<const N: usize> = (

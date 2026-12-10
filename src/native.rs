@@ -152,6 +152,132 @@ fn search_with_own_solver<const N: usize, R>(
     })
 }
 
+/// Prepare the parametric banks of one level's sectors at once, from the
+/// cases symmetry left them (`remaining`, in sector order): first every
+/// missing generic numerator domain, then every missing ray of every sector,
+/// each set searched concurrently by the shared workers. Outcomes are
+/// installed per sector in the order of its serial preparation, so the
+/// per-sector pass that follows (whose own preparation then finds nothing
+/// left to search) yields the rules, guards and counters of a serial pass. A
+/// skipped (cancelled) search is left to that pass.
+#[allow(clippy::too_many_arguments)]
+fn prepare_level<'a, const N: usize, C>(
+    remaining: &[([bool; N], Vec<CoordinateCase<N>>)],
+    solvers: &BTreeMap<[bool; N], SectorSolver<'_, N>>,
+    solver_configs: &BTreeMap<[bool; N], SectorConfig<N>>,
+    banks: &mut BTreeMap<[bool; N], parametric::Bank<'a, N>>,
+    sources: &'a SourceSystem<N>,
+    memo: Option<parametric::memo::BoundSource<'a, N>>,
+    shared: &parallel::Workers<'_>,
+    copy_key: [u8; 32],
+    copy_sources: &C,
+    depth: u32,
+    context: &RunContext,
+) -> Result<()>
+where
+    C: Fn() -> Option<SourceSystem<N>> + Sync,
+{
+    let sectors = remaining
+        .iter()
+        .filter(|(_, cases)| !cases.is_empty())
+        .map(|(sector, _)| *sector)
+        .collect::<Vec<_>>();
+    // One sector's own preparation already searches its rays concurrently.
+    if sectors.len() < 2 {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    for sector in &sectors {
+        let solver = &solvers[sector];
+        banks.entry(*sector).or_insert_with(|| {
+            #[cfg(test)]
+            level_hooks::built(&level_hooks::BANKS, sector);
+            parametric::Bank::new(sources, solver, memo)
+        });
+    }
+    let wanted = sectors
+        .iter()
+        .copied()
+        .filter(|sector| {
+            banks
+                .get_mut(sector)
+                .is_some_and(|bank| bank.wants_generic(sources, &solvers[sector], depth))
+        })
+        .collect::<Vec<_>>();
+    let generics = shared.map_on(&wanted, |sector, helper| {
+        context.cancellation.check().ok()?;
+        let solver = &solvers[sector];
+        let search = |solver: &SectorSolver<'_, N>| parametric::Bank::search_generic(solver, depth);
+        Some(if helper {
+            search_with_own_solver(
+                shared,
+                copy_key,
+                copy_sources,
+                *sector,
+                solver_configs.get(sector),
+                solver,
+                search,
+            )
+        } else {
+            search(solver)
+        })
+    });
+    for (sector, searched) in wanted.iter().zip(generics) {
+        if let (Some(bank), Some(searched)) = (banks.get_mut(sector), searched) {
+            bank.install_generic(searched, sources, &solvers[sector], depth);
+        }
+    }
+    context.cancellation.check()?;
+    let mut rays = Vec::new();
+    for (sector, cases) in remaining {
+        let Some(bank) = banks.get_mut(sector) else {
+            continue;
+        };
+        // A sector still missing its domains prepares serially.
+        if cases.is_empty() || bank.wants_generic(sources, &solvers[sector], depth) {
+            continue;
+        }
+        let targets = cases
+            .iter()
+            .map(|case| std::array::from_fn(|i| case.integral().powers()[i].value()))
+            .collect::<Vec<[i16; N]>>();
+        let missing = bank
+            .missing_rays(&targets, sources, &solvers[sector], depth)
+            .map_err(native_error)?;
+        rays.extend(missing.into_iter().map(|ray| (*sector, ray)));
+    }
+    let outcomes = shared.map_on(&rays, |(sector, ray), helper| {
+        context.cancellation.check().ok()?;
+        let solver = &solvers[sector];
+        if !helper {
+            return parametric::Bank::search_missing_ray(solver, ray, depth);
+        }
+        search_with_own_solver(
+            shared,
+            copy_key,
+            copy_sources,
+            *sector,
+            solver_configs.get(sector),
+            solver,
+            |own| parametric::Bank::search_missing_ray(own, ray, depth),
+        )
+    });
+    let searched_rays = rays.len();
+    for ((sector, ray), outcome) in rays.into_iter().zip(outcomes) {
+        if let Some(bank) = banks.get_mut(&sector) {
+            bank.install_rays([(ray, outcome)], sources, &solvers[&sector], depth);
+        }
+    }
+    context.emit(Progress::Stage {
+        name: format!(
+            "level parametric preparation: {} sectors, {} generic domains, {searched_rays} rays in {} ms",
+            sectors.len(),
+            wanted.len(),
+            started.elapsed().as_millis()
+        ),
+    })
+}
+
 fn native_error(error: impl std::fmt::Display) -> Error {
     Error::Reduction(error.to_string())
 }
@@ -1006,6 +1132,10 @@ fn solve<const N: usize>(
                     .push(CoordinateCase::new(target.map(Some)).map_err(native_error)?);
             }
             let mut jobs = Vec::new();
+            // Symmetry first, for every sector of the level, then the
+            // parametric pass. The two never share a target or any state,
+            // so the rules, guards and visited set equal a per-sector pass.
+            let mut remaining = Vec::with_capacity(sectors.len());
             for (sector, mut cases) in sectors {
                 if let std::collections::btree_map::Entry::Vacant(entry) = solvers.entry(sector) {
                     #[cfg(test)]
@@ -1089,6 +1219,24 @@ fn solve<const N: usize>(
                     })?;
                     cases = uncovered;
                 }
+                remaining.push((sector, cases));
+            }
+            if options.parametric_rules && shared.parallel() {
+                prepare_level(
+                    &remaining,
+                    &solvers,
+                    &solver_configs,
+                    &mut parametric_banks,
+                    &sources,
+                    memo,
+                    &shared,
+                    copy_key,
+                    &copy_sources,
+                    options.max_depth,
+                    context,
+                )?;
+            }
+            for (sector, mut cases) in remaining {
                 if options.parametric_rules {
                     let started = std::time::Instant::now();
                     let solver = &solvers[&sector];
