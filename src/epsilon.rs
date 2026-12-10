@@ -15,11 +15,14 @@ pub struct LaurentExpansion {
     /// for resolved nonzero coefficients; absolute digits near numerical zero.
     pub verified_digits: Option<u32>,
     pub working_bits: u32,
-    /// Nodes behind the reported coefficients: the accepted grid of the wide
-    /// design, or both grids of a narrow pair.
+    /// Nodes evaluated for the result: the accepted grid of the wide design,
+    /// or both grids of a narrow pair, whose reported coefficients are the
+    /// second grid's fit.
     pub samples: usize,
-    /// Nodes of the independent check: the previous wide attempt, or the
-    /// union fit of a narrow pair, which determines every reported power.
+    /// Nodes of the checks: the previous wide attempt, or both grids of a
+    /// narrow pair. There the first grid is the independent determination,
+    /// and the union fit of both grids, which shares the second grid's
+    /// nodes, tests every power from the proven bound.
     pub validation_samples: usize,
     pub refinements: usize,
     /// Absolute coefficient changes between the last independent fits.
