@@ -19,6 +19,9 @@ mod recurrence;
 pub(crate) mod source;
 use residual::{OrdinaryResidualChart, RationalResidualChart};
 #[cfg(all(test, feature = "native"))]
+#[path = "ode/chart_bench.rs"]
+mod chart_bench;
+#[cfg(all(test, feature = "native"))]
 #[path = "ode/fixed_recurrence_tests.rs"]
 mod fixed_recurrence_tests;
 #[path = "ode/compression.rs"]
@@ -29,6 +32,9 @@ pub(crate) mod fundamental;
 pub(crate) mod prepared;
 #[path = "ode/step_prediction.rs"]
 mod step_prediction;
+#[cfg(feature = "native")]
+#[path = "ode/transport_capture.rs"]
+pub(crate) mod transport_capture;
 pub use compression::{CompiledStateCompression, StateCompression};
 #[cfg(test)]
 #[path = "ode/compression_tests.rs"]
