@@ -14,6 +14,8 @@ mod infinity_match;
 mod sampled_infinity_tests;
 pub(crate) mod sampled_recovery;
 use sampled_recovery::{RecoveryGrid, SampleRetry};
+mod fit_design;
+pub(crate) use fit_design::{FitGrid, GridSlot, fit_sample_grids};
 mod supplied;
 mod transport_profile;
 pub use supplied::SuppliedAuxiliarySystem;
@@ -1178,34 +1180,41 @@ pub fn solve_integrals(
         let terminal = vacuum_terminal_plan(&specialized, targets, options)?;
         let boundary = crate::recursive::RecursiveBoundary::new(backend, options, context);
         let leading = -2 * (family.loops.len() as i32);
-        return fit_samples_with_attempt(
+        let batches = std::cell::Cell::new(0usize);
+        return fit_sample_grids(
             targets.len(),
             leading,
             last,
             options,
-            |samples, refined, attempt, workers| {
-                release_search_memos(attempt, context)?;
-                let recovery = RecoveryGrid::new(options, leading, last, attempt);
-                let evaluate = |(index, epsilon): (usize, &Rational)| {
+            context,
+            |grids, workers| {
+                release_search_memos(batches.replace(batches.get() + 1), context)?;
+                let recovery =
+                    RecoveryGrid::batch(options, leading, last, grids.iter().map(|g| g.slot));
+                let batch = recovery
+                    .iter()
+                    .zip(grids)
+                    .map(|(recovery, grid)| (recovery, grid.samples.as_slice()))
+                    .collect::<Vec<_>>();
+                RecoveryGrid::evaluate_batch(&batch, workers, context, |item| {
                     context.emit(Progress::Sample {
-                        index,
-                        total: samples.len(),
+                        index: item.position,
+                        total: item.total,
                     })?;
-                    let boundary = boundary.sampled_coordinate_at(index, samples.len());
+                    let boundary = boundary.sampled_coordinate_at(item.position, item.total);
                     Ok(evaluate_sampled_coordinate(
                         &specialized,
                         targets,
                         terminal.as_ref(),
-                        epsilon,
-                        refined,
+                        item.epsilon,
+                        &grids[item.grid].options,
                         backend,
                         &boundary,
                         context,
-                        &mut recovery.sample(),
+                        &mut recovery[item.grid].sample(),
                     )?
                     .values)
-                };
-                recovery.evaluate_samples(samples, workers, context, evaluate)
+                })
             },
         );
     }
@@ -1587,23 +1596,36 @@ pub(crate) fn solve_integral_projections_with_preparer(
     let sampled_fit = prepared
         .iter()
         .any(|(_, _, _, preparation)| matches!(preparation, Preparation::Sampled(_)));
-    fit_samples_with_attempt(
+    let batches = std::cell::Cell::new(0usize);
+    fit_sample_grids(
         outputs,
         leading,
         last,
         options,
-        |samples, refined, attempt, workers| {
-            release_search_memos(attempt, context)?;
-            let recovery = RecoveryGrid::new(options, leading, last, attempt);
-            let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-            let root_parameters = factors.parameters(p)?;
-            let evaluate = |(index, epsilon): (usize, &Rational)| {
+        context,
+        |grids, workers| {
+            release_search_memos(batches.replace(batches.get() + 1), context)?;
+            let recovery =
+                RecoveryGrid::batch(options, leading, last, grids.iter().map(|g| g.slot));
+            let parameters = grids
+                .iter()
+                .map(|grid| {
+                    let p = grid.precision()?;
+                    Ok((p, factors.parameters(p)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let evaluate = |item: sampled_recovery::BatchItem<'_>| {
+                let epsilon = item.epsilon;
+                let refined = &grids[item.grid].options;
+                let recovery = &recovery[item.grid];
+                let (p, root_parameters) = &parameters[item.grid];
+                let p = *p;
                 context.emit(Progress::Sample {
-                    index,
-                    total: samples.len(),
+                    index: item.position,
+                    total: item.total,
                 })?;
                 let sampled_boundary =
-                    sampled_fit.then(|| boundary.sampled_coordinate_at(index, samples.len()));
+                    sampled_fit.then(|| boundary.sampled_coordinate_at(item.position, item.total));
                 let boundary = sampled_boundary.as_ref().unwrap_or(&boundary);
                 let mut sums = vec![p.zero(); outputs];
                 let mut retry = recovery.sample();
@@ -1617,7 +1639,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
                                 refined,
                                 backend,
                                 context,
-                                &recovery,
+                                recovery,
                                 || {
                                     evaluate_sampled_coordinate(
                                         family,
@@ -1675,14 +1697,68 @@ pub(crate) fn solve_integral_projections_with_preparer(
                     .map(|value| p.mul(value, &normalization))
                     .collect())
             };
+            let batch = recovery
+                .iter()
+                .zip(grids)
+                .map(|(recovery, grid)| (recovery, grid.samples.as_slice()))
+                .collect::<Vec<_>>();
             if sampled_fit {
-                recovery.evaluate_samples(samples, workers, context, evaluate)
+                RecoveryGrid::evaluate_batch(&batch, workers, context, evaluate)
             } else {
+                // Unsampled preparations keep plain indexed collection.
                 workers.share_with_native_searches(context);
-                workers.map(samples, evaluate)
+                let items = batch_items(grids);
+                let values = workers.map(&items.1, |(position, _)| evaluate(items.0[position]))?;
+                Ok(regroup(grids, &items.0, values))
             }
         },
     )
+}
+
+/// The coordinates of a batch in feeding order (the last grid first) and
+/// their regulator values.
+fn batch_items(grids: &[FitGrid]) -> (Vec<sampled_recovery::BatchItem<'_>>, Vec<Rational>) {
+    let total = grids.iter().map(|grid| grid.samples.len()).sum();
+    let items = grids
+        .iter()
+        .enumerate()
+        .rev()
+        .flat_map(|(grid, fit)| {
+            fit.samples
+                .iter()
+                .enumerate()
+                .map(move |(index, epsilon)| (grid, index, epsilon))
+        })
+        .enumerate()
+        .map(
+            |(position, (grid, index, epsilon))| sampled_recovery::BatchItem {
+                grid,
+                index,
+                position,
+                total,
+                epsilon,
+            },
+        )
+        .collect::<Vec<_>>();
+    let epsilons = items.iter().map(|item| item.epsilon.clone()).collect();
+    (items, epsilons)
+}
+
+/// Values in feeding order, regrouped by grid and sample.
+fn regroup<T>(
+    grids: &[FitGrid],
+    items: &[sampled_recovery::BatchItem<'_>],
+    values: Vec<T>,
+) -> Vec<Vec<T>> {
+    let mut grouped = grids
+        .iter()
+        .map(|grid| Vec::with_capacity(grid.samples.len()))
+        .collect::<Vec<_>>();
+    for (item, value) in items.iter().zip(values) {
+        debug_assert_eq!(grouped[item.grid].len(), item.index);
+        grouped[item.grid].push(value);
+    }
+    grouped
 }
 
 /// Admit an exact specialized projection weight and retain its epsilon pole.
@@ -1772,13 +1848,14 @@ fn fit_attempt_digits(profile_digits: u32, previous_digits: Option<u32>) -> Resu
     }
 }
 
-/// Before a later fit grid, release the shared graph table's search memos:
-/// they serve the first grid's builds, and the grids only replay the graphs.
-/// Every sample worker is idle, so the freed pages go back to the operating
-/// system at once (the trim after the previous grid ran before this release).
-fn release_search_memos(attempt: usize, context: &RunContext) -> Result<()> {
+/// Before a later batch of fit grids (`batch > 0`), release the shared graph
+/// table's search memos: they serve the first batch's builds, and later
+/// batches only replay the graphs. Every sample worker is idle, so the freed
+/// pages go back to the operating system at once (the trim after the
+/// previous batch ran before this release).
+fn release_search_memos(batch: usize, context: &RunContext) -> Result<()> {
     match context.symbolic_dags() {
-        Some(dags) if attempt > 0 => {
+        Some(dags) if batch > 0 => {
             dags.release_search_memos()?;
             crate::reduction::trim_allocator();
             Ok(())
@@ -1787,6 +1864,9 @@ fn release_search_memos(attempt: usize, context: &RunContext) -> Result<()> {
     }
 }
 
+/// Fit through `evaluate(samples, refined options, grid index, workers)`,
+/// evaluating the grids of a batch one after another. Fits whose coordinates
+/// can share the sample workers use [`fit_sample_grids`] directly.
 fn fit_samples_with_attempt(
     targets: usize,
     leading: i32,
@@ -1799,141 +1879,19 @@ fn fit_samples_with_attempt(
         &SampleWorkers,
     ) -> Result<Vec<Vec<ComplexFloat>>>,
 ) -> Result<Vec<LaurentExpansion>> {
-    options.validate()?;
-    if last < leading {
-        return Err(Error::InvalidInput(
-            "last epsilon power precedes leading pole bound".into(),
-        ));
-    }
-    // Refinement never changes the worker count, so all attempts share one pool.
-    let workers = SampleWorkers::new(options.workers)?;
-    let mut previous: Option<Vec<LaurentExpansion>> = None;
-    // Working digits of the previous attempt, and the minimum a failed
-    // attempt demands of the next one.
-    let mut previous_digits = None;
-    let mut retry_digits = 0;
-    for attempt in 0..=options.max_precision_attempts {
-        let profile = epsilon::EpsilonFitProfile::with_interpolation_margin(
-            options.digits,
-            options.guard_digits,
-            leading,
-            last,
-            attempt,
-            options.interpolation_margin_digits,
-        )?;
-        let current_digits =
-            fit_attempt_digits(profile.working_digits, previous_digits)?.max(retry_digits);
-        let mut refined = options.clone();
-        refined.guard_digits = current_digits - options.digits;
-        refined.series_order += attempt * FIT_ORDER_INCREMENT;
-        refined.refine_rational_order(attempt);
-        refined.validate()?;
-        let samples = profile.samples;
-        let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-        previous_digits = Some(current_digits);
-        retry_digits = 0;
-        let values = evaluate(&samples, &refined, attempt, &workers);
-        // Every sample worker is idle between grids. Return the previous
-        // grid's freed allocator arenas before a higher-precision grid starts.
-        crate::reduction::trim_allocator();
-        let values = match values.and_then(|values| {
-            if values.len() != samples.len() || values.iter().any(|row| row.len() != targets) {
-                return Err(Error::InvalidInput(
-                    "epsilon evaluator returned inconsistent sample dimensions".into(),
-                ));
-            }
-            if values.iter().flatten().any(|value| !p.finite(value)) {
-                return Err(Error::Numerical(
-                    "nonfinite automatic epsilon sample".into(),
-                ));
-            }
-            Ok(values)
-        }) {
-            Err(Error::InsufficientPrecision { minimum_bits, .. })
-                if attempt < options.max_precision_attempts =>
-            {
-                retry_digits = Precision::refinement_digits(current_digits, minimum_bits)?;
-                previous = None;
-                continue;
-            }
-            Err(Error::Accuracy(_) | Error::Numerical(_))
-                if attempt < options.max_precision_attempts =>
-            {
-                retry_digits = next_fit_digits(current_digits)?;
-                previous = None;
-                continue;
-            }
-            result => result?,
-        };
-        let fits = (0..targets)
-            .map(|i| {
-                fit_epsilon(
-                    &samples,
-                    &values.iter().map(|row| row[i].clone()).collect::<Vec<_>>(),
-                    leading,
-                    last,
-                    p,
-                )
-            })
-            .collect::<Result<Vec<_>>>();
-        let mut fits = match fits {
-            Err(Error::InsufficientPrecision { minimum_bits, .. })
-                if attempt < options.max_precision_attempts =>
-            {
-                retry_digits = Precision::refinement_digits(current_digits, minimum_bits)?;
-                previous = None;
-                continue;
-            }
-            Err(Error::Accuracy(_) | Error::Numerical(_))
-                if attempt < options.max_precision_attempts =>
-            {
-                retry_digits = next_fit_digits(current_digits)?;
-                previous = None;
-                continue;
-            }
-            result => result?,
-        };
-        if let Some(old) = &previous
-            && old.iter().zip(&fits).all(|(a, b)| {
-                a.coefficients.iter().all(|(k, v)| {
-                    let next = &b.coefficients[k];
-                    if !p.finite(v) || !p.finite(next) {
-                        return false;
-                    }
-                    let old_magnitude = p.norm(v);
-                    let new_magnitude = p.norm(next);
-                    let magnitude = if old_magnitude > new_magnitude {
-                        old_magnitude
-                    } else {
-                        new_magnitude
-                    };
-                    let scale = if magnitude <= p.tolerance(options.digits) {
-                        p.real(1)
-                    } else {
-                        magnitude
-                    };
-                    p.norm(&p.sub(v, next)) <= p.tolerance(options.digits) * scale
-                })
-            })
-        {
-            for (f, previous) in fits.iter_mut().zip(old) {
-                f.verified_digits = Some(options.digits);
-                f.validation_samples = previous.samples;
-                f.refinements = attempt;
-                f.comparison_errors = f
-                    .coefficients
-                    .iter()
-                    .map(|(k, c)| (*k, p.norm(&p.sub(c, &previous.coefficients[k]))))
-                    .collect();
-            }
-            return Ok(fits);
-        }
-        previous = Some(fits);
-    }
-    Err(Error::Accuracy(
-        "epsilon coefficients did not stabilize under independent sample/precision refinement"
-            .into(),
-    ))
+    fit_sample_grids(
+        targets,
+        leading,
+        last,
+        options,
+        &RunContext::default(),
+        |grids, workers| {
+            grids
+                .iter()
+                .map(|grid| evaluate(&grid.samples, &grid.options, grid.slot.index(), workers))
+                .collect()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -2184,34 +2142,42 @@ mod tests {
     use super::*;
     #[test]
     fn balanced_laurent_reconstruction_verifies_poles_and_positive_orders() -> Result<()> {
-        let calls = std::cell::RefCell::new(Vec::new());
-        let options = FlowOptions {
-            digits: 20,
-            guard_digits: 24,
-            ..Default::default()
-        };
-        let fits = fit_samples_refined_leading(1, -4, 2, &options, |samples, refined, _| {
-            let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-            assert!(samples.iter().any(|value| value < &Rational::zero()));
-            calls.borrow_mut().push(samples.len());
-            // epsilon^-4/(1-epsilon) has every coefficient equal to one.
-            Ok(samples
-                .iter()
-                .map(|sample| {
-                    let epsilon = p.rational(sample);
-                    vec![p.div(
-                        &p.i(1),
-                        &p.mul(&p.powi(&epsilon, 4), &p.sub(&p.i(1), &epsilon)),
-                    )]
-                })
-                .collect())
-        })?;
-        assert_eq!(fits[0].verified_digits, Some(20));
-        assert!(fits[0].validation_samples > 0);
-        assert_eq!(*calls.borrow(), vec![16, 16]);
-        let p = Precision::decimal(100)?;
-        for power in -4..=2 {
-            assert!(p.close(&fits[0].coefficients[&power], &p.i(1), 20));
+        // The narrow window epsilon^-2..2 (12 nodes) misses the fourth-order
+        // pole; its union fit finds it and the next pair fits epsilon^-4..2.
+        for (epsilon_fit, expected_calls) in [
+            (EpsilonFitDesign::Wide, vec![16, 16]),
+            (EpsilonFitDesign::default(), vec![12, 12, 16, 16]),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let options = FlowOptions {
+                digits: 20,
+                guard_digits: 24,
+                epsilon_fit,
+                ..Default::default()
+            };
+            let fits = fit_samples_refined_leading(1, -4, 2, &options, |samples, refined, _| {
+                let p = Precision::decimal(refined.digits + refined.guard_digits)?;
+                assert!(samples.iter().any(|value| value < &Rational::zero()));
+                calls.borrow_mut().push(samples.len());
+                // epsilon^-4/(1-epsilon) has every coefficient equal to one.
+                Ok(samples
+                    .iter()
+                    .map(|sample| {
+                        let epsilon = p.rational(sample);
+                        vec![p.div(
+                            &p.i(1),
+                            &p.mul(&p.powi(&epsilon, 4), &p.sub(&p.i(1), &epsilon)),
+                        )]
+                    })
+                    .collect())
+            })?;
+            assert_eq!(fits[0].verified_digits, Some(20));
+            assert!(fits[0].validation_samples > 0);
+            assert_eq!(*calls.borrow(), expected_calls);
+            let p = Precision::decimal(100)?;
+            for power in -4..=2 {
+                assert!(p.close(&fits[0].coefficients[&power], &p.i(1), 20));
+            }
         }
         Ok(())
     }
@@ -2219,6 +2185,7 @@ mod tests {
     #[test]
     fn narrower_margin_verifies_the_full_four_loop_pole_with_independent_grids() -> Result<()> {
         let options = FlowOptions {
+            epsilon_fit: EpsilonFitDesign::Wide,
             interpolation_margin_digits: 32,
             ..Default::default()
         };
@@ -2290,6 +2257,7 @@ mod tests {
         // singularities at 0.13 and -0.17 (measured four-loop systems have
         // their nearest one between 0.13 and 0.17) and growing coefficients.
         let options = FlowOptions {
+            epsilon_fit: EpsilonFitDesign::Wide,
             interpolation_margin_digits: 32,
             ..Default::default()
         };
@@ -2361,6 +2329,7 @@ mod tests {
             (between, 4, true),
         ] {
             let options = FlowOptions {
+                epsilon_fit: EpsilonFitDesign::Wide,
                 interpolation_margin_digits: 32,
                 max_precision_attempts: attempts,
                 ..Default::default()
@@ -2400,6 +2369,7 @@ mod tests {
     #[test]
     fn balanced_fit_does_not_admit_a_regulator_pole_inside_the_sample_disk() -> Result<()> {
         let options = FlowOptions {
+            epsilon_fit: EpsilonFitDesign::Wide,
             digits: 20,
             guard_digits: 24,
             ..Default::default()
@@ -2422,8 +2392,15 @@ mod tests {
     fn laurent_refinement_rebuilds_samples_after_a_precision_hint() -> Result<()> {
         let calls = std::cell::RefCell::new(Vec::new());
         let minimum = Precision::decimal(140)?.bits;
-        let fits =
-            fit_samples_refined_leading(1, 0, 0, &FlowOptions::default(), |samples, o, _| {
+        let fits = fit_samples_refined_leading(
+            1,
+            0,
+            0,
+            &FlowOptions {
+                epsilon_fit: EpsilonFitDesign::Wide,
+                ..Default::default()
+            },
+            |samples, o, _| {
                 let p = Precision::decimal(o.digits + o.guard_digits)?;
                 calls.borrow_mut().push((p.bits, samples[0].clone()));
                 if p.bits < minimum {
@@ -2433,7 +2410,8 @@ mod tests {
                     });
                 }
                 Ok(samples.iter().map(|_| vec![p.i(1)]).collect())
-            })?;
+            },
+        )?;
         let calls = calls.into_inner();
         assert_eq!(calls.len(), 3);
         assert!(calls[0].0 < minimum);
@@ -2459,6 +2437,7 @@ mod tests {
         assert_eq!(fit_attempt_digits(116, Some(116))?, 148);
         assert_eq!(fit_attempt_digits(116, Some(131))?, 163);
         let options = FlowOptions {
+            epsilon_fit: EpsilonFitDesign::Wide,
             interpolation_margin_digits: 32,
             ..Default::default()
         };
@@ -2564,7 +2543,7 @@ mod tests {
             let values = if sampled {
                 // The initial grid exceeds the pool, so it is fed through par_bridge.
                 assert!(attempt > 0 || samples.len() > workers);
-                let grid = RecoveryGrid::new(&options, 0, 0, attempt);
+                let grid = RecoveryGrid::new(&options, 0, 0, GridSlot::Wide(attempt));
                 grid.evaluate_samples(samples, pool, &RunContext::default(), evaluate)
             } else {
                 pool.map(samples, evaluate)

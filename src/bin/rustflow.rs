@@ -26,6 +26,7 @@ struct Settings {
     guard_digits: u32,
     arithmetic_guard_digits: u32,
     interpolation_margin_digits: u32,
+    epsilon_fit: String,
     series_order: usize,
     pade_degree: Option<usize>,
     residual_arithmetic: String,
@@ -56,6 +57,7 @@ impl Default for Settings {
             guard_digits: f.guard_digits,
             arithmetic_guard_digits: f.arithmetic_guard_digits,
             interpolation_margin_digits: f.interpolation_margin_digits,
+            epsilon_fit: f.epsilon_fit.as_str(),
             series_order: f.series_order,
             pade_degree: None,
             residual_arithmetic: "ball".into(),
@@ -87,6 +89,7 @@ impl Settings {
             guard_digits: self.guard_digits,
             arithmetic_guard_digits: self.arithmetic_guard_digits,
             interpolation_margin_digits: self.interpolation_margin_digits,
+            epsilon_fit: self.epsilon_fit.parse()?,
             series_order: self.series_order,
             pade: self.pade_degree.map(|degree| PadeOptions {
                 degree,
@@ -372,6 +375,11 @@ fn graph(request: GraphRequest, directory: &Path) -> CliResult<Value> {
     });
     if let Some(conditions) = conditions {
         output["nonzero_conditions"] = json!(conditions);
+    }
+    // Powers fitted by a narrow fit; omitted powers are exact zeros bounded
+    // by their comparison errors.
+    if let Some((start, last)) = result.fit_window {
+        output["fit_window"] = json!([start, last]);
     }
     Ok(output)
 }

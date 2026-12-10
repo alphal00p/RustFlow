@@ -173,6 +173,75 @@ pub enum StepSizeStrategy {
     Bracketed,
 }
 
+/// How automatic Laurent fits choose their regulator grids.
+///
+/// Both designs certify the coefficients they report by two independent
+/// determinations (disjoint nodes, a smaller radius, more digits and a
+/// higher series order for the second), compared at the requested digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpsilonFitDesign {
+    /// Fit the window `epsilon^-pole_depth..epsilon^last` (never deeper than
+    /// the caller's proven bound) on two 8-node grids evaluated in one batch,
+    /// with radius and precision sized from the requested digits. A union fit
+    /// of both grids over every power from the proven bound checks that no
+    /// omitted pole is relevant; omitted powers are reported as exact zeros
+    /// with a bound. A failed check widens the window to a pole it detected,
+    /// or otherwise shrinks the radius and raises the precision once; a
+    /// second failure falls back to [`Self::Wide`].
+    Narrow { pole_depth: u32 },
+    /// Fit every power from the proven bound on 16-node grids of sequential
+    /// attempts (the design before the narrow window).
+    Wide,
+}
+impl Default for EpsilonFitDesign {
+    fn default() -> Self {
+        Self::Narrow { pole_depth: 2 }
+    }
+}
+impl EpsilonFitDesign {
+    pub fn as_str(self) -> String {
+        match self {
+            Self::Narrow { pole_depth } => format!("narrow:{pole_depth}"),
+            Self::Wide => "wide".into(),
+        }
+    }
+}
+impl std::str::FromStr for EpsilonFitDesign {
+    type Err = Error;
+    /// `wide`, `narrow` (default depth 2) or `narrow:<depth>`.
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || {
+            Error::InvalidInput(
+                "epsilon_fit must be wide, narrow or narrow:<pole depth 1..64>".into(),
+            )
+        };
+        let design = match value {
+            "wide" => Self::Wide,
+            "narrow" => Self::default(),
+            _ => Self::Narrow {
+                pole_depth: value
+                    .strip_prefix("narrow:")
+                    .and_then(|depth| depth.parse().ok())
+                    .ok_or_else(invalid)?,
+            },
+        };
+        design.validate().map_err(|_| invalid())?;
+        Ok(design)
+    }
+}
+impl EpsilonFitDesign {
+    pub(crate) fn validate(self) -> Result<()> {
+        if let Self::Narrow { pole_depth } = self
+            && !(1..=64).contains(&pole_depth)
+        {
+            return Err(Error::InvalidInput(
+                "narrow epsilon fit pole depth must be between 1 and 64".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Resource bounds for optional native rational-approximant trials. Unsupported
 /// charts and failed candidates fall back to Taylor at the same proposed point.
 #[derive(Debug, Clone)]
@@ -210,6 +279,8 @@ pub struct FlowOptions {
     /// Additional decimal precision for automatic Laurent interpolation (minimum 32).
     /// Independent coefficient verification still uses the requested accuracy.
     pub interpolation_margin_digits: u32,
+    /// Grid design of automatic Laurent fits; see [`EpsilonFitDesign`].
+    pub epsilon_fit: EpsilonFitDesign,
     pub series_order: usize,
     pub pade: Option<PadeOptions>,
     pub residual_arithmetic: ResidualArithmetic,
@@ -252,6 +323,7 @@ impl Default for FlowOptions {
             guard_digits: 40,
             arithmetic_guard_digits: 0,
             interpolation_margin_digits: crate::epsilon::DEFAULT_INTERPOLATION_MARGIN_DIGITS,
+            epsilon_fit: EpsilonFitDesign::default(),
             series_order: 80,
             pade: None,
             residual_arithmetic: ResidualArithmetic::Ball,
@@ -293,6 +365,7 @@ impl FlowOptions {
     }
     pub fn validate(&self) -> Result<()> {
         crate::epsilon::validate_interpolation_margin(self.interpolation_margin_digits)?;
+        self.epsilon_fit.validate()?;
         if cfg!(feature = "wasm") && self.workers != 1 {
             return Err(Error::Unsupported(
                 "the browser build supports exactly one worker".into(),

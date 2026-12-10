@@ -128,8 +128,8 @@ pub(crate) fn evaluate_sampled(
 }
 
 fn sampled_context(grid: &RecoveryGrid<'_>) -> serde_json::Value {
-    let (base, leading, last, attempt) = grid.declaration();
-    serde_json::json!([normalized_settings(base), leading, last, attempt])
+    let (base, leading, last, slot) = grid.declaration();
+    serde_json::json!([normalized_settings(base), leading, last, slot.declaration()])
 }
 
 fn sampled_key(
@@ -585,7 +585,7 @@ mod tests {
             interpolation_margin_digits: 32,
             ..Default::default()
         };
-        let grid = RecoveryGrid::new(&base, -8, 0, 0);
+        let grid = RecoveryGrid::new(&base, -8, 0, crate::engine::GridSlot::Wide(0));
         let sample = |epsilon: &Rational, compute: fn() -> Result<SampleEvaluation>| {
             evaluate_sampled(
                 &family, &targets, epsilon, &options, &backend, &context, &grid, compute,
@@ -714,7 +714,8 @@ mod tests {
             guard_digits: 41,
             ..base.clone()
         };
-        let alternate_grid = RecoveryGrid::new(&alternate_base, -8, 0, 0);
+        let alternate_grid =
+            RecoveryGrid::new(&alternate_base, -8, 0, crate::engine::GridSlot::Wide(0));
         let alternate_boundary = FlowOptions {
             guard_digits: 41,
             ..boundary
@@ -810,8 +811,8 @@ mod tests {
             series_order: 80,
             ..a.clone()
         };
-        let a_grid = RecoveryGrid::new(&a, -8, -7, 1);
-        let b_grid = RecoveryGrid::new(&b, -8, -8, 1);
+        let a_grid = RecoveryGrid::new(&a, -8, -7, crate::engine::GridSlot::Wide(1));
+        let b_grid = RecoveryGrid::new(&b, -8, -8, crate::engine::GridSlot::Wide(1));
         let epsilon = Rational::from((2, 5625));
         let profile = |last, attempt| {
             crate::epsilon::EpsilonFitProfile::with_interpolation_margin(
