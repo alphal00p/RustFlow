@@ -654,6 +654,15 @@
   defect check and every candidate its full-tolerance checks; without an accepted candidate the transport starts at the
   farther point. Merged fit design, one CPU, all 16 samples: transport charts at the first precision D187 1240 s -> 1143 s
   and D186 1347 s -> 1154 s, local precision retries unchanged (16 and 0), values unchanged against the sealed references.
+- Automatic Taylor order: three terms per transport check digit instead of two, `max(series_order, min(3 * check
+  digits, 240))` (order 180 at 20 digits, 210 at 30). A chart limited by its tail now reaches about `10^(-1/3)` of its
+  convergence radius instead of `10^(-1/2)`; tolerances, certificates and scratch digits are unchanged. Merged fit
+  design, one CPU, all 16 samples, against two terms per digit: charts 71545 -> 59267 (D187) and 63809 -> 50719 (D186),
+  transport charts at the first precision 1240 s -> 1027 s and 1347 s -> 1238 s, user CPU 3635 s -> 3318 s and 3463 s ->
+  3300 s, peak memory and local precision retries (16 and 0) unchanged. The values agree with the sealed references to
+  `2.2e-29` (D187) and `6.6e-28` (D186) of the largest coefficient, against `1.3e-30` and `5.7e-30` with two terms: the
+  certified 60 transport digits are unchanged, but longer charts leave less accuracy beyond them for the endpoint
+  projection. Four terms (order 240) agreed to `3e-31` and `1e-31` but took 1137 s and 1319 s.
 
 ### Added
 - Opt-in transport trace: with `RUSTFLOW_TRANSPORT_TRACE=<dir>` every certified Taylor transport writes JSON lines

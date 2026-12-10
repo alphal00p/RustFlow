@@ -105,7 +105,7 @@ transport, recursive boundary matching, and physical endpoint projection use
 the nominal accuracy targets. `guard_digits` participates in ordinary fit
 precision selection. Without an explicit value, an ordinary AMF solve still
 transports with automatic scratch precision, its transport check digits plus
-60, and with Taylor order `max(series_order, min(2 * check digits, 240))` when
+60, and with Taylor order `max(series_order, min(3 * check digits, 240))` when
 that workspace is admitted (Padé and local-coordinate transports keep the
 requested order); boundary constants keep the evaluation precision. An
 evaluation that reports insufficient precision, including an endpoint
