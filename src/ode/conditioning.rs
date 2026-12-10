@@ -247,6 +247,7 @@ pub(crate) fn check_balls(
     let mut tolerances = Tolerances::new(p);
     let mut minimum_bits = p.bits;
     let mut witness = 0;
+    let mut worst = f64::NEG_INFINITY;
     for (index, (ball, value)) in balls.zip(values).enumerate() {
         let center = C::new(ball.re.center.clone(), ball.im.center.clone());
         let delta = p.sub(&center, value);
@@ -263,6 +264,14 @@ pub(crate) fn check_balls(
         } else {
             p.real(1)
         };
+        if super::transport_trace::enabled()
+            && let (Some(r), Some(s)) = (
+                super::transport_trace::log2(&radius),
+                super::transport_trace::log2(&scale),
+            )
+        {
+            worst = worst.max(r - s);
+        }
         let ratio = radius.clone() / (tolerances.get(digits).clone() * &scale);
         if ratio > p.real(1) {
             let q = ratio.to_rational();
@@ -286,6 +295,10 @@ pub(crate) fn check_balls(
             checked = checked_decimal_tolerance(&mut tolerances, &radius, &scale, digits, checked);
         }
     }
+    // Unresolved decimal digits of the value against its relative scale.
+    super::transport_trace::note("cond_lost_digits", || {
+        p.bits as f64 * std::f64::consts::LOG10_2 + worst * std::f64::consts::LOG10_2
+    });
     if minimum_bits > p.bits {
         Err(Error::InsufficientPrecision {
             minimum_bits,

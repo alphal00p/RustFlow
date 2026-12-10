@@ -468,6 +468,13 @@ impl PreparedFlow {
                     context: reason,
                 }) if retry < transport_profile::LOCAL_PRECISION_RETRIES => {
                     let next = transport_profile::retry_options(&current, minimum_bits)?;
+                    crate::ode::transport_trace::record("retry", || {
+                        serde_json::json!({
+                            "minimum_bits": minimum_bits,
+                            "reason": reason.chars().take(200).collect::<String>(),
+                            "arithmetic_guard_digits": next.arithmetic_guard_digits,
+                        })
+                    });
                     context.emit(Progress::Stage {
                         name: format!(
                             "retrying the auxiliary-mass solution with {} arithmetic guard digits ({reason})",
@@ -656,6 +663,20 @@ impl PreparedFlow {
         // would otherwise hold one per ancestor flow while they run.
         stage("compiling the auxiliary-mass differential equation")?;
         let mut compiled = self.system.compile(pt, &transport_parameters)?;
+        use crate::ode::transport_trace;
+        let _trace_tag = transport_trace::tag(|| {
+            serde_json::json!({
+                "family": &self.family.name,
+                "key": blake3::hash(format!("{:?}", self.family).as_bytes()).to_hex()[..12],
+                "masters": self.reduced.basis.len(),
+                "loops": self.family.loops.len(),
+                "eps": eps.to_f64(),
+                "bits": pt.bits,
+                "digits": options.digits,
+                "guard_digits": options.guard_digits,
+                "arithmetic_guard_digits": options.arithmetic_guard_digits,
+            })
+        });
         let source_outer = compiled
             .poles
             .iter()
@@ -670,6 +691,7 @@ impl PreparedFlow {
             .iter()
             .map(|v| pt.norm(v))
             .fold(pt.real(1), |a, b| if a > b { a } else { b });
+        let nominal_start = transport_trace::magnitude(&maximum) * 8.0;
         let direction = if options.prescription == Prescription::PlusI0 {
             -1
         } else {
@@ -779,11 +801,13 @@ impl PreparedFlow {
                 )
             })
             .transpose()?;
+        let outer_point = start.clone();
         let mut entrance = BoundaryData {
             point: start,
             values: initial.iter().map(|v| pt.round(v)).collect(),
         };
         let mut remaining = path.as_slice();
+        let mut matched_index = None;
         if candidate.is_empty() {
             drop(infinity);
         } else if let Some(matched) = infinity_match::check_point(
@@ -798,6 +822,7 @@ impl PreparedFlow {
             regenerate,
         )? {
             let points = &candidate[matched.index];
+            matched_index = Some(matched.index);
             let skip = points.first_waypoint;
             let retreats = if matched.index == 0 {
                 String::new()
@@ -823,6 +848,31 @@ impl PreparedFlow {
         // Nothing past the infinity match reads its source rows: release
         // them before the transport, endpoint basis and its refinement.
         drop(infinity_rows);
+        transport_trace::record("setup", || {
+            let points = |points: &[ComplexFloat]| {
+                points
+                    .iter()
+                    .map(transport_trace::point)
+                    .collect::<Vec<_>>()
+            };
+            serde_json::json!({
+                "poles": points(compiled.singular_points()),
+                "guards": points(compiled.guard_roots()),
+                "nominal_start": nominal_start,
+                "outer": transport_trace::point(&outer_point),
+                "entrance": transport_trace::point(&entrance.point),
+                "end": transport_trace::point(&end),
+                "path": points(&path),
+                "remaining": remaining.len(),
+                "candidates": candidate.len(),
+                "matched_index": matched_index,
+                "source_outer": transport_trace::magnitude(&source_outer),
+                "source_inner": transport_trace::magnitude(&source_inner),
+                "check_digits": check_digits,
+                "order": transport_options.series_order,
+                "series_order": options.series_order,
+            })
+        });
         stage("transporting the auxiliary-mass solution")?;
         let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
         stage("constructing the physical endpoint expansion")?;

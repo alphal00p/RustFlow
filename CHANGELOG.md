@@ -629,6 +629,16 @@
   eps = 1/160000 (guard 160, order 80): identical values to 57/66 digits, transport 353 s -> 225 s and 729 s -> 436 s.
 
 ### Added
+- Opt-in transport trace: with `RUSTFLOW_TRANSPORT_TRACE=<dir>` every certified Taylor transport writes JSON lines
+  (`transport-<pid>-<n>.jsonl`, one file per thread). Each chart records its centre, distance to the waypoint, nearest
+  singular point and nearest guard root, the pole cap and tail prediction of its first proposal, the root-test radius of
+  its last retained power, every trial with its compacted rejection reason, the accepted step, order, bits, conditioning
+  digits and lost digits, and the time spent in coefficient generation, the recurrence certificate or rational residual
+  chart, the conditioning chart, tails, point defects, whole-segment enclosures, conditioning checks and recertification.
+  Engine flows add a tag (family, masters, loops, eps, precision), a set-up record (singular points, guard roots, nominal
+  and matched infinity start, path, endpoint, check digits and orders) and every local precision retry.
+  `CompiledSystem::singular_points` and `guard_roots` split `poles` at the new `source_poles` count. Nothing the solver
+  computes or decides reads the trace.
 - In-session native reduction reuse: one `ReductionSession` shares exact `solve_numeric_cases` outcomes (identical batches and
   proved rule-free subsets), four-line generic domains and fixed rays in RustRed coordinates under one per-session byte budget
   (256 MiB, 8 MiB per artifact), converted per hit with the caller's typed parameter map. Outputs are unchanged; replayed batches
