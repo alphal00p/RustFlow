@@ -171,6 +171,17 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A nearer infinity match streams its candidates one chunk at a time: the first, then the rest only if it is rejected.
+  - The streamed outer basis and the regenerated check basis held two point sums and a source-defect sum for every
+    candidate (about five per check in D187), while every D187 check accepts its first candidate.
+  - Both bases now stream the first `infinity_match::STREAMED_CANDIDATES` (one) candidate. When every candidate
+    held is rejected, the check streams the outer basis again to the remaining candidates
+    (`streamed_bases::stream_candidates`, with the same recurrence and so the same values) and regenerates the
+    check basis at them. A full basis serves every candidate.
+  - Each candidate's point and defect sums are independent of the other requests, so every value, decision and
+    error is unchanged; only a rejection costs a second pass.
+  - Tests: the gap-series check streams one candidate and, when the source defect rejects it, the rest, deciding
+    as the full basis does; a regenerated basis is streamed to the first candidate's points, then to the rest.
 - A streamed basis accumulates its point values and source-defect sums in allocation-free registers.
   - Every order of every column added `p.add(&sum, &p.mul(a, b))` for each component, each logarithm and each
     requested point or defect check, allocating the product and the sum.

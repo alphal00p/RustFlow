@@ -769,9 +769,10 @@ impl PreparedFlow {
                 precision.rational(eps),
             )]);
             let points = streamed_bases::InfinityPoints {
-                start: &setup.start,
+                start: Some(&setup.start),
                 parameters: infinity_parameters,
                 candidates: &setup.candidate,
+                streamed: 0..infinity_match::STREAMED_CANDIDATES.min(setup.candidate.len()),
                 check: infinity_match::check_precision(precision, pt).map(|w| {
                     (w, infinity_match::check_parameters(w, self.family.epsilon, eps))
                 }),
@@ -943,6 +944,51 @@ impl PreparedFlow {
             values: initial.iter().map(|v| pt.round(v)).collect(),
         };
         let mut remaining = path.as_slice();
+        // A streamed outer basis holds the first candidates only; the rest
+        // stream with the same recurrence when every one of them is rejected.
+        let streamed_outer = streamed
+            .as_ref()
+            .map(|outer| (outer.precision, outer.exponents.clone()));
+        let rest = |index: usize| -> Result<infinity_match::OuterBasis> {
+            let (precision, exponents) = streamed_outer.ok_or_else(|| {
+                Error::Numerical("a full infinity basis holds every nearer candidate".into())
+            })?;
+            let parameters = ahash::HashMap::from_iter([(
+                Atom::var(self.family.epsilon),
+                precision.rational(eps),
+            )]);
+            let points = streamed_bases::InfinityPoints {
+                start: None,
+                parameters: infinity_parameters,
+                candidates: &candidate,
+                streamed: index..candidate.len(),
+                check: infinity_match::check_precision(precision, pt).map(|w| {
+                    (w, infinity_match::check_parameters(w, self.family.epsilon, eps))
+                }),
+                top: infinity_rows.top_orders(),
+            };
+            let streamed = streamed_bases::stream_candidates(
+                &preparation,
+                precision,
+                &parameters,
+                options.series_order,
+                context,
+                &exponents,
+                &points,
+                |basis| {
+                    if self.lift_exponents(basis, allow_unmatched)? != unmatched {
+                        return Err(Error::Numerical(
+                            "infinity exponent classes changed under arithmetic refinement".into(),
+                        ));
+                    }
+                    ensure_generic_indicial(basis, &parameters)
+                },
+            )?;
+            Ok(match streamed {
+                Some(streamed) => infinity_match::OuterBasis::Streamed(streamed),
+                None => infinity_match::OuterBasis::Full(regenerate(precision, options.series_order)?),
+            })
+        };
         if candidate.is_empty() {
             drop(infinity);
             drop(streamed);
@@ -989,6 +1035,7 @@ impl PreparedFlow {
                     None => regenerate(precision, order).map(streamed_bases::CheckBasis::Full),
                 }
             },
+            rest,
         )? {
             let points = &candidate[matched.index];
             let skip = points.first_waypoint;

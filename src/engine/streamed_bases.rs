@@ -301,18 +301,44 @@ pub(super) struct StreamedInfinity {
     pub(super) precision: Precision,
     pub(super) exponents: Vec<Atom>,
     pub(super) digest: Digest,
+    /// The nearer-match candidates the digest holds, by index into the
+    /// flow's candidates.
+    pub(super) candidates: std::ops::Range<usize>,
+    /// Whether requests 0 are the outer start's; the candidates' follow.
+    start: bool,
+}
+
+impl StreamedInfinity {
+    /// The point request at candidate `index`'s start (or, with
+    /// `reference`, its reference); `None` for a candidate not held.
+    pub(super) fn candidate_point(&self, index: usize, reference: bool) -> Option<usize> {
+        self.candidates.contains(&index).then(|| {
+            usize::from(self.start) + 2 * (index - self.candidates.start) + usize::from(reference)
+        })
+    }
+
+    /// The defect request at candidate `index`'s start; `None` for a
+    /// candidate not held.
+    pub(super) fn candidate_defect(&self, index: usize) -> Option<usize> {
+        self.candidates
+            .contains(&index)
+            .then(|| usize::from(self.start) + index - self.candidates.start)
+    }
 }
 
 /// Where a flow reads its complete infinity basis besides the boundary
 /// match: at the outer `start` (point and defect request 0, at the basis
 /// precision with `parameters`, as `evaluate` and the outer-start check read
-/// it) and, with `check`, at each nearer-match candidate `i` (point requests
-/// `1 + 2 i` and `2 + 2 i` at its start and reference, defect request
-/// `1 + i` at its start, at the check precision with its parameters).
+/// it) and, with `check`, at the nearer-match candidates `streamed` (their
+/// indices into `candidates`; per candidate, point requests at its start and
+/// reference and a defect request at its start, in candidate order after the
+/// outer start's, at the check precision with its parameters). Without a
+/// `start` only the candidates are streamed.
 pub(super) struct InfinityPoints<'a> {
-    pub(super) start: &'a C,
+    pub(super) start: Option<&'a C>,
     pub(super) parameters: &'a ahash::HashMap<Atom, C>,
     pub(super) candidates: &'a [MatchingPoints],
+    pub(super) streamed: std::ops::Range<usize>,
     pub(super) check: Option<(Precision, ahash::HashMap<Atom, C>)>,
     pub(super) top: usize,
 }
@@ -335,38 +361,102 @@ pub(super) fn stream_infinity(
     points: &InfinityPoints<'_>,
     lift: impl FnOnce(&mut FrobeniusBasis) -> Result<()>,
 ) -> Result<Option<(RetainedBasis, StreamedInfinity)>> {
+    let streamed = stream_outer(
+        preparation,
+        precision,
+        parameters,
+        order,
+        context,
+        &retention.exponents,
+        Some(retention),
+        points,
+        lift,
+    )?;
+    Ok(streamed.and_then(|(kept, outer)| Some((kept?, outer))))
+}
+
+/// The values of the basis [`stream_infinity`] streamed at further
+/// candidates `points.streamed` (without an outer start), streamed again
+/// with the same recurrence and so the same coefficients. `exponents` are
+/// the lifted exponents of the first stream. `Ok(None)` when the full basis
+/// must be evaluated instead.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_candidates(
+    preparation: &PreparedFrobenius,
+    precision: Precision,
+    parameters: &ahash::HashMap<Atom, C>,
+    order: usize,
+    context: &RunContext,
+    exponents: &[Atom],
+    points: &InfinityPoints<'_>,
+    lift: impl FnOnce(&mut FrobeniusBasis) -> Result<()>,
+) -> Result<Option<StreamedInfinity>> {
+    let streamed = stream_outer(
+        preparation,
+        precision,
+        parameters,
+        order,
+        context,
+        exponents,
+        None,
+        points,
+        lift,
+    )?;
+    Ok(streamed.map(|(_, outer)| outer))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_outer(
+    preparation: &PreparedFrobenius,
+    precision: Precision,
+    parameters: &ahash::HashMap<Atom, C>,
+    order: usize,
+    context: &RunContext,
+    expected: &[Atom],
+    retention: Option<&Retention>,
+    points: &InfinityPoints<'_>,
+    lift: impl FnOnce(&mut FrobeniusBasis) -> Result<()>,
+) -> Result<Option<(Option<RetainedBasis>, StreamedInfinity)>> {
     let at = |p: Precision, point: &C| p.div(&p.i(1), point);
-    let z = at(precision, points.start);
-    let mut requests = vec![PointRequest {
-        precision,
-        parameters: points.parameters.clone(),
-        z: z.clone(),
-        cut: None,
-    }];
-    let mut defects = vec![DefectRequest {
-        precision,
-        parameters: points.parameters.clone(),
-        z,
-        top: points.top,
-    }];
-    if let Some((w, w_parameters)) = &points.check {
-        for candidate in points.candidates {
-            for point in [&candidate.start, &candidate.reference] {
-                requests.push(PointRequest {
+    let mut requests = Vec::new();
+    let mut defects = Vec::new();
+    if let Some(start) = points.start {
+        let z = at(precision, start);
+        requests.push(PointRequest {
+            precision,
+            parameters: points.parameters.clone(),
+            z: z.clone(),
+            cut: None,
+        });
+        defects.push(DefectRequest {
+            precision,
+            parameters: points.parameters.clone(),
+            z,
+            top: points.top,
+        });
+    }
+    let candidates = match &points.check {
+        Some((w, w_parameters)) => {
+            for candidate in &points.candidates[points.streamed.clone()] {
+                for point in [&candidate.start, &candidate.reference] {
+                    requests.push(PointRequest {
+                        precision: *w,
+                        parameters: w_parameters.clone(),
+                        z: at(*w, point),
+                        cut: None,
+                    });
+                }
+                defects.push(DefectRequest {
                     precision: *w,
                     parameters: w_parameters.clone(),
-                    z: at(*w, point),
-                    cut: None,
+                    z: at(*w, &candidate.start),
+                    top: points.top,
                 });
             }
-            defects.push(DefectRequest {
-                precision: *w,
-                parameters: w_parameters.clone(),
-                z: at(*w, &candidate.start),
-                top: points.top,
-            });
+            points.streamed.clone()
         }
-    }
+        None => points.streamed.start..points.streamed.start,
+    };
     if requests.iter().any(PointRequest::may_be_real) {
         return Ok(None);
     }
@@ -382,17 +472,23 @@ pub(super) fn stream_infinity(
         .into_iter()
         .map(|c| c.exponent)
         .collect::<Vec<_>>();
-    if exponents != retention.exponents {
+    if exponents != expected {
         return Ok(None);
     }
-    let mut digest = Digest::new(exponents.clone(), 0, requests, defects)
-        .with_retention(retention.clone());
+    let mut digest = Digest::new(exponents.clone(), 0, requests, defects);
+    if let Some(retention) = retention {
+        digest = digest.with_retention(retention.clone());
+    }
     stream.run(&mut digest)?;
     if digest.validate().is_err() {
         return Ok(None);
     }
-    let Some(kept) = digest.retained(precision) else {
-        return Ok(None);
+    let kept = match retention {
+        Some(_) => match digest.retained(precision) {
+            Some(kept) => Some(kept),
+            None => return Ok(None),
+        },
+        None => None,
     };
     Ok(Some((
         kept,
@@ -400,6 +496,8 @@ pub(super) fn stream_infinity(
             precision,
             exponents,
             digest,
+            candidates,
+            start: points.start.is_some(),
         },
     )))
 }

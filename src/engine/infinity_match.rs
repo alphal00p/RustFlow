@@ -235,6 +235,15 @@ pub(super) struct CheckPoints<'a> {
     pub(super) parameters: &'a ahash::HashMap<Atom, C>,
 }
 
+/// The nearer-match candidates the outer basis and the regenerated check
+/// basis are first streamed to. A later candidate is read only when every
+/// earlier one was rejected; both bases then stream again, to all the
+/// remaining candidates, with the same recurrences and so the same values.
+/// Every check of the D187 fits accepts its first candidate, while each
+/// streamed candidate costs two point sums and a source-defect sum per
+/// coefficient in both bases.
+pub(super) const STREAMED_CANDIDATES: usize = 1;
+
 /// Compare the matched solution at a cut to a second continuation from a
 /// distinct point farther out on the very same guarded contour. Keep both
 /// nominal error budgets; higher basis precision does not change either.
@@ -251,8 +260,11 @@ pub(super) struct CheckPoints<'a> {
 ///
 /// `regenerate(high, order, points)` builds the refined basis; it may hold
 /// only its values at the stated `points`, the only ones the check reads.
+/// It is called for the first [`STREAMED_CANDIDATES`] candidates and, when
+/// they are all rejected, for the remaining ones (a full basis serves all).
 /// `original` is the infinity basis, or its values streamed at the
-/// candidates' points at [`check_precision`].
+/// candidates' points at [`check_precision`]; `rest(index)` gives the basis
+/// for the candidates from `index` on when the streamed one holds fewer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_point_at(
     original: impl Into<OuterBasis>,
@@ -263,7 +275,8 @@ pub(super) fn check_point_at(
     epsilon: &Rational,
     options: &FlowOptions,
     rows: Option<&DefectRows>,
-    regenerate: impl FnOnce(Precision, usize, &CheckPoints<'_>) -> Result<CheckBasis>,
+    mut regenerate: impl FnMut(Precision, usize, &CheckPoints<'_>) -> Result<CheckBasis>,
+    rest: impl FnOnce(usize) -> Result<OuterBasis>,
 ) -> Result<Option<Matched>> {
     if candidates.is_empty() {
         return Ok(None);
@@ -290,9 +303,13 @@ pub(super) fn check_point_at(
     if let OuterBasis::Full(basis) = &mut original {
         basis.precision = w;
     }
-    let matrix_at = |index: usize, reference: bool, point: &C| match &original {
+    let matrix_at = |original: &OuterBasis, index: usize, reference: bool, point: &C| match original {
         OuterBasis::Full(basis) => basis.evaluate(&w.div(&w.i(1), point), &params),
-        OuterBasis::Streamed(streamed) => streamed.digest.matrix(1 + 2 * index + usize::from(reference)),
+        OuterBasis::Streamed(streamed) => streamed.digest.matrix(
+            streamed
+                .candidate_point(index, reference)
+                .ok_or_else(|| Error::Numerical("a nearer candidate was not streamed".into()))?,
+        ),
     };
     let check = || -> Result<Option<Matched>> {
         let exponents: Vec<_> = original.exponents().cloned().collect();
@@ -305,24 +322,57 @@ pub(super) fn check_point_at(
                 ]
             })
             .collect::<Vec<_>>();
-        let mut basis = regenerate(
-            high,
-            order,
-            &CheckPoints {
-                z: &z,
-                w,
-                parameters: &params,
-            },
-        )?;
-        if basis.exponents().into_iter().ne(&exponents) {
-            return Ok(None);
-        }
-        if let CheckBasis::Full(basis) = &mut basis {
-            basis.precision = w;
-        }
-        let regenerated_at = |index: usize| basis.matrix(index, &z[index], &params);
+        let mut rest = Some(rest);
+        // The regenerated basis and the candidates it holds.
+        let mut regenerated: Option<(std::ops::Range<usize>, CheckBasis)> = None;
         for (index, points) in candidates.iter().enumerate() {
-            let low = weighted(w, &matrix_at(index, false, &points.start)?, constants);
+            if let OuterBasis::Streamed(streamed) = &original
+                && !streamed.candidates.contains(&index)
+            {
+                let rest = rest
+                    .take()
+                    .ok_or_else(|| Error::Numerical("nearer candidates streamed twice".into()))?;
+                original = rest(index)?;
+                if let OuterBasis::Full(basis) = &mut original {
+                    basis.precision = w;
+                }
+                if original.exponents().ne(exponents.iter()) {
+                    return Ok(None);
+                }
+            }
+            if !regenerated
+                .as_ref()
+                .is_some_and(|(held, _)| held.contains(&index))
+            {
+                let end = if index == 0 {
+                    STREAMED_CANDIDATES.clamp(1, candidates.len())
+                } else {
+                    candidates.len()
+                };
+                let mut basis = regenerate(
+                    high,
+                    order,
+                    &CheckPoints {
+                        z: &z[2 * index..2 * end],
+                        w,
+                        parameters: &params,
+                    },
+                )?;
+                if basis.exponents().into_iter().ne(&exponents) {
+                    return Ok(None);
+                }
+                let held = match &mut basis {
+                    CheckBasis::Full(basis) => {
+                        basis.precision = w;
+                        0..candidates.len()
+                    }
+                    CheckBasis::Points { .. } => index..end,
+                };
+                regenerated = Some((held, basis));
+            }
+            let (held, basis) = regenerated.as_ref().expect("the regenerated basis");
+            let regenerated_at = |i: usize| basis.matrix(i - 2 * held.start, &z[i], &params);
+            let low = weighted(w, &matrix_at(&original, index, false, &points.start)?, constants);
             let at_cut = regenerated_at(2 * index)?;
             if !agrees(&weighted(w, &at_cut, constants), &low, nominal_bits / 5) {
                 continue;
@@ -342,13 +392,20 @@ pub(super) fn check_point_at(
                     )?,
                     OuterBasis::Streamed(streamed) => streamed
                         .digest
-                        .defect(1 + index, rows, constants, &w.tolerance(local_digits))?
+                        .defect(
+                            streamed.candidate_defect(index).ok_or_else(|| {
+                                Error::Numerical("a nearer candidate was not streamed".into())
+                            })?,
+                            rows,
+                            constants,
+                            &w.tolerance(local_digits),
+                        )?
                         .deficit()?,
                 } > 0.0
             {
                 continue;
             }
-            let reference = weighted(w, &matrix_at(index, true, &points.reference)?, constants);
+            let reference = weighted(w, &matrix_at(&original, index, true, &points.reference)?, constants);
             let at_reference = regenerated_at(2 * index + 1)?;
             let fitted = crate::numeric::solve(w, at_reference.clone(), reference.clone())?;
             if agrees(
@@ -435,7 +492,7 @@ pub(super) fn check_point(
     epsilon: &Rational,
     options: &FlowOptions,
     rows: Option<&DefectRows>,
-    regenerate: impl FnOnce(Precision, usize) -> Result<FrobeniusBasis>,
+    mut regenerate: impl FnMut(Precision, usize) -> Result<FrobeniusBasis>,
 ) -> Result<Option<Matched>> {
     check_point_at(
         original,
@@ -447,6 +504,7 @@ pub(super) fn check_point(
         options,
         rows,
         |high, order, _| regenerate(high, order).map(CheckBasis::Full),
+        |_| Err(Error::Numerical("a full outer basis holds every candidate".into())),
     )
 }
 
@@ -792,7 +850,10 @@ mod tests {
         )?;
         assert_eq!(with.map(|m| m.index), Some(1));
         // A regenerated basis streamed to the candidate points decides alike.
+        // The first candidate's points stream first, the remaining ones only
+        // once it is rejected.
         for (rows, expected) in [(None, 0), (Some(&rows), 1)] {
+            let mut streams = Vec::new();
             let streamed = check_point_at(
                 basis.clone(),
                 &constants,
@@ -803,7 +864,7 @@ mod tests {
                 &opts,
                 rows,
                 |high, order, points| {
-                    assert_eq!(points.z.len(), 2 * candidates.len());
+                    streams.push(points.z.len());
                     Ok(super::super::streamed_bases::stream_points(
                         &prepared,
                         high,
@@ -817,8 +878,17 @@ mod tests {
                     )?
                     .expect("imaginary candidate points stream"))
                 },
+                |_| Err(Error::Numerical("a full outer basis holds every candidate".into())),
             )?;
             assert_eq!(streamed.map(|m| m.index), Some(expected));
+            assert_eq!(
+                streams,
+                if expected == 0 {
+                    vec![2 * STREAMED_CANDIDATES]
+                } else {
+                    vec![2 * STREAMED_CANDIDATES, 2 * (candidates.len() - STREAMED_CANDIDATES)]
+                }
+            );
         }
         // The infinity basis itself streamed to the outer start and to the
         // candidates: the same values there, the same source defect at the
@@ -834,12 +904,15 @@ mod tests {
             rows: vec![Vec::new(); exponents.len()],
             exponents,
         };
-        let points = super::super::streamed_bases::InfinityPoints {
-            start: &start,
-            parameters: &parameters,
-            candidates: &candidates,
-            check: check_precision(p, p).map(|w| (w, check_parameters(w, regulator, &eps))),
-            top: rows.top_orders(),
+        let points = |with_start: bool, streamed: std::ops::Range<usize>| {
+            super::super::streamed_bases::InfinityPoints {
+                start: with_start.then_some(&start),
+                parameters: &parameters,
+                candidates: &candidates,
+                streamed,
+                check: check_precision(p, p).map(|w| (w, check_parameters(w, regulator, &eps))),
+                top: rows.top_orders(),
+            }
         };
         for check_rows in [None, Some(&rows)] {
             let (_, outer) = super::super::streamed_bases::stream_infinity(
@@ -849,10 +922,11 @@ mod tests {
                 80,
                 &context,
                 &retention,
-                &points,
+                &points(true, 0..STREAMED_CANDIDATES),
                 |_| Ok(()),
             )?
             .expect("imaginary points stream");
+            assert_eq!(outer.candidates, 0..STREAMED_CANDIDATES);
             assert_eq!(
                 format!("{:?}", outer.digest.matrix(0)?),
                 format!("{:?}", basis.evaluate(&p.div(&p.i(1), &start), &parameters)?)
@@ -873,6 +947,8 @@ mod tests {
                 check_rows,
                 |high, _| prepared.evaluate(high, &parameters, 80, &context),
             )?;
+            // A rejected first candidate streams the basis again to the rest.
+            let mut rests = 0;
             let streamed = check_point_at(
                 OuterBasis::Streamed(outer),
                 &constants,
@@ -887,7 +963,24 @@ mod tests {
                         .evaluate(high, &parameters, 80, &context)
                         .map(CheckBasis::Full)
                 },
+                |index| {
+                    rests += 1;
+                    let rest = super::super::streamed_bases::stream_candidates(
+                        &prepared,
+                        p,
+                        &parameters,
+                        80,
+                        &context,
+                        &retention.exponents,
+                        &points(false, index..candidates.len()),
+                        |_| Ok(()),
+                    )?
+                    .expect("imaginary points stream");
+                    assert_eq!(rest.candidates, index..candidates.len());
+                    Ok(OuterBasis::Streamed(rest))
+                },
             )?;
+            assert_eq!(rests, usize::from(check_rows.is_some()));
             assert!(full.is_some());
             assert_eq!(
                 format!("{:?}", streamed.map(|m| (m.index, m.values))),
