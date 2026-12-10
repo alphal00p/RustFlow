@@ -1102,14 +1102,18 @@ fn source_bytes<const N: usize>(
 
 /// The retained bytes of a rule vector, traversing every allocation, or
 /// `usize::MAX` once the charge exceeds `limit` (the caller refuses it).
-/// Affine charts own private allocations that cannot be measured here, so
-/// a vector containing one is never retained.
+/// An affine case's private allocations (its equations, canonical matrices
+/// and chart) are charged by RustRed's census of them,
+/// `AffineCase::native_payload_bytes`; a census that overflows refuses.
 fn rule_bytes<const N: usize>(rules: &Vec<SectorRule<N>>, limit: usize) -> usize {
     let mut bytes = 64usize.saturating_add(vec_bytes(rules));
     for rule in rules {
         let candidate = &rule.candidate;
-        if candidate.case.affine().is_some() {
-            return usize::MAX;
+        if let Some(affine) = candidate.case.affine() {
+            let Some(chart) = affine.native_payload_bytes() else {
+                return usize::MAX;
+            };
+            bytes = bytes.saturating_add(chart);
         }
         bytes = bytes
             .saturating_add(vec_bytes(&candidate.sources))
@@ -1593,7 +1597,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(windows, ignore = "native session replay is disabled on Windows")]
-    fn limit_aware_rule_bytes_refuse_oversized_tails_and_affine_charts() {
+    fn limit_aware_rule_bytes_refuse_oversized_tails_and_charge_affine_charts() {
         let sources = Arc::new(setup());
         let mib = 1024 * 1024;
         let big = |bytes: usize| {
@@ -1602,7 +1606,6 @@ mod tests {
             exponents.reserve(bytes / size_of_val(&exponents[0]));
             rule
         };
-        let mut affine = rule(&sources, -1);
         let index = |axis: usize| {
             let mut p = sources.rows()[0][0].coefficient.zero();
             let mut exponents = vec![0; p.nvars()];
@@ -1610,21 +1613,40 @@ mod tests {
             p.append_monomial(Integer::from(1), &exponents);
             p
         };
-        affine.candidate.case = affine
-            .candidate
-            .case
-            .intersect(&[index(1) - index(4)], sources.index_variables(), &sector())
-            .unwrap()
-            .unwrap();
-        affine.candidate.target = affine.candidate.case.integral();
+        let affine_rule = || {
+            let mut affine = rule(&sources, -1);
+            affine.candidate.case = affine
+                .candidate
+                .case
+                .intersect(&[index(1) - index(4)], sources.index_variables(), &sector())
+                .unwrap()
+                .unwrap();
+            affine.candidate.target = affine.candidate.case.integral();
+            affine
+        };
+        let affine = affine_rule();
         // Prefixes past the old 4 MiB early exit, then an oversized tail.
         let tail = vec![big(5 * mib), rule(&sources, -2), big(5 * mib)];
         let full = rule_bytes(&tail, usize::MAX);
         assert!(full >= 10 * mib && full < usize::MAX);
         assert_eq!(rule_bytes(&tail, MAX_ENTRY_BYTES), usize::MAX);
-        // ... or a private affine chart after a measured prefix.
+        // An affine case is charged its census on top of the rule's own
+        // allocations, and still counts toward the limit.
+        let chart = affine
+            .candidate
+            .case
+            .affine()
+            .unwrap()
+            .native_payload_bytes()
+            .unwrap();
+        assert!(chart > 0);
+        let plain = rule_bytes(&vec![rule(&sources, -1)], usize::MAX);
+        let charted_one = rule_bytes(&vec![affine_rule()], usize::MAX);
+        assert!(charted_one >= plain + chart);
         let charted = vec![big(5 * mib), rule(&sources, -2), affine];
-        assert_eq!(rule_bytes(&charted, usize::MAX), usize::MAX);
+        let charted_bytes = rule_bytes(&charted, usize::MAX);
+        assert!(charted_bytes > 5 * mib && charted_bytes < usize::MAX);
+        assert_eq!(rule_bytes(&charted, 5 * mib), usize::MAX);
         let fits = vec![big(3 * mib), big(3 * mib)];
         let fits_bytes = rule_bytes(&fits, MAX_ENTRY_BYTES);
         assert!(fits_bytes > 6 * mib && fits_bytes <= MAX_ENTRY_BYTES);
@@ -1641,9 +1663,10 @@ mod tests {
             bound.admit_generic(&order, tail, MS, permit()),
             Rules::Local(_)
         ));
+        // A generic domain with an affine case is retained and found again.
         assert!(matches!(
             bound.admit_generic(&order, charted, MS, permit()),
-            Rules::Local(_)
+            Rules::Shared(_)
         ));
         let ray = *rule(&sources, -1).candidate.case.fixed();
         assert!(matches!(
@@ -1655,10 +1678,12 @@ mod tests {
             Rules::Shared(_)
         ));
         let telemetry = memo.telemetry();
-        assert_eq!((telemetry.generic.refused, telemetry.rays.refused), (2, 1));
-        assert!(telemetry.generic.current >= fits_bytes);
+        assert_eq!((telemetry.generic.refused, telemetry.rays.refused), (1, 1));
+        assert!(telemetry.generic.current >= fits_bytes + charted_bytes);
         assert_eq!(bound.find_generic(&generic).unwrap().len(), 2);
-        assert!(bound.find_generic(&order).is_none());
+        let found = bound.find_generic(&order).unwrap();
+        assert_eq!(found.len(), 3);
+        assert!(found[2].candidate.case.affine().is_some());
 
         // An oversized rule-bearing batch is refused before any table lock.
         let mut raw = ruled(&sources, case(2), case(1));

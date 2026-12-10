@@ -174,6 +174,15 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The family search memo retains rules over affine cases, charging each case RustRed's census of its private
+  allocations (`AffineCase::native_payload_bytes`, public since RustRed `d006247e` on `hot-ym/builds`; this needs that
+  revision). Before, a rule vector holding an affine case was refused as unmeasurable, so a four-line generic domain
+  with an affine exception was searched again by every later request of its family: in the 141 recorded requests of
+  D187's `amflow_boundary_single_mass_child#06ce0523bd1f` such domains (one of 32 rules, 26–30 s of exact lifting) were
+  refused five times. In the offline 16-thread build bench of those requests (with RustRed's batched column
+  registration) the build took 99.8 s instead of 132.2 s and 205 CPU-s instead of 248, peaking at 563 MB instead of 606,
+  with the same 25,649 rules; generic hits/admitted/refused/oversized 15/14/0/0 instead of 12/12/5/5. The per-entry and
+  session limits are unchanged and count the census; a census that overflows still refuses.
 - Symbolic native searches lift their exact rows with RustRed's factorized sparse backend
   (`SymbolicExactBackend::SparseFactorized`), as numeric-case searches already did (`ensure_solver`). Both backends
   eliminate the same rows with the same pivots; the factorized one keeps coefficient denominators factored during the
