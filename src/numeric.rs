@@ -935,6 +935,18 @@ fn block_owners(n: usize, blocks: &[Vec<usize>]) -> Vec<usize> {
 /// Partially pivoted LU of one diagonal block, in place.
 fn factor_block(
     p: Precision,
+    lu: Vec<Vec<ComplexFloat>>,
+) -> Result<(Vec<Vec<ComplexFloat>>, Vec<usize>)> {
+    #[cfg(feature = "native")]
+    if let Some(factored) = factor_block_registers(p, &lu) {
+        return factored;
+    }
+    factor_block_allocating(p, lu)
+}
+
+/// [`factor_block`] on allocating values.
+fn factor_block_allocating(
+    p: Precision,
     mut lu: Vec<Vec<ComplexFloat>>,
 ) -> Result<(Vec<Vec<ComplexFloat>>, Vec<usize>)> {
     let size = lu.len();
@@ -959,6 +971,67 @@ fn factor_block(
         }
     }
     Ok((lu, permutation))
+}
+
+/// [`factor_block`] with every quotient and update in reusable registers
+/// ([`kernel`] replicas of the same operations, in the same order), so only
+/// the pivot norms and the returned factors are allocated. `None` when an
+/// entry is not a finite value of exactly the working precision.
+#[cfg(feature = "native")]
+fn factor_block_registers(
+    p: Precision,
+    entries: &[Vec<ComplexFloat>],
+) -> Option<Result<(Vec<Vec<ComplexFloat>>, Vec<usize>)>> {
+    use kernel::{Kernel, Raw};
+    let size = entries.len();
+    let mut lu = Vec::with_capacity(size);
+    for row in entries {
+        let mut registers = Vec::with_capacity(row.len());
+        for value in row {
+            let mut register = Raw::zero(p);
+            if !register.load(value) {
+                return None;
+            }
+            registers.push(register);
+        }
+        lu.push(registers);
+    }
+    let mut kernel = Kernel::new(p);
+    let mut quotient = Raw::zero(p);
+    let mut permutation = (0..size).collect::<Vec<_>>();
+    for k in 0..size {
+        // The norms `factor_block` compares, each computed once.
+        let norms = lu[k..]
+            .iter()
+            .map(|row: &Vec<Raw>| p.norm(&row[k].to_complex()))
+            .collect::<Vec<_>>();
+        let pivot = k + (0..norms.len())
+            .max_by(|&i, &j| norms[i].partial_cmp(&norms[j]).unwrap())
+            .unwrap();
+        if lu[pivot][k].is_zero() {
+            return Some(Err(Error::Numerical("singular Frobenius block".into())));
+        }
+        lu.swap(k, pivot);
+        permutation.swap(k, pivot);
+        let (head, rest) = lu.split_at_mut(k + 1);
+        let pivot_row = &head[k];
+        for row in rest {
+            if row[k].is_zero() {
+                continue;
+            }
+            kernel.div(&mut quotient, &row[k], &pivot_row[k]);
+            std::mem::swap(&mut row[k], &mut quotient);
+            let (left, right) = row.split_at_mut(k + 1);
+            for (entry, upper) in right.iter_mut().zip(&pivot_row[k + 1..]) {
+                kernel.mul_sub(entry, &left[k], upper);
+            }
+        }
+    }
+    let lu = lu
+        .into_iter()
+        .map(|row| row.into_iter().map(Raw::into_complex).collect())
+        .collect();
+    Some(Ok((lu, permutation)))
 }
 
 pub(crate) struct BlockSolve {
@@ -1078,8 +1151,9 @@ impl BlockSolve {
         }
         let mut kernel = Kernel::new(p);
         let mut quotient = Raw::zero(p);
-        let zero = p.zero();
-        let mut out = vec![zero.clone(); rhs.len()];
+        // Rows of no block keep the zero `solve_allocating` starts from; a
+        // predecessor always lies in an earlier block and is set.
+        let mut out: Vec<Option<ComplexFloat>> = vec![None; rhs.len()];
         for (block, lu, permutation) in &self.factors {
             let x = &mut x[..block.len()];
             // `b` in the permuted order: each entry reads only earlier blocks.
@@ -1087,8 +1161,10 @@ impl BlockSolve {
                 let i = block[r];
                 register.load(&rhs[i]);
                 for (j, coefficient) in &self.predecessors[i] {
-                    if out[*j] != zero {
-                        kernel.mul_sub(register, coefficient, &out[*j]);
+                    if let Some(value) = &out[*j]
+                        && !(exactly_zero(&value.re) && exactly_zero(&value.im))
+                    {
+                        kernel.mul_sub(register, coefficient, value);
                     }
                 }
             }
@@ -1107,10 +1183,10 @@ impl BlockSolve {
                 std::mem::swap(&mut head[i], &mut quotient);
             }
             for (&i, x) in block.iter().zip(x.iter()) {
-                out[i] = x.to_complex();
+                out[i] = Some(x.to_complex());
             }
         }
-        Some(out)
+        Some(out.into_iter().map(|value| value.unwrap_or_else(|| p.zero())).collect())
     }
 }
 
@@ -1275,6 +1351,55 @@ pub(crate) mod block_solve_tests {
             1 => p.neg(&p.zero()),
             _ => p.scale(&p.complex(r % 97 - 48, (r / 97) % 89 - 44), 1, 2 * (r % 13) + 3),
         }
+    }
+
+    #[test]
+    fn register_factorizations_match_allocating_ones() -> Result<()> {
+        let (mut factored, mut singular) = (0, 0);
+        for bits in [64, 201, 1000] {
+            let p = Precision { bits };
+            let mut seed = u64::from(bits) + 17;
+            for size in 1..6 {
+                for case in 0..8 {
+                    let mut block = (0..size)
+                        .map(|_| (0..size).map(|_| entry(p, &mut seed)).collect::<Vec<_>>())
+                        .collect::<Vec<_>>();
+                    match case {
+                        // Exact zeros below and on the diagonal.
+                        1 => block.iter_mut().for_each(|row| row[0] = p.zero()),
+                        2 => block[size - 1] = vec![p.zero(); size],
+                        // Pivot candidates of equal norm, real and complex.
+                        3 => block.iter_mut().for_each(|row| row[0] = p.i(2)),
+                        4 => block
+                            .iter_mut()
+                            .enumerate()
+                            .for_each(|(i, row)| row[0] = if i % 2 == 0 { p.complex(0, 3) } else { p.i(-3) }),
+                        // A negative zero and a singular block.
+                        5 => block[0][0] = p.neg(&p.zero()),
+                        6 if size > 1 => block[1] = block[0].clone(),
+                        _ => {}
+                    }
+                    let expected = factor_block_allocating(p, block.clone());
+                    let actual = factor_block(p, block);
+                    match (&expected, &actual) {
+                        (Ok((a, pa)), Ok((b, pb))) => {
+                            assert_eq!(pa, pb);
+                            for (x, y) in a.iter().zip(b) {
+                                assert_identical(x, y);
+                            }
+                            factored += 1;
+                        }
+                        (Err(a), Err(b)) => {
+                            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                            singular += 1;
+                        }
+                        _ => panic!("{expected:?} vs {actual:?}"),
+                    }
+                }
+            }
+        }
+        assert!(factored >= 30 && singular >= 3, "{factored} factored, {singular} singular");
+        Ok(())
     }
 
     #[test]

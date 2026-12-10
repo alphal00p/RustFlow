@@ -12,6 +12,8 @@ pub(crate) mod exact;
 mod projection_order_tests;
 #[cfg(test)]
 mod reuse_tests;
+#[cfg(all(test, feature = "native"))]
+mod solve_any_tests;
 #[cfg(test)]
 mod projection_tests;
 mod recurrence;
@@ -871,6 +873,21 @@ impl PreparedFrobenius {
 /// RREF with free parameters set to zero, used only at exact detected resonances.
 fn solve_any(
     p: Precision,
+    a: Vec<Vec<C>>,
+    b: Vec<C>,
+    context: &RunContext,
+    strict: bool,
+) -> Result<Vec<C>> {
+    #[cfg(feature = "native")]
+    if let Some(solved) = solve_any_registers(p, &a, &b, context, strict) {
+        return solved;
+    }
+    solve_any_allocating(p, a, b, context, strict)
+}
+
+/// [`solve_any`] on allocating values.
+fn solve_any_allocating(
+    p: Precision,
     mut a: Vec<Vec<C>>,
     mut b: Vec<C>,
     context: &RunContext,
@@ -932,6 +949,117 @@ fn solve_any(
         result[j] = b[i].clone();
     }
     Ok(result)
+}
+
+/// [`solve_any`] with every quotient and update in reusable registers
+/// ([`crate::numeric::kernel`] replicas of the same operations, in the same
+/// order), so only pivot norms, multipliers and the result are allocated.
+/// `None` when an entry is not a finite value of exactly the working
+/// precision.
+#[cfg(feature = "native")]
+fn solve_any_registers(
+    p: Precision,
+    entries: &[Vec<C>],
+    rhs: &[C],
+    context: &RunContext,
+    strict: bool,
+) -> Option<Result<Vec<C>>> {
+    use crate::numeric::kernel::{Kernel, Raw};
+    let load = |value: &C| {
+        let mut register = Raw::zero(p);
+        register.load(value).then_some(register)
+    };
+    let mut a = entries
+        .iter()
+        .map(|row| row.iter().map(load).collect::<Option<Vec<_>>>())
+        .collect::<Option<Vec<_>>>()?;
+    let mut b = rhs.iter().map(load).collect::<Option<Vec<_>>>()?;
+    let n = b.len();
+    if a.len() != n || a.iter().any(|row| row.len() != n) {
+        return None;
+    }
+    let mut kernel = Kernel::new(p);
+    let mut quotient = Raw::zero(p);
+    let mut row = 0;
+    let mut pivots = Vec::new();
+    let tol = p.tolerance(p.bits / 4);
+    for col in 0..n {
+        if let Err(error) = context.cancellation.check() {
+            return Some(Err(error));
+        }
+        // The norms `solve_any` compares, each computed once.
+        let norms = a[row..]
+            .iter()
+            .map(|r: &Vec<Raw>| p.norm(&r[col].to_complex()))
+            .collect::<Vec<_>>();
+        let Some(offset) = (0..norms.len()).max_by(|&i, &j| norms[i].partial_cmp(&norms[j]).unwrap())
+        else {
+            break;
+        };
+        let pivot = row + offset;
+        if if strict {
+            a[pivot][col].is_zero()
+        } else {
+            norms[offset] < tol
+        } {
+            continue;
+        }
+        a.swap(row, pivot);
+        b.swap(row, pivot);
+        // Each entry of the pivot row is divided by the pivot's value before
+        // the division: the pivot itself last.
+        let v = a[row][col].to_complex();
+        for j in col..n {
+            kernel.div(&mut quotient, &a[row][j], &v);
+            std::mem::swap(&mut a[row][j], &mut quotient);
+        }
+        kernel.div(&mut quotient, &b[row], &v);
+        std::mem::swap(&mut b[row], &mut quotient);
+        let pivot_row = std::mem::take(&mut a[row]);
+        let (pivot_b, b_rest) = {
+            let (head, tail) = b.split_at_mut(row);
+            let (pivot_b, tail) = tail.split_first_mut().expect("pivot row");
+            (pivot_b as &Raw, (head, tail))
+        };
+        for (i, current) in a.iter_mut().enumerate() {
+            if i == row || current[col].is_zero() {
+                continue;
+            }
+            let f = current[col].to_complex();
+            for (entry, upper) in current[col..].iter_mut().zip(&pivot_row[col..]) {
+                kernel.mul_sub(entry, &f, upper);
+            }
+            let target = if i < row {
+                &mut b_rest.0[i]
+            } else {
+                &mut b_rest.1[i - row - 1]
+            };
+            kernel.mul_sub(target, &f, pivot_b);
+        }
+        a[row] = pivot_row;
+        pivots.push(col);
+        row += 1;
+        if row == n {
+            break;
+        }
+    }
+    if b[row..].iter().any(|v| {
+        if strict {
+            !v.is_zero()
+        } else {
+            p.norm(&v.to_complex()) > tol
+        }
+    }) {
+        return Some(Err(Error::Numerical(
+            "inconsistent resonant Frobenius recurrence".into(),
+        )));
+    }
+    let mut b = b.into_iter().map(Some).collect::<Vec<_>>();
+    let mut result = vec![p.zero(); n];
+    for (i, &j) in pivots.iter().enumerate() {
+        result[j] = b[i].take().expect("pivot value").into_complex();
+    }
+    Some(Ok(result))
 }
 
 impl FrobeniusBasis {

@@ -95,6 +95,17 @@ pub(super) trait CoefficientDomain {
     ) -> Option<Vec<Vec<Self::Scalar>>> {
         None
     }
+    /// A faster form of [`transform_order`] with identical values, if any.
+    fn transform_order(
+        &self,
+        _terms: &[(usize, usize, i64, Self::Scalar)],
+        _low: i64,
+        _n: usize,
+        _logs: &[Vec<Self::Scalar>],
+        _destination: &mut [Vec<Vec<Self::Scalar>>],
+    ) -> Option<Result<()>> {
+        None
+    }
     fn solve_singular(
         &self,
         matrix: Vec<Vec<Self::Scalar>>,
@@ -145,6 +156,10 @@ struct NumericalDomain<'a> {
     /// with the address of the rows they were read from.
     #[cfg(feature = "native")]
     sparse: std::cell::OnceCell<(usize, Vec<SparseRow>)>,
+    /// The basis transformation's terms grouped by transformed entry
+    /// ([`transform_groups`]), with the address of the terms.
+    #[cfg(feature = "native")]
+    transform_groups: std::cell::OnceCell<(usize, Vec<TransformGroup>)>,
 }
 impl CoefficientDomain for NumericalDomain<'_> {
     type Scalar = C;
@@ -241,6 +256,25 @@ impl CoefficientDomain for NumericalDomain<'_> {
         _context: &RunContext,
     ) -> Result<Self::Solver> {
         residue.factor(shift)
+    }
+    #[cfg(feature = "native")]
+    fn transform_order(
+        &self,
+        terms: &[(usize, usize, i64, C)],
+        low: i64,
+        n: usize,
+        logs: &[Vec<C>],
+        destination: &mut [Vec<Vec<C>>],
+    ) -> Option<Result<()>> {
+        // One evaluation transforms every column with the same terms.
+        let (address, groups) = self
+            .transform_groups
+            .get_or_init(|| (terms.as_ptr() as usize, transform_groups(terms)));
+        if *address != terms.as_ptr() as usize {
+            return None;
+        }
+        numerical_transform_order(self.p, terms, groups, low, n, logs, destination);
+        Some(Ok(()))
     }
     #[cfg(feature = "native")]
     fn polynomial_rhs(
@@ -343,6 +377,8 @@ impl PreparedFrobenius {
             tolerance: p.tolerance(p.bits / 4),
             #[cfg(feature = "native")]
             sparse: Default::default(),
+            #[cfg(feature = "native")]
+            transform_groups: Default::default(),
         };
         let normal = self.recurrence_normal(&domain, order, context)?;
         let columns = self.transform_recurrence(&domain, normal, order, context)?;
@@ -378,6 +414,8 @@ impl PreparedFrobenius {
             tolerance: p.tolerance(p.bits / 4),
             #[cfg(feature = "native")]
             sparse: Default::default(),
+            #[cfg(feature = "native")]
+            transform_groups: Default::default(),
         };
         self.recurrence_normal_visit(
             &domain,
@@ -424,6 +462,8 @@ impl PreparedFrobenius {
             tolerance: p.tolerance(p.bits / 4),
             #[cfg(feature = "native")]
             sparse: Default::default(),
+            #[cfg(feature = "native")]
+            transform_groups: Default::default(),
         }
     }
 
@@ -1157,6 +1197,9 @@ pub(super) fn transform_order<D: CoefficientDomain>(
     logs: &[Vec<D::Scalar>],
     destination: &mut [Vec<Vec<D::Scalar>>],
 ) -> Result<()> {
+    if let Some(done) = domain.transform_order(terms, low, n, logs, destination) {
+        return done;
+    }
     for (l, row) in logs.iter().enumerate() {
         for (i, j, shift, coefficient) in terms {
             let destination = &mut destination[(shift - low) as usize];
@@ -1166,6 +1209,65 @@ pub(super) fn transform_order<D: CoefficientDomain>(
         }
     }
     Ok(())
+}
+
+/// The terms of [`transform_order`] that add into one transformed entry:
+/// its row, its shift and the indices of its terms, in term order.
+#[cfg(feature = "native")]
+pub(super) type TransformGroup = (usize, i64, Vec<usize>);
+
+/// `terms` grouped by the transformed entry they add into, `(row, shift)`,
+/// each group's terms in their order: the order in which
+/// [`transform_order`] adds them into that entry.
+#[cfg(feature = "native")]
+pub(super) fn transform_groups<S>(terms: &[(usize, usize, i64, S)]) -> Vec<TransformGroup> {
+    let mut index = ahash::HashMap::<(usize, i64), usize>::default();
+    let mut groups: Vec<TransformGroup> = Vec::new();
+    for (t, (i, _, shift, _)) in terms.iter().enumerate() {
+        let g = *index.entry((*i, *shift)).or_insert_with(|| {
+            groups.push((*i, *shift, Vec::new()));
+            groups.len() - 1
+        });
+        groups[g].2.push(t);
+    }
+    groups
+}
+
+/// [`transform_order`] with each transformed entry summed in a register
+/// ([`crate::numeric::kernel`] replicas of the same operations): every entry
+/// takes the same terms in the same order, and only the sums are allocated.
+#[cfg(feature = "native")]
+fn numerical_transform_order(
+    p: Precision,
+    terms: &[(usize, usize, i64, C)],
+    groups: &[TransformGroup],
+    low: i64,
+    n: usize,
+    logs: &[Vec<C>],
+    destination: &mut [Vec<Vec<C>>],
+) {
+    use crate::numeric::kernel::{Kernel, Raw};
+    let mut kernel = Kernel::new(p);
+    let mut sum = Raw::zero(p);
+    for (l, row) in logs.iter().enumerate() {
+        for (i, shift, members) in groups {
+            let destination = &mut destination[(shift - low) as usize];
+            destination.resize_with(destination.len().max(l + 1), || vec![p.zero(); n]);
+            let entry = &mut destination[l][*i];
+            if sum.load(entry) {
+                for &t in members {
+                    let (_, j, _, coefficient) = &terms[t];
+                    kernel.mul_add(&mut sum, coefficient, &row[*j]);
+                }
+                *entry = sum.to_complex();
+            } else {
+                for &t in members {
+                    let (_, j, _, coefficient) = &terms[t];
+                    *entry = p.add(entry, &p.mul(coefficient, &row[*j]));
+                }
+            }
+        }
+    }
 }
 
 /// The right-hand side of order `k` from polynomial rows: the shifted
@@ -1457,6 +1559,47 @@ mod tests {
                 );
                 assert_eq!(actual.len(), expected.len());
                 for (a, e) in actual.iter().zip(&expected) {
+                    crate::numeric::block_solve_tests::assert_identical(a, e);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn register_transformation_matches_the_generic_order() {
+        for bits in [64, 233, 1100] {
+            let p = Precision { bits };
+            let mut seed = u64::from(bits) + 11;
+            let n = 4;
+            // Terms in row, column and shift order; several shifts per entry
+            // and several columns per transformed entry.
+            let mut terms = Vec::new();
+            for i in 0..n {
+                for j in 0..n {
+                    for shift in -1..2i64 {
+                        if (i + j + shift.unsigned_abs() as usize) % 3 != 1 {
+                            terms.push((i, j, shift, entry(p, &mut seed)));
+                        }
+                    }
+                }
+            }
+            let groups = transform_groups(&terms);
+            assert!(groups.iter().any(|(_, _, members)| members.len() > 1));
+            let (low, high) = (-1, 1);
+            let orders = 7;
+            let span = (high - low) as usize;
+            let mut expected = vec![Vec::new(); orders + span];
+            let mut actual = vec![Vec::new(); orders + span];
+            for k in 0..orders {
+                let logs = (0..1 + k % 3)
+                    .map(|_| (0..n).map(|_| entry(p, &mut seed)).collect())
+                    .collect::<Vec<Vec<C>>>();
+                transform_order(&Arithmetic(p), &terms, low, n, &logs, &mut expected[k..]).unwrap();
+                numerical_transform_order(p, &terms, &groups, low, n, &logs, &mut actual[k..]);
+            }
+            for (a, e) in actual.iter().zip(&expected) {
+                assert_eq!(a.len(), e.len());
+                for (a, e) in a.iter().zip(e) {
                     crate::numeric::block_solve_tests::assert_identical(a, e);
                 }
             }

@@ -249,6 +249,8 @@ fn run(
             tolerance: p.tolerance(p.bits / 4),
             #[cfg(feature = "native")]
             sparse: Default::default(),
+            #[cfg(feature = "native")]
+            transform_groups: Default::default(),
         },
         live: &live,
         peak: &peak,

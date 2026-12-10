@@ -216,6 +216,21 @@
     points instead of holding it.
   - The values are bit-identical to `evaluate` of the full basis. A real coordinate, an exponent that does not
     lift or a transformation that fails to evaluate regenerates the full basis as before.
+- The per-order work of a numerical Frobenius recurrence runs on in-place register arithmetic.
+  - `numeric::factor_block` (the nonresonant per-order block factorization), `frobenius::solve_any` (the
+    resonant elimination) and the basis transformation's per-order products load their entries once and use
+    `kernel::Kernel::{mul_add, mul_sub, div}` in place, instead of allocating a fresh value for every product and
+    sum. Each pivot column's norms are computed once.
+  - The kernel operations reproduce the `Precision` operations bit for bit, and every loop keeps its operation
+    order, pivot choice and tolerances, so the results are bit-identical. An entry that is not finite or not at
+    the working precision falls back to the allocating code, which is kept for builds without the `native`
+    feature.
+  - The transformation groups its terms by row and shift once per domain, keeping their order.
+  - `BlockSolve::solve_registers` reads its predecessor values without cloning them.
+  - Tests compare each register path with the allocating one: factorizations at 64, 201 and 1000 bits with
+    zeros, equal-norm pivots, negative zeros and singular blocks; resonant systems with singular blocks,
+    consistent and inconsistent right-hand sides, strict and non-strict; and the transformation of random
+    terms.
 - Numerical Frobenius recurrences read only the nonzero terms of their polynomial rows.
   - The order-`k` right-hand side visited every coefficient of every row entry and tested it against zero.
     `frobenius::recurrence::sparse_rows` now reads an evaluation's rows once into their nonzero terms of positive
