@@ -715,6 +715,27 @@ impl PreparedFlow {
                 ComplexFloat::new(pt.real(0), radius.clone() * direction)
             }
         };
+        // A nearer infinity match needs its reference point, eight times
+        // farther out than the matching point, below an eighth of the outer
+        // start. When declared nonzero domains put the outer start short of
+        // that room but well beyond the matching point, no candidate fits
+        // and the whole exterior would be transported: start farther out on
+        // the same ray instead, so that the sized match and one retreat fit.
+        // The outer start's source-defect check and the full-tolerance
+        // nearer match are unchanged; without a match the transport starts
+        // at the farther point.
+        let matching_ratio = (ordinary && boundary.matches_complete_regions()).then(|| {
+            infinity_match::matching_ratio(
+                infinity_match::local_check_digits(pt, options),
+                options.series_order,
+            )
+        });
+        let start = match matching_ratio
+            .and_then(|ratio| infinity_match::matching_room(pt, &start, &source_outer, ratio))
+        {
+            Some(radius) => ray(&radius),
+            None => start,
+        };
         let check_digits = crate::ode::transport_check_digits(pt, options);
         // The outer start keeps the infinity series only if its source
         // defect, every omitted power included, is within the requested
@@ -768,17 +789,12 @@ impl PreparedFlow {
             ray(&(endpoint_match::inner_source_radius(pt, &compiled.poles) / 8))
         };
         let path = compiled.plan_path(&start, &end, -direction)?;
-        let candidate =
-            if spectral.is_none() && self.supplied.is_none() && boundary.matches_complete_regions()
-            {
-                let ratio = infinity_match::matching_ratio(
-                    infinity_match::local_check_digits(pt, options),
-                    options.series_order,
-                );
+        let candidate = match matching_ratio {
+            Some(ratio) => {
                 infinity_match::matching_candidates(pt, &start, &path, &source_outer, ratio)
-            } else {
-                Vec::new()
-            };
+            }
+            None => Vec::new(),
+        };
         let initial = {
             let at_start = infinity.evaluate(&pi.div(&pi.i(1), &start), infinity_parameters)?;
             at_start

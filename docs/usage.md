@@ -54,7 +54,14 @@ requires that fit to reproduce both the farther point and the proposed start
 at the local transport tolerance. The accepted seed comes from the original
 physically matched basis. Region matching and independent regulator fits
 supply the separate physical accuracy checks.
-An unsuccessful numerical check retains the original start. Supplied
+An unsuccessful numerical check retains the original start. When the
+exclusions put the outer start between 2 and 64 matching radii out (a
+matching radius is the matching ratio, at least eight, times the connection
+pole radius), no candidate leaves room for its farther reference point and
+one outward retreat, so RustFlow first moves the outer start out on the same
+ray to 512 matching radii. The outer start keeps its own boundary check, and
+the candidates keep the checks above; if none is accepted, the transport
+starts at the farther point. Supplied
 connections, spectral arms and providers that lack complete region matching
 use their original matching points.
 

@@ -21,6 +21,13 @@ pub(super) const MAX_OUTWARD_RETREATS: usize = 4;
 const RETREAT_FACTOR: i64 = 4;
 /// Ratio between the reference point and the matching point.
 const REFERENCE_FACTOR: i64 = 8;
+/// Outer start, in matching radii, that leaves room for the sized nearer
+/// match and one outward retreat with a factor of two to spare: each
+/// candidate's reference point stays below an eighth of the outer start.
+const ROOM_FACTOR: i64 = 2 * 8 * REFERENCE_FACTOR * RETREAT_FACTOR;
+/// A farther outer start is chosen only if the sized matching point is at
+/// least this many times nearer than the outer start it replaces.
+const ROOM_GAIN: i64 = 2;
 
 /// The outer infinity start, kept only where the matched solution's source
 /// defect, every omitted power included, is within `tolerance`. A movable
@@ -167,6 +174,27 @@ fn matching_points(p: Precision, start: &C, path: &[C], radius: &Float) -> Optio
         reference,
         first_waypoint,
     })
+}
+
+/// An outer start radius farther out on the same ray at which the sized
+/// nearer match fits, when `start` leaves no room for any candidate of
+/// [`matching_candidates`] but lies at least [`ROOM_GAIN`] matching radii out:
+/// then a match would skip the exterior transport from `start` inward. `None`
+/// when a candidate already fits, when the match could not skip a factor
+/// [`ROOM_GAIN`] of radius, or on overflow. The outer start keeps its own
+/// source-defect check and every candidate keeps the full transport tolerance.
+pub(super) fn matching_room(
+    p: Precision,
+    start: &C,
+    outer_source: &Float,
+    ratio: i64,
+) -> Option<Float> {
+    let ratio = ratio.max(MINIMUM_RATIO);
+    let outer = p.norm(start);
+    let fits = outer_source.clone() * (8 * REFERENCE_FACTOR).checked_mul(ratio)?;
+    let worthwhile = outer_source.clone() * ROOM_GAIN.checked_mul(ratio)?;
+    let room = outer_source.clone() * ROOM_FACTOR.checked_mul(ratio)?;
+    (outer <= fits && outer >= worthwhile && room.is_finite()).then_some(room)
 }
 
 /// Candidate matching points, nearest first: the sized ratio (at least 8,
@@ -504,6 +532,31 @@ mod tests {
         assert_eq!(radii(1, i64::MAX), [7812]);
         // Without room for ratio 8 there is no nearer match.
         assert!(radii(3000, 32).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_without_room_moves_out_until_the_sized_match_and_a_retreat_fit() -> Result<()> {
+        let p = Precision::decimal(80)?;
+        let path = [p.complex(-1, -2)];
+        let os = p.real(3000);
+        // 1e6 is 333 outer source radii out: ratio 8 needs 512, so no
+        // candidate fits, but a match at 8 radii would skip a factor 41.
+        let start = p.complex(0, -1_000_000);
+        assert!(matching_candidates(p, &start, &path, &os, 8).is_empty());
+        let room = matching_room(p, &start, &os, 8).expect("room");
+        assert_eq!(room, p.real(3000 * 512 * 8));
+        let moved = C::new(p.real(0), -room);
+        let radii = matching_candidates(p, &moved, &path, &os, 8)
+            .iter()
+            .map(|c| p.norm(&c.start).to_f64().round() as i64)
+            .collect::<Vec<_>>();
+        assert_eq!(radii, [24_000, 96_000]);
+        // A start that already fits a candidate, or that a match could not
+        // bring a factor 2 nearer, stays where it is; so does an overflow.
+        assert!(matching_room(p, &p.complex(0, -2_000_000), &p.real(1), 8).is_none());
+        assert!(matching_room(p, &p.complex(0, -40_000), &os, 8).is_none());
+        assert!(matching_room(p, &start, &os, i64::MAX).is_none());
         Ok(())
     }
 

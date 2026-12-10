@@ -646,6 +646,14 @@
   points bound it by the nearest. Measured on the merged fit design (one CPU, all 16 samples): D186 transport charts
   1426 s -> 1407 s and D187 first-precision flows 1346 s -> 1336 s; no flow needed more local precision retries, and the
   values agree with the sealed references to `1.3e-30` (D187) and `5.7e-30` (D186) of the largest coefficient.
+- Leave room for the nearer infinity match. A candidate needs its reference point, eight times farther out than the
+  matching point, within an eighth of the outer start, so an outer start inflated by declared nonzero domains to between 2
+  and 64 matching radii fitted none and the whole exterior was transported (D186 `L4 m35 2949`: entrance at 320 outer
+  source radii, 162 charts per flow). Such a start now moves out on the same ray to 512 matching radii
+  (`infinity_match::matching_room`), where the sized match and one outward retreat fit. The outer start keeps its source
+  defect check and every candidate its full-tolerance checks; without an accepted candidate the transport starts at the
+  farther point. Merged fit design, one CPU, all 16 samples: transport charts at the first precision D187 1240 s -> 1143 s
+  and D186 1347 s -> 1154 s, local precision retries unchanged (16 and 0), values unchanged against the sealed references.
 
 ### Added
 - Opt-in transport trace: with `RUSTFLOW_TRANSPORT_TRACE=<dir>` every certified Taylor transport writes JSON lines
