@@ -171,6 +171,19 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The boundary constraint solve works on sparse rows. `FrobeniusBasis::match_region_constants` builds each constraint
+  row from the entries of the columns in its exponent class (`numeric::ConstraintRow`) instead of a dense row over all
+  columns, and `numeric::solve_sparse_constraints` eliminates each connected block of columns densely instead of the
+  whole matrix and its copy for the residual check. Gauss-Jordan elimination combines two rows only through a nonzero
+  entry in a pivot column, so the full elimination is that of the blocks: pivots (the last row of largest norm),
+  row swaps and every block entry's arithmetic are those of the full matrix, and outside the blocks it only adds or
+  subtracts zeros. Solutions, residuals, failures and refinement hints are unchanged; only the sign of an exact zero
+  could differ. Constraints with nonfinite entries keep the full elimination.
+  - Tests compare the sparse solve and the dense entry point with the full elimination value for value on shuffled
+    block systems with unit, zero, duplicated and equal-norm rows at 30 and 120 digits, and on ties, rank deficiency,
+    early ends, inconsistent systems with and without a refinement hint, and explicit zero entries.
+  - On the D187 sample above, the constraint solve fell from 156 to 24 profile samples and the whole match from 163 to
+    38; the sample is byte-identical. Memory is that of the blocks and sparse rows instead of two dense `m x n` copies.
 - One Frobenius preparation serves all of its numerical evaluations. The exact recurrence rows (`x A` normalised and
   prepared as polynomial rows) and their storage estimates are built on first use and shared by every later
   evaluation of the preparation, at any precision, order or parameter value (lock-free: concurrent first users each

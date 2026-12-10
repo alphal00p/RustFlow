@@ -1,7 +1,7 @@
 //! Boundary providers and matching of asymptotic data to a Frobenius basis.
 use crate::frobenius::FrobeniusBasis;
 use crate::numeric::{
-    ConstraintFailure, solve_constraints_at_digits, solve_constraints_with_precision_hint,
+    ConstraintFailure, ConstraintRow, solve_constraints_at_digits, solve_sparse_constraints,
 };
 use crate::{ComplexFloat as C, Error, Integral, IntegralFamily, Precision, Result};
 use symbolica::prelude::*;
@@ -432,7 +432,9 @@ impl FrobeniusBasis {
                         desired = rhs_precision.add(&desired, value);
                     }
                 }
-                let mut logarithms = vec![vec![p.zero(); n]];
+                // Sparse rows: the entries of the columns in this class, in
+                // column order.
+                let mut logarithms: Vec<ConstraintRow> = vec![Vec::new()];
                 for (j, (column, &c)) in self.columns.iter().zip(&columns).enumerate() {
                     if let Some(k) = exponents.index(exponent, c) {
                         let Some(terms) = column.coefficients.get(k) else {
@@ -445,10 +447,10 @@ impl FrobeniusBasis {
                             .into());
                         };
                         if logarithms.len() < terms.len() {
-                            logarithms.resize_with(terms.len(), || vec![zero.clone(); n]);
+                            logarithms.resize_with(terms.len(), Vec::new);
                         }
                         for (l, row) in terms.iter().enumerate() {
-                            logarithms[l][j] = row[i].clone();
+                            logarithms[l].push((j, row[i].clone()));
                         }
                     }
                 }
@@ -464,13 +466,11 @@ impl FrobeniusBasis {
                 .flatten()
                 .any(|&r| exponents.signed(r, c).is_some())
             {
-                let mut row = vec![p.zero(); n];
-                row[j] = p.i(1);
-                rows.push(row);
+                rows.push(vec![(j, p.i(1))]);
                 rhs.push(p.zero());
             }
         }
-        solve_constraints_with_precision_hint(p, rows, rhs, n, check_digits)
+        solve_sparse_constraints(p, rows, rhs, n, check_digits)
     }
 }
 
