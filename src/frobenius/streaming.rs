@@ -268,7 +268,7 @@ impl PreparedFrobenius {
         mut visitor: impl FnMut(std::ops::Range<usize>, Vec<C>) -> Result<()>,
     ) -> Result<()> {
         let n = self.source.matrix.len();
-        let (prepared_rows, source_values) =
+        let (rows, source_values) =
             self.numerical_rows(p, parameters, order, context, false, None)?;
         let log = evaluate::logarithm(p, point, winding)?;
         let admission =
@@ -279,7 +279,7 @@ impl PreparedFrobenius {
             parameters,
             order,
             context,
-            &prepared_rows,
+            &rows.prepared,
             &admission,
             constants,
             |indices, column| {

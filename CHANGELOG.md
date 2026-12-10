@@ -171,6 +171,19 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- One Frobenius preparation serves all of its numerical evaluations. The exact recurrence rows (`x A` normalised and
+  prepared as polynomial rows) and their storage estimates are built on first use and shared by every later
+  evaluation of the preparation, at any precision, order or parameter value (lock-free: concurrent first users each
+  build, the first stored set is kept). The resonance and log-truncation tolerance is computed once per evaluation.
+  Resonances between complex-rational exponents are decided by their exact difference: an integer difference is
+  resonant, and a difference at least `1/1024` from every integer (in real or imaginary part) is not, without the
+  numerical test, which provably agrees from 16 bits. Other exponents keep the symbolic and numerical tests.
+  - Bases are unchanged: tests evaluate shared preparations bit for bit like fresh ones (bases and endpoint bases at
+    three parameter values, three precision/order pairs, with resonant rational and symbolic exponents, several
+    eigenspaces, a Jordan block and a balanced higher pole), let concurrent first evaluations share one row set, and
+    check the rational decision against the symbolic and numerical test at 16 to 2000 bits.
+  - On the D187 sample above, the numerical Frobenius evaluation fell from 1,254 to 1,059 profile samples (about 4
+    CPU-s), with resonance tests from 168 to 24 and row preparation from 85 to 50; the sample is byte-identical.
 - Boundary region planning compares Frobenius exponents by exact rational arithmetic. Each match interns its
   exponents and their shifted powers once (`boundary::exponents::Exponents`). The offset of two affine exponents (a
   rational constant plus rational multiples of symbols, the form of lifted exponents `base + slope*eps`) is the

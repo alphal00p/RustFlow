@@ -11,6 +11,8 @@ pub(crate) mod exact;
 #[cfg(test)]
 mod projection_order_tests;
 #[cfg(test)]
+mod reuse_tests;
+#[cfg(test)]
 mod projection_tests;
 mod recurrence;
 mod streaming;
@@ -51,6 +53,33 @@ pub struct PreparedFrobenius {
     blocks: Vec<Vec<usize>>,
     eigenspaces: Vec<PreparedEigenspace>,
     nonzero_conditions: Vec<Atom>,
+    /// The exact finite source rows, built by the first numerical evaluation.
+    rows: ExactRowsCell,
+}
+
+/// The exact finite rows `x·M(x)` of the normal system with their storage
+/// estimates. They depend only on the preparation, so every numerical
+/// evaluation of it (planning prefix, complete basis, precision checks and
+/// refinements) reads the same rows.
+struct ExactRows {
+    prepared: crate::ode::prepared::PreparedRows,
+    /// Four times the dense polynomial storage of the rows.
+    source_values: u128,
+    /// The longest coefficient list of a nonzero condition.
+    condition_values: u128,
+}
+
+/// A lock-free, write-once slot for [`ExactRows`]. Concurrent first readers
+/// each build the same rows and the first stored copy is kept, so no reader
+/// waits for another. A failed or cancelled build stores nothing.
+#[derive(Clone, Default)]
+struct ExactRowsCell(std::sync::OnceLock<std::sync::Arc<ExactRows>>);
+
+impl std::fmt::Debug for ExactRowsCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Derived data; the preparation's identity is its exact fields.
+        f.write_str("ExactRowsCell")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -494,6 +523,7 @@ impl DifferentialSystem {
             blocks,
             eigenspaces,
             nonzero_conditions,
+            rows: ExactRowsCell::default(),
         })
     }
 
@@ -714,7 +744,7 @@ impl PreparedFrobenius {
         strict: bool,
     ) -> Result<FrobeniusBasis> {
         let mut admission = FullBasisAdmission::new(self, p, order, strict);
-        let (prepared_rows, source_values) =
+        let (rows, source_values) =
             self.numerical_rows(p, values, order, context, strict, Some(&admission))?;
         admission.source_values = source_values;
         self.numerical_recurrence(
@@ -723,7 +753,7 @@ impl PreparedFrobenius {
             order,
             context,
             strict,
-            &prepared_rows,
+            &rows.prepared,
             &admission,
         )
     }
@@ -736,7 +766,7 @@ impl PreparedFrobenius {
         context: &RunContext,
         strict: bool,
         full_basis: Option<&FullBasisAdmission>,
-    ) -> Result<(crate::ode::prepared::PreparedRows, u128)> {
+    ) -> Result<(std::sync::Arc<ExactRows>, u128)> {
         phase(context, "evaluating the prepared Frobenius recurrence")?;
         let solution_peak = if let Some(admission) = full_basis {
             admission.peak_bytes(0)
@@ -758,32 +788,8 @@ impl PreparedFrobenius {
         // Reuse the finite-row owner for a dense source-storage estimate before
         // any high-precision coefficient conversion. Sparse high polynomial
         // powers can otherwise dwarf the retained solution series.
-        let x = Atom::var(self.normal.variable);
-        let rows = self
-            .normal
-            .matrix
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|entry| (entry * &x).together().cancel())
-                    .collect()
-            })
-            .collect::<Vec<Vec<_>>>();
-        let prepared_rows =
-            crate::ode::prepared::PreparedRows::new(self.normal.variable, &rows, context)?;
-        let source_values = prepared_rows
-            .polynomial_storage_values(context)?
-            .saturating_mul(4);
-        let mut condition_values = 0_u128;
-        for condition in &self.nonzero_conditions {
-            context.cancellation.check()?;
-            let length = crate::ode::polynomial_coefficient_terms(condition, self.source.variable)?
-                .iter()
-                .map(|(degree, _)| *degree as u128 + 1)
-                .max()
-                .unwrap_or(1);
-            condition_values = condition_values.max(length);
-        }
+        let rows = self.exact_rows(context)?;
+        let (source_values, condition_values) = (rows.source_values, rows.condition_values);
         crate::series_limits::admit_bytes(
             order,
             solution_peak.saturating_add(
@@ -809,10 +815,46 @@ impl PreparedFrobenius {
         if !strict {
             ensure_generic_exponents(&self.exponents().collect::<Vec<_>>(), p, values)?;
         }
-        Ok((
-            prepared_rows,
-            source_values.saturating_add(condition_values),
-        ))
+        Ok((rows, source_values.saturating_add(condition_values)))
+    }
+
+    /// The exact rows of [`Self::numerical_rows`], built once per preparation.
+    fn exact_rows(&self, context: &RunContext) -> Result<std::sync::Arc<ExactRows>> {
+        if let Some(rows) = self.rows.0.get() {
+            return Ok(rows.clone());
+        }
+        let x = Atom::var(self.normal.variable);
+        let rows = self
+            .normal
+            .matrix
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|entry| (entry * &x).together().cancel())
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        let prepared = crate::ode::prepared::PreparedRows::new(self.normal.variable, &rows, context)?;
+        drop(rows);
+        let source_values = prepared
+            .polynomial_storage_values(context)?
+            .saturating_mul(4);
+        let mut condition_values = 0_u128;
+        for condition in &self.nonzero_conditions {
+            context.cancellation.check()?;
+            let length = crate::ode::polynomial_coefficient_terms(condition, self.source.variable)?
+                .iter()
+                .map(|(degree, _)| *degree as u128 + 1)
+                .max()
+                .unwrap_or(1);
+            condition_values = condition_values.max(length);
+        }
+        let rows = std::sync::Arc::new(ExactRows {
+            prepared,
+            source_values,
+            condition_values,
+        });
+        Ok(self.rows.0.get_or_init(|| rows).clone())
     }
 }
 

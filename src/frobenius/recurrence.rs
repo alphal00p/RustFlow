@@ -31,6 +31,11 @@ pub(super) trait CoefficientDomain {
         order: usize,
     ) -> Result<Vec<Self::Scalar>>;
     fn near_resonance(&self, difference: &Atom) -> Result<bool>;
+    /// Whether [`Self::near_resonance`] is false for every exact difference
+    /// with a real or imaginary part of magnitude at least 1/1024.
+    fn far_differences_are_nonresonant(&self) -> bool {
+        false
+    }
     fn insignificant(&self, value: &Self::Scalar) -> bool;
     fn solver(
         &self,
@@ -107,6 +112,8 @@ struct NumericalDomain<'a> {
     strict: bool,
     prepared_rows: &'a crate::ode::prepared::PreparedRows,
     admission: NumericalAdmission<'a>,
+    /// `p.tolerance(p.bits / 4)`, the resonance and log-truncation threshold.
+    tolerance: Float,
 }
 impl CoefficientDomain for NumericalDomain<'_> {
     type Scalar = C;
@@ -166,14 +173,18 @@ impl CoefficientDomain for NumericalDomain<'_> {
         quotient_series(self.p, &num, &den, order)
     }
     fn near_resonance(&self, difference: &Atom) -> Result<bool> {
-        Ok(!self.strict
-            && self.p.norm(&self.evaluate(difference)?) < self.p.tolerance(self.p.bits / 4))
+        Ok(!self.strict && self.p.norm(&self.evaluate(difference)?) < self.tolerance)
+    }
+    fn far_differences_are_nonresonant(&self) -> bool {
+        // A part of magnitude at least 1/1024 has a norm, rounded to at least
+        // 16 bits, above 1e-4, at least this tolerance from 16 bits on.
+        self.strict || (self.p.bits >= 16 && self.p.bits / 4 >= 4)
     }
     fn insignificant(&self, value: &C) -> bool {
         if self.strict {
             value == &self.zero()
         } else {
-            self.p.norm(value) < self.p.tolerance(self.p.bits / 4)
+            self.p.norm(value) < self.tolerance
         }
     }
     fn solver(
@@ -288,6 +299,7 @@ impl PreparedFrobenius {
             strict,
             prepared_rows,
             admission: NumericalAdmission::Full(admission),
+            tolerance: p.tolerance(p.bits / 4),
         };
         let normal = self.recurrence_normal(&domain, order, context)?;
         let columns = self.transform_recurrence(&domain, normal, order, context)?;
@@ -320,6 +332,7 @@ impl PreparedFrobenius {
             strict: false,
             prepared_rows,
             admission: NumericalAdmission::Stream(admission),
+            tolerance: p.tolerance(p.bits / 4),
         };
         self.recurrence_normal_visit(
             &domain,
@@ -425,8 +438,13 @@ impl PreparedFrobenius {
         // The residue is shared by every eigenspace and order; prepare its
         // shift-independent factorization parts only when a solve needs them.
         let mut prepared_residue: Option<D::Residue> = None;
+        let rational = self
+            .eigenspaces
+            .iter()
+            .map(|space| RationalExponent::read(&space.exponent))
+            .collect::<Vec<_>>();
         let mut first_column = 0;
-        for space in &self.eigenspaces {
+        for (index, space) in self.eigenspaces.iter().enumerate() {
             context.cancellation.check()?;
             let lambda = &space.exponent;
             let exponent = domain.evaluate(lambda)?;
@@ -439,7 +457,7 @@ impl PreparedFrobenius {
                     return Ok(resonant);
                 }
                 debug_assert_eq!(k, resonances.len() + 1);
-                let resonant = self.recurrence_resonance(domain, lambda, k)?;
+                let resonant = self.recurrence_resonance(domain, &rational, index, k)?;
                 resonances.push(resonant);
                 Ok(resonant)
             };
@@ -662,14 +680,30 @@ impl PreparedFrobenius {
         Ok(())
     }
 
+    /// Whether `lambda + order` is, or numerically is, another exponent, with
+    /// `lambda` the exponent of eigenspace `space`. `rational` holds the
+    /// exponents that are complex rational numbers: their exact differences
+    /// are compared without symbolic normalisation, and differences far from
+    /// every integer need no numerical test. Every other difference takes the
+    /// exact symbolic test.
     fn recurrence_resonance<D: CoefficientDomain>(
         &self,
         domain: &D,
-        lambda: &Atom,
+        rational: &[Option<RationalExponent>],
+        space: usize,
         order: usize,
     ) -> Result<bool> {
-        for other in self.eigenspaces.iter().map(|space| &space.exponent) {
-            let difference = (lambda + Atom::num(order as i64) - other)
+        let lambda = &self.eigenspaces[space].exponent;
+        let far = domain.far_differences_are_nonresonant();
+        for (other, exact) in self.eigenspaces.iter().zip(rational) {
+            if let (Some(a), Some(b)) = (&rational[space], exact) {
+                match a.shifted_difference(order, b) {
+                    RationalDifference::Zero => return Ok(true),
+                    RationalDifference::Far if far => continue,
+                    _ => {}
+                }
+            }
+            let difference = (lambda + Atom::num(order as i64) - &other.exponent)
                 .together()
                 .cancel();
             if difference.is_zero() || domain.near_resonance(&difference)? {
@@ -677,6 +711,48 @@ impl PreparedFrobenius {
             }
         }
         Ok(false)
+    }
+}
+
+/// An exponent that is a complex rational number.
+pub(super) struct RationalExponent {
+    re: Rational,
+    im: Rational,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum RationalDifference {
+    Zero,
+    /// A real or imaginary part of magnitude at least 1/1024.
+    Far,
+    Near,
+}
+
+impl RationalExponent {
+    pub(super) fn read(exponent: &Atom) -> Option<Self> {
+        let AtomView::Num(n) = exponent.as_view() else {
+            return None;
+        };
+        match n.get_coeff_view().to_owned() {
+            Coefficient::Complex(c) => Some(Self { re: c.re, im: c.im }),
+            _ => None,
+        }
+    }
+
+    /// The exact `self + order - other`: the number the symbolic difference
+    /// of two numerical atoms normalises to.
+    pub(super) fn shifted_difference(&self, order: usize, other: &Self) -> RationalDifference {
+        let re = &(&self.re + &Rational::from(order as i64)) - &other.re;
+        let im = &self.im - &other.im;
+        if re.is_zero() && im.is_zero() {
+            return RationalDifference::Zero;
+        }
+        let bound = Rational::from((1, 1024));
+        if re.abs() >= bound || im.abs() >= bound {
+            RationalDifference::Far
+        } else {
+            RationalDifference::Near
+        }
     }
 }
 impl PreparedFrobenius {
