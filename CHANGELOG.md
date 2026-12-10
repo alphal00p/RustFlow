@@ -171,6 +171,17 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- Boundary region planning compares Frobenius exponents by exact rational arithmetic. Each match interns its
+  exponents and their shifted powers once (`boundary::exponents::Exponents`). The offset of two affine exponents (a
+  rational constant plus rational multiples of symbols, the form of lifted exponents `base + slope*eps`) is the
+  difference of their constants when the slopes agree, instead of the normal form of `(a - b).together().cancel()`
+  read back from its printed form. Any other exponent keeps that symbolic offset. The prefix plan and its check share
+  one table, and candidate powers keep the order and identity of the former ordered atom set.
+  - Plans, powers and constraints are unchanged. A D187 sample (`d34f86cd…`, one thread) is byte-identical to its
+    `50e62768` receipt, and `plan_region_orders` fell from 9.1% to 1.1% of its CPU profile (838 to 93 profile
+    samples at 49 Hz, about 15 CPU-s per sample).
+  - Tests compare every offset, signed offset, index and half-offset with the symbolic normal form for rational,
+    affine, multi-symbol, non-affine and out-of-range exponents, and the shifted powers with the normalised sums.
 - Shared symbolic graphs replay exactly on their compact form. The retained subgraph of a request is laid out once as
   compressed rows over dense ranks (terminals in integral order, distinct coefficients of retained edges as dense
   local identifiers), instead of copying the reachable rules into ordered maps (`RawGraph::rules_of`) and expanding

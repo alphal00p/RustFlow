@@ -6,6 +6,9 @@ use crate::numeric::{
 use crate::{ComplexFloat as C, Error, Integral, IntegralFamily, Precision, Result};
 use symbolica::prelude::*;
 
+mod exponents;
+use exponents::Exponents;
+
 #[derive(Clone, Debug)]
 pub struct LeadingBoundary {
     pub exponent: Atom,
@@ -325,28 +328,52 @@ impl FrobeniusBasis {
             return Err(Error::InvalidInput("region boundary dimension".into()).into());
         }
         let zero = p.zero();
-        let mut offsets = ExponentOffsets::<1>::default();
+        let mut exponents = Exponents::default();
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| exponents.id(&column.exponent))
+            .collect::<Vec<_>>();
+        let regions_of = data
+            .iter()
+            .map(|regions| {
+                regions
+                    .iter()
+                    .map(|r| exponents.id(&r.exponent))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
         let mut rows = Vec::new();
         let mut rhs = Vec::new();
         for (i, regions) in data.iter().enumerate() {
-            let mut powers = std::collections::BTreeSet::new();
-            for region in regions {
+            let region_ids = &regions_of[i];
+            // The powers of this component in atom order, each once.
+            let mut powers = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut insert = |id: usize| {
+                if seen.insert(id) {
+                    powers.push(id);
+                }
+            };
+            for (region, &r) in regions.iter().zip(region_ids) {
                 for k in 0..region.coefficients.len() {
-                    powers.insert((&region.exponent + Atom::num(k as i64)).together().cancel());
+                    insert(exponents.shifted(r, k));
                 }
             }
             // A region starts at its stated leading power. Lower powers in
             // the same indicial class are known zeros, not missing data.
             let end_powers: Vec<_> = regions
                 .iter()
-                .map(|r| &r.exponent + Atom::num(r.coefficients.len() as i64 - 1))
+                .map(|r| {
+                    exponents.id(&(&r.exponent + Atom::num(r.coefficients.len() as i64 - 1)))
+                })
                 .collect();
-            for column in &self.columns {
+            for (column, &c) in self.columns.iter().zip(&columns) {
                 let end = regions
                     .iter()
                     .zip(&end_powers)
-                    .filter_map(|(r, end_power)| {
-                        let end = offsets.index(end_power, &column.exponent)?;
+                    .filter_map(|(r, &end_power)| {
+                        let end = exponents.index(end_power, c)?;
                         // An uncomputed region states its leading power only.
                         // Use available lower known-zero coefficients without
                         // demanding a longer expansion for an unused component.
@@ -362,51 +389,52 @@ impl FrobeniusBasis {
                         return Err(Error::Accuracy("insufficient boundary series".into()).into());
                     }
                     for k in 0..=end {
-                        powers.insert((&column.exponent + Atom::num(k as i64)).together().cancel());
+                        insert(exponents.shifted(c, k));
                     }
                 }
             }
             // A class absent in this component is identically zero even when
             // it is allowed in another component. These constraints can fix
             // constants without evaluating any region integral here.
-            for column in &self.columns {
-                if !regions
+            for (column, &c) in self.columns.iter().zip(&columns) {
+                if !region_ids
                     .iter()
-                    .any(|r| offsets.signed(&r.exponent, &column.exponent).is_some())
+                    .any(|&r| exponents.signed(r, c).is_some())
                 {
                     for (k, logs) in column.coefficients.iter().enumerate() {
                         if logs.iter().any(|row| row[i] != zero) {
-                            powers.insert(
-                                (&column.exponent + Atom::num(k as i64)).together().cancel(),
-                            );
+                            insert(exponents.shifted(c, k));
                         }
                     }
                 }
             }
+            // The order and identity of an ordered set of the atoms.
+            powers.sort_by(|&a, &b| exponents.atom(a).cmp(exponents.atom(b)));
+            powers.dedup_by(|a, b| exponents.atom(*a).cmp(exponents.atom(*b)).is_eq());
             'powers: for exponent in powers {
-                let absent_class = !regions
+                let absent_class = !region_ids
                     .iter()
-                    .any(|r| offsets.signed(&exponent, &r.exponent).is_some());
+                    .any(|&r| exponents.signed(exponent, r).is_some());
                 // Do not mistake an uncomputed subleading term of another
                 // region in the same class for a known zero.
-                if regions.iter().any(|r| {
-                    offsets
-                        .index(&exponent, &r.exponent)
-                        .is_some_and(|k| k >= r.coefficients.len())
+                if regions.iter().zip(region_ids).any(|(region, &r)| {
+                    exponents
+                        .index(exponent, r)
+                        .is_some_and(|k| k >= region.coefficients.len())
                 }) {
                     continue;
                 }
                 let mut desired = rhs_precision.zero();
-                for region in regions {
-                    if let Some(k) = offsets.index(&exponent, &region.exponent)
+                for (region, &r) in regions.iter().zip(region_ids) {
+                    if let Some(k) = exponents.index(exponent, r)
                         && let Some(value) = region.coefficients.get(k)
                     {
                         desired = rhs_precision.add(&desired, value);
                     }
                 }
                 let mut logarithms = vec![vec![p.zero(); n]];
-                for (j, column) in self.columns.iter().enumerate() {
-                    if let Some(k) = offsets.index(&exponent, &column.exponent) {
+                for (j, (column, &c)) in self.columns.iter().zip(&columns).enumerate() {
+                    if let Some(k) = exponents.index(exponent, c) {
                         let Some(terms) = column.coefficients.get(k) else {
                             if absent_class {
                                 continue 'powers;
@@ -430,11 +458,11 @@ impl FrobeniusBasis {
                 }
             }
         }
-        for (j, column) in self.columns.iter().enumerate() {
-            if !data
+        for (j, &c) in columns.iter().enumerate() {
+            if !regions_of
                 .iter()
                 .flatten()
-                .any(|r| offsets.signed(&r.exponent, &column.exponent).is_some())
+                .any(|&r| exponents.signed(r, c).is_some())
             {
                 let mut row = vec![p.zero(); n];
                 row[j] = p.i(1);
@@ -463,8 +491,13 @@ impl FrobeniusBasis {
         max_half_order: usize,
         check_digits: u32,
     ) -> Result<Vec<Vec<Option<usize>>>> {
-        self.plan_region_orders(powers, max_half_order, check_digits)
-            .map(|plan| plan.orders)
+        self.plan_region_orders(
+            &mut Exponents::default(),
+            powers,
+            max_half_order,
+            check_digits,
+        )
+        .map(|plan| plan.orders)
     }
 
     /// [`Self::region_orders_at_digits`] of the complete basis, planned from
@@ -489,29 +522,35 @@ impl FrobeniusBasis {
         max_half_order: usize,
         check_digits: u32,
     ) -> Result<Option<Vec<Vec<Option<usize>>>>> {
-        let plan = match self.plan_region_orders(powers, max_half_order, check_digits) {
-            Ok(plan) => plan,
-            Err(Error::IncompleteReduction(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        let mut exponents = Exponents::default();
+        let plan =
+            match self.plan_region_orders(&mut exponents, powers, max_half_order, check_digits) {
+                Ok(plan) => plan,
+                Err(Error::IncompleteReduction(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
         if plan.incomplete {
             return Ok(None);
         }
-        let mut half_offsets = ExponentOffsets::<2>::default();
+        let power_ids = powers
+            .iter()
+            .map(|regions| regions.iter().map(|p| exponents.id(p)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
         for column in &self.columns {
-            if !powers
+            let c = exponents.id(&column.exponent);
+            if !power_ids
                 .iter()
                 .flatten()
-                .any(|power| half_offsets.signed(power, &column.exponent).is_some())
+                .any(|&power| exponents.half_signed(power, c).is_some())
             {
                 continue;
             }
             let missing = i64::try_from(column.coefficients.len())
                 .map_err(|_| Error::InvalidInput("Frobenius prefix length".into()))?;
-            for regions in powers {
+            for regions in &power_ids {
                 let mut cost = None;
-                for power in regions {
-                    if let Some(offset) = half_offsets.signed(&column.exponent, power) {
+                for &power in regions {
+                    if let Some(offset) = exponents.half_signed(c, power) {
                         let offset = offset.saturating_add(missing.saturating_mul(2));
                         if offset >= 0 {
                             cost = Some(cost.unwrap_or(0).max(offset));
@@ -528,11 +567,11 @@ impl FrobeniusBasis {
 
     fn plan_region_orders(
         &self,
+        exponents: &mut Exponents,
         powers: &[Vec<Atom>],
         max_half_order: usize,
         check_digits: u32,
     ) -> Result<RegionOrderPlan> {
-        use std::collections::BTreeMap;
         let p = self.precision;
         let n = self.columns.len();
         if powers.len() != n
@@ -552,14 +591,21 @@ impl FrobeniusBasis {
             .map(|regions| vec![None; regions.len()])
             .collect();
         let mut independent = IndependentBoundaryRows::new(p, check_digits);
-        let mut half_offsets = ExponentOffsets::<2>::default();
-        let mut offsets = ExponentOffsets::<1>::default();
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| exponents.id(&column.exponent))
+            .collect::<Vec<_>>();
+        let power_ids = powers
+            .iter()
+            .map(|regions| regions.iter().map(|p| exponents.id(p)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
         // Classes absent from every region have zero integration constants.
-        for (j, column) in self.columns.iter().enumerate() {
-            if !powers
+        for (j, &c) in columns.iter().enumerate() {
+            if !power_ids
                 .iter()
                 .flatten()
-                .any(|power| half_offsets.signed(power, &column.exponent).is_some())
+                .any(|&power| exponents.half_signed(power, c).is_some())
             {
                 let mut row = vec![zero.clone(); n];
                 row[j] = p.i(1);
@@ -568,25 +614,39 @@ impl FrobeniusBasis {
         }
         // A candidate is a coefficient in one component of the full solution.
         // Store only its identity; dense rows are built lazily after sorting.
-        let mut candidates = BTreeMap::<(usize, Atom), ()>::new();
-        for column in &self.columns {
+        // Candidates are ordered and deduplicated like an ordered set of
+        // (component, exponent atom) pairs.
+        let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (column, &c) in self.columns.iter().zip(&columns) {
             for (k, logs) in column.coefficients.iter().enumerate() {
-                let exponent = (&column.exponent + Atom::num(k as i64)).together().cancel();
+                let mut shifted = None;
                 for i in 0..n {
                     if logs.iter().any(|row| row[i] != zero) {
-                        candidates.insert((i, exponent.clone()), ());
+                        let exponent = *shifted.get_or_insert_with(|| exponents.shifted(c, k));
+                        if seen.insert((i, exponent)) {
+                            candidates.push((i, exponent));
+                        }
                     }
                 }
             }
         }
+        drop(seen);
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| exponents.atom(a.1).cmp(exponents.atom(b.1)))
+        });
+        candidates.dedup_by(|a, b| {
+            a.0 == b.0 && exponents.atom(a.1).cmp(exponents.atom(b.1)).is_eq()
+        });
         let mut candidates = candidates
-            .into_keys()
+            .into_iter()
             .filter_map(|(i, exponent)| {
-                let required = powers[i]
+                let required = power_ids[i]
                     .iter()
-                    .map(|power| {
-                        half_offsets
-                            .signed(&exponent, power)
+                    .map(|&power| {
+                        exponents
+                            .half_signed(exponent, power)
                             .and_then(|k| usize::try_from(k).ok())
                     })
                     .collect::<Vec<_>>();
@@ -594,7 +654,11 @@ impl FrobeniusBasis {
                 (cost <= max_half_order).then_some((cost, i, exponent, required))
             })
             .collect::<Vec<_>>();
-        candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        candidates.sort_by(|a, b| {
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then_with(|| exponents.atom(a.2).cmp(exponents.atom(b.2)))
+        });
         // The cost of the last processed candidate, and whether any
         // processed candidate lacked a coefficient of some column.
         let mut last_cost = -1;
@@ -610,8 +674,8 @@ impl FrobeniusBasis {
             last_cost = cost as i64;
             let mut rows = vec![vec![zero.clone(); n]];
             let mut complete = true;
-            for (j, column) in self.columns.iter().enumerate() {
-                let Some(k) = offsets.index(&exponent, &column.exponent) else {
+            for (j, (column, &c)) in self.columns.iter().zip(&columns).enumerate() {
+                let Some(k) = exponents.index(exponent, c) else {
                     continue;
                 };
                 let Some(logs) = column.coefficients.get(k) else {
@@ -667,6 +731,7 @@ struct RegionOrderPlan {
 
 /// Region and Frobenius columns often share exponents across components and log rows.
 /// Cache the normalized difference while the encoded keys and entry allowance fit.
+/// [`Exponents`] uses this for exponents that are not affine.
 #[derive(Default)]
 struct ExponentOffsets<const SCALE: u8> {
     values: std::collections::HashMap<Atom, std::collections::HashMap<Atom, Option<i128>>>,
@@ -708,10 +773,12 @@ impl<const SCALE: u8> ExponentOffsets<SCALE> {
         value
     }
 
+    #[cfg(test)]
     fn signed(&mut self, a: &Atom, b: &Atom) -> Option<i64> {
         i64::try_from(self.get(a, b)?).ok()
     }
 
+    #[cfg(test)]
     fn index(&mut self, a: &Atom, b: &Atom) -> Option<usize> {
         usize::try_from(self.get(a, b)?).ok()
     }
