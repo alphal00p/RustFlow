@@ -97,8 +97,34 @@ impl DefectRows {
         }
     }
 
-    fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.derivative.len()
+    }
+
+    /// The number of highest orders of a solution its omitted powers read:
+    /// the widest row's length less one.
+    pub(crate) fn top_orders(&self) -> usize {
+        self.derivative
+            .iter()
+            .map(Vec::len)
+            .chain(self.entries.iter().flatten().map(|(_, m)| m.len()))
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1)
+    }
+
+    /// [`Self::top_orders`] of [`Self::at_origin`] for `rows`.
+    pub(crate) fn top_orders_at_origin(rows: &[PolynomialRow]) -> usize {
+        rows.iter()
+            .flat_map(|r| {
+                r.entries
+                    .iter()
+                    .map(|(_, n)| n.len() + 1)
+                    .chain(std::iter::once(r.denominator.len()))
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1)
     }
 }
 
@@ -323,9 +349,7 @@ pub(crate) fn defect_report(
     }
     let log = p.log(z);
     let r = p.norm(z);
-    // |log z| <= |ln |z|| + pi anywhere on the circle |z| = r.
-    let pi = p.log(&p.i(-1)).im.norm();
-    let lr = round_up(p, p.norm(&p.log(&C::new(r.clone(), p.real(0)))) + &pi);
+    let lr = circle_log_bound(p, &r);
     let classes = classes(basis, parameters, constants)?;
     let mut y = vec![p.zero(); n];
     let mut theta = vec![p.zero(); n];
@@ -335,15 +359,7 @@ pub(crate) fn defect_report(
     let mut operations = 0usize;
     for class in &classes {
         let prefactor = p.exp(&p.mul(&class.lambda, &log));
-        // |z^lambda| <= r^Re(lambda) e^(pi |Im lambda|) on the circle.
-        let weight = round_up(
-            p,
-            p.norm(&p.exp(&C::new(
-                class.lambda.re.clone() * p.log(&C::new(r.clone(), p.real(0))).re
-                    + class.lambda.im.clone().norm() * &pi,
-                p.real(0),
-            ))),
-        );
+        let weight = circle_power_bound(p, &class.lambda, &r);
         // Point values and majorants of y and theta y.
         let mut zk = p.i(1);
         let mut rk = p.real(1);
@@ -369,55 +385,141 @@ pub(crate) fn defect_report(
             zk = p.mul(&zk, z);
             rk *= &r;
         }
-        // Omitted powers m > K, from the top coefficients only.
         let top = class.values.len();
         let logs = class.values.iter().map(Vec::len).max().unwrap_or(0);
-        let get = |a: &Vec<Vec<Vec<C>>>, k: usize, l: usize, i: usize| -> Option<C> {
-            a.get(k)
-                .and_then(|logs| logs.get(l))
-                .map(|row| row[i].clone())
-        };
-        for i in 0..n {
-            let width = rows.entries[i]
-                .iter()
-                .map(|(_, m)| m.len())
-                .chain(std::iter::once(rows.derivative[i].len()))
-                .max()
-                .unwrap_or(0);
-            let mut size = weight.clone();
-            for _ in 0..top {
-                size *= &r;
-            }
-            for m in top..top + width.saturating_sub(1) {
-                let mut lrl = p.real(1);
-                for l in 0..logs {
-                    let mut rho = p.zero();
-                    for (s, d) in rows.derivative[i].iter().enumerate() {
-                        if s <= m
-                            && let Some(b) = get(&class.theta, m - s, l, i)
-                        {
-                            rho = p.add(&rho, &p.mul(d, &b));
-                        }
+        omitted_powers(
+            p,
+            rows,
+            &class.values,
+            &class.theta,
+            0,
+            top,
+            logs,
+            &weight,
+            &r,
+            &lr,
+            &mut omitted,
+        );
+    }
+    Ok(defect_rows(
+        p,
+        rows,
+        z,
+        &r,
+        &y,
+        &theta,
+        &y_major,
+        &theta_major,
+        omitted,
+        operations,
+        tolerance,
+    ))
+}
+
+/// `|log z| <= |ln r| + pi` anywhere on the circle `|z| = r`, rounded up.
+pub(crate) fn circle_log_bound(p: Precision, r: &Float) -> Float {
+    let pi = p.log(&p.i(-1)).im.norm();
+    round_up(p, p.norm(&p.log(&C::new(r.clone(), p.real(0)))) + &pi)
+}
+
+/// `|z^lambda| <= r^Re(lambda) e^(pi |Im lambda|)` on the circle `|z| = r`,
+/// rounded up.
+pub(crate) fn circle_power_bound(p: Precision, lambda: &C, r: &Float) -> Float {
+    let pi = p.log(&p.i(-1)).im.norm();
+    round_up(
+        p,
+        p.norm(&p.exp(&C::new(
+            lambda.re.clone() * p.log(&C::new(r.clone(), p.real(0))).re
+                + lambda.im.clone().norm() * &pi,
+            p.real(0),
+        ))),
+    )
+}
+
+/// The whole-circle majorant of the omitted powers `m > top` of one
+/// exponent class, added row by row to `omitted`. `values` and `theta`
+/// hold the class's orders `start..top`; the rows read orders down to
+/// `top - top_orders` only, which `start` must not exceed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn omitted_powers(
+    p: Precision,
+    rows: &DefectRows,
+    values: &[Vec<Vec<C>>],
+    theta: &[Vec<Vec<C>>],
+    start: usize,
+    top: usize,
+    logs: usize,
+    weight: &Float,
+    r: &Float,
+    lr: &Float,
+    omitted: &mut [Float],
+) {
+    let n = omitted.len();
+    let get = |a: &[Vec<Vec<C>>], k: usize, l: usize, i: usize| -> Option<C> {
+        debug_assert!(k >= start, "an omitted power reads below the kept orders");
+        a.get(k.checked_sub(start)?)
+            .and_then(|logs| logs.get(l))
+            .map(|row| row[i].clone())
+    };
+    for i in 0..n {
+        let width = rows.entries[i]
+            .iter()
+            .map(|(_, m)| m.len())
+            .chain(std::iter::once(rows.derivative[i].len()))
+            .max()
+            .unwrap_or(0);
+        let mut size = weight.clone();
+        for _ in 0..top {
+            size *= r;
+        }
+        for m in top..top + width.saturating_sub(1) {
+            let mut lrl = p.real(1);
+            for l in 0..logs {
+                let mut rho = p.zero();
+                for (s, d) in rows.derivative[i].iter().enumerate() {
+                    if s <= m
+                        && let Some(b) = get(theta, m - s, l, i)
+                    {
+                        rho = p.add(&rho, &p.mul(d, &b));
                     }
-                    for (j, entry) in &rows.entries[i] {
-                        for (s, c) in entry.iter().enumerate() {
-                            if s <= m
-                                && let Some(a) = get(&class.values, m - s, l, *j)
-                            {
-                                rho = p.sub(&rho, &p.mul(c, &a));
-                            }
-                        }
-                    }
-                    omitted[i] += p.norm(&rho) * &size * &lrl;
-                    lrl *= &lr;
                 }
-                size *= &r;
+                for (j, entry) in &rows.entries[i] {
+                    for (s, c) in entry.iter().enumerate() {
+                        if s <= m
+                            && let Some(a) = get(values, m - s, l, *j)
+                        {
+                            rho = p.sub(&rho, &p.mul(c, &a));
+                        }
+                    }
+                }
+                omitted[i] += p.norm(&rho) * &size * &lrl;
+                lrl *= lr;
             }
+            size *= r;
         }
     }
+}
+
+/// The rows of a defect report from the evaluated solution `y`, its
+/// `theta`, their majorants and the omitted powers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn defect_rows(
+    p: Precision,
+    rows: &DefectRows,
+    z: &C,
+    r: &Float,
+    y: &[C],
+    theta: &[C],
+    y_major: &[Float],
+    theta_major: &[Float],
+    omitted: Vec<Float>,
+    operations: usize,
+    tolerance: &Float,
+) -> DefectReport {
+    let n = y.len();
     // The solution's own scale: the largest component of y or theta y.
     let mut solution = p.real(0);
-    for v in y.iter().chain(&theta) {
+    for v in y.iter().chain(theta) {
         let size = p.norm(v);
         if size > solution {
             solution = size;
@@ -434,26 +536,116 @@ pub(crate) fn defect_report(
     let roundoff =
         p.powi(&p.i(2), 1 - i64::from(p.bits)).re * p.real((operations + width + n + 8) as i64);
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
+    for (i, omitted) in omitted.into_iter().enumerate() {
         let derivative = horner(p, &rows.derivative[i], z);
         let mut residual = p.mul(&derivative, &theta[i]);
         let mut terms =
-            majorant(p, &rows.derivative[i], &r) * (theta_major[i].clone() + &y_major[i]);
+            majorant(p, &rows.derivative[i], r) * (theta_major[i].clone() + &y_major[i]);
         for (j, entry) in &rows.entries[i] {
             residual = p.sub(&residual, &p.mul(&horner(p, entry, z), &y[*j]));
-            terms += majorant(p, entry, &r) * &y_major[*j];
+            terms += majorant(p, entry, r) * &y_major[*j];
         }
         out.push(DefectRow {
             residual: p.norm(&residual),
-            omitted: omitted[i].clone(),
+            omitted,
             budget: tolerance.clone() * p.norm(&derivative) * &solution,
             noise: roundoff.clone() * terms,
         });
     }
-    Ok(DefectReport {
+    DefectReport {
         bits: p.bits,
         rows: out,
-    })
+    }
+}
+
+/// One exponent class of a streamed solution: the class's highest orders
+/// `start..` combined with the constants as [`classes`] combines them, the
+/// logarithm count of the whole class, its operation count in
+/// [`defect_report`], and the first of its parts.
+pub(crate) struct WindowClass {
+    pub(crate) first: usize,
+    pub(crate) start: usize,
+    pub(crate) values: Vec<Vec<Vec<C>>>,
+    pub(crate) theta: Vec<Vec<Vec<C>>>,
+    pub(crate) logs: usize,
+    pub(crate) operations: usize,
+}
+
+/// The classes of the nonzero-constant columns `parts`, each given as
+/// `(column, constant, lambda, logarithms per order, highest orders)`,
+/// for columns of `length` orders.
+pub(crate) fn streamed_classes(
+    p: Precision,
+    n: usize,
+    exponents: &[Atom],
+    parts: &[(usize, &C, &C, &Vec<usize>, &std::collections::VecDeque<Vec<Vec<C>>>)],
+    length: usize,
+) -> Vec<WindowClass> {
+    let mut out: Vec<(&Atom, &C, Vec<usize>, WindowClass)> = Vec::new();
+    for (index, (column, constant, lambda, logs, top)) in parts.iter().enumerate() {
+        let exponent = &exponents[*column];
+        let class = match out.iter().position(|(e, ..)| *e == exponent) {
+            Some(class) => class,
+            None => {
+                out.push((
+                    exponent,
+                    *lambda,
+                    vec![0; length],
+                    WindowClass {
+                        first: index,
+                        start: length.saturating_sub(top.len()),
+                        values: vec![Vec::new(); top.len()],
+                        theta: Vec::new(),
+                        logs: 0,
+                        operations: 0,
+                    },
+                ));
+                out.len() - 1
+            }
+        };
+        let (_, _, counts, class) = &mut out[class];
+        for (count, &logs) in counts.iter_mut().zip(logs.iter()) {
+            *count = (*count).max(logs);
+        }
+        for (values, rows) in class.values.iter_mut().zip(top.iter()) {
+            if values.len() < rows.len() {
+                values.resize_with(rows.len(), || vec![p.zero(); n]);
+            }
+            for (l, row) in rows.iter().enumerate() {
+                for (i, a) in row.iter().enumerate() {
+                    values[l][i] = p.add(&values[l][i], &p.mul(constant, a));
+                }
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(_, lambda, counts, mut class)| {
+            class.logs = counts.iter().copied().max().unwrap_or(0);
+            class.operations = counts.iter().sum();
+            class.theta = class
+                .values
+                .iter()
+                .enumerate()
+                .map(|(offset, logs)| {
+                    let shift = p.add(lambda, &p.i((class.start + offset) as i64));
+                    (0..logs.len())
+                        .map(|l| {
+                            (0..n)
+                                .map(|i| {
+                                    let mut v = p.mul(&shift, &logs[l][i]);
+                                    if let Some(next) = logs.get(l + 1) {
+                                        v = p.add(&v, &p.scale(&next[i], (l + 1) as i64, 1));
+                                    }
+                                    v
+                                })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            class
+        })
+        .collect()
 }
 
 #[cfg(test)]

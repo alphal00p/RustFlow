@@ -10,6 +10,7 @@ mod endpoint_match;
 mod euclidean;
 mod frobenius_cache;
 mod infinity_match;
+mod streamed_bases;
 #[cfg(test)]
 mod sampled_infinity_tests;
 pub(crate) mod sampled_recovery;
@@ -603,7 +604,9 @@ impl PreparedFlow {
         let planning = boundary
             .planning_order()
             .filter(|&order| order < options.series_order);
-        let mut infinity = preparation.evaluate(
+        // The infinity basis is read through the boundary match's tolerances
+        // and defect checks, like its streamed completion: fixed-width sums.
+        let mut infinity = preparation.evaluate_with_fixed_sums(
             pi,
             infinity_parameters,
             planning.unwrap_or(options.series_order),
@@ -618,7 +621,8 @@ impl PreparedFlow {
                     Atom::var(self.family.epsilon),
                     precision.rational(eps),
                 )]);
-                let mut refined = preparation.evaluate(precision, &parameters, order, context)?;
+                let mut refined =
+                    preparation.evaluate_with_fixed_sums(precision, &parameters, order, context)?;
                 if self.lift_exponents(&mut refined, allow_unmatched)? != unmatched {
                     return Err(Error::Numerical(
                         "infinity exponent classes changed under arithmetic refinement".into(),
@@ -638,18 +642,205 @@ impl PreparedFlow {
             })?;
             regenerate(precision, options.series_order)
         };
-        let constants = if planning.is_some() {
-            boundary.constants_with_planning_prefix(
-                &self.family,
-                &self.reduced.basis,
-                &self.deformation_mask,
-                eps,
-                p,
-                &mut infinity,
-                &complete,
-            )?
+        let direction = if options.prescription == Prescription::PlusI0 {
+            -1
         } else {
-            boundary.constants_with_refinement(
+            1
+        };
+        let positive_mass_contour = self
+            .positive_mass_contour
+            .as_ref()
+            .is_some_and(|original| original == &format!("{:?}", self.family));
+        let ray = |radius: &symbolica::domains::float::Float| {
+            if positive_mass_contour {
+                ComplexFloat::new(radius.clone(), pt.real(0))
+            } else {
+                ComplexFloat::new(pt.real(0), radius.clone() * direction)
+            }
+        };
+        let checks_nearer =
+            spectral.is_none() && self.supplied.is_none() && boundary.matches_complete_regions();
+        let plan_candidates = |compiled: &crate::ode::CompiledSystem,
+                               start: &ComplexFloat,
+                               end: &ComplexFloat,
+                               source_outer: &symbolica::domains::float::Float| {
+            let path = compiled.plan_path(start, end, -direction)?;
+            let candidate = if checks_nearer {
+                let ratio = infinity_match::matching_ratio(
+                    infinity_match::local_check_digits(pt, options),
+                    options.series_order,
+                );
+                infinity_match::matching_candidates(pt, start, &path, source_outer, ratio)
+            } else {
+                Vec::new()
+            };
+            Ok::<_, Error>((path, candidate))
+        };
+        // The compiled transport system is built only after the boundary
+        // constants, or when a complete basis streams to the points it
+        // fixes: it is not needed by the recursive children, and a worker
+        // would otherwise hold one per ancestor flow while they run.
+        let build_setup = || -> Result<InfinitySetup> {
+            stage("compiling the auxiliary-mass differential equation")?;
+            let mut compiled = self.system.compile(pt, &transport_parameters)?;
+            let source_outer = compiled
+                .poles
+                .iter()
+                .map(|x| pt.norm(x))
+                .fold(pt.real(1), |a, b| if a > b { a } else { b });
+            // The endpoint expansion converges up to the nearest nonzero pole of
+            // A itself; declared nonzero domains below are not singular points.
+            let source_inner = endpoint_match::inner_source_radius(pt, &compiled.poles);
+            compiled.exclude_polynomials(&guards)?;
+            let maximum = compiled
+                .poles
+                .iter()
+                .map(|v| pt.norm(v))
+                .fold(pt.real(1), |a, b| if a > b { a } else { b });
+            let nominal_start = crate::ode::transport_trace::magnitude(&maximum) * 8.0;
+            let start = if positive_mass_contour {
+                ComplexFloat::new(maximum * 8, pt.real(0))
+            } else {
+                ComplexFloat::new(pt.real(0), maximum * (8 * direction))
+            };
+            // A nearer infinity match needs its reference point, eight times
+            // farther out than the matching point, below an eighth of the outer
+            // start. When declared nonzero domains put the outer start short of
+            // that room but well beyond the matching point, no candidate fits
+            // and the whole exterior would be transported: start farther out on
+            // the same ray instead, so that the sized match and one retreat fit.
+            // The outer start's source-defect check and the full-tolerance
+            // nearer match are unchanged; without a match the transport starts
+            // at the farther point.
+            let start = match checks_nearer
+                .then(|| {
+                    infinity_match::matching_ratio(
+                        infinity_match::local_check_digits(pt, options),
+                        options.series_order,
+                    )
+                })
+                .and_then(|ratio| infinity_match::matching_room(pt, &start, &source_outer, ratio))
+            {
+                Some(radius) => ray(&radius),
+                None => start,
+            };
+            let check_digits = crate::ode::transport_check_digits(pt, options);
+            // The outer start keeps the infinity series only if its source
+            // defect, every omitted power included, is within the requested
+            // accuracy plus eight digits there; a gap series agrees with any
+            // longer truncation. A nearer match is held to the full transport
+            // tolerance; the outer start never was, and the fit's refinement
+            // verifies what it delivers. Ordinary flows step outward on the
+            // same ray; others have no room to move their sealed start.
+            let fallback_digits = options.digits.saturating_add(8).min(check_digits);
+            let infinity_rows =
+                frobenius::defect::DefectRows::at_infinity(pt, &compiled.polynomial_rows);
+            let mut transport_options = options.clone();
+            if ordinary {
+                let order = transport_profile::transport_order(options, check_digits);
+                // Keep the requested order if the larger workspace is not admitted.
+                if crate::series_limits::admit_bytes(
+                    order,
+                    compiled.taylor_workspace_bytes(order, 1),
+                    "automatic Taylor transport order",
+                )
+                .is_ok()
+                {
+                    transport_options.series_order = order;
+                }
+            }
+            let end = if ordinary {
+                ray(&endpoint_match::endpoint_radius(
+                    pt,
+                    &compiled.poles,
+                    &source_inner,
+                    check_digits,
+                    options.series_order,
+                    &ray,
+                ))
+            } else {
+                ray(&(endpoint_match::inner_source_radius(pt, &compiled.poles) / 8))
+            };
+            // The nearer-match candidates from the outer start, which a
+            // retreat of the start replans.
+            let (path, candidate) = plan_candidates(&compiled, &start, &end, &source_outer)?;
+            Ok(InfinitySetup {
+                compiled,
+                source_outer,
+                source_inner,
+                nominal_start,
+                check_digits,
+                fallback_digits,
+                infinity_rows,
+                start,
+                transport_options,
+                end,
+                path,
+                candidate,
+            })
+        };
+        let setup = std::cell::OnceCell::new();
+        // A recursive boundary completes its basis as a stream that keeps
+        // what its plan and match read, together with the values at the
+        // outer start and at the nearer-match candidates from it, the only
+        // other reads of the basis. A spectral arm reads the whole basis.
+        let streamed_outer = std::cell::RefCell::new(None);
+        let retained = |precision: Precision,
+                        retention: &frobenius::stream::Retention|
+         -> Result<Option<frobenius::stream::RetainedBasis>> {
+            stage(if precision.bits == pi.bits {
+                "completing the infinity boundary basis after the boundary plan"
+            } else {
+                "regenerating the infinity boundary basis at higher precision"
+            })?;
+            if setup.get().is_none() {
+                let built = build_setup()?;
+                let _ = setup.set(built);
+            }
+            let setup: &InfinitySetup = setup.get().expect("the set-up was just built");
+            let parameters = ahash::HashMap::from_iter([(
+                Atom::var(self.family.epsilon),
+                precision.rational(eps),
+            )]);
+            let points = streamed_bases::InfinityPoints {
+                start: Some(&setup.start),
+                parameters: infinity_parameters,
+                candidates: &setup.candidate,
+                streamed: 0..infinity_match::STREAMED_CANDIDATES.min(setup.candidate.len()),
+                check: infinity_match::check_precision(precision, pt).map(|w| {
+                    (w, infinity_match::check_parameters(w, self.family.epsilon, eps))
+                }),
+                top: setup.infinity_rows.top_orders(),
+            };
+            let streamed = streamed_bases::stream_infinity(
+                &preparation,
+                precision,
+                &parameters,
+                options.series_order,
+                context,
+                retention,
+                &points,
+                |basis| {
+                    if self.lift_exponents(basis, allow_unmatched)? != unmatched {
+                        return Err(Error::Numerical(
+                            "infinity exponent classes changed under arithmetic refinement".into(),
+                        ));
+                    }
+                    ensure_generic_indicial(basis, &parameters)
+                },
+            )?;
+            Ok(streamed.map(|(kept, outer)| {
+                *streamed_outer.borrow_mut() = Some(outer);
+                kept
+            }))
+        };
+        #[cfg(test)]
+        let streams = !frobenius::stream::retention_stats::FULL
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let streams = true;
+        let (constants, kept) = if planning.is_some() && spectral.is_none() && streams {
+            boundary.constants_with_retained_basis(
                 &self.family,
                 &self.reduced.basis,
                 &self.deformation_mask,
@@ -657,16 +848,70 @@ impl PreparedFlow {
                 p,
                 &mut infinity,
                 &complete,
+                &retained,
             )?
+        } else if planning.is_some() {
+            let constants = boundary.constants_with_planning_prefix(
+                &self.family,
+                &self.reduced.basis,
+                &self.deformation_mask,
+                eps,
+                p,
+                &mut infinity,
+                &complete,
+            )?;
+            (constants, None)
+        } else {
+            let constants = boundary.constants_with_refinement(
+                &self.family,
+                &self.reduced.basis,
+                &self.deformation_mask,
+                eps,
+                p,
+                &mut infinity,
+                &complete,
+            )?;
+            (constants, None)
+        };
+        // Constants matched on a retained basis leave `infinity` without
+        // coefficients: its values are those streamed with the basis.
+        let mut streamed = match kept {
+            Some(kept) => {
+                #[cfg(test)]
+                frobenius::stream::retention_stats::RETAINED
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let outer = streamed_outer
+                    .into_inner()
+                    .filter(|outer: &streamed_bases::StreamedInfinity| {
+                        outer.precision.bits == kept.precision.bits
+                    })
+                    .ok_or_else(|| {
+                        Error::Numerical("a retained infinity basis lost its stream".into())
+                    })?;
+                infinity = streamed_bases::skeleton(outer.exponents.clone(), outer.precision);
+                Some(outer)
+            }
+            None => None,
         };
         check_unmatched_infinity_constants(&infinity, &constants, &unmatched)?;
-        // The compiled transport system is built only after the boundary
-        // constants: it is not needed by the recursive children, and a worker
-        // would otherwise hold one per ancestor flow while they run.
-        stage("compiling the auxiliary-mass differential equation")?;
-        let mut compiled = self.system.compile(pt, &transport_parameters)?;
-        use crate::ode::transport_trace;
-        let _trace_tag = transport_trace::tag(|| {
+        let InfinitySetup {
+            compiled,
+            source_outer,
+            source_inner,
+            nominal_start,
+            check_digits,
+            fallback_digits,
+            infinity_rows,
+            start,
+            transport_options,
+            end,
+            path,
+            candidate,
+        } = match setup.into_inner() {
+            Some(setup) => setup,
+            None => build_setup()?,
+        };
+        let _trace_tag = crate::ode::transport_trace::tag(|| {
             serde_json::json!({
                 "family": &self.family.name,
                 "key": blake3::hash(format!("{:?}", self.family).as_bytes()).to_hex()[..12],
@@ -679,124 +924,48 @@ impl PreparedFlow {
                 "arithmetic_guard_digits": options.arithmetic_guard_digits,
             })
         });
-        let source_outer = compiled
-            .poles
-            .iter()
-            .map(|x| pt.norm(x))
-            .fold(pt.real(1), |a, b| if a > b { a } else { b });
-        // The endpoint expansion converges up to the nearest nonzero pole of
-        // A itself; declared nonzero domains below are not singular points.
-        let source_inner = endpoint_match::inner_source_radius(pt, &compiled.poles);
-        compiled.exclude_polynomials(&guards)?;
-        let maximum = compiled
-            .poles
-            .iter()
-            .map(|v| pt.norm(v))
-            .fold(pt.real(1), |a, b| if a > b { a } else { b });
-        let nominal_start = transport_trace::magnitude(&maximum) * 8.0;
-        let direction = if options.prescription == Prescription::PlusI0 {
-            -1
-        } else {
-            1
-        };
-        let positive_mass_contour = self
-            .positive_mass_contour
-            .as_ref()
-            .is_some_and(|original| original == &format!("{:?}", self.family));
-        let start = if positive_mass_contour {
-            ComplexFloat::new(maximum * 8, pt.real(0))
-        } else {
-            ComplexFloat::new(pt.real(0), maximum * (8 * direction))
-        };
-        let ray = |radius: &symbolica::domains::float::Float| {
-            if positive_mass_contour {
-                ComplexFloat::new(radius.clone(), pt.real(0))
-            } else {
-                ComplexFloat::new(pt.real(0), radius.clone() * direction)
-            }
-        };
-        // A nearer infinity match needs its reference point, eight times
-        // farther out than the matching point, below an eighth of the outer
-        // start. When declared nonzero domains put the outer start short of
-        // that room but well beyond the matching point, no candidate fits
-        // and the whole exterior would be transported: start farther out on
-        // the same ray instead, so that the sized match and one retreat fit.
-        // The outer start's source-defect check and the full-tolerance
-        // nearer match are unchanged; without a match the transport starts
-        // at the farther point.
-        let matching_ratio = (ordinary && boundary.matches_complete_regions()).then(|| {
-            infinity_match::matching_ratio(
-                infinity_match::local_check_digits(pt, options),
-                options.series_order,
-            )
+        let outer_start = start.clone();
+        // A streamed start whose defect check fails, or does not evaluate,
+        // continues on the complete basis, which retreats as before.
+        let keeps_start = streamed.as_ref().is_some_and(|outer| {
+            outer
+                .digest
+                .defect(0, &infinity_rows, &constants, &pi.tolerance(fallback_digits))
+                .and_then(|report| report.deficit())
+                .is_ok_and(|deficit| deficit <= 0.0)
         });
-        let start = match matching_ratio
-            .and_then(|ratio| infinity_match::matching_room(pt, &start, &source_outer, ratio))
-        {
-            Some(radius) => ray(&radius),
-            None => start,
-        };
-        let check_digits = crate::ode::transport_check_digits(pt, options);
-        // The outer start keeps the infinity series only if its source
-        // defect, every omitted power included, is within the requested
-        // accuracy plus eight digits there; a gap series agrees with any
-        // longer truncation. A nearer match is held to the full transport
-        // tolerance; the outer start never was, and the fit's refinement
-        // verifies what it delivers. Ordinary flows step outward on the
-        // same ray; others have no room to move their sealed start.
-        let fallback_digits = options.digits.saturating_add(8).min(check_digits);
-        let infinity_rows =
-            frobenius::defect::DefectRows::at_infinity(pt, &compiled.polynomial_rows);
-        let start = infinity_match::outer_start(
-            &infinity_rows,
-            &infinity,
-            infinity_parameters,
-            &constants,
-            start,
-            ordinary,
-            &pi.tolerance(fallback_digits),
-            |start, deficit| {
-                stage(&format!(
-                    "moving the outer infinity start outward (radius {:.3e}, source defect {deficit:.1} digits)",
-                    pt.norm(start).to_f64()
-                ))
-            },
-        )?;
-        let mut transport_options = options.clone();
-        if ordinary {
-            let order = transport_profile::transport_order(options, check_digits);
-            // Keep the requested order if the larger workspace is not admitted.
-            if crate::series_limits::admit_bytes(
-                order,
-                compiled.taylor_workspace_bytes(order, 1),
-                "automatic Taylor transport order",
-            )
-            .is_ok()
-            {
-                transport_options.series_order = order;
-            }
+        if !keeps_start && let Some(outer) = streamed.take() {
+            infinity = regenerate(outer.precision, options.series_order)?;
         }
-        let end = if ordinary {
-            ray(&endpoint_match::endpoint_radius(
-                pt,
-                &compiled.poles,
-                &source_inner,
-                check_digits,
-                options.series_order,
-                &ray,
-            ))
+        let start = if keeps_start {
+            start
         } else {
-            ray(&(endpoint_match::inner_source_radius(pt, &compiled.poles) / 8))
+            infinity_match::outer_start(
+                &infinity_rows,
+                &infinity,
+                infinity_parameters,
+                &constants,
+                start,
+                ordinary,
+                &pi.tolerance(fallback_digits),
+                |start, deficit| {
+                    stage(&format!(
+                        "moving the outer infinity start outward (radius {:.3e}, source defect {deficit:.1} digits)",
+                        pt.norm(start).to_f64()
+                    ))
+                },
+            )?
         };
-        let path = compiled.plan_path(&start, &end, -direction)?;
-        let candidate = match matching_ratio {
-            Some(ratio) => {
-                infinity_match::matching_candidates(pt, &start, &path, &source_outer, ratio)
-            }
-            None => Vec::new(),
+        let (path, candidate) = if start == outer_start {
+            (path, candidate)
+        } else {
+            plan_candidates(&compiled, &start, &end, &source_outer)?
         };
         let initial = {
-            let at_start = infinity.evaluate(&pi.div(&pi.i(1), &start), infinity_parameters)?;
+            let at_start = match &streamed {
+                Some(outer) => outer.digest.matrix(0)?,
+                None => infinity.evaluate(&pi.div(&pi.i(1), &start), infinity_parameters)?,
+            };
             at_start
                 .iter()
                 .map(|row| {
@@ -826,10 +995,59 @@ impl PreparedFlow {
         };
         let mut remaining = path.as_slice();
         let mut matched_index = None;
+        // A streamed outer basis holds the first candidates only; the rest
+        // stream with the same recurrence when every one of them is rejected.
+        let streamed_outer = streamed
+            .as_ref()
+            .map(|outer| (outer.precision, outer.exponents.clone()));
+        let rest = |index: usize| -> Result<infinity_match::OuterBasis> {
+            let (precision, exponents) = streamed_outer.ok_or_else(|| {
+                Error::Numerical("a full infinity basis holds every nearer candidate".into())
+            })?;
+            let parameters = ahash::HashMap::from_iter([(
+                Atom::var(self.family.epsilon),
+                precision.rational(eps),
+            )]);
+            let points = streamed_bases::InfinityPoints {
+                start: None,
+                parameters: infinity_parameters,
+                candidates: &candidate,
+                streamed: index..candidate.len(),
+                check: infinity_match::check_precision(precision, pt).map(|w| {
+                    (w, infinity_match::check_parameters(w, self.family.epsilon, eps))
+                }),
+                top: infinity_rows.top_orders(),
+            };
+            let streamed = streamed_bases::stream_candidates(
+                &preparation,
+                precision,
+                &parameters,
+                options.series_order,
+                context,
+                &exponents,
+                &points,
+                |basis| {
+                    if self.lift_exponents(basis, allow_unmatched)? != unmatched {
+                        return Err(Error::Numerical(
+                            "infinity exponent classes changed under arithmetic refinement".into(),
+                        ));
+                    }
+                    ensure_generic_indicial(basis, &parameters)
+                },
+            )?;
+            Ok(match streamed {
+                Some(streamed) => infinity_match::OuterBasis::Streamed(streamed),
+                None => infinity_match::OuterBasis::Full(regenerate(precision, options.series_order)?),
+            })
+        };
         if candidate.is_empty() {
             drop(infinity);
-        } else if let Some(matched) = infinity_match::check_point(
-            infinity,
+            drop(streamed);
+        } else if let Some(matched) = infinity_match::check_point_at(
+            match streamed {
+                Some(outer) => infinity_match::OuterBasis::Streamed(outer),
+                None => infinity_match::OuterBasis::Full(infinity),
+            },
             &constants,
             &candidate,
             pt,
@@ -837,7 +1055,38 @@ impl PreparedFlow {
             eps,
             options,
             Some(&infinity_rows),
-            regenerate,
+            // The check reads the regenerated basis only at its candidate
+            // points: stream it there unless a point needs the full basis.
+            |precision, order, points| {
+                let parameters = ahash::HashMap::from_iter([(
+                    Atom::var(self.family.epsilon),
+                    precision.rational(eps),
+                )]);
+                let streamed = streamed_bases::stream_points(
+                    &preparation,
+                    precision,
+                    &parameters,
+                    order,
+                    context,
+                    points.z,
+                    points.w,
+                    points.parameters,
+                    |basis| {
+                        if self.lift_exponents(basis, allow_unmatched)? != unmatched {
+                            return Err(Error::Numerical(
+                                "infinity exponent classes changed under arithmetic refinement"
+                                    .into(),
+                            ));
+                        }
+                        ensure_generic_indicial(basis, &parameters)
+                    },
+                )?;
+                match streamed {
+                    Some(basis) => Ok(basis),
+                    None => regenerate(precision, order).map(streamed_bases::CheckBasis::Full),
+                }
+            },
+            rest,
         )? {
             let points = &candidate[matched.index];
             matched_index = Some(matched.index);
@@ -866,26 +1115,26 @@ impl PreparedFlow {
         // Nothing past the infinity match reads its source rows: release
         // them before the transport, endpoint basis and its refinement.
         drop(infinity_rows);
-        transport_trace::record("setup", || {
+        crate::ode::transport_trace::record("setup", || {
             let points = |points: &[ComplexFloat]| {
                 points
                     .iter()
-                    .map(transport_trace::point)
+                    .map(crate::ode::transport_trace::point)
                     .collect::<Vec<_>>()
             };
             serde_json::json!({
                 "poles": points(compiled.singular_points()),
                 "guards": points(compiled.guard_roots()),
                 "nominal_start": nominal_start,
-                "outer": transport_trace::point(&outer_point),
-                "entrance": transport_trace::point(&entrance.point),
-                "end": transport_trace::point(&end),
+                "outer": crate::ode::transport_trace::point(&outer_point),
+                "entrance": crate::ode::transport_trace::point(&entrance.point),
+                "end": crate::ode::transport_trace::point(&end),
                 "path": points(&path),
                 "remaining": remaining.len(),
                 "candidates": candidate.len(),
                 "matched_index": matched_index,
-                "source_outer": transport_trace::magnitude(&source_outer),
-                "source_inner": transport_trace::magnitude(&source_inner),
+                "source_outer": crate::ode::transport_trace::magnitude(&source_outer),
+                "source_inner": crate::ode::transport_trace::magnitude(&source_inner),
                 "check_digits": check_digits,
                 "order": transport_options.series_order,
                 "series_order": options.series_order,
@@ -894,21 +1143,6 @@ impl PreparedFlow {
         stage("transporting the auxiliary-mass solution")?;
         let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
         stage("constructing the physical endpoint expansion")?;
-        let mut endpoint = self
-            .frobenius_preparations
-            .get(&self.system, false, context)?
-            .evaluate(pt, &transport_parameters, options.series_order, context)?;
-        self.lift_exponents(&mut endpoint, false)?;
-        ensure_generic_indicial(&endpoint, &transport_parameters)?;
-        // The working precision of this evaluation (`digits + guard_digits`).
-        // Transport is checked at `max(digits + 8, digits + guard_digits -
-        // 10)` digits and the arithmetic guard digits are scratch: matched
-        // endpoint constants are no more accurate than about this, whatever
-        // the arithmetic precision.
-        // A divergent bucket below it is a numerical zero (see
-        // `frobenius::project_limit_terms_at_accuracy`).
-        let accuracy = transport_profile::working_precision(options)?;
-        let endpoint_check_digits = accuracy.bits / 5;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
         let weights = self
@@ -923,6 +1157,83 @@ impl PreparedFlow {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        let endpoint_preparation = self
+            .frobenius_preparations
+            .get(&self.system, false, context)?;
+        // An ordinary match reads the endpoint basis at its matching points
+        // and the projection reads its lowest orders: stream it past them.
+        let streamed = if ordinary {
+            streamed_bases::StreamedEndpoint::new(
+                &endpoint_preparation,
+                pt,
+                &transport_parameters,
+                options.series_order,
+                context,
+                frobenius::defect::DefectRows::top_orders_at_origin(&compiled.polynomial_rows),
+                &end,
+                |basis| {
+                    self.lift_exponents(basis, false)?;
+                    ensure_generic_indicial(basis, &transport_parameters)
+                },
+                |basis| {
+                    frobenius::limit_projection_order(
+                        basis,
+                        &weights,
+                        self.family.epsilon,
+                        self.system.variable,
+                        options.series_order,
+                    )
+                },
+            )?
+        } else {
+            None
+        };
+        let full_endpoint = if streamed.is_some() {
+            None
+        } else {
+            // An ordinary match checks its divergent buckets against a
+            // refined basis. The sealed projection of the other flows skips
+            // a divergent bucket only when it is exactly empty, which needs
+            // the exact zeros of the MPFR sums.
+            let mut endpoint = if ordinary {
+                endpoint_preparation.evaluate_with_fixed_sums(
+                    pt,
+                    &transport_parameters,
+                    options.series_order,
+                    context,
+                )?
+            } else {
+                endpoint_preparation.evaluate(
+                    pt,
+                    &transport_parameters,
+                    options.series_order,
+                    context,
+                )?
+            };
+            self.lift_exponents(&mut endpoint, false)?;
+            ensure_generic_indicial(&endpoint, &transport_parameters)?;
+            Some(endpoint)
+        };
+        // The basis a projection reads: the full basis, or the streamed
+        // basis's lowest orders.
+        let endpoint: &frobenius::FrobeniusBasis = match (&streamed, &full_endpoint) {
+            (Some(streamed), _) => &streamed.prefix,
+            (None, Some(full)) => full,
+            (None, None) => unreachable!("one endpoint basis is built"),
+        };
+        let matched_endpoint: &dyn endpoint_match::EndpointBasis = match &streamed {
+            Some(streamed) => streamed,
+            None => endpoint,
+        };
+        // The working precision of this evaluation (`digits + guard_digits`).
+        // Transport is checked at `max(digits + 8, digits + guard_digits -
+        // 10)` digits and the arithmetic guard digits are scratch: matched
+        // endpoint constants are no more accurate than about this, whatever
+        // the arithmetic precision.
+        // A divergent bucket below it is a numerical zero (see
+        // `frobenius::project_limit_terms_at_accuracy`).
+        let accuracy = transport_profile::working_precision(options)?;
+        let endpoint_check_digits = accuracy.bits / 5;
         // The endpoint basis at more bits, built only if a divergent bucket
         // fails at `pt`: an analytically zero basis entry shrinks with the
         // precision, a genuine pole does not.
@@ -942,7 +1253,7 @@ impl PreparedFlow {
             // A projection reads only the low orders of each column; the
             // recurrence is causal, so they are the same at any longer order.
             let order = frobenius::limit_projection_order(
-                &endpoint,
+                endpoint,
                 &weights,
                 self.family.epsilon,
                 self.system.variable,
@@ -955,13 +1266,13 @@ impl PreparedFlow {
             let mut basis = self
                 .frobenius_preparations
                 .get(&self.system, false, context)?
-                .evaluate(fine, &parameters, order, context)?;
+                .evaluate_with_fixed_sums(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
             Ok(refined_endpoint.get_or_init(|| basis))
         };
         let values = if ordinary {
             let checked = endpoint_match::EndpointMatch {
-                endpoint: &endpoint,
+                endpoint: matched_endpoint,
                 compiled: &compiled,
                 parameters: &transport_parameters,
                 options: &transport_options,
@@ -981,7 +1292,7 @@ impl PreparedFlow {
                         .iter()
                         .map(|weights| {
                             frobenius::project_limit_terms_at_accuracy(
-                                &endpoint,
+                                endpoint,
                                 constants,
                                 Some(reference),
                                 weights,
@@ -1002,7 +1313,7 @@ impl PreparedFlow {
             let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
             let deficit = frobenius::defect::defect_deficit(
                 &frobenius::defect::DefectRows::at_origin(pt, &compiled.polynomial_rows),
-                &endpoint,
+                endpoint,
                 &transport_parameters,
                 &constants,
                 &end,
@@ -1018,7 +1329,7 @@ impl PreparedFlow {
                 .iter()
                 .map(|weights| {
                     frobenius::project_limit_at_digits(
-                        &endpoint,
+                        endpoint,
                         &constants,
                         weights,
                         self.family.epsilon,
@@ -1031,7 +1342,8 @@ impl PreparedFlow {
         };
         // The spectral arm needs neither endpoint basis.
         drop(refined_endpoint);
-        drop(endpoint);
+        drop(streamed);
+        drop(full_endpoint);
         let arm = spectral
             .map(|prepared| {
                 stage("transporting along the spectral arm")?;
@@ -1040,6 +1352,26 @@ impl PreparedFlow {
             .transpose()?;
         Ok((values, arm))
     }
+}
+
+/// The transport set-up of a flow, which does not depend on its infinity
+/// basis: the compiled system, the outer start, the endpoint and the
+/// nearer-match candidates from that start.
+struct InfinitySetup {
+    compiled: crate::ode::CompiledSystem,
+    source_outer: symbolica::domains::float::Float,
+    /// The endpoint expansion's convergence radius (transport trace only).
+    source_inner: symbolica::domains::float::Float,
+    /// Eight times the largest retained root (transport trace only).
+    nominal_start: f64,
+    check_digits: u32,
+    fallback_digits: u32,
+    infinity_rows: frobenius::defect::DefectRows,
+    start: ComplexFloat,
+    transport_options: FlowOptions,
+    end: ComplexFloat,
+    path: Vec<ComplexFloat>,
+    candidate: Vec<infinity_match::MatchingPoints>,
 }
 
 fn check_unmatched_infinity_constants(

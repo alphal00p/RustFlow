@@ -112,8 +112,11 @@ pub(crate) fn matmul(a: &[Vec<Atom>], b: &[Vec<Atom>]) -> Vec<Vec<Atom>> {
         return vec![Vec::new(); a.len()];
     }
     // Every result below is normalized: for rational functions of one
-    // symbol, the same atoms come from normalized fractions.
-    if let Some(product) = Fractions::of(&[a, b]).and_then(|domain| {
+    // symbol, the same atoms come from normalized fractions. Shapes that do
+    // not multiply are left to the atom product, which rejects them.
+    let conformable =
+        a.iter().all(|row| row.len() == b.len()) && b.iter().all(|row| row.len() == columns);
+    if let Some(product) = Fractions::of(&[a, b]).filter(|_| conformable).and_then(|domain| {
         let (a, b) = (domain.read_matrix(a)?, domain.read_matrix(b)?);
         Some(Fractions::write_matrix(&domain.matmul(&a, &b)))
     }) {
@@ -152,15 +155,24 @@ pub(crate) fn matmul_on_atoms(a: &[Vec<Atom>], b: &[Vec<Atom>]) -> Vec<Vec<Atom>
 /// `T^-1 (A T - dT/dx)`, the connection `A` in the basis `T`, as
 /// `matmul(inverse(T), (A T - dT/dx).together().cancel())` normalizes it,
 /// when every entry is a rational function of `x` with rational
-/// coefficients and `T` is invertible; otherwise None.
+/// coefficients; otherwise None. A `T` that is exactly singular is the
+/// error of [`inverse`] for its normalized entries: the fractions decide
+/// it, where atoms as written can hide a zero pivot.
 pub(crate) fn rational_change_basis(
     a: &[Vec<Atom>],
     t: &[Vec<Atom>],
     x: Symbol,
-) -> Option<Vec<Vec<Atom>>> {
+) -> Option<Result<Vec<Vec<Atom>>>> {
     let domain = Fractions::of_symbol(&[a, t], x)?;
     let (a, t) = (domain.read_matrix(a)?, domain.read_matrix(t)?);
-    let inverse = domain.inverse(t.clone())?;
+    let Some(inverse) = domain.inverse(t.clone()) else {
+        return Some(Err(match self::inverse(&Fractions::write_matrix(&t)) {
+            Err(error) => error,
+            Ok(_) => Error::Numerical(
+                "rational matrix inverse: the basis transformation is singular".into(),
+            ),
+        }));
+    };
     let mut product = domain.matmul(&a, &t);
     for (row, basis) in product.iter_mut().zip(&t) {
         for (value, entry) in row.iter_mut().zip(basis) {
@@ -169,7 +181,7 @@ pub(crate) fn rational_change_basis(
             }
         }
     }
-    Some(Fractions::write_matrix(&domain.matmul(&inverse, &product)))
+    Some(Ok(Fractions::write_matrix(&domain.matmul(&inverse, &product))))
 }
 
 /// The order of `a` at `x = 0`, the trailing exponent of its Laurent

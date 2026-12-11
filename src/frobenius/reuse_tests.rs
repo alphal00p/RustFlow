@@ -16,7 +16,7 @@ fn system(x: Symbol, matrix: &[&[&str]]) -> DifferentialSystem {
     }
 }
 
-fn assert_same(a: &FrobeniusBasis, b: &FrobeniusBasis, label: &str) {
+pub(super) fn assert_same(a: &FrobeniusBasis, b: &FrobeniusBasis, label: &str) {
     assert_eq!(a.precision.bits, b.precision.bits, "{label}");
     assert_eq!(a.columns.len(), b.columns.len(), "{label}");
     for (column, (x, y)) in a.columns.iter().zip(&b.columns).enumerate() {
@@ -38,7 +38,7 @@ fn assert_same(a: &FrobeniusBasis, b: &FrobeniusBasis, label: &str) {
 /// Systems with resonant rational exponents (fast exact test), resonant
 /// symbolic exponents (symbolic test), several eigenspaces, a Jordan block
 /// and a nontrivial normalisation.
-fn fixtures() -> Vec<(DifferentialSystem, Option<Symbol>)> {
+pub(super) fn fixtures() -> Vec<(DifferentialSystem, Option<Symbol>)> {
     let x = symbol!("frobenius_reuse::x");
     let e = symbol!("frobenius_reuse::e");
     vec![
