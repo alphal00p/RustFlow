@@ -924,8 +924,92 @@
   series tail, must agree to the transport check digits; otherwise the solution continues inward (at most four times)
   and never accepts a truncated match. Spectral arms and supplied connections keep the guarded rule. D186/D187 at
   eps = 1/160000 (guard 160, order 80): identical values to 57/66 digits, transport 353 s -> 225 s and 729 s -> 436 s.
+- Bound identity-coordinate Taylor charts by the singular points of the connection alone, not by guard roots (roots of
+  declared nonzero domains, `exclude_polynomials`). The connection is analytic at a guard root, so every solution of
+  `y' = A y` is too, and the Taylor radius is set by the singular points. Guard roots still restrict `plan_path`, endpoint
+  placement, the outer infinity start and mapped coordinates, so the contour and its homotopy class are unchanged; every
+  chart keeps its tail, residual, enclosure and conditioning certificates with the same tolerances. Tests: a guard root
+  inside a chart no longer shortens it, a singular point next to a guard root still bounds it, and clustered singular
+  points bound it by the nearest. Measured on the merged fit design (one CPU, all 16 samples): D186 transport charts
+  1426 s -> 1407 s and D187 first-precision flows 1346 s -> 1336 s; no flow needed more local precision retries, and the
+  values agree with the sealed references to `1.3e-30` (D187) and `5.7e-30` (D186) of the largest coefficient.
+- Leave room for the nearer infinity match. A candidate needs its reference point, eight times farther out than the
+  matching point, within an eighth of the outer start, so an outer start inflated by declared nonzero domains to between 2
+  and 64 matching radii fitted none and the whole exterior was transported (D186 `L4 m35 2949`: entrance at 320 outer
+  source radii, 162 charts per flow). Such a start now moves out on the same ray to 512 matching radii
+  (`infinity_match::matching_room`), where the sized match and one outward retreat fit. The outer start keeps its source
+  defect check and every candidate its full-tolerance checks; without an accepted candidate the transport starts at the
+  farther point. Merged fit design, one CPU, all 16 samples: transport charts at the first precision D187 1240 s -> 1143 s
+  and D186 1347 s -> 1154 s, local precision retries unchanged (16 and 0), values unchanged against the sealed references.
+- Infinity-match room: only the nearer candidates move. When no candidate fits from the outer start (at the sized or
+  a lowered ratio) and it lies 2 to 512 matching radii out, the candidates are planned from 512 matching radii on the
+  same ray; the outer start keeps its own source-defect check and path, and when no candidate is accepted the
+  transport starts there exactly as before. The first version moved the outer start itself, so a flow whose candidates
+  were all rejected was transported from the farther point, where the absolute part of the chart budget,
+  `tolerance * max(1, |y_i|)`, is a larger relative error for a decaying component (from 4096 instead of 100, `y =
+  (x+1)^-10` lost 16 more digits at order 126); it also moved starts that already had a lowered-ratio candidate.
+  `infinity_match::matching_room` now takes the path and declines any start with a candidate. Tests: the room window
+  for ratios 8, 16 and 22; an engine-level sunset flow whose outer start a nonzero condition puts at 256 source
+  radii, where rejecting every moved candidate gives the unmoved values bit for bit and an accepted one agrees to the
+  requested digits; guard roots never change identity charts of a coupled system; roots of every stored
+  denominator are singular points; the absolute budget of a decaying component from farther starts; the order rule
+  against exact solutions at 20, 30 and 60 digits and orders 126 to 240.
+- First attempt sized for divergent endpoint buckets. Before its boundary data, an ordinary evaluation estimates
+  from the endpoint basis (working precision, projection order only) and the reduction weights the factor sums
+  `F_b = sum |w f|` of each divergent bucket and `F_0` of the finite part with unit constants
+  (`frobenius::divergent_factor_digits`), and starts with `ceil(log10(F_b / F_0) + e - w)` arithmetic guard digits
+  when that is positive (`transport_profile::divergent_bucket_guard`; `e` the endpoint check digits, `w` the working
+  digits). This is the check's own model: constants accurate to `10^-w` of the largest leave `10^-w c F_b` in the
+  bucket against a ceiling of `10^-e max(scale, 1)` with `scale ~ c F_0`. The options only grow, no tolerance or
+  target changes, and nothing is learned from earlier runs. The estimate never decides how an evaluation fails: a
+  flow without masters, on another epsilon sample or with invalid options is not estimated, and a failed estimate
+  leaves the first attempt unsized.
+  - Cause, D187 family `7cd9`: every sample failed its endpoint check at the first attempt, 0.5 to 9.2 digits above
+    the `10^-51` ceiling, and was retried with 76 arithmetic guard digits. The residue is set by the accuracy of the
+    boundary data and recursive children at the evaluation precision (73 digits), amplified by bucket weights of
+    about `eps^-5` at `eps ~ 2e-7` (`F_b / F_0` of 31 to 39 digits). A tighter transport check (+10 digits), more
+    transport arithmetic (+13, +26, +40 digits) and endpoint arithmetic at +87 bits left it unchanged, and the
+    family's starts are outside the infinity-match room window.
+  - Guards chosen: `7cd9` 11 to 18 digits (the transport precision is unchanged while `w` plus the guard stays within
+    the transport digits); `b551` 0 to 4 (it passed without them, about 10 digits under its ceiling); every other D187
+    family and every D186 family 0.
+  - One CPU, one sample (D187 `25a2`, D186 `258c`), the two binaries run concurrently on idle cores: D187 user CPU
+    3409 s -> 2960 s, wall 58:04 -> 50:30, local precision retries 16 -> 0, peak 411 -> 409 MB, `7cd9` transport
+    306.7 s -> 124.4 s (traced runs); D186 3364 s -> 3476 s with values bit for bit unchanged. The estimate's own
+    time is 83.9 s on D186; on D187, 143.3 s of its 185.7 s is the endpoint preparation, which the evaluation then
+    reuses (its own lookup took 0.0 s in all 3350 evaluations), 40.0 s the basis at the working precision and 2.4 s
+    the factor sums. D187 values agree with the unsized run to `3.9e-49` (scaled by `max(1, |c|)`).
+  - Tests: factor digits against a constant and a regulated sector (`10^40/eta + 3` gives `40 - log10 3`, the
+    largest over targets and buckets, none without a pole); the guard rule at 20 + 53 digits; the scaleless sector
+    with no masters still evaluates to zero.
+- Automatic Taylor order: three terms per transport check digit instead of two, `max(series_order, min(3 * check
+  digits, 240))` (order 180 at 20 digits, 210 at 30). A chart limited by its tail now reaches about `10^(-1/3)` of its
+  convergence radius instead of `10^(-1/2)`; tolerances, certificates and scratch digits are unchanged. Merged fit
+  design, one CPU, all 16 samples, against two terms per digit: charts 71545 -> 59267 (D187) and 63809 -> 50719 (D186),
+  transport charts at the first precision 1240 s -> 1027 s and 1347 s -> 1238 s, user CPU 3635 s -> 3318 s and 3463 s ->
+  3300 s, peak memory and local precision retries (16 and 0) unchanged. The values agree with the sealed references to
+  `2.2e-29` (D187) and `6.6e-28` (D186) of the largest coefficient, against `1.3e-30` and `5.7e-30` with two terms: the
+  certified 60 transport digits are unchanged, but longer charts leave less accuracy beyond them for the endpoint
+  projection. Four terms (order 240) agreed to `3e-31` and `1e-31` but took 1137 s and 1319 s.
+  - On the fixed-width Taylor kernel with the fit comparison two digits beyond the request (check 63 digits, order 189
+    against 126), one CPU, all 16 samples: transport 1648 s -> 1386 s (D187) and 1392 s -> 1217 s (D186), charts 71924
+    -> 60002 and 63705 -> 50989, user CPU 4438 s -> 4226 s and 4256 s -> 3960 s, local precision retries unchanged (16
+    and 0); together with the guard-root radii and the infinity-match room, transport 1720 s -> 1386 s and 1552 s ->
+    1217 s. Paired 16-worker production fits of D186/D187 without and with the three transport changes: 3083 -> 2998
+    and 3493 -> 3275 CPU-s, wall 435 -> 448 s and 546 -> 558 s (within the load noise of a shared machine), peak memory
+    3.19 -> 3.03 and 3.08 -> 3.03 GB; values agree with the sealed references to `4.6e-29` and `1.6e-30`.
 
 ### Added
+- Opt-in transport trace: with `RUSTFLOW_TRANSPORT_TRACE=<dir>` every certified Taylor transport writes JSON lines
+  (`transport-<pid>-<n>.jsonl`, one file per thread). Each chart records its centre, distance to the waypoint, nearest
+  singular point and nearest guard root, the pole cap and tail prediction of its first proposal, the root-test radius of
+  its last retained power, every trial with its compacted rejection reason, the accepted step, order, bits, conditioning
+  digits and lost digits, and the time spent in coefficient generation, the recurrence certificate or rational residual
+  chart, the conditioning chart, tails, point defects, whole-segment enclosures, conditioning checks and recertification.
+  Engine flows add a tag (family, masters, loops, eps, precision), a set-up record (singular points, guard roots, nominal
+  and matched infinity start, path, endpoint, check digits and orders) and every local precision retry.
+  `CompiledSystem::singular_points` and `guard_roots` split `poles` at the new `source_poles` count. Nothing the solver
+  computes or decides reads the trace.
 - Chart measurements on real production transports: `ode::transport_capture` writes and reads self-contained snapshots of one certified transport (exact source rows with their numeric parameter values and nonzero domains, boundary data, waypoints and the options that select the chart and its checks; nothing in the solver writes them unless a measurement build adds an explicit call to `write`), and the ignored test `ode::chart_bench::chart_split_on_captured_transports` replays a directory of them (`RUSTFLOW_CHART_CAPTURES`, `RUSTFLOW_CHART_REPS`) and times each accepted chart piece by piece on the thread CPU clock: row set-up, the MPFR and the fixed-width recurrence, the recurrence certificate, the conditioning chart and one complete trial, plus the whole transport with either generator. `RUSTFLOW_CHART_ONLY=kernel` (or `fixed`) repeats only that recurrence, for a clean profile of the generator.
 - `RUSTFLOW_DAG_DUMP=<directory>` records every request a shared symbolic-graph backend receives, one JSON line per
   request in `<directory>/<family label>.jsonl`: the family (Symbolica atoms in their exported binary form, hex

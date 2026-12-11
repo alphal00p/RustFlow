@@ -13,12 +13,15 @@ mod infinity_match;
 mod streamed_bases;
 #[cfg(test)]
 mod sampled_infinity_tests;
+#[cfg(test)]
+mod room_tests;
 pub(crate) mod sampled_recovery;
 use sampled_recovery::{RecoveryGrid, SampleRetry};
 mod fit_design;
 pub(crate) use fit_design::{FitGrid, GridSlot, fit_sample_grids};
 mod supplied;
 mod transport_profile;
+mod divergent_guard;
 pub use supplied::SuppliedAuxiliarySystem;
 mod spectral;
 use spectral::{SpectralArmValues, SpectralRequest};
@@ -459,7 +462,12 @@ impl PreparedFlow {
         if spectral.is_some() || self.supplied.is_some() {
             return self.evaluate_once(eps, options, boundary, context, spectral, None);
         }
-        let mut current = std::borrow::Cow::Borrowed(options);
+        // Divergent endpoint buckets that need more than the working
+        // precision get it from the first attempt (see `divergent_guard`).
+        let mut current = match self.first_attempt_options(eps, options, context)? {
+            Some(sized) => std::borrow::Cow::Owned(sized),
+            None => std::borrow::Cow::Borrowed(options),
+        };
         let ambiguity = Ambiguity::default();
         for retry in 0.. {
             ambiguity
@@ -471,6 +479,13 @@ impl PreparedFlow {
                     context: reason,
                 }) if retry < transport_profile::LOCAL_PRECISION_RETRIES => {
                     let next = transport_profile::retry_options(&current, minimum_bits)?;
+                    crate::ode::transport_trace::record("retry", || {
+                        serde_json::json!({
+                            "minimum_bits": minimum_bits,
+                            "reason": reason.chars().take(200).collect::<String>(),
+                            "arithmetic_guard_digits": next.arithmetic_guard_digits,
+                        })
+                    });
                     context.emit(Progress::Stage {
                         name: format!(
                             "retrying the auxiliary-mass solution with {} arithmetic guard digits ({reason})",
@@ -690,6 +705,7 @@ impl PreparedFlow {
                 .iter()
                 .map(|v| pt.norm(v))
                 .fold(pt.real(1), |a, b| if a > b { a } else { b });
+            let nominal_start = crate::ode::transport_trace::magnitude(&maximum) * 8.0;
             let start = if positive_mass_contour {
                 ComplexFloat::new(maximum * 8, pt.real(0))
             } else {
@@ -735,9 +751,47 @@ impl PreparedFlow {
             // The nearer-match candidates from the outer start, which a
             // retreat of the start replans.
             let (path, candidate) = plan_candidates(&compiled, &start, &end, &source_outer)?;
+            // A nearer match needs its reference point, eight times farther
+            // out than the matching point, below an eighth of the outer start.
+            // When declared nonzero domains put the outer start short of that
+            // room but well beyond the matching point, no candidate fits and
+            // the whole exterior would be transported: plan the candidates
+            // from farther out on the same ray instead, where the sized match
+            // and one retreat fit. Only the candidates move. The outer start,
+            // its source-defect check and its path are those of an unmoved
+            // start, and when no candidate is accepted the transport starts
+            // there exactly as it would without them.
+            let room = checks_nearer
+                .then(|| {
+                    infinity_match::matching_ratio(
+                        infinity_match::local_check_digits(pt, options),
+                        options.series_order,
+                    )
+                })
+                .and_then(|ratio| {
+                    infinity_match::matching_room(pt, &start, &path, &source_outer, ratio)
+                });
+            #[cfg(test)]
+            let room = room.filter(|_| !room_tests::NO_ROOM.with(std::cell::Cell::get));
+            let (candidate, candidate_path) = match room {
+                Some(radius) => {
+                    let (moved_path, moved) =
+                        plan_candidates(&compiled, &ray(&radius), &end, &source_outer)?;
+                    if moved.is_empty() {
+                        (candidate, None)
+                    } else {
+                        #[cfg(test)]
+                        room_tests::ROOM_MOVES.with(|moves| moves.set(moves.get() + 1));
+                        (moved, Some(moved_path))
+                    }
+                }
+                None => (candidate, None),
+            };
             Ok(InfinitySetup {
                 compiled,
                 source_outer,
+                source_inner,
+                nominal_start,
                 check_digits,
                 fallback_digits,
                 infinity_rows,
@@ -746,6 +800,7 @@ impl PreparedFlow {
                 end,
                 path,
                 candidate,
+                candidate_path,
             })
         };
         let setup = std::cell::OnceCell::new();
@@ -866,6 +921,8 @@ impl PreparedFlow {
         let InfinitySetup {
             compiled,
             source_outer,
+            source_inner,
+            nominal_start,
             check_digits,
             fallback_digits,
             infinity_rows,
@@ -874,10 +931,24 @@ impl PreparedFlow {
             end,
             path,
             candidate,
+            candidate_path,
         } = match setup.into_inner() {
             Some(setup) => setup,
             None => build_setup()?,
         };
+        let _trace_tag = crate::ode::transport_trace::tag(|| {
+            serde_json::json!({
+                "family": &self.family.name,
+                "key": blake3::hash(format!("{:?}", self.family).as_bytes()).to_hex()[..12],
+                "masters": self.reduced.basis.len(),
+                "loops": self.family.loops.len(),
+                "eps": eps.to_f64(),
+                "bits": pt.bits,
+                "digits": options.digits,
+                "guard_digits": options.guard_digits,
+                "arithmetic_guard_digits": options.arithmetic_guard_digits,
+            })
+        });
         let outer_start = start.clone();
         // A streamed start whose defect check fails, or does not evaluate,
         // continues on the complete basis, which retreats as before.
@@ -910,11 +981,15 @@ impl PreparedFlow {
                 },
             )?
         };
-        let (path, candidate) = if start == outer_start {
-            (path, candidate)
+        // A retreated start replans its candidates on its own path.
+        let (path, candidate, candidate_path) = if start == outer_start {
+            (path, candidate, candidate_path)
         } else {
-            plan_candidates(&compiled, &start, &end, &source_outer)?
+            let (path, candidate) = plan_candidates(&compiled, &start, &end, &source_outer)?;
+            (path, candidate, None)
         };
+        // The path that the candidates' waypoint indices refer to.
+        let candidate_route = candidate_path.as_deref().unwrap_or(path.as_slice());
         let initial = {
             let at_start = match &streamed {
                 Some(outer) => outer.digest.matrix(0)?,
@@ -942,11 +1017,13 @@ impl PreparedFlow {
                 )
             })
             .transpose()?;
+        let outer_point = start.clone();
         let mut entrance = BoundaryData {
             point: start,
             values: initial.iter().map(|v| pt.round(v)).collect(),
         };
         let mut remaining = path.as_slice();
+        let mut matched_index = None;
         // A streamed outer basis holds the first candidates only; the rest
         // stream with the same recurrence when every one of them is rejected.
         let streamed_outer = streamed
@@ -1039,8 +1116,16 @@ impl PreparedFlow {
                 }
             },
             rest,
-        )? {
+        )?
+        .filter(|_| {
+            #[cfg(test)]
+            if room_tests::REJECT_NEARER.with(std::cell::Cell::get) {
+                return false;
+            }
+            true
+        }) {
             let points = &candidate[matched.index];
+            matched_index = Some(matched.index);
             let skip = points.first_waypoint;
             let retreats = if matched.index == 0 {
                 String::new()
@@ -1056,7 +1141,7 @@ impl PreparedFlow {
                 point: points.start.clone(),
                 values: matched.values.iter().map(|v| pt.round(v)).collect(),
             };
-            remaining = &path[skip..];
+            remaining = &candidate_route[skip..];
         } else {
             stage(&format!(
                 "retaining the outer infinity match after checking {} nearer points",
@@ -1066,23 +1151,38 @@ impl PreparedFlow {
         // Nothing past the infinity match reads its source rows: release
         // them before the transport, endpoint basis and its refinement.
         drop(infinity_rows);
+        crate::ode::transport_trace::record("setup", || {
+            let points = |points: &[ComplexFloat]| {
+                points
+                    .iter()
+                    .map(crate::ode::transport_trace::point)
+                    .collect::<Vec<_>>()
+            };
+            serde_json::json!({
+                "poles": points(compiled.singular_points()),
+                "guards": points(compiled.guard_roots()),
+                "nominal_start": nominal_start,
+                "outer": crate::ode::transport_trace::point(&outer_point),
+                "entrance": crate::ode::transport_trace::point(&entrance.point),
+                "end": crate::ode::transport_trace::point(&end),
+                "path": points(&path),
+                "remaining": remaining.len(),
+                "candidates": candidate.len(),
+                "matched_index": matched_index,
+                "room": candidate_path.is_some(),
+                "source_outer": crate::ode::transport_trace::magnitude(&source_outer),
+                "source_inner": crate::ode::transport_trace::magnitude(&source_inner),
+                "check_digits": check_digits,
+                "order": transport_options.series_order,
+                "series_order": options.series_order,
+            })
+        });
         stage("transporting the auxiliary-mass solution")?;
         let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
         stage("constructing the physical endpoint expansion")?;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
-        let weights = self
-            .reduced
-            .targets
-            .iter()
-            .map(|target| {
-                self.reduced
-                    .basis
-                    .iter()
-                    .map(|i| target.get(i).cloned().unwrap_or_default())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let weights = self.target_weights();
         let endpoint_preparation = self
             .frobenius_preparations
             .get(&self.system, false, context)?;
@@ -1159,7 +1259,7 @@ impl PreparedFlow {
         // A divergent bucket below it is a numerical zero (see
         // `frobenius::project_limit_terms_at_accuracy`).
         let accuracy = transport_profile::working_precision(options)?;
-        let endpoint_check_digits = accuracy.bits / 5;
+        let endpoint_check_digits = transport_profile::endpoint_check_digits(options)?;
         // The endpoint basis at more bits, built only if a divergent bucket
         // fails at `pt`: an analytically zero basis entry shrinks with the
         // precision, a genuine pole does not.
@@ -1286,6 +1386,10 @@ impl PreparedFlow {
 struct InfinitySetup {
     compiled: crate::ode::CompiledSystem,
     source_outer: symbolica::domains::float::Float,
+    /// The endpoint expansion's convergence radius (transport trace only).
+    source_inner: symbolica::domains::float::Float,
+    /// Eight times the largest retained root (transport trace only).
+    nominal_start: f64,
     check_digits: u32,
     fallback_digits: u32,
     infinity_rows: frobenius::defect::DefectRows,
@@ -1294,6 +1398,10 @@ struct InfinitySetup {
     end: ComplexFloat,
     path: Vec<ComplexFloat>,
     candidate: Vec<infinity_match::MatchingPoints>,
+    /// The path from a farther start on the same ray from which the
+    /// candidates were planned when the outer start leaves them no room
+    /// (`infinity_match::matching_room`); their waypoint indices refer to it.
+    candidate_path: Option<Vec<ComplexFloat>>,
 }
 
 fn check_unmatched_infinity_constants(

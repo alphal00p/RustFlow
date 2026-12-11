@@ -13,8 +13,12 @@ use crate::{Error, FlowOptions, Precision, Result};
 pub(super) const TRANSPORT_SCRATCH_DIGITS: u32 = 60;
 /// Largest automatically chosen Taylor order.
 pub(super) const MAX_AUTOMATIC_ORDER: usize = 240;
-/// Taylor terms per nominal check digit.
-const ORDER_PER_CHECK_DIGIT: usize = 2;
+/// Taylor terms per nominal check digit. A chart limited by its tail reaches
+/// about `10^(-1/k)` of its convergence radius with `k` terms per digit:
+/// `0.46` with three against `0.32` with two, so fewer, costlier charts. On
+/// the D186/D187 fits three took 17-21% fewer charts and 8-17% less transport
+/// time than two; four (order 240 at 20 digits) cost more than they saved.
+const ORDER_PER_CHECK_DIGIT: usize = 3;
 /// Bounded local precision retries of one evaluation.
 pub(super) const LOCAL_PRECISION_RETRIES: usize = 2;
 /// An uncancelled endpoint divergence whose terms already cancelled through
@@ -51,7 +55,7 @@ pub(super) fn transport_digits(options: &FlowOptions, digits: u32) -> u32 {
 }
 
 /// Taylor order of an ordinary identity-coordinate Taylor transport with
-/// `check_digits` nominal digits: about two terms per digit, never below the
+/// `check_digits` nominal digits: three terms per digit, never below the
 /// requested order, at most [`MAX_AUTOMATIC_ORDER`] unless requested.
 /// Padé and local-coordinate transports keep the requested order.
 pub(super) fn transport_order(options: &FlowOptions, check_digits: u32) -> usize {
@@ -78,6 +82,41 @@ pub(super) fn working_precision(options: &FlowOptions) -> Result<Precision> {
             .checked_add(options.guard_digits)
             .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?,
     )
+}
+
+/// Endpoint check digits of an ordinary evaluation: a divergent bucket must
+/// cancel to `10^-digits max(scale, 1)`, the check ceiling of
+/// `frobenius::project_limit_terms_at_accuracy`.
+pub(super) fn endpoint_check_digits(options: &FlowOptions) -> Result<u32> {
+    Ok(working_precision(options)?.bits / 5)
+}
+
+/// Arithmetic guard digits of the first attempt of an ordinary evaluation
+/// whose endpoint projection has divergent buckets, from
+/// `factor_digits` (`frobenius::divergent_factor_digits`, the largest
+/// `log10(F_b / F_0)`).
+///
+/// The endpoint check takes the matched constants to be accurate to the
+/// working precision `w` relative to the largest constant `c`, so a bucket
+/// carries `10^-w c F_b` of their uncertainty, and it accepts at most its
+/// ceiling `10^-e max(scale, 1)` with `scale` about `c F_0`. The bucket is
+/// therefore within its ceiling only with `log10(F_b / F_0) + e - w` more
+/// digits of accuracy in the constants, which arithmetic guard digits give
+/// the boundary data and recursive children they are matched from. This is
+/// that excess, rounded up; zero when the working precision already
+/// suffices. The transport precision changes only where the guard exceeds
+/// its scratch digits, and no tolerance or target changes.
+pub(super) fn divergent_bucket_guard(options: &FlowOptions, factor_digits: f64) -> Result<u32> {
+    let working = options
+        .digits
+        .checked_add(options.guard_digits)
+        .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?;
+    let excess = factor_digits + f64::from(endpoint_check_digits(options)?) - f64::from(working);
+    Ok(if excess.is_finite() && excess > 0.0 {
+        excess.ceil().min(f64::from(u32::MAX / 4)) as u32
+    } else {
+        0
+    })
 }
 
 /// Options for a retry after `minimum_bits` were reported insufficient for
@@ -162,8 +201,11 @@ mod tests {
     #[test]
     fn automatic_order_follows_check_digits_within_bounds() {
         let options = FlowOptions::default();
-        assert_eq!(transport_order(&options, 30), 80);
-        assert_eq!(transport_order(&options, 79), 158);
+        assert_eq!(transport_order(&options, 20), 80);
+        assert_eq!(transport_order(&options, 30), 90);
+        // 20 requested digits with the production guard check 60 digits.
+        assert_eq!(transport_order(&options, 60), 180);
+        assert_eq!(transport_order(&options, 79), 237);
         assert_eq!(transport_order(&options, 138), MAX_AUTOMATIC_ORDER);
         let high = FlowOptions {
             series_order: 400,

@@ -201,6 +201,7 @@ impl PreparedRows {
             }),
             p,
             matrix,
+            source_poles: poles.len(),
             poles,
             pole_polynomials,
             polynomial_rows,

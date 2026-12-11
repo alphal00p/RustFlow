@@ -1587,6 +1587,41 @@ pub(crate) fn project_limit_terms_at_accuracy(
     })
 }
 
+/// The largest `log10(F_b / F_0)` over the divergent buckets `b` of every
+/// target, before any constants are known. `F_b` is the bucket's factor sum
+/// `sum |w f|` over the terms [`project_limit_terms_at_accuracy`] adds
+/// into it, every column taken with a unit constant, and `F_0` that of the
+/// finite part (one when it is empty). With constants of one size they are
+/// the bucket's magnitude and the finite part's scale up to that size.
+/// `None` when no target has a divergent bucket with a nonzero factor.
+pub(crate) fn divergent_factor_digits(
+    basis: &FrobeniusBasis,
+    weights: &[Vec<Atom>],
+    epsilon: Symbol,
+    eta: Symbol,
+    parameters: &ahash::HashMap<Atom, C>,
+) -> Result<Option<f64>> {
+    basis.validate()?;
+    let p = basis.precision;
+    let unit = vec![p.i(1); basis.columns.len()];
+    let mut largest: Option<f64> = None;
+    for weights in weights {
+        let sums = bucket_sums(basis, &unit, None, weights, epsilon, eta, parameters, None)?;
+        let finite = if sums.scale > p.real(0) {
+            sums.scale
+        } else {
+            p.real(1)
+        };
+        for ((power, log), factor) in &sums.magnitudes {
+            if (*power < Rational::zero() || *log > 0) && *factor > p.real(0) {
+                let digits = crate::frobenius::defect::log10_ratio(factor, &finite);
+                largest = Some(largest.map_or(digits, |worst| worst.max(digits)));
+            }
+        }
+    }
+    Ok(largest)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bucket_sums(
     basis: &FrobeniusBasis,

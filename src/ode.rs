@@ -35,6 +35,8 @@ pub(crate) mod fundamental;
 pub(crate) mod prepared;
 #[path = "ode/step_prediction.rs"]
 mod step_prediction;
+#[path = "ode/transport_trace.rs"]
+pub(crate) mod transport_trace;
 #[cfg(feature = "native")]
 #[path = "ode/transport_capture.rs"]
 pub(crate) mod transport_capture;
@@ -415,6 +417,12 @@ pub struct CompiledSystem {
     pub(crate) p: Precision,
     pub(crate) matrix: Vec<Vec<NumericRational>>,
     pub poles: Vec<C>,
+    /// The leading `source_poles` entries of `poles` are the roots of the
+    /// exactly cancelled denominators of the connection, its only possible
+    /// singular points. Entries after them are roots of declared nonzero
+    /// domains added by [`Self::exclude_polynomials`], at which the
+    /// connection is analytic.
+    pub(crate) source_poles: usize,
     pub(crate) pole_polynomials: Vec<Atom>,
     pub(crate) polynomial_rows: Vec<PolynomialRow>,
     pub(crate) exact_source_rows: Vec<source::ExactPolynomialRow>,
@@ -544,8 +552,18 @@ pub(crate) fn compile_rows(
 
 impl CompiledSystem {
     /// Retain declared nonzero polynomial domains, even when the differential
-    /// matrix is regular there. Roots restrict contour planning and Taylor
-    /// radii; the exact polynomials survive local-coordinate recompilation.
+    /// matrix is regular there. Their roots follow the singular points in
+    /// `poles` (`singular_points`, then `guard_roots`); the exact polynomials
+    /// survive local-coordinate recompilation.
+    ///
+    /// A root at which the connection is analytic is not a singular point of
+    /// any solution: `y' = A y` holds on a punctured disk around it and
+    /// continues by analyticity, so identity-coordinate Taylor charts are
+    /// bounded by the singular points alone. Every root still restricts
+    /// [`Self::plan_path`], endpoint placement, the outer infinity start and
+    /// mapped coordinates, so the planned contour and its homotopy class are
+    /// unchanged. A guard root that is also a root of an exactly cancelled
+    /// denominator is a singular point and is not repeated.
     ///
     /// Supply the exact polynomial factors before canceling their assumptions
     /// from a reduction or change of basis. Other symbols must already have
@@ -611,6 +629,15 @@ impl CompiledSystem {
     }
     pub fn dimension(&self) -> usize {
         self.matrix.len()
+    }
+    /// The singular points of the connection: the roots of its exactly
+    /// cancelled denominators, without the roots of declared nonzero domains.
+    pub(crate) fn singular_points(&self) -> &[C] {
+        &self.poles[..self.source_poles]
+    }
+    /// Roots of declared nonzero domains that are not singular points.
+    pub(crate) fn guard_roots(&self) -> &[C] {
+        &self.poles[self.source_poles..]
     }
     pub(crate) fn taylor(&self, center: &C, values: &[C], order: usize) -> Result<Vec<Vec<C>>> {
         self.taylor_channels(center, values, order, 1)
@@ -1256,6 +1283,11 @@ pub(crate) trait SeriesSystem {
     fn precision(&self) -> Precision;
     fn dimension(&self) -> usize;
     fn poles(&self) -> &[C];
+    /// The leading entries of [`Self::poles`] that are singular points of
+    /// the source; any later entries are roots of declared nonzero domains.
+    fn source_pole_count(&self) -> usize {
+        self.poles().len()
+    }
     /// Original rational rows and number of coupled epsilon orders, for an
     /// independently rounded defect certificate of the stored Taylor polynomial.
     fn exact_taylor_source(&self) -> Option<(&CompiledSystem, usize)> {
@@ -1400,6 +1432,9 @@ impl SeriesSystem for CompiledSystem {
     fn poles(&self) -> &[C] {
         &self.poles
     }
+    fn source_pole_count(&self) -> usize {
+        self.source_poles
+    }
     fn extended_order_workspace_bytes(&self, order: usize) -> Result<u128> {
         Ok(self.taylor_workspace_bytes(order, 1))
     }
@@ -1460,14 +1495,18 @@ impl SeriesSystem for CompiledSystem {
             return Ok((Arc::new(coefficients), chart));
         }
         context.cancellation.check()?;
-        let generated = self.taylor_recurrence(center, values, order, 1)?;
-        let proof = recurrence::Certificate::new(
-            self.p,
-            &self.exact_source_rows,
-            center,
-            &generated,
-            &context.cancellation,
-        )?;
+        let generated = transport_trace::time(transport_trace::Slot::Generation, || {
+            self.taylor_recurrence(center, values, order, 1)
+        })?;
+        let proof = transport_trace::time(transport_trace::Slot::Certificate, || {
+            recurrence::Certificate::new(
+                self.p,
+                &self.exact_source_rows,
+                center,
+                &generated,
+                &context.cancellation,
+            )
+        })?;
         let TaylorRecurrence {
             coefficients,
             derivative,
@@ -1478,14 +1517,19 @@ impl SeriesSystem for CompiledSystem {
         let chart = if let Some(proof) = proof {
             OrdinaryResidualChart::from_recurrence(proof, center, &coefficients, context)
         } else {
-            OrdinaryResidualChart::Complete(RationalResidualChart::new_with_options(
-                self.p,
-                &self.exact_source_rows,
-                center,
-                &coefficients,
-                1,
-                options,
-                context,
+            OrdinaryResidualChart::Complete(transport_trace::time(
+                transport_trace::Slot::ResidualChart,
+                || {
+                    RationalResidualChart::new_with_options(
+                        self.p,
+                        &self.exact_source_rows,
+                        center,
+                        &coefficients,
+                        1,
+                        options,
+                        context,
+                    )
+                },
             )?)
         };
         Ok((coefficients, chart))
@@ -1946,7 +1990,9 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
                 vec![p.real(0); self.system.dimension()],
             )
         } else {
-            evaluate_taylor(p, self.coefficients, &local)
+            transport_trace::time(transport_trace::Slot::Tail, || {
+                evaluate_taylor(p, self.coefficients, &local)
+            })
         };
         for (i, (value, tail)) in values.iter().zip(&tail).enumerate() {
             let magnitude = p.norm(value);
@@ -1965,63 +2011,74 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
                 return Ok(None);
             }
         }
-        if !residual_is_small(
-            self.system,
-            self.chart,
-            self.coordinate,
-            self.center,
-            &next,
-            &displacement,
-            self.coefficients,
-            candidate,
-            &values,
-            self.tolerance,
-            "endpoint",
-            rejection,
-        )? {
+        if !transport_trace::time(transport_trace::Slot::PointDefects, || {
+            residual_is_small(
+                self.system,
+                self.chart,
+                self.coordinate,
+                self.center,
+                &next,
+                &displacement,
+                self.coefficients,
+                candidate,
+                &values,
+                self.tolerance,
+                "endpoint",
+                rejection,
+            )
+        })? {
             return Ok(None);
         }
         // The final retained terms can vanish for sparse systems. Keep the
         // independent midpoint defect as well as the endpoint defect above.
-        let midpoint = p.coordinate_midpoint(self.center, &next)?;
-        let half = p.sub(&midpoint, self.center);
-        let local_middle = self.coordinate.local_point(p, self.center, &midpoint)?;
-        let middle = if let Some(candidate) = candidate {
-            candidate.evaluate(p, &local_middle)?.0
-        } else {
-            evaluate_taylor(p, self.coefficients, &local_middle).0
-        };
-        if !residual_is_small(
-            self.system,
-            self.chart,
-            self.coordinate,
-            self.center,
-            &midpoint,
-            &half,
-            self.coefficients,
-            candidate,
-            &middle,
-            self.tolerance,
-            "midpoint",
-            rejection,
-        )? {
-            return Ok(None);
-        }
-        let enclosure = if let Some(candidate) = candidate {
-            candidate
-                .defect_bounds(p, &local, &values, self.tolerance)
-                .map(Some)
-        } else if screen {
-            self.system
-                .screened_whole_segment_residual(self.chart, &local, &values, self.tolerance)
-        } else {
-            self.system.whole_segment_residual_with_budget(
+        let midpoint_defect_is_small = || -> Result<bool> {
+            let midpoint = p.coordinate_midpoint(self.center, &next)?;
+            let half = p.sub(&midpoint, self.center);
+            let local_middle = self.coordinate.local_point(p, self.center, &midpoint)?;
+            let middle = if let Some(candidate) = candidate {
+                candidate.evaluate(p, &local_middle)?.0
+            } else {
+                evaluate_taylor(p, self.coefficients, &local_middle).0
+            };
+            residual_is_small(
+                self.system,
                 self.chart,
-                &local,
-                &values,
+                self.coordinate,
+                self.center,
+                &midpoint,
+                &half,
+                self.coefficients,
+                candidate,
+                &middle,
                 self.tolerance,
+                "midpoint",
+                rejection,
             )
         };
+        if !transport_trace::time(transport_trace::Slot::PointDefects, midpoint_defect_is_small)? {
+            return Ok(None);
+        }
+        let enclosure = transport_trace::time(transport_trace::Slot::WholeSegment, || {
+            if let Some(candidate) = candidate {
+                candidate
+                    .defect_bounds(p, &local, &values, self.tolerance)
+                    .map(Some)
+            } else if screen {
+                self.system.screened_whole_segment_residual(
+                    self.chart,
+                    &local,
+                    &values,
+                    self.tolerance,
+                )
+            } else {
+                self.system.whole_segment_residual_with_budget(
+                    self.chart,
+                    &local,
+                    &values,
+                    self.tolerance,
+                )
+            }
+        });
         let majorant = match enclosure {
             Ok(Some(bounds)) => Some(bounds),
             Ok(None) => {
@@ -2036,8 +2093,10 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
                 if candidate.is_none() =>
             {
                 Some(
-                    self.recertify(minimum_bits, &local, &values)?
-                        .ok_or(error)?,
+                    transport_trace::time(transport_trace::Slot::Recertify, || {
+                        self.recertify(minimum_bits, &local, &values)
+                    })?
+                    .ok_or(error)?,
                 )
             }
             Err(error) => return Err(error),
@@ -2071,8 +2130,10 @@ impl<S: SeriesSystem> StepTrial<'_, S> {
                     .check(p, &local, &seed_values, self.conditioning_digits)?;
             seed.min(candidate.check_conditioning(p, &local, &values, self.conditioning_digits)?)
         } else {
-            self.conditioning
-                .check(p, &local, &values, self.conditioning_digits)?
+            transport_trace::time(transport_trace::Slot::Conditioning, || {
+                self.conditioning
+                    .check(p, &local, &values, self.conditioning_digits)
+            })?
         };
         let state = self
             .system
@@ -2137,9 +2198,31 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
         expansion_order: options.series_order,
         ..Default::default()
     };
-    for target in waypoints {
+    let traced = transport_trace::begin_transport().is_some();
+    let started = traced.then(std::time::Instant::now);
+    for (waypoint, target) in waypoints.iter().enumerate() {
         let mut previous_step: Option<C> = None;
         while center != *target {
+            let mut trace = traced.then(|| {
+                let nearest = |points: &[C]| {
+                    points
+                        .iter()
+                        .map(|s| transport_trace::magnitude(&p.norm(&p.sub(&center, s))))
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let split = system.source_pole_count().min(system.poles().len());
+                serde_json::json!({
+                    "i": diagnostics.steps,
+                    "wp": waypoint,
+                    "c": transport_trace::point(&center),
+                    "dist": transport_trace::magnitude(&p.norm(&p.sub(target, &center))),
+                    "r_pole": nearest(&system.poles()[..split]),
+                    "r_guard": nearest(&system.poles()[split..]),
+                    "order": options.series_order,
+                    "bits": p.bits,
+                    "trials": [],
+                })
+            });
             if let Some(workspace) = extended_workspace {
                 crate::series_limits::admit_bytes(
                     options.series_order,
@@ -2176,8 +2259,12 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 && options.pade.is_none();
             context.cancellation.check()?;
             let (coefficients, chart) = if matches!(coordinate, TaylorCoordinate::Identity) {
-                let radius = system
-                    .poles()
+                // Only singular points of the source bound the disk: the
+                // solution is analytic wherever the connection is, also at a
+                // root of a declared nonzero domain (`exclude_polynomials`).
+                let singular =
+                    &system.poles()[..system.source_pole_count().min(system.poles().len())];
+                let radius = singular
                     .iter()
                     .map(|s| p.norm(&p.sub(&center, s)))
                     .min_by(|a, b| a.partial_cmp(b).unwrap());
@@ -2196,6 +2283,9 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                         StepSizeStrategy::Predicted if predicted => radius / 2,
                         StepSizeStrategy::Predicted | StepSizeStrategy::Halving => radius / 3,
                     };
+                    if let Some(serde_json::Value::Object(map)) = &mut trace {
+                        map.insert("cap_pole".into(), transport_trace::magnitude(&safe).into());
+                    }
                     if distance > safe {
                         step = p.mul(
                             &delta,
@@ -2261,8 +2351,14 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 // 2^-16 of the tolerance, within the pole-based proposal.
                 // This chooses a proposal only; acceptance is unchanged.
                 let cap = p.norm(&step);
-                if let Some(radius) =
-                    step_prediction::tail_radius(&coefficients, &values, &tolerance, &cap)
+                let predicted_radius =
+                    step_prediction::tail_radius(&coefficients, &values, &tolerance, &cap);
+                if let (Some(serde_json::Value::Object(map)), Some(radius)) =
+                    (&mut trace, &predicted_radius)
+                {
+                    map.insert("cap_tail".into(), transport_trace::magnitude(radius).into());
+                }
+                if let Some(radius) = predicted_radius
                     && radius < cap
                 {
                     step = p.mul(
@@ -2271,7 +2367,28 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                     );
                 }
             }
-            let conditioning = ConditioningChart::new(p, &coefficients)?;
+            let conditioning = transport_trace::time(
+                transport_trace::Slot::ConditioningChart,
+                || ConditioningChart::new(p, &coefficients),
+            )?;
+            if let Some(serde_json::Value::Object(map)) = &mut trace {
+                map.insert(
+                    "proposal".into(),
+                    transport_trace::magnitude(&p.norm(&step)).into(),
+                );
+                // Root-test radius of the highest retained power.
+                let last = coefficients.len() - 1;
+                let root = coefficients[last]
+                    .iter()
+                    .zip(&values)
+                    .filter_map(|(c, v)| {
+                        let c = transport_trace::log2(&p.norm(c))?;
+                        let v = transport_trace::log2(&p.norm(v)).unwrap_or(0.0).max(0.0);
+                        Some(-(c - v) / last as f64)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                map.insert("r_root".into(), root.exp2().into());
+            }
             let pade = if let Some(pade_options) = &options.pade {
                 match system.pade_candidate(
                     &coordinate,
@@ -2330,9 +2447,21 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                     diagnostics.predicate_evaluations,
                     options.max_steps,
                 );
-                if let Some(candidate) =
-                    trial.evaluate(&step, &mut rejection, &mut diagnostics, screen)?
+                let outcome = trial.evaluate(&step, &mut rejection, &mut diagnostics, screen)?;
+                if let Some(serde_json::Value::Object(map)) = &mut trace
+                    && let Some(serde_json::Value::Array(trials)) = map.get_mut("trials")
                 {
+                    let reason = if outcome.is_some() {
+                        "accepted".to_string()
+                    } else {
+                        transport_trace::compact(&rejection)
+                    };
+                    trials.push(serde_json::json!([
+                        transport_trace::magnitude(&p.norm(&step)),
+                        reason
+                    ]));
+                }
+                if let Some(candidate) = outcome {
                     accepted = Some(candidate);
                     break;
                 }
@@ -2386,6 +2515,15 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             }
             context.cancellation.check()?;
             let (next, next_values, next_state, conditioning_digits, used_pade) = accepted;
+            if let Some(serde_json::Value::Object(mut map)) = trace.take() {
+                map.insert(
+                    "step".into(),
+                    transport_trace::magnitude(&p.norm(&p.sub(&next, &center))).into(),
+                );
+                map.insert("cond_digits".into(), conditioning_digits.into());
+                map.insert("t".into(), transport_trace::take_clock().into());
+                transport_trace::record("chart", || serde_json::Value::Object(map));
+            }
             if used_pade {
                 diagnostics.pade_steps += 1;
             }
@@ -2418,6 +2556,22 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             center = next;
             diagnostics.steps += 1;
         }
+    }
+    if traced {
+        transport_trace::end_transport(|| {
+            serde_json::json!({
+                "start": transport_trace::point(&boundary.point),
+                "end": transport_trace::point(&center),
+                "waypoints": waypoints.len(),
+                "dim": system.dimension(),
+                "order": options.series_order,
+                "bits": p.bits,
+                "steps": diagnostics.steps,
+                "rejected": diagnostics.rejected_steps,
+                "predicates": diagnostics.predicate_evaluations,
+                "seconds": started.map_or(0.0, |t| t.elapsed().as_secs_f64()),
+            })
+        });
     }
     Ok((
         FlowResult {
@@ -3049,3 +3203,7 @@ mod prepared_tests;
 #[cfg(test)]
 #[path = "ode/high_order_tests.rs"]
 mod high_order_tests;
+
+#[cfg(test)]
+#[path = "ode/transport_accuracy_tests.rs"]
+mod transport_accuracy_tests;
