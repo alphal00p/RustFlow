@@ -969,6 +969,11 @@ thread_local! {
 /// `(L + 1) 3 ulp + u |s'|` per part (see the module), no more than the
 /// kernel's. The sum is within `2 (N + 1) u Σ |c_k|₁ |h|₁^k` of the exact one
 /// for `N + 1` terms, up to the register errors.
+///
+/// A part whose sum is exactly zero comes back as +0, where the MPFR kernel
+/// may give -0 (from `(-0) + (-0)` or a product with a negative factor).
+/// The values and derivatives are only read through their magnitudes and
+/// differences, never through the sign of a zero.
 #[cfg(feature = "native")]
 fn fixed_taylor(p: Precision, coefficients: &[Vec<C>], h: &C, derivative: bool) -> Option<Vec<C>> {
     #[cfg(test)]
