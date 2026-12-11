@@ -117,11 +117,30 @@ pub(crate) struct ReplayCost {
     /// Seconds of the last modular replay that passed admission, plus the
     /// exact expansion that followed if it declined after all.
     pub(crate) modular: Option<f64>,
-    /// Seconds estimated for a proof that admission declined.
+    /// Seconds a modular attempt that admission declined spent bounding
+    /// the rows, plus the seconds estimated for the proof it planned.
     pub(crate) estimate: Option<f64>,
 }
 
+/// What the replays of all target sets of one family learned together,
+/// which chooses how a set without modular measurements of its own runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FamilyCost {
+    /// Whether a replay of one of the family's sets is making an
+    /// unmeasured modular attempt ([`ReplayCost::claim`]).
+    pub(crate) probing: bool,
+    /// Whether an unmeasured attempt of the family was declined at an
+    /// estimate above [`ADMIT_SHARE`] of its set's exact replay, with no
+    /// modular replay of the family measured since.
+    pub(crate) declined: bool,
+}
+
 impl ReplayCost {
+    /// Whether a modular replay of the set was measured or estimated.
+    pub(crate) fn measured_modular(&self) -> bool {
+        self.modular.is_some() || self.estimate.is_some()
+    }
+
     /// The budget of the next replay: the fixed default until the exact
     /// replay has been timed; then a modular replay only if one was measured
     /// faster, or, before any was measured, if its proof is estimated well
@@ -144,6 +163,69 @@ impl ReplayCost {
         ReplayBudget::Work((share * exact / SECONDS_PER_WORK).min(u128::MAX as f64) as u128)
     }
 
+    /// [`Self::budget`] in a family: a set without modular measurements of
+    /// its own replays exactly once an unmeasured attempt of the family was
+    /// declined as too dear ([`FamilyCost::declined`]); the bounds of an
+    /// attempt alone can cost as much as the exact replay, before admission
+    /// declines it.
+    pub(crate) fn budget_in(&self, family: FamilyCost) -> ReplayBudget {
+        if family.declined && !self.measured_modular() {
+            ReplayBudget::Skip
+        } else {
+            self.budget()
+        }
+    }
+
+    /// The budget [`Self::claim`] would give a replay now, without claiming:
+    /// a replay that would be deferred to its family's attempt in progress
+    /// is estimated as the exact replay it then makes.
+    pub(crate) fn peek(
+        &self,
+        family: FamilyCost,
+        eligible: impl FnOnce(ReplayBudget) -> bool,
+    ) -> ReplayBudget {
+        let budget = self.budget_in(family);
+        if family.probing && !self.measured_modular() && eligible(budget) {
+            ReplayBudget::Skip
+        } else {
+            budget
+        }
+    }
+
+    /// The budget of a replay about to start, of which `eligible` tells
+    /// whether it would attempt a modular replay with that budget, and how
+    /// it stands to its family's single unmeasured modular attempt. Until a
+    /// modular replay of a set was measured or estimated, only one replay
+    /// of the whole family at a time attempts one; the others replay
+    /// exactly. Like every budget, this chooses the path only: an accepted
+    /// modular replay is proven equal to the exact one.
+    pub(crate) fn claim(
+        &self,
+        family: &mut FamilyCost,
+        eligible: impl FnOnce(ReplayBudget) -> bool,
+    ) -> (ReplayBudget, Probe) {
+        let budget = self.budget_in(*family);
+        if self.measured_modular() || !eligible(budget) {
+            return (budget, Probe::None);
+        }
+        if family.probing {
+            return (ReplayBudget::Skip, Probe::Deferred);
+        }
+        family.probing = true;
+        (budget, Probe::Claimed)
+    }
+
+    /// [`Self::record`], and what the family learns from it.
+    pub(crate) fn record_in(&mut self, family: &mut FamilyCost, report: &ReplayReport) {
+        let measured = self.measured_modular();
+        self.record(report);
+        if report.modular {
+            family.declined = false;
+        } else if !measured && let (Some(estimate), Some(exact)) = (self.estimate, self.exact) {
+            family.declined |= estimate > ADMIT_SHARE * exact;
+        }
+    }
+
     /// Record how a replay ran.
     pub(crate) fn record(&mut self, report: &ReplayReport) {
         if report.modular {
@@ -158,9 +240,23 @@ impl ReplayCost {
             report.declined.as_deref(),
             Some("Proof" | "Overflow" | "ProofMemory")
         ) {
-            self.estimate = Some(report.proof.work as f64 * SECONDS_PER_WORK);
+            // Every attempt bounds the rows before admission can decline,
+            // so the bounds are part of what an attempt costs.
+            self.estimate =
+                Some(report.proof.bounds_seconds + report.proof.work as f64 * SECONDS_PER_WORK);
         }
     }
+}
+
+/// How a replay stands to its family's unmeasured modular attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// The set's costs are measured, or the replay would not attempt one.
+    None,
+    /// The replay makes the attempt; the claim must be released.
+    Claimed,
+    /// Another replay makes it; this one replays exactly.
+    Deferred,
 }
 
 /// How one replay ran, for progress reports.
@@ -171,6 +267,9 @@ pub(crate) struct ReplayReport {
     pub(crate) declined: Option<String>,
     /// Whether the budget skipped the modular replay.
     pub(crate) skipped: bool,
+    /// Whether it skipped it because another replay of the family was
+    /// making an unmeasured modular attempt.
+    pub(crate) deferred: bool,
     /// Whether the proof's planned work was admitted.
     pub(crate) admitted: bool,
     /// Seconds of the modular attempt and of the exact expansion.
@@ -230,9 +329,14 @@ impl std::fmt::Display for ReplayReport {
         } else if self.skipped {
             write!(
                 f,
-                "exact: {} nodes{}, modular skipped (measured costlier)",
+                "exact: {} nodes{}, modular skipped ({})",
                 self.retained,
                 if self.exact_forward { ", forward" } else { "" },
+                if self.deferred {
+                    "another replay of the family is measuring it"
+                } else {
+                    "measured costlier"
+                },
             )
         } else if let Some(reason) = &self.declined {
             write!(
@@ -404,6 +508,12 @@ fn layout(
 }
 
 impl PreparedReplay<'_> {
+    /// Whether [`Self::replay`] in `mode` with `budget` attempts a modular
+    /// replay first.
+    pub(crate) fn attempts_modular(&self, mode: ReplayMode, budget: ReplayBudget) -> bool {
+        attempts_modular(self.retained, self.rooted, mode, budget)
+    }
+
     /// Retained nodes of the union: rules on a path to a leaf, and leaves.
     pub(crate) fn retained(&self) -> usize {
         self.retained
