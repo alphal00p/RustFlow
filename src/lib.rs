@@ -45,6 +45,8 @@ pub mod family;
 mod fixed_series;
 pub mod frobenius;
 #[cfg(feature = "automatic")]
+mod governor;
+#[cfg(feature = "automatic")]
 pub mod ft;
 #[cfg(feature = "automatic")]
 pub mod gaussian;

@@ -616,12 +616,17 @@ impl PreparedFlow {
             .filter(|&order| order < options.series_order);
         // The infinity basis is read through the boundary match's tolerances
         // and defect checks, like its streamed completion: fixed-width sums.
-        let mut infinity = preparation.evaluate_with_fixed_sums(
-            pi,
-            infinity_parameters,
-            planning.unwrap_or(options.series_order),
-            context,
-        )?;
+        // The heavy phases below (bases held whole, the retained stream, the
+        // compile and the transport) take their working sets from the fit's
+        // memory budget (crate::governor); admission decides only when they run.
+        let n = self.system.matrix.len();
+        let mut infinity = {
+            let order = planning.unwrap_or(options.series_order);
+            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+                crate::governor::estimate::basis(n, n, order + 1, pi)
+            })?;
+            preparation.evaluate_with_fixed_sums(pi, infinity_parameters, order, context)?
+        };
         let unmatched = self.lift_exponents(&mut infinity, allow_unmatched)?;
         ensure_generic_indicial(&infinity, infinity_parameters)?;
         stage("generating and matching native asymptotic boundary regions")?;
@@ -631,8 +636,13 @@ impl PreparedFlow {
                     Atom::var(self.family.epsilon),
                     precision.rational(eps),
                 )]);
-                let mut refined =
-                    preparation.evaluate_with_fixed_sums(precision, &parameters, order, context)?;
+                let mut refined = {
+                    let _admitted =
+                        crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+                            crate::governor::estimate::basis(n, n, order + 1, precision)
+                        })?;
+                    preparation.evaluate_with_fixed_sums(precision, &parameters, order, context)?
+                };
                 if self.lift_exponents(&mut refined, allow_unmatched)? != unmatched {
                     return Err(Error::Numerical(
                         "infinity exponent classes changed under arithmetic refinement".into(),
@@ -692,7 +702,12 @@ impl PreparedFlow {
         // would otherwise hold one per ancestor flow while they run.
         let build_setup = || -> Result<InfinitySetup> {
             stage("compiling the auxiliary-mass differential equation")?;
-            let mut compiled = self.system.compile(pt, &transport_parameters)?;
+            let mut compiled = {
+                let _admitted = crate::governor::admit_in(context, crate::governor::Phase::Compile, || {
+                    crate::governor::estimate::compile(&self.system.matrix, pt)
+                })?;
+                self.system.compile(pt, &transport_parameters)?
+            };
             let source_outer = compiled
                 .poles
                 .iter()
@@ -863,6 +878,10 @@ impl PreparedFlow {
                     top: 0,
                 },
             };
+            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusStream, || {
+                let orders = options.series_order + 1;
+                crate::governor::estimate::stream(retention.kept_values(n, orders), n, orders, precision)
+            })?;
             let streamed = streamed_bases::stream_infinity(
                 &preparation,
                 precision,
@@ -1207,7 +1226,13 @@ impl PreparedFlow {
             })
         });
         stage("transporting the auxiliary-mass solution")?;
-        let transported = compiled.transport(&entrance, remaining, &transport_options, context)?;
+        let transported = {
+            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::Transport, || {
+                usize::try_from(compiled.taylor_workspace_bytes(transport_options.series_order, 1))
+                    .unwrap_or(usize::MAX)
+            })?;
+            compiled.transport(&entrance, remaining, &transport_options, context)?
+        };
         stage("constructing the physical endpoint expansion")?;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
@@ -1250,6 +1275,9 @@ impl PreparedFlow {
             // refined basis. The sealed projection of the other flows skips
             // a divergent bucket only when it is exactly empty, which needs
             // the exact zeros of the MPFR sums.
+            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+                crate::governor::estimate::basis(n, n, options.series_order + 1, pt)
+            })?;
             let mut endpoint = if ordinary {
                 endpoint_preparation.evaluate_with_fixed_sums(
                     pt,
@@ -1318,10 +1346,11 @@ impl PreparedFlow {
                 "refining the physical endpoint expansion to check a divergent power (order {order} of {})",
                 options.series_order
             ))?;
-            let mut basis = self
-                .frobenius_preparations
-                .get(&self.system, false, context)?
-                .evaluate_with_fixed_sums(fine, &parameters, order, context)?;
+            let preparation = self.frobenius_preparations.get(&self.system, false, context)?;
+            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+                crate::governor::estimate::basis(n, n, order + 1, fine)
+            })?;
+            let mut basis = preparation.evaluate_with_fixed_sums(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
             Ok(refined_endpoint.get_or_init(|| basis))
         };
@@ -1638,7 +1667,10 @@ pub fn solve_integrals(
     if options.sampled_reduction && !options.refine_basis && family.loops.len() > 1 {
         // Every coordinate, refinement attempt and recursive child of this
         // fit shares one raw symbolic reduction graph per family.
-        let dags = crate::reduction::SymbolicDags::for_workers(options.workers);
+        let dags = crate::reduction::SymbolicDags::for_workers(
+            options.workers,
+            crate::governor::configured_budget(),
+        );
         let context = &context.with_symbolic_dags(&dags);
         let mut specialized = family.at(point);
         specialized.dimension = options.dimension;
@@ -1937,7 +1969,12 @@ pub(crate) fn solve_integral_projections_with_preparer(
     // Sampled families and their recursive children share one raw symbolic
     // reduction graph per family across every coordinate of this fit.
     let dags = (options.sampled_reduction && !options.refine_basis)
-        .then(|| crate::reduction::SymbolicDags::for_workers(options.workers));
+        .then(|| {
+            crate::reduction::SymbolicDags::for_workers(
+                options.workers,
+                crate::governor::configured_budget(),
+            )
+        });
     let scoped;
     let context = if let Some(dags) = &dags {
         scoped = context.with_symbolic_dags(dags);

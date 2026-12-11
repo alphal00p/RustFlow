@@ -266,6 +266,36 @@ With Symbolica's `faster_alloc` feature (mimalloc as Rust's global allocator),
 Rust allocations bypass glibc; the trimmer and the threshold then act only on
 allocations made through glibc's `malloc`, such as those of C libraries.
 
+## Memory budget of multi-worker fits
+
+The sample workers of a sampled fit share one memory budget for their heavy
+phases: replays of shared reduction graphs of at least 4,096 retained nodes,
+Frobenius bases held whole, the retained stream of an infinity basis,
+compiles of the auxiliary-mass equation and Taylor transport. Each such phase
+reserves an estimate of its working set before it allocates and returns it
+when it ends. A phase whose estimate does not fit next to the running ones
+waits, in arrival order, and helps with leaf searches other workers offer
+meanwhile; once no admitted phase runs, the oldest waiter starts whatever its
+estimate, so a phase larger than the whole budget runs alone. Admission only
+decides when a phase runs: every phase computes the same values whenever it
+runs, and a fit's results do not depend on the budget.
+
+The budget is `RUSTFLOW_MEMORY_BUDGET`, read when a fit starts: bytes, or a
+number with a `K`, `M` or `G` suffix (binary units); `0` or `off` admits every
+phase at once. Without it the budget is 384 MiB. It is a process setting, not
+a `FlowOptions` field, because it never changes values and the options' debug
+form identifies archived fits. A fit's progress log ends with a line
+`memory governor (budget ...)` that counts its admissions, those that waited
+and for how long, and the most bytes reserved at once.
+
+The budget bounds the working sets of these phases, not what a flow holds
+across waits: the bases and exact preparations a flow keeps while its
+recursive boundary children run, the fit's retained graphs and the search
+memos of graph builds stay outside it, and so does memory C libraries
+allocate (MPFR limbs are counted in the estimates of the phases that make
+them). The process's peak is therefore the memory held at that time plus at
+most about the budget.
+
 ## External Higgs-plus-jet mathematics
 
 Published Higgs-plus-jet inputs are fetched separately from the library. Before

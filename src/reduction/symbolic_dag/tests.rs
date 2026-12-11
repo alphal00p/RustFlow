@@ -1899,7 +1899,13 @@ fn large_replays_share_a_bounded_budget() {
     let alone = dags
         .admit_replay(LARGE_REPLAY, || usize::MAX, &context)
         .unwrap();
-    assert_eq!(dags.replays.lock().unwrap().free, 0);
+    assert!(dags.governor().reserved() >= 100);
+    assert!(!std::thread::scope(|scope| {
+        scope
+            .spawn(|| dags.admits_replay_now(LARGE_REPLAY, 1))
+            .join()
+            .unwrap()
+    }));
     // Small replays are neither estimated nor charged.
     let small = dags
         .admit_replay(
@@ -1910,8 +1916,7 @@ fn large_replays_share_a_bounded_budget() {
         .unwrap();
     drop(small);
     drop(alone);
-    let gate = dags.replays.lock().unwrap();
-    assert_eq!((gate.free, gate.active), (100, 0));
+    assert_eq!((dags.governor().reserved(), dags.active_replays()), (0, 0));
 }
 
 /// A cancelled waiter returns `Cancelled` instead of waiting for a share,
@@ -1946,8 +1951,7 @@ fn replay_waiters_stop_when_cancelled_and_failures_release_shares() {
         Err(Error::Reduction("replay failed".into()))
     })();
     assert!(failed.is_err());
-    let gate = dags.replays.lock().unwrap();
-    assert_eq!((gate.free, gate.active), (100, 0));
+    assert_eq!((dags.governor().reserved(), dags.active_replays()), (0, 0));
 }
 
 /// A worker waiting for a replay share helps with work another replay
@@ -2063,10 +2067,21 @@ fn admits_replay_now_agrees_with_the_gate() {
     // Clamped to the whole budget, which is free.
     assert!(dags.admits_replay_now(LARGE_REPLAY, usize::MAX));
     let held = dags.admit_replay(LARGE_REPLAY, || 80, &context).unwrap();
-    assert!(dags.admits_replay_now(LARGE_REPLAY, 20));
-    assert!(!dags.admits_replay_now(LARGE_REPLAY, 21));
-    assert!(!dags.admits_replay_now(LARGE_REPLAY, usize::MAX));
-    assert!(dags.admits_replay_now(LARGE_REPLAY - 1, usize::MAX));
+    // Asked by another worker: this one holds an admission, so its own
+    // further admissions start at once.
+    let elsewhere = |retained: usize, bytes: usize| {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| dags.admits_replay_now(retained, bytes))
+                .join()
+                .unwrap()
+        })
+    };
+    assert!(elsewhere(LARGE_REPLAY, 20));
+    assert!(!elsewhere(LARGE_REPLAY, 21));
+    assert!(!elsewhere(LARGE_REPLAY, usize::MAX));
+    assert!(elsewhere(LARGE_REPLAY - 1, usize::MAX));
+    assert!(dags.admits_replay_now(LARGE_REPLAY, usize::MAX));
     drop(held);
     assert!(dags.admits_replay_now(LARGE_REPLAY, 100));
 }

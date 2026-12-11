@@ -504,12 +504,18 @@ thread_local! {
 }
 
 /// Peak bytes per retained node or distinct retained coefficient of a
-/// replay: measured over 16 concurrent replays of D186 `part0` (132,988
-/// retained nodes, 122,281 coefficients) at 628 and 373 bytes, with a
-/// modular attempt (which plans its proof before it may decline) and
-/// exactly; single replays of D187 `part0` and `06ce0523bd1f` need less.
-const MODULAR_UNIT_BYTES: usize = 640;
-const EXACT_UNIT_BYTES: usize = 384;
+/// replay, with a modular attempt (which plans its proof before it may
+/// decline) and exactly. Measured alone with `bench_dumped_replays` (glibc
+/// heap growth over the replay) on D186 `part0` (132,988 retained nodes,
+/// about 125,000 coefficients): 95 to 96 MB, 371 bytes, with a modular
+/// attempt, and 49 MB exactly, 191 bytes, or 61 MB, 240 bytes, for the
+/// first replay of a snapshot, which parses the coefficients it keeps; and
+/// on D187 `part0` (31,853 nodes, about 32,700 coefficients): 23 MB, 360
+/// bytes, and 14 to 17 MB, 215 to 265 bytes. (The earlier 640 and 384
+/// bytes were measured over concurrent replays, which count each other's
+/// memory.)
+const MODULAR_UNIT_BYTES: usize = 384;
+const EXACT_UNIT_BYTES: usize = 224;
 
 /// Whether a replay of `retained` nodes, whose targets are all interned
 /// (`rooted`), attempts a modular replay in `mode` with `budget` before any

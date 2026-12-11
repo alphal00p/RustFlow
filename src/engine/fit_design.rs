@@ -187,6 +187,7 @@ pub(crate) fn fit_sample_grids(
     }
     // Refinement never changes the worker count, so all grids share one pool.
     let trims = crate::allocator::TrimLedger::open();
+    let governed = crate::governor::Ledger::open(context);
     let workers = SampleWorkers::new(options.workers)?;
     let fitted = match options.epsilon_fit {
         EpsilonFitDesign::Wide => wide_fit(
@@ -208,6 +209,11 @@ pub(crate) fn fit_sample_grids(
                 trims.trims, trims.seconds, trims.max_seconds
             ),
         });
+    }
+    if fitted.is_ok()
+        && let Some(line) = governed.as_ref().and_then(crate::governor::Ledger::report)
+    {
+        let _ = context.emit(Progress::Stage { name: line });
     }
     fitted
 }

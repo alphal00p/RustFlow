@@ -194,6 +194,22 @@ pub(crate) struct Retention {
     pub(crate) rows: Vec<Vec<usize>>,
 }
 
+impl Retention {
+    /// The most coefficient values a stream of `n` components over `orders`
+    /// orders keeps under this retention (one log power each; zeros of the
+    /// later orders are not kept, so fewer may be).
+    pub(crate) fn kept_values(&self, n: usize, orders: usize) -> u128 {
+        self.dense
+            .iter()
+            .zip(&self.rows)
+            .map(|(&dense, rows)| {
+                let dense = dense.min(orders);
+                (dense as u128) * (n as u128) + ((orders - dense) as u128) * (rows.len() as u128)
+            })
+            .sum()
+    }
+}
+
 /// What reads a retained stream of a flow's infinity basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetainedReads {
