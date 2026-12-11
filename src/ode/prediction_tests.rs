@@ -45,6 +45,18 @@ fn transport(
     end: (i64, i64),
     skip: bool,
 ) -> Result<FlowResult> {
+    transport_at(name, matrix, guard, None, end, skip)
+}
+
+/// [`transport`] at series order `order`, the default when `None`.
+fn transport_at(
+    name: &str,
+    matrix: &dyn Fn(Symbol) -> Vec<Vec<Atom>>,
+    guard: u32,
+    order: Option<usize>,
+    end: (i64, i64),
+    skip: bool,
+) -> Result<FlowResult> {
     let digits = 20;
     let p = Precision::decimal(digits + guard)?;
     let x = symbol!(name);
@@ -53,11 +65,13 @@ fn transport(
         matrix: matrix(x),
     }
     .compile(p, &Default::default())?;
+    let defaults = FlowOptions::default();
     let options = FlowOptions {
         digits,
         guard_digits: guard,
+        series_order: order.unwrap_or(defaults.series_order),
         residual_arithmetic: crate::ResidualArithmetic::AdaptiveInteger,
-        ..Default::default()
+        ..defaults
     };
     SKIP_CERTIFIED_PROPOSAL.with(|flag| flag.set(skip));
     let answer = system.transport(
@@ -116,5 +130,41 @@ fn predicted_steps_stay_near_the_unpredicted_proposal() -> Result<()> {
             assert!(p.close(value, exact, 20), "{name}");
         }
     }
+    Ok(())
+}
+
+/// The known limit of the quarter aim on the certificate's rounding part
+/// (`recurrence::ROUNDING_MARGIN_LOG2`). Within about 15 bits of the rounding
+/// floor, guards of 7 digits and below under the default tolerance rule,
+/// that part lies between a quarter and the whole of the budget: the
+/// unshortened proposal passes its checks, and the prediction still shortens
+/// it until the rounding part is under a quarter. The part shrinks linearly
+/// with the step, so the charts grow by less than four times (80 against 24
+/// here when written), nothing more is rejected, default options still
+/// finish, and the requested digits are kept wherever the unshortened
+/// proposals keep them.
+#[test]
+fn predicted_steps_near_the_rounding_floor_grow_by_less_than_four() -> Result<()> {
+    let (name, guard, order) = ("prediction_floor::x", 6, Some(189));
+    let matrix = pole(300);
+    let unpredicted = transport_at(name, &matrix, guard, order, (19, 10), true)?;
+    let predicted = transport_at(name, &matrix, guard, order, (19, 10), false)?;
+    let (old, new) = (&unpredicted.diagnostics, &predicted.diagnostics);
+    println!(
+        "{name} g{guard}: {} charts ({} rejected) against {} ({} rejected) unpredicted",
+        new.steps, new.rejected_steps, old.steps, old.rejected_steps
+    );
+    assert!(
+        new.steps <= 4 * old.steps + 2,
+        "{} charts against {}",
+        new.steps,
+        old.steps
+    );
+    assert!(new.rejected_steps <= old.rejected_steps + new.steps / 8);
+    let p = Precision::decimal(20 + guard)?;
+    let exact = p.powi(&p.i(20), 300);
+    assert!(
+        p.close(&predicted.values[0], &exact, 20) || !p.close(&unpredicted.values[0], &exact, 20)
+    );
     Ok(())
 }

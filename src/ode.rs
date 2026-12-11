@@ -2530,12 +2530,15 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 if let Some(radius) = certified
                     && radius < cap
                 {
-                    // A prediction counts as the halvings it skips, so the
-                    // trials stop at 2^-(LOCAL_TRIALS - 1) of the unshortened
-                    // proposal with the accuracy error, as without it.
+                    // A prediction counts as the whole halvings it skips, so
+                    // the trials reach 2^-(LOCAL_TRIALS - 1) of the
+                    // unshortened proposal, as without it, and stop within a
+                    // factor two below that with the accuracy error. Rounding
+                    // the count up instead would stop them up to a factor two
+                    // above it, short of a step the unpredicted trials reach.
                     let skipped = transport_trace::log2(&cap)
                         .zip(transport_trace::log2(&radius))
-                        .map_or(0.0, |(cap, radius)| (cap - radius).ceil());
+                        .map_or(0.0, |(cap, radius)| (cap - radius).floor());
                     first_trial = if skipped > 0.0 {
                         (skipped as usize).min(LOCAL_TRIALS - 1)
                     } else {

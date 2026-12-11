@@ -587,14 +587,24 @@ pub(super) const PREDICTION_MARGIN_LOG2: f64 = -32.0;
 /// `2^PREDICTION_MARGIN_LOG2` too would ask for a step below the rounding
 /// floor whenever the tolerance is less than `2^32` units of the working
 /// precision away (guards below about 18 digits), and collapse the steps.
+///
+/// Known limit: within about 15 bits of the rounding floor (guards of 7
+/// digits and below under the default tolerance rule) this part lies between
+/// a quarter and the whole of the budget. The unshortened proposal then
+/// passes its checks and the prediction still shortens it, by less than four
+/// times since the part is linear in the step (measured up to 3.3 times the
+/// charts; `prediction_tests`). Aiming it at the whole budget removes that,
+/// and accepts charts at the budget: two of 59 ill-conditioned transports
+/// measured at guard 12 then lost 1.5 digits and fell below the 20 requested.
 pub(super) const ROUNDING_MARGIN_LOG2: f64 = -2.0;
 
 /// The prediction never proposes less than `2^-PREDICTION_FLOOR_BITS` of the
 /// tail and pole proposals: below that it leaves them unchanged. With the
 /// transport's [`LOCAL_TRIALS`](crate::ode) halvings counted from the
 /// unshortened proposal, a chart that cannot meet its tolerance then ends
-/// with the same accuracy error at the same smallest trial as without a
-/// prediction, never at a step that rounds back to its center.
+/// with the same accuracy error as without a prediction, at a smallest trial
+/// within a factor two below the unpredicted one, never at a step that
+/// rounds back to its center.
 pub(super) const PREDICTION_FLOOR_BITS: u32 = 31;
 
 #[cfg(test)]
@@ -1844,6 +1854,19 @@ mod tests {
                     &unreachable,
                 );
                 assert_eq!(none, None, "{case}");
+                // The floor: a proposal `2^20` times the predicted radius is
+                // shortened to it, and one `2^40` times it, whose passing
+                // radius lies below `2^-PREDICTION_FLOOR_BITS` of the
+                // proposal, is left alone.
+                let scaled = |bits: u32| {
+                    let cap = (0..bits).fold(radius.clone(), |x, _| x * p.real(2));
+                    certificate.predicted_radius(p, &generated.coefficients, &along(&cap), &tolerance)
+                };
+                let within = scaled(20).expect("a radius within the floor must be predicted");
+                let ratio = (within / radius.clone()).to_f64();
+                assert!((0.95..=1.05).contains(&ratio), "{case}: {ratio}");
+                assert!(PREDICTION_FLOOR_BITS < 40);
+                assert_eq!(scaled(40), None, "{case}");
             }
         }
         Ok(())

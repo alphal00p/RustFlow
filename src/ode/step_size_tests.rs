@@ -80,6 +80,8 @@ struct Mock {
     cancel_at: Option<(usize, crate::CancellationToken)>,
     fatal_at: Option<usize>,
     charts: Cell<usize>,
+    /// The fraction of each proposal that the chart's prediction returns.
+    predict: Option<(i64, i64)>,
 }
 impl Mock {
     fn new() -> Self {
@@ -90,6 +92,7 @@ impl Mock {
             cancel_at: None,
             fatal_at: None,
             charts: Cell::new(0),
+            predict: None,
         }
     }
 }
@@ -127,6 +130,11 @@ impl SeriesSystem for Mock {
     }
     fn rhs(&self, _: &C, _: &[C], _: &C) -> Result<Vec<C>> {
         Ok(vec![self.p.zero()])
+    }
+    fn certified_step_radius(&self, _: &C, _: &[Vec<C>], step: &C, _: &Float) -> Option<Float> {
+        let (numerator, denominator) = self.predict?;
+        let cap = step.re.norm() + step.im.norm();
+        Some(cap * self.p.real(numerator) / self.p.real(denominator))
     }
     fn accepted_state(&self, center: &C, point: &C, _: &Float) -> Result<Option<C>> {
         self.calls.borrow_mut().push(point.clone());
@@ -332,4 +340,59 @@ fn successful_initial_proposal_uses_no_upward_trials() -> Result<()> {
     assert_eq!(answer.diagnostics.predicate_evaluations, 1);
     assert_eq!(answer.diagnostics.superseded_successes, 0);
     Ok(())
+}
+/// A shortened first proposal counts as the whole halvings it skips. With a
+/// chart nothing accepts, the trials start at the predicted fraction of the
+/// proposal and end within a factor two below the smallest trial of the
+/// unpredicted halvings, `2^-31` of the proposal, with the same accuracy
+/// error: never above it, where a step the unpredicted trials reach would be
+/// missed, and never a full run of 32 halvings below the shortened step.
+#[test]
+fn shortened_proposal_counts_as_the_halvings_it_skips() {
+    // The proposal is the whole leg, of length one.
+    for ((numerator, denominator), trials) in
+        [((1, 8), 29), ((1, 12), 29), ((1, 3), 31), ((9, 10), 32)]
+    {
+        let mut system = Mock::new();
+        system.reject_all = true;
+        system.predict = Some((numerator, denominator));
+        let p = system.p;
+        let error = transport_series(
+            &system,
+            &BoundaryData {
+                point: p.zero(),
+                values: vec![p.i(1)],
+            },
+            &[p.i(1)],
+            &FlowOptions {
+                digits: 20,
+                guard_digits: 10,
+                series_order: 8,
+                max_steps: 100,
+                ..Default::default()
+            },
+            &RunContext::default(),
+            None,
+        )
+        .unwrap_err();
+        let case = format!("fraction {numerator}/{denominator}");
+        let Error::Accuracy(message) = error else {
+            panic!("{case}: expected a bounded accuracy failure, got {error:?}");
+        };
+        assert!(message.contains(&format!("after {trials} local rejections")), "{case}: {message}");
+        let calls = system.calls.borrow();
+        assert_eq!(calls.len(), trials, "{case}");
+        let first = p.norm(&calls[0]);
+        let fraction = p.real(numerator) / p.real(denominator);
+        let apart = if first > fraction {
+            first.clone() - fraction.clone()
+        } else {
+            fraction.clone() - first.clone()
+        };
+        assert!(apart <= fraction * p.tolerance(30), "{case}: first trial at {first}");
+        let unpredicted_last = (0..31).fold(p.real(1), |x, _| x / p.real(2));
+        let last = p.norm(&calls[trials - 1]);
+        assert!(last <= unpredicted_last, "{case}: last trial at {last}");
+        assert!(last.clone() * p.real(2) > unpredicted_last, "{case}: last trial at {last}");
+    }
 }
