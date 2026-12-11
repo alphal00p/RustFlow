@@ -473,6 +473,12 @@ pub(crate) fn prepare_cached_replay<'a>(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Layouts this thread parked, for tests of the replay gate.
+    pub(crate) static PARKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Peak bytes per retained node or distinct retained coefficient of a
 /// replay: measured over 16 concurrent replays of D186 `part0` (132,988
 /// retained nodes, 122,281 coefficients) at 628 and 373 bytes, with a
@@ -536,6 +542,8 @@ impl PreparedReplay<'_> {
     /// layout of a large subgraph (several megabytes, mostly a rank per
     /// graph node) would only be held.
     pub(crate) fn park(&mut self) {
+        #[cfg(test)]
+        PARKED.with(|parked| parked.set(parked.get() + 1));
         self.shape = None;
     }
 

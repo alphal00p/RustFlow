@@ -2053,3 +2053,109 @@ fn admitted_replays_use_the_costs_recorded_while_they_waited() {
     assert_ne!(entry.cost(&key).unwrap().0.exact, Some(1.0));
     assert_eq!(dags.stats().large_replays, 2);
 }
+
+/// `admits_replay_now` answers as `admit_replay` would decide.
+#[test]
+fn admits_replay_now_agrees_with_the_gate() {
+    let dags = SymbolicDags::new(1, usize::MAX).with_replay_budget(100);
+    let context = RunContext::default();
+    assert!(dags.admits_replay_now(LARGE_REPLAY - 1, usize::MAX));
+    // Clamped to the whole budget, which is free.
+    assert!(dags.admits_replay_now(LARGE_REPLAY, usize::MAX));
+    let held = dags.admit_replay(LARGE_REPLAY, || 80, &context).unwrap();
+    assert!(dags.admits_replay_now(LARGE_REPLAY, 20));
+    assert!(!dags.admits_replay_now(LARGE_REPLAY, 21));
+    assert!(!dags.admits_replay_now(LARGE_REPLAY, usize::MAX));
+    assert!(dags.admits_replay_now(LARGE_REPLAY - 1, usize::MAX));
+    drop(held);
+    assert!(dags.admits_replay_now(LARGE_REPLAY, 100));
+}
+
+/// A chain graph of `chain` rules over four leaves, large enough for the
+/// replay gate.
+fn gated_chain(chain: i16) -> (RawGraph, [Integral; 2], EpsilonFiber) {
+    let pair = |a: i16, b: i16| Integral(vec![a, b]);
+    let atom = |text: &str| Atom::parse(text, "symbolic_dag_gate", Default::default()).unwrap();
+    let mut rules = BTreeMap::new();
+    for k in 1..chain {
+        rules.insert(
+            pair(1, k),
+            BTreeMap::from([
+                (pair(1, k - 1), atom("1")),
+                (
+                    pair(0, k % 4),
+                    atom(["x/(x+1)", "eps", "-1/2"][k as usize % 3]),
+                ),
+            ]),
+        );
+    }
+    rules.insert(pair(1, 0), BTreeMap::from([(pair(0, 0), atom("x"))]));
+    let visited = rules
+        .iter()
+        .flat_map(|(lhs, terms)| std::iter::once(lhs).chain(terms.keys()))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let reduction = Reduction {
+        rules,
+        residuals: (0..4).map(|k| pair(0, k)).collect(),
+        ..Default::default()
+    };
+    let fiber = EpsilonFiber {
+        symbol: atom("eps").get_symbol().unwrap(),
+        value: Rational::from((3, 11)),
+    };
+    (
+        RawGraph::new(reduction, visited).unwrap(),
+        [pair(1, chain - 1), pair(1, chain - 3)],
+        fiber,
+    )
+}
+
+/// The whole gate on a real replay: a replay that cannot be admitted at
+/// once parks its layout, waits for the running one, lays its layout out
+/// again and replays the same rows as a replay that never waited.
+#[test]
+fn a_gated_replay_parks_waits_lays_out_again_and_replays_the_same_rows() {
+    let (graph, targets, fiber) = gated_chain(6_000);
+    let key = request_key(&targets);
+    let context = RunContext::default();
+    let rustred = backend();
+    let replay = |dags: &Arc<SymbolicDags>| {
+        let backend = DagBackend::new(
+            &rustred,
+            rustred.native_dag_profile().unwrap(),
+            fiber.value.clone(),
+            dags.clone(),
+        );
+        let entry = DagEntry::default();
+        let prepared = crate::native::prepare_replay(&graph, &[&targets], &context).unwrap();
+        assert!(prepared.retained() >= LARGE_REPLAY);
+        let parked = crate::native::PARKED.with(std::cell::Cell::get);
+        let (replays, _) = backend
+            .replay_admitted(&entry, prepared, key, &fiber, &context)
+            .unwrap();
+        let parked = crate::native::PARKED.with(std::cell::Cell::get) - parked;
+        match &replays[..] {
+            [RawReplay::Reduced(reduction)] => (format!("{reduction:?}"), parked),
+            _ => panic!("the chain replays"),
+        }
+    };
+    // Unhindered.
+    let free = Arc::new(SymbolicDags::new(1, usize::MAX).with_replay_budget(1 << 30));
+    let (expected, parked) = replay(&free);
+    assert_eq!((free.stats().replay_waits, parked), (0, 0));
+    // Behind a replay that holds the whole budget.
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX).with_replay_budget(100));
+    let held = dags.admit_replay(LARGE_REPLAY, || 100, &context).unwrap();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| replay(&dags));
+        // It parks and waits: not admitted while the budget is held.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiter.is_finished());
+        assert_eq!(dags.stats().large_replays, 1);
+        drop(held);
+        assert_eq!(waiter.join().unwrap(), (expected, 1));
+    });
+    let stats = dags.stats();
+    assert_eq!((stats.large_replays, stats.replay_waits), (2, 1));
+}
