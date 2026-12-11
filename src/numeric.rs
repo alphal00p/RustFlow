@@ -372,6 +372,10 @@ pub(crate) mod fixed;
 #[path = "numeric/fixed_tests.rs"]
 mod fixed_tests;
 
+#[cfg(feature = "native")]
+#[path = "numeric/fixed_ball.rs"]
+pub(crate) mod fixed_ball;
+
 /// Pivoted elimination, with all arithmetic at the chosen working precision.
 pub fn solve(
     p: Precision,

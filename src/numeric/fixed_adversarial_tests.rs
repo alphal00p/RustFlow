@@ -574,3 +574,35 @@ fn quotients_match_mpfr_for_every_small_divisor() {
     quotients::<15>();
     quotients::<16>();
 }
+
+/// Adding a stored value is the register update of a product with one, bit
+/// for bit, at every alignment: first, above, below and far below the
+/// register, positive and negative, and after any earlier sum.
+fn real_additions<const L: usize, const A: usize>() {
+    let one = Real::<L> { m: { let mut m = [0; L]; m[L - 1] = 1 << 63; m }, e: 1, neg: 0 };
+    assert_eq!(value(&one), Rational::from(1));
+    let mut rng = Rng(0xfeed_0000 + L as u64);
+    for _ in 0..4000 {
+        let bits = 1 + rng.below(64 * L as u64) as u32;
+        let (mut a, mut b) = (Acc::<A>::default(), Acc::<A>::default());
+        for _ in 0..rng.below(4) {
+            let (ex, ey) = (rng.below(400) as i64 - 200, rng.below(400) as i64 - 200);
+            let (x, y) = (operand::<L>(&mut rng, bits, ex), operand::<L>(&mut rng, bits, ey));
+            let negate = rng.below(2) == 1;
+            a.add_product(&x, &y, negate);
+            b.add_product(&x, &y, negate);
+        }
+        let e = rng.below(1200) as i64 - 600;
+        let x = if rng.below(10) == 0 { Real::ZERO } else { operand::<L>(&mut rng, bits, e) };
+        let negate = rng.below(2) == 1;
+        a.add_real(&x, negate);
+        b.add_product(&x, &one, negate);
+        assert_eq!((a.w, a.scale), (b.w, b.scale), "{x:?}");
+        assert_eq!(a.ulp_exponent(), (a.scale != ZERO).then(|| a.scale - 64 * (A as i64 - 1)));
+    }
+}
+
+#[test]
+fn adding_a_value_is_a_product_with_one() {
+    every_width!(real_additions);
+}

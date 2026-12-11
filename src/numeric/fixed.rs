@@ -297,7 +297,41 @@ impl<const A: usize> Acc<A> {
         if x.is_zero() || y.is_zero() {
             return;
         }
-        let e = x.e + y.e;
+        let Some(shift) = self.align(x.e + y.e) else {
+            return;
+        };
+        let h: [u64; A] = mul_high::<L, A>(&x.m, &y.m);
+        self.add_high(&h, shift, x.neg ^ y.neg ^ if negate { !0 } else { 0 });
+    }
+
+    /// Add `x`, or subtract it when `negate`: the same register update as
+    /// [`Self::add_product`] with `y = 1` (significand `2^(64L - 1)`, exponent
+    /// one), whose short product skips no partial product. It counts as one
+    /// of the `T` products of the module's bound. A zero `x` is skipped.
+    #[inline(always)]
+    pub(crate) fn add_real<const L: usize>(&mut self, x: &Real<L>, negate: bool) {
+        debug_assert!(A == L + 2);
+        if x.is_zero() {
+            return;
+        }
+        let Some(shift) = self.align(x.e + 1) else {
+            return;
+        };
+        // The product `m · 2^(64L - 1)` is `m · 2^63` shifted up by `L - 1`
+        // limbs, so its limb `t + L - 2` is limb `t - 1` of `m · 2^63`.
+        let mut h = [0u64; A];
+        h[1] = x.m[0] << 63;
+        for i in 1..L {
+            h[1 + i] = (x.m[i] << 63) | (x.m[i - 1] >> 1);
+        }
+        h[L + 1] = x.m[L - 1] >> 1;
+        self.add_high(&h, shift, x.neg ^ if negate { !0 } else { 0 });
+    }
+
+    /// Follow a product exponent `e`: the right shift that aligns the product
+    /// with the register, or `None` when it lies wholly below the last bit.
+    #[inline(always)]
+    fn align(&mut self, e: i64) -> Option<u64> {
         if self.scale == ZERO {
             self.scale = e;
         } else if e > self.scale {
@@ -305,11 +339,13 @@ impl<const A: usize> Acc<A> {
             self.scale = e;
         }
         let shift = (self.scale - e) as u64;
-        // The whole product is below the last bit.
-        if shift >= 64 * (A as u64 - 1) {
-            return;
-        }
-        let h: [u64; A] = mul_high::<L, A>(&x.m, &y.m);
+        (shift < 64 * (A as u64 - 1)).then_some(shift)
+    }
+
+    /// Add the short product `h` (limbs `L - 2` and up of the product),
+    /// shifted right by `shift` bits, with `mask` all ones to subtract.
+    #[inline(always)]
+    fn add_high(&mut self, h: &[u64; A], shift: u64, mask: u64) {
         let q = (shift / 64) as usize;
         let r = (shift % 64) as u32;
         // The product limbs from `h[1 + q]` up, shifted right by `r` bits.
@@ -327,7 +363,6 @@ impl<const A: usize> Acc<A> {
                 v[i] = ((u128::from(high) << 64 | u128::from(low)) >> r) as u64;
             }
         }
-        let mask = x.neg ^ y.neg ^ if negate { !0 } else { 0 };
         let mut carry = mask & 1;
         for i in 0..A {
             let (s, c1) = self.w[i].overflowing_add(v[i] ^ mask);
@@ -335,6 +370,15 @@ impl<const A: usize> Acc<A> {
             self.w[i] = s;
             carry = u64::from(c1 | c2);
         }
+    }
+
+    /// The exponent of the register's last bit, `scale - 64(A - 1)`: the
+    /// `ulp` of the module's bound once the last product has been added, or
+    /// `None` while no nonzero product has reached the register (its value
+    /// is then an exact zero).
+    #[inline]
+    pub(crate) fn ulp_exponent(&self) -> Option<i64> {
+        (self.scale != ZERO).then(|| self.scale - 64 * (A as i64 - 1))
     }
 
     /// The accumulated sum rounded to nearest-even at `bits` significand bits

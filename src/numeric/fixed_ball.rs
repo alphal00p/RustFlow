@@ -1,0 +1,307 @@
+//! Midpoint-radius balls over the fixed-width form of [`super::fixed`], for
+//! the Taylor shifts of the recurrence certificate.
+//!
+//! A [`Ball`] has a complex center in [`Complex<L>`] form and one radius per
+//! part. It stands for every `z` with `|Re z - Re c| <= r_re` and
+//! `|Im z - Im c| <= r_im`, the rectangular enclosure of a `ComplexBall`.
+//! Centers are rounded to the working precision as in [`super::fixed`];
+//! radii are [`Mag`] upper bounds that only ever round up.
+//!
+//! # Magnitudes
+//!
+//! A [`Mag`] is `m · 2^e` with an `f64` significand `m` in `[1, 2)` (or zero)
+//! and an `i64` exponent, so it neither overflows nor underflows over the
+//! exponents the certificate admits. Every operation takes nonnegative
+//! operands. For those, the nearest double `fl(s)` of an exact sum or product
+//! `s` lies in the binade of `s` or at its upper end, and `s - fl(s)` is at
+//! most half the spacing of doubles in that binade, which is at most the
+//! spacing above `fl(s)`. The next double up from `fl(s)` is therefore at
+//! least `s`: each [`Mag::add`] and [`Mag::mul`] returns an upper bound.
+//! Normalizing `m` into `[1, 2)` only moves its exponent and is exact. An
+//! addend `2^d` or more times smaller is replaced by `2^-999` relative to the
+//! larger one when `d > 1000`, which exceeds it.
+//!
+//! # The shift step
+//!
+//! One step of the triangular Taylor shift replaces `a` by `a + b c` for a
+//! stored center `c` (held exactly). Let `x, y` be any values in the balls of
+//! `a, b`, with `δ = y - b.c`. The real part of `(x + y c) - (a.c + b.c c)` is
+//! `(x - a.c).re + δ.re c.re - δ.im c.im`, at most
+//! `a.r_re + b.r_re |c.re| + b.r_im |c.im|` in magnitude; the imaginary part is
+//! at most `a.r_im + b.r_re |c.im| + b.r_im |c.re|`. Each part of
+//! `S = a.c + b.c c` is accumulated from `T = 3` real products (the stored
+//! `a.c` part enters as a product with one, [`super::fixed::Acc::add_real`])
+//! into a register whose value `S'` differs from `S` by less than
+//! `(L + 1) · 3 · ulp`, `ulp = 2^(`[`super::fixed::Acc::ulp_exponent`]`)`.
+//! Rounding `S'` to nearest at `p` bits gives `c'` with
+//! `|c' - S'| <= u |c'|`, `u = 2^-p`: if `S'` lies in `[2^(k-1), 2^k)`, the
+//! error is at most half its unit `2^(k-1-p)`, and `|c'| >= 2^(k-1)` since
+//! rounding is monotone and `2^(k-1)` is representable. The new radius of
+//! each part is the sum of these three contributions, each rounded up.
+//!
+//! Every center the shift multiplies or stores is kept within
+//! [`MAX_OPERAND_EXPONENT`] (the exponent guard of the fixed kernel), and any
+//! operand the fixed form cannot hold exactly declines the whole shift, so
+//! the caller falls back to MPFR balls.
+use super::fixed::{Complex, ComplexAcc, MAX_OPERAND_EXPONENT, Real};
+use rug::Float as Mpfr;
+use rug::float::Round;
+use symbolica::domains::float::{ComplexBall, Float, RealBall};
+
+/// An upper bound `m · 2^e` on a nonnegative real number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Mag {
+    /// Zero, or a double in `[1, 2)`.
+    m: f64,
+    e: i64,
+}
+
+impl Mag {
+    pub(crate) const ZERO: Self = Self { m: 0.0, e: 0 };
+
+    #[inline]
+    pub(crate) fn is_zero(self) -> bool {
+        self.m == 0.0
+    }
+
+    /// Exactly `x · 2^e` for a positive normal double `x`.
+    #[inline]
+    fn normalized(x: f64, e: i64) -> Self {
+        debug_assert!(x.is_normal() && x > 0.0);
+        let bits = x.to_bits();
+        let binade = ((bits >> 52) & 0x7ff) as i64 - 1023;
+        Self {
+            m: f64::from_bits((bits & ((1 << 52) - 1)) | (1023 << 52)),
+            e: e + binade,
+        }
+    }
+
+    /// Exactly `n` for `n <= 2^53`.
+    #[inline]
+    pub(crate) fn integer(n: u64) -> Self {
+        debug_assert!(n <= 1 << 53);
+        if n == 0 {
+            Self::ZERO
+        } else {
+            Self::normalized(n as f64, 0)
+        }
+    }
+
+    /// An upper bound on `self + other`.
+    #[inline]
+    pub(crate) fn add(self, other: Self) -> Self {
+        if self.is_zero() {
+            return other;
+        }
+        if other.is_zero() {
+            return self;
+        }
+        let (high, low) = if self.e >= other.e { (self, other) } else { (other, self) };
+        let gap = high.e - low.e;
+        // `2^-gap` is a normal double here, so the scaling is exact; past it,
+        // `low.m · 2^-gap < 2^-1000 < 2^-999`.
+        let low = if gap <= 1000 {
+            low.m * f64::from_bits(((1023 - gap) as u64) << 52)
+        } else {
+            f64::from_bits(24u64 << 52)
+        };
+        Self::normalized((high.m + low).next_up(), high.e)
+    }
+
+    /// An upper bound on `self · other`.
+    #[inline]
+    pub(crate) fn mul(self, other: Self) -> Self {
+        if self.is_zero() || other.is_zero() {
+            return Self::ZERO;
+        }
+        Self::normalized((self.m * other.m).next_up(), self.e + other.e)
+    }
+
+    /// Exactly `self · 2^k`.
+    #[inline]
+    pub(crate) fn scale(self, k: i64) -> Self {
+        if self.is_zero() { self } else { Self { m: self.m, e: self.e + k } }
+    }
+
+    /// An upper bound on `|x|` from its top 53 significand bits `t`:
+    /// `|x| < (t + 1) 2^(e - 53)`.
+    #[inline]
+    pub(crate) fn of_real<const L: usize>(x: &Real<L>) -> Self {
+        if x.is_zero() {
+            return Self::ZERO;
+        }
+        Self::normalized(((x.m[L - 1] >> 11) + 1) as f64, x.e - 53)
+    }
+
+    /// An upper bound on `|x|`, or `None` when `x` is not finite.
+    pub(crate) fn of_mpfr(x: &Mpfr) -> Option<Self> {
+        if x.is_zero() {
+            return Some(Self::ZERO);
+        }
+        if !x.is_finite() {
+            return None;
+        }
+        let raw = x.as_raw();
+        // SAFETY: `raw` is a regular MPFR number owned by `x`, with
+        // `ceil(prec / 64)` initialized limbs at `d`, the last one normalized.
+        let (top, e) = unsafe {
+            let limbs = ((*raw).prec as usize).div_ceil(64);
+            (*(*raw).d.as_ptr().add(limbs - 1), (*raw).exp)
+        };
+        Some(Self::normalized(((top >> 11) + 1) as f64, e - 53))
+    }
+
+    /// The value rounded up to `bits` significand bits, or `None` outside
+    /// MPFR's current exponent range.
+    pub(crate) fn to_mpfr(self, bits: u32) -> Option<Mpfr> {
+        if self.is_zero() {
+            return Some(Mpfr::new(bits));
+        }
+        // `m` has 53 bits; rounding it up may carry to 2.
+        let (mut x, _) = Mpfr::with_val_round(bits, self.m, Round::Up);
+        let exponent = i64::from(x.get_exp()?) + self.e;
+        if exponent < i64::from(rug::float::exp_min())
+            || exponent > i64::from(rug::float::exp_max())
+        {
+            return None;
+        }
+        // Exact: the result is inside the exponent range.
+        x <<= i32::try_from(self.e).ok()?;
+        Some(x)
+    }
+}
+
+/// A rectangular complex ball with a fixed-width center.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ball<const L: usize> {
+    pub(crate) c: Complex<L>,
+    /// The radii of the real and imaginary parts.
+    pub(crate) r: [Mag; 2],
+}
+
+/// Whether the fixed kernel may multiply `x`.
+#[inline]
+fn guarded<const L: usize>(x: &Real<L>) -> bool {
+    x.is_zero() || x.e.unsigned_abs() <= MAX_OPERAND_EXPONENT as u64
+}
+
+impl<const L: usize> Ball<L> {
+    /// The enclosure of `z` with its center held exactly, or `None` when a
+    /// center has more than `64L` bits, a value is not finite, or an exponent
+    /// is outside the fixed kernel's guard.
+    pub(crate) fn of_complex_ball(z: &ComplexBall) -> Option<Self> {
+        let c = Complex::from_mpfr(z.re.center.as_raw(), z.im.center.as_raw())?;
+        if !guarded(&c.re) || !guarded(&c.im) {
+            return None;
+        }
+        Some(Self {
+            c,
+            r: [Mag::of_mpfr(z.re.radius.as_raw())?, Mag::of_mpfr(z.im.radius.as_raw())?],
+        })
+    }
+
+    /// The same enclosure as a `ComplexBall` at `bits`, center and radius
+    /// both at that precision, the radius rounded up. `None` when the center
+    /// does not fit `bits` or a value leaves MPFR's exponent range.
+    pub(crate) fn to_complex_ball(&self, bits: u32) -> Option<ComplexBall> {
+        if !self.c.fits(bits) {
+            return None;
+        }
+        let part = |x: &Real<L>, r: Mag| {
+            Some(RealBall {
+                center: Float::from_raw(x.to_mpfr(bits)),
+                radius: Float::from_raw(r.to_mpfr(bits)?),
+            })
+        };
+        Some(ComplexBall::new(part(&self.c.re, self.r[0])?, part(&self.c.im, self.r[1])?))
+    }
+}
+
+/// The module's bound `(L + 1) · 3 · ulp` on the register error of one part
+/// of a shift step, zero for a register that received no product.
+#[inline]
+fn register_error<const L: usize>(ulp_exponent: Option<i64>) -> Mag {
+    ulp_exponent.map_or(Mag::ZERO, |e| Mag::integer(3 * (L as u64 + 1)).scale(e))
+}
+
+/// Translate `a(x) = Σ a_k x^k` to `a(c + t)` in place, in the triangular
+/// order of the ball shift (`a_j ← a_j + a_{j+1} c` for `j` from `degree - 1`
+/// down to `first`, for each `first`), at `bits <= 64L` bits. Returns `None`
+/// when a center leaves the exponent guard; `a` is then unspecified.
+pub(crate) fn shift<const L: usize, const A: usize>(
+    a: &mut [Ball<L>],
+    c: &Complex<L>,
+    bits: u32,
+) -> Option<()> {
+    debug_assert!(A == L + 2 && bits as usize <= 64 * L);
+    if !guarded(&c.re) || !guarded(&c.im) {
+        return None;
+    }
+    let [cr, ci] = [Mag::of_real(&c.re), Mag::of_real(&c.im)];
+    let degree = a.len().saturating_sub(1);
+    let mut acc = ComplexAcc::<A>::default();
+    for first in 0..degree {
+        for j in (first..degree).rev() {
+            let (x, y) = (&a[j], &a[j + 1]);
+            acc.clear();
+            acc.re.add_real(&x.c.re, false);
+            acc.im.add_real(&x.c.im, false);
+            acc.mul_add(&y.c, c, false);
+            let center: Complex<L> = acc.round(bits);
+            if !guarded(&center.re) || !guarded(&center.im) {
+                return None;
+            }
+            let [yr, yi] = y.r;
+            let re = x.r[0]
+                .add(yr.mul(cr))
+                .add(yi.mul(ci))
+                .add(register_error::<L>(acc.re.ulp_exponent()))
+                .add(Mag::of_real(&center.re).scale(-i64::from(bits)));
+            let im = x.r[1]
+                .add(yr.mul(ci))
+                .add(yi.mul(cr))
+                .add(register_error::<L>(acc.im.ulp_exponent()))
+                .add(Mag::of_real(&center.im).scale(-i64::from(bits)));
+            a[j] = Ball { c: center, r: [re, im] };
+        }
+    }
+    Some(())
+}
+
+/// [`shift`] of `ComplexBall` coefficients about the stored point
+/// `(re, im)`, returned at `bits`, or `None` when the fixed form does not
+/// apply (a width outside 2 to 16 limbs, an operand wider than the working
+/// limbs, or an exponent outside the guards). The caller then uses the MPFR
+/// ball shift.
+pub(crate) fn shift_balls(
+    bits: u32,
+    a: &[ComplexBall],
+    re: &Mpfr,
+    im: &Mpfr,
+) -> Option<Vec<ComplexBall>> {
+    fn width<const L: usize, const A: usize>(
+        bits: u32,
+        a: &[ComplexBall],
+        re: &Mpfr,
+        im: &Mpfr,
+    ) -> Option<Vec<ComplexBall>> {
+        let c = Complex::<L>::from_mpfr(re, im)?;
+        let mut balls = a.iter().map(Ball::of_complex_ball).collect::<Option<Vec<_>>>()?;
+        shift::<L, A>(&mut balls, &c, bits)?;
+        balls.iter().map(|b| b.to_complex_ball(bits)).collect()
+    }
+    macro_rules! widths {
+        ($($l:literal => $a:literal),*) => {
+            match (bits as usize).div_ceil(64) {
+                $($l => width::<$l, $a>(bits, a, re, im),)*
+                _ => None,
+            }
+        };
+    }
+    widths!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18)
+}
+
+#[cfg(test)]
+#[path = "fixed_ball_tests.rs"]
+mod tests;

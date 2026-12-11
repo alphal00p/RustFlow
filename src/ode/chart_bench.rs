@@ -19,7 +19,9 @@
 //! `transport_s` replays the whole transport with the fixed-width generator,
 //! `mpfr_transport_s` with the MPFR kernel. With `RUSTFLOW_CHART_ONLY=kernel`
 //! (or `fixed`) only that recurrence runs, repeatedly, for a clean profile of
-//! the generator.
+//! the generator; `cert` does the same for the recurrence certificate.
+//! `RUSTFLOW_CHART_ORDER` replays the transports at another Taylor order, and
+//! `RUSTFLOW_BALL_SHIFT=1` keeps the certificate's Taylor shifts in MPFR balls.
 use super::*;
 
 fn thread_seconds() -> f64 {
@@ -101,7 +103,15 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
     let system = &captured.system;
     let p = system.p;
     let n = system.dimension();
-    let options = &captured.options;
+    // `RUSTFLOW_CHART_ORDER` replays the transport at another Taylor order.
+    let mut options = captured.options.clone();
+    if let Some(order) = std::env::var("RUSTFLOW_CHART_ORDER").ok().and_then(|o| o.parse().ok()) {
+        options.series_order = order;
+    }
+    let options = &options;
+    // `RUSTFLOW_BALL_SHIFT=1` keeps the certificate's shifts in MPFR balls.
+    let ball_shift = std::env::var("RUSTFLOW_BALL_SHIFT").is_ok_and(|v| v == "1");
+    recurrence::FORCE_BALL_SHIFT.with(|force| force.set(ball_shift));
     let context = RunContext::default();
     let transport = |mpfr: bool| -> Result<(f64, Vec<TaylorSegment>)> {
         let mut segments = Vec::new();
@@ -142,6 +152,21 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
         split.order += order;
         let (t, rows) = best(reps, || system.normalized_rows(center, order).unwrap());
         split.rows += t;
+        if only == Some("cert") {
+            let generated = system.taylor_recurrence(center, values, order, 1)?;
+            let (t, _) = best(reps, || {
+                recurrence::Certificate::new(
+                    p,
+                    &system.exact_source_rows,
+                    center,
+                    &generated,
+                    &context.cancellation,
+                )
+                .unwrap()
+            });
+            split.cert += t;
+            continue;
+        }
         if only != Some("fixed") {
             let (t, _) = best(reps, || {
                 let zero = p.zero();

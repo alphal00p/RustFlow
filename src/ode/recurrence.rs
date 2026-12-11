@@ -354,6 +354,38 @@ fn accumulate_tail(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Benchmarks and tests compare the shifts by forcing the MPFR balls.
+    pub(crate) static FORCE_BALL_SHIFT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The Taylor shift of `a` about the stored point `center` in fixed-width
+/// midpoint-radius arithmetic ([`crate::numeric::fixed_ball`]), or `None`
+/// where it does not apply; the caller then shifts the MPFR balls. Both
+/// enclose the exact translation of every point of the input balls, with
+/// centers and radii at the working precision, so everything downstream
+/// (exponent guards, discrepancies, tails and denominator bounds) reads them
+/// the same way. A constant is left to the ball path, which returns it as is.
+fn fixed_shift(p: Precision, a: &[ComplexBall], center: &C) -> Option<Vec<ComplexBall>> {
+    #[cfg(test)]
+    if FORCE_BALL_SHIFT.with(|force| force.get()) {
+        return None;
+    }
+    #[cfg(feature = "native")]
+    if a.len() > 1 {
+        return crate::numeric::fixed_ball::shift_balls(
+            p.bits,
+            a,
+            center.re.as_raw(),
+            center.im.as_raw(),
+        );
+    }
+    let _ = (p, a, center);
+    None
+}
+
 /// Directed balls of one exact source row at the working precision.
 struct BallRow {
     denominator: Vec<ComplexBall>,
@@ -446,16 +478,22 @@ impl Certificate {
         let complex_lane = !center.im.is_zero()
             || generated.coefficients.iter().flatten().any(|a| !a.im.is_zero());
         let mut guard_ranged = complex_lane;
+        let point = center;
         let center = dyadic_ball(p, center);
         let ring = FloatField::from_rep(zero.clone());
         let variable = Arc::new(PolyVariable::Temporary(0));
         let balls = exact_balls(p, exact);
         let mut shift = |a: &[ComplexBall]| {
-            let shifted = polynomials::shift_complex_source(
-                UnivariatePolynomial::from_coefficients(&ring, a.to_vec(), variable.clone()),
-                &center,
-                &variable,
-            );
+            let shifted = match fixed_shift(p, a, point) {
+                Some(shifted) => {
+                    UnivariatePolynomial::from_coefficients(&ring, shifted, variable.clone())
+                }
+                None => polynomials::shift_complex_source(
+                    UnivariatePolynomial::from_coefficients(&ring, a.to_vec(), variable.clone()),
+                    &center,
+                    &variable,
+                ),
+            };
             if guard_ranged {
                 guard_ranged = shifted.coefficients().iter().all(|z| {
                     [&z.re, &z.im].into_iter().all(|part| {
@@ -961,8 +999,30 @@ mod tests {
 
     #[test]
     fn complex_proof_bounds_the_exact_rational_defect_with_mixed_precision() -> Result<()> {
+        // A center wider than the working limbs leaves the shifts to the MPFR
+        // balls; one at the working precision takes the fixed-width shift.
         let p = Precision { bits: 112 };
-        let wide = Precision { bits: 156 };
+        complex_proof_bounds_the_exact_rational_defect(p, Precision { bits: 156 }, false)?;
+        complex_proof_bounds_the_exact_rational_defect(p, p, true)?;
+        let fixed = complex_proof_bounds_the_exact_rational_defect(p, p, false)?;
+        FORCE_BALL_SHIFT.with(|force| force.set(true));
+        let balls = complex_proof_bounds_the_exact_rational_defect(p, p, false);
+        FORCE_BALL_SHIFT.with(|force| force.set(false));
+        // Both shifts enclose the same exact source; their bounds agree to
+        // within the rounding of the shifts.
+        for (fixed, balls) in fixed.iter().zip(&balls?) {
+            let ratio = (fixed.clone() / balls.clone()).to_f64();
+            println!("fixed / ball shift bound: {ratio}");
+            assert!((0.5..=1.01).contains(&ratio));
+        }
+        Ok(())
+    }
+
+    fn complex_proof_bounds_the_exact_rational_defect(
+        p: Precision,
+        wide: Precision,
+        check_path: bool,
+    ) -> Result<Vec<Float>> {
         let x = symbol!("recurrence_complex::x");
         let z = Atom::var(x);
         let i = Atom::var(crate::family::imaginary_parameter());
@@ -981,7 +1041,15 @@ mod tests {
                 ],
             ],
         )?;
+        // 1/31 at the center's precision: inexact, so all of its bits count.
         let center = wide.scale(&wide.complex(1, -1), 1, 31);
+        if check_path {
+            let third = exact_ball(&Gaussian::new(Rational::from((1, 3)), Rational::zero()), p);
+            let source = [third.clone(), third];
+            let fixed = fixed_shift(p, &source, &center);
+            assert_eq!(fixed.is_some(), wide.bits <= 64 * p.bits.div_ceil(64));
+            return Ok(Vec::new());
+        }
         let initial = [wide.scale(&wide.complex(2, 1), 1, 7), p.complex(-3, 2)];
         let (generated, certificate) = proof(&system, &center, &initial, 7)?;
         let step = p.scale(&p.complex(1, -1), 1, 16);
@@ -1026,7 +1094,7 @@ mod tests {
                 }
             }
         }
-        Ok(())
+        Ok(bounds)
     }
 
     fn same_ball(a: &ComplexBall, b: &ComplexBall) -> bool {
