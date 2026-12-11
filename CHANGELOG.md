@@ -105,6 +105,35 @@
   - Remaining assumptions: the truncation model (a regulator singularity much nearer than 1/10 is caught by the comparisons and costs the ladder, as tested at 1/2000 and 1/20000); a singularity many orders of magnitude inside the smallest node is beyond any sampling design (in a scan of this design before the two-digit guard, a simple pole of unit residue at `1/D` was rejected for every `D` from 64 to `1.8e11`, where the wide design stopped rejecting at `1.7e8`); agreement of two independent determinations is taken as accuracy, as before.
 
 ### Fixed
+- First-attempt guard and infinity-match room: fixes from an independent review of both.
+  - The first-attempt guard for divergent endpoint buckets is capped at the working digits (`digits + guard_digits`).
+    The rule `ceil(log10(F_b / F_0) + e - w)` had no upper limit: a target weight `10^400 / eta + 3` on a constant
+    sector asked for 383 more digits, and `10^2000000 / eta + 3` gave sized options that passed validation and then
+    failed the evaluation with `precision overflow` before any of its own work, an error that is not retried. A first
+    attempt now runs at no more than twice the working digits; a bucket that needs more fails its check as an unsized
+    attempt does, and the precision retry decides. An estimate that fails, a rule that fails and sized options that do
+    not validate all leave the first attempt unsized, so the estimate never decides how an evaluation fails. The guards
+    chosen on D186 (0) and D187 (11 to 18 digits) are below the cap.
+  - A moved infinity-match retreat is kept only when its matching point is nearer than the unmoved outer start by
+    more than the room gain, a factor two (`infinity_match::gaining_candidates`). Moved candidates lie at one and
+    four matching ratios, so for an unmoved start between two and four ratios the farther one (ratio 8, start at 24
+    radii: candidate at 32) started at or beyond that start; had the nearer one been rejected and it accepted, the
+    flow would have been transported from farther out than without the room. The sized match of a moved start is
+    always kept, the retreat only beyond eight ratios.
+  - A planning error on the moved path falls back to the unmoved candidates and path, as a start without room
+    does; only cancellation is passed on.
+  - Tests (`engine::first_attempt_review_tests`, adapted from the review): the cap for weights of `10^400` and
+    `10^2000000` and the same end of the evaluation with and without the rule; every kept retreat is more than twice
+    nearer than the unmoved start; a start with any candidate is never moved (28,000 start and ratio pairs); a retry after a sized attempt is
+    never below the unsized retry (guards 0 to 400 on five profiles); an unsized flow is bit-identical whether the
+    estimate ran before, after or never; a single large pole on a real flow is not sized.
+  - Known limits from the review, unchanged. `Ambiguity::resolve` calls a smaller ambiguous bucket zero when it fell
+    by half the added digits since the earlier attempt; beside a sized bucket the first attempt's noise is lower, so a
+    persistent residue that the unsized retry resolved as zero (`10^-60` under `10^-40` of noise) can now be seen
+    again and rejected with an accuracy error instead. The sized bucket itself is never ambiguous. The per-sample
+    memo key carries the problem, epsilon and precision bits but not the options: a child reached by two sizing
+    chains with the same total can get series orders differing by one, the first one computed is kept, and values
+    then depend on sibling order at the rounding level, never within the requested digits. Retries already had this.
 - A generic domain search started ahead (`native::parallel::Ahead`) is waited for only until cancellation, and one
   that panicked without being used is reported. Both from a review of the board's background shares.
   - `Ahead::take` waited on its condition variable without a timeout for an item another thread was running, without

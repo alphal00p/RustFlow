@@ -77,9 +77,10 @@ impl PreparedFlow {
                 return Ok(None);
             }
         };
+        // `options` validated above, so the rule cannot overflow; an error
+        // here would still be the estimate's, and leaves the attempt unsized.
         let guard = factor_digits
-            .map(|digits| transport_profile::divergent_bucket_guard(options, digits))
-            .transpose()?
+            .and_then(|digits| transport_profile::divergent_bucket_guard(options, digits).ok())
             .unwrap_or(0);
         crate::ode::transport_trace::record("first_attempt", || {
             serde_json::json!({
@@ -96,8 +97,9 @@ impl PreparedFlow {
         }
         let mut sized = options.clone();
         sized.arithmetic_guard_digits = guard;
-        sized.validate()?;
-        Ok(Some(sized))
+        // Options the estimate made invalid would fail the evaluation with
+        // the estimate's error: leave the attempt unsized instead.
+        Ok(sized.validate().is_ok().then_some(sized))
     }
 
     /// The largest divergent-bucket factor digits of the targets at `eps`
