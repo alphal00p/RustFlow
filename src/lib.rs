@@ -6,6 +6,7 @@ compile_error!(
 );
 pub use symbolica;
 mod algebra;
+#[cfg(feature = "automatic")]
 mod allocator;
 pub mod algebraic;
 pub mod asymptotic;

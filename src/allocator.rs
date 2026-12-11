@@ -7,28 +7,42 @@
 //! on D186 and D187 at 16 workers, 2.4 GB of resident memory held 0.5-0.6 GB
 //! of live allocations.
 //!
-//! A [`Trimmer`] runs beside every multi-worker fit. Every [`PERIOD`] it
-//! reads the resident set, and when that has grown by [`GROWTH`] since the
-//! last trim it calls `malloc_trim`, which hands every free page of every
-//! arena back: growth is the only moment a trim can lower the peak. What a
-//! burst frees when it ends does not move the resident set, so the trimmer
-//! also trims once [`IDLE`] has passed since its last trim. A trim walks every
-//! arena under its lock, which bounds how often it runs. Values never depend
-//! on it: a trim only returns pages no allocation uses.
+//! One [`Trimmer`] serves the whole process while any multi-worker fit runs:
+//! every fit holds a handle, the first handle starts its thread and the last
+//! one stops it. Every [`PERIOD`] it reads the resident set, and when that
+//! has grown by [`GROWTH`] since the last trim it calls `malloc_trim`, which
+//! hands every free page of every arena back: growth is the only moment a
+//! trim can lower the peak. What a burst frees when it ends does not move the
+//! resident set, so the trimmer also trims once [`IDLE`] has passed since its
+//! last trim. A trim walks every arena under its lock, which bounds how often
+//! it runs. Values never depend on it: a trim only returns pages no
+//! allocation uses.
 //!
-//! The first trimmer also gives every allocation of at least
-//! [`MAP_THRESHOLD`] bytes its own mapping, which `free` unmaps at once
-//! ([`map_large_allocations`]). glibc starts out so at 128 KiB, but raises the
-//! threshold to the size of every mapped block freed, up to 32 MiB, after
-//! which the large buffers of replays and bases are carved from the arenas.
-//! Freed, their pages stay resident until the next trim, and those that small
-//! long-lived blocks are later placed on stay resident for good. The fixed
-//! threshold holds for the rest of the process.
+//! The first trimmer also fixes glibc's mmap threshold at [`MAP_THRESHOLD`]
+//! ([`map_large_allocations`]). glibc serves a request of at least the
+//! threshold with a mapping of its own, which `free` unmaps at once, unless
+//! a free chunk of the requesting thread's arena (or the arena's top) can
+//! hold it; then the request is carved from that chunk as before. glibc
+//! starts out at 128 KiB, but raises the threshold to the size of every
+//! mapped block freed, up to 32 MiB, after which the large buffers of
+//! replays and bases are carved from the arenas: freed, their pages stay
+//! resident until the next trim, and those that small long-lived blocks are
+//! later placed on stay resident for good. A fixed threshold stops glibc
+//! from raising it.
+//!
+//! The threshold is process-wide and stays set for the rest of the process:
+//! a host that loads the library (a Python interpreter, for example) keeps
+//! it after its first multi-worker fit. A threshold the environment sets
+//! (`MALLOC_MMAP_THRESHOLD_`, or `glibc.malloc.mmap_threshold` in
+//! `GLIBC_TUNABLES`) is left alone. With Symbolica's `faster_alloc` feature
+//! (mimalloc as Rust's global allocator) Rust allocations bypass glibc, and
+//! the trimmer and the threshold act only on allocations made through
+//! glibc's `malloc`, such as those of C libraries.
 //!
 //! Elsewhere than on Linux with glibc the trimmer, [`trim`] and
 //! [`map_large_allocations`] do nothing.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// How often the trimmer reads the resident set.
@@ -38,15 +52,11 @@ const GROWTH: usize = 32 << 20;
 /// The longest the trimmer waits between trims.
 const IDLE: Duration = Duration::from_secs(1);
 
-/// Allocations of at least this many bytes get their own mapping.
+/// The mmap threshold fixed by [`map_large_allocations`].
 const MAP_THRESHOLD: usize = 256 << 10;
 
-static TRIMS: AtomicU64 = AtomicU64::new(0);
-static TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
-static MAX_TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
-
-/// Trims since the process started and the seconds they took: the total and
-/// the longest single trim.
+/// Trims made while a [`TrimLedger`] was open, and the seconds they took:
+/// the total and the longest single trim.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TrimStats {
     pub(crate) trims: u64,
@@ -54,28 +64,49 @@ pub(crate) struct TrimStats {
     pub(crate) max_seconds: f64,
 }
 
-impl std::ops::Sub for TrimStats {
-    type Output = Self;
-    fn sub(self, earlier: Self) -> Self {
-        Self {
-            trims: self.trims - earlier.trims,
-            seconds: self.seconds - earlier.seconds,
-            max_seconds: self.max_seconds,
+#[derive(Default)]
+struct Ledger {
+    trims: AtomicU64,
+    nanos: AtomicU64,
+    max_nanos: AtomicU64,
+}
+
+/// The open ledgers. A trim returns the free pages of the whole process, so
+/// every fit running while it happens is credited with it.
+static LEDGERS: Mutex<Vec<Weak<Ledger>>> = Mutex::new(Vec::new());
+
+fn ledgers() -> std::sync::MutexGuard<'static, Vec<Weak<Ledger>>> {
+    LEDGERS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The trims made while it is open, by any trimmer or explicit [`trim`].
+pub(crate) struct TrimLedger(Arc<Ledger>);
+
+impl TrimLedger {
+    pub(crate) fn open() -> Self {
+        let ledger = Arc::new(Ledger::default());
+        ledgers().push(Arc::downgrade(&ledger));
+        Self(ledger)
+    }
+
+    pub(crate) fn stats(&self) -> TrimStats {
+        TrimStats {
+            trims: self.0.trims.load(Ordering::Relaxed),
+            seconds: self.0.nanos.load(Ordering::Relaxed) as f64 * 1e-9,
+            max_seconds: self.0.max_nanos.load(Ordering::Relaxed) as f64 * 1e-9,
         }
     }
 }
 
-pub(crate) fn stats() -> TrimStats {
-    TrimStats {
-        trims: TRIMS.load(Ordering::Relaxed),
-        seconds: TRIM_NANOS.load(Ordering::Relaxed) as f64 * 1e-9,
-        max_seconds: MAX_TRIM_NANOS.load(Ordering::Relaxed) as f64 * 1e-9,
+impl Drop for TrimLedger {
+    fn drop(&mut self) {
+        ledgers().retain(|l| l.strong_count() > 0 && !std::ptr::eq(l.as_ptr(), &*self.0));
     }
 }
 
 /// Return every free page of every allocator arena to the operating system
-/// (glibc only; elsewhere nothing happens).
-pub(crate) fn trim() {
+/// (glibc only; elsewhere nothing happens). Returns whether a trim ran.
+pub(crate) fn trim() -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
@@ -87,21 +118,42 @@ pub(crate) fn trim() {
             malloc_trim(0);
         }
         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        TRIMS.fetch_add(1, Ordering::Relaxed);
-        TRIM_NANOS.fetch_add(nanos, Ordering::Relaxed);
-        MAX_TRIM_NANOS.fetch_max(nanos, Ordering::Relaxed);
+        for ledger in ledgers().iter().filter_map(Weak::upgrade) {
+            ledger.trims.fetch_add(1, Ordering::Relaxed);
+            ledger.nanos.fetch_add(nanos, Ordering::Relaxed);
+            ledger.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+        }
+        true
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
     }
 }
 
-/// Give every later allocation of at least [`MAP_THRESHOLD`] bytes its own
-/// mapping, for the rest of the process, and keep glibc from raising that
-/// threshold: whether the allocator accepted it (glibc only; the first call
-/// sets it, later ones return its answer).
+/// Whether the environment sets glibc's mmap threshold itself.
+fn threshold_set_by_environment() -> bool {
+    std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
+        || std::env::var_os("GLIBC_TUNABLES").is_some_and(|tunables| {
+            tunables
+                .to_string_lossy()
+                .split(':')
+                .any(|tunable| tunable.trim().starts_with("glibc.malloc.mmap_threshold="))
+        })
+}
+
+/// Fix glibc's mmap threshold at [`MAP_THRESHOLD`] for the rest of the
+/// process, which keeps glibc from raising it (see the module notes), unless
+/// the environment sets the threshold. Returns whether this process runs
+/// with the fixed threshold: glibc only, and the first call decides.
 pub(crate) fn map_large_allocations() -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *SET.get_or_init(|| {
+            if threshold_set_by_environment() {
+                return false;
+            }
             unsafe extern "C" {
                 fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
             }
@@ -109,7 +161,13 @@ pub(crate) fn map_large_allocations() -> bool {
             let Ok(threshold) = std::ffi::c_int::try_from(MAP_THRESHOLD) else {
                 return false;
             };
-            // SAFETY: mallopt only changes how later allocations are placed.
+            // SAFETY: glibc documents mallopt as MT-Unsafe: it updates the
+            // threshold under the main arena's lock, while allocations on
+            // other threads read it without that lock. An allocation racing
+            // with this call may be placed by the old threshold (in an arena
+            // instead of a mapping of its own, or the reverse). That changes
+            // where memory lives and when it returns to the system, never
+            // the contents of any allocation.
             unsafe { mallopt(M_MMAP_THRESHOLD, threshold) == 1 }
         })
     }
@@ -142,32 +200,23 @@ pub(crate) fn resident_bytes() -> Option<usize> {
 /// The trimmer's stop flag.
 type Stop = Arc<(Mutex<bool>, Condvar)>;
 
-/// A background thread that trims the allocator whenever the resident set
-/// has grown by [`GROWTH`] since the last trim, and at least every [`IDLE`];
-/// it stops when dropped.
-pub(crate) struct Trimmer {
+/// A running trimmer thread; it stops when dropped.
+struct Running {
     stop: Stop,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Trims made by this thread.
+    trims: Arc<AtomicU64>,
 }
 
-impl Trimmer {
-    /// Start a trimmer, or `None` where trimming does nothing or no thread
-    /// can be started (the fit then runs without one). Large allocations
-    /// are mapped on their own from the first start on.
-    pub(crate) fn start() -> Option<Self> {
-        if cfg!(all(target_os = "linux", target_env = "gnu")) {
-            map_large_allocations();
-        }
-        Self::with(PERIOD, GROWTH, IDLE)
-    }
-
-    fn with(period: Duration, growth: usize, idle: Duration) -> Option<Self> {
+impl Running {
+    fn spawn(period: Duration, growth: usize, idle: Duration) -> Option<Self> {
         if !cfg!(all(target_os = "linux", target_env = "gnu")) {
             return None;
         }
         let mut floor = resident_bytes()?;
         let stop: Stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let shared = stop.clone();
+        let trims = Arc::new(AtomicU64::new(0));
+        let (shared, made) = (stop.clone(), trims.clone());
         let thread = std::thread::Builder::new()
             .name("rustflow-trim".into())
             .stack_size(256 << 10)
@@ -191,7 +240,9 @@ impl Trimmer {
                     };
                     if now >= floor.saturating_add(growth) || last.elapsed() >= idle {
                         drop(stopped);
-                        trim();
+                        if trim() {
+                            made.fetch_add(1, Ordering::Relaxed);
+                        }
                         last = std::time::Instant::now();
                         floor = resident_bytes().unwrap_or(now);
                         stopped = flag.lock().unwrap_or_else(|p| p.into_inner());
@@ -206,11 +257,12 @@ impl Trimmer {
         Some(Self {
             stop,
             thread: Some(thread),
+            trims,
         })
     }
 }
 
-impl Drop for Trimmer {
+impl Drop for Running {
     fn drop(&mut self) {
         let (flag, wake) = &*self.stop;
         *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
@@ -221,82 +273,45 @@ impl Drop for Trimmer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The process's trimmer, while any handle to it lives.
+static PROCESS: Mutex<Weak<Running>> = Mutex::new(Weak::new());
 
-    #[test]
-    fn trimmer_trims_on_growth_and_stops_when_dropped() {
-        if !cfg!(all(target_os = "linux", target_env = "gnu")) {
-            assert!(Trimmer::start().is_none());
-            assert!(resident_bytes().is_none());
-            return;
+/// A handle to the trimmer thread, which trims the allocator whenever the
+/// resident set has grown by [`GROWTH`] since the last trim, and at least
+/// every [`IDLE`]. Every handle from [`Trimmer::start`] shares the one
+/// process-wide thread, which stops when the last handle is dropped.
+pub(crate) struct Trimmer(Arc<Running>);
+
+impl Trimmer {
+    /// A handle to the process's trimmer, started if none runs, or `None`
+    /// where trimming does nothing or no thread can be started (the fit
+    /// then runs without one). The first start fixes the mmap threshold
+    /// ([`map_large_allocations`]).
+    pub(crate) fn start() -> Option<Self> {
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            map_large_allocations();
         }
-        assert!(resident_bytes().is_some_and(|b| b > 0));
-        let before = stats();
-        let trimmer = Trimmer::with(Duration::from_millis(5), 1 << 20, Duration::from_secs(3600))
-            .expect("a trimmer");
-        // Free many blocks on another thread, whose arena keeps them, then
-        // grow the resident set here: the trimmer sees the growth and trims.
-        std::thread::spawn(|| drop((0..4096).map(|_| vec![1u8; 4000]).collect::<Vec<_>>()))
-            .join()
-            .unwrap();
-        let grown = vec![1u8; 16 << 20];
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while stats().trims == before.trims && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        let mut process = PROCESS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(running) = process.upgrade() {
+            return Some(Self(running));
         }
-        assert!(grown.iter().all(|b| *b == 1));
-        // Dropping stops and joins the thread.
-        drop(trimmer);
-        let after = stats() - before;
-        assert!(after.trims >= 1, "{after:?}");
-        assert!(after.seconds >= 0.0 && after.max_seconds >= 0.0);
+        let running = Arc::new(Running::spawn(PERIOD, GROWTH, IDLE)?);
+        *process = Arc::downgrade(&running);
+        Some(Self(running))
     }
 
-    #[test]
-    fn trimmer_trims_while_the_resident_set_holds() {
-        if !cfg!(all(target_os = "linux", target_env = "gnu")) {
-            return;
-        }
-        let before = stats();
-        // Growth never triggers here: only the idle interval does.
-        let trimmer = Trimmer::with(
-            Duration::from_millis(5),
-            usize::MAX,
-            Duration::from_millis(20),
-        )
-        .expect("a trimmer");
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while (stats() - before).trims < 2 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        drop(trimmer);
-        assert!((stats() - before).trims >= 2, "{:?}", stats() - before);
+    /// A trimmer of its own with the given cadence, shared with no one.
+    #[cfg(test)]
+    fn with(period: Duration, growth: usize, idle: Duration) -> Option<Self> {
+        Running::spawn(period, growth, idle).map(|running| Self(Arc::new(running)))
     }
 
-    #[test]
-    fn large_allocations_are_mapped_on_their_own() {
-        let accepted = map_large_allocations();
-        assert_eq!(accepted, cfg!(all(target_os = "linux", target_env = "gnu")));
-        // Later calls return the first answer.
-        assert_eq!(map_large_allocations(), accepted);
-        // Allocations on either side of the threshold keep their contents.
-        let small = vec![3u8; MAP_THRESHOLD - 1];
-        let large = vec![5u8; MAP_THRESHOLD];
-        assert!(small.iter().all(|b| *b == 3) && large.iter().all(|b| *b == 5));
-    }
-
-    #[test]
-    fn trim_keeps_live_allocations() {
-        let live = (0..1024).map(|k| vec![k as u8; 3000]).collect::<Vec<_>>();
-        let freed = (0..1024).map(|k| vec![k as u8; 3000]).collect::<Vec<_>>();
-        drop(freed);
-        trim();
-        assert!(
-            live.iter()
-                .enumerate()
-                .all(|(k, v)| v.iter().all(|b| *b == k as u8))
-        );
+    /// Trims made by this handle's thread.
+    #[cfg(test)]
+    fn trims(&self) -> u64 {
+        self.0.trims.load(Ordering::Relaxed)
     }
 }
+
+#[cfg(test)]
+mod tests;

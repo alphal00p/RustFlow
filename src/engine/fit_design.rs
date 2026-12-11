@@ -186,7 +186,7 @@ pub(crate) fn fit_sample_grids(
         ));
     }
     // Refinement never changes the worker count, so all grids share one pool.
-    let trims = crate::allocator::stats();
+    let trims = crate::allocator::TrimLedger::open();
     let workers = SampleWorkers::new(options.workers)?;
     let fitted = match options.epsilon_fit {
         EpsilonFitDesign::Wide => wide_fit(
@@ -197,14 +197,17 @@ pub(crate) fn fit_sample_grids(
         ),
     };
     drop(workers);
-    let trims = crate::allocator::stats() - trims;
-    if trims.trims > 0 {
-        context.emit(Progress::Stage {
+    // The trims made while this fit ran; a trim serves every fit running
+    // then. The line only informs: a cancellation it meets after the fit
+    // has finished does not discard the fit.
+    let trims = trims.stats();
+    if fitted.is_ok() && trims.trims > 0 {
+        let _ = context.emit(Progress::Stage {
             name: format!(
-                "returned freed allocator pages {} times in {:.3} s (longest {:.3} s)",
+                "returned freed allocator pages {} times in {:.3} s (longest {:.3} s) while the fit ran",
                 trims.trims, trims.seconds, trims.max_seconds
             ),
-        })?;
+        });
     }
     fitted
 }

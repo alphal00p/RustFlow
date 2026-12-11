@@ -240,6 +240,32 @@ cancellation and search completion still force a save. The `paper_subsector`
 diagnostic also accepts `--depth N`, `--max-targets N`, and
 `--max-exact-frontier N`.
 
+## Allocator settings of multi-worker fits
+
+On Linux with glibc, a fit with more than one sample worker returns freed
+memory to the operating system while it runs: one background thread per
+process, shared by every fit running at the time, calls `malloc_trim` when the
+resident set has grown by 32 MiB since its last trim and at least once a
+second. A trim only returns pages that no allocation uses; results never depend
+on it.
+
+The first such fit also fixes glibc's mmap threshold at 256 KiB
+(`mallopt(M_MMAP_THRESHOLD)`). glibc then serves a request of at least 256 KiB
+with a mapping of its own, which is unmapped when freed, unless a free chunk of
+the requesting thread's arena can hold it (the request is then carved from that
+chunk). Without the fixed threshold glibc raises its threshold, up to 32 MiB,
+whenever a mapped block is freed, and large buffers then stay resident in the
+arenas after they are freed. The setting is process-wide and stays set for the
+rest of the process: a Python interpreter that loads the extension keeps it
+after its first multi-worker fit, for all of its own allocations too. To keep
+glibc's own behaviour, or to choose another threshold, set
+`MALLOC_MMAP_THRESHOLD_` or `glibc.malloc.mmap_threshold` in `GLIBC_TUNABLES`
+before the process starts: RustFlow then leaves the threshold alone.
+
+With Symbolica's `faster_alloc` feature (mimalloc as Rust's global allocator),
+Rust allocations bypass glibc; the trimmer and the threshold then act only on
+allocations made through glibc's `malloc`, such as those of C libraries.
+
 ## External Higgs-plus-jet mathematics
 
 Published Higgs-plus-jet inputs are fetched separately from the library. Before

@@ -881,7 +881,7 @@ fn detached<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 /// the retained graphs are compact, and between fit grids, when every sample
 /// worker is idle.
 pub(crate) fn trim_allocator() {
-    crate::allocator::trim();
+    let _ = crate::allocator::trim();
 }
 
 /// Sampled reduction through a shared raw symbolic graph, replayed exactly on
