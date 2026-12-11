@@ -1077,6 +1077,7 @@ fn solve<const N: usize>(
     let mut last_saved = std::time::Instant::now();
     let mut completed_expansions = None;
     let mut frontier_cache = FrontierCache::default();
+    let mut raw_images = raw_support::Images::default();
     if let Some(seed) = seed {
         admit_identity_seed::<N>(
             seed,
@@ -1793,7 +1794,14 @@ fn solve<const N: usize>(
                     .collect();
             } else if let Some(support) = match fiber.as_ref() {
                 Some(fiber) => {
-                    raw_frontier_support(&result, targets, active_lines, fiber, context)?
+                    raw_frontier_support(
+                        &result,
+                        targets,
+                        active_lines,
+                        fiber,
+                        &mut raw_images,
+                        context,
+                    )?
                 }
                 None => None,
             } {
@@ -1816,7 +1824,14 @@ fn solve<const N: usize>(
                             .collect()
                     } else {
                         let fiber = fiber.as_ref().expect("raw frontier fiber");
-                        match raw_frontier_support(&result, targets, 0, fiber, context)? {
+                        match raw_frontier_support(
+                            &result,
+                            targets,
+                            0,
+                            fiber,
+                            &mut raw_images,
+                            context,
+                        )? {
                             Some(support) => support,
                             None => {
                                 let roots =
@@ -2485,6 +2500,7 @@ fn raw_frontier_support(
     targets: &[Vec<i16>],
     minimum_lines: usize,
     fiber: &EpsilonFiber,
+    images: &mut raw_support::Images,
     context: &RunContext,
 ) -> Result<Option<BTreeSet<Integral>>> {
     #[cfg(test)]
@@ -2493,19 +2509,17 @@ fn raw_frontier_support(
     }
     let started = std::time::Instant::now();
     let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
-    let (order, retained) = dependency_plan(&result.rules, &roots, minimum_lines, context)?;
-    let support = raw_support::raw_support(
+    let (retained, support) = raw_support::frontier_support(
         &result.rules,
-        &order,
-        &retained,
         &roots,
+        minimum_lines,
         (fiber.symbol, &fiber.value),
+        images,
         &context.cancellation,
     )?;
     context.emit(Progress::Stage {
         name: format!(
-            "raw frontier support: minimum_lines {minimum_lines}, retained {}, {} in {} ms",
-            retained.len(),
+            "raw frontier support: minimum_lines {minimum_lines}, retained {retained}, {} in {} ms",
             match &support {
                 Ok(support) => format!("support {}", support.len()),
                 Err(skip) => format!("exact ({skip:?})"),

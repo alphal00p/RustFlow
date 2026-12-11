@@ -146,47 +146,186 @@ fn rational(field: &Zp64, value: &Rational) -> std::result::Result<Residue, Skip
     Ok(field.mul(&numerator, &inverse))
 }
 
-/// The retained terminals with a nonzero image of a random combination of
-/// the roots' coefficients at one point.
+/// Coefficient images at each prime's point on one fiber, kept across the
+/// raw frontier passes of a build. A build decides its frontier support many
+/// times over a dependency graph that only grows, and an image depends on
+/// nothing but the coefficient and the point (whose coordinates are drawn
+/// reproducibly from the prime and the symbol's name), so a pass reuses the
+/// images earlier passes evaluated instead of evaluating every coefficient
+/// again.
+#[derive(Default)]
+pub(super) struct Images {
+    fiber: Option<(Symbol, Rational)>,
+    points: Vec<std::result::Result<Point, Skip>>,
+    residues: HashMap<Atom, [Option<std::result::Result<Residue, Skip>>; PRIMES.len()]>,
+}
+
+impl Images {
+    /// Keep the images if `pinned` is their fiber; start afresh otherwise.
+    fn pin(&mut self, pinned: (Symbol, &Rational)) {
+        if self
+            .fiber
+            .as_ref()
+            .is_some_and(|(symbol, value)| *symbol == pinned.0 && value == pinned.1)
+        {
+            return;
+        }
+        *self = Self {
+            fiber: Some((pinned.0, pinned.1.clone())),
+            points: PRIMES.iter().map(|&prime| Point::new(prime, pinned)).collect(),
+            residues: HashMap::default(),
+        };
+    }
+
+    /// The image of `coefficient` at the regular point of prime `index`.
+    fn residue(
+        &mut self,
+        index: usize,
+        coefficient: &Atom,
+    ) -> std::result::Result<Residue, Skip> {
+        if let Some(Some(value)) = self.residues.get(coefficient).map(|images| images[index]) {
+            return value;
+        }
+        let Ok(point) = self.points[index].as_mut() else {
+            unreachable!("images are only taken at regular points");
+        };
+        let value = point.eval(coefficient.as_view());
+        self.residues
+            .entry(coefficient.clone())
+            .or_insert([None; PRIMES.len()])[index] = Some(value);
+        value
+    }
+}
+
+/// The dependency graph of a raw build's roots, indexed once per pass.
+struct Graph<'a> {
+    /// The reachable integrals, children before parents, in the order of
+    /// `native::dependency_plan` (the same depth-first search).
+    nodes: Vec<&'a Integral>,
+    /// Each integral's rule as a range of `edges`; `None` for a terminal.
+    rules: Vec<Option<std::ops::Range<usize>>>,
+    /// Each rule's children (indices of `nodes`) and coefficients, in the
+    /// rule's order.
+    edges: Vec<(usize, &'a Atom)>,
+    /// The integrals on a dependency path to a terminal integral with at
+    /// least the requested number of lines.
+    retained: Vec<bool>,
+    /// The roots' indices, in the roots' order.
+    roots: Vec<usize>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(
+        rules: &'a BTreeMap<Integral, LinearCombination>,
+        roots: &'a [Integral],
+        minimum_lines: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        enum Step<'a> {
+            Enter(&'a Integral),
+            Leave(&'a Integral, Option<&'a LinearCombination>),
+        }
+        // `None` while an integral is on the search path, then its index.
+        let mut index = HashMap::<&Integral, Option<usize>>::default();
+        let mut nodes = Vec::new();
+        let mut node_rules = Vec::new();
+        let mut stack = roots.iter().map(Step::Enter).collect::<Vec<_>>();
+        while let Some(step) = stack.pop() {
+            cancellation.check()?;
+            match step {
+                Step::Leave(node, terms) => {
+                    index.insert(node, Some(nodes.len()));
+                    nodes.push(node);
+                    node_rules.push(terms);
+                }
+                Step::Enter(node) => {
+                    match index.get(node) {
+                        Some(Some(_)) => continue,
+                        Some(None) => {
+                            return Err(crate::Error::IncompleteReduction(
+                                "cyclic native reduction".into(),
+                            ));
+                        }
+                        None => {}
+                    }
+                    index.insert(node, None);
+                    let terms = rules.get(node);
+                    stack.push(Step::Leave(node, terms));
+                    if let Some(terms) = terms {
+                        stack.extend(terms.keys().map(Step::Enter));
+                    }
+                }
+            }
+        }
+        // Every child left the search before its parent did.
+        let finished = |node: &Integral| index[node].expect("a finished integral");
+        let mut graph = Self {
+            rules: Vec::with_capacity(nodes.len()),
+            edges: Vec::new(),
+            retained: Vec::with_capacity(nodes.len()),
+            roots: roots.iter().map(&finished).collect(),
+            nodes: Vec::new(),
+        };
+        for (node, terms) in nodes.iter().zip(node_rules) {
+            let keep = if let Some(terms) = terms {
+                let first = graph.edges.len();
+                graph.edges.extend(
+                    terms
+                        .iter()
+                        .map(|(child, coefficient)| (finished(child), coefficient)),
+                );
+                graph.rules.push(Some(first..graph.edges.len()));
+                graph.edges[first..].iter().any(|&(child, _)| graph.retained[child])
+            } else {
+                graph.rules.push(None);
+                node.0.iter().filter(|&&n| n > 0).count() >= minimum_lines
+            };
+            graph.retained.push(keep);
+        }
+        graph.nodes = nodes;
+        Ok(graph)
+    }
+}
+
+/// The retained integrals with a nonzero image of a random combination of
+/// the roots' coefficients at the point of prime `prime`.
 fn image(
-    rules: &BTreeMap<Integral, LinearCombination>,
-    order: &[Integral],
-    ids: &HashMap<&Integral, usize>,
-    roots: &[Integral],
-    point: &mut Point,
+    graph: &Graph<'_>,
+    images: &mut Images,
+    prime: usize,
     cancellation: &CancellationToken,
 ) -> Result<std::result::Result<Vec<bool>, Skip>> {
-    let field = point.field.clone();
-    let mut row = vec![field.zero(); ids.len()];
-    for (index, root) in roots.iter().enumerate() {
-        if let Some(&id) = ids.get(root) {
-            let weight = draw(&field, point.prime, b"root", &(index as u64).to_le_bytes());
-            row[id] = field.add(&row[id], &weight);
+    let Ok(point) = &images.points[prime] else {
+        unreachable!("images are only taken at regular points");
+    };
+    let (field, modulus) = (point.field.clone(), point.prime);
+    let mut row = vec![field.zero(); graph.nodes.len()];
+    for (index, &root) in graph.roots.iter().enumerate() {
+        if graph.retained[root] {
+            let weight = draw(&field, modulus, b"root", &(index as u64).to_le_bytes());
+            row[root] = field.add(&row[root], &weight);
         }
     }
-    // `order` lists children before parents: visit parents first, pushing
-    // each nonzero row entry through its rule into the retained children.
+    // Visit parents first, pushing each nonzero row entry through its rule
+    // into the retained children.
     let mut visited = 0usize;
-    for node in order.iter().rev() {
-        let Some(&id) = ids.get(node) else {
-            continue;
-        };
-        if field.is_zero(&row[id]) {
+    for id in (0..graph.nodes.len()).rev() {
+        if !graph.retained[id] || field.is_zero(&row[id]) {
             continue;
         }
-        let Some(terms) = rules.get(node) else {
+        let Some(range) = graph.rules[id].clone() else {
             continue;
         };
         let weight = row[id];
-        for (child, coefficient) in terms {
+        for &(child, coefficient) in &graph.edges[range] {
             visited += 1;
             if visited & 1023 == 0 {
                 cancellation.check()?;
             }
-            let Some(&child) = ids.get(child) else {
+            if !graph.retained[child] {
                 continue;
-            };
-            let value = match point.eval(coefficient.as_view()) {
+            }
+            let value = match images.residue(prime, coefficient) {
                 Ok(value) => value,
                 Err(skip) => return Ok(Err(skip)),
             };
@@ -197,60 +336,53 @@ fn image(
     Ok(Ok(row.iter().map(|value| !field.is_zero(value)).collect()))
 }
 
-/// The support of the roots' expansion over the retained terminals of
-/// `order` (children before parents) on the fiber `pinned`, from the united
-/// images at [`IMAGES`] regular points, or why it is not available.
-pub(super) fn raw_support(
+/// The support of the roots' expansion over the terminal integrals with at
+/// least `minimum_lines` lines on the fiber `pinned`, from the united images
+/// at [`IMAGES`] regular points, or why it is not available; with the number
+/// of integrals on a dependency path to such a terminal. `images` keeps the
+/// coefficient images for later calls on the same fiber.
+pub(super) fn frontier_support(
     rules: &BTreeMap<Integral, LinearCombination>,
-    order: &[Integral],
-    retained: &BTreeSet<Integral>,
     roots: &[Integral],
+    minimum_lines: usize,
     pinned: (Symbol, &Rational),
+    images: &mut Images,
     cancellation: &CancellationToken,
-) -> Result<std::result::Result<BTreeSet<Integral>, Skip>> {
-    let mut ids = HashMap::default();
-    let mut nodes = Vec::new();
-    for node in order {
-        if retained.contains(node) && !ids.contains_key(node) {
-            ids.insert(node, nodes.len());
-            nodes.push(node);
-        }
-    }
-    let mut nonzero = vec![false; nodes.len()];
-    let mut images = 0;
+) -> Result<(usize, std::result::Result<BTreeSet<Integral>, Skip>)> {
+    let graph = Graph::new(rules, roots, minimum_lines, cancellation)?;
+    let retained = graph.retained.iter().filter(|&&keep| keep).count();
+    images.pin(pinned);
+    let mut nonzero = vec![false; graph.nodes.len()];
+    let mut taken = 0;
     let mut skipped = Skip::Singular;
-    for prime in PRIMES {
+    for prime in 0..PRIMES.len() {
         cancellation.check()?;
-        let mut point = match Point::new(prime, pinned) {
-            Ok(point) => point,
-            Err(skip) => {
-                skipped = skip;
-                continue;
-            }
-        };
-        match image(rules, order, &ids, roots, &mut point, cancellation)? {
+        if let Err(skip) = images.points[prime] {
+            skipped = skip;
+            continue;
+        }
+        match image(&graph, images, prime, cancellation)? {
             Ok(witnessed) => {
                 for (all, one) in nonzero.iter_mut().zip(witnessed) {
                     *all |= one;
                 }
-                images += 1;
-                if images == IMAGES {
+                taken += 1;
+                if taken == IMAGES {
                     break;
                 }
             }
-            Err(Skip::Unsupported) => return Ok(Err(Skip::Unsupported)),
+            Err(Skip::Unsupported) => return Ok((retained, Err(Skip::Unsupported))),
             Err(Skip::Singular) => skipped = Skip::Singular,
         }
     }
-    if images < IMAGES {
-        return Ok(Err(skipped));
+    if taken < IMAGES {
+        return Ok((retained, Err(skipped)));
     }
-    Ok(Ok(nodes
-        .into_iter()
-        .zip(nonzero)
-        .filter(|(node, nonzero)| *nonzero && !rules.contains_key(*node))
-        .map(|(node, _)| node.clone())
-        .collect()))
+    let support = (0..graph.nodes.len())
+        .filter(|&id| graph.retained[id] && nonzero[id] && graph.rules[id].is_none())
+        .map(|id| graph.nodes[id].clone())
+        .collect();
+    Ok((retained, Ok(support)))
 }
 
 #[cfg(test)]
@@ -265,32 +397,22 @@ mod tests {
         Integral(vec![index])
     }
 
-    fn plan(
+    fn support(
         rules: &BTreeMap<Integral, LinearCombination>,
         roots: &[Integral],
-    ) -> (Vec<Integral>, BTreeSet<Integral>) {
-        // Children before parents, every node retained.
-        let mut order = Vec::new();
-        fn visit(
-            node: &Integral,
-            rules: &BTreeMap<Integral, LinearCombination>,
-            order: &mut Vec<Integral>,
-        ) {
-            if order.contains(node) {
-                return;
-            }
-            if let Some(terms) = rules.get(node) {
-                for child in terms.keys() {
-                    visit(child, rules, order);
-                }
-            }
-            order.push(node.clone());
-        }
-        for root in roots {
-            visit(root, rules, &mut order);
-        }
-        let retained = order.iter().cloned().collect();
-        (order, retained)
+        minimum_lines: usize,
+        pinned: (Symbol, &Rational),
+    ) -> std::result::Result<BTreeSet<Integral>, Skip> {
+        frontier_support(
+            rules,
+            roots,
+            minimum_lines,
+            pinned,
+            &mut Images::default(),
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .1
     }
 
     #[test]
@@ -321,32 +443,17 @@ mod tests {
             ),
         ]);
         let roots = [i(1), i(2), i(7)];
-        let (order, retained) = plan(&rules, &roots);
-        let half = Rational::from((1, 2));
-        let support = raw_support(
-            &rules,
-            &order,
-            &retained,
-            &roots,
-            (eps, &half),
-            &CancellationToken::default(),
-        )
-        .unwrap()
-        .unwrap();
         // 5 vanishes on the fiber eps = 1/2; 4 survives through 1 and 2.
-        assert_eq!(support, BTreeSet::from([i(4), i(6)]));
+        let half = Rational::from((1, 2));
+        assert_eq!(
+            support(&rules, &roots, 0, (eps, &half)),
+            Ok(BTreeSet::from([i(4), i(6)]))
+        );
         let three = Rational::from(3);
-        let support = raw_support(
-            &rules,
-            &order,
-            &retained,
-            &roots,
-            (eps, &three),
-            &CancellationToken::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(support, BTreeSet::from([i(4), i(5), i(6)]));
+        assert_eq!(
+            support(&rules, &roots, 0, (eps, &three)),
+            Ok(BTreeSet::from([i(4), i(5), i(6)]))
+        );
     }
 
     #[test]
@@ -356,36 +463,274 @@ mod tests {
             i(1),
             BTreeMap::from([(i(2), atom("raw_support_f(raw_support_eps2)"))]),
         )]);
-        let roots = [i(1)];
-        let (order, retained) = plan(&rules, &roots);
         let one = Rational::from(1);
         assert_eq!(
-            raw_support(
-                &rules,
-                &order,
-                &retained,
-                &roots,
-                (eps, &one),
-                &CancellationToken::default()
-            )
-            .unwrap(),
+            support(&rules, &[i(1)], 0, (eps, &one)),
             Err(Skip::Unsupported)
         );
-        // A child outside the retained set is never part of the support.
-        let rules =
-            BTreeMap::from([(i(1), BTreeMap::from([(i(2), atom("1")), (i(3), atom("2"))]))]);
-        let (order, mut retained) = plan(&rules, &roots);
-        retained.remove(&i(3));
-        let support = raw_support(
+        // A terminal with fewer lines than requested is never part of the
+        // support, and neither is a rule all of whose children are such.
+        let two = Integral(vec![1, 1]);
+        let low = Integral(vec![1, 0]);
+        let rules = BTreeMap::from([
+            (
+                Integral(vec![2, 1]),
+                BTreeMap::from([(two.clone(), atom("1")), (low.clone(), atom("2"))]),
+            ),
+            (Integral(vec![1, 2]), BTreeMap::from([(low.clone(), atom("3"))])),
+        ]);
+        let roots = [Integral(vec![2, 1]), Integral(vec![1, 2])];
+        let (retained, found) = frontier_support(
             &rules,
-            &order,
-            &retained,
             &roots,
+            2,
             (eps, &one),
+            &mut Images::default(),
             &CancellationToken::default(),
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(support, BTreeSet::from([i(2)]));
+        assert_eq!((retained, found), (2, Ok(BTreeSet::from([two.clone()]))));
+        assert_eq!(
+            support(&rules, &roots, 1, (eps, &one)),
+            Ok(BTreeSet::from([two, low]))
+        );
+    }
+
+    #[test]
+    fn a_cycle_is_an_incomplete_reduction() {
+        let eps = symbol!("raw_support::raw_support_eps3");
+        let rules = BTreeMap::from([
+            (i(1), BTreeMap::from([(i(2), atom("1"))])),
+            (i(2), BTreeMap::from([(i(1), atom("1"))])),
+        ]);
+        let one = Rational::from(1);
+        assert!(matches!(
+            frontier_support(
+                &rules,
+                &[i(1)],
+                0,
+                (eps, &one),
+                &mut Images::default(),
+                &CancellationToken::default(),
+            ),
+            Err(crate::Error::IncompleteReduction(_))
+        ));
+    }
+
+    /// The indexed pass, its images kept across passes over a growing graph,
+    /// decides what the original pass over `native::dependency_plan` decided:
+    /// the same retained count and the same support, singular primes skipped
+    /// and unsupported coefficients declined alike.
+    #[test]
+    fn indexed_passes_with_kept_images_decide_as_the_original_pass() {
+        let eps = symbol!("raw_support::raw_support_epsr");
+        let pool = [
+            "1",
+            "-2",
+            "3/7",
+            "raw_support_x",
+            "raw_support_y - 2",
+            "raw_support_x - raw_support_x",
+            "raw_support_epsr - 1/2",
+            "1/(raw_support_x - raw_support_epsr)",
+            "(raw_support_y + raw_support_epsr)^-2",
+            "raw_support_x*raw_support_y/(raw_support_epsr + 3)",
+            "1/2147483647",
+            "raw_support_x^3 - 5/1000000009",
+        ]
+        .map(atom);
+        let unsupported = atom("raw_support_g(raw_support_x)");
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let fibers = [
+            Rational::from((1, 2)),
+            Rational::from(3),
+            Rational::from(-3),
+            Rational::from((5, 1_000_000_007)),
+        ];
+        let context = crate::RunContext::default();
+        let cancellation = CancellationToken::default();
+        let mut compared = (0, 0, 0);
+        for round in 0..24 {
+            // A random order of distinct integrals; rules only point later.
+            let mut nodes = BTreeSet::new();
+            while nodes.len() < 36 {
+                nodes.insert(Integral((0..3).map(|_| next(4) as i16 - 1).collect()));
+            }
+            let mut nodes = nodes.into_iter().collect::<Vec<_>>();
+            for k in (1..nodes.len()).rev() {
+                nodes.swap(k, next(k + 1));
+            }
+            let mut rules = BTreeMap::<Integral, LinearCombination>::new();
+            let grow = |rules: &mut BTreeMap<Integral, LinearCombination>,
+                            next: &mut dyn FnMut(usize) -> usize,
+                            share: usize| {
+                for (k, node) in nodes.iter().enumerate() {
+                    if k + 1 >= nodes.len() || rules.contains_key(node) || next(100) >= share {
+                        continue;
+                    }
+                    let mut terms = BTreeMap::new();
+                    for _ in 0..1 + next(4) {
+                        let child = nodes[k + 1 + next(nodes.len() - k - 1)].clone();
+                        let coefficient = if round % 6 == 5 && next(40) == 0 {
+                            unsupported.clone()
+                        } else {
+                            pool[next(pool.len())].clone()
+                        };
+                        terms.insert(child, coefficient);
+                    }
+                    rules.insert(node.clone(), terms);
+                }
+            };
+            grow(&mut rules, &mut next, 45);
+            let roots = (0..3).map(|_| nodes[next(8)].clone()).collect::<Vec<_>>();
+            let mut kept = fibers.clone().map(|_| Images::default());
+            for _pass in 0..4 {
+                for (fiber, images) in fibers.iter().zip(kept.iter_mut()) {
+                    for minimum_lines in 0..=3 {
+                        let found = frontier_support(
+                            &rules,
+                            &roots,
+                            minimum_lines,
+                            (eps, fiber),
+                            images,
+                            &cancellation,
+                        )
+                        .unwrap();
+                        let (order, retained) =
+                            super::super::dependency_plan(&rules, &roots, minimum_lines, &context)
+                                .unwrap();
+                        let expected = reference_support(
+                            &rules,
+                            &order,
+                            &retained,
+                            &roots,
+                            (eps, fiber),
+                            &cancellation,
+                        )
+                        .unwrap();
+                        assert_eq!(found, (retained.len(), expected.clone()));
+                        match expected {
+                            Ok(_) => compared.0 += 1,
+                            Err(Skip::Singular) => compared.1 += 1,
+                            Err(Skip::Unsupported) => compared.2 += 1,
+                        }
+                    }
+                }
+                // A later pass: some terminals have been searched.
+                grow(&mut rules, &mut next, 30);
+            }
+        }
+        // Every outcome was exercised.
+        assert!(compared.0 > 0 && compared.1 > 0 && compared.2 > 0, "{compared:?}");
+    }
+
+    /// The pass before [`Images`] and [`Graph`], verbatim: the reference the
+    /// indexed pass must reproduce.
+    fn reference_image(
+        rules: &BTreeMap<Integral, LinearCombination>,
+        order: &[Integral],
+        ids: &HashMap<&Integral, usize>,
+        roots: &[Integral],
+        point: &mut Point,
+        cancellation: &CancellationToken,
+    ) -> Result<std::result::Result<Vec<bool>, Skip>> {
+        let field = point.field.clone();
+        let mut row = vec![field.zero(); ids.len()];
+        for (index, root) in roots.iter().enumerate() {
+            if let Some(&id) = ids.get(root) {
+                let weight = draw(&field, point.prime, b"root", &(index as u64).to_le_bytes());
+                row[id] = field.add(&row[id], &weight);
+            }
+        }
+        // `order` lists children before parents: visit parents first, pushing
+        // each nonzero row entry through its rule into the retained children.
+        let mut visited = 0usize;
+        for node in order.iter().rev() {
+            let Some(&id) = ids.get(node) else {
+                continue;
+            };
+            if field.is_zero(&row[id]) {
+                continue;
+            }
+            let Some(terms) = rules.get(node) else {
+                continue;
+            };
+            let weight = row[id];
+            for (child, coefficient) in terms {
+                visited += 1;
+                if visited & 1023 == 0 {
+                    cancellation.check()?;
+                }
+                let Some(&child) = ids.get(child) else {
+                    continue;
+                };
+                let value = match point.eval(coefficient.as_view()) {
+                    Ok(value) => value,
+                    Err(skip) => return Ok(Err(skip)),
+                };
+                let product = field.mul(&weight, &value);
+                row[child] = field.add(&row[child], &product);
+            }
+        }
+        Ok(Ok(row.iter().map(|value| !field.is_zero(value)).collect()))
+    }
+
+    fn reference_support(
+        rules: &BTreeMap<Integral, LinearCombination>,
+        order: &[Integral],
+        retained: &BTreeSet<Integral>,
+        roots: &[Integral],
+        pinned: (Symbol, &Rational),
+        cancellation: &CancellationToken,
+    ) -> Result<std::result::Result<BTreeSet<Integral>, Skip>> {
+        let mut ids = HashMap::default();
+        let mut nodes = Vec::new();
+        for node in order {
+            if retained.contains(node) && !ids.contains_key(node) {
+                ids.insert(node, nodes.len());
+                nodes.push(node);
+            }
+        }
+        let mut nonzero = vec![false; nodes.len()];
+        let mut images = 0;
+        let mut skipped = Skip::Singular;
+        for prime in PRIMES {
+            cancellation.check()?;
+            let mut point = match Point::new(prime, pinned) {
+                Ok(point) => point,
+                Err(skip) => {
+                    skipped = skip;
+                    continue;
+                }
+            };
+            match reference_image(rules, order, &ids, roots, &mut point, cancellation)? {
+                Ok(witnessed) => {
+                    for (all, one) in nonzero.iter_mut().zip(witnessed) {
+                        *all |= one;
+                    }
+                    images += 1;
+                    if images == IMAGES {
+                        break;
+                    }
+                }
+                Err(Skip::Unsupported) => return Ok(Err(Skip::Unsupported)),
+                Err(Skip::Singular) => skipped = Skip::Singular,
+            }
+        }
+        if images < IMAGES {
+            return Ok(Err(skipped));
+        }
+        Ok(Ok(nodes
+            .into_iter()
+            .zip(nonzero)
+            .filter(|(node, nonzero)| *nonzero && !rules.contains_key(*node))
+            .map(|(node, _)| node.clone())
+            .collect()))
     }
 }

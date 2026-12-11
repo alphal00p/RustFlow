@@ -502,6 +502,18 @@
   hit is the exact outcome of an identical search. Its charged bytes count toward the table's 4 GiB graph budget and it
   is released with the family's graph on eviction. The samples' session memos are left to their own (sampled) solves.
   A build's progress report ends with the family memo's charge and its hits, admissions and refusals per table.
+- A raw build's frontier support pass indexes its dependency graph once per pass and keeps its coefficient images for
+  the build (`raw_support::frontier_support`, `raw_support::Images`). The pass cloned every reachable integral into
+  ordered maps (`dependency_plan`), looked each one up again by its integral, and evaluated every visited coefficient
+  at every pass, although a build's later passes run over nearly the same graph: the tail of each level of D186's
+  `part0` build ran 6 to 7 passes over 76,000 to 133,000 retained integrals for a few hundred new rules each, 1.6 to
+  3.0 s apiece and about 30 s of the build, on its owner alone while every sample waited for it. Now one depth-first
+  search over borrowed integrals (the same order as `dependency_plan`) lays out the children of each rule as indices,
+  and an image is evaluated once per distinct coefficient, prime and fiber. The supports are the same: the same points,
+  the same visiting order (so the same singular primes are skipped and the same unsupported coefficients decline), and
+  images that depend only on the coefficient and the point. `indexed_passes_with_kept_images_decide_as_the_original_pass`
+  compares the retained counts and supports with the original pass on random graphs that grow between passes, with
+  singular points, singular coefficients and unsupported ones.
 - A raw symbolic build decides its search frontiers from finite-field images of its coefficients instead of their exact
   expansion (`native::raw_support`). The raw graph keeps no expanded coefficient; the exact frontier expansion (forward
   or backward substitution of every retained rule as a rational function on the builder's regulator fiber, or the
