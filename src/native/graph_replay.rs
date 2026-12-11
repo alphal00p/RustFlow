@@ -450,20 +450,23 @@ fn replay_rows(
                     graph,
                     targets,
                     shape,
-                    &specialized,
+                    specialized,
                     &variables.variables,
                     context,
                     max_work,
                     &mut report,
                 )?;
                 report.modular_seconds = started.elapsed().as_secs_f64();
-                match rows {
+                let specialized = match rows {
                     Ok(rows) => {
                         report.modular = true;
                         return Ok((rows, guards, report));
                     }
-                    Err(reason) => report.declined = Some(reason),
-                }
+                    Err((reason, specialized)) => {
+                        report.declined = Some(reason);
+                        specialized
+                    }
+                };
                 // An exact replay alone specializes too.
                 exact_started = Some((specialization, std::time::Instant::now()));
                 compact::convert(specialized, workers, context)?
@@ -607,18 +610,21 @@ fn assemble(
 }
 
 /// The modular rows of `targets` from their specialized local
-/// coefficients, or why the subgraph must replay exactly.
+/// coefficients, or why the subgraph must replay exactly together with the
+/// coefficients for it. The attempt holds one copy of the coefficients:
+/// each specialized chunk is released once it is dense, and a decline
+/// hands the dense fractions back.
 #[allow(clippy::too_many_arguments)]
 fn modular_rows(
     graph: &RawGraph,
     targets: &[Integral],
     shape: &Shape,
-    specialized: &[Vec<(Polynomial, Polynomial)>],
+    specialized: Vec<Vec<(Polynomial, Polynomial)>>,
     variables: &Arc<Vec<PolyVariable>>,
     context: &RunContext,
     max_work: u128,
     report: &mut ReplayReport,
-) -> Result<std::result::Result<ExactRows, String>> {
+) -> Result<std::result::Result<ExactRows, (String, compact::Specialized)>> {
     let mut active = BTreeSet::new();
     for (numerator, denominator) in specialized.iter().flatten() {
         for polynomial in [numerator, denominator]
@@ -637,17 +643,19 @@ fn modular_rows(
         }
     }
     if active.len() > 1 {
-        return Ok(Err(format!("{} variables", active.len())));
+        return Ok(Err((
+            format!("{} variables", active.len()),
+            compact::Specialized::Polynomials(specialized),
+        )));
     }
     let variable = active.first().copied();
-    let coefficients = specialized
-        .iter()
-        .flatten()
-        .map(|(n, d)| Fraction {
-            numerator: modular::dense(n, variable).expect("one active variable"),
-            denominator: modular::dense(d, variable).expect("one active variable"),
-        })
-        .collect::<Vec<_>>();
+    let mut coefficients = Vec::with_capacity(specialized.iter().map(Vec::len).sum());
+    for chunk in specialized {
+        coefficients.extend(chunk.into_iter().map(|(n, d)| Fraction {
+            numerator: modular::dense(&n, variable).expect("one active variable"),
+            denominator: modular::dense(&d, variable).expect("one active variable"),
+        }));
+    }
 
     // The retained subgraph as a post-ordered program (first children
     // first); leaves in integral order.
@@ -727,7 +735,16 @@ fn modular_rows(
     let started = std::time::Instant::now();
     let rows = match replayed {
         Ok(rows) => rows,
-        Err(decline) => return Ok(Err(format!("{decline:?}"))),
+        Err(decline) => {
+            return Ok(Err((
+                format!("{decline:?}"),
+                compact::Specialized::Dense {
+                    fractions: std::mem::take(&mut program.coefficients),
+                    variables: variables.clone(),
+                    variable,
+                },
+            )));
+        }
     };
     drop(program);
 

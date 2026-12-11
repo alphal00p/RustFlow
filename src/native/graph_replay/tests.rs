@@ -546,6 +546,46 @@ fn grouped_replays_equal_the_copied_rules_replay() {
     }
 }
 
+/// A modular attempt that declines after making the coefficients dense
+/// (starved of proof work), or before (several variables), hands back
+/// coefficients whose exact replay equals the copied rules' replay.
+#[test]
+fn declined_modular_attempts_replay_the_exact_rows() {
+    let context = RunContext::default();
+    let modular = ReplayMode::Modular { minimum_nodes: 0 };
+    let cases = (0..4)
+        .map(|seed| (random_graph(seed + 40, 12, 6, 8, 3, &UNIVARIATE), true))
+        .chain((0..2).map(|seed| (random_graph(seed + 140, 6, 4, 5, 2, &MULTIVARIATE), false)));
+    for ((graph, top), univariate) in cases {
+        for value in [(1, 10), (-3, 7)] {
+            let fiber = fiber(value);
+            for substitution in [BACKWARD, FORWARD] {
+                let shape = Shape::new(&graph, &top, &context).unwrap();
+                let (rows, _, report) = replay_rows(
+                    &graph,
+                    &top,
+                    &shape,
+                    &fiber,
+                    substitution,
+                    &context,
+                    modular,
+                    ReplayBudget::Work(0),
+                )
+                .unwrap();
+                assert!(!report.modular && report.exact_seconds > 0.0, "{report}");
+                let reason = report.declined.as_deref().unwrap();
+                if univariate {
+                    assert_eq!(reason, "Proof", "{report}");
+                } else {
+                    assert!(reason.ends_with("variables"), "{report}");
+                }
+                let expected = reference(&graph, &top, &fiber, substitution, &context).unwrap();
+                assert_eq!(expected, rows, "{substitution:?} at {value:?}");
+            }
+        }
+    }
+}
+
 /// A parked layout is laid out again identically: the replay is unchanged.
 #[test]
 fn parked_replays_lay_out_again_and_replay_the_same_rows() {

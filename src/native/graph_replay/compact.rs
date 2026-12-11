@@ -330,29 +330,80 @@ pub(super) fn specialize(
         .collect()
 }
 
+/// Specialized local coefficients, in order: chunks of integer polynomial
+/// fractions, or the dense fractions a declined modular attempt kept of
+/// them (one active `variable` of `variables`), which
+/// [`modular::sparse`](crate::native::modular_replay::sparse) turns back
+/// into the same polynomials.
+pub(super) enum Specialized {
+    Polynomials(Vec<Vec<(Polynomial, Polynomial)>>),
+    Dense {
+        fractions: Vec<crate::native::modular_replay::Fraction>,
+        variables: Arc<Vec<PolyVariable>>,
+        variable: Option<usize>,
+    },
+}
+
 /// Canonical coefficients of specialized fractions, in the same order; the
-/// chunks are shared with `workers`.
+/// chunks are shared with `workers`, and each is released once converted.
 pub(super) fn convert(
-    specialized: Vec<Vec<(Polynomial, Polynomial)>>,
+    specialized: Specialized,
     workers: Workers<'_>,
     context: &RunContext,
 ) -> Result<Vec<Coefficient>> {
-    let chunks = specialized
-        .into_iter()
-        .map(|chunk| Mutex::new(Some(chunk)))
-        .collect::<Vec<_>>();
-    let converted = workers.map(&chunks, |chunk| -> Result<Vec<Coefficient>> {
+    fn shared<T>(chunks: Vec<T>) -> Vec<Mutex<Option<T>>> {
+        chunks
+            .into_iter()
+            .map(|chunk| Mutex::new(Some(chunk)))
+            .collect()
+    }
+    fn take<T>(chunk: &Mutex<Option<T>>, context: &RunContext) -> Result<T> {
         context.cancellation.check()?;
-        let chunk = chunk
+        Ok(chunk
             .lock()
             .map_err(|_| Error::Reduction("poisoned coefficient chunk".into()))?
             .take()
-            .expect("each chunk is converted once");
-        Ok(chunk
-            .into_iter()
-            .map(|(n, d)| Coefficient::from_num_den(n, d))
-            .collect::<Vec<_>>())
-    });
+            .expect("each chunk is converted once"))
+    }
+    let converted = match specialized {
+        Specialized::Polynomials(specialized) => {
+            workers.map(&shared(specialized), |chunk| -> Result<Vec<Coefficient>> {
+                let chunk: Vec<(Polynomial, Polynomial)> = take(chunk, context)?;
+                Ok(chunk
+                    .into_iter()
+                    .map(|(n, d)| Coefficient::from_num_den(n, d))
+                    .collect::<Vec<_>>())
+            })
+        }
+        Specialized::Dense {
+            fractions,
+            variables,
+            variable,
+        } => {
+            let mut fractions = fractions.into_iter();
+            let dense = std::iter::from_fn(|| {
+                let chunk = fractions.by_ref().take(CHUNK).collect::<Vec<_>>();
+                (!chunk.is_empty()).then_some(chunk)
+            })
+            .collect::<Vec<_>>();
+            workers.map(&shared(dense), |chunk| -> Result<Vec<Coefficient>> {
+                let chunk: Vec<crate::native::modular_replay::Fraction> = take(chunk, context)?;
+                // Variables of the chunk's own, as specialization gives
+                // each helper.
+                let variables = Arc::new(variables.as_ref().clone());
+                let sparse = crate::native::modular_replay::sparse;
+                Ok(chunk
+                    .into_iter()
+                    .map(|f| {
+                        Coefficient::from_num_den(
+                            sparse(&f.numerator, &variables, variable),
+                            sparse(&f.denominator, &variables, variable),
+                        )
+                    })
+                    .collect::<Vec<_>>())
+            })
+        }
+    };
     let mut out = Vec::new();
     for chunk in converted {
         out.extend(chunk?);
