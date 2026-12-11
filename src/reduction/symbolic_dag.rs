@@ -707,16 +707,7 @@ fn detached<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 /// the retained graphs are compact, and between fit grids, when every sample
 /// worker is idle.
 pub(crate) fn trim_allocator() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-        // SAFETY: glibc's malloc_trim only releases free memory.
-        unsafe {
-            malloc_trim(0);
-        }
-    }
+    crate::allocator::trim();
 }
 
 /// Sampled reduction through a shared raw symbolic graph, replayed exactly on

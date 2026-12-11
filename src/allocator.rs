@@ -1,0 +1,220 @@
+//! Returning freed memory to the operating system while a fit runs.
+//!
+//! glibc keeps what a thread frees in that thread's arena. A fit's sample
+//! workers free large replays, graph builds and Frobenius bases in bursts,
+//! while other workers grow their own arenas, so without help the process
+//! holds the sum of every arena's high-water mark instead of what is live:
+//! on D186 and D187 at 16 workers, 2.4 GB of resident memory held 0.5-0.6 GB
+//! of live allocations.
+//!
+//! A [`Trimmer`] runs beside every multi-worker fit. Every [`PERIOD`] it
+//! reads the resident set, and when that has grown by [`GROWTH`] since the
+//! last trim it calls `malloc_trim`, which hands every free page of every
+//! arena back. Growth is the only moment a trim can lower the peak, and a trim
+//! walks every arena under its lock, so the trimmer stays idle while the
+//! resident set holds or shrinks. Values never depend on it: a trim only
+//! returns pages no allocation uses.
+//!
+//! Elsewhere than on Linux with glibc both [`trim`] and the trimmer do
+//! nothing.
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// How often the trimmer reads the resident set.
+const PERIOD: Duration = Duration::from_millis(50);
+/// Resident growth since the last trim that triggers the next one.
+const GROWTH: usize = 32 << 20;
+
+static TRIMS: AtomicU64 = AtomicU64::new(0);
+static TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
+static MAX_TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Trims since the process started and the seconds they took: the total and
+/// the longest single trim.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TrimStats {
+    pub(crate) trims: u64,
+    pub(crate) seconds: f64,
+    pub(crate) max_seconds: f64,
+}
+
+impl std::ops::Sub for TrimStats {
+    type Output = Self;
+    fn sub(self, earlier: Self) -> Self {
+        Self {
+            trims: self.trims - earlier.trims,
+            seconds: self.seconds - earlier.seconds,
+            max_seconds: self.max_seconds,
+        }
+    }
+}
+
+pub(crate) fn stats() -> TrimStats {
+    TrimStats {
+        trims: TRIMS.load(Ordering::Relaxed),
+        seconds: TRIM_NANOS.load(Ordering::Relaxed) as f64 * 1e-9,
+        max_seconds: MAX_TRIM_NANOS.load(Ordering::Relaxed) as f64 * 1e-9,
+    }
+}
+
+/// Return every free page of every allocator arena to the operating system
+/// (glibc only; elsewhere nothing happens).
+pub(crate) fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: glibc's malloc_trim only releases free memory.
+        unsafe {
+            malloc_trim(0);
+        }
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        TRIMS.fetch_add(1, Ordering::Relaxed);
+        TRIM_NANOS.fetch_add(nanos, Ordering::Relaxed);
+        MAX_TRIM_NANOS.fetch_max(nanos, Ordering::Relaxed);
+    }
+}
+
+/// The resident set in bytes, if the platform reports it.
+pub(crate) fn resident_bytes() -> Option<usize> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        const SC_PAGESIZE: std::ffi::c_int = 30;
+        // SAFETY: sysconf only reads a configuration value.
+        let page = usize::try_from(unsafe { sysconf(SC_PAGESIZE) }).ok()?;
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages = statm.split_whitespace().nth(1)?.parse::<usize>().ok()?;
+        pages.checked_mul(page)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        None
+    }
+}
+
+/// The trimmer's stop flag.
+type Stop = Arc<(Mutex<bool>, Condvar)>;
+
+/// A background thread that trims the allocator whenever the resident set
+/// has grown by [`GROWTH`] since the last trim; it stops when dropped.
+pub(crate) struct Trimmer {
+    stop: Stop,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Trimmer {
+    /// Start a trimmer, or `None` where trimming does nothing or no thread
+    /// can be started (the fit then runs without one).
+    pub(crate) fn start() -> Option<Self> {
+        Self::with(PERIOD, GROWTH)
+    }
+
+    fn with(period: Duration, growth: usize) -> Option<Self> {
+        if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+            return None;
+        }
+        let mut floor = resident_bytes()?;
+        let stop: Stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let shared = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("rustflow-trim".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let (flag, wake) = &*shared;
+                let mut stopped = flag.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if *stopped {
+                        return;
+                    }
+                    stopped = wake
+                        .wait_timeout(stopped, period)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0;
+                    if *stopped {
+                        return;
+                    }
+                    let Some(now) = resident_bytes() else {
+                        return;
+                    };
+                    if now >= floor.saturating_add(growth) {
+                        drop(stopped);
+                        trim();
+                        floor = resident_bytes().unwrap_or(now);
+                        stopped = flag.lock().unwrap_or_else(|p| p.into_inner());
+                    } else {
+                        // Whatever the resident set gave back by itself
+                        // lowers the next trigger.
+                        floor = floor.min(now);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Trimmer {
+    fn drop(&mut self) {
+        let (flag, wake) = &*self.stop;
+        *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        wake.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trimmer_trims_on_growth_and_stops_when_dropped() {
+        if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+            assert!(Trimmer::start().is_none());
+            assert!(resident_bytes().is_none());
+            return;
+        }
+        assert!(resident_bytes().is_some_and(|b| b > 0));
+        let before = stats();
+        let trimmer = Trimmer::with(Duration::from_millis(5), 1 << 20).expect("a trimmer");
+        // Free many blocks on another thread, whose arena keeps them, then
+        // grow the resident set here: the trimmer sees the growth and trims.
+        std::thread::spawn(|| drop((0..4096).map(|_| vec![1u8; 4000]).collect::<Vec<_>>()))
+            .join()
+            .unwrap();
+        let grown = vec![1u8; 16 << 20];
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while stats().trims == before.trims && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(grown.iter().all(|b| *b == 1));
+        // Dropping stops and joins the thread.
+        drop(trimmer);
+        let after = stats() - before;
+        assert!(after.trims >= 1, "{after:?}");
+        assert!(after.seconds >= 0.0 && after.max_seconds >= 0.0);
+    }
+
+    #[test]
+    fn trim_keeps_live_allocations() {
+        let live = (0..1024).map(|k| vec![k as u8; 3000]).collect::<Vec<_>>();
+        let freed = (0..1024).map(|k| vec![k as u8; 3000]).collect::<Vec<_>>();
+        drop(freed);
+        trim();
+        assert!(
+            live.iter()
+                .enumerate()
+                .all(|(k, v)| v.iter().all(|b| *b == k as u8))
+        );
+    }
+}
