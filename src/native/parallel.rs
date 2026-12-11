@@ -19,6 +19,13 @@
 //! item runs under the searching thread's captured cooperative budgets, and
 //! results are returned in item order, so the merge is deterministic.
 //!
+//! An item may offer independent parts of its own work to the same board:
+//! every item runs with RustRed's [`rustred::solver::InnerMap`] installed,
+//! through which an exact lift finishes its targets. Such a nested share
+//! follows the same rules: its owner claims its parts until none remain and
+//! waits only for helpers already running one, and parts run with no map
+//! installed, so they offer nothing further.
+//!
 //! Every clone and drop of a Symbolica polynomial writes the reference count
 //! of its shared context, so helpers searching with the owner's solver move
 //! one cache line between all of their cores. A helper therefore searches
@@ -419,14 +426,18 @@ impl<'a> Workers<'a> {
         f: impl Fn(&T, bool) -> R + Sync,
     ) -> Vec<R> {
         let Some(board) = self.board.filter(|_| self.helpers > 0 && items.len() > 1) else {
-            return items.iter().map(|item| f(item, false)).collect();
+            return items
+                .iter()
+                .map(|item| self.with_inner(|| f(item, false)))
+                .collect();
         };
         type Slot<R> = Mutex<Option<Result<R, Box<dyn Any + Send>>>>;
         let slots: Vec<Slot<R>> = items.iter().map(|_| Mutex::new(None)).collect();
         let owner = std::thread::current().id();
         let run = |index: usize| {
             let helper = std::thread::current().id() != owner;
-            let outcome = catch_unwind(AssertUnwindSafe(|| f(&items[index], helper)));
+            let outcome =
+                catch_unwind(AssertUnwindSafe(|| self.with_inner(|| f(&items[index], helper))));
             if let Ok(mut slot) = slots[index].lock() {
                 *slot = Some(outcome);
             }
@@ -473,7 +484,27 @@ impl<'a> Workers<'a> {
     }
 }
 
+/// Runs the independent parts of an exact lift as the items of a share.
+struct Inner<'a>(Workers<'a>);
+
+impl rustred::solver::InnerMap for Inner<'_> {
+    fn run(&self, len: usize, job: &(dyn Fn(usize) + Sync)) {
+        let parts = (0..len).collect::<Vec<_>>();
+        self.0.map(&parts, |&part| job(part));
+    }
+}
+
 impl Workers<'_> {
+    /// Run `f` with RustRed's inner map installed when this search shares
+    /// work, so that an exact lift in `f` offers its parts here too.
+    fn with_inner<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.parallel() {
+            rustred::solver::with_inner_map(&Inner(*self), f)
+        } else {
+            f()
+        }
+    }
+
     /// The fit's board, if this search shares work.
     pub(crate) fn board(&self) -> Option<&Arc<Board>> {
         self.board.filter(|_| self.helpers > 0)
@@ -697,6 +728,41 @@ mod tests {
         let me = std::thread::current().id();
         assert!(threads.iter().all(|t| *t == me || members.contains(t)));
         assert!(board.open.lock().unwrap().is_empty());
+    }
+
+    /// A single shared item (here a lift) offers its own parts to the
+    /// board through RustRed's inner map: idle workers run some of them,
+    /// the parts come back in part order, and nothing nests further.
+    #[test]
+    fn an_items_lift_offers_its_parts_to_idle_workers_in_part_order() {
+        let board = Arc::new(Board::default());
+        let pool = pool(4);
+        board.attach_pool(&pool);
+        let workers = Workers::new(Some(&board), 3);
+        let parts = workers.map(&[64u64], |&count| {
+            rustred::solver::map_inner(count as usize, |part| {
+                let (square, thread) = slow(&(part as u64));
+                let nested = rustred::solver::map_inner(2, |inner| {
+                    (inner, std::thread::current().id())
+                });
+                assert!(nested.iter().all(|(_, t)| *t == thread), "parts do not nest");
+                (square, thread)
+            })
+        });
+        let parts = parts.into_iter().next().unwrap();
+        assert_eq!(
+            parts.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            (0..64u64).map(|v| v * v).collect::<Vec<_>>()
+        );
+        let threads = parts.iter().map(|(_, t)| *t).collect::<HashSet<_>>();
+        assert!(threads.len() > 1, "{threads:?}");
+        assert!(board.open.lock().unwrap().is_empty());
+        // Without helpers, an item's parts run in order on its own thread.
+        let alone = Workers::new(Some(&board), 0).map(&[8u64], |&count| {
+            rustred::solver::map_inner(count as usize, |_| std::thread::current().id())
+        });
+        let me = std::thread::current().id();
+        assert!(alone[0].iter().all(|t| *t == me));
     }
 
     #[test]

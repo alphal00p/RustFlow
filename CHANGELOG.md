@@ -502,6 +502,19 @@
   hit is the exact outcome of an identical search. Its charged bytes count toward the table's 4 GiB graph budget and it
   is released with the family's graph on eviction. The samples' session memos are left to their own (sampled) solves.
   A build's progress report ends with the family memo's charge and its hits, admissions and refusals per table.
+- A shared leaf item offers the independent parts of its exact lift to the fit's board (`native::parallel::Workers`,
+  RustRed's `solver::InnerMap`). Every item of `Workers::map_on` now runs with RustRed's inner map installed, backed by
+  the same board, so a ray lift with the target-block backend can finish its targets on idle and blocked workers: the
+  lift (RustRed `hot-ym/builds`) eliminates its block on its own thread as before, then inverts the diagonal of `L` and
+  solves and rebuilds each target's row as parts of one nested share, combined in target order. A nested share follows
+  the board's rules (its owner claims parts until none remain and waits only for helpers already running one), parts
+  run with no map installed so they offer nothing further, and lifts below 192 source rows finish on their own thread,
+  where the share would cost more than it saves. The weights solve the same triangular system and every rebuilt row
+  passes the same native product check, so the rules are the same whichever thread finished a target. Offline bench
+  of D187's `06ce0523bd1f` family (16 workers): the levels' ray preparation 29.6 to 33.0 s before, 26.0 s after (the
+  20-ray level 4.1 to 4.6 s to 2.0 s); levels bound by one lift's elimination (a 15-ray level at 5.6 s) are unchanged.
+  `an_items_lift_offers_its_parts_to_idle_workers_in_part_order` checks that the parts of one item run on other
+  workers, return in order and do not nest.
 - A raw build keeps one index of its rules for the whole build instead of walking its rule map twice per search round
   (`native::rule_index::RuleIndex`). Before each search, the build checked its graph and collected its leaves
   (`structural_frontier`), then laid the graph out again for the frontier support, both by looking each integral up
