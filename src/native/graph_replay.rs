@@ -24,10 +24,41 @@ use symbolica::domains::factorized_rational_polynomial::{
     FactorizedRationalPolynomial, FromNumeratorAndFactorizedDenominator,
 };
 
+#[cfg(test)]
+mod bench;
+#[cfg(feature = "native")]
+mod cache;
 mod compact;
 mod plan;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "native")]
+mod univariate;
+
+/// Coefficients of a snapshot parsed once for all its fibers.
+#[cfg(feature = "native")]
+pub(crate) use cache::ReplayCache;
+/// Without the native arithmetic nothing is cached.
+#[cfg(not(feature = "native"))]
+#[derive(Default)]
+pub(crate) struct ReplayCache;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether exact replays on this thread use the generic factorized
+    /// arithmetic even in one variable: the reference of the tests and
+    /// benchmarks that compare the two.
+    pub(crate) static GENERIC_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the exact rows may use the univariate arithmetic.
+fn univariate_rows() -> bool {
+    #[cfg(test)]
+    if GENERIC_ROWS.with(|g| g.get()) {
+        return false;
+    }
+    cfg!(feature = "native")
+}
 
 /// How to flatten a raw graph on a fiber.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,10 +316,13 @@ pub(crate) fn replay_graph_groups(
 /// its turn can [`park`](Self::park) its layout meanwhile.
 pub(crate) struct PreparedReplay<'a> {
     graph: &'a RawGraph,
+    /// The snapshot's parsed coefficients, if it keeps them.
+    cache: Option<&'a ReplayCache>,
     groups: Vec<Vec<Integral>>,
     targets: Vec<Integral>,
-    /// The layout, or `None` while parked.
-    shape: Option<Shape>,
+    /// The layout, shared with concurrent replays of the same targets on
+    /// the snapshot, or `None` while parked.
+    shape: Option<Arc<Shape>>,
     /// Retained nodes, distinct retained coefficients, and whether every
     /// target is interned: what the working set is estimated from.
     retained: usize,
@@ -296,9 +330,22 @@ pub(crate) struct PreparedReplay<'a> {
     rooted: bool,
 }
 
-/// Lay out the union of `groups` on `graph`.
+/// Lay out the union of `groups` on `graph`, for itself alone.
+#[cfg(test)]
 pub(crate) fn prepare_replay<'a>(
     graph: &'a RawGraph,
+    groups: &[&[Integral]],
+    context: &RunContext,
+) -> Result<PreparedReplay<'a>> {
+    prepare_cached_replay(graph, None, groups, context)
+}
+
+/// Lay out the union of `groups` on `graph`, sharing the layout through
+/// the snapshot's `cache` with the replays of the same targets that hold
+/// it, and specializing with its parsed coefficients.
+pub(crate) fn prepare_cached_replay<'a>(
+    graph: &'a RawGraph,
+    cache: Option<&'a ReplayCache>,
     groups: &[&[Integral]],
     context: &RunContext,
 ) -> Result<PreparedReplay<'a>> {
@@ -309,9 +356,10 @@ pub(crate) fn prepare_replay<'a>(
         .filter(|t| unique.insert(*t))
         .cloned()
         .collect::<Vec<_>>();
-    let shape = Shape::new(graph, &targets, context)?;
+    let shape = layout(graph, cache, &targets, context)?;
     Ok(PreparedReplay {
         graph,
+        cache,
         groups: groups.iter().map(|g| g.to_vec()).collect(),
         targets,
         retained: shape.retained(),
@@ -338,6 +386,21 @@ fn attempts_modular(retained: usize, rooted: bool, mode: ReplayMode, budget: Rep
         ReplayMode::Exact => false,
     };
     eligible && matches!(budget, ReplayBudget::Work(_))
+}
+
+/// The layout of `targets` on `graph`, shared through `cache`.
+fn layout(
+    graph: &RawGraph,
+    cache: Option<&ReplayCache>,
+    targets: &[Integral],
+    context: &RunContext,
+) -> Result<Arc<Shape>> {
+    #[cfg(feature = "native")]
+    if let Some(cache) = cache {
+        return cache.shape(graph, targets, context);
+    }
+    let _ = cache;
+    Ok(Arc::new(Shape::new(graph, targets, context)?))
 }
 
 impl PreparedReplay<'_> {
@@ -375,8 +438,11 @@ impl PreparedReplay<'_> {
         mode: ReplayMode,
         budget: ReplayBudget,
     ) -> Result<(Vec<RawReplay>, ReplayReport)> {
+        #[cfg(test)]
+        bench::record(self.graph, self.retained, &self.groups, fiber, substitution);
         let Self {
             graph,
+            cache,
             groups,
             targets,
             shape,
@@ -384,10 +450,11 @@ impl PreparedReplay<'_> {
         } = self;
         let shape = match shape {
             Some(shape) => shape,
-            None => Shape::new(graph, &targets, context)?,
+            None => layout(graph, cache, &targets, context)?,
         };
         let (rows, guards, report) = replay_rows(
             graph,
+            cache,
             &targets,
             &shape,
             fiber,
@@ -415,6 +482,7 @@ impl PreparedReplay<'_> {
 #[allow(clippy::too_many_arguments)]
 fn replay_rows(
     graph: &RawGraph,
+    cache: Option<&ReplayCache>,
     targets: &[Integral],
     shape: &Shape,
     fiber: &EpsilonFiber,
@@ -429,9 +497,11 @@ fn replay_rows(
         retained: shape.retained(),
         ..Default::default()
     };
+    // Without a snapshot's cache, this replay parses for itself.
+    let local = ReplayCache::default();
+    let cache = cache.unwrap_or(&local);
     compact::with_workers(context, |workers| {
         let started = std::time::Instant::now();
-        let variables = compact::Variables::new(graph, shape, fiber, context)?;
         // Eligible for a modular attempt, whatever the budget.
         let modular = attempts_modular(
             shape.retained(),
@@ -439,9 +509,11 @@ fn replay_rows(
             mode,
             ReplayBudget::Work(0),
         );
+        let variables = || compact::Variables::new(graph, shape, fiber, context);
         let mut exact_started = None;
-        let coefficients = match budget {
+        let input = match budget {
             ReplayBudget::Work(max_work) if modular => {
+                let variables = variables()?;
                 // The modular attempt and, if it declines, the exact replay
                 // use the same specialized coefficients.
                 let specialized = compact::specialize(graph, shape, &variables, workers, context)?;
@@ -469,19 +541,29 @@ fn replay_rows(
                 };
                 // An exact replay alone specializes too.
                 exact_started = Some((specialization, std::time::Instant::now()));
-                compact::convert(specialized, workers, context)?
+                declined_input(graph, shape, &variables, specialized, workers, context)?
             }
             _ => {
                 report.skipped = modular && budget == ReplayBudget::Skip;
-                compact::coefficients(graph, shape, &variables, workers, context)?
+                direct_input(graph, cache, shape, fiber, workers, context)?.map_or_else(
+                    || -> Result<ExactInput> {
+                        let variables = variables()?;
+                        let coefficients =
+                            compact::coefficients(graph, shape, &variables, workers, context)?;
+                        Ok(ExactInput::Generic(
+                            coefficients,
+                            variables.variables.clone(),
+                        ))
+                    },
+                    Ok,
+                )?
             }
         };
         let rows = exact_rows(
             graph,
             targets,
             shape,
-            coefficients,
-            &variables,
+            input,
             substitution,
             workers,
             context,
@@ -497,6 +579,128 @@ fn replay_rows(
     })
 }
 
+/// The coefficients of an exact replay: canonical coefficients for the
+/// generic arithmetic, or values in one variable for [`univariate`].
+enum ExactInput<'a> {
+    /// Canonical coefficients and their arithmetic variables.
+    Generic(Vec<Coefficient>, Arc<Vec<PolyVariable>>),
+    #[cfg(feature = "native")]
+    Univariate {
+        /// The one variable of the values, or none.
+        variables: Vec<PolyVariable>,
+        table: univariate::Table,
+        coefficients: Values<'a>,
+    },
+    /// Holds the lifetime without the native arithmetic.
+    #[cfg(not(feature = "native"))]
+    #[allow(dead_code)]
+    Never(std::marker::PhantomData<&'a ()>, std::convert::Infallible),
+}
+
+/// The values of the local coefficients in one variable.
+#[cfg(feature = "native")]
+enum Values<'a> {
+    /// Every value, made.
+    Made(Vec<univariate::Value>),
+    /// Values made from the snapshot's parsed coefficients when the rows
+    /// need them, from the factored primitive denominator `ids[c]` of each
+    /// local coefficient `c` (graph coefficient `shape.used[c]`).
+    Lazy {
+        denominators: univariate::Denominators,
+        ids: Vec<u32>,
+        specializer: cache::Specializer<'a>,
+    },
+}
+
+/// The local coefficients of `shape` evaluated directly on `fiber` in one
+/// variable, if the univariate arithmetic applies; `None` if the generic
+/// specialization must run. Only the denominators are specialized and
+/// factored here; each value is made when the rows need it.
+fn direct_input<'a>(
+    graph: &'a RawGraph,
+    cache: &'a ReplayCache,
+    shape: &Shape,
+    fiber: &EpsilonFiber,
+    workers: parallel::Workers<'_>,
+    context: &RunContext,
+) -> Result<Option<ExactInput<'a>>> {
+    #[cfg(feature = "native")]
+    if univariate_rows() {
+        let Some((symbol, denominators)) =
+            cache::denominators(cache, graph, shape, fiber, workers, context)?
+        else {
+            return Ok(None);
+        };
+        let variables = symbol
+            .map(PolyVariable::Symbol)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let arc = Arc::new(variables.clone());
+        return Ok(
+            univariate::factored(denominators, &arc, workers, context)?.map(
+                |(table, denominators, ids)| ExactInput::Univariate {
+                    variables,
+                    table,
+                    coefficients: Values::Lazy {
+                        denominators,
+                        ids,
+                        specializer: cache::Specializer::new(cache, graph, fiber),
+                    },
+                },
+            ),
+        );
+    }
+    let _ = (graph, cache, shape, fiber, workers, context);
+    Ok(None)
+}
+
+/// The coefficients for the exact replay after a declined modular attempt.
+fn declined_input(
+    graph: &RawGraph,
+    shape: &Shape,
+    variables: &compact::Variables,
+    specialized: compact::Specialized,
+    workers: parallel::Workers<'_>,
+    context: &RunContext,
+) -> Result<ExactInput<'static>> {
+    #[cfg(feature = "native")]
+    if univariate_rows()
+        && let compact::Specialized::Dense {
+            fractions,
+            variables: dense_variables,
+            variable,
+        } = specialized
+    {
+        let one = variable
+            .map(|v| dense_variables[v].clone())
+            .into_iter()
+            .collect::<Vec<_>>();
+        let arc = Arc::new(one.clone());
+        return match univariate::values_of(
+            univariate::densified(fractions),
+            &arc,
+            workers,
+            context,
+        )? {
+            Some((table, values)) => Ok(ExactInput::Univariate {
+                variables: one,
+                table,
+                coefficients: Values::Made(values),
+            }),
+            // Specialize again for the generic arithmetic.
+            None => Ok(ExactInput::Generic(
+                compact::coefficients(graph, shape, variables, workers, context)?,
+                variables.variables.clone(),
+            )),
+        };
+    }
+    let _ = (graph, shape);
+    Ok(ExactInput::Generic(
+        compact::convert(specialized, workers, context)?,
+        variables.variables.clone(),
+    ))
+}
+
 /// Exact rows keyed by target, nonzero entries only.
 type ExactRows = BTreeMap<Integral, LinearCombination>;
 
@@ -507,8 +711,7 @@ fn exact_rows(
     graph: &RawGraph,
     targets: &[Integral],
     shape: &Shape,
-    coefficients: Vec<Coefficient>,
-    variables: &compact::Variables,
+    input: ExactInput<'_>,
     substitution: ExactSubstitution,
     workers: parallel::Workers<'_>,
     context: &RunContext,
@@ -534,33 +737,200 @@ fn exact_rows(
         weighted: false,
     })?;
     report.exact_forward = !direction.is_backward();
-    let field = CoefficientField::new(variables.variables.clone());
     let ranks = shape
         .roots
         .iter()
         .filter_map(|r| shape.root_rank(*r))
         .collect::<Vec<_>>();
+    let leaf = |t: u32| graph.integral(shape.nodes[shape.terminals[t as usize] as usize]);
+    let (coefficients, variables) = match input {
+        ExactInput::Generic(coefficients, variables) => {
+            // Canonical coefficients in one variable take the univariate
+            // arithmetic too.
+            #[cfg(feature = "native")]
+            if univariate_rows()
+                && let Ok(variable) = univariate::active_variable(&coefficients)
+                && let Some((table, values)) = univariate::values(&coefficients, variable)
+            {
+                drop(coefficients);
+                let one = variable
+                    .map(|v| variables[v].clone())
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let terms = univariate_terms(
+                    shape,
+                    direction,
+                    &ranks,
+                    &one,
+                    &table,
+                    Values::Made(values),
+                    &leaf,
+                    workers,
+                    context,
+                )?;
+                return Ok(exact_rows_of(
+                    targets,
+                    shape,
+                    &CoefficientField::new(variables),
+                    terms,
+                ));
+            }
+            (coefficients, variables)
+        }
+        #[cfg(feature = "native")]
+        ExactInput::Univariate {
+            variables,
+            table,
+            coefficients,
+        } => {
+            let terms = univariate_terms(
+                shape,
+                direction,
+                &ranks,
+                &variables,
+                &table,
+                coefficients,
+                &leaf,
+                workers,
+                context,
+            )?;
+            let field = CoefficientField::new(Arc::new(variables));
+            return Ok(exact_rows_of(targets, shape, &field, terms));
+        }
+        #[cfg(not(feature = "native"))]
+        ExactInput::Never(_, never) => match never {},
+    };
+    let field = CoefficientField::new(variables.clone());
     let rows = if direction.is_backward() {
         compact::backward(shape, coefficients, &field, &ranks, context)?
     } else {
-        let rows = compact::forward_rows(
-            shape,
-            &coefficients,
-            &variables.variables,
-            &ranks,
-            workers,
-            context,
-        )?;
+        let rows =
+            compact::forward_rows(shape, &coefficients, &variables, &ranks, workers, context)?;
         drop(coefficients);
         rows
     };
-    let leaf = |t: u32| graph.integral(shape.nodes[shape.terminals[t as usize] as usize]);
     let terms = workers.map(&rows, |row| {
         row.iter()
             .map(|(t, c)| (leaf(*t), coefficient_atom(c)))
             .collect::<LinearCombination>()
     });
     drop(rows);
+    Ok(exact_rows_of(targets, shape, &field, terms))
+}
+
+/// The rows of the retained `ranks` in the univariate arithmetic, as
+/// combinations of leaves.
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+fn univariate_terms(
+    shape: &Shape,
+    direction: substitution::Direction,
+    ranks: &[u32],
+    variables: &[PolyVariable],
+    table: &univariate::Table,
+    coefficients: Values<'_>,
+    leaf: &(dyn Fn(u32) -> Integral + Sync),
+    workers: parallel::Workers<'_>,
+    context: &RunContext,
+) -> Result<Vec<LinearCombination>> {
+    let rows = match coefficients {
+        Values::Made(values) if direction.is_backward() => {
+            univariate::backward_values(shape, table, values, ranks, context)?
+        }
+        Values::Lazy {
+            denominators,
+            ids,
+            mut specializer,
+        } if direction.is_backward() => univariate::backward(
+            shape,
+            table,
+            ids.len(),
+            |ws, c| {
+                let fraction = specializer.fraction(shape.used[c]);
+                univariate::made(table, &denominators, ws, ids[c], fraction)
+            },
+            ranks,
+            context,
+        )?,
+        Values::Made(values) => {
+            univariate::forward_rows(shape, table, &values, ranks, workers, context)?
+        }
+        Values::Lazy {
+            denominators,
+            ids,
+            specializer,
+        } => {
+            // Forward rows read every coefficient from every root at once.
+            let values = made_values(
+                shape,
+                table,
+                &denominators,
+                &ids,
+                specializer,
+                workers,
+                context,
+            )?;
+            univariate::forward_rows(shape, table, &values, ranks, workers, context)?
+        }
+    };
+    let rows = univariate::atoms(rows, table, variables, workers, context)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|(t, a)| (leaf(t), a))
+                .collect::<LinearCombination>()
+        })
+        .collect())
+}
+
+/// Every lazy value, shared with `workers` in chunks.
+#[cfg(feature = "native")]
+fn made_values(
+    shape: &Shape,
+    table: &univariate::Table,
+    denominators: &univariate::Denominators,
+    ids: &[u32],
+    specializer: cache::Specializer<'_>,
+    workers: parallel::Workers<'_>,
+    context: &RunContext,
+) -> Result<Vec<univariate::Value>> {
+    const CHUNK: usize = 256;
+    let ranges = (0..ids.len())
+        .step_by(CHUNK)
+        .map(|start| start..(start + CHUNK).min(ids.len()))
+        .collect::<Vec<_>>();
+    let template = specializer.another();
+    let mut owner = (specializer, univariate::Workspace::default());
+    let chunks = workers.map_with(
+        &ranges,
+        &mut owner,
+        || (template.another(), univariate::Workspace::default()),
+        |(specializer, ws), range| -> Result<Vec<univariate::Value>> {
+            context.cancellation.check()?;
+            Ok(range
+                .clone()
+                .map(|c| {
+                    let fraction = specializer.fraction(shape.used[c]);
+                    univariate::made(table, denominators, ws, ids[c], fraction)
+                })
+                .collect())
+        },
+    );
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in chunks {
+        out.extend(chunk?);
+    }
+    Ok(out)
+}
+
+/// Rows keyed by target from the rows of the retained roots, in order.
+fn exact_rows_of(
+    targets: &[Integral],
+    shape: &Shape,
+    field: &CoefficientField,
+    terms: Vec<LinearCombination>,
+) -> ExactRows {
     let mut terms = terms.into_iter();
     let mut out = ExactRows::new();
     for (target, root) in targets.iter().zip(&shape.roots) {
@@ -573,7 +943,7 @@ fn exact_rows(
         };
         out.insert(target.clone(), row);
     }
-    Ok(out)
+    out
 }
 
 fn assemble(

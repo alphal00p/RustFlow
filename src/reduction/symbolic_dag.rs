@@ -106,6 +106,11 @@ const TRIM_REPLAY: usize = 32_768;
 /// of every search, and every searched integral, in compact form.
 pub(crate) struct RawDag {
     pub(crate) graph: RawGraph,
+    // The graph's coefficients parsed for replay, filled by the first
+    // replays that need them and shared by every fiber's replay of this
+    // snapshot (no fiber-dependent data), and the layouts its running
+    // replays share.
+    replay: crate::native::ReplayCache,
     // Digests of the request sets already searched together. A searched leaf
     // without a rule is not final: like a sampled session, which searches
     // requested residuals again, a new request containing it searches it
@@ -125,6 +130,7 @@ impl RawDag {
         let bytes = graph.footprint() + 64 * requests.len();
         Self {
             graph,
+            replay: Default::default(),
             requests,
             bytes,
         }
@@ -1101,8 +1107,13 @@ impl<'a> DagBackend<'a> {
     ) -> Result<Option<(RawReplay, ReplayReport)>> {
         let union = targets.iter().chain(next).cloned().collect::<Vec<_>>();
         let key = request_key(&union);
-        let replayed = crate::native::prepare_replay(&dag.graph, &[targets, next], context)
-            .and_then(|prepared| self.replay_admitted(entry, prepared, key, fiber, context));
+        let replayed = crate::native::prepare_cached_replay(
+            &dag.graph,
+            Some(&dag.replay),
+            &[targets, next],
+            context,
+        )
+        .and_then(|prepared| self.replay_admitted(entry, prepared, key, fiber, context));
         let (mut replays, report) = match replayed {
             Ok(replayed) => replayed,
             Err(error) => {
@@ -1261,12 +1272,16 @@ impl<'a> DagBackend<'a> {
             let (replayed, report) = match joint {
                 Some(joint) => joint,
                 None => {
-                    let mut replays =
-                        crate::native::prepare_replay(&dag.graph, &[targets], context)
-                            .and_then(|prepared| {
-                                self.replay_admitted(&entry, prepared, key, &fiber, context)
-                            })
-                            .map_err(|e| self.fail(e))?;
+                    let mut replays = crate::native::prepare_cached_replay(
+                        &dag.graph,
+                        Some(&dag.replay),
+                        &[targets],
+                        context,
+                    )
+                    .and_then(|prepared| {
+                        self.replay_admitted(&entry, prepared, key, &fiber, context)
+                    })
+                    .map_err(|e| self.fail(e))?;
                     (replays.0.pop().expect("one group"), replays.1)
                 }
             };
