@@ -50,9 +50,11 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The budget of a fit that sets none: the heavy phases of the D186 and
-/// D187 fits at 16 workers. See [`configured_budget`].
-pub(crate) const DEFAULT_BUDGET: usize = 384 << 20;
+/// The budget of a fit that sets none: at 16 workers the D186 and D187
+/// fits wait for it only rarely (their peaks are set by memory outside the
+/// governed phases, see `docs/usage.md`), while it still bounds how many
+/// heavy working sets overlap. See [`configured_budget`].
+pub(crate) const DEFAULT_BUDGET: usize = 512 << 20;
 
 /// The environment variable that overrides the budget: bytes, or a number
 /// with a `K`, `M` or `G` suffix (binary units); `0` or `off` disables

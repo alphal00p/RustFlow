@@ -282,19 +282,25 @@ runs, and a fit's results do not depend on the budget.
 
 The budget is `RUSTFLOW_MEMORY_BUDGET`, read when a fit starts: bytes, or a
 number with a `K`, `M` or `G` suffix (binary units); `0` or `off` admits every
-phase at once. Without it the budget is 384 MiB. It is a process setting, not
+phase at once. Without it the budget is 512 MiB. It is a process setting, not
 a `FlowOptions` field, because it never changes values and the options' debug
 form identifies archived fits. A fit's progress log ends with a line
 `memory governor (budget ...)` that counts its admissions, those that waited
 and for how long, and the most bytes reserved at once.
 
-The budget bounds the working sets of these phases, not what a flow holds
-across waits: the bases and exact preparations a flow keeps while its
-recursive boundary children run, the fit's retained graphs and the search
-memos of graph builds stay outside it, and so does memory C libraries
+The budget bounds the working sets of these phases, and what a flow keeps
+of them across waits: the retained stream of an infinity basis stays charged
+until its boundary match ends, and a full endpoint basis stays admitted
+until it is dropped. The exact preparations and other state a flow keeps
+while its recursive boundary children run, the fit's retained graphs and the
+search memos of graph builds stay outside it, and so does memory C libraries
 allocate (MPFR limbs are counted in the estimates of the phases that make
-them). The process's peak is therefore the memory held at that time plus at
-most about the budget.
+them). The process's peak is therefore the memory held at that time plus
+about the budget: admissions nested in another, and charges, may go past it
+(the progress line reports the most bytes reserved). On the 16-worker D186
+and D187 fits the memory outside the governed phases sets the peak, and
+budgets from 256 MiB to unlimited give the same peak within the run-to-run
+spread; smaller budgets only add waiting.
 
 ## External Higgs-plus-jet mathematics
 
