@@ -90,9 +90,12 @@ impl PreparedFlow {
                 "guard": guard,
                 "order": order,
                 "seconds": started.elapsed().as_secs_f64(),
-                "skeleton_seconds": parts[0],
-                "basis_seconds": parts[1],
-                "sums_seconds": parts[2],
+                "weights_seconds": parts[0],
+                "preparation_seconds": parts[1],
+                "skeleton_seconds": parts[2],
+                "order_seconds": parts[3],
+                "basis_seconds": parts[4],
+                "sums_seconds": parts[5],
                 "targets": self.reduced.targets.len(),
                 "masters": self.reduced.basis.len(),
             })
@@ -109,8 +112,9 @@ impl PreparedFlow {
 
     /// The largest divergent-bucket factor digits of the targets at `eps`
     /// ([`frobenius::divergent_factor_digits`]), the projection order they
-    /// were read at, and the seconds of the order-one basis, the basis at
-    /// that order and the factor sums, for the trace.
+    /// were read at, and for the trace the seconds of the weights, the
+    /// preparation, the order-one basis, the projection order, the basis at
+    /// that order and the factor sums.
     ///
     /// The endpoint basis is evaluated at the working precision and only to
     /// the order the projection reads ([`frobenius::limit_projection_order`]).
@@ -119,18 +123,26 @@ impl PreparedFlow {
         eps: &Rational,
         options: &FlowOptions,
         context: &RunContext,
-    ) -> Result<(Option<f64>, usize, [f64; 3])> {
-        let started = std::time::Instant::now();
+    ) -> Result<(Option<f64>, usize, [f64; 6])> {
+        let mut parts = [0.0; 6];
+        let mut started = std::time::Instant::now();
+        let mut lap = |part: usize| {
+            parts[part] = started.elapsed().as_secs_f64();
+            started = std::time::Instant::now();
+        };
         let weights = self.target_weights();
+        lap(0);
         let working = transport_profile::working_precision(options)?;
         let parameters =
             ahash::HashMap::from_iter([(Atom::var(self.family.epsilon), working.rational(eps))]);
         let preparation = self
             .frobenius_preparations
             .get(&self.system, false, context)?;
+        lap(1);
         let mut skeleton =
             preparation.evaluate_with_fixed_sums(working, &parameters, 1, context)?;
         self.lift_exponents(&mut skeleton, false)?;
+        lap(2);
         let order = frobenius::limit_projection_order(
             &skeleton,
             &weights,
@@ -138,7 +150,7 @@ impl PreparedFlow {
             self.system.variable,
             options.series_order,
         );
-        let skeleton_seconds = started.elapsed().as_secs_f64();
+        lap(3);
         let basis = if order <= 1 {
             skeleton
         } else {
@@ -148,7 +160,7 @@ impl PreparedFlow {
             self.lift_exponents(&mut basis, false)?;
             basis
         };
-        let basis_seconds = started.elapsed().as_secs_f64() - skeleton_seconds;
+        lap(4);
         let factor_digits = frobenius::divergent_factor_digits(
             &basis,
             &weights,
@@ -156,12 +168,8 @@ impl PreparedFlow {
             self.system.variable,
             &parameters,
         )?;
-        let sums_seconds = started.elapsed().as_secs_f64() - skeleton_seconds - basis_seconds;
-        Ok((
-            factor_digits,
-            order,
-            [skeleton_seconds, basis_seconds, sums_seconds],
-        ))
+        lap(5);
+        Ok((factor_digits, order, parts))
     }
 }
 
