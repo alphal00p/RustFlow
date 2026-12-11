@@ -1512,9 +1512,9 @@ pub(crate) trait SeriesSystem {
     fn certified_step_radius(
         &self,
         _chart: &Self::Chart,
-        _values: &[C],
+        _coefficients: &[Vec<C>],
+        _step: &C,
         _tolerance: &Float,
-        _cap: &Float,
     ) -> Option<Float> {
         None
     }
@@ -1750,11 +1750,11 @@ impl SeriesSystem for CompiledSystem {
     fn certified_step_radius(
         &self,
         chart: &Self::Chart,
-        values: &[C],
+        coefficients: &[Vec<C>],
+        step: &C,
         tolerance: &Float,
-        cap: &Float,
     ) -> Option<Float> {
-        chart.predicted_radius(self.p, values, tolerance, cap)
+        chart.predicted_radius(self.p, coefficients, step, tolerance)
     }
     fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
         #[cfg(feature = "native")]
@@ -2511,7 +2511,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                     if SKIP_CERTIFIED_PROPOSAL.with(|skip| skip.get()) {
                         return None;
                     }
-                    system.certified_step_radius(&chart, &values, &tolerance, &cap)
+                    system.certified_step_radius(&chart, &coefficients, &step, &tolerance)
                 });
                 if let (Some(serde_json::Value::Object(map)), Some(radius)) =
                     (&mut trace, &certified)
