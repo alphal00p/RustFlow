@@ -195,9 +195,9 @@ impl OrdinaryResidualChart {
     pub(super) fn predicted_radius(
         &self,
         p: Precision,
-        values: &[C],
+        coefficients: &[Vec<C>],
+        step: &C,
         tolerance: &Float,
-        cap: &Float,
     ) -> Option<Float> {
         match self {
             Self::Complete(_) => None,
@@ -206,7 +206,7 @@ impl OrdinaryResidualChart {
                 .proof
                 .borrow()
                 .as_ref()?
-                .predicted_radius(p, values, tolerance, cap),
+                .predicted_radius(p, coefficients, step, tolerance),
         }
     }
 

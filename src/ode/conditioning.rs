@@ -308,6 +308,11 @@ pub(crate) fn check_balls(
     let mut worst = f64::NEG_INFINITY;
     for (index, (ball, value)) in balls.zip(values).enumerate() {
         let center = C::new(ball.re.center.clone(), ball.im.center.clone());
+        // On Taylor charts the fixed-width balls (`native`) and the values
+        // (`ode::fixed_taylor`) sum the same stored coefficients by the same
+        // Horner steps, each rounded once to nearest, so `delta` is zero or
+        // about zero by construction and no longer an independent check of
+        // the values; the radius still measures their conditioning.
         let delta = p.sub(&center, value);
         let radius = ball.re.radius + ball.im.radius + delta.re.norm() + delta.im.norm();
         if !radius.is_finite() {

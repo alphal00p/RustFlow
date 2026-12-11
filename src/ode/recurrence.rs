@@ -143,6 +143,137 @@ fn log2_series(a: &[Scaled], x: f64, from: usize) -> f64 {
     }
 }
 
+/// A complex value `(re + i im) 2^e` with `max(|re|, |im|)` in `[1/2, 1)`,
+/// or zero (both parts zero), for the prediction's value estimate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScaledComplex {
+    re: f64,
+    im: f64,
+    e: i64,
+}
+
+impl ScaledComplex {
+    const ZERO: Self = Self {
+        re: 0.0,
+        im: 0.0,
+        e: 0,
+    };
+    /// Parts more than `2^DROP` below the larger one are dropped.
+    const DROP: i64 = 1000;
+
+    /// `2^d`, or zero below `2^-DROP` (`d` at most 1023).
+    fn pow2(d: i64) -> f64 {
+        debug_assert!(d <= 1023);
+        if d < -Self::DROP {
+            0.0
+        } else {
+            f64::from_bits(((d + 1023) as u64) << 52)
+        }
+    }
+
+    /// `(re + i im) 2^e` brought to the form; `re` and `im` finite and at
+    /// most `2^1000` apart in magnitude after their exact alignment.
+    fn normalized(re: f64, im: f64, e: i64) -> Self {
+        let m = re.abs().max(im.abs());
+        // A subnormal remainder of a cancellation is dropped like any part
+        // more than `2^DROP` below the terms it came from.
+        if m < f64::MIN_POSITIVE {
+            return Self::ZERO;
+        }
+        // `m = f 2^k` with `f` in `[1/2, 1)`. Products and sums of the form
+        // stay below 4, so `2^-k` is a normal double and the scaling exact.
+        let k = ((m.to_bits() >> 52) & 0x7ff) as i64 - 1022;
+        let s = f64::from_bits(((1023 - k) as u64) << 52);
+        Self {
+            re: re * s,
+            im: im * s,
+            e: e + k,
+        }
+    }
+
+    /// The value nearest `z` in the form, or `None` when it is not finite.
+    fn of(z: &C) -> Option<Self> {
+        let part = |x: &Float| {
+            let raw = x.as_raw();
+            if raw.is_zero() {
+                Some(None)
+            } else if raw.is_finite() {
+                let (m, e) = raw.to_f64_exp();
+                Some(Some((m, i64::from(e))))
+            } else {
+                None
+            }
+        };
+        match (part(&z.re)?, part(&z.im)?) {
+            (None, None) => Some(Self::ZERO),
+            (Some((m, e)), None) => Some(Self::normalized(m, 0.0, e)),
+            (None, Some((m, e))) => Some(Self::normalized(0.0, m, e)),
+            (Some((a, ea)), Some((b, eb))) => {
+                let e = ea.max(eb);
+                Some(Self::normalized(
+                    a * Self::pow2(ea - e),
+                    b * Self::pow2(eb - e),
+                    e,
+                ))
+            }
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self.re == 0.0 && self.im == 0.0
+    }
+
+    fn mul(self, other: Self) -> Self {
+        Self::normalized(
+            self.re * other.re - self.im * other.im,
+            self.re * other.im + self.im * other.re,
+            self.e + other.e,
+        )
+    }
+
+    fn add(self, other: Self) -> Self {
+        if self.is_zero() {
+            return other;
+        }
+        if other.is_zero() {
+            return self;
+        }
+        let (high, low) = if self.e >= other.e {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let s = Self::pow2(low.e - high.e);
+        Self::normalized(high.re + low.re * s, high.im + low.im * s, high.e)
+    }
+
+    /// `log2 max(|re|, |im|)`, minus infinity for zero.
+    fn log2(self) -> f64 {
+        if self.is_zero() {
+            f64::NEG_INFINITY
+        } else {
+            self.re.abs().max(self.im.abs()).log2() + self.e as f64
+        }
+    }
+}
+
+/// `Σ_k a_k 2^(k x)` by Horner's rule in [`ScaledComplex`]: within
+/// `γ Σ_k |a_k| 2^(k x)` of the exact sum of the stored terms, `γ` the
+/// usual `4 (n + 1) 2^-53` for `n + 1` terms (each step one complex product
+/// by a real and one sum, both renormalized exactly).
+fn scaled_series(a: &[ScaledComplex], x: f64) -> ScaledComplex {
+    let whole = x.floor();
+    let (factor, shift) = ((x - whole).exp2(), whole as i64);
+    let mut s = ScaledComplex::ZERO;
+    for &term in a.iter().rev() {
+        if !s.is_zero() {
+            s = ScaledComplex::normalized(s.re * factor, s.im * factor, s.e + shift);
+        }
+        s = s.add(term);
+    }
+    s
+}
+
 fn bounded(value: &C, exponent: i32) -> bool {
     [&value.re, &value.im].into_iter().all(|x| {
         x.is_finite()
@@ -435,18 +566,36 @@ fn accumulate_tail(
 }
 
 /// The fraction `2^PREDICTION_MARGIN_LOG2` of its budget that
-/// [`Certificate::predicted_radius`] aims a first step at. The certificate
-/// bounds a chart's defect, and the error a chart leaves in the transported
-/// values follows the defect it is accepted at; endpoint matching after the
-/// transport cancels divergent combinations of those values far below the
-/// check tolerance. Aimed at a quarter of the budget, charts sat near it
-/// where a halved rejected trial used to sit far inside it: 11 heavy D186
-/// and D187 replays ended 60.7 digits accurate at worst instead of 64.1, and
-/// the D187 production fit took 30 auxiliary-mass retries instead of 16.
-/// Each factor `2^-16` shortens a step by `2^(-16/N)` at order `N` and gains
-/// about 4.5 digits; at `2^-32` the replays end at least as accurately as
-/// with the old proposals in 6 of 7 transports for 7% more charts.
+/// [`Certificate::predicted_radius`] aims the high-order tail of a first
+/// step's defect at. The certificate bounds a chart's defect, and the
+/// truncation error a chart leaves in the transported values follows the
+/// tail it is accepted at; endpoint matching after the transport cancels
+/// divergent combinations of those values far below the check tolerance.
+/// With the whole bound aimed at a quarter of the budget, the D187
+/// production fit took 30 auxiliary-mass retries instead of 16. Each factor
+/// `2^-16` shortens a step by `2^(-16/N)` at order `N`: on 11 heavy D186 and
+/// D187 replays (order 189, 415 bits) the tail aimed at `2^-8`, `2^-16`,
+/// `2^-32` and `2^-48` takes 288, 292, 303 and 316 charts, none rejected,
+/// and ends 36.5, 38.7, 43.4 and 47.9 digits accurate at worst against a
+/// replay aimed at `2^-150`.
 pub(super) const PREDICTION_MARGIN_LOG2: f64 = -32.0;
+
+/// The fraction of its budget that the prediction aims the low-order part of
+/// the bound at: the stored recurrence's discrepancy and rounding, which
+/// shrink only linearly with the step and leave the transported values at
+/// the working precision whatever the step. Aiming them at
+/// `2^PREDICTION_MARGIN_LOG2` too would ask for a step below the rounding
+/// floor whenever the tolerance is less than `2^32` units of the working
+/// precision away (guards below about 18 digits), and collapse the steps.
+pub(super) const ROUNDING_MARGIN_LOG2: f64 = -2.0;
+
+/// The prediction never proposes less than `2^-PREDICTION_FLOOR_BITS` of the
+/// tail and pole proposals: below that it leaves them unchanged. With the
+/// transport's [`LOCAL_TRIALS`](crate::ode) halvings counted from the
+/// unshortened proposal, a chart that cannot meet its tolerance then ends
+/// with the same accuracy error at the same smallest trial as without a
+/// prediction, never at a step that rounds back to its center.
+pub(super) const PREDICTION_FLOOR_BITS: u32 = 31;
 
 #[cfg(test)]
 thread_local! {
@@ -454,7 +603,7 @@ thread_local! {
     /// the MPFR balls by forcing the latter.
     pub(crate) static FORCE_BALL_CERTIFICATE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// Benchmarks compare step predictions at other margins (log2 of the
+    /// Benchmarks compare step predictions at other tail aims (log2 of the
     /// budget fraction); `None` keeps `PREDICTION_MARGIN_LOG2`.
     pub(crate) static PREDICTION_MARGIN: std::cell::Cell<Option<f64>> =
         const { std::cell::Cell::new(None) };
@@ -1017,27 +1166,36 @@ impl Certificate {
         }
     }
 
-    /// The largest radius `r <= cap` at which the certificate's own model
-    /// of [`Self::bounds`] predicts that every row meets
-    /// `2^PREDICTION_MARGIN_LOG2` (`2^-32`) of its budget, `tolerance` times the larger
-    /// of one and a lower estimate `|y_i(0)| - Σ_{k >= 1} |P_k| r^k` of the
-    /// endpoint value; `None` when no radius down to `2^-SEARCH_BITS` of the
-    /// cap is predicted to pass. Like `bounds`, `r` and `cap` measure a step
-    /// by `|re| + |im|`, and like `source::bounds_fit_budget` the value scale
-    /// is the larger of `|re|` and `|im|`.
+    /// The largest radius `r <= cap`, `cap = |step.re| + |step.im|`, at which
+    /// the certificate's own model of [`Self::bounds`] predicts that every
+    /// row meets its budget, `tolerance` times the larger of one and the
+    /// endpoint value `|y_i(r u)|`, `u = step / cap`, with the high-order tail
+    /// aimed at `2^PREDICTION_MARGIN_LOG2` of it and the low-order part at
+    /// `2^ROUNDING_MARGIN_LOG2`; `None` when no radius down to
+    /// `2^-PREDICTION_FLOOR_BITS` of the cap is predicted to pass. Like
+    /// `bounds`, `r` and `cap` measure a step by `|re| + |im|`, and like
+    /// `source::bounds_fit_budget` the value scale is the larger of `|re|`
+    /// and `|im|`. `coefficients` are the chart's Taylor coefficients
+    /// (indexed by power and component) and `step` the proposal to shorten.
     ///
     /// The model is `bounds` itself in f64 logarithms: the high-order tail
     /// `r^N Σ |T_s| r^s` is the leading part of the differential defect at
     /// every point of the disk, coupling included, and the low-order part is
-    /// the rounding of the stored recurrence. It is a prediction only: it
-    /// chooses a step to try, never accepts one, and its rounding only moves
-    /// the proposal.
+    /// the rounding of the stored recurrence. The endpoint value is the
+    /// Taylor polynomial along the step, summed in f64 with an exponent
+    /// (`scaled_series`); when its rounding allowance `4 (N + 1) 2^-53 Σ |P_k|
+    /// r^k` leaves nothing of it, the lower estimate `|y_i(0)| - Σ_{k >= 1}
+    /// |P_k| r^k` stands in. The trials measure their budgets with the same
+    /// endpoint values at the working precision, so a growing solution keeps
+    /// the budget that grows with it. It is a prediction only: it chooses a
+    /// step to try, never accepts one, and its rounding only moves the
+    /// proposal.
     pub(super) fn predicted_radius(
         &self,
         p: Precision,
-        values: &[C],
+        coefficients: &[Vec<C>],
+        step: &C,
         tolerance: &Float,
-        cap: &Float,
     ) -> Option<Float> {
         #[cfg(test)]
         let margin = PREDICTION_MARGIN
@@ -1045,13 +1203,36 @@ impl Certificate {
             .unwrap_or(PREDICTION_MARGIN_LOG2);
         #[cfg(not(test))]
         let margin = PREDICTION_MARGIN_LOG2;
-        const SEARCH_BITS: f64 = 64.0;
         // A proposal within 1.1% of the predicted radius.
         const RESOLUTION_LOG2: f64 = 1.0 / 64.0;
         let n = self.rows.len();
-        if values.len() != n || self.solution_norms.len() != n {
+        let values = coefficients.first()?;
+        if values.len() != n
+            || self.solution_norms.len() != n
+            || coefficients.iter().any(|row| row.len() != n)
+        {
             return None;
         }
+        let cap = step.re.norm() + step.im.norm();
+        // `P_k u^k` per component, `u = step / cap` (`|u|_1 = 1`).
+        let direction = {
+            let s = ScaledComplex::of(step)?;
+            let (m, e) = cap.as_raw().to_f64_exp();
+            if s.is_zero() || !m.is_finite() || m == 0.0 {
+                return None;
+            }
+            ScaledComplex::normalized(s.re / m, s.im / m, s.e - i64::from(e))
+        };
+        let mut along = vec![Vec::with_capacity(coefficients.len()); n];
+        let mut power = ScaledComplex::normalized(1.0, 0.0, 0);
+        for row in coefficients {
+            for (series, c) in along.iter_mut().zip(row) {
+                series.push(ScaledComplex::of(c)?.mul(power));
+            }
+            power = power.mul(direction);
+        }
+        // `log2 (4 (N + 1) 2^-53)`, the relative allowance of the f64 sums.
+        let allowance = (4.0 * coefficients.len() as f64).log2() - 53.0;
         let logs = |a: &[Float]| a.iter().map(scaled).collect::<Vec<_>>();
         let solution = self
             .solution_norms
@@ -1135,7 +1316,9 @@ impl Certificate {
                 .zip(&derivative)
                 .zip(&center)
                 .zip(&solution)
-                .all(|(((row, derivative), center), own)| {
+                .zip(&along)
+                .zip(&y)
+                .all(|(((((row, derivative), center), own), along), majorant)| {
                     let q = log2_series(derivative, x, 0);
                     let d = log2_series(&row.denominator.0, x, 0);
                     let division_error = division + q;
@@ -1160,31 +1343,47 @@ impl Certificate {
                             .sum::<f64>()
                     };
                     let denominator = lower(row.expanded.0, &row.expanded.1, x).max(factored);
-                    let bound = log2_add(low, high) - denominator + x;
-                    // The larger of one and `|y(0)| - Σ_{k >= 1} |P_k| r^k`.
+                    // The tail aimed at `2^margin` of the budget, the rounding
+                    // part at `2^ROUNDING_MARGIN_LOG2`.
+                    let bound = log2_add(low - ROUNDING_MARGIN_LOG2, high - margin)
+                        - denominator
+                        + x;
+                    // The endpoint value `|y(r u)|` less the rounding of its
+                    // f64 sum, or the lower estimate `|y(0)| - Σ_{k >= 1}
+                    // |P_k| r^k`, whichever is larger.
                     let moved = log2_series(own, x, 1) - center;
-                    let value = if moved < 0.0 {
+                    let estimate = if moved < 0.0 {
                         center + (-(moved.exp2())).ln_1p() / std::f64::consts::LN_2
                     } else {
                         f64::NEG_INFINITY
                     };
-                    bound <= tolerance + value.max(0.0) + margin
+                    let summed = scaled_series(along, x).log2();
+                    let error = majorant + allowance;
+                    let evaluated = if summed > error + 1.0 {
+                        summed + (-((error - summed).exp2())).ln_1p() / std::f64::consts::LN_2
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    let value = estimate.max(evaluated);
+                    bound <= tolerance + value.max(0.0)
                 })
         };
-        let x_cap = log2_magnitude(cap);
+        let x_cap = log2_magnitude(&cap);
         if !x_cap.is_finite() || !tolerance.is_finite() {
             return None;
         }
         if passes(x_cap) {
-            return Some(cap.clone());
+            return Some(cap);
         }
+        // Trial radii 1, 2, 4, 8 and 16 bits down, then the floor.
+        let floor = x_cap - f64::from(PREDICTION_FLOOR_BITS);
         let (mut low, mut high) = (x_cap - 1.0, x_cap);
         while !passes(low) {
-            high = low;
-            low -= (x_cap - low).max(1.0);
-            if x_cap - low > SEARCH_BITS {
+            if low <= floor {
                 return None;
             }
+            high = low;
+            low = (low - (x_cap - low).max(1.0)).max(floor);
         }
         while high - low > RESOLUTION_LOG2 {
             let middle = 0.5 * (low + high);
@@ -1198,7 +1397,7 @@ impl Certificate {
         let mut radius = rug::Float::with_val(p.bits, (low - exponent).exp2());
         radius <<= exponent as i32;
         let radius = Float::from_raw(radius);
-        (radius.is_finite() && radius < *cap).then_some(radius)
+        (radius.is_finite() && radius < cap).then_some(radius)
     }
 
     pub(super) fn certify(
@@ -1368,8 +1567,22 @@ mod tests {
     /// with and without a suffix of P (orders 7 and 30).
     #[test]
     fn fixed_tail_brackets_the_exact_rational_tail() -> Result<()> {
+        fixed_tail_brackets_at(Precision { bits: 112 })
+    }
+
+    /// The same bracket at every limb count up to beyond the production
+    /// width, where the short products skip partial products (three limbs
+    /// and up) and the register-error term is what keeps the balls closed.
+    #[test]
+    fn fixed_tail_brackets_at_every_width() -> Result<()> {
+        for bits in [129, 190, 256, 300, 448, 640, 933, 1024] {
+            fixed_tail_brackets_at(Precision { bits })?;
+        }
+        Ok(())
+    }
+
+    fn fixed_tail_brackets_at(p: Precision) -> Result<()> {
         type Pair = (Rational, Rational);
-        let p = Precision { bits: 112 };
         let system = complex_fixture(p)?;
         let center = p.scale(&p.complex(1, -1), 1, 31);
         let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
@@ -1445,7 +1658,11 @@ mod tests {
                         assert!(norm.is_zero(), "power {s} beyond the tail");
                         continue;
                     };
-                    assert!(upper.to_rational() >= norm, "order {order}, row {index}, power {s}");
+                    assert!(
+                        upper.to_rational() >= norm,
+                        "{} bits, order {order}, row {index}, power {s}",
+                        p.bits
+                    );
                     assert!(guard.tail_lower[s].to_rational() <= norm);
                     if !norm.is_zero() {
                         let spread = (upper.to_rational() - guard.tail_lower[s].to_rational()) / &norm;
@@ -1510,6 +1727,74 @@ mod tests {
         }
     }
 
+    /// The prediction's complex Horner sums stay within `4 (n + 1) 2^-53
+    /// Σ |a_k| 2^(k x)` (per part) of 256-bit sums, over coefficients with
+    /// exponents from -10^5 to 10^5, zeros, cancelling neighbours, and radii
+    /// far above and below one.
+    #[test]
+    fn complex_scaled_series_match_high_precision_sums() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let bits = 256;
+        for case in 0..400 {
+            let len = 1 + (next() % 120) as usize;
+            let spread = [4_i64, 60, 3000, 100_000][case % 4];
+            let part = |next: &mut dyn FnMut() -> u64| {
+                if next() % 5 == 0 {
+                    return rug::Float::with_val(bits, 0);
+                }
+                let exponent = (next() % (2 * spread as u64 + 1)) as i64 - spread;
+                let mantissa: rug::Float = (rug::Float::with_val(bits, next()) >> 64) + 1u32;
+                let signed = if next() % 2 == 0 { mantissa } else { -mantissa };
+                signed << exponent as i32
+            };
+            let mut coefficients = (0..len)
+                .map(|_| (part(&mut next), part(&mut next)))
+                .collect::<Vec<_>>();
+            // Cancelling neighbours: `a_{k+1} = -a_k 2^-x` up to rounding.
+            let x = [-300.0, -2.5, -0.25, 0.0, 0.5, 7.0, 400.0][(next() % 7) as usize]
+                + (next() % 1000) as f64 / 997.0;
+            if case % 3 == 0 && len > 1 {
+                let k = (next() as usize) % (len - 1);
+                let scale = rug::Float::with_val(bits, -x).exp2();
+                let (re, im) = coefficients[k].clone();
+                coefficients[k + 1] = (-(re * &scale), -(im * &scale));
+            }
+            let terms = coefficients
+                .iter()
+                .map(|(re, im)| {
+                    let z = C::new(Float::from_raw(re.clone()), Float::from_raw(im.clone()));
+                    ScaledComplex::of(&z).expect("finite")
+                })
+                .collect::<Vec<_>>();
+            let sum = scaled_series(&terms, x);
+            let weight = |k: usize| (rug::Float::with_val(bits, x) * k as u32).exp2();
+            let (mut re, mut im, mut norm) = (
+                rug::Float::with_val(bits, 0),
+                rug::Float::with_val(bits, 0),
+                rug::Float::with_val(bits, 0),
+            );
+            for (k, (a, b)) in coefficients.iter().enumerate() {
+                let w = weight(k);
+                re += a.clone() * &w;
+                im += b.clone() * &w;
+                norm += (a.clone().abs() + b.clone().abs()) * &w;
+            }
+            let gamma = 4.0 * (len + 1) as f64 * f64::EPSILON / 2.0;
+            let allowance = norm * gamma;
+            let computed = |m: f64| rug::Float::with_val(bits, m) << sum.e as i32;
+            for (got, exact) in [(computed(sum.re), &re), (computed(sum.im), &im)] {
+                let error = (got - exact).abs();
+                assert!(error <= allowance, "case {case}: {error} above {allowance}");
+            }
+        }
+    }
+
     /// The prediction is the certificate's own model: in every direction a
     /// step of one-norm equal to the predicted radius is certified, four times
     /// it is not, and a cap the model passes comes back unchanged.
@@ -1519,46 +1804,47 @@ mod tests {
         let system = complex_fixture(p)?;
         let center = p.scale(&p.complex(1, -1), 1, 31);
         let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
-        let mut tolerance = p.real(1);
-        for _ in 0..50 {
-            tolerance = tolerance / p.real(2);
-        }
+        let power = |k: u32| (0..k).fold(p.real(1), |x, _| x / p.real(2));
+        let tolerance = power(50);
+        // The budget the prediction aims the tail at; the rounding part is
+        // far below it at 112 bits.
+        let aimed = tolerance.clone() * power((-PREDICTION_MARGIN_LOG2) as u32);
         for order in [12, 40] {
             let (generated, certificate) = proof(&system, &center, &initial, order)?;
-            let cap = p.real(1) / p.real(4);
-            let radius = certificate
-                .predicted_radius(p, &initial, &tolerance, &cap)
-                .expect("a radius must be predicted");
-            assert!(radius < cap);
-            // The budget the prediction aims at.
-            let mut aimed = tolerance.clone();
-            for _ in 0..(-PREDICTION_MARGIN_LOG2) as u32 {
-                aimed = aimed / p.real(2);
-            }
-            let at = |scale: i64, re: i64, im: i64, tolerance: &Float| {
+            for (re, im) in [(1, 0), (0, -1), (1, 1), (-3, 1)] {
                 // The one-norm of `(re, im) / (|re| + |im|)` is one.
                 let unit = p.scale(&p.complex(re, im), 1, re.abs() + im.abs());
-                let step = p.mul(&unit, &C::new(radius.clone() * p.real(scale), p.real(0)));
-                let values = crate::ode::evaluate_taylor(p, &generated.coefficients, &step).0;
-                certificate.certify(p, &step, &values, tolerance)
-            };
-            for (re, im) in [(1, 0), (0, -1), (1, 1), (-3, 1)] {
-                assert!(
-                    at(1, re, im, &tolerance).is_some(),
-                    "order {order}, direction ({re}, {im})"
+                let along = |r: &Float| p.mul(&unit, &C::new(r.clone(), p.real(0)));
+                let cap = p.real(1) / p.real(4);
+                let radius = certificate
+                    .predicted_radius(p, &generated.coefficients, &along(&cap), &tolerance)
+                    .expect("a radius must be predicted");
+                assert!(radius < cap);
+                let at = |scale: i64, tolerance: &Float| {
+                    let step = along(&(radius.clone() * p.real(scale)));
+                    let values = crate::ode::evaluate_taylor(p, &generated.coefficients, &step).0;
+                    certificate.certify(p, &step, &values, tolerance)
+                };
+                let case = format!("order {order}, direction ({re}, {im})");
+                assert!(at(1, &tolerance).is_some(), "{case}");
+                assert!(at(1, &aimed).is_some(), "{case}");
+                assert!(at(4, &aimed).is_none(), "{case}");
+                // A proposal the model passes comes back unchanged.
+                let small = along(&(radius.clone() / p.real(16)));
+                let returned =
+                    certificate.predicted_radius(p, &generated.coefficients, &small, &tolerance);
+                assert_eq!(returned, Some(small.re.norm() + small.im.norm()), "{case}");
+                // Below the rounding of the stored recurrence nothing passes
+                // down to the floor: the proposal is left alone.
+                let unreachable = power(400);
+                let none = certificate.predicted_radius(
+                    p,
+                    &generated.coefficients,
+                    &along(&cap),
+                    &unreachable,
                 );
-                assert!(
-                    at(1, re, im, &aimed).is_some(),
-                    "order {order}, direction ({re}, {im})"
-                );
-                assert!(
-                    at(4, re, im, &aimed).is_none(),
-                    "order {order}, direction ({re}, {im})"
-                );
+                assert_eq!(none, None, "{case}");
             }
-            let small = radius.clone() / p.real(16);
-            let returned = certificate.predicted_radius(p, &initial, &tolerance, &small);
-            assert_eq!(returned, Some(small));
         }
         Ok(())
     }
@@ -1580,6 +1866,25 @@ mod tests {
             let ratio = (fixed.clone() / balls.clone()).to_f64();
             println!("fixed / ball shift bound: {ratio}");
             assert!((0.5..=1.01).contains(&ratio));
+        }
+        Ok(())
+    }
+
+    /// Above two limbs the fixed certificate still bounds the exact
+    /// rational defect, and agrees with the MPFR ball certificate.
+    #[test]
+    fn complex_proof_bounds_the_exact_defect_at_wide_limbs() -> Result<()> {
+        for bits in [190, 448, 933] {
+            let p = Precision { bits };
+            let fixed = complex_proof_bounds_the_exact_rational_defect(p, p, false)?;
+            FORCE_BALL_CERTIFICATE.with(|force| force.set(true));
+            let balls = complex_proof_bounds_the_exact_rational_defect(p, p, false);
+            FORCE_BALL_CERTIFICATE.with(|force| force.set(false));
+            for (fixed, balls) in fixed.iter().zip(&balls?) {
+                let ratio = (fixed.clone() / balls.clone()).to_f64();
+                println!("{bits} bits: fixed / ball bound {ratio}");
+                assert!((0.5..=1.01).contains(&ratio), "{bits} bits: {ratio}");
+            }
         }
         Ok(())
     }
