@@ -3398,6 +3398,10 @@ mod high_order_tests;
 #[path = "ode/transport_accuracy_tests.rs"]
 mod transport_accuracy_tests;
 
+#[cfg(test)]
+#[path = "ode/step_size_tests.rs"]
+mod step_size_tests;
+
 #[cfg(all(test, feature = "native"))]
 #[path = "ode/prediction_tests.rs"]
 mod prediction_tests;
