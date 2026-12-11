@@ -62,7 +62,7 @@ impl PreparedFlow {
         }
         let started = std::time::Instant::now();
         let estimate = self.divergent_factor_estimate(eps, options, context);
-        let (factor_digits, order) = match estimate {
+        let (factor_digits, order, parts) = match estimate {
             Ok(estimate) => estimate,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {
@@ -77,9 +77,10 @@ impl PreparedFlow {
                 return Ok(None);
             }
         };
+        // `options` validated above, so the rule cannot overflow; an error
+        // here would still be the estimate's, and leaves the attempt unsized.
         let guard = factor_digits
-            .map(|digits| transport_profile::divergent_bucket_guard(options, digits))
-            .transpose()?
+            .and_then(|digits| transport_profile::divergent_bucket_guard(options, digits).ok())
             .unwrap_or(0);
         crate::ode::transport_trace::record("first_attempt", || {
             serde_json::json!({
@@ -89,6 +90,11 @@ impl PreparedFlow {
                 "guard": guard,
                 "order": order,
                 "seconds": started.elapsed().as_secs_f64(),
+                "skeleton_seconds": parts[0],
+                "basis_seconds": parts[1],
+                "sums_seconds": parts[2],
+                "targets": self.reduced.targets.len(),
+                "masters": self.reduced.basis.len(),
             })
         });
         if guard <= options.arithmetic_guard_digits {
@@ -96,13 +102,15 @@ impl PreparedFlow {
         }
         let mut sized = options.clone();
         sized.arithmetic_guard_digits = guard;
-        sized.validate()?;
-        Ok(Some(sized))
+        // Options the estimate made invalid would fail the evaluation with
+        // the estimate's error: leave the attempt unsized instead.
+        Ok(sized.validate().is_ok().then_some(sized))
     }
 
     /// The largest divergent-bucket factor digits of the targets at `eps`
-    /// ([`frobenius::divergent_factor_digits`]) and the projection order they
-    /// were read at.
+    /// ([`frobenius::divergent_factor_digits`]), the projection order they
+    /// were read at, and the seconds of the order-one basis, the basis at
+    /// that order and the factor sums, for the trace.
     ///
     /// The endpoint basis is evaluated at the working precision and only to
     /// the order the projection reads ([`frobenius::limit_projection_order`]).
@@ -111,7 +119,8 @@ impl PreparedFlow {
         eps: &Rational,
         options: &FlowOptions,
         context: &RunContext,
-    ) -> Result<(Option<f64>, usize)> {
+    ) -> Result<(Option<f64>, usize, [f64; 3])> {
+        let started = std::time::Instant::now();
         let weights = self.target_weights();
         let working = transport_profile::working_precision(options)?;
         let parameters =
@@ -129,6 +138,7 @@ impl PreparedFlow {
             self.system.variable,
             options.series_order,
         );
+        let skeleton_seconds = started.elapsed().as_secs_f64();
         let basis = if order <= 1 {
             skeleton
         } else {
@@ -138,6 +148,7 @@ impl PreparedFlow {
             self.lift_exponents(&mut basis, false)?;
             basis
         };
+        let basis_seconds = started.elapsed().as_secs_f64() - skeleton_seconds;
         let factor_digits = frobenius::divergent_factor_digits(
             &basis,
             &weights,
@@ -145,7 +156,12 @@ impl PreparedFlow {
             self.system.variable,
             &parameters,
         )?;
-        Ok((factor_digits, order))
+        let sums_seconds = started.elapsed().as_secs_f64() - skeleton_seconds - basis_seconds;
+        Ok((
+            factor_digits,
+            order,
+            [skeleton_seconds, basis_seconds, sums_seconds],
+        ))
     }
 }
 

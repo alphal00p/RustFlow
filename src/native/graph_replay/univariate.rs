@@ -39,6 +39,15 @@
 //! expression. Only the order of the denominator factors may differ, which
 //! the expression's product normalization removes.
 //!
+//! What is checked and what is assumed: a base is checked to be primitive
+//! with a positive leading coefficient and positive degree, and the factors
+//! of a denominator to multiply back to it. That the factors are irreducible
+//! is Symbolica's factorization, as it is for the generic rows
+//! (`Coefficient::from_num_den`), and is not checked. The arithmetic below
+//! does not use it: with a reducible base every value is still the exact
+//! sum. Only the uniqueness of the form, and with it the identity of the
+//! expression with the generic row, rests on it.
+//!
 //! # Arithmetic
 //!
 //! A row entry `sum_e c_e v_e` is formed over the least common denominator
@@ -580,7 +589,12 @@ pub(super) fn made(
 
 /// The irreducible factors and multiplicities of a primitive `polynomial`
 /// with a positive leading coefficient, each with a positive leading
-/// coefficient; `None` unless they multiply back to it exactly.
+/// coefficient, by degree and then coefficients; `None` unless they
+/// multiply back to it exactly.
+///
+/// Symbolica lists the factors of one polynomial in an order that varies
+/// between calls. The order here makes the numbering of a table's bases a
+/// function of its denominators. No value depends on that numbering.
 fn factor(polynomial: &Poly, variables: &Arc<Vec<PolyVariable>>) -> Option<Vec<(Poly, u32)>> {
     let mut sparse = Polynomial::new(&Z, Some(polynomial.0.len()), variables.clone());
     for (k, c) in polynomial.0.iter().enumerate() {
@@ -604,6 +618,7 @@ fn factor(polynomial: &Poly, variables: &Arc<Vec<PolyVariable>>) -> Option<Vec<(
         check = mul(&check, &power(&dense, m));
         out.push((dense, m));
     }
+    out.sort_by(|(a, _), (b, _)| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
     (check == *polynomial).then_some(out)
 }
 
@@ -1204,24 +1219,27 @@ impl<'a> Converter<'a> {
         }
     }
 
-    fn polynomial(&self, p: &Poly) -> Polynomial {
+    fn polynomial(&self, p: &Poly) -> Result<Polynomial> {
         let mut out = Polynomial::new(&Z, Some(p.0.len()), self.variables.clone());
         if self.variables.is_empty() {
-            return match p.0.first() {
+            return Ok(match p.0.first() {
                 Some(c) if *c != 0 => out.constant(from_rug(c.clone())),
                 _ => out,
-            };
+            });
         }
         for (k, c) in p.0.iter().enumerate() {
             if *c != 0 {
-                out.append_monomial(from_rug(c.clone()), &[k as u16]);
+                // An exponent is sixteen bits wide.
+                let k = u16::try_from(k)
+                    .map_err(|_| Error::Limit("replay row degree exceeds 65535".into()))?;
+                out.append_monomial(from_rug(c.clone()), &[k]);
             }
         }
-        out
+        Ok(out)
     }
 
     /// The expression of `value`, as `rational_atom` of its canonical form.
-    pub(super) fn atom(&mut self, value: &Value) -> Atom {
+    pub(super) fn atom(&mut self, value: &Value) -> Result<Atom> {
         let mut dens = Vec::with_capacity(value.den.len() + 1);
         if value.scale != 1 {
             let constant = Polynomial::new(&Z, Some(1), self.variables.clone())
@@ -1230,7 +1248,7 @@ impl<'a> Converter<'a> {
         }
         for &(b, k) in &value.den {
             if self.bases[b as usize].is_none() {
-                let p = self.polynomial(&self.table.bases[b as usize].poly);
+                let p = self.polynomial(&self.table.bases[b as usize].poly)?;
                 self.bases[b as usize] = Some(p);
             }
             dens.push((self.bases[b as usize].clone().expect("set"), k as usize));
@@ -1239,12 +1257,12 @@ impl<'a> Converter<'a> {
         // kept as they are; Symbolica only moves the scalar parts and signs.
         let rational: FactorizedRationalPolynomial<IntegerRing, u16> =
             FactorizedRationalPolynomial::from_num_den(
-                self.polynomial(&value.num),
+                self.polynomial(&value.num)?,
                 dens,
                 &Z,
                 false,
             );
-        crate::native::rational_atom(&rational)
+        Ok(crate::native::rational_atom(&rational))
     }
 }
 
@@ -1269,10 +1287,9 @@ pub(super) fn atoms(
                 .take()
                 .expect("each row is converted once");
             let mut converter = Converter::new(table, variables);
-            Ok(row
-                .into_iter()
-                .map(|(t, v)| (t, converter.atom(&v)))
-                .collect())
+            row.into_iter()
+                .map(|(t, v)| Ok((t, converter.atom(&v)?)))
+                .collect()
         })
         .into_iter()
         .collect()
@@ -1427,7 +1444,7 @@ mod tests {
             match sum {
                 None => assert!(generic.is_zero(), "round {round}"),
                 Some(sum) => assert_eq!(
-                    converter.atom(&sum),
+                    converter.atom(&sum).unwrap(),
                     crate::native::rational_atom(generic.as_rational()),
                     "round {round}"
                 ),
@@ -1447,3 +1464,6 @@ mod tests {
         value
     }
 }
+
+#[cfg(test)]
+mod differential;
