@@ -2501,7 +2501,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 // The chart's defect certificate predicts the endpoint and
                 // whole-segment defects, coupling included, which the
                 // retained tail does not see. Start at the largest step it
-                // predicts to fit 2^-2 of the budget, within the tail and
+                // predicts to fit 2^-32 of the budget, within the tail and
                 // pole proposals. Acceptance is unchanged. The certificate
                 // measures a step by `|re| + |im|`, which at order N moves
                 // its tail by up to 2^(N/2) against the Euclidean length.

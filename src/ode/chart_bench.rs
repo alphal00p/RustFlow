@@ -23,7 +23,9 @@
 //! `RUSTFLOW_CHART_ORDER` replays the transports at another Taylor order,
 //! `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate's Taylor shifts and
 //! tails in MPFR balls, and `RUSTFLOW_SKIP_CERT_PROPOSAL=1` starts each chart
-//! from the tail and pole proposals only; `RUSTFLOW_MPFR_CONDITIONING=1`
+//! from the tail and pole proposals only, while `RUSTFLOW_PREDICTION_MARGIN`
+//! (such as `-2`) aims the certificate's prediction at that log2 fraction of
+//! the budget; `RUSTFLOW_MPFR_CONDITIONING=1`
 //! evaluates the conditioning check in MPFR balls and
 //! `RUSTFLOW_MPFR_HORNER=1` the Taylor values and derivatives of the trials
 //! in the MPFR kernel. `RUSTFLOW_CHART_VALUES`
@@ -126,6 +128,11 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
     // `RUSTFLOW_SKIP_CERT_PROPOSAL=1` keeps the tail and pole proposals only.
     let skip = std::env::var("RUSTFLOW_SKIP_CERT_PROPOSAL").is_ok_and(|v| v == "1");
     SKIP_CERTIFIED_PROPOSAL.with(|flag| flag.set(skip));
+    // `RUSTFLOW_PREDICTION_MARGIN=-16` predicts at 2^-16 of the budget.
+    let margin = std::env::var("RUSTFLOW_PREDICTION_MARGIN")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok());
+    recurrence::PREDICTION_MARGIN.with(|cell| cell.set(margin));
     // `RUSTFLOW_MPFR_CONDITIONING=1` keeps the conditioning check in MPFR balls.
     let mpfr = std::env::var("RUSTFLOW_MPFR_CONDITIONING").is_ok_and(|v| v == "1");
     conditioning::FORCE_MPFR_CONDITIONING.with(|force| force.set(mpfr));

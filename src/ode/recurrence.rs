@@ -434,12 +434,30 @@ fn accumulate_tail(
     }
 }
 
+/// The fraction `2^PREDICTION_MARGIN_LOG2` of its budget that
+/// [`Certificate::predicted_radius`] aims a first step at. The certificate
+/// bounds a chart's defect, and the error a chart leaves in the transported
+/// values follows the defect it is accepted at; endpoint matching after the
+/// transport cancels divergent combinations of those values far below the
+/// check tolerance. Aimed at a quarter of the budget, charts sat near it
+/// where a halved rejected trial used to sit far inside it: 11 heavy D186
+/// and D187 replays ended 60.7 digits accurate at worst instead of 64.1, and
+/// the D187 production fit took 30 auxiliary-mass retries instead of 16.
+/// Each factor `2^-16` shortens a step by `2^(-16/N)` at order `N` and gains
+/// about 4.5 digits; at `2^-32` the replays end at least as accurately as
+/// with the old proposals in 6 of 7 transports for 7% more charts.
+pub(super) const PREDICTION_MARGIN_LOG2: f64 = -32.0;
+
 #[cfg(test)]
 thread_local! {
     /// Benchmarks and tests compare the fixed-width shifts and tails with
     /// the MPFR balls by forcing the latter.
     pub(crate) static FORCE_BALL_CERTIFICATE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Benchmarks compare step predictions at other margins (log2 of the
+    /// budget fraction); `None` keeps `PREDICTION_MARGIN_LOG2`.
+    pub(crate) static PREDICTION_MARGIN: std::cell::Cell<Option<f64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(feature = "native")]
@@ -1001,7 +1019,7 @@ impl Certificate {
 
     /// The largest radius `r <= cap` at which the certificate's own model
     /// of [`Self::bounds`] predicts that every row meets
-    /// `2^PREDICTION_MARGIN_LOG2` of its budget, `tolerance` times the larger
+    /// `2^PREDICTION_MARGIN_LOG2` (`2^-32`) of its budget, `tolerance` times the larger
     /// of one and a lower estimate `|y_i(0)| - Σ_{k >= 1} |P_k| r^k` of the
     /// endpoint value; `None` when no radius down to `2^-SEARCH_BITS` of the
     /// cap is predicted to pass. Like `bounds`, `r` and `cap` measure a step
@@ -1021,7 +1039,12 @@ impl Certificate {
         tolerance: &Float,
         cap: &Float,
     ) -> Option<Float> {
-        const PREDICTION_MARGIN_LOG2: f64 = -2.0;
+        #[cfg(test)]
+        let margin = PREDICTION_MARGIN
+            .with(std::cell::Cell::get)
+            .unwrap_or(PREDICTION_MARGIN_LOG2);
+        #[cfg(not(test))]
+        let margin = PREDICTION_MARGIN_LOG2;
         const SEARCH_BITS: f64 = 64.0;
         // A proposal within 1.1% of the predicted radius.
         const RESOLUTION_LOG2: f64 = 1.0 / 64.0;
@@ -1145,7 +1168,7 @@ impl Certificate {
                     } else {
                         f64::NEG_INFINITY
                     };
-                    bound <= tolerance + value.max(0.0) + PREDICTION_MARGIN_LOG2
+                    bound <= tolerance + value.max(0.0) + margin
                 })
         };
         let x_cap = log2_magnitude(cap);
@@ -1507,20 +1530,29 @@ mod tests {
                 .predicted_radius(p, &initial, &tolerance, &cap)
                 .expect("a radius must be predicted");
             assert!(radius < cap);
-            let at = |scale: i64, re: i64, im: i64| {
+            // The budget the prediction aims at.
+            let mut aimed = tolerance.clone();
+            for _ in 0..(-PREDICTION_MARGIN_LOG2) as u32 {
+                aimed = aimed / p.real(2);
+            }
+            let at = |scale: i64, re: i64, im: i64, tolerance: &Float| {
                 // The one-norm of `(re, im) / (|re| + |im|)` is one.
                 let unit = p.scale(&p.complex(re, im), 1, re.abs() + im.abs());
                 let step = p.mul(&unit, &C::new(radius.clone() * p.real(scale), p.real(0)));
                 let values = crate::ode::evaluate_taylor(p, &generated.coefficients, &step).0;
-                certificate.certify(p, &step, &values, &tolerance)
+                certificate.certify(p, &step, &values, tolerance)
             };
             for (re, im) in [(1, 0), (0, -1), (1, 1), (-3, 1)] {
                 assert!(
-                    at(1, re, im).is_some(),
+                    at(1, re, im, &tolerance).is_some(),
                     "order {order}, direction ({re}, {im})"
                 );
                 assert!(
-                    at(4, re, im).is_none(),
+                    at(1, re, im, &aimed).is_some(),
+                    "order {order}, direction ({re}, {im})"
+                );
+                assert!(
+                    at(4, re, im, &aimed).is_none(),
                     "order {order}, direction ({re}, {im})"
                 );
             }
