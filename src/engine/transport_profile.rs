@@ -84,6 +84,41 @@ pub(super) fn working_precision(options: &FlowOptions) -> Result<Precision> {
     )
 }
 
+/// Endpoint check digits of an ordinary evaluation: a divergent bucket must
+/// cancel to `10^-digits max(scale, 1)`, the check ceiling of
+/// `frobenius::project_limit_terms_at_accuracy`.
+pub(super) fn endpoint_check_digits(options: &FlowOptions) -> Result<u32> {
+    Ok(working_precision(options)?.bits / 5)
+}
+
+/// Arithmetic guard digits of the first attempt of an ordinary evaluation
+/// whose endpoint projection has divergent buckets, from
+/// `factor_digits` (`frobenius::divergent_factor_digits`, the largest
+/// `log10(F_b / F_0)`).
+///
+/// The endpoint check takes the matched constants to be accurate to the
+/// working precision `w` relative to the largest constant `c`, so a bucket
+/// carries `10^-w c F_b` of their uncertainty, and it accepts at most its
+/// ceiling `10^-e max(scale, 1)` with `scale` about `c F_0`. The bucket is
+/// therefore within its ceiling only with `log10(F_b / F_0) + e - w` more
+/// digits of accuracy in the constants, which arithmetic guard digits give
+/// the boundary data and recursive children they are matched from. This is
+/// that excess, rounded up; zero when the working precision already
+/// suffices. The transport precision changes only where the guard exceeds
+/// its scratch digits, and no tolerance or target changes.
+pub(super) fn divergent_bucket_guard(options: &FlowOptions, factor_digits: f64) -> Result<u32> {
+    let working = options
+        .digits
+        .checked_add(options.guard_digits)
+        .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?;
+    let excess = factor_digits + f64::from(endpoint_check_digits(options)?) - f64::from(working);
+    Ok(if excess.is_finite() && excess > 0.0 {
+        excess.ceil().min(f64::from(u32::MAX / 4)) as u32
+    } else {
+        0
+    })
+}
+
 /// Options for a retry after `minimum_bits` were reported insufficient for
 /// an evaluation at `options`: the same targets with more arithmetic digits,
 /// strictly above the transport precision that failed.

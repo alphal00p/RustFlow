@@ -820,6 +820,34 @@
   requested digits; guard roots never change identity charts of a coupled system; roots of every stored
   denominator are singular points; the absolute budget of a decaying component from farther starts; the order rule
   against exact solutions at 20, 30 and 60 digits and orders 126 to 240.
+- First attempt sized for divergent endpoint buckets. Before its boundary data, an ordinary evaluation estimates
+  from the endpoint basis (working precision, projection order only) and the reduction weights the factor sums
+  `F_b = sum |w f|` of each divergent bucket and `F_0` of the finite part with unit constants
+  (`frobenius::divergent_factor_digits`), and starts with `ceil(log10(F_b / F_0) + e - w)` arithmetic guard digits
+  when that is positive (`transport_profile::divergent_bucket_guard`; `e` the endpoint check digits, `w` the working
+  digits). This is the check's own model: constants accurate to `10^-w` of the largest leave `10^-w c F_b` in the
+  bucket against a ceiling of `10^-e max(scale, 1)` with `scale ~ c F_0`. The options only grow, no tolerance or
+  target changes, and nothing is learned from earlier runs. The estimate never decides how an evaluation fails: a
+  flow without masters, on another epsilon sample or with invalid options is not estimated, and a failed estimate
+  leaves the first attempt unsized.
+  - Cause, D187 family `7cd9`: every sample failed its endpoint check at the first attempt, 0.5 to 9.2 digits above
+    the `10^-51` ceiling, and was retried with 76 arithmetic guard digits. The residue is set by the accuracy of the
+    boundary data and recursive children at the evaluation precision (73 digits), amplified by bucket weights of
+    about `eps^-5` at `eps ~ 2e-7` (`F_b / F_0` of 31 to 39 digits). A tighter transport check (+10 digits), more
+    transport arithmetic (+13, +26, +40 digits) and endpoint arithmetic at +87 bits left it unchanged, and the
+    family's starts are outside the infinity-match room window.
+  - Guards chosen: `7cd9` 11 to 18 digits (the transport precision is unchanged while `w` plus the guard stays within
+    the transport digits); `b551` 0 to 4 (it passed without them, about 10 digits under its ceiling); every other D187
+    family and every D186 family 0.
+  - One CPU, one sample (D187 `25a2`, D186 `258c`), the two binaries run concurrently on idle cores: D187 user CPU
+    3409 s -> 2960 s, wall 58:04 -> 50:30, local precision retries 16 -> 0, peak 411 -> 409 MB, `7cd9` transport
+    306.7 s -> 124.4 s (traced runs); D186 3364 s -> 3476 s with values bit for bit unchanged. The estimate's own
+    time is 83.9 s on D186; on D187, 143.3 s of its 185.7 s is the endpoint preparation, which the evaluation then
+    reuses (its own lookup took 0.0 s in all 3350 evaluations), 40.0 s the basis at the working precision and 2.4 s
+    the factor sums. D187 values agree with the unsized run to `3.9e-49` (scaled by `max(1, |c|)`).
+  - Tests: factor digits against a constant and a regulated sector (`10^40/eta + 3` gives `40 - log10 3`, the
+    largest over targets and buckets, none without a pole); the guard rule at 20 + 53 digits; the scaleless sector
+    with no masters still evaluates to zero.
 - Automatic Taylor order: three terms per transport check digit instead of two, `max(series_order, min(3 * check
   digits, 240))` (order 180 at 20 digits, 210 at 30). A chart limited by its tail now reaches about `10^(-1/3)` of its
   convergence radius instead of `10^(-1/2)`; tolerances, certificates and scratch digits are unchanged. Merged fit

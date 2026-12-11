@@ -68,6 +68,25 @@ relative error inward. Supplied
 connections, spectral arms and providers that lack complete region matching
 use their original matching points.
 
+A divergent bucket of the physical endpoint projection (a negative power or
+a logarithm of the auxiliary mass) must cancel to the endpoint check ceiling,
+`10^-e max(scale, 1)` with `e` a fifth of the working bits and `scale` the
+finite part's term sum. When the reduction weights of such a bucket are much
+larger than the finite part's, as with high epsilon poles at small epsilon,
+the cancellation needs constants more accurate than the working precision
+(`digits + guard_digits`). That accuracy comes from the boundary data and
+recursive children the constants are matched from; the transport's own
+tolerance and precision do not change it. Before the boundary data, an
+ordinary evaluation therefore estimates, from the endpoint basis and the
+weights alone, the largest `log10(F_b / F_0)` of a divergent bucket's factor
+sum over the finite part's, and starts with `log10(F_b / F_0) + e - w`
+arithmetic guard digits when that is positive (`w` the working digits). No
+tolerance or target changes, and flows whose buckets need no more than the
+working precision keep their options. A bucket that still misses its ceiling
+is retried as before. The estimate never decides how an evaluation fails: a
+flow without masters is not estimated, and one whose estimate fails starts
+unsized and reports its own error.
+
 If large Frobenius coefficients leave a residual in a homogeneous region
 equation, the recursive provider can regenerate the infinity basis once
 at higher arithmetic precision. It reuses the evaluated region values

@@ -21,6 +21,7 @@ mod fit_design;
 pub(crate) use fit_design::{FitGrid, GridSlot, fit_sample_grids};
 mod supplied;
 mod transport_profile;
+mod divergent_guard;
 pub use supplied::SuppliedAuxiliarySystem;
 mod spectral;
 use spectral::{SpectralArmValues, SpectralRequest};
@@ -461,7 +462,12 @@ impl PreparedFlow {
         if spectral.is_some() || self.supplied.is_some() {
             return self.evaluate_once(eps, options, boundary, context, spectral, None);
         }
-        let mut current = std::borrow::Cow::Borrowed(options);
+        // Divergent endpoint buckets that need more than the working
+        // precision get it from the first attempt (see `divergent_guard`).
+        let mut current = match self.first_attempt_options(eps, options, context)? {
+            Some(sized) => std::borrow::Cow::Owned(sized),
+            None => std::borrow::Cow::Borrowed(options),
+        };
         let ambiguity = Ambiguity::default();
         for retry in 0.. {
             ambiguity
@@ -1176,18 +1182,7 @@ impl PreparedFlow {
         stage("constructing the physical endpoint expansion")?;
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
-        let weights = self
-            .reduced
-            .targets
-            .iter()
-            .map(|target| {
-                self.reduced
-                    .basis
-                    .iter()
-                    .map(|i| target.get(i).cloned().unwrap_or_default())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let weights = self.target_weights();
         let endpoint_preparation = self
             .frobenius_preparations
             .get(&self.system, false, context)?;
@@ -1264,7 +1259,7 @@ impl PreparedFlow {
         // A divergent bucket below it is a numerical zero (see
         // `frobenius::project_limit_terms_at_accuracy`).
         let accuracy = transport_profile::working_precision(options)?;
-        let endpoint_check_digits = accuracy.bits / 5;
+        let endpoint_check_digits = transport_profile::endpoint_check_digits(options)?;
         // The endpoint basis at more bits, built only if a divergent bucket
         // fails at `pt`: an analytically zero basis entry shrinks with the
         // precision, a genuine pole does not.
