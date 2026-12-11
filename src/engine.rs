@@ -1199,6 +1199,14 @@ impl PreparedFlow {
         // Nothing past the infinity match reads its source rows: release
         // them before the transport, endpoint basis and its refinement.
         drop(infinity_rows);
+        // Nor its exact preparation. A sample's flow is evaluated once (a
+        // retry with more arithmetic digits prepares it again, exactly the
+        // same), so it returns the preparation here; a flow shared by
+        // several samples keeps it for the others.
+        if self.epsilon_sample.is_some() {
+            drop(preparation);
+            self.frobenius_preparations.release(true);
+        }
         crate::ode::transport_trace::record("setup", || {
             let points = |points: &[ComplexFloat]| {
                 points
