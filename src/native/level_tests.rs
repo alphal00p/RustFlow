@@ -323,3 +323,124 @@ fn cancelled_and_resumed_reductions_match_after_releasing_levels() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A generic search started ahead and cut short by a cancellation while its
+/// level waits for it in [`AheadGenerics::take`] is not searched again:
+/// neither by the level's map (two sectors) nor by the sector's own
+/// preparation after a level of one sector, which reports the cancellation
+/// instead. The searches started ahead wait for the cancellation and return
+/// nothing; any search the level ran itself would complete (a search does
+/// not look at the cancellation) and be installed in its bank.
+#[test]
+fn a_cancelled_wait_for_a_search_started_ahead_searches_nothing_again() {
+    let (family, _) = crate::benchmarks::paper_two_loop().unwrap();
+    let (family, _) = family
+        .deform(
+            symbol!("level_tests::eta"),
+            &crate::MassMode::Propagators(vec![4]),
+        )
+        .unwrap();
+    let family = family
+        .convert_at_epsilon(Some(&Rational::from((1, 2700))))
+        .unwrap()
+        .family;
+    let sources = SourceSystem::<9>::from_family_with_lorentz(&family, false).unwrap();
+    let four = [
+        [true, true, false, false, true, false, true, false, false],
+        [false, true, true, false, true, false, true, false, false],
+    ];
+    let depth = 3;
+    for count in [1, 2] {
+        let sectors = &four[..count];
+        let solvers = sectors
+            .iter()
+            .map(|&sector| {
+                let solver = SectorSolver::new(&sources, sector, SectorConfig::default());
+                (sector, solver.unwrap())
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut banks = sectors
+            .iter()
+            .map(|sector| (*sector, parametric::Bank::new(&sources, &solvers[sector], None)))
+            .collect::<BTreeMap<_, _>>();
+        let remaining = sectors
+            .iter()
+            .map(|&sector| {
+                let target = std::array::from_fn(|i| Some(i16::from(sector[i])));
+                (sector, vec![CoordinateCase::new(target).unwrap()])
+            })
+            .collect::<Vec<_>>();
+        let board = Arc::new(parallel::Board::default());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        board.attach_pool(&pool);
+        let shared = parallel::Workers::new(Some(&board), 1);
+        let context = RunContext::default();
+        let started = Arc::new(AtomicUsize::new(0));
+        let job: Arc<AheadJob<9>> = {
+            let (started, cancellation) = (started.clone(), context.cancellation.clone());
+            Arc::new(move |_: &AheadItem<9>| {
+                started.fetch_add(1, Ordering::SeqCst);
+                while !cancellation.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                None
+            })
+        };
+        let mut ahead = AheadGenerics {
+            job,
+            untaken_panic: Arc::new(|_: &AheadItem<9>, message: &str| panic!("{message}")),
+            batches: Vec::new(),
+            started: BTreeMap::new(),
+        };
+        let items = sectors
+            .iter()
+            .map(|&sector| (sector, SectorConfig::default()))
+            .collect();
+        assert_eq!(ahead.start(&shared, items), count);
+        // The level's owner waits for a search a helper runs (or runs one
+        // itself) when the cancellation arrives.
+        let canceller = {
+            let (started, cancellation) = (started.clone(), context.cancellation.clone());
+            std::thread::spawn(move || {
+                while started.load(Ordering::SeqCst) == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                cancellation.cancel();
+            })
+        };
+        let prepared = prepare_level(
+            &remaining,
+            &solvers,
+            &BTreeMap::new(),
+            &mut banks,
+            &sources,
+            None,
+            &shared,
+            [0; 32],
+            &|| None,
+            Some(&ahead),
+            depth,
+            &context,
+        );
+        canceller.join().unwrap();
+        assert!(
+            matches!(prepared, Err(Error::Cancelled)),
+            "{count} sectors: {prepared:?}"
+        );
+        for sector in sectors {
+            let bank = banks.get_mut(sector).unwrap();
+            assert!(
+                bank.wants_generic(&sources, &solvers[sector], depth),
+                "{count} sectors: {sector:?} was searched again"
+            );
+        }
+        assert!(started.load(Ordering::SeqCst) >= 1);
+        drop(ahead);
+    }
+}

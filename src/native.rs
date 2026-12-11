@@ -340,6 +340,9 @@ where
                 bank.install_generic(searched, sources, solver, depth);
             }
         }
+        // A search started ahead and cut short by a cancellation is not
+        // searched again by the sector's own preparation.
+        context.cancellation.check()?;
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -372,6 +375,9 @@ where
         if let Some(searched) = ahead.and_then(|ahead| ahead.take(sector, &context.cancellation)) {
             return Some(searched);
         }
+        // `take` gives up on a search started ahead when the run is
+        // cancelled: that search is not run again here.
+        context.cancellation.check().ok()?;
         let solver = &solvers[sector];
         let search = |solver: &SectorSolver<'_, N>| parametric::Bank::search_generic(solver, depth);
         Some(if helper {
