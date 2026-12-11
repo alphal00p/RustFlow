@@ -1,0 +1,654 @@
+//! One memory budget for the heavy phases of a fit ("the governor").
+//!
+//! The sixteen samples of a fit run their pipelines concurrently, so the
+//! peak is an overlap: replays of one sample next to Frobenius bases and
+//! equation compiles of others. Separate per-phase budgets do not bound the
+//! sum, so every heavy phase draws on one fit-wide budget instead
+//! ([`Governor`], held by the fit's [`crate::reduction::SymbolicDags`]).
+//!
+//! A phase [`admits`](Governor::admit) its estimated working set before it
+//! allocates and returns it when its [`Reservation`] is dropped. When the
+//! budget is exhausted the worker waits in arrival order, helping meanwhile
+//! with work offered on the fit's board (leaf searches of graph builds,
+//! parallel parts of replays), and is admitted once its estimate fits next
+//! to those admitted. Admission only decides when a phase runs, never what
+//! it computes: every phase that takes a reservation computes the same
+//! values whenever it runs.
+//!
+//! Rules, which make waiting deadlock free:
+//! - An admitted phase is a local computation: while it holds its
+//!   reservation it never waits for a lock, a graph build or a result that a
+//!   waiting worker might hold or produce. It may offer work and wait for
+//!   the helpers that took it; a helper never waits for the governor (next
+//!   rule), so every admitted phase finishes.
+//! - A thread that holds an admission, or helps with offered work while it
+//!   waits for one, is admitted at once (its estimate is still counted).
+//!   Admissions therefore never wait inside one another, and offered work
+//!   never waits for a reservation of the thread that runs it.
+//! - The oldest waiter is admitted once its estimate fits, or once no
+//!   admitted phase runs, whatever the budget holds otherwise. A request
+//!   larger than the budget thus runs alone, and memory that is
+//!   [charged](Governor::charge) (held across work that may wait, and never
+//!   waiting itself) cannot stall the queue.
+//! - A waiter that is cancelled, or unwinds, leaves the queue; the next one
+//!   is woken. A reservation returns its bytes when dropped, on every path
+//!   and on the thread that took it.
+//!
+//! Interface for other phases (the graph builds, for example): call
+//! [`Governor::admit`] at the start of a phase that only computes, on the
+//! thread that runs it, with an estimate that may be re-read while it
+//! waits; keep the [`Reservation`] for as long as the working set is held,
+//! and [`Reservation::resize`] it when its measured size is known. Memory
+//! held across waits for other work (a retained memo, a graph) is charged
+//! with [`Governor::charge`] instead, which never waits. Neither may be
+//! taken by code that runs inside offered work and waits for the offering
+//! thread's reservation to be released.
+use crate::{Error, Result};
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::marker::PhantomData;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The budget of a fit that sets none: at 16 workers the D186 and D187
+/// fits wait for it only rarely (their peaks are set by memory outside the
+/// governed phases, see `docs/usage.md`), while it still bounds how many
+/// heavy working sets overlap. See [`configured_budget`].
+pub(crate) const DEFAULT_BUDGET: usize = 512 << 20;
+
+/// The environment variable that overrides the budget: bytes, or a number
+/// with a `K`, `M` or `G` suffix (binary units); `0` or `off` disables
+/// admission control.
+pub(crate) const BUDGET_VARIABLE: &str = "RUSTFLOW_MEMORY_BUDGET";
+
+/// The heavy phases that take reservations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Phase {
+    /// An exact or modular replay of a shared reduction graph.
+    Replay,
+    /// A streamed Frobenius basis (prefix, digest, retained columns).
+    FrobeniusStream,
+    /// A complete Frobenius basis held in memory.
+    FrobeniusBasis,
+    /// The compiled auxiliary-mass equation.
+    Compile,
+    /// Taylor transport.
+    Transport,
+    /// A graph build (for the build side).
+    Build,
+}
+
+impl Phase {
+    pub(crate) const ALL: [Phase; 6] = [
+        Phase::Replay,
+        Phase::FrobeniusStream,
+        Phase::FrobeniusBasis,
+        Phase::Compile,
+        Phase::Transport,
+        Phase::Build,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Phase::Replay => "replay",
+            Phase::FrobeniusStream => "frobenius-stream",
+            Phase::FrobeniusBasis => "frobenius-basis",
+            Phase::Compile => "compile",
+            Phase::Transport => "transport",
+            Phase::Build => "build",
+        }
+    }
+}
+
+const PHASES: usize = Phase::ALL.len();
+
+#[cfg(test)]
+thread_local! {
+    /// The budget of the fits started on this test thread, in place of the
+    /// environment's.
+    pub(crate) static TEST_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The governors of the fits started on this test thread.
+    pub(crate) static CREATED: std::cell::RefCell<Vec<Arc<Governor>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Admissions this thread holds.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+    /// Whether this thread is helping with offered work while it waits.
+    static HELPING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether an admission on this thread is granted at once.
+fn nested() -> bool {
+    HELD.with(Cell::get) > 0 || HELPING.with(Cell::get) > 0
+}
+
+/// Counts of a governor's decisions, for reports and tests.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GovernorStats {
+    /// Admissions by phase.
+    pub(crate) admissions: [usize; PHASES],
+    /// Admissions that waited, by phase.
+    pub(crate) waits: [usize; PHASES],
+    /// Seconds waited, by phase.
+    pub(crate) wait_seconds: [f64; PHASES],
+    /// Admissions granted at once inside another or while helping.
+    pub(crate) nested: usize,
+    /// Charges taken.
+    pub(crate) charges: usize,
+    /// Admissions that pushed the reserved bytes past the budget: alone,
+    /// nested, or next to charges.
+    pub(crate) overdrafts: usize,
+    /// The most bytes reserved at once, and the most admitted phases
+    /// running at once.
+    pub(crate) peak_reserved: usize,
+    pub(crate) peak_running: usize,
+}
+
+#[derive(Default)]
+struct State {
+    /// Bytes of every live reservation, charges included (wide enough that
+    /// no sum of estimates saturates, so every release returns exactly what
+    /// its reservation took).
+    reserved: u128,
+    /// Admissions that waited or could have (not nested), running now.
+    running: usize,
+    /// Tickets of the waiting admissions, oldest first.
+    queue: VecDeque<u64>,
+    next: u64,
+    stats: GovernorStats,
+}
+
+impl State {
+    fn take(&mut self, bytes: usize, budget: usize, running: bool) {
+        self.reserved += bytes as u128;
+        self.running += usize::from(running);
+        if budget != 0 && self.reserved > budget as u128 {
+            self.stats.overdrafts += 1;
+        }
+        self.note_peak();
+        self.stats.peak_running = self.stats.peak_running.max(self.running);
+    }
+
+    fn note_peak(&mut self) {
+        let reserved = usize::try_from(self.reserved).unwrap_or(usize::MAX);
+        self.stats.peak_reserved = self.stats.peak_reserved.max(reserved);
+    }
+
+    /// Whether `bytes` (at least one, at most the whole budget) fit next to
+    /// what is reserved.
+    fn fits(&self, bytes: usize, budget: usize) -> bool {
+        self.reserved + bytes.clamp(1, budget) as u128 <= budget as u128
+    }
+}
+
+/// A fit's memory budget for its heavy phases.
+pub(crate) struct Governor {
+    budget: usize,
+    state: Mutex<State>,
+    released: Condvar,
+    /// Where waiters help with offered work.
+    board: Option<Arc<crate::native::parallel::Board>>,
+}
+
+impl Governor {
+    /// A governor of `budget` bytes; `0` admits every phase at once (no
+    /// control). Waiters help with the work offered on `board`.
+    pub(crate) fn new(budget: usize, board: Option<Arc<crate::native::parallel::Board>>) -> Self {
+        Self {
+            budget,
+            state: Mutex::default(),
+            released: Condvar::new(),
+            board,
+        }
+    }
+
+    pub(crate) fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Its statistics now, with the peaks restarted from what is reserved
+    /// and running now: the peaks of the next [`GovernorStats::since`] are
+    /// those after this call.
+    fn restart_peaks(&self) -> GovernorStats {
+        let mut state = self.lock();
+        state.stats.peak_reserved = usize::try_from(state.reserved).unwrap_or(usize::MAX);
+        state.stats.peak_running = state.running;
+        state.stats.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn stats(&self) -> GovernorStats {
+        self.lock().stats.clone()
+    }
+
+    /// Bytes reserved now.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reserved(&self) -> usize {
+        usize::try_from(self.lock().reserved).unwrap_or(usize::MAX)
+    }
+
+    /// Whether `ticket`'s admission of `bytes` may start now.
+    fn ready(&self, state: &State, ticket: u64, bytes: usize) -> bool {
+        state.queue.front() == Some(&ticket) && (state.running == 0 || state.fits(bytes, self.budget))
+    }
+
+    /// Whether [`Self::admit`] of `bytes` would start without waiting,
+    /// were it asked now.
+    pub(crate) fn admits_now(&self, bytes: usize) -> bool {
+        if self.budget == 0 || nested() {
+            return true;
+        }
+        let state = self.lock();
+        state.queue.is_empty() && (state.running == 0 || state.fits(bytes, self.budget))
+    }
+
+    /// Admit `phase` with the working set `bytes` estimates (re-read under
+    /// the governor's lock whenever admission is checked, so it may follow
+    /// what changes while it waits). See the module notes for when it
+    /// waits. A cancelled waiter returns [`Error::Cancelled`].
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        phase: Phase,
+        bytes: impl Fn() -> usize,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<Reservation> {
+        if self.budget == 0 || nested() {
+            let bytes = bytes().max(1);
+            let mut state = self.lock();
+            state.take(bytes, self.budget, false);
+            state.stats.admissions[phase.index()] += 1;
+            state.stats.nested += usize::from(self.budget != 0);
+            drop(state);
+            return Ok(Reservation::new(self.clone(), phase, bytes, false, false, true));
+        }
+        let mut state = self.lock();
+        let ticket = state.next;
+        state.next += 1;
+        state.queue.push_back(ticket);
+        drop(state);
+        // Leaves the queue if the waiter is cancelled or unwinds.
+        struct Ticket<'a>(&'a Governor, Option<u64>);
+        impl Drop for Ticket<'_> {
+            fn drop(&mut self) {
+                if let Some(ticket) = self.1 {
+                    self.0.lock().queue.retain(|t| *t != ticket);
+                    self.0.released.notify_all();
+                }
+            }
+        }
+        let mut waiting = Ticket(self, Some(ticket));
+        let cost = Cell::new(0);
+        let checks = Cell::new(0usize);
+        let ready = |state: &State| {
+            checks.set(checks.get() + 1);
+            cost.set(bytes().max(1));
+            self.ready(state, ticket, cost.get())
+        };
+        let started = Instant::now();
+        let mut state = {
+            let state = self.lock();
+            if ready(&state) {
+                state
+            } else {
+                drop(state);
+                self.wait(&ready, cancellation)?
+            }
+        };
+        waiting.1 = None;
+        state.queue.pop_front();
+        state.take(cost.get(), self.budget, true);
+        let stats = &mut state.stats;
+        stats.admissions[phase.index()] += 1;
+        let waited = checks.get() > 1;
+        if waited {
+            stats.waits[phase.index()] += 1;
+            stats.wait_seconds[phase.index()] += started.elapsed().as_secs_f64();
+        }
+        drop(state);
+        // The next waiter may fit too.
+        self.released.notify_all();
+        Ok(Reservation::new(self.clone(), phase, cost.get(), true, waited, true))
+    }
+
+    /// Wait until `ready` holds, helping with offered work in between.
+    fn wait(
+        &self,
+        ready: &dyn Fn(&State) -> bool,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<MutexGuard<'_, State>> {
+        let _helping = Helping::enter();
+        if let Some(board) = &self.board {
+            return board.wait_helping(&self.state, &self.released, |s| ready(s), cancellation);
+        }
+        let mut state = self.lock();
+        loop {
+            if ready(&state) {
+                return Ok(state);
+            }
+            cancellation.check()?;
+            state = self
+                .released
+                .wait_timeout(state, Duration::from_millis(20))
+                .map_err(|_| Error::Numerical("the memory governor's lock is poisoned".into()))?
+                .0;
+        }
+    }
+
+    /// Charge `bytes` held across work that may wait (never waits itself).
+    /// Part of the interface for the graph builds (see the module notes).
+    /// Charges count toward the budget that admissions wait for, but a
+    /// waiter is admitted once no admitted phase runs, whatever is charged.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn charge(self: &Arc<Self>, phase: Phase, bytes: usize) -> Reservation {
+        let mut state = self.lock();
+        state.take(bytes, self.budget, false);
+        state.stats.charges += 1;
+        drop(state);
+        // A charge does not make this thread's later admissions immediate.
+        Reservation::new(self.clone(), phase, bytes, false, false, false)
+    }
+
+    fn release(&self, bytes: usize, running: bool) {
+        let mut state = self.lock();
+        debug_assert!(state.reserved >= bytes as u128 && state.running >= usize::from(running));
+        state.reserved -= bytes as u128;
+        state.running -= usize::from(running);
+        drop(state);
+        self.released.notify_all();
+    }
+}
+
+/// Marks this thread as helping while it waits for an admission.
+struct Helping;
+
+impl Helping {
+    fn enter() -> Self {
+        HELPING.with(|h| h.set(h.get() + 1));
+        Self
+    }
+}
+
+impl Drop for Helping {
+    fn drop(&mut self) {
+        HELPING.with(|h| h.set(h.get() - 1));
+    }
+}
+
+/// A phase's share of the budget, returned when dropped. It stays on the
+/// thread that took it.
+pub(crate) struct Reservation {
+    governor: Arc<Governor>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    phase: Phase,
+    bytes: usize,
+    /// Whether it counts as running (it was admitted through the queue).
+    running: bool,
+    /// Whether its admission had to wait.
+    waited: bool,
+    /// Whether it makes this thread's admissions immediate.
+    held: bool,
+    _thread: PhantomData<*const ()>,
+}
+
+impl Reservation {
+    fn new(
+        governor: Arc<Governor>,
+        phase: Phase,
+        bytes: usize,
+        running: bool,
+        waited: bool,
+        held: bool,
+    ) -> Self {
+        if held {
+            HELD.with(|count| count.set(count.get() + 1));
+        }
+        Self {
+            governor,
+            phase,
+            bytes,
+            running,
+            waited,
+            held,
+            _thread: PhantomData,
+        }
+    }
+
+    /// Whether its admission waited for the budget.
+    pub(crate) fn waited(&self) -> bool {
+        self.waited
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Keep the bytes as a [charge](Governor::charge): for a working set
+    /// whose result outlives the phase and may be held across work that
+    /// waits. It no longer counts as running, nor makes this thread's
+    /// admissions immediate.
+    pub(crate) fn into_charge(mut self) -> Reservation {
+        {
+            let mut state = self.governor.lock();
+            state.running -= usize::from(self.running);
+            state.stats.charges += 1;
+        }
+        if self.held {
+            HELD.with(|held| held.set(held.get() - 1));
+        }
+        self.running = false;
+        self.held = false;
+        self.governor.released.notify_all();
+        self
+    }
+
+    /// Replace the estimate with `bytes` (a measured size, or what is still
+    /// held); never waits. Part of the interface for the graph builds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resize(&mut self, bytes: usize) {
+        let mut state = self.governor.lock();
+        state.reserved = state.reserved - self.bytes as u128 + bytes as u128;
+        state.note_peak();
+        drop(state);
+        let shrunk = bytes < self.bytes;
+        self.bytes = bytes;
+        if shrunk {
+            self.governor.released.notify_all();
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.held {
+            HELD.with(|held| held.set(held.get() - 1));
+        }
+        self.governor.release(self.bytes, self.running);
+    }
+}
+
+/// Working-set estimates of the governed phases of a flow, in bytes. They
+/// decide only when a phase runs. `complex_bytes` is the solver's size of
+/// one complex value at a precision ([`crate::series_limits::complex_bytes`]).
+pub(crate) mod estimate {
+    use crate::Precision;
+
+    fn complex(p: Precision) -> u128 {
+        crate::series_limits::complex_bytes(p)
+    }
+
+    fn bytes(value: u128) -> usize {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    }
+
+    /// A Frobenius basis held whole: `columns` columns of `components`
+    /// components over `orders` orders (one log power each).
+    pub(crate) fn basis(columns: usize, components: usize, orders: usize, p: Precision) -> usize {
+        bytes(
+            (columns as u128)
+                .saturating_mul(components as u128)
+                .saturating_mul(orders as u128)
+                .saturating_mul(complex(p)),
+        )
+    }
+
+    /// A streamed basis that retains `values` coefficient values, and keeps
+    /// one running column of `components` components over `orders` orders.
+    pub(crate) fn stream(values: u128, components: usize, orders: usize, p: Precision) -> usize {
+        bytes(
+            values
+                .saturating_add((components as u128).saturating_mul(orders as u128))
+                .saturating_mul(complex(p)),
+        )
+    }
+
+    /// Compiling `matrix`: its exact polynomial rows (about four times the
+    /// expressions' storage while they are put over common denominators)
+    /// and their values at `p`, a few per entry.
+    pub(crate) fn compile(matrix: &[Vec<symbolica::atom::Atom>], p: Precision) -> usize {
+        let storage = matrix
+            .iter()
+            .flatten()
+            .map(|entry| entry.as_view().get_byte_size() as u128)
+            .sum::<u128>();
+        let entries = matrix.iter().map(|row| row.len() as u128).sum::<u128>();
+        bytes(
+            storage
+                .saturating_mul(4)
+                .saturating_add(entries.saturating_mul(4).saturating_mul(complex(p))),
+        )
+    }
+}
+
+impl GovernorStats {
+    /// The decisions made since `earlier` (a snapshot of the same governor);
+    /// the peaks are those since the snapshot (see [`Ledger`]).
+    fn since(&self, earlier: &Self) -> Self {
+        let mut out = self.clone();
+        for k in 0..PHASES {
+            out.admissions[k] -= earlier.admissions[k];
+            out.waits[k] -= earlier.waits[k];
+            out.wait_seconds[k] -= earlier.wait_seconds[k];
+        }
+        out.nested -= earlier.nested;
+        out.charges -= earlier.charges;
+        out.overdrafts -= earlier.overdrafts;
+        out
+    }
+}
+
+/// A fit's account of its governor: the decisions made while it runs.
+/// Fits that share a governor run one after another, so the peaks are the
+/// fit's own.
+pub(crate) struct Ledger {
+    governor: Arc<Governor>,
+    start: GovernorStats,
+}
+
+impl Ledger {
+    /// Open the account of the fit `context` belongs to; `None` outside a
+    /// fit with a governor.
+    pub(crate) fn open(context: &crate::RunContext) -> Option<Self> {
+        let governor = context.symbolic_dags()?.governor().clone();
+        let start = governor.restart_peaks();
+        Some(Self { governor, start })
+    }
+
+    /// One line for the fit's progress log, if any phase was admitted.
+    pub(crate) fn report(&self) -> Option<String> {
+        let stats = self.governor.stats().since(&self.start);
+        let admissions = stats.admissions.iter().sum::<usize>();
+        if admissions == 0 {
+            return None;
+        }
+        let waited = Phase::ALL
+            .iter()
+            .filter(|phase| stats.waits[phase.index()] > 0)
+            .map(|phase| {
+                format!(
+                    "{} {} in {:.1} s",
+                    phase.name(),
+                    stats.waits[phase.index()],
+                    stats.wait_seconds[phase.index()]
+                )
+            })
+            .collect::<Vec<_>>();
+        let mib = |bytes: usize| bytes as f64 / f64::from(1u32 << 20);
+        Some(format!(
+            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}; at most {:.0} MiB reserved and {} phases admitted at once",
+            mib(self.governor.budget()),
+            stats.waits.iter().sum::<usize>(),
+            if waited.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", waited.join(", "))
+            },
+            mib(stats.peak_reserved),
+            stats.peak_running,
+        ))
+    }
+}
+
+/// Admit `phase` with the estimate `bytes` (see [`Governor::admit`]) in
+/// the fit `context` belongs to; `None` outside a fit with a governor.
+pub(crate) fn admit_in(
+    context: &crate::RunContext,
+    phase: Phase,
+    bytes: impl Fn() -> usize,
+) -> Result<Option<Reservation>> {
+    match context.symbolic_dags() {
+        Some(dags) => dags
+            .governor()
+            .admit(phase, bytes, &context.cancellation)
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The budget a fit uses: [`BUDGET_VARIABLE`] if it is set and valid,
+/// otherwise [`DEFAULT_BUDGET`]. It is read when the fit starts. (It is a
+/// process setting rather than a `FlowOptions` field: it never changes
+/// values, and the options' debug form is compared against archived fits.)
+pub(crate) fn configured_budget() -> usize {
+    #[cfg(test)]
+    if let Some(budget) = TEST_BUDGET.with(Cell::get) {
+        return budget;
+    }
+    std::env::var(BUDGET_VARIABLE)
+        .ok()
+        .and_then(|text| parse_budget(&text))
+        .unwrap_or(DEFAULT_BUDGET)
+}
+
+/// Bytes, or a number with a binary `K`, `M` or `G` suffix; `off` is 0.
+pub(crate) fn parse_budget(text: &str) -> Option<usize> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("off") {
+        return Some(0);
+    }
+    let (number, shift) = match text.char_indices().last()? {
+        (i, 'k' | 'K') => (&text[..i], 10),
+        (i, 'm' | 'M') => (&text[..i], 20),
+        (i, 'g' | 'G') => (&text[..i], 30),
+        _ => (text, 0),
+    };
+    let value = number.trim().parse::<usize>().ok()?;
+    value.checked_mul(1usize << shift)
+}
+
+#[cfg(test)]
+mod tests;

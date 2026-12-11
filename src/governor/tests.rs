@@ -1,0 +1,468 @@
+use super::*;
+use crate::CancellationToken;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn token() -> CancellationToken {
+    crate::RunContext::default().cancellation
+}
+
+/// [`Governor::admits_now`] asked on a thread that holds no admission.
+fn elsewhere(governor: &Governor, bytes: usize) -> bool {
+    std::thread::scope(|scope| scope.spawn(|| governor.admits_now(bytes)).join().unwrap())
+}
+
+fn until(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn budgets_parse_from_text() {
+    assert_eq!(parse_budget("off"), Some(0));
+    assert_eq!(parse_budget("0"), Some(0));
+    assert_eq!(parse_budget("1234"), Some(1234));
+    assert_eq!(parse_budget("384M"), Some(384 << 20));
+    assert_eq!(parse_budget(" 2g "), Some(2 << 30));
+    assert_eq!(parse_budget("64k"), Some(64 << 10));
+    assert_eq!(parse_budget("-1"), None);
+    assert_eq!(parse_budget("lots"), None);
+    assert_eq!(parse_budget(""), None);
+    assert_eq!(parse_budget("99999999999999999999G"), None);
+}
+
+#[test]
+fn reservations_return_their_bytes_on_every_path() {
+    let governor = Arc::new(Governor::new(100, None));
+    let held = governor.admit(Phase::Replay, || 60, &token()).unwrap();
+    assert_eq!(governor.reserved(), 60);
+    assert!(elsewhere(&governor, 10));
+    drop(held);
+    assert_eq!(governor.reserved(), 0);
+    // A panic while holding returns the bytes too.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = governor.admit(Phase::Compile, || 70, &token()).unwrap();
+        panic!("inside an admitted phase");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(governor.reserved(), 0);
+    assert_eq!(HELD.with(Cell::get), 0);
+    // Resizing moves the accounting, never below zero.
+    let mut held = governor.admit(Phase::Transport, || 10, &token()).unwrap();
+    assert_eq!((held.phase(), held.bytes()), (Phase::Transport, 10));
+    held.resize(40);
+    assert_eq!(governor.reserved(), 40);
+    held.resize(5);
+    assert_eq!(governor.reserved(), 5);
+    drop(held);
+    assert_eq!(governor.reserved(), 0);
+    let stats = governor.stats();
+    assert_eq!(stats.admissions[Phase::Replay.index()], 1);
+    assert_eq!(stats.peak_reserved, 70);
+    assert_eq!(stats.waits, [0; PHASES]);
+}
+
+#[test]
+fn admission_waits_until_the_estimate_fits() {
+    let governor = Arc::new(Governor::new(100, None));
+    let first = governor.admit(Phase::Replay, || 80, &token()).unwrap();
+    assert!(elsewhere(&governor, 20));
+    assert!(!elsewhere(&governor, 21));
+    let admitted = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _second = governor.admit(Phase::FrobeniusStream, || 30, &token()).unwrap();
+            admitted.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!admitted.load(Ordering::SeqCst), "admitted past the budget");
+        drop(first);
+        until(|| admitted.load(Ordering::SeqCst));
+    });
+    let stats = governor.stats();
+    assert_eq!(stats.waits[Phase::FrobeniusStream.index()], 1);
+    assert_eq!(stats.overdrafts, 0);
+    assert_eq!(governor.reserved(), 0);
+}
+
+#[test]
+fn a_request_larger_than_the_budget_runs_alone() {
+    let governor = Arc::new(Governor::new(100, None));
+    // Alone, it starts at once.
+    let huge = governor.admit(Phase::Build, || 1000, &token()).unwrap();
+    assert_eq!(governor.reserved(), 1000);
+    assert!(!elsewhere(&governor, 1));
+    drop(huge);
+    // Behind a running admission it waits for it, and then runs.
+    let small = governor.admit(Phase::Replay, || 10, &token()).unwrap();
+    let admitted = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _huge = governor.admit(Phase::Build, || 1000, &token()).unwrap();
+            admitted.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!admitted.load(Ordering::SeqCst));
+        drop(small);
+        until(|| admitted.load(Ordering::SeqCst));
+    });
+    assert!(governor.stats().overdrafts >= 2);
+}
+
+#[test]
+fn waiters_are_admitted_in_arrival_order() {
+    let governor = Arc::new(Governor::new(100, None));
+    let first = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+    let order = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for k in 0..6 {
+            // Each waiter enters the queue after the previous one; each
+            // needs the whole budget, so they run one after another.
+            until(|| governor.lock().queue.len() == k);
+            let (governor, order) = (&governor, &order);
+            scope.spawn(move || {
+                let held = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+                order.lock().unwrap().push(k);
+                std::thread::sleep(Duration::from_millis(2));
+                drop(held);
+            });
+        }
+        until(|| governor.lock().queue.len() == 6);
+        drop(first);
+    });
+    assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4, 5]);
+}
+
+/// A small request that would fit does not pass a larger one waiting
+/// ahead of it, which would otherwise starve.
+#[test]
+fn a_small_request_never_passes_an_older_waiter() {
+    let governor = Arc::new(Governor::new(100, None));
+    let first = governor.admit(Phase::Replay, || 50, &token()).unwrap();
+    let (large, small) = (AtomicBool::new(false), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let (governor, large, small) = (&governor, &large, &small);
+        scope.spawn(move || {
+            let _held = governor.admit(Phase::Replay, || 60, &token()).unwrap();
+            large.store(true, Ordering::SeqCst);
+            until(|| small.load(Ordering::SeqCst));
+        });
+        until(|| governor.lock().queue.len() == 1);
+        scope.spawn(move || {
+            let _held = governor.admit(Phase::Compile, || 10, &token()).unwrap();
+            small.store(true, Ordering::SeqCst);
+        });
+        until(|| governor.lock().queue.len() == 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!small.load(Ordering::SeqCst), "the small request passed");
+        assert!(!large.load(Ordering::SeqCst));
+        drop(first);
+        until(|| large.load(Ordering::SeqCst) && small.load(Ordering::SeqCst));
+    });
+    assert_eq!(governor.reserved(), 0);
+}
+
+#[test]
+fn admissions_inside_admissions_never_wait() {
+    let governor = Arc::new(Governor::new(100, None));
+    let outer = governor.admit(Phase::FrobeniusStream, || 100, &token()).unwrap();
+    // The budget is full, yet a nested admission on the same thread is
+    // granted at once (it is still counted).
+    let inner = governor.admit(Phase::Replay, || 50, &token()).unwrap();
+    assert_eq!(governor.reserved(), 150);
+    drop(inner);
+    drop(outer);
+    let stats = governor.stats();
+    assert_eq!(stats.nested, 1);
+    assert_eq!(stats.waits, [0; PHASES]);
+    assert_eq!(HELD.with(Cell::get), 0);
+}
+
+/// Two holders that each want more cannot deadlock: nested requests are
+/// granted, and a waiter holds nothing.
+#[test]
+fn holders_that_want_more_do_not_deadlock() {
+    let governor = Arc::new(Governor::new(100, None));
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    let outer = governor.admit(Phase::Compile, || 60, &token()).unwrap();
+                    let inner = governor.admit(Phase::Transport, || 60, &token()).unwrap();
+                    drop(inner);
+                    drop(outer);
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    assert_eq!(done.load(Ordering::SeqCst), 8);
+    assert_eq!(governor.reserved(), 0);
+    // Never more than one 60-byte admission ran at once outside nesting.
+    assert_eq!(governor.stats().peak_running, 1);
+}
+
+/// Charges count, but cannot stall the queue: once no admitted phase
+/// runs, the oldest waiter is admitted whatever is charged. A charge
+/// holder may itself wait.
+#[test]
+fn charges_never_stall_the_queue() {
+    let governor = Arc::new(Governor::new(100, None));
+    let charged = governor.charge(Phase::FrobeniusBasis, 500);
+    assert_eq!(HELD.with(Cell::get), 0);
+    // No admitted phase runs: admitted at once, though over budget.
+    let first = governor.admit(Phase::Replay, || 10, &token()).unwrap();
+    assert!(!elsewhere(&governor, 10));
+    let admitted = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _second = governor.admit(Phase::Replay, || 10, &token()).unwrap();
+            admitted.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!admitted.load(Ordering::SeqCst));
+        drop(first);
+        until(|| admitted.load(Ordering::SeqCst));
+    });
+    drop(charged);
+    assert_eq!(governor.reserved(), 0);
+    assert_eq!(governor.stats().charges, 1);
+}
+
+#[test]
+fn a_cancelled_waiter_leaves_the_queue() {
+    let governor = Arc::new(Governor::new(100, None));
+    let first = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+    let context = crate::RunContext::default();
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (governor, context, cancelled) = (&governor, &context, &cancelled);
+        scope.spawn(move || {
+            let result = governor.admit(Phase::Replay, || 50, &context.cancellation);
+            assert!(matches!(result, Err(Error::Cancelled)), "{:?}", result.err());
+            cancelled.store(true, Ordering::SeqCst);
+        });
+        until(|| governor.lock().queue.len() == 1);
+        // A later waiter queues behind it.
+        let later = scope.spawn(move || {
+            governor
+                .admit(Phase::Replay, || 50, &token())
+                .map(|held| held.bytes())
+        });
+        until(|| governor.lock().queue.len() == 2);
+        context.cancellation.cancel();
+        until(|| cancelled.load(Ordering::SeqCst));
+        // The cancelled ticket is gone: the later waiter is the head and is
+        // admitted when the first holder leaves.
+        until(|| governor.lock().queue.len() == 1);
+        drop(first);
+        assert_eq!(later.join().unwrap().unwrap(), 50);
+    });
+    assert_eq!(governor.reserved(), 0);
+    assert!(governor.lock().queue.is_empty());
+}
+
+#[test]
+fn a_waiter_that_unwinds_leaves_the_queue() {
+    let governor = Arc::new(Governor::new(100, None));
+    let first = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+    std::thread::scope(|scope| {
+        let governor = &governor;
+        let panicking = scope.spawn(move || {
+            let calls = AtomicUsize::new(0);
+            let _ = governor.admit(
+                Phase::Replay,
+                || {
+                    // The estimate panics on its second reading, while waiting.
+                    if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                        panic!("estimate failed");
+                    }
+                    50
+                },
+                &token(),
+            );
+        });
+        assert!(panicking.join().is_err());
+    });
+    assert!(governor.lock().queue.is_empty());
+    drop(first);
+    // The governor still admits after the poisoned lock.
+    let again = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+    assert_eq!(governor.reserved(), 100);
+    drop(again);
+}
+
+#[test]
+fn an_estimate_is_reread_while_waiting() {
+    let governor = Arc::new(Governor::new(100, None));
+    let first = governor.admit(Phase::Replay, || 90, &token()).unwrap();
+    let estimate = AtomicUsize::new(50);
+    let admitted = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let held = governor
+                .admit(Phase::Replay, || estimate.load(Ordering::SeqCst), &token())
+                .unwrap();
+            assert_eq!(held.bytes(), 10);
+            admitted.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!admitted.load(Ordering::SeqCst));
+        // The waiter's working set shrinks (its replay will be skipped):
+        // it now fits next to the first.
+        estimate.store(10, Ordering::SeqCst);
+        governor.released.notify_all();
+        until(|| admitted.load(Ordering::SeqCst));
+    });
+    drop(first);
+}
+
+#[test]
+fn a_disabled_governor_admits_everything_at_once() {
+    let governor = Arc::new(Governor::new(0, None));
+    let a = governor.admit(Phase::Replay, || 1 << 40, &token()).unwrap();
+    let b = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                governor
+                    .admit(Phase::Replay, || 1 << 40, &token())
+                    .map(|held| held.bytes())
+            })
+            .join()
+            .unwrap()
+    })
+    .unwrap();
+    assert_eq!(b, 1 << 40);
+    assert!(governor.admits_now(usize::MAX));
+    drop(a);
+    let stats = governor.stats();
+    assert_eq!((stats.overdrafts, stats.nested), (0, 0));
+}
+
+/// Waiters help with offered work, and offered work that asks for an
+/// admission while the budget is exhausted is granted at once: the owner
+/// that offered it can finish.
+#[test]
+fn waiters_help_and_offered_work_is_never_stalled() {
+    use crate::native::parallel::{Board, Workers};
+    let board = Arc::new(Board::default());
+    let governor = Arc::new(Governor::new(100, Some(board.clone())));
+    let owner = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+    let helped = AtomicUsize::new(0);
+    let waiter_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (governor, helped, waiter_done) = (&governor, &helped, &waiter_done);
+        scope.spawn(move || {
+            let _held = governor.admit(Phase::Compile, || 50, &token()).unwrap();
+            waiter_done.store(true, Ordering::SeqCst);
+        });
+        until(|| governor.lock().queue.len() == 1);
+        // The owner offers items; each asks for an admission of its own.
+        let workers = Workers::new(Some(&board), 1);
+        let items = (0..128).collect::<Vec<_>>();
+        let out = workers.map(&items, |k| {
+            let held = governor.admit(Phase::Replay, || 30, &token()).unwrap();
+            if !std::thread::current().name().is_some_and(|n| n.contains("waiters_help")) {
+                helped.fetch_add(1, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            drop(held);
+            k * 2
+        });
+        assert_eq!(out, items.iter().map(|k| k * 2).collect::<Vec<_>>());
+        drop(owner);
+        until(|| waiter_done.load(Ordering::SeqCst));
+    });
+    assert_eq!(governor.reserved(), 0);
+    assert!(helped.load(Ordering::SeqCst) > 0, "the waiter never helped");
+}
+
+/// A fit computes the same values with admission control off and with a
+/// budget of one byte, under which every admitted phase waits until none
+/// other runs; every reservation is returned when the fit ends.
+#[test]
+fn fits_do_not_depend_on_the_budget() {
+    use crate::{FlowOptions, Integral, IntegralFamily, KinematicPoint, Propagator, RunContext};
+    use symbolica::prelude::*;
+    let family = IntegralFamily {
+        name: "governed_tadpole".into(),
+        loops: vec!["l".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![Propagator {
+            constant: Atom::num(-1),
+            scalar_products: vec![Atom::num(1)],
+        }],
+        physical_propagators: 1,
+        epsilon: symbol!("eps"),
+        dimension: 4,
+    };
+    let options = FlowOptions {
+        workers: 3,
+        ..Default::default()
+    };
+    let backend = crate::reduction::RustRedBackend::default();
+    let run = |budget: usize| {
+        TEST_BUDGET.with(|b| b.set(Some(budget)));
+        CREATED.with(|c| c.borrow_mut().clear());
+        let combination = std::collections::BTreeMap::from([
+            (Integral(vec![1]), Atom::num(1)),
+            (Integral(vec![2]), Atom::num(3)),
+        ]);
+        let result = crate::solve_integral_combinations(
+            &[(family.clone(), combination)],
+            &KinematicPoint::default(),
+            0,
+            &options,
+            &backend,
+            &RunContext::default(),
+        )
+        .unwrap();
+        TEST_BUDGET.with(|b| b.set(None));
+        (format!("{result:?}"), CREATED.with(|c| c.take()))
+    };
+    let (free, governors) = run(0);
+    assert_eq!(governors.len(), 1);
+    assert_eq!(governors[0].stats().waits, [0; PHASES]);
+    let (tight, governors) = run(1);
+    assert_eq!(free, tight);
+    assert_eq!(governors.len(), 1);
+    let stats = governors[0].stats();
+    // Bases, compiles and transports of every sample were admitted, at
+    // most one at a time outside nesting, and all returned their bytes.
+    for phase in [Phase::FrobeniusBasis, Phase::Compile, Phase::Transport] {
+        assert!(stats.admissions[phase.index()] > 0, "{phase:?}: {stats:?}");
+    }
+    assert_eq!(stats.peak_running, 1, "{stats:?}");
+    assert_eq!(governors[0].reserved(), 0);
+}
+
+/// An admission kept as a charge still counts its bytes, but no longer
+/// runs: a waiter is admitted once no admitted phase runs, and the charge
+/// returns its bytes when dropped.
+#[test]
+fn an_admission_kept_as_a_charge_counts_but_does_not_run() {
+    let governor = Arc::new(Governor::new(100, None));
+    let admitted = governor.admit(Phase::FrobeniusStream, || 90, &token()).unwrap();
+    assert_eq!(HELD.with(Cell::get), 1);
+    let charged = admitted.into_charge();
+    assert_eq!(HELD.with(Cell::get), 0);
+    assert_eq!(governor.reserved(), 90);
+    assert_eq!((charged.phase(), charged.bytes()), (Phase::FrobeniusStream, 90));
+    // Nothing runs: a request that does not fit next to the charge starts.
+    assert!(elsewhere(&governor, 50));
+    let next = std::thread::scope(|scope| {
+        scope
+            .spawn(|| governor.admit(Phase::Compile, || 50, &token()).map(|r| r.waited()))
+            .join()
+            .unwrap()
+    });
+    assert_eq!(next.unwrap(), false);
+    drop(charged);
+    assert_eq!(governor.reserved(), 0);
+    let stats = governor.stats();
+    assert_eq!((stats.charges, stats.overdrafts), (1, 1));
+}

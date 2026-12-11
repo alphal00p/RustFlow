@@ -1632,6 +1632,59 @@ fn sampled_coordinate_releases_its_memo_and_shares_exact_flows() -> Result<()> {
     Ok(())
 }
 
+/// A sampled child flow, which the coordinate's memo keeps until the sample
+/// ends, returns the exact preparations of its bases once evaluated; a flow
+/// shared by several samples keeps them. Evaluated again at another
+/// precision, the sampled flow prepares them again and gives exactly the
+/// values of a fresh flow.
+#[cfg(all(test, feature = "automatic"))]
+#[test]
+fn sampled_flows_return_their_preparations_and_prepare_them_again_identically() -> Result<()> {
+    let family = IntegralFamily {
+        name: "returned_preparations".into(),
+        loops: vec!["k".into(), "l".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![
+            Propagator::quadratic(&[1, 0], &[], Atom::num(3), &[])?,
+            Propagator::quadratic(&[0, 1], &[], Atom::num(2), &[])?,
+            Propagator::quadratic(&[1, 1], &[], Atom::one(), &[])?,
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("returned_preparations::eps"),
+        dimension: 4,
+    };
+    let target = Integral(vec![1, 1, 0]);
+    let options = FlowOptions {
+        sampled_reduction: true,
+        ..Default::default()
+    };
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let boundary = RecursiveBoundary::new(&backend, &options, &context);
+    let (p, high) = (Precision::decimal(60)?, Precision::decimal(80)?);
+    let epsilon = Rational::from((1, 100));
+
+    let first = boundary.sampled_coordinate();
+    first.evaluate(&family, &target, &epsilon, p)?;
+    let sampled = first.memo.lock().unwrap().flows.values().next().unwrap().clone();
+    assert_eq!(sampled.holds_preparations(), (false, false));
+    // The exact flow of a resonant epsilon is shared: it keeps its endpoint
+    // preparation (so the sampled flow had one to return).
+    first.evaluate(&family, &target, &Rational::from((3, 4)), p)?;
+    let exact = first.unsampled_flows.lock().unwrap().values().next().unwrap().clone();
+    assert!(exact.holds_preparations().0);
+
+    let again = first.evaluate(&family, &target, &epsilon, high)?;
+    assert_eq!(first.memo.lock().unwrap().flows.len(), 1);
+    assert_eq!(sampled.holds_preparations(), (false, false));
+    let fresh = boundary
+        .sampled_coordinate()
+        .evaluate(&family, &target, &epsilon, high)?;
+    assert_eq!(again, fresh);
+    Ok(())
+}
+
 #[cfg(test)]
 mod boundary_refinement_tests {
     use super::*;

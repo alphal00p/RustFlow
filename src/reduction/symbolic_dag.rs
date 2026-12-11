@@ -89,15 +89,10 @@ const MAX_EXTENSIONS: usize = 4;
 /// Trim the allocator after a build adding at least this many rules.
 const TRIM_RULES: usize = 10_000;
 /// Replays of fewer retained nodes run at once: their working sets are a
-/// few megabytes.
+/// few megabytes. Larger ones are admitted by the fit's memory governor
+/// ([`crate::governor`]) with their estimated working sets
+/// ([`crate::native::PreparedReplay::working_set`]).
 const LARGE_REPLAY: usize = 4_096;
-/// Estimated peak bytes of the large replays that run at once
-/// ([`crate::native::PreparedReplay::working_set`]). Sixteen workers that
-/// finish a D186 `part0` build together each replay its 132,988 retained
-/// nodes, 160 MB each with a modular attempt: four run at once (seven
-/// exactly once their target set's measured costs skip modular replay),
-/// next to all sixteen of D187 `part0` and `06ce0523bd1f` at about 40 MB.
-const REPLAY_BYTES: usize = 768 << 20;
 /// After a replay of at least this many retained nodes, the last large
 /// replay to finish returns freed pages to the operating system.
 const TRIM_REPLAY: usize = 32_768;
@@ -457,9 +452,9 @@ fn test_replay() -> Option<ReplayMode> {
 
 type Bucket = Vec<(IntegralFamily, String, Arc<DagEntry>)>;
 
-/// The large replays running at once and the bytes left for others.
+/// The large replays running at once (their bytes are reserved with the
+/// governor).
 struct ReplayGate {
-    free: usize,
     active: usize,
     /// Whether a replay that finished since the last trim was large enough
     /// to trim after.
@@ -472,10 +467,10 @@ pub struct SymbolicDags {
     permits: Mutex<usize>,
     released: Condvar,
     budget: usize,
-    // Estimated working sets of the large replays running at once.
+    // The large replays running at once.
     replays: Mutex<ReplayGate>,
-    replay_released: Condvar,
-    replay_budget: usize,
+    // The fit's memory budget for its heavy phases, replays included.
+    governor: Arc<crate::governor::Governor>,
     replay: ReplayMode,
     // Bytes of predicted reductions held by every backend of the table.
     prefetched: Arc<AtomicUsize>,
@@ -502,25 +497,27 @@ impl SymbolicDags {
     /// As [`Self::new`], letting each native search share its independent
     /// leaf searches with up to `helpers` other fit workers.
     pub(crate) fn with_helpers(builds: usize, budget: usize, helpers: usize) -> Self {
+        let board = Arc::<crate::native::parallel::Board>::default();
         Self {
             entries: Default::default(),
             permits: Mutex::new(builds.max(1)),
             released: Condvar::new(),
             budget,
             replays: Mutex::new(ReplayGate {
-                free: REPLAY_BYTES,
                 active: 0,
                 trim: false,
             }),
-            replay_released: Condvar::new(),
-            replay_budget: REPLAY_BYTES,
+            governor: Arc::new(crate::governor::Governor::new(
+                crate::governor::DEFAULT_BUDGET,
+                Some(board.clone()),
+            )),
             replay: test_replay().unwrap_or_default(),
             prefetched: Default::default(),
             prefetch_budget: MAX_TABLE_PREFETCH_BYTES,
             memo_budget: MAX_IDLE_MEMO_BYTES,
             tick: AtomicU64::new(0),
             stats: Default::default(),
-            board: Default::default(),
+            board,
             helpers,
             siblings: Default::default(),
         }
@@ -532,13 +529,20 @@ impl SymbolicDags {
     /// families exist per fit, so more concurrent searches gain no time.
     ///
     /// Each search may share its leaf searches with the other `workers - 1`
-    /// sample workers while they are blocked on a search or idle.
-    pub(crate) fn for_workers(workers: usize) -> Arc<Self> {
-        Arc::new(Self::with_helpers(
-            workers.clamp(1, 4),
-            4 << 30,
-            workers.saturating_sub(1),
-        ))
+    /// sample workers while they are blocked on a search or idle. The heavy
+    /// phases of the fit share the memory budget `memory` (bytes, see
+    /// [`crate::governor::configured_budget`]; `0` admits them at once).
+    pub(crate) fn for_workers(workers: usize, memory: usize) -> Arc<Self> {
+        let mut dags = Self::with_helpers(workers.clamp(1, 4), 4 << 30, workers.saturating_sub(1));
+        dags.governor = Arc::new(crate::governor::Governor::new(memory, Some(dags.board.clone())));
+        #[cfg(test)]
+        crate::governor::CREATED.with(|created| created.borrow_mut().push(dags.governor.clone()));
+        Arc::new(dags)
+    }
+
+    /// The fit's memory governor (see [`crate::governor`]).
+    pub(crate) fn governor(&self) -> &Arc<crate::governor::Governor> {
+        &self.governor
     }
 
     /// Where native searches of this fit offer their leaf work.
@@ -613,24 +617,18 @@ impl SymbolicDags {
     /// Whether [`Self::admit_replay`] would admit a replay of `retained`
     /// nodes estimated at `bytes` without waiting, were it asked now.
     pub(crate) fn admits_replay_now(&self, retained: usize, bytes: usize) -> bool {
-        if retained < LARGE_REPLAY {
-            return true;
-        }
-        let gate = match self.replays.lock() {
-            Ok(gate) => gate,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        gate.free >= bytes.clamp(1, self.replay_budget)
+        retained < LARGE_REPLAY || self.governor.admits_now(bytes)
     }
 
     /// Admit a replay of `retained` nodes whose working set `bytes`
-    /// estimates (called under the budget's lock whenever it is checked).
-    /// A small replay runs at once. A larger one waits until its estimate,
-    /// at most the whole budget, fits next to the running ones, helping
-    /// with offered work and holding no other lock meanwhile; a replay
-    /// larger than the budget thus runs alone. A cancelled waiter returns
-    /// [`Error::Cancelled`]. The permit returns its bytes when dropped, also
-    /// on an error or panic.
+    /// estimates (called under the governor's lock whenever it is checked).
+    /// A small replay runs at once. A larger one is admitted by the fit's
+    /// [`crate::governor::Governor`]: in arrival order, once its estimate,
+    /// at most the whole budget, fits next to the running heavy phases,
+    /// helping with offered work and holding no other lock meanwhile; a
+    /// replay larger than the budget thus runs alone. A cancelled waiter
+    /// returns [`Error::Cancelled`]. The permit returns its bytes when
+    /// dropped, also on an error or panic.
     pub(crate) fn admit_replay(
         &self,
         retained: usize,
@@ -640,35 +638,27 @@ impl SymbolicDags {
         if retained < LARGE_REPLAY {
             return Ok(ReplayPermit {
                 dags: self,
-                cost: 0,
+                reservation: None,
                 retained,
             });
         }
-        let cost = Cell::new(0);
-        let checks = Cell::new(0usize);
-        let mut gate = self.board.wait_helping(
-            &self.replays,
-            &self.replay_released,
-            |gate| {
-                checks.set(checks.get() + 1);
-                cost.set(bytes().clamp(1, self.replay_budget));
-                gate.free >= cost.get()
-            },
-            &context.cancellation,
-        )?;
-        let cost = cost.get();
-        gate.free -= cost;
-        gate.active += 1;
-        let active = gate.active;
-        drop(gate);
+        let reservation =
+            self.governor
+                .admit(crate::governor::Phase::Replay, bytes, &context.cancellation)?;
+        let waited = reservation.waited();
+        let active = {
+            let mut gate = self.replays.lock().unwrap_or_else(|p| p.into_inner());
+            gate.active += 1;
+            gate.active
+        };
         self.record(|stats| {
             stats.large_replays += 1;
-            stats.replay_waits += usize::from(checks.get() > 1);
+            stats.replay_waits += usize::from(waited);
             stats.peak_large_replays = stats.peak_large_replays.max(active);
         });
         Ok(ReplayPermit {
             dags: self,
-            cost,
+            reservation: Some(reservation),
             retained,
         })
     }
@@ -714,13 +704,14 @@ impl SymbolicDags {
 
     #[cfg(test)]
     pub(crate) fn with_replay_budget(mut self, bytes: usize) -> Self {
-        self.replays = Mutex::new(ReplayGate {
-            free: bytes,
-            active: 0,
-            trim: false,
-        });
-        self.replay_budget = bytes;
+        self.governor = Arc::new(crate::governor::Governor::new(bytes, Some(self.board.clone())));
         self
+    }
+
+    /// The large replays running now.
+    #[cfg(test)]
+    pub(crate) fn active_replays(&self) -> usize {
+        self.replays.lock().unwrap().active
     }
 
     /// Release the search memos of all families not being searched, keeping
@@ -822,26 +813,27 @@ impl SymbolicDags {
 /// A replay's share of the large-replay budget.
 pub(crate) struct ReplayPermit<'a> {
     dags: &'a SymbolicDags,
-    cost: usize,
+    /// The governor's reservation of a large replay.
+    reservation: Option<crate::governor::Reservation>,
     retained: usize,
 }
 
 impl Drop for ReplayPermit<'_> {
     fn drop(&mut self) {
-        if self.cost == 0 {
+        let Some(reservation) = self.reservation.take() else {
             return;
-        }
+        };
         let trim = {
             let mut gate = match self.dags.replays.lock() {
                 Ok(gate) => gate,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            gate.free += self.cost;
             gate.active -= 1;
             gate.trim |= self.retained >= TRIM_REPLAY;
             gate.active == 0 && std::mem::take(&mut gate.trim)
         };
-        self.dags.replay_released.notify_all();
+        // Returns the bytes and wakes the governor's waiters.
+        drop(reservation);
         if trim {
             // The replays' coefficients and rows are freed; return their
             // pages before the flows that use the rows grow again.
@@ -888,7 +880,7 @@ fn detached<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 /// the retained graphs are compact, and between fit grids, when every sample
 /// worker is idle.
 pub(crate) fn trim_allocator() {
-    crate::allocator::trim();
+    let _ = crate::allocator::trim();
 }
 
 /// Sampled reduction through a shared raw symbolic graph, replayed exactly on

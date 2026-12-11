@@ -6,6 +6,7 @@ compile_error!(
 );
 pub use symbolica;
 mod algebra;
+#[cfg(feature = "automatic")]
 mod allocator;
 pub mod algebraic;
 pub mod asymptotic;
@@ -43,6 +44,8 @@ pub mod error;
 pub mod family;
 mod fixed_series;
 pub mod frobenius;
+#[cfg(feature = "automatic")]
+mod governor;
 #[cfg(feature = "automatic")]
 pub mod ft;
 #[cfg(feature = "automatic")]

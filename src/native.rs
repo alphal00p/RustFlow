@@ -25,7 +25,7 @@ pub(crate) use graph_replay::{
     ReplayReport, Skipped, prepare_cached_replay,
 };
 #[cfg(test)]
-pub(crate) use graph_replay::{prepare_replay, replay_graph, replay_graph_groups};
+pub(crate) use graph_replay::{PARKED, prepare_replay, replay_graph, replay_graph_groups};
 pub(crate) use parametric::memo::Memo as RayMemo;
 #[cfg(test)]
 pub(crate) use parametric::memo::Telemetry;

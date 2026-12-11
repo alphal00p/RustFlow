@@ -240,6 +240,68 @@ cancellation and search completion still force a save. The `paper_subsector`
 diagnostic also accepts `--depth N`, `--max-targets N`, and
 `--max-exact-frontier N`.
 
+## Allocator settings of multi-worker fits
+
+On Linux with glibc, a fit with more than one sample worker returns freed
+memory to the operating system while it runs: one background thread per
+process, shared by every fit running at the time, calls `malloc_trim` when the
+resident set has grown by 32 MiB since its last trim and at least once a
+second. A trim only returns pages that no allocation uses; results never depend
+on it.
+
+The first such fit also fixes glibc's mmap threshold at 256 KiB
+(`mallopt(M_MMAP_THRESHOLD)`). glibc then serves a request of at least 256 KiB
+with a mapping of its own, which is unmapped when freed, unless a free chunk of
+the requesting thread's arena can hold it (the request is then carved from that
+chunk). Without the fixed threshold glibc raises its threshold, up to 32 MiB,
+whenever a mapped block is freed, and large buffers then stay resident in the
+arenas after they are freed. The setting is process-wide and stays set for the
+rest of the process: a Python interpreter that loads the extension keeps it
+after its first multi-worker fit, for all of its own allocations too. To keep
+glibc's own behaviour, or to choose another threshold, set
+`MALLOC_MMAP_THRESHOLD_` or `glibc.malloc.mmap_threshold` in `GLIBC_TUNABLES`
+before the process starts: RustFlow then leaves the threshold alone.
+
+With Symbolica's `faster_alloc` feature (mimalloc as Rust's global allocator),
+Rust allocations bypass glibc; the trimmer and the threshold then act only on
+allocations made through glibc's `malloc`, such as those of C libraries.
+
+## Memory budget of multi-worker fits
+
+The sample workers of a sampled fit share one memory budget for their heavy
+phases: replays of shared reduction graphs of at least 4,096 retained nodes,
+Frobenius bases held whole, the retained stream of an infinity basis,
+compiles of the auxiliary-mass equation and Taylor transport. Each such phase
+reserves an estimate of its working set before it allocates and returns it
+when it ends. A phase whose estimate does not fit next to the running ones
+waits, in arrival order, and helps with leaf searches other workers offer
+meanwhile; once no admitted phase runs, the oldest waiter starts whatever its
+estimate, so a phase larger than the whole budget runs alone. Admission only
+decides when a phase runs: every phase computes the same values whenever it
+runs, and a fit's results do not depend on the budget.
+
+The budget is `RUSTFLOW_MEMORY_BUDGET`, read when a fit starts: bytes, or a
+number with a `K`, `M` or `G` suffix (binary units); `0` or `off` admits every
+phase at once. Without it the budget is 512 MiB. It is a process setting, not
+a `FlowOptions` field, because it never changes values and the options' debug
+form identifies archived fits. A fit's progress log ends with a line
+`memory governor (budget ...)` that counts its admissions, those that waited
+and for how long, and the most bytes reserved at once.
+
+The budget bounds the working sets of these phases, and what a flow keeps
+of them across waits: the retained stream of an infinity basis stays charged
+until its boundary match ends, and a full endpoint basis stays admitted
+until it is dropped. The exact preparations and other state a flow keeps
+while its recursive boundary children run, the fit's retained graphs and the
+search memos of graph builds stay outside it, and so does memory C libraries
+allocate (MPFR limbs are counted in the estimates of the phases that make
+them). The process's peak is therefore the memory held at that time plus
+about the budget: admissions nested in another, and charges, may go past it
+(the progress line reports the most bytes reserved). On the 16-worker D186
+and D187 fits the memory outside the governed phases sets the peak, and
+budgets from 256 MiB to unlimited give the same peak within the run-to-run
+spread; smaller budgets only add waiting.
+
 ## External Higgs-plus-jet mathematics
 
 Published Higgs-plus-jet inputs are fetched separately from the library. Before

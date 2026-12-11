@@ -79,6 +79,29 @@ impl FrobeniusPreparations {
         });
         Ok(prepared)
     }
+
+    /// Drop the cached preparation (at infinity or at zero), unless an
+    /// evaluation is building or reading the slot now. A later [`Self::get`]
+    /// prepares it again, with the same exact result.
+    pub(super) fn release(&self, at_infinity: bool) {
+        let slot = if at_infinity {
+            &self.infinity
+        } else {
+            &self.zero
+        };
+        if let Ok(mut entry) = slot.try_lock() {
+            entry.take();
+        }
+    }
+
+    /// Whether the endpoint (zero) and infinity slots hold a preparation.
+    #[cfg(test)]
+    pub(super) fn holds(&self) -> (bool, bool) {
+        let held = |slot: &Mutex<Option<CachedPreparation>>| {
+            slot.lock().map(|entry| entry.is_some()).unwrap_or(true)
+        };
+        (held(&self.zero), held(&self.infinity))
+    }
 }
 
 #[cfg(test)]
@@ -236,5 +259,29 @@ mod tests {
         });
         drop(held);
         assert!(cache.get(&system, false, &RunContext::default()).is_ok());
+    }
+
+    /// A released preparation is prepared again on the next request, with
+    /// the same exact result; one being built is not released.
+    #[test]
+    fn released_preparations_are_prepared_again_identically() -> Result<()> {
+        let cache = FrobeniusPreparations::default();
+        let context = RunContext::default();
+        let first = cache.get(&system(), true, &context)?;
+        cache.release(true);
+        assert!(cache.infinity.lock().unwrap().is_none());
+        let again = cache.get(&system(), true, &context)?;
+        assert!(!Arc::ptr_eq(&first, &again));
+        assert_eq!(format!("{first:?}"), format!("{again:?}"));
+        // While a request holds the slot, a release leaves it alone.
+        let held = cache.infinity.lock().unwrap();
+        cache.release(true);
+        assert!(held.is_some());
+        drop(held);
+        // Releasing one end keeps the other.
+        let zero = cache.get(&system(), false, &context)?;
+        cache.release(true);
+        assert!(Arc::ptr_eq(&zero, &cache.get(&system(), false, &context)?));
+        Ok(())
     }
 }
