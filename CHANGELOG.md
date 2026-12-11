@@ -134,6 +134,13 @@
     memo key carries the problem, epsilon and precision bits but not the options: a child reached by two sizing
     chains with the same total can get series orders differing by one, the first one computed is kept, and values
     then depend on sibling order at the rounding level, never within the requested digits. Retries already had this.
+  - What the estimate costs, measured after the review asked (D186, 16 workers, `first_attempt` trace records, which
+    now carry the seconds of each step): 2,953 estimates take 67 s in all (102 s in a run under heavier host load).
+    Of these, 43.5 s are the exact Frobenius preparation of the endpoint system and a part of the 17.2 s of the
+    order-one basis are its exact rows; the endpoint expansion needs both and finds them built, so they are work
+    done earlier, not added. The estimate's own work is the order-one recurrence, the basis at a projection order
+    above one (3.8 s) and the factor sums (1.7 s): at most 23 s over the 16 workers, under 1.5 s on a sample's
+    path. Every guard on D186 is 0. No rule to skip estimates was added.
 - Univariate exact replay and family cost policy: fixes from an independent review of both, which found no
   exactness defect in the kernel or the policy.
   - The factors of a denominator are ordered by degree and then coefficients before they enter the table of bases
