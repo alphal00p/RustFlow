@@ -1567,8 +1567,22 @@ mod tests {
     /// with and without a suffix of P (orders 7 and 30).
     #[test]
     fn fixed_tail_brackets_the_exact_rational_tail() -> Result<()> {
+        fixed_tail_brackets_at(Precision { bits: 112 })
+    }
+
+    /// The same bracket at every limb count up to beyond the production
+    /// width, where the short products skip partial products (three limbs
+    /// and up) and the register-error term is what keeps the balls closed.
+    #[test]
+    fn fixed_tail_brackets_at_every_width() -> Result<()> {
+        for bits in [129, 190, 256, 300, 448, 640, 933, 1024] {
+            fixed_tail_brackets_at(Precision { bits })?;
+        }
+        Ok(())
+    }
+
+    fn fixed_tail_brackets_at(p: Precision) -> Result<()> {
         type Pair = (Rational, Rational);
-        let p = Precision { bits: 112 };
         let system = complex_fixture(p)?;
         let center = p.scale(&p.complex(1, -1), 1, 31);
         let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
@@ -1644,7 +1658,11 @@ mod tests {
                         assert!(norm.is_zero(), "power {s} beyond the tail");
                         continue;
                     };
-                    assert!(upper.to_rational() >= norm, "order {order}, row {index}, power {s}");
+                    assert!(
+                        upper.to_rational() >= norm,
+                        "{} bits, order {order}, row {index}, power {s}",
+                        p.bits
+                    );
                     assert!(guard.tail_lower[s].to_rational() <= norm);
                     if !norm.is_zero() {
                         let spread = (upper.to_rational() - guard.tail_lower[s].to_rational()) / &norm;
@@ -1848,6 +1866,25 @@ mod tests {
             let ratio = (fixed.clone() / balls.clone()).to_f64();
             println!("fixed / ball shift bound: {ratio}");
             assert!((0.5..=1.01).contains(&ratio));
+        }
+        Ok(())
+    }
+
+    /// Above two limbs the fixed certificate still bounds the exact
+    /// rational defect, and agrees with the MPFR ball certificate.
+    #[test]
+    fn complex_proof_bounds_the_exact_defect_at_wide_limbs() -> Result<()> {
+        for bits in [190, 448, 933] {
+            let p = Precision { bits };
+            let fixed = complex_proof_bounds_the_exact_rational_defect(p, p, false)?;
+            FORCE_BALL_CERTIFICATE.with(|force| force.set(true));
+            let balls = complex_proof_bounds_the_exact_rational_defect(p, p, false);
+            FORCE_BALL_CERTIFICATE.with(|force| force.set(false));
+            for (fixed, balls) in fixed.iter().zip(&balls?) {
+                let ratio = (fixed.clone() / balls.clone()).to_f64();
+                println!("{bits} bits: fixed / ball bound {ratio}");
+                assert!((0.5..=1.01).contains(&ratio), "{bits} bits: {ratio}");
+            }
         }
         Ok(())
     }
