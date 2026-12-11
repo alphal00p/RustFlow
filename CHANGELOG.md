@@ -20,6 +20,14 @@
     finish on their helpers; neither changes a rule.
   - Tests: `a_cancelled_owner_stops_waiting_for_an_item_a_helper_runs`,
     `a_panic_no_owner_took_is_reported_once_with_its_item`.
+- Shed idle search memos before evicting graphs when the shared-graph table exceeds its budget
+  (`reduction::symbolic_dag::SymbolicDags::evict`). Family memos count toward the table's budget (4 GiB), but the
+  table evicted least recently used graphs first and shed the memos of families not being searched only above their
+  own budget (512 MiB), so a table over budget dropped a graph, which costs a whole build, while idle memos, which cost
+  only repeated searches, stayed. It now sheds idle memos, least recently searched first, while they exceed their
+  budget or the table exceeds its budget, and only then evicts graphs. From a review of the memo budgets.
+  `idle_memos_are_shed_before_graphs_are_evicted` gives a table room for both families' graphs and the searched
+  family's memo: the idle memo goes and no graph is evicted (before, the older graph was).
 - Keep the MPFR sums for Frobenius bases that an exact-zero test reads.
   - The fixed-width right-hand sides sum exact products and round once, so they do not reproduce the exact zeros that MPFR's rounded products leave: `-7 - 3 round(-7/3)` is zero in the registers, where the rounded product is `-7`, and a residual below the rounding in the fixed-width sum. The sealed endpoint projection (`project_limit_at_digits`: spectral and supplied-connection flows, `ft`, `linear`, the algebraic and sampled-recovery paths) skips a divergent bucket only when it is exactly empty. On such a basis it reported an uncancelled divergence where it used to pass, at 128, 250 and 400 bits on a 3x3 example from review: an accuracy error, never a wrong value, and not seen on D186, D187, D216, D21 or the sector graphs.
   - `PreparedFrobenius::evaluate` takes the MPFR sums again. `evaluate_with_fixed_sums` is the fixed-width form, used for the streamed bases and for the ordinary flow's infinity basis, its refinements and its full endpoint basis, whose readers judge coefficients against tolerances, the working precision or a refined basis. The ordinary flow computes what it did before.
