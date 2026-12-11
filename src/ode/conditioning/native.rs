@@ -8,10 +8,14 @@
 //! identical ball. Every other case, including the panics of the allocating
 //! code, falls back to the allocating loop from the start.
 use super::{BallPolynomial, RealPolynomial};
+use crate::ComplexFloat as C;
+use crate::numeric::fixed::{Complex, Real};
+use crate::numeric::fixed_ball::{self, Ball, Mag};
 use crate::ode::source::ball;
 use crate::ode::source::scratch::{Packed, Registers};
 use rug::{Assign, Float as Mpfr};
 use std::cell::RefCell;
+use std::sync::Arc;
 use symbolica::domains::float::{
     ComplexBall, Float, FloatLike, RealBall,
     RoundingDirection::{Down, Up},
@@ -370,10 +374,144 @@ pub(super) fn complex_evaluator(
     }
 }
 
+/// Conditioning polynomials with their stored coefficients held exactly in
+/// the fixed form of [`crate::numeric::fixed`] and their one-unit
+/// perturbations as [`Ball`] radii, evaluated by [`fixed_ball::horner`].
+///
+/// The ball of a stored part `x` of precision `q` is `x ± |x| 2^-min(p, q)`,
+/// exactly the set that [`super::perturbation_real`] encloses, with `|x|`
+/// bounded above by a [`crate::numeric::fixed_ball::Mag`]; the step is
+/// perturbed the same way. [`fixed_ball::horner`] then encloses every value
+/// of every polynomial with coefficients and argument in those sets, as the
+/// MPFR ball evaluation does, with rectangular radii rounded up.
+pub(super) trait FixedPolynomials: std::fmt::Debug + Send + Sync {
+    /// The number of polynomials.
+    fn len(&self) -> usize;
+    /// The enclosures of the polynomials at the perturbed `step`, centers
+    /// and radii at `bits`, or `None` when the fixed form does not apply
+    /// (another precision than the chart's, a step wider than the working
+    /// limbs, or an exponent outside the guards).
+    fn evaluate(&self, bits: u32, step: &C) -> Option<Vec<ComplexBall>>;
+    /// The stored coefficients, exactly, indexed by power and polynomial.
+    fn coefficients(&self) -> Vec<Vec<C>>;
+}
+
+#[derive(Debug)]
+struct Fixed<const L: usize, const A: usize> {
+    bits: u32,
+    /// Per polynomial, the balls of its coefficients in increasing power.
+    polynomials: Vec<Vec<Ball<L>>>,
+    /// The precisions of the stored parts, per power and polynomial.
+    precisions: Vec<Vec<[u32; 2]>>,
+}
+
+/// A stored part exactly, the radius `|x| 2^-min(bits, q)` of its one-unit
+/// perturbation, and its precision `q`.
+fn perturbed<const L: usize>(bits: u32, x: &Float) -> Option<(Real<L>, Mag, u32)> {
+    let raw = x.as_raw();
+    let value = Real::<L>::from_mpfr(raw)?;
+    let radius = if value.is_zero() {
+        Mag::ZERO
+    } else {
+        Mag::of_real(&value).scale(-i64::from(bits.min(raw.prec())))
+    };
+    Some((value, radius, raw.prec()))
+}
+
+fn perturbed_ball<const L: usize>(bits: u32, z: &C) -> Option<(Ball<L>, [u32; 2])> {
+    let (re, r_re, q_re) = perturbed::<L>(bits, &z.re)?;
+    let (im, r_im, q_im) = perturbed::<L>(bits, &z.im)?;
+    let ball = Ball {
+        c: Complex { re, im },
+        r: [r_re, r_im],
+    };
+    ball.guarded().then_some((ball, [q_re, q_im]))
+}
+
+impl<const L: usize, const A: usize> FixedPolynomials for Fixed<L, A> {
+    fn len(&self) -> usize {
+        self.polynomials.len()
+    }
+
+    fn evaluate(&self, bits: u32, step: &C) -> Option<Vec<ComplexBall>> {
+        if bits != self.bits {
+            return None;
+        }
+        let (z, _) = perturbed_ball::<L>(bits, step)?;
+        self.polynomials
+            .iter()
+            .map(|a| fixed_ball::horner::<L, A>(a, &z, bits)?.to_complex_ball(bits))
+            .collect()
+    }
+
+    fn coefficients(&self) -> Vec<Vec<C>> {
+        self.precisions
+            .iter()
+            .enumerate()
+            .map(|(k, row)| {
+                row.iter()
+                    .zip(&self.polynomials)
+                    .map(|([q_re, q_im], polynomial)| {
+                        let c = &polynomial[k].c;
+                        C::new(
+                            Float::from_raw(c.re.to_mpfr(*q_re)),
+                            Float::from_raw(c.im.to_mpfr(*q_im)),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// The fixed form of the conditioning polynomials of `coefficients` (indexed
+/// by power and component) at `bits`, or `None` when it does not apply: a
+/// width outside 2 to 16 limbs, a part wider than the working limbs or not
+/// finite, or an exponent outside the fixed kernel's guard.
+pub(super) fn fixed_polynomials(
+    bits: u32,
+    coefficients: &[Vec<C>],
+) -> Option<Arc<dyn FixedPolynomials>> {
+    fn width<const L: usize, const A: usize>(
+        bits: u32,
+        coefficients: &[Vec<C>],
+    ) -> Option<Arc<dyn FixedPolynomials>> {
+        let n = coefficients.first()?.len();
+        let mut polynomials = vec![Vec::with_capacity(coefficients.len()); n];
+        let mut precisions = Vec::with_capacity(coefficients.len());
+        for row in coefficients {
+            if row.len() != n {
+                return None;
+            }
+            let mut row_precisions = Vec::with_capacity(n);
+            for (polynomial, value) in polynomials.iter_mut().zip(row) {
+                let (ball, precision) = perturbed_ball::<L>(bits, value)?;
+                polynomial.push(ball);
+                row_precisions.push(precision);
+            }
+            precisions.push(row_precisions);
+        }
+        Some(Arc::new(Fixed::<L, A> {
+            bits,
+            polynomials,
+            precisions,
+        }))
+    }
+    macro_rules! widths {
+        ($($l:literal => $a:literal),*) => {
+            match (bits as usize).div_ceil(64) {
+                $($l => width::<$l, $a>(bits, coefficients),)*
+                _ => None,
+            }
+        };
+    }
+    widths!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use symbolica::domains::float::FloatField;
     use symbolica::prelude::PolyVariable;
 

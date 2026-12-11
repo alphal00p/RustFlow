@@ -1,5 +1,6 @@
 //! Midpoint-radius balls over the fixed-width form of [`super::fixed`], for
-//! the Taylor shifts of the recurrence certificate.
+//! the Taylor shifts of the recurrence certificate and the Horner
+//! evaluations of the conditioning check.
 //!
 //! A [`Ball`] has a complex center in [`Complex<L>`] form and one radius per
 //! part. It stands for every `z` with `|Re z - Re c| <= r_re` and
@@ -39,10 +40,25 @@
 //! rounding is monotone and `2^(k-1)` is representable. The new radius of
 //! each part is the sum of these three contributions, each rounded up.
 //!
-//! Every center the shift multiplies or stores is kept within
+//! # The Horner step
+//!
+//! [`horner`] replaces `s` by `s z + a` for balls `s`, `z`, `a`. For values
+//! `s.c + δ`, `z.c + ε` and `x` in them, `(s.c + δ)(z.c + ε) + x` differs
+//! from `s.c z.c + a.c` by `δ z.c + s.c ε + δ ε + (x - a.c)`. Its real part
+//! is `δ.re z.re - δ.im z.im + s.re ε.re - s.im ε.im + δ.re ε.re - δ.im ε.im
+//! + (x - a.c).re`, at most
+//! `s.r_re (|z.re| + z.r_re) + s.r_im (|z.im| + z.r_im) + |s.re| z.r_re +
+//! |s.im| z.r_im + a.r_re` in magnitude; its imaginary part, `δ.re z.im +
+//! δ.im z.re + s.re ε.im + s.im ε.re + δ.re ε.im + δ.im ε.re + (x - a.c).im`,
+//! at most `s.r_re (|z.im| + z.r_im) + s.r_im (|z.re| + z.r_re) +
+//! |s.re| z.r_im + |s.im| z.r_re + a.r_im`. Each part of `s.c z.c + a.c` is
+//! accumulated from `T = 3` real products, as in the shift step, and rounded
+//! to nearest at `p` bits, adding `(L + 1) 3 ulp + u |c'|` to each radius.
+//!
+//! Every center a step multiplies or stores is kept within
 //! [`MAX_OPERAND_EXPONENT`] (the exponent guard of the fixed kernel), and any
-//! operand the fixed form cannot hold exactly declines the whole shift, so
-//! the caller falls back to MPFR balls.
+//! operand the fixed form cannot hold exactly declines the whole shift or
+//! evaluation, so the caller falls back to MPFR balls.
 use super::fixed::{Complex, ComplexAcc, MAX_OPERAND_EXPONENT, Real};
 use rug::Float as Mpfr;
 use rug::float::Round;
@@ -296,6 +312,63 @@ pub(crate) fn shift<const L: usize, const A: usize>(
         }
     }
     Some(())
+}
+
+/// `Σ a_k z^k` by Horner's rule over balls at `bits <= 64L` bits (see the
+/// module), or `None` when `a` is empty or a center is or would be outside
+/// the exponent guard.
+pub(crate) fn horner<const L: usize, const A: usize>(
+    a: &[Ball<L>],
+    z: &Ball<L>,
+    bits: u32,
+) -> Option<Ball<L>> {
+    debug_assert!(A == L + 2 && bits as usize <= 64 * L);
+    let (last, rest) = a.split_last()?;
+    if !z.guarded() || !last.guarded() {
+        return None;
+    }
+    let [zr, zi] = [Mag::of_real(&z.c.re), Mag::of_real(&z.c.im)];
+    let [er, ei] = z.r;
+    // `|z.re| + z.r_re` and `|z.im| + z.r_im`.
+    let [wr, wi] = [zr.add(er), zi.add(ei)];
+    let mut s = *last;
+    let mut acc = ComplexAcc::<A>::default();
+    for x in rest.iter().rev() {
+        if !x.guarded() {
+            return None;
+        }
+        acc.clear();
+        acc.re.add_real(&x.c.re, false);
+        acc.im.add_real(&x.c.im, false);
+        acc.mul_add(&s.c, &z.c, false);
+        let center: Complex<L> = acc.round(bits);
+        if !guarded(&center.re) || !guarded(&center.im) {
+            return None;
+        }
+        let [sr, si] = [Mag::of_real(&s.c.re), Mag::of_real(&s.c.im)];
+        let [dr, di] = s.r;
+        let re = dr
+            .mul(wr)
+            .add(di.mul(wi))
+            .add(sr.mul(er))
+            .add(si.mul(ei))
+            .add(x.r[0])
+            .add(register_error::<L>(acc.re.ulp_exponent(), 3))
+            .add(Mag::of_real(&center.re).scale(-i64::from(bits)));
+        let im = dr
+            .mul(wi)
+            .add(di.mul(wr))
+            .add(sr.mul(ei))
+            .add(si.mul(er))
+            .add(x.r[1])
+            .add(register_error::<L>(acc.im.ulp_exponent(), 3))
+            .add(Mag::of_real(&center.im).scale(-i64::from(bits)));
+        s = Ball {
+            c: center,
+            r: [re, im],
+        };
+    }
+    Some(s)
 }
 
 impl<const L: usize> Ball<L> {

@@ -23,9 +23,11 @@
 //! `RUSTFLOW_CHART_ORDER` replays the transports at another Taylor order,
 //! `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate's Taylor shifts and
 //! tails in MPFR balls, and `RUSTFLOW_SKIP_CERT_PROPOSAL=1` starts each chart
-//! from the tail and pole proposals only. `RUSTFLOW_CHART_VALUES` names a
-//! directory for the transported endpoint values, one `<capture>.values` file
-//! of `re im` lines per capture, to compare two replays.
+//! from the tail and pole proposals only; `RUSTFLOW_MPFR_CONDITIONING=1`
+//! evaluates the conditioning check in MPFR balls. `RUSTFLOW_CHART_VALUES`
+//! names a directory for the transported endpoint values, one
+//! `<capture>.values` file of `re im` lines per capture, to compare two
+//! replays.
 use super::*;
 
 fn thread_seconds() -> f64 {
@@ -109,7 +111,10 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
     let n = system.dimension();
     // `RUSTFLOW_CHART_ORDER` replays the transport at another Taylor order.
     let mut options = captured.options.clone();
-    if let Some(order) = std::env::var("RUSTFLOW_CHART_ORDER").ok().and_then(|o| o.parse().ok()) {
+    if let Some(order) = std::env::var("RUSTFLOW_CHART_ORDER")
+        .ok()
+        .and_then(|o| o.parse().ok())
+    {
         options.series_order = order;
     }
     let options = &options;
@@ -119,6 +124,9 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
     // `RUSTFLOW_SKIP_CERT_PROPOSAL=1` keeps the tail and pole proposals only.
     let skip = std::env::var("RUSTFLOW_SKIP_CERT_PROPOSAL").is_ok_and(|v| v == "1");
     SKIP_CERTIFIED_PROPOSAL.with(|flag| flag.set(skip));
+    // `RUSTFLOW_MPFR_CONDITIONING=1` keeps the conditioning check in MPFR balls.
+    let mpfr = std::env::var("RUSTFLOW_MPFR_CONDITIONING").is_ok_and(|v| v == "1");
+    conditioning::FORCE_MPFR_CONDITIONING.with(|force| force.set(mpfr));
     let context = RunContext::default();
     let transport = |mpfr: bool| -> Result<(f64, Vec<TaylorSegment>)> {
         let mut segments = Vec::new();
