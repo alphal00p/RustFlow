@@ -1,6 +1,6 @@
 //! Boundary providers and matching of asymptotic data to a Frobenius basis.
 use crate::frobenius::FrobeniusBasis;
-use crate::frobenius::stream::{RetainedBasis, Retention};
+use crate::frobenius::stream::{RetainedBasis, RetainedReads, Retention};
 use crate::numeric::{
     ConstraintFailure, ConstraintRow, solve_constraints_at_digits, solve_sparse_constraints,
 };
@@ -95,7 +95,8 @@ pub trait BoundaryProvider: Send + Sync {
 
     /// As [`Self::constants_with_planning_prefix`], with `retained` able to
     /// build the complete basis as a stream that keeps only what a
-    /// [`Retention`] states (`Ok(None)` when it must be built in full).
+    /// [`Retention`] states, for the [`RetainedReads`] given (`Ok(None)`
+    /// when it must be built in full).
     /// Returns the constants and, when they were matched on a retained
     /// basis, that basis; `solutions` is then not the complete basis. The
     /// constants are those [`Self::constants_with_planning_prefix`] returns.
@@ -112,7 +113,7 @@ pub trait BoundaryProvider: Send + Sync {
         p: Precision,
         solutions: &mut FrobeniusBasis,
         refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
-        _retained: &dyn Fn(Precision, &Retention) -> Result<Option<RetainedBasis>>,
+        _retained: &dyn Fn(Precision, &Retention, RetainedReads) -> Result<Option<RetainedBasis>>,
     ) -> Result<(Vec<C>, Option<RetainedBasis>)> {
         self.constants_with_planning_prefix(family, basis, shifted, epsilon, p, solutions, refine)
             .map(|constants| (constants, None))

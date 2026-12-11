@@ -1,7 +1,7 @@
 //! Recursive AMF boundary evaluation with exact region and tensor algebra.
 use crate::boundary::{BoundaryProvider, LeadingBoundary, OneLoopBoundary, RegionBoundary};
 use crate::frobenius::FrobeniusBasis;
-use crate::frobenius::stream::{RetainedBasis, Retention};
+use crate::frobenius::stream::{RetainedBasis, RetainedReads, Retention};
 use crate::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -563,7 +563,7 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
             match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, false)? {
                 BoundaryPlan::Leading(constants) => return Ok(constants),
                 BoundaryPlan::Regions(pending) => pending,
-                BoundaryPlan::Truncated => return Err(complete_plan_truncated()),
+                BoundaryPlan::Truncated(_) => return Err(complete_plan_truncated()),
             };
         let check_digits = pending.check_digits;
         let data = self.collect_regions(pending, epsilon, p)?;
@@ -584,7 +584,7 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
             match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, false)? {
                 BoundaryPlan::Leading(constants) => return Ok(constants),
                 BoundaryPlan::Regions(pending) => pending,
-                BoundaryPlan::Truncated => return Err(complete_plan_truncated()),
+                BoundaryPlan::Truncated(_) => return Err(complete_plan_truncated()),
             };
         let check_digits = pending.check_digits;
         let data = if pending.requests.is_empty() {
@@ -634,7 +634,7 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                 BoundaryPlan::Regions(pending) if !pending.requests.is_empty() => pending,
                 plan => {
                     #[cfg(test)]
-                    planning_tests::record(if matches!(plan, BoundaryPlan::Truncated) {
+                    planning_tests::record(if matches!(plan, BoundaryPlan::Truncated(_)) {
                         1
                     } else {
                         2
@@ -683,17 +683,52 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
         p: Precision,
         solutions: &mut FrobeniusBasis,
         refine: &dyn Fn(Precision) -> Result<FrobeniusBasis>,
-        retained: &dyn Fn(Precision, &Retention) -> Result<Option<RetainedBasis>>,
+        retained: &dyn Fn(Precision, &Retention, RetainedReads) -> Result<Option<RetainedBasis>>,
     ) -> Result<(Vec<ComplexFloat>, Option<RetainedBasis>)> {
         // As the planning prefix, for any region plan the prefix certifies:
         // the complete basis streams once the children have run, keeping
         // what the plan and match read. A boundary without recursive values
         // checks the prefix plan against the complete basis exactly as the
-        // complete basis would have planned. Any read the retention did not
-        // keep falls back to the complete basis.
-        let pending =
+        // complete basis would have planned. A region plan the prefix cannot
+        // certify is planned from the complete basis streamed with the same
+        // retention before the children run, as the complete basis plans it.
+        // Any read the retention did not keep falls back to the complete
+        // basis.
+        let precision = solutions.precision;
+        let exponents = solutions
+            .columns
+            .iter()
+            .map(|column| column.exponent.clone())
+            .collect::<Vec<_>>();
+        let retention = |powers: &[Vec<Atom>]| {
+            crate::boundary::region_retention(&exponents, powers, MAX_REGION_HALF_ORDER)
+        };
+        let (pending, retention) =
             match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, true)? {
-                BoundaryPlan::Regions(pending) => pending,
+                BoundaryPlan::Regions(pending) => {
+                    #[cfg(test)]
+                    planning_tests::record(0);
+                    let retention = retention(&pending.powers);
+                    (pending, retention)
+                }
+                BoundaryPlan::Truncated(Some(powers)) => {
+                    let retention = retention(&powers);
+                    let planned = self.plan_retained(
+                        family, basis, shifted, epsilon, p, solutions, &retention, retained,
+                    )?;
+                    let Some(pending) = planned else {
+                        // As the planning prefix of a plan it cannot certify.
+                        #[cfg(test)]
+                        planning_tests::record(1);
+                        *solutions = refine(precision)?;
+                        return self
+                            .constants_with_refinement(
+                                family, basis, shifted, epsilon, p, solutions, refine,
+                            )
+                            .map(|constants| (constants, None));
+                    };
+                    (pending, retention)
+                }
                 _ => {
                     return self
                         .constants_with_planning_prefix(
@@ -702,27 +737,14 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                         .map(|constants| (constants, None));
                 }
             };
-        #[cfg(test)]
-        planning_tests::record(0);
         let check_digits = pending.check_digits;
-        let precision = solutions.precision;
-        let exponents = solutions
-            .columns
-            .iter()
-            .map(|column| column.exponent.clone())
-            .collect::<Vec<_>>();
-        let retention = crate::boundary::region_retention(
-            &exponents,
-            &pending.powers,
-            MAX_REGION_HALF_ORDER,
-        );
         *solutions = FrobeniusBasis {
             columns: Vec::new(),
             precision,
         };
         let planned = (pending.powers.clone(), pending.orders.clone());
         let data = self.collect_regions(pending, epsilon, p)?;
-        if let Some(kept) = retained(precision, &retention)? {
+        if let Some(kept) = retained(precision, &retention, RetainedReads::Match)? {
             let matched = self.match_retained(
                 family,
                 basis,
@@ -788,7 +810,7 @@ impl RecursiveBoundary<'_> {
             data = match self.plan_boundary(family, basis, shifted, epsilon, p, solutions, false)? {
                 BoundaryPlan::Leading(constants) => return Ok(constants),
                 BoundaryPlan::Regions(pending) => self.collect_regions(pending, epsilon, p)?,
-                BoundaryPlan::Truncated => return Err(complete_plan_truncated()),
+                BoundaryPlan::Truncated(_) => return Err(complete_plan_truncated()),
             };
         }
         let (constants, refined) =
@@ -797,6 +819,65 @@ impl RecursiveBoundary<'_> {
             *solutions = refined;
         }
         Ok(constants)
+    }
+
+    /// The plan of the complete basis, read from it streamed at the precision
+    /// of the prefix in `solutions` with `retention` (released first: the
+    /// stream does not read it). `None` when the stream is declined, or the
+    /// plan read a coefficient the retention did not keep: the complete
+    /// basis must then plan. The retained basis is released before the
+    /// children the plan requests run; the match streams it again.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_retained(
+        &self,
+        family: &IntegralFamily,
+        basis: &[Integral],
+        shifted: &[bool],
+        epsilon: &Rational,
+        p: Precision,
+        solutions: &mut FrobeniusBasis,
+        retention: &Retention,
+        retained: &dyn Fn(Precision, &Retention, RetainedReads) -> Result<Option<RetainedBasis>>,
+    ) -> Result<Option<PendingRegions>> {
+        let precision = solutions.precision;
+        *solutions = FrobeniusBasis {
+            columns: Vec::new(),
+            precision,
+        };
+        #[cfg(test)]
+        let shrunk;
+        #[cfg(test)]
+        let retention = if planning_tests::SHRINK.with(std::cell::Cell::get) {
+            let mut kept = retention.clone();
+            kept.dense[1] = 0;
+            kept.rows[1].clear();
+            shrunk = kept;
+            &shrunk
+        } else {
+            retention
+        };
+        let Some(kept) = retained(precision, retention, RetainedReads::Plan)? else {
+            return Ok(None);
+        };
+        match self.plan_boundary_from(
+            family,
+            basis,
+            shifted,
+            epsilon,
+            p,
+            PlanBasis::Retained(&kept),
+        ) {
+            Ok(BoundaryPlan::Regions(pending)) => {
+                #[cfg(test)]
+                planning_tests::record(4);
+                Ok(Some(pending))
+            }
+            // Only a leading match truncates the plan of a complete basis,
+            // and it never streams.
+            Ok(_) => Ok(None),
+            Err(_) if kept.missed() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// [`Self::match_planned`] on a retained basis: the constants and the
@@ -813,7 +894,7 @@ impl RecursiveBoundary<'_> {
         epsilon: &Rational,
         p: Precision,
         kept: RetainedBasis,
-        retained: &dyn Fn(Precision, &Retention) -> Result<Option<RetainedBasis>>,
+        retained: &dyn Fn(Precision, &Retention, RetainedReads) -> Result<Option<RetainedBasis>>,
         retention: &Retention,
         planned: &(Vec<Vec<Atom>>, Vec<Vec<Option<usize>>>),
         data: &[Vec<RegionBoundary>],
@@ -860,7 +941,7 @@ impl RecursiveBoundary<'_> {
                 };
                 // As `match_region_constants`: regenerate only the basis and
                 // check the same region inventory at the original tolerance.
-                let Some(refined) = retained(precision, retention)? else {
+                let Some(refined) = retained(precision, retention, RetainedReads::Match)? else {
                     return Ok(None);
                 };
                 match crate::boundary::match_regions_with_precision_hint(
@@ -916,8 +997,9 @@ enum PlanBasis<'a> {
 enum BoundaryPlan {
     Leading(Vec<ComplexFloat>),
     Regions(PendingRegions),
-    /// A planning prefix cannot fix the plan of the complete basis.
-    Truncated,
+    /// A planning prefix cannot fix the plan of the complete basis. A
+    /// region plan keeps its region powers; a leading match has none.
+    Truncated(Option<Vec<Vec<Atom>>>),
 }
 
 impl RecursiveBoundary<'_> {
@@ -971,7 +1053,7 @@ impl RecursiveBoundary<'_> {
             // on the complete basis. A retained basis never plans this
             // family: it is built after a region plan.
             let PlanBasis::Complete(solutions) = solutions else {
-                return Ok(BoundaryPlan::Truncated);
+                return Ok(BoundaryPlan::Truncated(None));
             };
             return solutions
                 .match_leading_at_digits(&self.leading(family, basis, epsilon, p)?, check_digits)
@@ -998,7 +1080,7 @@ impl RecursiveBoundary<'_> {
                 check_digits,
             )? {
                 Some(orders) => orders,
-                None => return Ok(BoundaryPlan::Truncated),
+                None => return Ok(BoundaryPlan::Truncated(Some(powers))),
             },
             PlanBasis::Complete(solutions) => {
                 solutions.region_orders_at_digits(&powers, MAX_REGION_HALF_ORDER, check_digits)?
@@ -1856,16 +1938,21 @@ mod planning_tests {
     thread_local! {
         /// Boundaries planned from a prefix, planned again from the complete
         /// basis because the prefix could not certify the plan or it needs
-        /// no recursive values, and re-collected because the complete basis
-        /// planned other orders.
-        static OUTCOMES: [Cell<usize>; 4] = const { [const { Cell::new(0) }; 4] };
+        /// no recursive values, re-collected because the complete basis
+        /// planned other orders, and planned from a retained stream of the
+        /// complete basis because the prefix could not certify the plan.
+        static OUTCOMES: [Cell<usize>; 5] = const { [const { Cell::new(0) }; 5] };
+        /// Stream the complete basis a prefix could not plan with a
+        /// retention that keeps no order of column 1, so that a plan which
+        /// reads a column of its class misses a read.
+        pub(super) static SHRINK: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn record(outcome: usize) {
         OUTCOMES.with(|outcomes| outcomes[outcome].set(outcomes[outcome].get() + 1));
     }
 
-    fn take() -> [usize; 4] {
+    fn take() -> [usize; 5] {
         OUTCOMES.with(|outcomes| outcomes.each_ref().map(|outcome| outcome.replace(0)))
     }
 
@@ -1910,13 +1997,13 @@ mod planning_tests {
         let basis = [Integral(vec![1])];
         assert!(matches!(
             boundary.plan_boundary(&family, &basis, &shifted, &epsilon, p, &prefix, true)?,
-            BoundaryPlan::Truncated
+            BoundaryPlan::Truncated(None)
         ));
         // The complete basis is matched directly (this synthetic column does
         // not carry the tadpole's own leading exponent, so it may not fit).
         assert!(!matches!(
             boundary.plan_boundary(&family, &basis, &shifted, &epsilon, p, &complete, false),
-            Ok(BoundaryPlan::Truncated)
+            Ok(BoundaryPlan::Truncated(_))
         ));
         // The required leading power 10 above the column: the prefix cannot
         // match it, the complete basis can.
@@ -1966,10 +2053,16 @@ mod planning_tests {
                 .evaluate_many(&family, &targets, &epsilon, p);
             (values, take())
         };
+        // Retained streams are on throughout (no other test switches them
+        // off meanwhile), and the forced misses below count alone.
+        use crate::frobenius::stream::retention_stats as stats;
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serial = stats::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (complete, outcomes) = evaluate(None);
         let complete = complete?;
-        assert_eq!(outcomes, [0; 4]);
-        let mut escalated = [0; 4];
+        assert_eq!(outcomes, [0; 5]);
+        let mut escalated = [0; 5];
+        let missed = stats::MISSED.load(SeqCst);
         for order in [PLANNING_ORDER, 0, 1, 2] {
             let (values, outcomes) = evaluate(Some(order));
             assert_eq!(values?, complete, "planning order {order}");
@@ -1981,11 +2074,27 @@ mod planning_tests {
                 *sum += count;
             }
         }
-        // Some boundary (a leaf, or a prefix too short to certify its
-        // plan) planned again from the complete basis, and no certified
-        // prefix plan differed from the complete basis' plan.
-        assert!(escalated[1] + escalated[2] > 0, "{escalated:?}");
+        // Some prefix too short to certify a region plan: it was planned
+        // from a retained stream of the complete basis, which read nothing
+        // the retention did not keep. Some boundary (a leaf, or a prefix
+        // too short to certify its plan) planned again from the complete
+        // basis or that stream, and no certified prefix plan differed from
+        // the complete basis' plan.
+        assert!(escalated[4] > 0, "{escalated:?}");
+        assert_eq!(stats::MISSED.load(SeqCst), missed);
+        assert!(escalated[1] + escalated[2] + escalated[4] > 0, "{escalated:?}");
         assert_eq!(escalated[3], 0, "{escalated:?}");
+        // A retained stream that keeps too little misses a read of the
+        // plan: the complete basis plans instead, with the same values.
+        // (Columns 0 and 1 of the sunset share their exponent class, so a
+        // candidate of column 0 reads column 1.)
+        SHRINK.with(|shrink| shrink.set(true));
+        let (values, outcomes) = evaluate(Some(0));
+        SHRINK.with(|shrink| shrink.set(false));
+        assert_eq!(values?, complete);
+        assert!(stats::MISSED.load(SeqCst) > missed);
+        assert!(outcomes[1] > 0 && outcomes[4] == 0, "{outcomes:?}");
+        assert_eq!(outcomes[3], 0, "{outcomes:?}");
         Ok(())
     }
 }

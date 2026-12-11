@@ -194,6 +194,18 @@ pub(crate) struct Retention {
     pub(crate) rows: Vec<Vec<usize>>,
 }
 
+/// What reads a retained stream of a flow's infinity basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedReads {
+    /// A boundary plan only: the stream keeps what the [`Retention`]
+    /// states and nothing else, and the flow builds no transport set-up for
+    /// it, so the recursive children the plan requests do not hold one.
+    Plan,
+    /// The boundary match and the flow's transport: the stream also keeps
+    /// the basis' values at the outer start and the nearer-match candidates.
+    Match,
+}
+
 /// What a [`Retention`] kept of a streamed basis.
 #[derive(Debug)]
 pub(crate) struct RetainedBasis {
