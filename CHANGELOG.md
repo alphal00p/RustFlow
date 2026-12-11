@@ -183,6 +183,7 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- The modular replay's acceptance proof memoizes the atoms of each coefficient polynomial by a slice of the program's own coefficients instead of a copy of them, and hands its integer atoms to the coprime base instead of cloning them. Bounding a large replay held the distinct numerators and denominators twice (the dense program and the memo); it now holds them once. The atoms, their numbering and every bound are unchanged.
 - Return the memory a multi-worker fit frees to the operating system while the fit runs (`allocator::Trimmer`, Linux with glibc only).
   - glibc keeps what a thread frees in that thread's arena, so a fit held the sum of its arenas' high-water marks instead of what was live: at 16 workers D186 and D187 peaked at 2.43 and 2.35 GB of resident memory with 0.5-0.6 GB of live allocations at the peak.
   - Every multi-worker `SampleWorkers` pool runs a background thread beside it. Every 50 ms it reads the resident set, and once that has grown by 32 MB since the last trim it calls `malloc_trim(0)`, which returns every free page of every arena. Growth is the only moment a trim can lower the peak and a trim walks every arena under its lock, so the thread stays idle while the resident set holds or falls. It stops and is joined when the pool is dropped. It needs no setting; elsewhere it does not start, and `trim_allocator` goes through the same call.

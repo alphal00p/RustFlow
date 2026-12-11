@@ -107,32 +107,36 @@ struct Atoms {
     of: Vec<Vec<(u32, i32)>>,
 }
 
-/// Splits integer polynomials into atoms, memoized by polynomial.
-struct Splitter {
+/// Splits integer polynomials into atoms, memoized by polynomial. The
+/// memo borrows the program's coefficients instead of copying them.
+struct Splitter<'a> {
     index: ahash::HashMap<Vec<Integer>, u32>,
-    split: ahash::HashMap<Vec<Integer>, Vec<(u32, i32)>>,
+    split: ahash::HashMap<&'a [Integer], Vec<(u32, i32)>>,
     variables: Arc<Vec<symbolica::poly::PolyVariable>>,
 }
 
-impl Splitter {
+impl<'a> Splitter<'a> {
     /// Sorted atom exponents of a nonzero polynomial, up to its sign;
     /// `None` if an exponent overflows.
-    fn split(&mut self, atoms: &mut Atoms, polynomial: &[Integer]) -> Option<Vec<(u32, i32)>> {
-        let mut polynomial = polynomial.to_vec();
-        polynomial.truncate(degree(&polynomial) + 1);
-        if let Some(found) = self.split.get(&polynomial) {
+    fn split(&mut self, atoms: &mut Atoms, polynomial: &'a [Integer]) -> Option<Vec<(u32, i32)>> {
+        let polynomial = &polynomial[..(degree(polynomial) + 1).min(polynomial.len())];
+        if let Some(found) = self.split.get(polynomial) {
             return Some(found.clone());
         }
         let mut exponents = ahash::HashMap::<u32, i32>::default();
         let index = &mut self.index;
         let mut overflow = false;
         let mut add = |key: Vec<Integer>, exponent: usize| {
-            let next = index.len() as u32;
-            let id = *index.entry(key.clone()).or_insert_with(|| {
-                atoms.degree.push(degree(&key));
-                atoms.bits.push(norm_bits(&key));
-                next
-            });
+            let id = match index.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let id = index.len() as u32;
+                    atoms.degree.push(degree(&key));
+                    atoms.bits.push(norm_bits(&key));
+                    index.insert(key, id);
+                    id
+                }
+            };
             let slot = exponents.entry(id).or_default();
             match i32::try_from(exponent)
                 .ok()
@@ -244,11 +248,12 @@ impl Atoms {
             };
             atoms.of.push(quotient);
         }
-        let integers = splitter
-            .index
-            .iter()
+        let Splitter { index, split, .. } = splitter;
+        drop(split);
+        let integers = index
+            .into_iter()
             .filter(|(key, _)| key.len() == 1)
-            .map(|(key, &id)| (id, key[0].clone()))
+            .map(|(mut key, id)| (id, key.pop().expect("one integer")))
             .collect::<Vec<_>>();
         if atoms.refine_integers(integers, check)?.is_none() {
             return Ok(None);
