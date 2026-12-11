@@ -21,10 +21,11 @@
 //!
 //! An item may offer independent parts of its own work to the same board:
 //! every item runs with RustRed's [`rustred::solver::InnerMap`] installed,
-//! through which an exact lift finishes its targets. Such a nested share
-//! follows the same rules: its owner claims its parts until none remain and
-//! waits only for helpers already running one, and parts run with no map
-//! installed, so they offer nothing further.
+//! through which an exact lift reduces its block's rows ahead (lanes that
+//! wait only for each other's decisions) and finishes its targets. Such a
+//! nested share follows the same rules: its owner claims its parts until
+//! none remain and waits only for helpers already running one, and parts run
+//! with no map installed, so they offer nothing further.
 //!
 //! Every clone and drop of a Symbolica polynomial writes the reference count
 //! of its shared context, so helpers searching with the owner's solver move

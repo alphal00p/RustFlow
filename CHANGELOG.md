@@ -515,6 +515,19 @@
   20-ray level 4.1 to 4.6 s to 2.0 s); levels bound by one lift's elimination (a 15-ray level at 5.6 s) are unchanged.
   `an_items_lift_offers_its_parts_to_idle_workers_in_part_order` checks that the parts of one item run on other
   workers, return in order and do not nest.
+- A ray lift with the target-block backend reduces its block's rows ahead on the fit's board (RustRed `hot-ym/builds`
+  `40dec81b`, `solver::discovery::target_only::elimination`). The block's forward elimination, 56 % of lift time on
+  D187's `06ce0523bd1f` family and 4 to 6 s of its 15-ray level in one 755-row lift, ran row after row in Symbolica's
+  `SparseRowReducer`. Lifts of at least 192 source rows now run it as up to 16 lanes, parts of one nested share: a lane
+  reduces rows up to 64 ahead of the first undecided one with the already normalized `U` rows and parks a row at the
+  first column whose pivot is not decided yet; only the lane holding the first undecided row decides its pivot (or
+  reports it dependent), and publishes the pivot before normalizing its `U` row. Every entry sees the reducer's field
+  operations in the reducer's order, so the pivots and `L` are the reducer's whichever lane did what; the lift falls
+  back to the reducer, unchanged, if a native operation panicked, the rows ran out or a rebuilt row fails the native
+  product check. Offline bench of the same family (16 workers, two runs each on a loaded host): the 15-ray level 7.7 and
+  6.8 s before, 2.0 and 1.7 s after; the levels' ray preparation 36.0 and 36.5 s before, 30.3 and 22.7 s after. A
+  level whose generic domain searches had been started ahead during the 15-ray level now runs more of them itself
+  (3.6 to 4.6 s before, 6.7 to 7.3 s after), as the workers that ran them ahead now reduce that level's lift.
 - A raw build keeps one index of its rules for the whole build instead of walking its rule map twice per search round
   (`native::rule_index::RuleIndex`). Before each search, the build checked its graph and collected its leaves
   (`structural_frontier`), then laid the graph out again for the frontier support, both by looking each integral up
