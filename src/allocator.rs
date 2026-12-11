@@ -10,10 +10,11 @@
 //! A [`Trimmer`] runs beside every multi-worker fit. Every [`PERIOD`] it
 //! reads the resident set, and when that has grown by [`GROWTH`] since the
 //! last trim it calls `malloc_trim`, which hands every free page of every
-//! arena back. Growth is the only moment a trim can lower the peak, and a trim
-//! walks every arena under its lock, so the trimmer stays idle while the
-//! resident set holds or shrinks. Values never depend on it: a trim only
-//! returns pages no allocation uses.
+//! arena back: growth is the only moment a trim can lower the peak. What a
+//! burst frees when it ends does not move the resident set, so the trimmer
+//! also trims once [`IDLE`] has passed since its last trim. A trim walks every
+//! arena under its lock, which bounds how often it runs. Values never depend
+//! on it: a trim only returns pages no allocation uses.
 //!
 //! The first trimmer also gives every allocation of at least
 //! [`MAP_THRESHOLD`] bytes its own mapping, which `free` unmaps at once
@@ -34,6 +35,8 @@ use std::time::Duration;
 const PERIOD: Duration = Duration::from_millis(50);
 /// Resident growth since the last trim that triggers the next one.
 const GROWTH: usize = 32 << 20;
+/// The longest the trimmer waits between trims.
+const IDLE: Duration = Duration::from_secs(1);
 
 /// Allocations of at least this many bytes get their own mapping.
 const MAP_THRESHOLD: usize = 256 << 10;
@@ -140,7 +143,8 @@ pub(crate) fn resident_bytes() -> Option<usize> {
 type Stop = Arc<(Mutex<bool>, Condvar)>;
 
 /// A background thread that trims the allocator whenever the resident set
-/// has grown by [`GROWTH`] since the last trim; it stops when dropped.
+/// has grown by [`GROWTH`] since the last trim, and at least every [`IDLE`];
+/// it stops when dropped.
 pub(crate) struct Trimmer {
     stop: Stop,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -154,10 +158,10 @@ impl Trimmer {
         if cfg!(all(target_os = "linux", target_env = "gnu")) {
             map_large_allocations();
         }
-        Self::with(PERIOD, GROWTH)
+        Self::with(PERIOD, GROWTH, IDLE)
     }
 
-    fn with(period: Duration, growth: usize) -> Option<Self> {
+    fn with(period: Duration, growth: usize, idle: Duration) -> Option<Self> {
         if !cfg!(all(target_os = "linux", target_env = "gnu")) {
             return None;
         }
@@ -169,6 +173,7 @@ impl Trimmer {
             .stack_size(256 << 10)
             .spawn(move || {
                 let (flag, wake) = &*shared;
+                let mut last = std::time::Instant::now();
                 let mut stopped = flag.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
                     if *stopped {
@@ -184,9 +189,10 @@ impl Trimmer {
                     let Some(now) = resident_bytes() else {
                         return;
                     };
-                    if now >= floor.saturating_add(growth) {
+                    if now >= floor.saturating_add(growth) || last.elapsed() >= idle {
                         drop(stopped);
                         trim();
+                        last = std::time::Instant::now();
                         floor = resident_bytes().unwrap_or(now);
                         stopped = flag.lock().unwrap_or_else(|p| p.into_inner());
                     } else {
@@ -228,7 +234,8 @@ mod tests {
         }
         assert!(resident_bytes().is_some_and(|b| b > 0));
         let before = stats();
-        let trimmer = Trimmer::with(Duration::from_millis(5), 1 << 20).expect("a trimmer");
+        let trimmer = Trimmer::with(Duration::from_millis(5), 1 << 20, Duration::from_secs(3600))
+            .expect("a trimmer");
         // Free many blocks on another thread, whose arena keeps them, then
         // grow the resident set here: the trimmer sees the growth and trims.
         std::thread::spawn(|| drop((0..4096).map(|_| vec![1u8; 4000]).collect::<Vec<_>>()))
@@ -245,6 +252,27 @@ mod tests {
         let after = stats() - before;
         assert!(after.trims >= 1, "{after:?}");
         assert!(after.seconds >= 0.0 && after.max_seconds >= 0.0);
+    }
+
+    #[test]
+    fn trimmer_trims_while_the_resident_set_holds() {
+        if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+            return;
+        }
+        let before = stats();
+        // Growth never triggers here: only the idle interval does.
+        let trimmer = Trimmer::with(
+            Duration::from_millis(5),
+            usize::MAX,
+            Duration::from_millis(20),
+        )
+        .expect("a trimmer");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while (stats() - before).trims < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(trimmer);
+        assert!((stats() - before).trims >= 2, "{:?}", stats() - before);
     }
 
     #[test]
