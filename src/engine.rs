@@ -13,6 +13,8 @@ mod infinity_match;
 mod streamed_bases;
 #[cfg(test)]
 mod sampled_infinity_tests;
+#[cfg(test)]
+mod room_tests;
 pub(crate) mod sampled_recovery;
 use sampled_recovery::{RecoveryGrid, SampleRetry};
 mod fit_design;
@@ -703,27 +705,6 @@ impl PreparedFlow {
             } else {
                 ComplexFloat::new(pt.real(0), maximum * (8 * direction))
             };
-            // A nearer infinity match needs its reference point, eight times
-            // farther out than the matching point, below an eighth of the outer
-            // start. When declared nonzero domains put the outer start short of
-            // that room but well beyond the matching point, no candidate fits
-            // and the whole exterior would be transported: start farther out on
-            // the same ray instead, so that the sized match and one retreat fit.
-            // The outer start's source-defect check and the full-tolerance
-            // nearer match are unchanged; without a match the transport starts
-            // at the farther point.
-            let start = match checks_nearer
-                .then(|| {
-                    infinity_match::matching_ratio(
-                        infinity_match::local_check_digits(pt, options),
-                        options.series_order,
-                    )
-                })
-                .and_then(|ratio| infinity_match::matching_room(pt, &start, &source_outer, ratio))
-            {
-                Some(radius) => ray(&radius),
-                None => start,
-            };
             let check_digits = crate::ode::transport_check_digits(pt, options);
             // The outer start keeps the infinity series only if its source
             // defect, every omitted power included, is within the requested
@@ -764,6 +745,42 @@ impl PreparedFlow {
             // The nearer-match candidates from the outer start, which a
             // retreat of the start replans.
             let (path, candidate) = plan_candidates(&compiled, &start, &end, &source_outer)?;
+            // A nearer match needs its reference point, eight times farther
+            // out than the matching point, below an eighth of the outer start.
+            // When declared nonzero domains put the outer start short of that
+            // room but well beyond the matching point, no candidate fits and
+            // the whole exterior would be transported: plan the candidates
+            // from farther out on the same ray instead, where the sized match
+            // and one retreat fit. Only the candidates move. The outer start,
+            // its source-defect check and its path are those of an unmoved
+            // start, and when no candidate is accepted the transport starts
+            // there exactly as it would without them.
+            let room = checks_nearer
+                .then(|| {
+                    infinity_match::matching_ratio(
+                        infinity_match::local_check_digits(pt, options),
+                        options.series_order,
+                    )
+                })
+                .and_then(|ratio| {
+                    infinity_match::matching_room(pt, &start, &path, &source_outer, ratio)
+                });
+            #[cfg(test)]
+            let room = room.filter(|_| !room_tests::NO_ROOM.with(std::cell::Cell::get));
+            let (candidate, candidate_path) = match room {
+                Some(radius) => {
+                    let (moved_path, moved) =
+                        plan_candidates(&compiled, &ray(&radius), &end, &source_outer)?;
+                    if moved.is_empty() {
+                        (candidate, None)
+                    } else {
+                        #[cfg(test)]
+                        room_tests::ROOM_MOVES.with(|moves| moves.set(moves.get() + 1));
+                        (moved, Some(moved_path))
+                    }
+                }
+                None => (candidate, None),
+            };
             Ok(InfinitySetup {
                 compiled,
                 source_outer,
@@ -777,6 +794,7 @@ impl PreparedFlow {
                 end,
                 path,
                 candidate,
+                candidate_path,
             })
         };
         let setup = std::cell::OnceCell::new();
@@ -907,6 +925,7 @@ impl PreparedFlow {
             end,
             path,
             candidate,
+            candidate_path,
         } = match setup.into_inner() {
             Some(setup) => setup,
             None => build_setup()?,
@@ -956,11 +975,15 @@ impl PreparedFlow {
                 },
             )?
         };
-        let (path, candidate) = if start == outer_start {
-            (path, candidate)
+        // A retreated start replans its candidates on its own path.
+        let (path, candidate, candidate_path) = if start == outer_start {
+            (path, candidate, candidate_path)
         } else {
-            plan_candidates(&compiled, &start, &end, &source_outer)?
+            let (path, candidate) = plan_candidates(&compiled, &start, &end, &source_outer)?;
+            (path, candidate, None)
         };
+        // The path that the candidates' waypoint indices refer to.
+        let candidate_route = candidate_path.as_deref().unwrap_or(path.as_slice());
         let initial = {
             let at_start = match &streamed {
                 Some(outer) => outer.digest.matrix(0)?,
@@ -1087,7 +1110,14 @@ impl PreparedFlow {
                 }
             },
             rest,
-        )? {
+        )?
+        .filter(|_| {
+            #[cfg(test)]
+            if room_tests::REJECT_NEARER.with(std::cell::Cell::get) {
+                return false;
+            }
+            true
+        }) {
             let points = &candidate[matched.index];
             matched_index = Some(matched.index);
             let skip = points.first_waypoint;
@@ -1105,7 +1135,7 @@ impl PreparedFlow {
                 point: points.start.clone(),
                 values: matched.values.iter().map(|v| pt.round(v)).collect(),
             };
-            remaining = &path[skip..];
+            remaining = &candidate_route[skip..];
         } else {
             stage(&format!(
                 "retaining the outer infinity match after checking {} nearer points",
@@ -1133,6 +1163,7 @@ impl PreparedFlow {
                 "remaining": remaining.len(),
                 "candidates": candidate.len(),
                 "matched_index": matched_index,
+                "room": candidate_path.is_some(),
                 "source_outer": crate::ode::transport_trace::magnitude(&source_outer),
                 "source_inner": crate::ode::transport_trace::magnitude(&source_inner),
                 "check_digits": check_digits,
@@ -1372,6 +1403,10 @@ struct InfinitySetup {
     end: ComplexFloat,
     path: Vec<ComplexFloat>,
     candidate: Vec<infinity_match::MatchingPoints>,
+    /// The path from a farther start on the same ray from which the
+    /// candidates were planned when the outer start leaves them no room
+    /// (`infinity_match::matching_room`); their waypoint indices refer to it.
+    candidate_path: Option<Vec<ComplexFloat>>,
 }
 
 fn check_unmatched_infinity_constants(

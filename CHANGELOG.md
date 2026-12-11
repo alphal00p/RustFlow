@@ -807,6 +807,19 @@
   defect check and every candidate its full-tolerance checks; without an accepted candidate the transport starts at the
   farther point. Merged fit design, one CPU, all 16 samples: transport charts at the first precision D187 1240 s -> 1143 s
   and D186 1347 s -> 1154 s, local precision retries unchanged (16 and 0), values unchanged against the sealed references.
+- Infinity-match room: only the nearer candidates move. When no candidate fits from the outer start (at the sized or
+  a lowered ratio) and it lies 2 to 512 matching radii out, the candidates are planned from 512 matching radii on the
+  same ray; the outer start keeps its own source-defect check and path, and when no candidate is accepted the
+  transport starts there exactly as before. The first version moved the outer start itself, so a flow whose candidates
+  were all rejected was transported from the farther point, where the absolute part of the chart budget,
+  `tolerance * max(1, |y_i|)`, is a larger relative error for a decaying component (from 4096 instead of 100, `y =
+  (x+1)^-10` lost 16 more digits at order 126); it also moved starts that already had a lowered-ratio candidate.
+  `infinity_match::matching_room` now takes the path and declines any start with a candidate. Tests: the room window
+  for ratios 8, 16 and 22; an engine-level sunset flow whose outer start a nonzero condition puts at 256 source
+  radii, where rejecting every moved candidate gives the unmoved values bit for bit and an accepted one agrees to the
+  requested digits; guard roots never change identity charts of a coupled system; roots of every stored
+  denominator are singular points; the absolute budget of a decaying component from farther starts; the order rule
+  against exact solutions at 20, 30 and 60 digits and orders 126 to 240.
 - Automatic Taylor order: three terms per transport check digit instead of two, `max(series_order, min(3 * check
   digits, 240))` (order 180 at 20 digits, 210 at 30). A chart limited by its tail now reaches about `10^(-1/3)` of its
   convergence radius instead of `10^(-1/2)`; tolerances, certificates and scratch digits are unchanged. Merged fit

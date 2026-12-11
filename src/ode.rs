@@ -3203,3 +3203,7 @@ mod prepared_tests;
 #[cfg(test)]
 #[path = "ode/high_order_tests.rs"]
 mod high_order_tests;
+
+#[cfg(test)]
+#[path = "ode/transport_accuracy_tests.rs"]
+mod transport_accuracy_tests;
