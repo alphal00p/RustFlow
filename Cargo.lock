@@ -3125,7 +3125,6 @@ dependencies = [
 [[package]]
 name = "rustred"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/rustred?branch=main#7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa"
 dependencies = [
  "bincode",
  "blake3",
@@ -3145,12 +3144,10 @@ dependencies = [
 [[package]]
 name = "rustred-order"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/rustred?branch=main#7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa"
 
 [[package]]
 name = "rustred-topology"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/rustred?branch=main#7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa"
 dependencies = [
  "graphica",
  "serde",
