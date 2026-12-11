@@ -48,6 +48,31 @@
   - Remaining assumptions: the truncation model (a regulator singularity much nearer than 1/10 is caught by the comparisons and costs the ladder, as tested at 1/2000 and 1/20000); a singularity many orders of magnitude inside the smallest node is beyond any sampling design (in a scan of this design before the two-digit guard, a simple pole of unit residue at `1/D` was rejected for every `D` from 64 to `1.8e11`, where the wide design stopped rejecting at `1.7e8`); agreement of two independent determinations is taken as accuracy, as before.
 
 ### Fixed
+- A generic domain search started ahead (`native::parallel::Ahead`) is waited for only until cancellation, and one
+  that panicked without being used is reported. Both from a review of the board's background shares.
+  - `Ahead::take` waited on its condition variable without a timeout for an item another thread was running, without
+    looking at the cancellation token, and so did a helper whose item took a search started ahead. It now waits in
+    20 ms steps and returns `None` once the token is cancelled, which leaves the search to the caller's own search,
+    which reports the cancellation. The module note that a helper never waits is corrected: a helper waits only for
+    work already running on another thread (the share's claim lock, the running helpers of a share its item offers,
+    or a search started ahead that another thread runs), and every such wait ends on cancellation.
+  - A search started ahead that panicked and was never taken (its level no longer needed it, or the build ended
+    first) was dropped with its outcome. The last holder of its outcomes, possibly a helper finishing after the build,
+    now reports it as a `Progress::Stage` event naming the sector and the panic message. A taken panic still resumes
+    in the level that takes it.
+  - Known and unchanged: a sample worker blocked on a graph's build lock that helps with a search started ahead keeps
+    running it after the lock is released, and an `Ahead` dropped by its build lets the searches already started
+    finish on their helpers; neither changes a rule.
+  - Tests: `a_cancelled_owner_stops_waiting_for_an_item_a_helper_runs`,
+    `a_panic_no_owner_took_is_reported_once_with_its_item`.
+- Shed idle search memos before evicting graphs when the shared-graph table exceeds its budget
+  (`reduction::symbolic_dag::SymbolicDags::evict`). Family memos count toward the table's budget (4 GiB), but the
+  table evicted least recently used graphs first and shed the memos of families not being searched only above their
+  own budget (512 MiB), so a table over budget dropped a graph, which costs a whole build, while idle memos, which cost
+  only repeated searches, stayed. It now sheds idle memos, least recently searched first, while they exceed their
+  budget or the table exceeds its budget, and only then evicts graphs. From a review of the memo budgets.
+  `idle_memos_are_shed_before_graphs_are_evicted` gives a table room for both families' graphs and the searched
+  family's memo: the idle memo goes and no graph is evicted (before, the older graph was).
 - Keep the MPFR sums for Frobenius bases that an exact-zero test reads.
   - The fixed-width right-hand sides sum exact products and round once, so they do not reproduce the exact zeros that MPFR's rounded products leave: `-7 - 3 round(-7/3)` is zero in the registers, where the rounded product is `-7`, and a residual below the rounding in the fixed-width sum. The sealed endpoint projection (`project_limit_at_digits`: spectral and supplied-connection flows, `ft`, `linear`, the algebraic and sampled-recovery paths) skips a divergent bucket only when it is exactly empty. On such a basis it reported an uncancelled divergence where it used to pass, at 128, 250 and 400 bits on a 3x3 example from review: an accuracy error, never a wrong value, and not seen on D186, D187, D216, D21 or the sector graphs.
   - `PreparedFrobenius::evaluate` takes the MPFR sums again. `evaluate_with_fixed_sums` is the fixed-width form, used for the streamed bases and for the ordinary flow's infinity basis, its refinements and its full endpoint basis, whose readers judge coefficients against tolerances, the working precision or a refined basis. The ordinary flow computes what it did before.
@@ -573,6 +598,46 @@
   hit is the exact outcome of an identical search. Its charged bytes count toward the table's 4 GiB graph budget and it
   is released with the family's graph on eviction. The samples' session memos are left to their own (sampled) solves.
   A build's progress report ends with the family memo's charge and its hits, admissions and refusals per table.
+- A shared leaf item offers the independent parts of its exact lift to the fit's board (`native::parallel::Workers`,
+  RustRed's `solver::InnerMap`). Every item of `Workers::map_on` now runs with RustRed's inner map installed, backed by
+  the same board, so a ray lift with the target-block backend can finish its targets on idle and blocked workers: the
+  lift (RustRed `hot-ym/builds`) eliminates its block on its own thread as before, then inverts the diagonal of `L` and
+  solves and rebuilds each target's row as parts of one nested share, combined in target order. A nested share follows
+  the board's rules (its owner claims parts until none remain and waits only for helpers already running one), parts
+  run with no map installed so they offer nothing further, and lifts below 192 source rows finish on their own thread,
+  where the share would cost more than it saves. The weights solve the same triangular system and every rebuilt row
+  passes the same native product check, so the rules are the same whichever thread finished a target. Offline bench
+  of D187's `06ce0523bd1f` family (16 workers): the levels' ray preparation 29.6 to 33.0 s before, 26.0 s after (the
+  20-ray level 4.1 to 4.6 s to 2.0 s); levels bound by one lift's elimination (a 15-ray level at 5.6 s) are unchanged.
+  `an_items_lift_offers_its_parts_to_idle_workers_in_part_order` checks that the parts of one item run on other
+  workers, return in order and do not nest.
+- A ray lift with the target-block backend reduces its block's rows ahead on the fit's board (RustRed `hot-ym/builds`
+  `40dec81b`, `solver::discovery::target_only::elimination`). The block's forward elimination, 56 % of lift time on
+  D187's `06ce0523bd1f` family and 4 to 6 s of its 15-ray level in one 755-row lift, ran row after row in Symbolica's
+  `SparseRowReducer`. Lifts of at least 192 source rows now run it as up to 16 lanes, parts of one nested share: a lane
+  reduces rows up to 64 ahead of the first undecided one with the already normalized `U` rows and parks a row at the
+  first column whose pivot is not decided yet; only the lane holding the first undecided row decides its pivot (or
+  reports it dependent), and publishes the pivot before normalizing its `U` row. Every entry sees the reducer's field
+  operations in the reducer's order, so the pivots and `L` are the reducer's whichever lane did what; the lift falls
+  back to the reducer, unchanged, if a native operation panicked, the rows ran out or a rebuilt row fails the native
+  product check. Offline bench of the same family (16 workers, two runs each on a loaded host): the 15-ray level 7.7 and
+  6.8 s before, 2.0 and 1.7 s after; the levels' ray preparation 36.0 and 36.5 s before, 30.3 and 22.7 s after. A
+  level whose generic domain searches had been started ahead during the 15-ray level now runs more of them itself
+  (3.6 to 4.6 s before, 6.7 to 7.3 s after), as the workers that ran them ahead now reduce that level's lift.
+- A raw build keeps one index of its rules for the whole build instead of walking its rule map twice per search round
+  (`native::rule_index::RuleIndex`). Before each search, the build checked its graph and collected its leaves
+  (`structural_frontier`), then laid the graph out again for the frontier support, both by looking each integral up
+  in the rule map, and the support hashed every visited coefficient for its image. On D186's `part0` (190,855 rules,
+  about 1,000,000 terms, 32 rounds) these walks took about 16 s of the build on its owner while every sample waited.
+  The index numbers each integral and distinct coefficient when a rule first mentions it, stores each rule's children
+  with coefficient ids in the rule's order, and is updated by `FrontierCache::insert_rules`, the only way the search
+  loop changes its rules (zero pruning included). Its walks push and pop integrals as the walks over the map did, so
+  they give the same leaves, the same first error (a cycle, or a rule raising its sector) and the same supports, and
+  the coefficient images are kept by coefficient id. `indexed_structural_frontier_matches_the_rule_map` compares the
+  indexed walk with the map walk on growing random graphs with cycles, sector raises, replaced and empty rules;
+  `indexed_passes_with_kept_images_decide_as_the_original_pass` now also replaces rules between passes; unit-test
+  builds check at every round that the index holds exactly the rules. Offline bench of D186 `part0` (16 workers,
+  same graph): build 55.7 s to 41.7 s, support passes 8.9 s to 1.2 s, structural walks 7.4 s to 1.4 s.
 - A raw build's frontier support pass indexes its dependency graph once per pass and keeps its coefficient images for
   the build (`raw_support::frontier_support`, `raw_support::Images`). The pass cloned every reachable integral into
   ordered maps (`dependency_plan`), looked each one up again by its integral, and evaluated every visited coefficient
@@ -1055,6 +1120,15 @@
   and matched infinity start, path, endpoint, check digits and orders) and every local precision retry.
   `CompiledSystem::singular_points` and `guard_roots` split `poles` at the new `source_poles` count. Nothing the solver
   computes or decides reads the trace.
+- A test that a leaf lost to a false zero in both finite-field images is never returned as a master. A coefficient
+  that is nonzero exactly but divisible by both primes of the raw build's images vanishes in both, so the support pass
+  drops the leaf behind it and the build never searches it. From an independent review:
+  `native::raw_support::tests::a_leaf_lost_to_both_images_is_reported_uncovered_by_replays` builds the graph such a
+  build leaves (coefficients `2147483647*1000000007`, times `eps+3`, and `x/(eps-5)`) and replays it exactly and
+  modularly with four substitution settings: the target that reaches the lost leaf is reported `Uncovered` with that
+  leaf, which the table then searches as a direct target, and a target that does not reach it still replays. Not
+  covered: a false zero inside a real build driven through `reduce_shared`'s extension loop, which would need a test
+  hook to force one.
 - Chart measurements on real production transports: `ode::transport_capture` writes and reads self-contained snapshots of one certified transport (exact source rows with their numeric parameter values and nonzero domains, boundary data, waypoints and the options that select the chart and its checks; nothing in the solver writes them unless a measurement build adds an explicit call to `write`), and the ignored test `ode::chart_bench::chart_split_on_captured_transports` replays a directory of them (`RUSTFLOW_CHART_CAPTURES`, `RUSTFLOW_CHART_REPS`) and times each accepted chart piece by piece on the thread CPU clock: row set-up, the MPFR and the fixed-width recurrence, the recurrence certificate, the conditioning chart and one complete trial, plus the whole transport with either generator. `RUSTFLOW_CHART_ONLY=kernel` (or `fixed`) repeats only that recurrence, for a clean profile of the generator.
 - `RUSTFLOW_DAG_DUMP=<directory>` records every request a shared symbolic-graph backend receives, one JSON line per
   request in `<directory>/<family label>.jsonl`: the family (Symbolica atoms in their exported binary form, hex

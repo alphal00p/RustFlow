@@ -721,6 +721,55 @@ fn idle_family_memos_above_the_memo_budget_are_dropped() {
     }
 }
 
+/// Over the table's budget, an idle family's search memo goes before any
+/// graph: with room for both graphs and the searched family's memo but not
+/// the idle family's memo, the idle memo is dropped and both graphs stay.
+#[test]
+fn idle_memos_are_shed_before_graphs_are_evicted() {
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let context = RunContext::default();
+    let entry_of = |dags: &SymbolicDags, name: &str| {
+        let entries = dags.entries.lock().unwrap();
+        entries
+            .values()
+            .flatten()
+            .find(|(f, _, _)| f.name == name)
+            .map(|(_, _, e)| e.clone())
+            .unwrap()
+    };
+    let run = |dags: &Arc<SymbolicDags>| {
+        DagBackend::new(&inner, profile, Rational::from((1, 10)), dags.clone())
+            .reduce(&sunrise(), &[Integral(vec![2, 1, 1, -1, 0])], &context)
+            .unwrap();
+        DagBackend::new(&inner, profile, Rational::from((1, 5)), dags.clone())
+            .reduce(&sunset(), &[Integral(vec![2, 2, 1])], &context)
+            .unwrap();
+        (
+            entry_of(dags, &sunrise().name),
+            entry_of(dags, &sunset().name),
+        )
+    };
+    // Unbounded: what each family holds.
+    let (first, second) = run(&Arc::new(SymbolicDags::new(1, usize::MAX)));
+    let graph = |entry: &Arc<DagEntry>| entry.current().unwrap().map_or(0, |dag| dag.bytes);
+    let idle_memo = first.memo_bytes().unwrap();
+    assert!(idle_memo > 0);
+    let room = graph(&first)
+        + graph(&second)
+        + first.predictor_bytes().unwrap()
+        + second.predictor_bytes().unwrap()
+        + second.memo_bytes().unwrap();
+    // Room for everything but the idle family's memo.
+    let dags = Arc::new(SymbolicDags::new(1, room));
+    let (first, second) = run(&dags);
+    assert!(first.memo.lock().unwrap().is_none());
+    assert!(first.current().unwrap().is_some());
+    assert!(second.current().unwrap().is_some());
+    assert!(second.memo.lock().unwrap().is_some());
+    assert_eq!(dags.stats().evictions, 0);
+}
+
 /// Cancellation requested while leaf searches are shared stops the search
 /// with a cancellation error and leaves no open share behind.
 #[test]

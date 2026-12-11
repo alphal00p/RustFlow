@@ -155,7 +155,8 @@ struct DagEntry {
     // worker runs it: an extension re-solves the family's sectors and would
     // otherwise repeat the searches of earlier rounds. Charged to the
     // table's budget and released with the family's graph, or earlier when
-    // idle families' memos exceed the table's memo budget.
+    // idle families' memos exceed the table's memo budget or the table
+    // exceeds its budget (idle memos go before any graph).
     memo: Mutex<Option<Arc<crate::native::RayMemo>>>,
     // Table tick of the last raw search that took the memo.
     memo_use: AtomicU64,
@@ -670,24 +671,58 @@ impl SymbolicDags {
         Ok(())
     }
 
-    /// Drop least recently used graphs, with their families' predicted
-    /// next requests, above the budget, then the search memos of families
-    /// not being searched, least recently searched first, above the memo
-    /// budget. Entries being built are skipped; dropping a snapshot or a
-    /// memo only forces a later search again.
+    /// Shed the search memos of families not being searched, least recently
+    /// searched first, while they exceed the memo budget or everything held
+    /// exceeds the budget; then drop least recently used graphs, with their
+    /// families' predicted next requests and memos, above the budget. A
+    /// dropped memo only repeats searches, a dropped graph a whole build, so
+    /// idle memos go first. Entries being built are skipped.
     fn evict(&self, keep: &Arc<DagEntry>) -> Result<(usize, usize)> {
         let entries = self.entries.lock().map_err(poisoned)?;
-        let mut held = Vec::new();
-        let mut graphs = 0usize;
+        let held_bytes = |entry: &Arc<DagEntry>| -> Result<(bool, usize)> {
+            let dag = entry.current()?;
+            Ok((
+                dag.is_some(),
+                dag.as_ref().map_or(0, |dag| dag.bytes)
+                    + entry.predictor_bytes()?
+                    + entry.memo_bytes()?,
+            ))
+        };
         let mut total = 0usize;
         for (_, _, entry) in entries.values().flatten() {
-            let dag = entry.current()?;
-            let bytes = dag.as_ref().map_or(0, |dag| dag.bytes)
-                + entry.predictor_bytes()?
-                + entry.memo_bytes()?;
-            graphs += usize::from(dag.is_some());
+            total += held_bytes(entry)?.1;
+        }
+        // The memos of families being searched, including `keep`'s next
+        // extension, are not idle.
+        let mut memos = Vec::new();
+        let mut memo_total = 0usize;
+        for (_, _, entry) in entries.values().flatten() {
+            if Arc::ptr_eq(entry, keep) || entry.build.try_lock().is_err() {
+                continue;
+            }
+            let bytes = entry.memo_bytes()?;
             if bytes > 0 {
-                total += bytes;
+                memo_total += bytes;
+                memos.push((entry.memo_use.load(Ordering::Relaxed), entry.clone(), bytes));
+            }
+        }
+        memos.sort_by_key(|(tick, _, _)| *tick);
+        for (_, entry, bytes) in memos {
+            if memo_total <= self.memo_budget && total <= self.budget {
+                break;
+            }
+            if let Ok(_building) = entry.build.try_lock() {
+                entry.forget_memo()?;
+                memo_total -= bytes;
+                total -= bytes;
+            }
+        }
+        let mut held = Vec::new();
+        let mut graphs = 0usize;
+        for (_, _, entry) in entries.values().flatten() {
+            let (has_graph, bytes) = held_bytes(entry)?;
+            graphs += usize::from(has_graph);
+            if bytes > 0 {
                 held.push((entry.last_use.load(Ordering::Relaxed), entry.clone(), bytes));
             }
         }
@@ -706,31 +741,6 @@ impl SymbolicDags {
                 entry.forget_memo()?;
                 total -= bytes;
                 evicted += usize::from(had);
-            }
-        }
-        // The memos of families being searched, including `keep`'s next
-        // extension, are not idle.
-        let mut memos = Vec::new();
-        let mut memo_total = 0usize;
-        for (_, _, entry) in entries.values().flatten() {
-            if Arc::ptr_eq(entry, keep) || entry.build.try_lock().is_err() {
-                continue;
-            }
-            let bytes = entry.memo_bytes()?;
-            if bytes > 0 {
-                memo_total += bytes;
-                memos.push((entry.memo_use.load(Ordering::Relaxed), entry.clone(), bytes));
-            }
-        }
-        memos.sort_by_key(|(tick, _, _)| *tick);
-        for (_, entry, bytes) in memos {
-            if memo_total <= self.memo_budget {
-                break;
-            }
-            if let Ok(_building) = entry.build.try_lock() {
-                entry.forget_memo()?;
-                memo_total -= bytes;
-                total -= bytes;
             }
         }
         drop(entries);

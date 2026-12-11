@@ -8,6 +8,7 @@ pub(crate) mod parallel;
 mod parametric;
 mod raw_graph;
 mod raw_support;
+mod rule_index;
 mod substitution;
 mod support_probe;
 mod symmetry;
@@ -177,6 +178,9 @@ type AheadJob<const N: usize> =
 /// it exactly as a search of its own.
 struct AheadGenerics<const N: usize> {
     job: Arc<AheadJob<N>>,
+    /// Reports a search that panicked and was never taken (its level no
+    /// longer needed it, or the build ended first).
+    untaken_panic: Arc<dyn Fn(&AheadItem<N>, &str) + Send + Sync>,
     batches: Vec<parallel::Ahead<AheadItem<N>, Option<parametric::GenericSearch<N>>>>,
     started: BTreeMap<[bool; N], (usize, usize)>,
 }
@@ -190,7 +194,12 @@ impl<const N: usize> AheadGenerics<N> {
     fn start(&mut self, shared: &parallel::Workers<'_>, items: Vec<AheadItem<N>>) -> usize {
         let sectors = items.iter().map(|(sector, _)| *sector).collect::<Vec<_>>();
         let job = self.job.clone();
-        let Some(batch) = shared.ahead(items, move |item| (*job)(item)) else {
+        let report = self.untaken_panic.clone();
+        let Some(batch) = shared.ahead(
+            items,
+            move |item| (*job)(item),
+            move |item, message| (*report)(item, message),
+        ) else {
             return 0;
         };
         for (item, sector) in sectors.iter().enumerate() {
@@ -201,11 +210,16 @@ impl<const N: usize> AheadGenerics<N> {
     }
 
     /// The outcome of `sector`'s search started ahead, run here if no
-    /// worker has started it, else waited for. `None` if none was started,
-    /// it was skipped (cancellation, no source copy) or already taken.
-    fn take(&self, sector: &[bool; N]) -> Option<parametric::GenericSearch<N>> {
+    /// worker has started it, else waited for until `cancellation`. `None`
+    /// if none was started, it was skipped (cancellation, no source copy) or
+    /// already taken.
+    fn take(
+        &self,
+        sector: &[bool; N],
+        cancellation: &crate::CancellationToken,
+    ) -> Option<parametric::GenericSearch<N>> {
         let &(batch, item) = self.started.get(sector)?;
-        self.batches[batch].take(item).flatten()
+        self.batches[batch].take(item, cancellation).flatten()
     }
 }
 
@@ -275,7 +289,7 @@ where
             let solver = &solvers[sector];
             if ahead.started(sector)
                 && bank.wants_generic(sources, solver, depth)
-                && let Some(searched) = ahead.take(sector)
+                && let Some(searched) = ahead.take(sector, &context.cancellation)
             {
                 bank.install_generic(searched, sources, solver, depth);
             }
@@ -309,7 +323,7 @@ where
     let taken_ahead = ordered.iter().filter(|sector| started_ahead(sector)).count();
     let generics = shared.map_on(&ordered, |sector, helper| {
         context.cancellation.check().ok()?;
-        if let Some(searched) = ahead.and_then(|ahead| ahead.take(sector)) {
+        if let Some(searched) = ahead.and_then(|ahead| ahead.take(sector, &context.cancellation)) {
             return Some(searched);
         }
         let solver = &solvers[sector];
@@ -1068,15 +1082,32 @@ fn solve<const N: usize>(
                     Some(parametric::Bank::search_generic(&solver, depth))
                 })
             });
+            let report = context.clone();
+            let untaken_panic: Arc<dyn Fn(&AheadItem<N>, &str) + Send + Sync> =
+                Arc::new(move |(sector, _): &AheadItem<N>, message: &str| {
+                    let _ = report.emit(Progress::Stage {
+                        name: format!(
+                            "a generic domain search started ahead for sector {sector:?} panicked and was not used: {message}"
+                        ),
+                    });
+                });
             AheadGenerics {
                 job,
+                untaken_panic,
                 batches: Vec::new(),
                 started: BTreeMap::new(),
             }
         });
     let mut last_saved = std::time::Instant::now();
     let mut completed_expansions = None;
-    let mut frontier_cache = FrontierCache::default();
+    let mut frontier_cache = FrontierCache {
+        // A raw build walks its whole graph twice per search round; the
+        // index keeps those walks off the rule map.
+        index: fiber
+            .is_some()
+            .then(|| rule_index::RuleIndex::new(&result.rules)),
+        ..Default::default()
+    };
     let mut raw_images = raw_support::Images::default();
     if let Some(seed) = seed {
         admit_identity_seed::<N>(
@@ -1699,7 +1730,18 @@ fn solve<const N: usize>(
             // integrals; searching those cancelled terms is unnecessary.
             // Validate the full original graph before any zero pruning, so a
             // cancelled or scaleless branch cannot conceal a cycle.
-            let mut structural = structural_frontier(&result, targets, context)?;
+            // Unit tests check every pass that the index holds the rules; the
+            // offline build bench, also a test, runs graphs too large for it.
+            #[cfg(test)]
+            if let Some(index) = &frontier_cache.index
+                && result.rules.len() <= 20_000
+            {
+                assert!(index.matches(&result.rules), "the rule index left its rules");
+            }
+            let mut structural = match frontier_cache.index.as_mut() {
+                Some(index) => index.structural_frontier(targets, &context.cancellation)?,
+                None => structural_frontier(&result, targets, context)?,
+            };
             prune_zero_leaves(
                 &mut result,
                 &mut frontier_cache,
@@ -1795,7 +1837,7 @@ fn solve<const N: usize>(
             } else if let Some(support) = match fiber.as_ref() {
                 Some(fiber) => {
                     raw_frontier_support(
-                        &result,
+                        frontier_cache.index.as_mut(),
                         targets,
                         active_lines,
                         fiber,
@@ -1825,7 +1867,7 @@ fn solve<const N: usize>(
                     } else {
                         let fiber = fiber.as_ref().expect("raw frontier fiber");
                         match raw_frontier_support(
-                            &result,
+                            frontier_cache.index.as_mut(),
                             targets,
                             0,
                             fiber,
@@ -2355,6 +2397,9 @@ struct FrontierCache {
     // A support-only proof leaves no weighted rows for the next exact round.
     continue_proof: bool,
     targets: Option<BTreeMap<Integral, Terms>>,
+    /// A raw build's rules by integer ids, updated with every rule inserted
+    /// or replaced here.
+    index: Option<rule_index::RuleIndex>,
 }
 impl FrontierCache {
     fn remember_frontier(&mut self, rows: Option<Expansions>) {
@@ -2377,11 +2422,17 @@ impl FrontierCache {
         for (integral, terms) in rules {
             match reduction.rules.entry(integral) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
+                    if let Some(index) = &mut self.index {
+                        index.insert(entry.key(), &terms);
+                    }
                     entry.insert(terms);
                 }
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     if entry.get() != &terms {
                         self.targets = None;
+                        if let Some(index) = &mut self.index {
+                            index.insert(entry.key(), &terms);
+                        }
                         entry.insert(terms);
                     }
                 }
@@ -2493,10 +2544,10 @@ thread_local! {
 
 /// The frontier support of a raw build's `targets` over terminal integrals
 /// with at least `minimum_lines` lines on its regulator fiber, decided by
-/// finite-field images ([`raw_support`]), or `None` where the images are
-/// unavailable and the exact expansion decides.
+/// finite-field images ([`raw_support`]) over the build's rule `index`, or
+/// `None` where the images are unavailable and the exact expansion decides.
 fn raw_frontier_support(
-    result: &Reduction,
+    index: Option<&mut rule_index::RuleIndex>,
     targets: &[Vec<i16>],
     minimum_lines: usize,
     fiber: &EpsilonFiber,
@@ -2507,10 +2558,11 @@ fn raw_frontier_support(
     if EXACT_RAW_SUPPORT.get() {
         return Ok(None);
     }
+    let index = index.ok_or_else(|| Error::Reduction("a raw build indexes its rules".into()))?;
     let started = std::time::Instant::now();
     let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
     let (retained, support) = raw_support::frontier_support(
-        &result.rules,
+        index,
         &roots,
         minimum_lines,
         (fiber.symbol, &fiber.value),
