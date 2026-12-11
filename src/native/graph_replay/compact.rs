@@ -468,11 +468,11 @@ pub(super) fn direction(
 }
 
 /// Backward substitution: every retained rank is expanded once, children
-/// first, and released after its last use. Rows of the retained roots, in
-/// rank order of `roots`.
+/// first, and released after its last use, as is every coefficient. Rows of
+/// the retained roots, in rank order of `roots`.
 pub(super) fn backward(
     shape: &Shape,
-    coefficients: &[Coefficient],
+    coefficients: Vec<Coefficient>,
     field: &CoefficientField,
     roots: &[u32],
     context: &RunContext,
@@ -485,6 +485,13 @@ pub(super) fn backward(
     for &child in &shape.children {
         uses[child as usize] += 1;
     }
+    // Every edge reads its coefficient once, so a coefficient is released
+    // with its last edge; the arithmetic is unchanged.
+    let mut left = vec![0u32; coefficients.len()];
+    for &c in &shape.coefficient {
+        left[c as usize] += 1;
+    }
+    let mut coefficients = coefficients.into_iter().map(Some).collect::<Vec<_>>();
     let mut rows: Vec<Option<Row>> = Vec::with_capacity(ranks);
     rows.resize_with(ranks, || None);
     let mut sums: Vec<CoefficientSum> = Vec::with_capacity(shape.terminals.len());
@@ -498,7 +505,8 @@ pub(super) fn backward(
         } else {
             for e in shape.edges(r) {
                 let child = shape.children[e] as usize;
-                let coefficient = &coefficients[shape.coefficient[e] as usize];
+                let local = shape.coefficient[e] as usize;
+                let coefficient = coefficients[local].as_ref().expect("read before its last edge");
                 for (t, value) in rows[child].as_ref().expect("child expanded first") {
                     let product = field.mul(coefficient, value);
                     if !product.is_zero() {
@@ -508,6 +516,10 @@ pub(super) fn backward(
                         }
                         sum.push(product, field);
                     }
+                }
+                left[local] -= 1;
+                if left[local] == 0 {
+                    coefficients[local] = None;
                 }
                 uses[child] -= 1;
                 if uses[child] == 0 {

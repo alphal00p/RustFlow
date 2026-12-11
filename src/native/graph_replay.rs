@@ -541,18 +541,19 @@ fn exact_rows(
         .filter_map(|r| shape.root_rank(*r))
         .collect::<Vec<_>>();
     let rows = if direction.is_backward() {
-        compact::backward(shape, &coefficients, &field, &ranks, context)?
+        compact::backward(shape, coefficients, &field, &ranks, context)?
     } else {
-        compact::forward_rows(
+        let rows = compact::forward_rows(
             shape,
             &coefficients,
             &variables.variables,
             &ranks,
             workers,
             context,
-        )?
+        )?;
+        drop(coefficients);
+        rows
     };
-    drop(coefficients);
     let leaf = |t: u32| graph.integral(shape.nodes[shape.terminals[t as usize] as usize]);
     let terms = workers.map(&rows, |row| {
         row.iter()

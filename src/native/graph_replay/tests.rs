@@ -631,3 +631,21 @@ fn parked_replays_lay_out_again_and_replay_the_same_rows() {
         assert_eq!(replay(false), replay(true), "{mode:?}");
     }
 }
+
+/// A backward replay releases each coefficient after its last edge: one
+/// coefficient shared by edges of the first and the last rank, and by
+/// edges of one rank, is read by every one of them.
+#[test]
+fn shared_coefficients_serve_every_edge_before_release() {
+    let shared = graph(
+        rules(&[
+            (4, &[(1, "x+eps"), (2, "x+eps"), (3, "1/(x-2)")]),
+            (5, &[(4, "1/(x-2)"), (1, "7")]),
+            (6, &[(5, "x+eps"), (4, "7"), (3, "x+eps")]),
+            (7, &[(6, "1/(x-2)"), (2, "x+eps")]),
+        ]),
+        &["x+eps+3"],
+    );
+    assert_matches(&shared, &[i(7), i(5)], &FIBERS);
+    assert_matches(&shared, &[i(4), i(7), i(6)], &FIBERS[..2]);
+}
