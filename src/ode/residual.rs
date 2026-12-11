@@ -190,6 +190,26 @@ impl OrdinaryResidualChart {
         }))
     }
 
+    /// The recurrence certificate's predicted step radius
+    /// (`Certificate::predicted_radius`), while the chart still has one.
+    pub(super) fn predicted_radius(
+        &self,
+        p: Precision,
+        values: &[C],
+        tolerance: &Float,
+        cap: &Float,
+    ) -> Option<Float> {
+        match self {
+            Self::Complete(_) => None,
+            #[cfg(feature = "native")]
+            Self::Recurrence(chart) => chart
+                .proof
+                .borrow()
+                .as_ref()?
+                .predicted_radius(p, values, tolerance, cap),
+        }
+    }
+
     /// Whole-disk defect bounds. With `screen`, a budgeted trial that the
     /// recurrence certificate and its guard can neither accept nor certify
     /// as rejected is rejected without building the complete residual, at

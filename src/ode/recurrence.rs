@@ -63,6 +63,86 @@ fn polynomial_norm(coefficients: &[Float], radius: &Float) -> Float {
         .fold(constant(0), |sum, a| add(&mul(&sum, radius), a))
 }
 
+/// `log2 |x|`: minus infinity for zero, plus infinity when not finite (a
+/// prediction that then fails).
+fn log2_magnitude(x: &Float) -> f64 {
+    let raw = x.as_raw();
+    if raw.is_zero() {
+        return f64::NEG_INFINITY;
+    }
+    if !raw.is_finite() {
+        return f64::INFINITY;
+    }
+    let (mantissa, exponent) = raw.to_f64_exp();
+    mantissa.abs().log2() + f64::from(exponent)
+}
+
+/// `log2 (2^a + 2^b)`.
+fn log2_add(a: f64, b: f64) -> f64 {
+    let (high, low) = if a >= b { (a, b) } else { (b, a) };
+    if low == f64::NEG_INFINITY || high == f64::INFINITY {
+        return high;
+    }
+    high + (low - high).exp2().ln_1p() / std::f64::consts::LN_2
+}
+
+/// A nonnegative magnitude `m 2^e`, `m` in `[1/2, 1)`, or zero (`m = 0`).
+type Scaled = (f64, i64);
+
+fn scaled(x: &Float) -> Scaled {
+    let raw = x.as_raw();
+    if raw.is_zero() {
+        return (0.0, 0);
+    }
+    if !raw.is_finite() {
+        return (f64::INFINITY, 0);
+    }
+    let (mantissa, exponent) = raw.to_f64_exp();
+    (mantissa.abs(), i64::from(exponent))
+}
+
+/// `log2 Σ_{k >= from} a_k 2^(k x)`, minus infinity for an empty sum, by
+/// Horner's rule on `s 2^e` with `s >= 1/2`, brought below `2^64` after each
+/// added term, so that every alignment is an exact power of two and the
+/// terms dropped below `2^-700` of the sum only move a prediction.
+fn log2_series(a: &[Scaled], x: f64, from: usize) -> f64 {
+    const LIMIT: f64 = 18_446_744_073_709_551_616.0; // 2^64
+    const DROP: i64 = 1000;
+    let pow2 = |d: i64| f64::from_bits(((d + 1023) as u64) << 52);
+    let whole = x.floor();
+    let (factor, shift) = ((x - whole).exp2(), whole as i64);
+    let (mut s, mut e) = (0.0f64, 0i64);
+    for &(m, k) in a.iter().skip(from).rev() {
+        if s != 0.0 {
+            s *= factor;
+            e += shift;
+        }
+        if m == 0.0 {
+            continue;
+        }
+        if s == 0.0 {
+            (s, e) = (m, k);
+            continue;
+        }
+        let d = k - e;
+        if d > 0 {
+            s = if d > DROP { m } else { m + s * pow2(-d) };
+            e = k;
+        } else if d >= -DROP {
+            s += m * pow2(d);
+        }
+        if s >= LIMIT {
+            s /= LIMIT;
+            e += 64;
+        }
+    }
+    if s == 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        s.log2() + e as f64 + from as f64 * x
+    }
+}
+
 fn bounded(value: &C, exponent: i32) -> bool {
     [&value.re, &value.im].into_iter().all(|x| {
         x.is_finite()
@@ -354,6 +434,80 @@ fn accumulate_tail(
     }
 }
 
+/// The fraction `2^PREDICTION_MARGIN_LOG2` of its budget that
+/// [`Certificate::predicted_radius`] aims a first step at. The certificate
+/// bounds a chart's defect, and the error a chart leaves in the transported
+/// values follows the defect it is accepted at; endpoint matching after the
+/// transport cancels divergent combinations of those values far below the
+/// check tolerance. Aimed at a quarter of the budget, charts sat near it
+/// where a halved rejected trial used to sit far inside it: 11 heavy D186
+/// and D187 replays ended 60.7 digits accurate at worst instead of 64.1, and
+/// the D187 production fit took 30 auxiliary-mass retries instead of 16.
+/// Each factor `2^-16` shortens a step by `2^(-16/N)` at order `N` and gains
+/// about 4.5 digits; at `2^-32` the replays end at least as accurately as
+/// with the old proposals in 6 of 7 transports for 7% more charts.
+pub(super) const PREDICTION_MARGIN_LOG2: f64 = -32.0;
+
+#[cfg(test)]
+thread_local! {
+    /// Benchmarks and tests compare the fixed-width shifts and tails with
+    /// the MPFR balls by forcing the latter.
+    pub(crate) static FORCE_BALL_CERTIFICATE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Benchmarks compare step predictions at other margins (log2 of the
+    /// budget fraction); `None` keeps `PREDICTION_MARGIN_LOG2`.
+    pub(crate) static PREDICTION_MARGIN: std::cell::Cell<Option<f64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "native")]
+#[path = "recurrence_fixed.rs"]
+mod fixed;
+
+/// The rows of the certificate from [`fixed::rows`], or `None` where the
+/// fixed form does not apply.
+fn fixed_rows(
+    p: Precision,
+    exact: &[ExactPolynomialRow],
+    balls: &[BallRow],
+    center: &C,
+    generated: &TaylorRecurrence,
+    lower: bool,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<fixed::FixedRow>>> {
+    #[cfg(test)]
+    if FORCE_BALL_CERTIFICATE.with(|force| force.get()) {
+        return Ok(None);
+    }
+    let order = generated.derivative.len();
+    fixed::rows(p, exact, balls, center, &generated.coefficients, order, lower, cancellation)
+}
+
+/// The Taylor shift of `a` about the stored point `center` in fixed-width
+/// midpoint-radius arithmetic ([`crate::numeric::fixed_ball`]), or `None`
+/// where it does not apply; the caller then shifts the MPFR balls. Both
+/// enclose the exact translation of every point of the input balls, with
+/// centers and radii at the working precision, so everything downstream
+/// (exponent guards, discrepancies, tails and denominator bounds) reads them
+/// the same way. A constant is left to the ball path, which returns it as is.
+fn fixed_shift(p: Precision, a: &[ComplexBall], center: &C) -> Option<Vec<ComplexBall>> {
+    #[cfg(test)]
+    if FORCE_BALL_CERTIFICATE.with(|force| force.get()) {
+        return None;
+    }
+    #[cfg(feature = "native")]
+    if a.len() > 1 {
+        return crate::numeric::fixed_ball::shift_balls(
+            p.bits,
+            a,
+            center.re.as_raw(),
+            center.im.as_raw(),
+        );
+    }
+    let _ = (p, a, center);
+    None
+}
+
 /// Directed balls of one exact source row at the working precision.
 struct BallRow {
     denominator: Vec<ComplexBall>,
@@ -446,16 +600,24 @@ impl Certificate {
         let complex_lane = !center.im.is_zero()
             || generated.coefficients.iter().flatten().any(|a| !a.im.is_zero());
         let mut guard_ranged = complex_lane;
+        let point = center;
         let center = dyadic_ball(p, center);
         let ring = FloatField::from_rep(zero.clone());
         let variable = Arc::new(PolyVariable::Temporary(0));
         let balls = exact_balls(p, exact);
-        let mut shift = |a: &[ComplexBall]| {
-            let shifted = polynomials::shift_complex_source(
-                UnivariatePolynomial::from_coefficients(&ring, a.to_vec(), variable.clone()),
-                &center,
-                &variable,
-            );
+        // Translate a source polynomial, or take its translation from the
+        // fixed path, and check the result.
+        let mut shift = |a: &[ComplexBall], translated: Option<Vec<ComplexBall>>| {
+            let shifted = match translated.or_else(|| fixed_shift(p, a, point)) {
+                Some(shifted) => {
+                    UnivariatePolynomial::from_coefficients(&ring, shifted, variable.clone())
+                }
+                None => polynomials::shift_complex_source(
+                    UnivariatePolynomial::from_coefficients(&ring, a.to_vec(), variable.clone()),
+                    &center,
+                    &variable,
+                ),
+            };
             if guard_ranged {
                 guard_ranged = shifted.coefficients().iter().all(|z| {
                     [&z.re, &z.im].into_iter().all(|part| {
@@ -475,6 +637,9 @@ impl Certificate {
 
         let y_start = order.saturating_sub(MAX_SOURCE_LEN - 1);
         let q_start = y_start;
+        // The translated rows and their tails in fixed-width arithmetic,
+        // where it applies; otherwise MPFR balls below.
+        let mut fixed = fixed_rows(p, exact, &balls.rows, point, generated, complex_lane, cancellation)?;
         let suffix = |i| {
             generated.coefficients[y_start..]
                 .iter()
@@ -483,21 +648,32 @@ impl Certificate {
         };
         // Only the suffix can contribute at powers N or higher. The
         // derivative here comes from P itself, since the stored Q is rounded.
-        let suffixes = (0..n).map(suffix).collect::<Vec<_>>();
+        let suffixes = if fixed.is_none() {
+            (0..n).map(suffix).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut kernel = source::scratch::BallKernel::new(p.bits);
         let mut rows = Vec::with_capacity(n);
         for (i, ((exact, rounded), source)) in
             exact.iter().zip(&generated.rows).zip(&balls.rows).enumerate()
         {
             cancellation.check()?;
-            let Some(expanded) = shift(&source.denominator) else {
+            let mut fixed_row = fixed.as_mut().map(|rows| std::mem::take(&mut rows[i]));
+            let Some(expanded) = shift(
+                &source.denominator,
+                fixed_row.as_mut().map(|row| std::mem::take(&mut row.expanded)),
+            ) else {
                 return Ok(None);
             };
+            let mut fixed_factors = fixed_row.as_mut().map(|row| std::mem::take(&mut row.factors).into_iter());
             let Some(factors) = exact
                 .denominator_factors
                 .iter()
                 .zip(&source.factors)
-                .map(|((_, k), a)| Some((shift(a)?, *k)))
+                .map(|((_, k), a)| {
+                    Some((shift(a, fixed_factors.as_mut().and_then(Iterator::next))?, *k))
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 return Ok(None);
@@ -511,25 +687,28 @@ impl Certificate {
             else {
                 return Ok(None);
             };
-            let mut tail = vec![zero.clone(); MAX_SOURCE_LEN];
-            let derivative_suffix = suffixes[i]
-                .iter()
-                .skip(1)
-                .enumerate()
-                .map(|(k, value)| {
-                    let weight = dyadic_ball(p, &p.i((q_start + k + 1) as i64));
-                    polynomials::multiply_coefficient(value, &weight)
-                })
-                .collect::<Vec<_>>();
-            accumulate_tail(
-                &mut tail,
-                order,
-                &expanded,
-                &derivative_suffix,
-                q_start,
-                false,
-                &mut kernel,
-            );
+            let mut tail = Vec::new();
+            if fixed_row.is_none() {
+                tail = vec![zero.clone(); MAX_SOURCE_LEN];
+                let derivative_suffix = suffixes[i]
+                    .iter()
+                    .skip(1)
+                    .enumerate()
+                    .map(|(k, value)| {
+                        let weight = dyadic_ball(p, &p.i((q_start + k + 1) as i64));
+                        polynomials::multiply_coefficient(value, &weight)
+                    })
+                    .collect::<Vec<_>>();
+                accumulate_tail(
+                    &mut tail,
+                    order,
+                    &expanded,
+                    &derivative_suffix,
+                    q_start,
+                    false,
+                    &mut kernel,
+                );
+            }
 
             // Each scalar monomial contribution sees a product rounding, at
             // most one complex component combination and at most M summation
@@ -541,11 +720,14 @@ impl Certificate {
             let mut entries = Vec::with_capacity(exact.entries.len());
             let mut tail_len = expanded.coefficients().len();
             let mut convolution_depth = 2 * tail_len + 4;
+            let mut fixed_entries = fixed_row.as_mut().map(|row| std::mem::take(&mut row.entries).into_iter());
             for (((j, _), polynomial), (_, numeric)) in
                 exact.entries.iter().zip(&source.entries).zip(&rounded_row.entries)
             {
                 cancellation.check()?;
-                let Some(polynomial) = shift(polynomial) else {
+                let Some(polynomial) =
+                    shift(polynomial, fixed_entries.as_mut().and_then(Iterator::next))
+                else {
                     return Ok(None);
                 };
                 let Some(term) = Term::new(p, &polynomial, numeric, &divisor, &mut kernel) else {
@@ -555,45 +737,62 @@ impl Certificate {
                 let source_len = polynomial.coefficients().len();
                 tail_len = tail_len.max(source_len);
                 convolution_depth += 2 * source_len + 1;
-                accumulate_tail(
-                    &mut tail,
-                    order,
-                    &polynomial,
-                    &suffixes[*j],
-                    y_start,
-                    true,
-                    &mut kernel,
-                );
+                if fixed_row.is_none() {
+                    accumulate_tail(
+                        &mut tail,
+                        order,
+                        &polynomial,
+                        &suffixes[*j],
+                        y_start,
+                        true,
+                        &mut kernel,
+                    );
+                }
                 entries.push((*j, term));
             }
             let gamma = mul(&constant(2 * (operations as i64 + 2)), &u);
             if gamma > constant(1) || !tail.iter().all(ball_is_finite) {
                 return Ok(None);
             }
+            // One-norm bounds on the tail coefficients: from the fixed sums,
+            // whose powers cover every translated polynomial, or from the
+            // ball tail.
+            let (tail_upper, tail_lower) = match fixed_row {
+                Some(mut row) => {
+                    row.tail_upper.truncate(tail_len);
+                    row.tail_lower.truncate(tail_len);
+                    (row.tail_upper, row.tail_lower)
+                }
+                None => (
+                    tail[..tail_len].iter().map(|a| complex_upper(a, p)).collect(),
+                    if complex_lane {
+                        tail[..tail_len].iter().map(|part| {
+                            let abs_lower = |value: &symbolica::domains::float::RealBall| {
+                                let lower = value.lower_bound();
+                                let upper = value.upper_bound();
+                                if lower > constant(0) { lower }
+                                else if upper < constant(0) { -upper }
+                                else { constant(0) }
+                            };
+                            abs_lower(&part.re).add_round(&abs_lower(&part.im), MAJORANT_BITS, Down)
+                        }).collect()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+            };
             rows.push(Row {
                 scale: norm(&rounded.divisor),
                 gamma,
                 denominator,
                 width_guard: complex_lane.then(|| WidthGuard {
                     gamma: mul(&constant(2 * convolution_depth as i64), &division_roundoff),
-                    tail_lower: tail[..tail_len].iter().map(|part| {
-                        let abs_lower = |value: &symbolica::domains::float::RealBall| {
-                            let lower = value.lower_bound();
-                            let upper = value.upper_bound();
-                            if lower > constant(0) { lower }
-                            else if upper < constant(0) { -upper }
-                            else { constant(0) }
-                        };
-                        abs_lower(&part.re).add_round(&abs_lower(&part.im), MAJORANT_BITS, Down)
-                    }).collect(),
+                    tail_lower,
                     denominator_upper: complex_upper(&expanded.get_constant(), p),
                 }),
                 enclosure: DenominatorEnclosure { expanded, factors },
                 entries,
-                tail: tail[..tail_len]
-                    .iter()
-                    .map(|a| complex_upper(a, p))
-                    .collect(),
+                tail: tail_upper,
             });
         }
         cancellation.check()?;
@@ -818,6 +1017,190 @@ impl Certificate {
         }
     }
 
+    /// The largest radius `r <= cap` at which the certificate's own model
+    /// of [`Self::bounds`] predicts that every row meets
+    /// `2^PREDICTION_MARGIN_LOG2` (`2^-32`) of its budget, `tolerance` times the larger
+    /// of one and a lower estimate `|y_i(0)| - Σ_{k >= 1} |P_k| r^k` of the
+    /// endpoint value; `None` when no radius down to `2^-SEARCH_BITS` of the
+    /// cap is predicted to pass. Like `bounds`, `r` and `cap` measure a step
+    /// by `|re| + |im|`, and like `source::bounds_fit_budget` the value scale
+    /// is the larger of `|re|` and `|im|`.
+    ///
+    /// The model is `bounds` itself in f64 logarithms: the high-order tail
+    /// `r^N Σ |T_s| r^s` is the leading part of the differential defect at
+    /// every point of the disk, coupling included, and the low-order part is
+    /// the rounding of the stored recurrence. It is a prediction only: it
+    /// chooses a step to try, never accepts one, and its rounding only moves
+    /// the proposal.
+    pub(super) fn predicted_radius(
+        &self,
+        p: Precision,
+        values: &[C],
+        tolerance: &Float,
+        cap: &Float,
+    ) -> Option<Float> {
+        #[cfg(test)]
+        let margin = PREDICTION_MARGIN
+            .with(std::cell::Cell::get)
+            .unwrap_or(PREDICTION_MARGIN_LOG2);
+        #[cfg(not(test))]
+        let margin = PREDICTION_MARGIN_LOG2;
+        const SEARCH_BITS: f64 = 64.0;
+        // A proposal within 1.1% of the predicted radius.
+        const RESOLUTION_LOG2: f64 = 1.0 / 64.0;
+        let n = self.rows.len();
+        if values.len() != n || self.solution_norms.len() != n {
+            return None;
+        }
+        let logs = |a: &[Float]| a.iter().map(scaled).collect::<Vec<_>>();
+        let solution = self
+            .solution_norms
+            .iter()
+            .map(|a| logs(a))
+            .collect::<Vec<_>>();
+        let derivative = self
+            .derivative_norms
+            .iter()
+            .map(|a| logs(a))
+            .collect::<Vec<_>>();
+        let lower_terms = |a: &BallPolynomial| {
+            let c = a.coefficients();
+            (
+                log2_magnitude(&source::complex_lower(&a.get_constant(), p)),
+                // Zero at power zero, so that the powers keep their indices.
+                std::iter::once((0.0, 0))
+                    .chain(c.iter().skip(1).map(|z| scaled(&complex_upper(z, p))))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        struct Model {
+            denominator: (Vec<Scaled>, Vec<Scaled>),
+            entries: Vec<(usize, Vec<Scaled>, Vec<Scaled>)>,
+            tail: Vec<Scaled>,
+            scale: f64,
+            gamma: f64,
+            expanded: (f64, Vec<Scaled>),
+            factors: Vec<(f64, Vec<Scaled>, f64)>,
+        }
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| Model {
+                denominator: (
+                    logs(&row.denominator.normalized),
+                    logs(&row.denominator.discrepancy),
+                ),
+                entries: row
+                    .entries
+                    .iter()
+                    .map(|(j, a)| (*j, logs(&a.normalized), logs(&a.discrepancy)))
+                    .collect(),
+                tail: logs(&row.tail),
+                scale: log2_magnitude(&row.scale),
+                gamma: log2_magnitude(&row.gamma),
+                expanded: lower_terms(&row.enclosure.expanded),
+                factors: row
+                    .enclosure
+                    .factors
+                    .iter()
+                    .map(|(a, k)| {
+                        let (c, terms) = lower_terms(a);
+                        (c, terms, *k as f64)
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let division = log2_magnitude(&self.division_roundoff);
+        let tolerance = log2_magnitude(tolerance);
+        let center = values
+            .iter()
+            .map(|v| log2_magnitude(&v.re.norm()).max(log2_magnitude(&v.im.norm())))
+            .collect::<Vec<_>>();
+        let order = self.order as f64;
+        // `log2 (c_0 - Σ_{k >= 1} c_k r^k)`, or minus infinity.
+        let lower = |c: f64, terms: &[Scaled], x: f64| {
+            let rest = log2_series(terms, x, 1) - c;
+            if rest < 0.0 {
+                c + (-(rest.exp2())).ln_1p() / std::f64::consts::LN_2
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        let passes = |x: f64| {
+            let y = solution
+                .iter()
+                .map(|a| log2_series(a, x, 0))
+                .collect::<Vec<_>>();
+            rows.iter()
+                .zip(&derivative)
+                .zip(&center)
+                .zip(&solution)
+                .all(|(((row, derivative), center), own)| {
+                    let q = log2_series(derivative, x, 0);
+                    let d = log2_series(&row.denominator.0, x, 0);
+                    let division_error = division + q;
+                    let mut normalized = d + q;
+                    let mut discrepancy =
+                        log2_series(&row.denominator.1, x, 0) + log2_add(q, division_error);
+                    for (j, norm, defect) in &row.entries {
+                        normalized = log2_add(normalized, log2_series(norm, x, 0) + y[*j]);
+                        discrepancy = log2_add(discrepancy, log2_series(defect, x, 0) + y[*j]);
+                    }
+                    let roundoff = log2_add(row.gamma + normalized, d + division_error);
+                    let low = log2_add(discrepancy, row.scale + roundoff);
+                    let high = order * x + log2_series(&row.tail, x, 0);
+                    // As `DenominatorEnclosure::lower`: the better of the
+                    // expanded and the factored bound, when there are factors.
+                    let factored = if row.factors.is_empty() {
+                        f64::NEG_INFINITY
+                    } else {
+                        row.factors
+                            .iter()
+                            .map(|(c, terms, k)| k * lower(*c, terms, x))
+                            .sum::<f64>()
+                    };
+                    let denominator = lower(row.expanded.0, &row.expanded.1, x).max(factored);
+                    let bound = log2_add(low, high) - denominator + x;
+                    // The larger of one and `|y(0)| - Σ_{k >= 1} |P_k| r^k`.
+                    let moved = log2_series(own, x, 1) - center;
+                    let value = if moved < 0.0 {
+                        center + (-(moved.exp2())).ln_1p() / std::f64::consts::LN_2
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    bound <= tolerance + value.max(0.0) + margin
+                })
+        };
+        let x_cap = log2_magnitude(cap);
+        if !x_cap.is_finite() || !tolerance.is_finite() {
+            return None;
+        }
+        if passes(x_cap) {
+            return Some(cap.clone());
+        }
+        let (mut low, mut high) = (x_cap - 1.0, x_cap);
+        while !passes(low) {
+            high = low;
+            low -= (x_cap - low).max(1.0);
+            if x_cap - low > SEARCH_BITS {
+                return None;
+            }
+        }
+        while high - low > RESOLUTION_LOG2 {
+            let middle = 0.5 * (low + high);
+            if passes(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let exponent = low.floor();
+        let mut radius = rug::Float::with_val(p.bits, (low - exponent).exp2());
+        radius <<= exponent as i32;
+        let radius = Float::from_raw(radius);
+        (radius.is_finite() && radius < *cap).then_some(radius)
+    }
+
     pub(super) fn certify(
         &self,
         p: Precision,
@@ -959,15 +1342,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn complex_proof_bounds_the_exact_rational_defect_with_mixed_precision() -> Result<()> {
-        let p = Precision { bits: 112 };
-        let wide = Precision { bits: 156 };
+    fn complex_fixture(p: Precision) -> Result<CompiledSystem> {
         let x = symbol!("recurrence_complex::x");
         let z = Atom::var(x);
         let i = Atom::var(crate::family::imaginary_parameter());
         let one = Atom::num(1);
-        let system = compile(
+        compile(
             p,
             x,
             vec![
@@ -980,8 +1360,245 @@ mod tests {
                     one / (Atom::num(2) - z),
                 ],
             ],
-        )?;
+        )
+    }
+
+    /// The fixed path's tail bounds bracket the one-norm of the exact tail
+    /// `Σ D_i (j + 1) P_{j+1} - Σ A_i P_j` of the exactly translated source,
+    /// with and without a suffix of P (orders 7 and 30).
+    #[test]
+    fn fixed_tail_brackets_the_exact_rational_tail() -> Result<()> {
+        type Pair = (Rational, Rational);
+        let p = Precision { bits: 112 };
+        let system = complex_fixture(p)?;
+        let center = p.scale(&p.complex(1, -1), 1, 31);
+        let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+        let dyadic = |a: &C| -> Pair { (a.re.to_rational(), a.im.to_rational()) };
+        let multiply = |a: &Pair, b: &Pair| -> Pair {
+            (&a.0 * &b.0 - &a.1 * &b.1, &a.0 * &b.1 + &a.1 * &b.0)
+        };
+        let c = dyadic(&center);
+        // b_k = Σ_{j >= k} binom(j, k) a_j c^(j - k), exactly.
+        let translate = |a: &[Gaussian]| -> Vec<Pair> {
+            let mut powers = vec![(Rational::one(), Rational::zero())];
+            for _ in 1..a.len() {
+                let next = multiply(powers.last().unwrap(), &c);
+                powers.push(next);
+            }
+            (0..a.len())
+                .map(|k| {
+                    let mut sum = (Rational::zero(), Rational::zero());
+                    let mut binomial = Rational::one();
+                    for j in k..a.len() {
+                        if j > k {
+                            binomial = &binomial * &Rational::from(j as i64)
+                                / &Rational::from((j - k) as i64);
+                        }
+                        let term = multiply(&(a[j].re.clone(), a[j].im.clone()), &powers[j - k]);
+                        sum = (&sum.0 + &(&term.0 * &binomial), &sum.1 + &(&term.1 * &binomial));
+                    }
+                    sum
+                })
+                .collect()
+        };
+        for order in [7, 30] {
+            let (generated, certificate) = proof(&system, &center, &initial, order)?;
+            let balls = exact_balls(p, &system.exact_source_rows);
+            assert!(
+                fixed_rows(p, &system.exact_source_rows, &balls.rows, &center, &generated, true,
+                    &CancellationToken::default())?.is_some()
+            );
+            let start = order.saturating_sub(MAX_SOURCE_LEN - 1);
+            for (index, row) in system.exact_source_rows.iter().enumerate() {
+                let mut tail = vec![(Rational::zero(), Rational::zero()); MAX_SOURCE_LEN];
+                let mut add = |slot: usize, t: Pair, negate: bool| {
+                    let (re, im) = &mut tail[slot];
+                    if negate {
+                        *re = &*re - &t.0;
+                        *im = &*im - &t.1;
+                    } else {
+                        *re = &*re + &t.0;
+                        *im = &*im + &t.1;
+                    }
+                };
+                for (i, a) in translate(&row.denominator).iter().enumerate() {
+                    for j in start.max(order.saturating_sub(i))..order {
+                        let w = dyadic(&generated.coefficients[j + 1][index]);
+                        let weight = Rational::from((j + 1) as i64);
+                        let t = multiply(a, &(&w.0 * &weight, &w.1 * &weight));
+                        add(i + j - order, t, false);
+                    }
+                }
+                for (column, entry) in &row.entries {
+                    for (i, a) in translate(entry).iter().enumerate() {
+                        for j in start.max(order.saturating_sub(i))..=order {
+                            let t = multiply(a, &dyadic(&generated.coefficients[j][*column]));
+                            add(i + j - order, t, true);
+                        }
+                    }
+                }
+                let certified = &certificate.rows[index];
+                let guard = certified.width_guard.as_ref().expect("a complex lane");
+                for (s, (re, im)) in tail.iter().enumerate() {
+                    let norm = re.abs() + im.abs();
+                    let Some(upper) = certified.tail.get(s) else {
+                        assert!(norm.is_zero(), "power {s} beyond the tail");
+                        continue;
+                    };
+                    assert!(upper.to_rational() >= norm, "order {order}, row {index}, power {s}");
+                    assert!(guard.tail_lower[s].to_rational() <= norm);
+                    if !norm.is_zero() {
+                        let spread = (upper.to_rational() - guard.tail_lower[s].to_rational()) / &norm;
+                        assert!(spread < Rational::from((1, 1i64 << 40)), "{spread}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The prediction's Horner sums match 256-bit sums over coefficients
+    /// with exponents from -10^6 to 10^6, zeros, and radii far above and
+    /// below one.
+    #[test]
+    fn scaled_series_match_high_precision_sums() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..400 {
+            let len = 1 + (next() % 200) as usize;
+            let spread = [4_i64, 60, 3000, 1_000_000][case % 4];
+            let coefficients = (0..len)
+                .map(|_| {
+                    if next() % 5 == 0 {
+                        return rug::Float::with_val(256, 0);
+                    }
+                    let exponent = (next() % (2 * spread as u64 + 1)) as i64 - spread;
+                    let mantissa = rug::Float::with_val(256, next()) >> 64;
+                    (mantissa + 1u32) << exponent as i32
+                })
+                .collect::<Vec<_>>();
+            let x = [-1e4, -37.25, -0.5, 0.0, 0.75, 13.0, 2e3][(next() % 7) as usize]
+                + (next() % 1000) as f64 / 997.0;
+            let from = (next() % 3) as usize;
+            let terms = coefficients
+                .iter()
+                .map(|a| scaled(&Float::from_raw(a.clone())))
+                .collect::<Vec<_>>();
+            let predicted = log2_series(&terms, x, from);
+            let exact = coefficients
+                .iter()
+                .enumerate()
+                .skip(from)
+                .fold(rug::Float::with_val(256, 0), |sum, (k, a)| {
+                    sum + a.clone() * (rug::Float::with_val(256, x) * k as u32).exp2()
+                });
+            if exact.is_zero() {
+                assert_eq!(predicted, f64::NEG_INFINITY);
+                continue;
+            }
+            let (mantissa, exponent) = exact.to_f64_exp();
+            let expected = mantissa.log2() + f64::from(exponent);
+            assert!(
+                (predicted - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                "case {case}: {predicted} against {expected}"
+            );
+        }
+    }
+
+    /// The prediction is the certificate's own model: in every direction a
+    /// step of one-norm equal to the predicted radius is certified, four times
+    /// it is not, and a cap the model passes comes back unchanged.
+    #[test]
+    fn predicted_radius_is_where_the_certificate_stops_certifying() -> Result<()> {
+        let p = Precision { bits: 112 };
+        let system = complex_fixture(p)?;
+        let center = p.scale(&p.complex(1, -1), 1, 31);
+        let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+        let mut tolerance = p.real(1);
+        for _ in 0..50 {
+            tolerance = tolerance / p.real(2);
+        }
+        for order in [12, 40] {
+            let (generated, certificate) = proof(&system, &center, &initial, order)?;
+            let cap = p.real(1) / p.real(4);
+            let radius = certificate
+                .predicted_radius(p, &initial, &tolerance, &cap)
+                .expect("a radius must be predicted");
+            assert!(radius < cap);
+            // The budget the prediction aims at.
+            let mut aimed = tolerance.clone();
+            for _ in 0..(-PREDICTION_MARGIN_LOG2) as u32 {
+                aimed = aimed / p.real(2);
+            }
+            let at = |scale: i64, re: i64, im: i64, tolerance: &Float| {
+                // The one-norm of `(re, im) / (|re| + |im|)` is one.
+                let unit = p.scale(&p.complex(re, im), 1, re.abs() + im.abs());
+                let step = p.mul(&unit, &C::new(radius.clone() * p.real(scale), p.real(0)));
+                let values = crate::ode::evaluate_taylor(p, &generated.coefficients, &step).0;
+                certificate.certify(p, &step, &values, tolerance)
+            };
+            for (re, im) in [(1, 0), (0, -1), (1, 1), (-3, 1)] {
+                assert!(
+                    at(1, re, im, &tolerance).is_some(),
+                    "order {order}, direction ({re}, {im})"
+                );
+                assert!(
+                    at(1, re, im, &aimed).is_some(),
+                    "order {order}, direction ({re}, {im})"
+                );
+                assert!(
+                    at(4, re, im, &aimed).is_none(),
+                    "order {order}, direction ({re}, {im})"
+                );
+            }
+            let small = radius.clone() / p.real(16);
+            let returned = certificate.predicted_radius(p, &initial, &tolerance, &small);
+            assert_eq!(returned, Some(small));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complex_proof_bounds_the_exact_rational_defect_with_mixed_precision() -> Result<()> {
+        // A center wider than the working limbs leaves the shifts to the MPFR
+        // balls; one at the working precision takes the fixed-width shift.
+        let p = Precision { bits: 112 };
+        complex_proof_bounds_the_exact_rational_defect(p, Precision { bits: 156 }, false)?;
+        complex_proof_bounds_the_exact_rational_defect(p, p, true)?;
+        let fixed = complex_proof_bounds_the_exact_rational_defect(p, p, false)?;
+        FORCE_BALL_CERTIFICATE.with(|force| force.set(true));
+        let balls = complex_proof_bounds_the_exact_rational_defect(p, p, false);
+        FORCE_BALL_CERTIFICATE.with(|force| force.set(false));
+        // Both shifts enclose the same exact source; their bounds agree to
+        // within the rounding of the shifts.
+        for (fixed, balls) in fixed.iter().zip(&balls?) {
+            let ratio = (fixed.clone() / balls.clone()).to_f64();
+            println!("fixed / ball shift bound: {ratio}");
+            assert!((0.5..=1.01).contains(&ratio));
+        }
+        Ok(())
+    }
+
+    fn complex_proof_bounds_the_exact_rational_defect(
+        p: Precision,
+        wide: Precision,
+        check_path: bool,
+    ) -> Result<Vec<Float>> {
+        let system = complex_fixture(p)?;
+        // 1/31 at the center's precision: inexact, so all of its bits count.
         let center = wide.scale(&wide.complex(1, -1), 1, 31);
+        if check_path {
+            let third = exact_ball(&Gaussian::new(Rational::from((1, 3)), Rational::zero()), p);
+            let source = [third.clone(), third];
+            let fixed = fixed_shift(p, &source, &center);
+            assert_eq!(fixed.is_some(), wide.bits <= 64 * p.bits.div_ceil(64));
+            return Ok(Vec::new());
+        }
         let initial = [wide.scale(&wide.complex(2, 1), 1, 7), p.complex(-3, 2)];
         let (generated, certificate) = proof(&system, &center, &initial, 7)?;
         let step = p.scale(&p.complex(1, -1), 1, 16);
@@ -1026,7 +1643,7 @@ mod tests {
                 }
             }
         }
-        Ok(())
+        Ok(bounds)
     }
 
     fn same_ball(a: &ComplexBall, b: &ComplexBall) -> bool {

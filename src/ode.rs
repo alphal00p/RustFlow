@@ -946,6 +946,106 @@ thread_local! {
     /// Benchmarks compare the generators by forcing the MPFR kernel.
     pub(crate) static FORCE_MPFR_RECURRENCE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Benchmarks compare the step proposals by skipping the certificate's.
+    pub(crate) static SKIP_CERTIFIED_PROPOSAL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Benchmarks and tests compare the Taylor evaluations by forcing the
+    /// MPFR kernel.
+    pub(crate) static FORCE_MPFR_HORNER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `Σ_k c_k h^k` (with `derivative`, `Σ_{k >= 1} k c_k h^(k-1)`) of every
+/// component of `coefficients` (indexed by power and component) by Horner's
+/// rule in fixed-width arithmetic ([`crate::numeric::fixed`]), or `None` when
+/// it does not apply: a width outside 2 to 16 limbs, a nonfinite value, a
+/// coefficient or point wider than the working limbs, an exponent outside
+/// the fixed kernel's guard, or a result outside MPFR's exponent range.
+///
+/// Each step `s <- s h + c` (or `s h + k c`, with the exact integer `k`)
+/// sums its three real products per part (two of `s h`, and `c` or `k c`) in
+/// one register and rounds once to nearest at the working precision, where
+/// the MPFR kernel rounds the product and then the sum: its error is at most
+/// `(L + 1) 3 ulp + u |s'|` per part (see the module), no more than the
+/// kernel's. The sum is within `2 (N + 1) u Σ |c_k|₁ |h|₁^k` of the exact one
+/// for `N + 1` terms, up to the register errors.
+#[cfg(feature = "native")]
+fn fixed_taylor(p: Precision, coefficients: &[Vec<C>], h: &C, derivative: bool) -> Option<Vec<C>> {
+    #[cfg(test)]
+    if FORCE_MPFR_HORNER.with(std::cell::Cell::get) {
+        return None;
+    }
+    let limbs = (p.bits as usize).div_ceil(64);
+    macro_rules! widths {
+        ($($l:literal => $a:literal),*) => {
+            match limbs {
+                $($l => fixed_taylor_width::<$l, $a>(p.bits, coefficients, h, derivative),)*
+                _ => None,
+            }
+        };
+    }
+    widths!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18)
+}
+
+/// [`fixed_taylor`] at `L` limbs, with accumulators of `A = L + 2` limbs.
+#[cfg(feature = "native")]
+fn fixed_taylor_width<const L: usize, const A: usize>(
+    bits: u32,
+    coefficients: &[Vec<C>],
+    h: &C,
+    derivative: bool,
+) -> Option<Vec<C>> {
+    use crate::numeric::fixed::{Complex, ComplexAcc, MAX_OPERAND_EXPONENT, Real};
+    let guarded = |z: &Complex<L>| {
+        [&z.re, &z.im]
+            .into_iter()
+            .all(|x| x.is_zero() || x.e.unsigned_abs() <= MAX_OPERAND_EXPONENT as u64)
+    };
+    let convert =
+        |z: &C| Complex::<L>::from_mpfr(z.re.as_raw(), z.im.as_raw()).filter(|z| guarded(z));
+    let point = convert(h)?;
+    let n = coefficients.first()?.len();
+    let first = usize::from(derivative);
+    let mut out = Vec::with_capacity(n);
+    let mut acc = ComplexAcc::<A>::default();
+    for i in 0..n {
+        let mut sum = Complex::<L>::ZERO;
+        for (k, row) in coefficients.iter().enumerate().skip(first).rev() {
+            // Index like the MPFR loop: a short row panics, never truncates.
+            let c = convert(&row[i])?;
+            acc.clear();
+            acc.mul_add(&sum, &point, false);
+            if derivative {
+                // `k = (k 2^z / 2^64) 2^(64 - z)` exactly, `z` its leading zeros.
+                let zeros = (k as u64).leading_zeros();
+                let mut m = [0u64; L];
+                m[L - 1] = (k as u64) << zeros;
+                let k = Real::<L> {
+                    m,
+                    e: 64 - i64::from(zeros),
+                    neg: 0,
+                };
+                acc.re.add_product(&c.re, &k, false);
+                acc.im.add_product(&c.im, &k, false);
+            } else {
+                acc.re.add_real(&c.re, false);
+                acc.im.add_real(&c.im, false);
+            }
+            sum = acc.round(bits);
+            if !guarded(&sum) {
+                return None;
+            }
+        }
+        if !sum.fits(bits) {
+            return None;
+        }
+        out.push(C::new(
+            Float::from_raw(sum.re.to_mpfr(bits)),
+            Float::from_raw(sum.im.to_mpfr(bits)),
+        ));
+    }
+    Some(out)
 }
 
 /// The Taylor recurrence of [`recurrence_kernel`] in fixed-width arithmetic
@@ -1404,6 +1504,21 @@ pub(crate) trait SeriesSystem {
         Ok(None)
     }
 
+    /// The largest step radius up to `cap` that the chart's own defect
+    /// certificate predicts to fit the trial budgets, for the first proposal
+    /// of a predicted chart; `None` when the chart has no prediction. Both
+    /// measure a step by `|re| + |im|`. It chooses a proposal only: the trial
+    /// checks decide.
+    fn certified_step_radius(
+        &self,
+        _chart: &Self::Chart,
+        _values: &[C],
+        _tolerance: &Float,
+        _cap: &Float,
+    ) -> Option<Float> {
+        None
+    }
+
     fn accepted_state(
         &self,
         chart: &Self::Chart,
@@ -1632,6 +1747,15 @@ impl SeriesSystem for CompiledSystem {
             .defect_bounds(self, step, Some((values, tolerance)), true)
             .map(Some)
     }
+    fn certified_step_radius(
+        &self,
+        chart: &Self::Chart,
+        values: &[C],
+        tolerance: &Float,
+        cap: &Float,
+    ) -> Option<Float> {
+        chart.predicted_radius(self.p, values, tolerance, cap)
+    }
     fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
         #[cfg(feature = "native")]
         if self.p.finite(point) && values.iter().all(|value| self.p.finite(value)) {
@@ -1759,9 +1883,17 @@ fn residual_is_small<S: SeriesSystem>(
         use crate::numeric::kernel::{Kernel, Raw};
         (Kernel::new(p), Raw::zero(p), Raw::zero(p))
     };
+    #[cfg(feature = "native")]
+    let fixed = if rational_derivatives.is_none() {
+        fixed_taylor(p, coefficients, &local, true)
+    } else {
+        None
+    };
     for (i, rhs) in rhs.iter().enumerate() {
         #[cfg(feature = "native")]
-        let mut derivative = {
+        let mut derivative = if let Some(fixed) = &fixed {
+            fixed[i].clone()
+        } else {
             // The same Horner and `scale(c, k, 1)` terms in reused registers.
             sum.set_zero();
             for k in (1..coefficients.len()).rev() {
@@ -2366,6 +2498,34 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                         &p.div(&C::new(radius, p.real(0)), &C::new(cap, p.real(0))),
                     );
                 }
+                // The chart's defect certificate predicts the endpoint and
+                // whole-segment defects, coupling included, which the
+                // retained tail does not see. Start at the largest step it
+                // predicts to fit 2^-32 of the budget, within the tail and
+                // pole proposals. Acceptance is unchanged. The certificate
+                // measures a step by `|re| + |im|`, which at order N moves
+                // its tail by up to 2^(N/2) against the Euclidean length.
+                let cap = step.re.norm() + step.im.norm();
+                let certified = transport_trace::time(transport_trace::Slot::Prediction, || {
+                    #[cfg(test)]
+                    if SKIP_CERTIFIED_PROPOSAL.with(|skip| skip.get()) {
+                        return None;
+                    }
+                    system.certified_step_radius(&chart, &values, &tolerance, &cap)
+                });
+                if let (Some(serde_json::Value::Object(map)), Some(radius)) =
+                    (&mut trace, &certified)
+                {
+                    map.insert("cap_cert".into(), transport_trace::magnitude(radius).into());
+                }
+                if let Some(radius) = certified
+                    && radius < cap
+                {
+                    step = p.mul(
+                        &step,
+                        &p.div(&C::new(radius, p.real(0)), &C::new(cap, p.real(0))),
+                    );
+                }
             }
             let conditioning = transport_trace::time(
                 transport_trace::Slot::ConditioningChart,
@@ -2671,7 +2831,9 @@ pub(crate) fn evaluate_taylor(
         .len()
         .saturating_sub(step_prediction::TAIL_TERMS);
     #[cfg(feature = "native")]
-    let out = {
+    let out = if let Some(out) = fixed_taylor(p, coefficients, h, false) {
+        out
+    } else {
         use crate::numeric::kernel::{Kernel, Raw};
         let mut kernel = Kernel::new(p);
         let mut out = (0..n).map(|_| Raw::zero(p)).collect::<Vec<_>>();
@@ -2703,6 +2865,10 @@ pub(crate) fn evaluate_taylor(
     }
     (out, tail)
 }
+
+#[cfg(all(test, feature = "native"))]
+#[path = "ode/taylor_fixed_tests.rs"]
+mod taylor_fixed_tests;
 
 #[cfg(test)]
 mod recurrence_tests {
@@ -2904,7 +3070,10 @@ mod recurrence_tests {
                     for (a, b) in actual.derivative.iter().flatten().zip(derivative.iter().flatten()) {
                         assert!(same_bits(a, b));
                     }
+                    // The MPFR Horner kernel, which rounds like the fold.
+                    FORCE_MPFR_HORNER.with(|force| force.set(true));
                     let (tail_values, _) = evaluate_taylor(p, &actual.coefficients, &center);
+                    FORCE_MPFR_HORNER.with(|force| force.set(false));
                     let reference = actual.coefficients.iter().rev().fold(
                         vec![p.zero(); values.len()],
                         |sum, row| sum.iter().zip(row).map(|(s, c)| p.add(&p.mul(s, &center), c)).collect(),

@@ -514,7 +514,7 @@ fn real_lower(value: &RealBall, p: Precision) -> Float {
     }
 }
 
-fn complex_lower(value: &ComplexBall, p: Precision) -> Float {
+pub(crate) fn complex_lower(value: &ComplexBall, p: Precision) -> Float {
     let re = real_lower(&value.re, p);
     let im = real_lower(&value.im, p);
     if re > im { re } else { im }

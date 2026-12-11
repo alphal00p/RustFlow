@@ -19,7 +19,19 @@
 //! `transport_s` replays the whole transport with the fixed-width generator,
 //! `mpfr_transport_s` with the MPFR kernel. With `RUSTFLOW_CHART_ONLY=kernel`
 //! (or `fixed`) only that recurrence runs, repeatedly, for a clean profile of
-//! the generator.
+//! the generator; `cert` does the same for the recurrence certificate.
+//! `RUSTFLOW_CHART_ORDER` replays the transports at another Taylor order,
+//! `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate's Taylor shifts and
+//! tails in MPFR balls, and `RUSTFLOW_SKIP_CERT_PROPOSAL=1` starts each chart
+//! from the tail and pole proposals only, while `RUSTFLOW_PREDICTION_MARGIN`
+//! (such as `-2`) aims the certificate's prediction at that log2 fraction of
+//! the budget; `RUSTFLOW_MPFR_CONDITIONING=1`
+//! evaluates the conditioning check in MPFR balls and
+//! `RUSTFLOW_MPFR_HORNER=1` the Taylor values and derivatives of the trials
+//! in the MPFR kernel. `RUSTFLOW_CHART_VALUES`
+//! names a directory for the transported endpoint values, one
+//! `<capture>.values` file of `re im` lines per capture, to compare two
+//! replays.
 use super::*;
 
 fn thread_seconds() -> f64 {
@@ -101,7 +113,32 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
     let system = &captured.system;
     let p = system.p;
     let n = system.dimension();
-    let options = &captured.options;
+    // `RUSTFLOW_CHART_ORDER` replays the transport at another Taylor order.
+    let mut options = captured.options.clone();
+    if let Some(order) = std::env::var("RUSTFLOW_CHART_ORDER")
+        .ok()
+        .and_then(|o| o.parse().ok())
+    {
+        options.series_order = order;
+    }
+    let options = &options;
+    // `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate in MPFR balls.
+    let balls = std::env::var("RUSTFLOW_BALL_CERTIFICATE").is_ok_and(|v| v == "1");
+    recurrence::FORCE_BALL_CERTIFICATE.with(|force| force.set(balls));
+    // `RUSTFLOW_SKIP_CERT_PROPOSAL=1` keeps the tail and pole proposals only.
+    let skip = std::env::var("RUSTFLOW_SKIP_CERT_PROPOSAL").is_ok_and(|v| v == "1");
+    SKIP_CERTIFIED_PROPOSAL.with(|flag| flag.set(skip));
+    // `RUSTFLOW_PREDICTION_MARGIN=-16` predicts at 2^-16 of the budget.
+    let margin = std::env::var("RUSTFLOW_PREDICTION_MARGIN")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok());
+    recurrence::PREDICTION_MARGIN.with(|cell| cell.set(margin));
+    // `RUSTFLOW_MPFR_CONDITIONING=1` keeps the conditioning check in MPFR balls.
+    let mpfr = std::env::var("RUSTFLOW_MPFR_CONDITIONING").is_ok_and(|v| v == "1");
+    conditioning::FORCE_MPFR_CONDITIONING.with(|force| force.set(mpfr));
+    // `RUSTFLOW_MPFR_HORNER=1` keeps the Taylor values and derivatives in MPFR.
+    let mpfr = std::env::var("RUSTFLOW_MPFR_HORNER").is_ok_and(|v| v == "1");
+    FORCE_MPFR_HORNER.with(|force| force.set(mpfr));
     let context = RunContext::default();
     let transport = |mpfr: bool| -> Result<(f64, Vec<TaylorSegment>)> {
         let mut segments = Vec::new();
@@ -117,7 +154,25 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
         );
         let seconds = thread_seconds() - start;
         FORCE_MPFR_RECURRENCE.with(|force| force.set(false));
-        result.map(|_| (seconds, segments))
+        let result = result?;
+        if let Ok(directory) = std::env::var("RUSTFLOW_CHART_VALUES") {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("capture");
+            let suffix = if mpfr { "-mpfr" } else { "" };
+            let lines = result
+                .values
+                .iter()
+                .map(|v| {
+                    let digits = |x: &Float| x.as_raw().to_string_radix(10, None);
+                    format!("{} {}\n", digits(&v.re), digits(&v.im))
+                })
+                .collect::<String>();
+            std::fs::write(format!("{directory}/{stem}{suffix}.values"), lines)
+                .map_err(|e| crate::Error::InvalidInput(format!("chart values: {e}")))?;
+        }
+        Ok((seconds, segments))
     };
     let (mpfr_transport, _) = if only.is_none() {
         transport(true)?
@@ -142,6 +197,21 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
         split.order += order;
         let (t, rows) = best(reps, || system.normalized_rows(center, order).unwrap());
         split.rows += t;
+        if only == Some("cert") {
+            let generated = system.taylor_recurrence(center, values, order, 1)?;
+            let (t, _) = best(reps, || {
+                recurrence::Certificate::new(
+                    p,
+                    &system.exact_source_rows,
+                    center,
+                    &generated,
+                    &context.cancellation,
+                )
+                .unwrap()
+            });
+            split.cert += t;
+            continue;
+        }
         if only != Some("fixed") {
             let (t, _) = best(reps, || {
                 let zero = p.zero();

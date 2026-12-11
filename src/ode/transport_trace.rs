@@ -49,9 +49,11 @@ pub(crate) enum Slot {
     Conditioning,
     /// Interval recertification at more bits.
     Recertify,
+    /// The certificate's first-proposal prediction.
+    Prediction,
 }
 
-const SLOTS: usize = 9;
+const SLOTS: usize = 10;
 
 impl Slot {
     fn index(self) -> usize {
@@ -68,6 +70,7 @@ impl Slot {
             "whole_segment",
             "conditioning",
             "recertify",
+            "prediction",
         ][index]
     }
 }

@@ -21,7 +21,22 @@ enum ConditioningPolynomials {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct ConditioningChart {
-    polynomials: ConditioningPolynomials,
+    /// The construction precision, which perturbs the coefficients.
+    p: Precision,
+    /// The coefficients in fixed-width form, evaluated in fixed-width balls
+    /// whenever the check runs at the construction precision.
+    #[cfg(feature = "native")]
+    fixed: Option<Arc<dyn native::FixedPolynomials>>,
+    /// The MPFR ball polynomials, built from the fixed form only when the
+    /// fixed evaluation declines.
+    polynomials: std::sync::OnceLock<ConditioningPolynomials>,
+}
+
+#[cfg(all(test, feature = "native"))]
+thread_local! {
+    /// Tests compare the fixed and MPFR evaluations by forcing the latter.
+    pub(crate) static FORCE_MPFR_CONDITIONING: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 fn perturbation_real(p: Precision, value: &Float) -> RealBall {
@@ -126,6 +141,30 @@ impl ConditioningChart {
                 "conditioning polynomial dimensions or coefficients".into(),
             ));
         }
+        #[cfg(feature = "native")]
+        {
+            #[cfg(test)]
+            let forced = FORCE_MPFR_CONDITIONING.with(|force| force.get());
+            #[cfg(not(test))]
+            let forced = false;
+            if !forced && let Some(fixed) = native::fixed_polynomials(p.bits, coefficients) {
+                return Ok(Self {
+                    p,
+                    fixed: Some(fixed),
+                    polynomials: std::sync::OnceLock::new(),
+                });
+            }
+        }
+        Ok(Self {
+            p,
+            #[cfg(feature = "native")]
+            fixed: None,
+            polynomials: std::sync::OnceLock::from(Self::polynomials_of(p, coefficients)),
+        })
+    }
+
+    fn polynomials_of(p: Precision, coefficients: &[Vec<C>]) -> ConditioningPolynomials {
+        let n = coefficients.first().map_or(0, Vec::len);
         let variable = Arc::new(PolyVariable::Temporary(0));
         if coefficients
             .iter()
@@ -145,9 +184,7 @@ impl ConditioningChart {
                     )
                 })
                 .collect();
-            return Ok(Self {
-                polynomials: ConditioningPolynomials::Real(polynomials),
-            });
+            return ConditioningPolynomials::Real(polynomials);
         }
         let ring = FloatField::from_rep(ComplexBall::new(
             RealBall::exact(p.real(0)),
@@ -165,37 +202,60 @@ impl ConditioningChart {
                 )
             })
             .collect();
-        Ok(Self {
-            polynomials: ConditioningPolynomials::Complex(polynomials),
+        ConditioningPolynomials::Complex(polynomials)
+    }
+
+    /// The MPFR ball polynomials, rebuilt exactly from the fixed form on
+    /// first use.
+    fn polynomials(&self) -> &ConditioningPolynomials {
+        self.polynomials.get_or_init(|| {
+            #[cfg(feature = "native")]
+            if let Some(fixed) = &self.fixed {
+                return Self::polynomials_of(self.p, &fixed.coefficients());
+            }
+            unreachable!("a chart without a fixed form builds its polynomials")
         })
     }
+
     /// Return the strongest decimal mixed-scale tolerance checked for every
     /// component, or request re-evaluation from fresh sources at higher bits.
     pub(crate) fn check(&self, p: Precision, step: &C, values: &[C], digits: u32) -> Result<u32> {
-        let n = match &self.polynomials {
+        #[cfg(feature = "native")]
+        let fixed_len = self.fixed.as_ref().map(|fixed| fixed.len());
+        #[cfg(not(feature = "native"))]
+        let fixed_len = None;
+        let n = fixed_len.unwrap_or_else(|| match self.polynomials() {
             ConditioningPolynomials::Real(a) => a.len(),
             ConditioningPolynomials::Complex(a) => a.len(),
-        };
+        });
         if values.len() != n || digits == 0 || !p.finite(step) {
             return Err(Error::InvalidInput(
                 "conditioning evaluation dimensions".into(),
             ));
         }
-        match &self.polynomials {
+        #[cfg(feature = "native")]
+        if let Some(fixed) = &self.fixed
+            && p.bits == self.p.bits
+            && let Some(balls) = fixed.evaluate(p.bits, step)
+        {
+            return check_balls(p, balls.into_iter(), values, digits);
+        }
+        check_balls(p, self.mpfr_balls(p, step).into_iter(), values, digits)
+    }
+
+    /// The MPFR ball enclosures of the polynomials at the perturbed `step`.
+    fn mpfr_balls(&self, p: Precision, step: &C) -> Vec<ComplexBall> {
+        match self.polynomials() {
             ConditioningPolynomials::Real(polynomials) if step.im.is_zero() => {
                 let argument = perturbation_real(p, &step.re);
                 #[cfg(feature = "native")]
                 let evaluate = native::real_evaluator(&argument);
                 #[cfg(not(feature = "native"))]
                 let evaluate = |a: &RealPolynomial| a.evaluate(&argument);
-                check_balls(
-                    p,
-                    polynomials
-                        .iter()
-                        .map(|a| ComplexBall::new(evaluate(a), RealBall::exact(p.real(0)))),
-                    values,
-                    digits,
-                )
+                polynomials
+                    .iter()
+                    .map(|a| ComplexBall::new(evaluate(a), RealBall::exact(p.real(0))))
+                    .collect()
             }
             ConditioningPolynomials::Real(polynomials) => {
                 // A real polynomial may still be evaluated on a complex path.
@@ -207,9 +267,9 @@ impl ConditioningChart {
                 let evaluate = native::complex_evaluator(&argument);
                 #[cfg(not(feature = "native"))]
                 let evaluate = |a: &BallPolynomial| a.evaluate(&argument);
-                check_balls(
-                    p,
-                    polynomials.iter().map(|a| {
+                polynomials
+                    .iter()
+                    .map(|a| {
                         evaluate(&BallPolynomial::from_coefficients(
                             &ring,
                             a.coefficients()
@@ -218,10 +278,8 @@ impl ConditioningChart {
                                 .collect(),
                             variable.clone(),
                         ))
-                    }),
-                    values,
-                    digits,
-                )
+                    })
+                    .collect()
             }
             ConditioningPolynomials::Complex(polynomials) => {
                 let argument = perturbation_ball(p, step);
@@ -229,7 +287,7 @@ impl ConditioningChart {
                 let evaluate = native::complex_evaluator(&argument);
                 #[cfg(not(feature = "native"))]
                 let evaluate = |a: &BallPolynomial| a.evaluate(&argument);
-                check_balls(p, polynomials.iter().map(evaluate), values, digits)
+                polynomials.iter().map(evaluate).collect()
             }
         }
     }
@@ -364,6 +422,10 @@ fn checked_decimal_tolerance(
     }
     low
 }
+
+#[cfg(all(test, feature = "native"))]
+#[path = "conditioning/fixed_tests.rs"]
+mod fixed_tests;
 
 #[cfg(test)]
 mod decimal_search_tests {
@@ -582,7 +644,12 @@ mod tests {
             )
             .evaluate(&argument)
         };
-        let chart = ConditioningChart::new(p, &coefficients).unwrap();
+        // This pins the MPFR perturbation balls; the fixed form bounds `|x|`
+        // only to 53 bits (`fixed_tests`).
+        FORCE_MPFR_CONDITIONING.with(|force| force.set(true));
+        let chart = ConditioningChart::new(p, &coefficients);
+        FORCE_MPFR_CONDITIONING.with(|force| force.set(false));
+        let chart = chart.unwrap();
         let digits = 10;
         let mut offset = (p.tolerance(digits) - expected.radius.clone()).into_raw();
         for _ in 0..8 {
