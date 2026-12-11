@@ -23,6 +23,7 @@
 //! and every admission requires a `ProbePermit` minted only by the closed
 //! RustRed solver wrappers in this module.
 
+use super::packed::RuleSet;
 use rustred::algebra::{Coefficient, CoefficientPolynomial};
 use rustred::solver::{
     Case, CoordinateCase, IntegralOrder, NumericResult, SearchOptions, SectorDomainSolution,
@@ -276,13 +277,13 @@ struct Entry<const N: usize> {
     ray: [Option<i16>; N],
     bytes: usize,
     effort_per_kib: u128,
-    rules: Arc<Vec<SectorRule<N>>>,
+    rules: Arc<RuleSet<N>>,
     borrowed: bool,
 }
 
 struct GenericEntry<const N: usize> {
     order: IntegralOrder<N>,
-    rules: Arc<Vec<SectorRule<N>>>,
+    rules: Arc<RuleSet<N>>,
 }
 
 /// Outcomes of `SectorSolver::solve_numeric_cases` for one sector order. The
@@ -319,12 +320,12 @@ pub(in crate::native) enum BatchHit<const N: usize> {
 }
 
 pub(super) enum Rules<const N: usize> {
-    Local(Vec<SectorRule<N>>),
-    Shared(Arc<Vec<SectorRule<N>>>),
+    Local(RuleSet<N>),
+    Shared(Arc<RuleSet<N>>),
 }
 
 impl<const N: usize> Rules<N> {
-    pub(super) fn as_slice(&self) -> &[SectorRule<N>] {
+    pub(super) fn set(&self) -> &RuleSet<N> {
         match self {
             Self::Local(rules) => rules,
             Self::Shared(rules) => rules,
@@ -700,7 +701,7 @@ impl<const N: usize> BoundSource<'_, N> {
         &self,
         order: &IntegralOrder<N>,
         ray: &[Option<i16>; N],
-    ) -> Option<Arc<Vec<SectorRule<N>>>> {
+    ) -> Option<Arc<RuleSet<N>>> {
         if !replay_permitted() {
             return None;
         }
@@ -718,14 +719,14 @@ impl<const N: usize> BoundSource<'_, N> {
         &self,
         order: &IntegralOrder<N>,
         ray: [Option<i16>; N],
-        rules: Vec<SectorRule<N>>,
+        rules: RuleSet<N>,
         elapsed: Duration,
         _permit: ProbePermit,
     ) -> Rules<N> {
         if rules.is_empty() || !replay_permitted() {
             return Rules::Local(rules);
         }
-        let bytes = rule_bytes(&rules, MAX_ENTRY_BYTES);
+        let bytes = set_bytes(&rules, MAX_ENTRY_BYTES);
         if bytes > MAX_ENTRY_BYTES {
             self.budget.count(RAYS, |k| &k.refused);
             self.budget.count(RAYS, |k| &k.oversized);
@@ -783,7 +784,7 @@ impl<const N: usize> BoundSource<'_, N> {
     pub(in crate::native) fn find_generic(
         &self,
         order: &IntegralOrder<N>,
-    ) -> Option<Arc<Vec<SectorRule<N>>>> {
+    ) -> Option<Arc<RuleSet<N>>> {
         if !replay_permitted() {
             return None;
         }
@@ -801,14 +802,14 @@ impl<const N: usize> BoundSource<'_, N> {
     pub(super) fn admit_generic(
         &self,
         order: &IntegralOrder<N>,
-        rules: Vec<SectorRule<N>>,
+        rules: RuleSet<N>,
         elapsed: Duration,
         _permit: ProbePermit,
     ) -> Rules<N> {
         if !replay_permitted() {
             return Rules::Local(rules);
         }
-        let bytes = rule_bytes(&rules, MAX_ENTRY_BYTES);
+        let bytes = set_bytes(&rules, MAX_ENTRY_BYTES);
         if bytes > MAX_ENTRY_BYTES {
             self.budget.count(GENERIC, |k| &k.refused);
             self.budget.count(GENERIC, |k| &k.oversized);
@@ -1011,7 +1012,9 @@ impl<const N: usize> BoundSource<'_, N> {
             sector.zero.push((key, key_bytes));
         } else {
             reserve_to(&mut sector.exact, entry_capacity);
-            sector.exact.push((key, arc_batch_payload(self.budget, raw)));
+            sector
+                .exact
+                .push((key, arc_batch_payload(self.budget, raw)));
         }
         self.budget.count(BATCHES, |k| &k.admitted);
     }
@@ -1137,6 +1140,24 @@ fn rule_bytes<const N: usize>(rules: &Vec<SectorRule<N>>, limit: usize) -> usize
     if bytes > limit { usize::MAX } else { bytes }
 }
 
+/// The retained bytes of a rule set: [`rule_bytes`] of unpacked rules, or a
+/// packed set's buffers, template polynomial and affine charts (its `Arc`
+/// included), or `usize::MAX` once the charge exceeds `limit`.
+fn set_bytes<const N: usize>(rules: &RuleSet<N>, limit: usize) -> usize {
+    if let Some(plain) = rules.plain() {
+        return rule_bytes(plain, limit);
+    }
+    let bytes = rules
+        .packed_bytes(
+            ALLOCATION_BYTES,
+            polynomial_bytes,
+            integer_bytes,
+            |affine| affine.native_payload_bytes(),
+        )
+        .map_or(usize::MAX, |bytes| bytes.saturating_add(ALLOCATION_BYTES));
+    if bytes > limit { usize::MAX } else { bytes }
+}
+
 /// The retained bytes of a rule-bearing batch (its `Arc` included), or
 /// `usize::MAX` once the charge exceeds `limit`.
 fn raw_batch_bytes<const N: usize>(raw: &RawBatch<N>, limit: usize) -> usize {
@@ -1247,11 +1268,17 @@ mod tests {
             .reserve(MAX_ENTRY_BYTES);
         let first_ray = *oversized.candidate.case.fixed();
         assert!(matches!(
-            bound.admit(&order, first_ray, vec![oversized], small_effort, permit()),
+            bound.admit(
+                &order,
+                first_ray,
+                vec![oversized].into(),
+                small_effort,
+                permit()
+            ),
             Rules::Local(_)
         ));
         assert!(matches!(
-            bound.admit(&order, first_ray, vec![], small_effort, permit()),
+            bound.admit(&order, first_ray, vec![].into(), small_effort, permit()),
             Rules::Local(_)
         ));
         assert!(bound.find(&order, &first_ray).is_none());
@@ -1263,7 +1290,7 @@ mod tests {
         let first = bound.admit(
             &order,
             first_ray,
-            vec![rule(&sources, -1)],
+            vec![rule(&sources, -1)].into(),
             small_effort,
             permit(),
         );
@@ -1277,18 +1304,36 @@ mod tests {
         let mut second_ray = first_ray;
         second_ray[0] = Some(-1);
         assert!(matches!(
-            bound.admit(&order, second_ray, ordering_more(), big_effort, permit()),
+            bound.admit(
+                &order,
+                second_ray,
+                ordering_more().into(),
+                big_effort,
+                permit()
+            ),
             Rules::Local(_)
         ));
         drop(first);
         drop(hit);
         assert!(matches!(
-            bound.admit(&order, second_ray, ordering_more(), big_effort, permit()),
+            bound.admit(
+                &order,
+                second_ray,
+                ordering_more().into(),
+                big_effort,
+                permit()
+            ),
             Rules::Local(_)
         ));
         drop(concurrent_hit);
         assert!(matches!(
-            bound.admit(&order, second_ray, ordering_more(), big_effort, permit()),
+            bound.admit(
+                &order,
+                second_ray,
+                ordering_more().into(),
+                big_effort,
+                permit()
+            ),
             Rules::Shared(_)
         ));
         assert!(bound.find(&order, &first_ray).is_none());
@@ -1321,7 +1366,7 @@ mod tests {
                 bound.admit(
                     &order,
                     ray(axis),
-                    single(),
+                    single().into(),
                     Duration::from_millis(cost),
                     permit()
                 ),
@@ -1334,7 +1379,13 @@ mod tests {
         let larger_bytes = rule_bytes(&larger, usize::MAX);
         assert!(larger_bytes > limit / 2 && larger_bytes <= limit);
         assert!(matches!(
-            bound.admit(&order, ray(-2), larger, Duration::from_millis(10), permit()),
+            bound.admit(
+                &order,
+                ray(-2),
+                larger.into(),
+                Duration::from_millis(10),
+                permit()
+            ),
             Rules::Local(_)
         ));
         assert!(bound.find(&order, &ray(0)).is_some());
@@ -1363,7 +1414,7 @@ mod tests {
             origin.push(bound.admit(
                 &order,
                 ray,
-                rules(count),
+                rules(count).into(),
                 Duration::from_millis(millis),
                 permit(),
             ));
@@ -1374,7 +1425,7 @@ mod tests {
         let mut first = *rule(&sources, -1).candidate.case.fixed();
         first[0] = Some(-1);
         assert!(bound.find(&order, &first).is_none());
-        assert_eq!(origin[0].as_slice().len(), 1);
+        assert_eq!(origin[0].set().len(), 1);
         let entries = bound.cache.entries.lock().unwrap();
         assert_eq!(entries.items.len(), 1);
         assert_eq!(entries.items[0].rules.len(), 4);
@@ -1527,13 +1578,13 @@ mod tests {
         );
         assert!(bound.cache.batches.lock().unwrap().is_empty());
         assert!(matches!(
-            bound.admit_generic(&order, vec![rule(&sources, -1)], MS, permit()),
+            bound.admit_generic(&order, vec![rule(&sources, -1)].into(), MS, permit()),
             Rules::Local(_)
         ));
         assert!(bound.cache.generic.lock().unwrap().is_empty());
         let ray = *rule(&sources, -1).candidate.case.fixed();
         assert!(matches!(
-            bound.admit(&order, ray, vec![rule(&sources, -1)], MS, permit()),
+            bound.admit(&order, ray, vec![rule(&sources, -1)].into(), MS, permit()),
             Rules::Local(_)
         ));
         let telemetry = memo.telemetry();
@@ -1554,7 +1605,7 @@ mod tests {
             bound.admit(
                 &order,
                 ray,
-                vec![rule(&sources, -1)],
+                vec![rule(&sources, -1)].into(),
                 Duration::from_nanos(1),
                 permit()
             ),
@@ -1643,6 +1694,24 @@ mod tests {
         let plain = rule_bytes(&vec![rule(&sources, -1)], usize::MAX);
         let charted_one = rule_bytes(&vec![affine_rule()], usize::MAX);
         assert!(charted_one >= plain + chart);
+        // A packed set is charged its buffers, template polynomial and
+        // affine charts, far below the conservative charge of its rules
+        // unpacked, and still counts toward the limit.
+        let many = || (0..64).map(|_| rule(&sources, -1)).collect::<Vec<_>>();
+        let unpacked = set_bytes(&many().into(), usize::MAX);
+        assert_eq!(unpacked, rule_bytes(&many(), usize::MAX));
+        let packed = RuleSet::pack(many());
+        assert!(packed.is_packed());
+        let packed_bytes = set_bytes(&packed, usize::MAX);
+        assert!(packed_bytes < unpacked / 4, "{packed_bytes} {unpacked}");
+        assert!(packed_bytes > 64 * size_of::<rustred::solver::Integral<9>>());
+        assert_eq!(set_bytes(&packed, packed_bytes - 1), usize::MAX);
+        let packed_affine = RuleSet::pack(vec![affine_rule()]);
+        assert!(packed_affine.is_packed());
+        assert!(
+            set_bytes(&packed_affine, usize::MAX)
+                >= set_bytes(&RuleSet::pack(vec![rule(&sources, -1)]), usize::MAX) + chart
+        );
         let charted = vec![big(5 * mib), rule(&sources, -2), affine];
         let charted_bytes = rule_bytes(&charted, usize::MAX);
         assert!(charted_bytes > 5 * mib && charted_bytes < usize::MAX);
@@ -1660,21 +1729,27 @@ mod tests {
             [false; 9],
         );
         assert!(matches!(
-            bound.admit_generic(&order, tail, MS, permit()),
+            bound.admit_generic(&order, tail.into(), MS, permit()),
             Rules::Local(_)
         ));
         // A generic domain with an affine case is retained and found again.
         assert!(matches!(
-            bound.admit_generic(&order, charted, MS, permit()),
+            bound.admit_generic(&order, charted.into(), MS, permit()),
             Rules::Shared(_)
         ));
         let ray = *rule(&sources, -1).candidate.case.fixed();
         assert!(matches!(
-            bound.admit(&order, ray, vec![big(5 * mib), big(5 * mib)], MS, permit()),
+            bound.admit(
+                &order,
+                ray,
+                vec![big(5 * mib), big(5 * mib)].into(),
+                MS,
+                permit()
+            ),
             Rules::Local(_)
         ));
         assert!(matches!(
-            bound.admit_generic(&generic, fits, MS, permit()),
+            bound.admit_generic(&generic, fits.into(), MS, permit()),
             Rules::Shared(_)
         ));
         let telemetry = memo.telemetry();
@@ -1683,7 +1758,7 @@ mod tests {
         assert_eq!(bound.find_generic(&generic).unwrap().len(), 2);
         let found = bound.find_generic(&order).unwrap();
         assert_eq!(found.len(), 3);
-        assert!(found[2].candidate.case.affine().is_some());
+        assert!(found.plain().unwrap()[2].candidate.case.affine().is_some());
 
         // An oversized rule-bearing batch is refused before any table lock.
         let mut raw = ruled(&sources, case(2), case(1));
@@ -1718,11 +1793,11 @@ mod tests {
         let a = vec![case(1)];
         bound.batch_admit(&order, a.clone(), rule_free(&a), MS, permit());
         assert!(matches!(
-            bound.admit(&order, ray, vec![rule(&sources, -1)], MS, permit()),
+            bound.admit(&order, ray, vec![rule(&sources, -1)].into(), MS, permit()),
             Rules::Shared(_)
         ));
         assert!(matches!(
-            bound.admit_generic(&order, vec![rule(&sources, -1)], MS, permit()),
+            bound.admit_generic(&order, vec![rule(&sources, -1)].into(), MS, permit()),
             Rules::Shared(_)
         ));
         let before = memo.telemetry();
@@ -1743,7 +1818,13 @@ mod tests {
             let mut other = ray;
             other[0] = Some(-1);
             assert!(matches!(
-                bound.admit(&order, other, vec![rule(&sources, -1)], MS, ray_permit),
+                bound.admit(
+                    &order,
+                    other,
+                    vec![rule(&sources, -1)].into(),
+                    MS,
+                    ray_permit
+                ),
                 Rules::Local(_)
             ));
         });
@@ -1770,7 +1851,7 @@ mod tests {
                         bound.batch_admit(order, k.clone(), rule_free(&k), MS, permit());
                         let mut ray = *rule(&sources, -1).candidate.case.fixed();
                         ray[0] = Some(-rank);
-                        bound.admit(order, ray, vec![rule(&sources, -1)], MS, permit());
+                        bound.admit(order, ray, vec![rule(&sources, -1)].into(), MS, permit());
                     }
                 });
             }
@@ -1811,7 +1892,7 @@ mod tests {
             panic!("poison the generic table");
         });
         assert!(matches!(
-            bound.admit_generic(&order, vec![rule(&sources, -1)], MS, permit()),
+            bound.admit_generic(&order, vec![rule(&sources, -1)].into(), MS, permit()),
             Rules::Local(_)
         ));
         assert!(bound.find_generic(&order).is_none());
@@ -1822,7 +1903,7 @@ mod tests {
         let ray = *rule(&sources, -1).candidate.case.fixed();
         assert!(bound.find(&order, &ray).is_none());
         assert!(matches!(
-            bound.admit(&order, ray, vec![rule(&sources, -1)], MS, permit()),
+            bound.admit(&order, ray, vec![rule(&sources, -1)].into(), MS, permit()),
             Rules::Local(_)
         ));
         assert_eq!(memo.telemetry().charged, before.charged);
@@ -1998,7 +2079,13 @@ mod tests {
             ray
         };
         let offer = |i: usize, effort: Duration| {
-            bound.admit(&order, ray(i), vec![rule(&sources, -1)], effort, permit())
+            bound.admit(
+                &order,
+                ray(i),
+                vec![rule(&sources, -1)].into(),
+                effort,
+                permit(),
+            )
         };
         // Fill every slot with cheap rays and drop their originating handles.
         for i in 0..MAX_ENTRIES {

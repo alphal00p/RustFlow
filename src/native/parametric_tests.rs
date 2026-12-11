@@ -223,7 +223,7 @@ fn memo_requires_the_same_specialized_source_and_search_domain() {
         first.admit(
             &order,
             ray,
-            vec![rule(&sources, -1)],
+            vec![rule(&sources, -1)].into(),
             std::time::Duration::from_millis(1),
             permit(),
         ),
@@ -459,7 +459,9 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
     let mut bank = Bank::new(&sources, &solver, None);
     // Inject the deliberately partial two-line domain to exercise exactly the
     // same dispatch/fallback path as production's four-line generic tier.
-    bank.generic = Some(memo::Rules::Local(partial.iter().map(copy).collect()));
+    bank.generic = Some(memo::Rules::Local(
+        partial.iter().map(copy).collect::<Vec<_>>().into(),
+    ));
     let direct = bank
         .try_reduce(covered, &sources, &solver, 3)
         .unwrap()
@@ -500,7 +502,7 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
         assert!(matches!(
             bound.admit_generic(
                 &order,
-                partial.iter().map(copy).collect(),
+                partial.iter().map(copy).collect::<Vec<_>>().into(),
                 std::time::Duration::from_millis(1),
                 permit()
             ),
@@ -712,4 +714,284 @@ fn four_line_domains_are_shared_across_banks_of_one_session() {
     assert_eq!(outcomes[0], outcomes[1]);
     let telemetry = table.telemetry();
     assert_eq!((telemetry.generic.admitted, telemetry.generic.hits), (1, 1));
+}
+
+/// Every rule of `plain` against its packed copy in `packed`: equal heads,
+/// and every polynomial decodes to the original in an equal variable map.
+fn assert_packs(plain: &[SectorRule<9>], packed: &RuleSet<9>) -> usize {
+    assert_eq!(packed.len(), plain.len());
+    let mut polynomials = 0;
+    let same = |a: &CoefficientPolynomial, b: &CoefficientPolynomial| {
+        assert_eq!(a.variables(), b.variables());
+        assert_eq!(a.coefficients, b.coefficients);
+        assert_eq!(a.exponents, b.exponents);
+        assert_eq!(a, b);
+    };
+    for (rule, packed) in plain.iter().zip(packed.iter()) {
+        assert!(matches!(packed, RuleRef::Packed(..)));
+        assert_eq!(packed.case(), &rule.candidate.case);
+        assert_eq!(packed.target(), rule.candidate.target);
+        assert_eq!(packed.dispatch_policy(), rule.dispatch_policy);
+        assert_eq!(packed.branch_count(), rule.exceptions.branches.len());
+        for (b, branch) in rule.exceptions.branches.iter().enumerate() {
+            let decoded = packed.branch(b).collect::<Vec<_>>();
+            assert_eq!(decoded.len(), branch.len());
+            for (p, q) in branch.iter().zip(&decoded) {
+                same(p, q);
+                polynomials += 1;
+            }
+        }
+        assert_eq!(packed.rhs_len(), rule.candidate.rhs.len());
+        for (j, term) in rule.candidate.rhs.iter().enumerate() {
+            assert_eq!(packed.rhs_integral(j), term.integral);
+            same(&term.coefficient.numerator, &packed.numerator(j));
+            same(&term.coefficient.denominator, &packed.denominator(j));
+            polynomials += 2;
+        }
+    }
+    polynomials
+}
+
+/// `apply` of every rule of `plain` and of its packed copy at `target`:
+/// the same error, miss, or terms and guards. Returns whether it applied.
+fn assert_applies_alike(
+    plain: &[SectorRule<9>],
+    packed: &RuleSet<9>,
+    target: [i16; 9],
+    sources: &SourceSystem<9>,
+    solver: &SectorSolver<'_, 9>,
+) -> (usize, usize) {
+    let mut outcomes = (0, 0);
+    for (rule, packed) in plain.iter().zip(packed.iter()) {
+        match (
+            apply(rule, target, sources, solver),
+            apply(packed, target, sources, solver),
+        ) {
+            (Ok(Some(a)), Ok(Some(b))) => {
+                assert_eq!(a.terms, b.terms);
+                assert_eq!(a.conditions, b.conditions);
+                outcomes.0 += 1;
+            }
+            (Ok(None), Ok(None)) => outcomes.1 += 1,
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            (a, b) => panic!(
+                "plain and packed rules differ at {target:?}: {:?} / {:?}",
+                a.map(|a| a.map(|a| a.terms.len())),
+                b.map(|b| b.map(|b| b.terms.len()))
+            ),
+        }
+    }
+    outcomes
+}
+
+/// Packed rules hold exactly what `apply` reads: every polynomial of a
+/// searched generic domain and of searched rays decodes to the original, and
+/// every rule applies at every target as the rule it packs, guard for guard
+/// and term for term (and is missed or refused alike).
+#[test]
+fn packed_rules_apply_as_the_rules_they_pack() {
+    let sources = setup();
+    let four = [true, true, false, false, true, false, true, false, false];
+    let solver = SectorSolver::new(&sources, four, SectorConfig::default()).unwrap();
+    let (domain, _) = generic_rules(&solver, 3, usize::MAX);
+    assert!(!domain.is_empty());
+    let packed = RuleSet::pack(domain.iter().map(copy).collect());
+    eprintln!(
+        "generic domain: {} rules, tables {:?}",
+        domain.len(),
+        packed.tables()
+    );
+    assert!(packed.is_packed());
+    let mut polynomials = assert_packs(&domain, &packed);
+    let mut outcomes = (0, 0);
+    for inactive in [
+        [0, 0, 0, 0, 0],
+        [-1, 0, 0, 0, 0],
+        [-2, -1, 0, -1, 0],
+        [0, 0, -1, 0, -2],
+    ] {
+        for active in 0..81 {
+            let a = |k: i16| 1 + (active / 3i16.pow(k as u32)) % 3;
+            let target = [
+                a(0),
+                a(1),
+                inactive[0],
+                inactive[1],
+                a(2),
+                inactive[2],
+                a(3),
+                inactive[3],
+                inactive[4],
+            ];
+            let (applied, missed) =
+                assert_applies_alike(&domain, &packed, target, &sources, &solver);
+            outcomes = (outcomes.0 + applied, outcomes.1 + missed);
+        }
+    }
+
+    let solver = SectorSolver::new(&sources, sector(), SectorConfig::default()).unwrap();
+    for target in [
+        [-3, 2, 0, 0, 2, 0, 2, 0, 0],
+        [-2, 2, 0, 0, 2, 0, 1, 0, 0],
+        [-1, 1, 0, 0, 3, 0, 2, 0, 0],
+        [0, 3, 0, 0, 1, 0, 2, 0, 0],
+        [0, 2, 0, -1, 2, 0, 2, 0, 0],
+    ] {
+        let ray = Bank::ray_of(&solver, target);
+        let (searched, _) = memo::solve_domains_checked(
+            &solver,
+            vec![CoordinateCase::new(ray).unwrap().into()],
+            SectorSolveOptions {
+                symbolic: SearchOptions {
+                    max_depth: Some(3),
+                    ..Default::default()
+                },
+                numerical_depth: 3,
+                max_symbolic_cases: Some(32),
+                ..Default::default()
+            },
+        );
+        let rules = searched.unwrap().rules;
+        assert!(!rules.is_empty());
+        let packed = RuleSet::pack(rules.iter().map(copy).collect());
+        eprintln!(
+            "ray {ray:?}: {} rules, tables {:?}",
+            rules.len(),
+            packed.tables()
+        );
+        assert!(packed.is_packed());
+        polynomials += assert_packs(&rules, &packed);
+        for active in 0..64 {
+            let a = |k: i16| 1 + (active / 4i16.pow(k as u32)) % 4;
+            let mut target = target;
+            (target[1], target[4], target[6]) = (a(0), a(1), a(2));
+            for shifted in [false, true] {
+                // A target off the ray misses on its fixed coordinates.
+                let mut target = target;
+                target[0] -= i16::from(shifted);
+                let (applied, missed) =
+                    assert_applies_alike(&rules, &packed, target, &sources, &solver);
+                outcomes = (outcomes.0 + applied, outcomes.1 + missed);
+            }
+        }
+        // The search a bank runs packs its rules the same way.
+        let ((production, _), _) = Bank::search_missing_ray(&solver, &ray, 3).unwrap();
+        assert!(production.is_packed());
+        assert_packs(&rules, &production);
+    }
+    assert!(polynomials > 1000, "{polynomials}");
+    assert!(outcomes.0 > 100 && outcomes.1 > 100, "{outcomes:?}");
+}
+
+/// Coefficients at the ends of the machine range and beyond, high exponents,
+/// terms with several variables, polynomials in a separate copy of the
+/// variable map and in another map pack and decode exactly, in an equal map
+/// (and a rule in another map is refused alike); a polynomial of more than
+/// 256 variables keeps its set unpacked, and such a set applies as before.
+#[test]
+fn extreme_terms_and_variable_maps_pack_exactly_and_wide_maps_stay_plain() {
+    let sources = setup();
+    let solver = SectorSolver::new(&sources, sector(), SectorConfig::default()).unwrap();
+    let mut rule = rule(&sources, -1);
+    let mut wide = polynomial(&sources, None, 0);
+    let nvars = wide.nvars();
+    let index = sources.index_variables()[1];
+    for (coefficient, exponents) in [
+        (Integer::from(i64::MIN), vec![(0, u16::MAX)]),
+        (
+            Integer::from(i64::MAX),
+            vec![(0, 3), (index, 2), (nvars - 1, 1)],
+        ),
+        (Integer::from(-1), vec![(index, 1)]),
+        (Integer::from(127), vec![]),
+    ] {
+        let mut e = vec![0; nvars];
+        for (v, k) in exponents {
+            e[v] = k;
+        }
+        wide.append_monomial(coefficient, &e);
+    }
+    rule.exceptions.branches = vec![vec![wide.clone(), polynomial(&sources, Some(4), -2)]];
+    rule.candidate.rhs[0].coefficient.numerator = wide.clone();
+    let rules = vec![copy(&rule), rule];
+    let packed = RuleSet::pack(rules.iter().map(copy).collect());
+    assert!(packed.is_packed());
+    assert_eq!(assert_packs(&rules, &packed), 8);
+    for target in [
+        [0, 3, 0, 0, 3, 0, 2, 0, 0],
+        [0, 3, 0, 0, 2, 0, 2, 0, 0],
+        [-1, 3, 0, 0, 3, 0, 2, 0, 0],
+    ] {
+        assert_applies_alike(&rules, &packed, target, &sources, &solver);
+    }
+
+    let mut large = copy(&rules[0]);
+    let wider = &wide * &polynomial(&sources, None, i64::MAX);
+    large.candidate.rhs[0].coefficient.numerator = &wider * &polynomial(&sources, None, 4);
+    assert!(
+        large.candidate.rhs[0]
+            .coefficient
+            .numerator
+            .coefficients
+            .iter()
+            .any(|c| !matches!(c, Integer::Single(_)))
+    );
+    let mut remapped = copy(&rules[0]);
+    let mut other = wide.zero_with_new_context();
+    other.coefficients = wide.coefficients.clone();
+    other.exponents = wide.exponents.clone();
+    remapped.exceptions.branches[0][1] = other;
+    let mut renamed = copy(&rules[0]);
+    let old = renamed.candidate.rhs[0].coefficient.numerator.variables()[0].clone();
+    renamed.candidate.rhs[0]
+        .coefficient
+        .numerator
+        .rename_variable(
+            &old,
+            &symbolica::poly::PolyVariable::Symbol(symbol!("parametric_tests::packed_renamed")),
+        );
+    let mixed = vec![copy(&rules[0]), large, remapped, renamed];
+    let packed = RuleSet::pack(mixed.iter().map(copy).collect());
+    let (maps, wide_coefficients) = packed.tables().unwrap();
+    assert_eq!(maps, 2);
+    assert!(wide_coefficients > 0);
+    assert_packs(&mixed, &packed);
+    for target in [[0, 3, 0, 0, 3, 0, 2, 0, 0], [0, 3, 0, 0, 2, 0, 2, 0, 0]] {
+        assert_applies_alike(&mixed, &packed, target, &sources, &solver);
+    }
+    assert!(
+        apply(
+            packed.iter().nth(3).unwrap(),
+            [0, 3, 0, 0, 3, 0, 2, 0, 0],
+            &sources,
+            &solver
+        )
+        .is_err()
+    );
+
+    let mut many = copy(&rules[0]);
+    let symbols = (0..257)
+        .map(|i| {
+            symbolica::poly::PolyVariable::Symbol(symbol!(&format!(
+                "parametric_tests::packed_wide_{i}"
+            )))
+        })
+        .collect::<Vec<_>>();
+    let mut huge = MultivariatePolynomial::new(&Z, None, Arc::new(symbols));
+    huge.append_monomial(Integer::from(1), &[1; 257]);
+    many.exceptions.branches[0][0] = huge;
+    let plain = vec![copy(&many)];
+    let unpacked = RuleSet::pack(vec![many]);
+    assert!(!unpacked.is_packed());
+    assert!(
+        unpacked
+            .iter()
+            .all(|rule| matches!(rule, RuleRef::Plain(_)))
+    );
+    for target in [[0, 3, 0, 0, 3, 0, 2, 0, 0], [5, 3, 0, 0, 3, 0, 2, 0, 0]] {
+        assert_applies_alike(&plain, &unpacked, target, &sources, &solver);
+    }
+
+    let empty = RuleSet::<9>::pack(Vec::new());
+    assert!(empty.is_packed() && empty.is_empty());
 }
