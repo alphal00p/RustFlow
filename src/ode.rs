@@ -946,6 +946,9 @@ thread_local! {
     /// Benchmarks compare the generators by forcing the MPFR kernel.
     pub(crate) static FORCE_MPFR_RECURRENCE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Benchmarks compare the step proposals by skipping the certificate's.
+    pub(crate) static SKIP_CERTIFIED_PROPOSAL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The Taylor recurrence of [`recurrence_kernel`] in fixed-width arithmetic
@@ -1404,6 +1407,21 @@ pub(crate) trait SeriesSystem {
         Ok(None)
     }
 
+    /// The largest step radius up to `cap` that the chart's own defect
+    /// certificate predicts to fit the trial budgets, for the first proposal
+    /// of a predicted chart; `None` when the chart has no prediction. Both
+    /// measure a step by `|re| + |im|`. It chooses a proposal only: the trial
+    /// checks decide.
+    fn certified_step_radius(
+        &self,
+        _chart: &Self::Chart,
+        _values: &[C],
+        _tolerance: &Float,
+        _cap: &Float,
+    ) -> Option<Float> {
+        None
+    }
+
     fn accepted_state(
         &self,
         chart: &Self::Chart,
@@ -1631,6 +1649,15 @@ impl SeriesSystem for CompiledSystem {
         chart
             .defect_bounds(self, step, Some((values, tolerance)), true)
             .map(Some)
+    }
+    fn certified_step_radius(
+        &self,
+        chart: &Self::Chart,
+        values: &[C],
+        tolerance: &Float,
+        cap: &Float,
+    ) -> Option<Float> {
+        chart.predicted_radius(self.p, values, tolerance, cap)
     }
     fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
         #[cfg(feature = "native")]
@@ -2359,6 +2386,34 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                     map.insert("cap_tail".into(), transport_trace::magnitude(radius).into());
                 }
                 if let Some(radius) = predicted_radius
+                    && radius < cap
+                {
+                    step = p.mul(
+                        &step,
+                        &p.div(&C::new(radius, p.real(0)), &C::new(cap, p.real(0))),
+                    );
+                }
+                // The chart's defect certificate predicts the endpoint and
+                // whole-segment defects, coupling included, which the
+                // retained tail does not see. Start at the largest step it
+                // predicts to fit 2^-2 of the budget, within the tail and
+                // pole proposals. Acceptance is unchanged. The certificate
+                // measures a step by `|re| + |im|`, which at order N moves
+                // its tail by up to 2^(N/2) against the Euclidean length.
+                let cap = step.re.norm() + step.im.norm();
+                let certified = transport_trace::time(transport_trace::Slot::Prediction, || {
+                    #[cfg(test)]
+                    if SKIP_CERTIFIED_PROPOSAL.with(|skip| skip.get()) {
+                        return None;
+                    }
+                    system.certified_step_radius(&chart, &values, &tolerance, &cap)
+                });
+                if let (Some(serde_json::Value::Object(map)), Some(radius)) =
+                    (&mut trace, &certified)
+                {
+                    map.insert("cap_cert".into(), transport_trace::magnitude(radius).into());
+                }
+                if let Some(radius) = certified
                     && radius < cap
                 {
                     step = p.mul(

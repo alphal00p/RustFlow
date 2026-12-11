@@ -63,6 +63,86 @@ fn polynomial_norm(coefficients: &[Float], radius: &Float) -> Float {
         .fold(constant(0), |sum, a| add(&mul(&sum, radius), a))
 }
 
+/// `log2 |x|`: minus infinity for zero, plus infinity when not finite (a
+/// prediction that then fails).
+fn log2_magnitude(x: &Float) -> f64 {
+    let raw = x.as_raw();
+    if raw.is_zero() {
+        return f64::NEG_INFINITY;
+    }
+    if !raw.is_finite() {
+        return f64::INFINITY;
+    }
+    let (mantissa, exponent) = raw.to_f64_exp();
+    mantissa.abs().log2() + f64::from(exponent)
+}
+
+/// `log2 (2^a + 2^b)`.
+fn log2_add(a: f64, b: f64) -> f64 {
+    let (high, low) = if a >= b { (a, b) } else { (b, a) };
+    if low == f64::NEG_INFINITY || high == f64::INFINITY {
+        return high;
+    }
+    high + (low - high).exp2().ln_1p() / std::f64::consts::LN_2
+}
+
+/// A nonnegative magnitude `m 2^e`, `m` in `[1/2, 1)`, or zero (`m = 0`).
+type Scaled = (f64, i64);
+
+fn scaled(x: &Float) -> Scaled {
+    let raw = x.as_raw();
+    if raw.is_zero() {
+        return (0.0, 0);
+    }
+    if !raw.is_finite() {
+        return (f64::INFINITY, 0);
+    }
+    let (mantissa, exponent) = raw.to_f64_exp();
+    (mantissa.abs(), i64::from(exponent))
+}
+
+/// `log2 Σ_{k >= from} a_k 2^(k x)`, minus infinity for an empty sum, by
+/// Horner's rule on `s 2^e` with `s >= 1/2`, brought below `2^64` after each
+/// added term, so that every alignment is an exact power of two and the
+/// terms dropped below `2^-700` of the sum only move a prediction.
+fn log2_series(a: &[Scaled], x: f64, from: usize) -> f64 {
+    const LIMIT: f64 = 18_446_744_073_709_551_616.0; // 2^64
+    const DROP: i64 = 1000;
+    let pow2 = |d: i64| f64::from_bits(((d + 1023) as u64) << 52);
+    let whole = x.floor();
+    let (factor, shift) = ((x - whole).exp2(), whole as i64);
+    let (mut s, mut e) = (0.0f64, 0i64);
+    for &(m, k) in a.iter().skip(from).rev() {
+        if s != 0.0 {
+            s *= factor;
+            e += shift;
+        }
+        if m == 0.0 {
+            continue;
+        }
+        if s == 0.0 {
+            (s, e) = (m, k);
+            continue;
+        }
+        let d = k - e;
+        if d > 0 {
+            s = if d > DROP { m } else { m + s * pow2(-d) };
+            e = k;
+        } else if d >= -DROP {
+            s += m * pow2(d);
+        }
+        if s >= LIMIT {
+            s /= LIMIT;
+            e += 64;
+        }
+    }
+    if s == 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        s.log2() + e as f64 + from as f64 * x
+    }
+}
+
 fn bounded(value: &C, exponent: i32) -> bool {
     [&value.re, &value.im].into_iter().all(|x| {
         x.is_finite()
@@ -919,6 +999,185 @@ impl Certificate {
         }
     }
 
+    /// The largest radius `r <= cap` at which the certificate's own model
+    /// of [`Self::bounds`] predicts that every row meets
+    /// `2^PREDICTION_MARGIN_LOG2` of its budget, `tolerance` times the larger
+    /// of one and a lower estimate `|y_i(0)| - Σ_{k >= 1} |P_k| r^k` of the
+    /// endpoint value; `None` when no radius down to `2^-SEARCH_BITS` of the
+    /// cap is predicted to pass. Like `bounds`, `r` and `cap` measure a step
+    /// by `|re| + |im|`, and like `source::bounds_fit_budget` the value scale
+    /// is the larger of `|re|` and `|im|`.
+    ///
+    /// The model is `bounds` itself in f64 logarithms: the high-order tail
+    /// `r^N Σ |T_s| r^s` is the leading part of the differential defect at
+    /// every point of the disk, coupling included, and the low-order part is
+    /// the rounding of the stored recurrence. It is a prediction only: it
+    /// chooses a step to try, never accepts one, and its rounding only moves
+    /// the proposal.
+    pub(super) fn predicted_radius(
+        &self,
+        p: Precision,
+        values: &[C],
+        tolerance: &Float,
+        cap: &Float,
+    ) -> Option<Float> {
+        const PREDICTION_MARGIN_LOG2: f64 = -2.0;
+        const SEARCH_BITS: f64 = 64.0;
+        // A proposal within 1.1% of the predicted radius.
+        const RESOLUTION_LOG2: f64 = 1.0 / 64.0;
+        let n = self.rows.len();
+        if values.len() != n || self.solution_norms.len() != n {
+            return None;
+        }
+        let logs = |a: &[Float]| a.iter().map(scaled).collect::<Vec<_>>();
+        let solution = self
+            .solution_norms
+            .iter()
+            .map(|a| logs(a))
+            .collect::<Vec<_>>();
+        let derivative = self
+            .derivative_norms
+            .iter()
+            .map(|a| logs(a))
+            .collect::<Vec<_>>();
+        let lower_terms = |a: &BallPolynomial| {
+            let c = a.coefficients();
+            (
+                log2_magnitude(&source::complex_lower(&a.get_constant(), p)),
+                // Zero at power zero, so that the powers keep their indices.
+                std::iter::once((0.0, 0))
+                    .chain(c.iter().skip(1).map(|z| scaled(&complex_upper(z, p))))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        struct Model {
+            denominator: (Vec<Scaled>, Vec<Scaled>),
+            entries: Vec<(usize, Vec<Scaled>, Vec<Scaled>)>,
+            tail: Vec<Scaled>,
+            scale: f64,
+            gamma: f64,
+            expanded: (f64, Vec<Scaled>),
+            factors: Vec<(f64, Vec<Scaled>, f64)>,
+        }
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| Model {
+                denominator: (
+                    logs(&row.denominator.normalized),
+                    logs(&row.denominator.discrepancy),
+                ),
+                entries: row
+                    .entries
+                    .iter()
+                    .map(|(j, a)| (*j, logs(&a.normalized), logs(&a.discrepancy)))
+                    .collect(),
+                tail: logs(&row.tail),
+                scale: log2_magnitude(&row.scale),
+                gamma: log2_magnitude(&row.gamma),
+                expanded: lower_terms(&row.enclosure.expanded),
+                factors: row
+                    .enclosure
+                    .factors
+                    .iter()
+                    .map(|(a, k)| {
+                        let (c, terms) = lower_terms(a);
+                        (c, terms, *k as f64)
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let division = log2_magnitude(&self.division_roundoff);
+        let tolerance = log2_magnitude(tolerance);
+        let center = values
+            .iter()
+            .map(|v| log2_magnitude(&v.re.norm()).max(log2_magnitude(&v.im.norm())))
+            .collect::<Vec<_>>();
+        let order = self.order as f64;
+        // `log2 (c_0 - Σ_{k >= 1} c_k r^k)`, or minus infinity.
+        let lower = |c: f64, terms: &[Scaled], x: f64| {
+            let rest = log2_series(terms, x, 1) - c;
+            if rest < 0.0 {
+                c + (-(rest.exp2())).ln_1p() / std::f64::consts::LN_2
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        let passes = |x: f64| {
+            let y = solution
+                .iter()
+                .map(|a| log2_series(a, x, 0))
+                .collect::<Vec<_>>();
+            rows.iter()
+                .zip(&derivative)
+                .zip(&center)
+                .zip(&solution)
+                .all(|(((row, derivative), center), own)| {
+                    let q = log2_series(derivative, x, 0);
+                    let d = log2_series(&row.denominator.0, x, 0);
+                    let division_error = division + q;
+                    let mut normalized = d + q;
+                    let mut discrepancy =
+                        log2_series(&row.denominator.1, x, 0) + log2_add(q, division_error);
+                    for (j, norm, defect) in &row.entries {
+                        normalized = log2_add(normalized, log2_series(norm, x, 0) + y[*j]);
+                        discrepancy = log2_add(discrepancy, log2_series(defect, x, 0) + y[*j]);
+                    }
+                    let roundoff = log2_add(row.gamma + normalized, d + division_error);
+                    let low = log2_add(discrepancy, row.scale + roundoff);
+                    let high = order * x + log2_series(&row.tail, x, 0);
+                    // As `DenominatorEnclosure::lower`: the better of the
+                    // expanded and the factored bound, when there are factors.
+                    let factored = if row.factors.is_empty() {
+                        f64::NEG_INFINITY
+                    } else {
+                        row.factors
+                            .iter()
+                            .map(|(c, terms, k)| k * lower(*c, terms, x))
+                            .sum::<f64>()
+                    };
+                    let denominator = lower(row.expanded.0, &row.expanded.1, x).max(factored);
+                    let bound = log2_add(low, high) - denominator + x;
+                    // The larger of one and `|y(0)| - Σ_{k >= 1} |P_k| r^k`.
+                    let moved = log2_series(own, x, 1) - center;
+                    let value = if moved < 0.0 {
+                        center + (-(moved.exp2())).ln_1p() / std::f64::consts::LN_2
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    bound <= tolerance + value.max(0.0) + PREDICTION_MARGIN_LOG2
+                })
+        };
+        let x_cap = log2_magnitude(cap);
+        if !x_cap.is_finite() || !tolerance.is_finite() {
+            return None;
+        }
+        if passes(x_cap) {
+            return Some(cap.clone());
+        }
+        let (mut low, mut high) = (x_cap - 1.0, x_cap);
+        while !passes(low) {
+            high = low;
+            low -= (x_cap - low).max(1.0);
+            if x_cap - low > SEARCH_BITS {
+                return None;
+            }
+        }
+        while high - low > RESOLUTION_LOG2 {
+            let middle = 0.5 * (low + high);
+            if passes(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let exponent = low.floor();
+        let mut radius = rug::Float::with_val(p.bits, (low - exponent).exp2());
+        radius <<= exponent as i32;
+        let radius = Float::from_raw(radius);
+        (radius.is_finite() && radius < *cap).then_some(radius)
+    }
+
     pub(super) fn certify(
         &self,
         p: Precision,
@@ -1171,6 +1430,103 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The prediction's Horner sums match 256-bit sums over coefficients
+    /// with exponents from -10^6 to 10^6, zeros, and radii far above and
+    /// below one.
+    #[test]
+    fn scaled_series_match_high_precision_sums() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..400 {
+            let len = 1 + (next() % 200) as usize;
+            let spread = [4_i64, 60, 3000, 1_000_000][case % 4];
+            let coefficients = (0..len)
+                .map(|_| {
+                    if next() % 5 == 0 {
+                        return rug::Float::with_val(256, 0);
+                    }
+                    let exponent = (next() % (2 * spread as u64 + 1)) as i64 - spread;
+                    let mantissa = rug::Float::with_val(256, next()) >> 64;
+                    (mantissa + 1u32) << exponent as i32
+                })
+                .collect::<Vec<_>>();
+            let x = [-1e4, -37.25, -0.5, 0.0, 0.75, 13.0, 2e3][(next() % 7) as usize]
+                + (next() % 1000) as f64 / 997.0;
+            let from = (next() % 3) as usize;
+            let terms = coefficients
+                .iter()
+                .map(|a| scaled(&Float::from_raw(a.clone())))
+                .collect::<Vec<_>>();
+            let predicted = log2_series(&terms, x, from);
+            let exact = coefficients
+                .iter()
+                .enumerate()
+                .skip(from)
+                .fold(rug::Float::with_val(256, 0), |sum, (k, a)| {
+                    sum + a.clone() * (rug::Float::with_val(256, x) * k as u32).exp2()
+                });
+            if exact.is_zero() {
+                assert_eq!(predicted, f64::NEG_INFINITY);
+                continue;
+            }
+            let (mantissa, exponent) = exact.to_f64_exp();
+            let expected = mantissa.log2() + f64::from(exponent);
+            assert!(
+                (predicted - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                "case {case}: {predicted} against {expected}"
+            );
+        }
+    }
+
+    /// The prediction is the certificate's own model: in every direction a
+    /// step of one-norm equal to the predicted radius is certified, four times
+    /// it is not, and a cap the model passes comes back unchanged.
+    #[test]
+    fn predicted_radius_is_where_the_certificate_stops_certifying() -> Result<()> {
+        let p = Precision { bits: 112 };
+        let system = complex_fixture(p)?;
+        let center = p.scale(&p.complex(1, -1), 1, 31);
+        let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+        let mut tolerance = p.real(1);
+        for _ in 0..50 {
+            tolerance = tolerance / p.real(2);
+        }
+        for order in [12, 40] {
+            let (generated, certificate) = proof(&system, &center, &initial, order)?;
+            let cap = p.real(1) / p.real(4);
+            let radius = certificate
+                .predicted_radius(p, &initial, &tolerance, &cap)
+                .expect("a radius must be predicted");
+            assert!(radius < cap);
+            let at = |scale: i64, re: i64, im: i64| {
+                // The one-norm of `(re, im) / (|re| + |im|)` is one.
+                let unit = p.scale(&p.complex(re, im), 1, re.abs() + im.abs());
+                let step = p.mul(&unit, &C::new(radius.clone() * p.real(scale), p.real(0)));
+                let values = crate::ode::evaluate_taylor(p, &generated.coefficients, &step).0;
+                certificate.certify(p, &step, &values, &tolerance)
+            };
+            for (re, im) in [(1, 0), (0, -1), (1, 1), (-3, 1)] {
+                assert!(
+                    at(1, re, im).is_some(),
+                    "order {order}, direction ({re}, {im})"
+                );
+                assert!(
+                    at(4, re, im).is_none(),
+                    "order {order}, direction ({re}, {im})"
+                );
+            }
+            let small = radius.clone() / p.real(16);
+            let returned = certificate.predicted_radius(p, &initial, &tolerance, &small);
+            assert_eq!(returned, Some(small));
         }
         Ok(())
     }

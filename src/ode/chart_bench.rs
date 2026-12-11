@@ -20,9 +20,12 @@
 //! `mpfr_transport_s` with the MPFR kernel. With `RUSTFLOW_CHART_ONLY=kernel`
 //! (or `fixed`) only that recurrence runs, repeatedly, for a clean profile of
 //! the generator; `cert` does the same for the recurrence certificate.
-//! `RUSTFLOW_CHART_ORDER` replays the transports at another Taylor order, and
+//! `RUSTFLOW_CHART_ORDER` replays the transports at another Taylor order,
 //! `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate's Taylor shifts and
-//! tails in MPFR balls.
+//! tails in MPFR balls, and `RUSTFLOW_SKIP_CERT_PROPOSAL=1` starts each chart
+//! from the tail and pole proposals only. `RUSTFLOW_CHART_VALUES` names a
+//! directory for the transported endpoint values, one `<capture>.values` file
+//! of `re im` lines per capture, to compare two replays.
 use super::*;
 
 fn thread_seconds() -> f64 {
@@ -113,6 +116,9 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
     // `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate in MPFR balls.
     let balls = std::env::var("RUSTFLOW_BALL_CERTIFICATE").is_ok_and(|v| v == "1");
     recurrence::FORCE_BALL_CERTIFICATE.with(|force| force.set(balls));
+    // `RUSTFLOW_SKIP_CERT_PROPOSAL=1` keeps the tail and pole proposals only.
+    let skip = std::env::var("RUSTFLOW_SKIP_CERT_PROPOSAL").is_ok_and(|v| v == "1");
+    SKIP_CERTIFIED_PROPOSAL.with(|flag| flag.set(skip));
     let context = RunContext::default();
     let transport = |mpfr: bool| -> Result<(f64, Vec<TaylorSegment>)> {
         let mut segments = Vec::new();
@@ -128,7 +134,25 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
         );
         let seconds = thread_seconds() - start;
         FORCE_MPFR_RECURRENCE.with(|force| force.set(false));
-        result.map(|_| (seconds, segments))
+        let result = result?;
+        if let Ok(directory) = std::env::var("RUSTFLOW_CHART_VALUES") {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("capture");
+            let suffix = if mpfr { "-mpfr" } else { "" };
+            let lines = result
+                .values
+                .iter()
+                .map(|v| {
+                    let digits = |x: &Float| x.as_raw().to_string_radix(10, None);
+                    format!("{} {}\n", digits(&v.re), digits(&v.im))
+                })
+                .collect::<String>();
+            std::fs::write(format!("{directory}/{stem}{suffix}.values"), lines)
+                .map_err(|e| crate::Error::InvalidInput(format!("chart values: {e}")))?;
+        }
+        Ok((seconds, segments))
     };
     let (mpfr_transport, _) = if only.is_none() {
         transport(true)?
