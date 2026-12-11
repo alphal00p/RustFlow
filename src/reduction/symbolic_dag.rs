@@ -209,12 +209,18 @@ const MAX_PREFETCH_BYTES: usize = 32 << 20;
 /// not kept and its request replays alone.
 const MAX_TABLE_PREFETCH_BYTES: usize = 64 << 20;
 /// Charged bytes the search memos of families not being searched may keep
-/// together, least recently searched dropped first: two full session
-/// budgets, about 0.25 GB resident (the charge is conservative). Without
-/// it, D187's 177 families kept 0.9 GB charged and its first grid peaked
-/// 0.4 GB higher; a family searched again after its memo was dropped only
-/// repeats its searches.
-const MAX_IDLE_MEMO_BYTES: usize = 2 * crate::native::MAX_SESSION_BYTES;
+/// together, least recently searched dropped first. Without a bound,
+/// D187's 177 families kept 0.9 GB charged and its first grid peaked 0.4 GB
+/// higher; a family searched again after its memo was dropped only repeats
+/// its searches. Since banks and memos keep their rules packed, a charge is
+/// close to the memo's real bytes and the former bound of two session
+/// budgets (512 MiB) no longer bound: about 110 MB of idle memos stayed
+/// live to the end of D186's fit. At 32 MiB they hold about 40 MB on D186
+/// and D187, the build side's peak (allocation-tagged 16-worker fits)
+/// was 233 MB on D186 and 226 MB on D187 (306 and 206 MB with the former
+/// bound, peaks set by the searches in flight), and the fits used no more
+/// CPU (1594 and 1558 CPU seconds, against 1633 and 1568).
+const MAX_IDLE_MEMO_BYTES: usize = 32 << 20;
 
 /// Approximate heap and inline bytes of a predicted request.
 fn targets_bytes(targets: &[Integral]) -> usize {
