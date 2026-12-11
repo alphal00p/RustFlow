@@ -330,29 +330,80 @@ pub(super) fn specialize(
         .collect()
 }
 
+/// Specialized local coefficients, in order: chunks of integer polynomial
+/// fractions, or the dense fractions a declined modular attempt kept of
+/// them (one active `variable` of `variables`), which
+/// [`modular::sparse`](crate::native::modular_replay::sparse) turns back
+/// into the same polynomials.
+pub(super) enum Specialized {
+    Polynomials(Vec<Vec<(Polynomial, Polynomial)>>),
+    Dense {
+        fractions: Vec<crate::native::modular_replay::Fraction>,
+        variables: Arc<Vec<PolyVariable>>,
+        variable: Option<usize>,
+    },
+}
+
 /// Canonical coefficients of specialized fractions, in the same order; the
-/// chunks are shared with `workers`.
+/// chunks are shared with `workers`, and each is released once converted.
 pub(super) fn convert(
-    specialized: Vec<Vec<(Polynomial, Polynomial)>>,
+    specialized: Specialized,
     workers: Workers<'_>,
     context: &RunContext,
 ) -> Result<Vec<Coefficient>> {
-    let chunks = specialized
-        .into_iter()
-        .map(|chunk| Mutex::new(Some(chunk)))
-        .collect::<Vec<_>>();
-    let converted = workers.map(&chunks, |chunk| -> Result<Vec<Coefficient>> {
+    fn shared<T>(chunks: Vec<T>) -> Vec<Mutex<Option<T>>> {
+        chunks
+            .into_iter()
+            .map(|chunk| Mutex::new(Some(chunk)))
+            .collect()
+    }
+    fn take<T>(chunk: &Mutex<Option<T>>, context: &RunContext) -> Result<T> {
         context.cancellation.check()?;
-        let chunk = chunk
+        Ok(chunk
             .lock()
             .map_err(|_| Error::Reduction("poisoned coefficient chunk".into()))?
             .take()
-            .expect("each chunk is converted once");
-        Ok(chunk
-            .into_iter()
-            .map(|(n, d)| Coefficient::from_num_den(n, d))
-            .collect::<Vec<_>>())
-    });
+            .expect("each chunk is converted once"))
+    }
+    let converted = match specialized {
+        Specialized::Polynomials(specialized) => {
+            workers.map(&shared(specialized), |chunk| -> Result<Vec<Coefficient>> {
+                let chunk: Vec<(Polynomial, Polynomial)> = take(chunk, context)?;
+                Ok(chunk
+                    .into_iter()
+                    .map(|(n, d)| Coefficient::from_num_den(n, d))
+                    .collect::<Vec<_>>())
+            })
+        }
+        Specialized::Dense {
+            fractions,
+            variables,
+            variable,
+        } => {
+            let mut fractions = fractions.into_iter();
+            let dense = std::iter::from_fn(|| {
+                let chunk = fractions.by_ref().take(CHUNK).collect::<Vec<_>>();
+                (!chunk.is_empty()).then_some(chunk)
+            })
+            .collect::<Vec<_>>();
+            workers.map(&shared(dense), |chunk| -> Result<Vec<Coefficient>> {
+                let chunk: Vec<crate::native::modular_replay::Fraction> = take(chunk, context)?;
+                // Variables of the chunk's own, as specialization gives
+                // each helper.
+                let variables = Arc::new(variables.as_ref().clone());
+                let sparse = crate::native::modular_replay::sparse;
+                Ok(chunk
+                    .into_iter()
+                    .map(|f| {
+                        Coefficient::from_num_den(
+                            sparse(&f.numerator, &variables, variable),
+                            sparse(&f.denominator, &variables, variable),
+                        )
+                    })
+                    .collect::<Vec<_>>())
+            })
+        }
+    };
     let mut out = Vec::new();
     for chunk in converted {
         out.extend(chunk?);
@@ -417,11 +468,11 @@ pub(super) fn direction(
 }
 
 /// Backward substitution: every retained rank is expanded once, children
-/// first, and released after its last use. Rows of the retained roots, in
-/// rank order of `roots`.
+/// first, and released after its last use, as is every coefficient. Rows of
+/// the retained roots, in rank order of `roots`.
 pub(super) fn backward(
     shape: &Shape,
-    coefficients: &[Coefficient],
+    coefficients: Vec<Coefficient>,
     field: &CoefficientField,
     roots: &[u32],
     context: &RunContext,
@@ -434,6 +485,13 @@ pub(super) fn backward(
     for &child in &shape.children {
         uses[child as usize] += 1;
     }
+    // Every edge reads its coefficient once, so a coefficient is released
+    // with its last edge; the arithmetic is unchanged.
+    let mut left = vec![0u32; coefficients.len()];
+    for &c in &shape.coefficient {
+        left[c as usize] += 1;
+    }
+    let mut coefficients = coefficients.into_iter().map(Some).collect::<Vec<_>>();
     let mut rows: Vec<Option<Row>> = Vec::with_capacity(ranks);
     rows.resize_with(ranks, || None);
     let mut sums: Vec<CoefficientSum> = Vec::with_capacity(shape.terminals.len());
@@ -447,7 +505,8 @@ pub(super) fn backward(
         } else {
             for e in shape.edges(r) {
                 let child = shape.children[e] as usize;
-                let coefficient = &coefficients[shape.coefficient[e] as usize];
+                let local = shape.coefficient[e] as usize;
+                let coefficient = coefficients[local].as_ref().expect("read before its last edge");
                 for (t, value) in rows[child].as_ref().expect("child expanded first") {
                     let product = field.mul(coefficient, value);
                     if !product.is_zero() {
@@ -457,6 +516,10 @@ pub(super) fn backward(
                         }
                         sum.push(product, field);
                     }
+                }
+                left[local] -= 1;
+                if left[local] == 0 {
+                    coefficients[local] = None;
                 }
                 uses[child] -= 1;
                 if uses[child] == 0 {

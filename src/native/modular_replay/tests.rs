@@ -655,3 +655,48 @@ fn proof_planning_declines_absurd_rows_at_once() {
         .is_err()
     );
 }
+
+/// [`sparse`] rebuilds the polynomial [`dense`] read, term for term, with
+/// the active variable anywhere among the others, a constant, zero, and no
+/// variables at all.
+#[test]
+fn sparse_inverts_dense_term_for_term() {
+    let variables = Arc::new(
+        [
+            "modular_replay_tests::a",
+            "modular_replay_tests::b",
+            "modular_replay_tests::c",
+        ]
+        .map(|s| PolyVariable::Symbol(symbol!(s)))
+        .to_vec(),
+    );
+    let polynomial = |text: &str, variables: &Arc<Vec<PolyVariable>>| {
+        Atom::parse(text, "modular_replay_tests", Default::default())
+            .unwrap()
+            .to_polynomial::<_, u16>(&Z, Some(variables.clone()))
+    };
+    for (text, variable) in [
+        ("3*b^7 - 12345678901234567890123456789*b^2 + 5", Some(1)),
+        ("-a + 2*a^40", Some(0)),
+        ("(c - 2)^9", Some(2)),
+        ("c^65535", Some(2)),
+        ("-17", None),
+        ("0", None),
+        ("0", Some(1)),
+    ] {
+        let p = polynomial(text, &variables);
+        let coefficients = dense(&p, variable).unwrap();
+        let q = sparse(&coefficients, &variables, variable);
+        assert_eq!(p, q, "{text}");
+        assert_eq!(p.coefficients, q.coefficients, "{text}");
+        assert_eq!(p.exponents, q.exponents, "{text}");
+    }
+    let none = Arc::new(Vec::new());
+    for value in [0i64, 1, -99] {
+        let p = MultivariatePolynomial::<IntegerRing, u16>::new(&Z, None, none.clone())
+            .constant(Integer::from(value));
+        let q = sparse(&dense(&p, None).unwrap(), &none, None);
+        assert_eq!(p, q);
+        assert_eq!(p.coefficients, q.coefficients);
+    }
+}

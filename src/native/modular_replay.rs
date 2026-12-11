@@ -103,6 +103,38 @@ pub(super) fn dense(
     Some(out)
 }
 
+/// The polynomial over `variables` whose [`dense`] coefficients in
+/// `variable` are `coefficients`: the inverse of [`dense`], term for term.
+pub(super) fn sparse(
+    coefficients: &[Integer],
+    variables: &std::sync::Arc<Vec<symbolica::poly::PolyVariable>>,
+    variable: Option<usize>,
+) -> MultivariatePolynomial<IntegerRing, u16> {
+    let nonzero = coefficients.iter().filter(|c| !c.is_zero()).count();
+    let mut p = MultivariatePolynomial::new(&Z, Some(nonzero), variables.clone());
+    if variables.is_empty() {
+        // [`dense`] copies a polynomial without variables as it is.
+        return match coefficients.first() {
+            Some(c) if !c.is_zero() => p.constant(c.clone()),
+            _ => p,
+        };
+    }
+    let mut exponents = vec![0u16; variables.len()];
+    for (degree, c) in coefficients.iter().enumerate() {
+        if c.is_zero() {
+            continue;
+        }
+        match variable {
+            Some(index) => {
+                exponents[index] = u16::try_from(degree).expect("a dense degree fits its exponent")
+            }
+            None => assert_eq!(degree, 0, "a constant has no degree"),
+        }
+        p.append_monomial(c.clone(), &exponents);
+    }
+    p
+}
+
 /// A linear straight-line program in post-order: every child precedes its
 /// parents. A node is either a leaf (with its leaf index) or a rule, possibly
 /// empty, combining children with coefficient indices.

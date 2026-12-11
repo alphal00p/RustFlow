@@ -545,3 +545,107 @@ fn grouped_replays_equal_the_copied_rules_replay() {
         }
     }
 }
+
+/// A modular attempt that declines after making the coefficients dense
+/// (starved of proof work), or before (several variables), hands back
+/// coefficients whose exact replay equals the copied rules' replay.
+#[test]
+fn declined_modular_attempts_replay_the_exact_rows() {
+    let context = RunContext::default();
+    let modular = ReplayMode::Modular { minimum_nodes: 0 };
+    let cases = (0..4)
+        .map(|seed| (random_graph(seed + 40, 12, 6, 8, 3, &UNIVARIATE), true))
+        .chain((0..2).map(|seed| (random_graph(seed + 140, 6, 4, 5, 2, &MULTIVARIATE), false)));
+    for ((graph, top), univariate) in cases {
+        for value in [(1, 10), (-3, 7)] {
+            let fiber = fiber(value);
+            for substitution in [BACKWARD, FORWARD] {
+                let shape = Shape::new(&graph, &top, &context).unwrap();
+                let (rows, _, report) = replay_rows(
+                    &graph,
+                    &top,
+                    &shape,
+                    &fiber,
+                    substitution,
+                    &context,
+                    modular,
+                    ReplayBudget::Work(0),
+                )
+                .unwrap();
+                assert!(!report.modular && report.exact_seconds > 0.0, "{report}");
+                let reason = report.declined.as_deref().unwrap();
+                if univariate {
+                    assert_eq!(reason, "Proof", "{report}");
+                } else {
+                    assert!(reason.ends_with("variables"), "{report}");
+                }
+                let expected = reference(&graph, &top, &fiber, substitution, &context).unwrap();
+                assert_eq!(expected, rows, "{substitution:?} at {value:?}");
+            }
+        }
+    }
+}
+
+/// A parked layout is laid out again identically: the replay is unchanged.
+#[test]
+fn parked_replays_lay_out_again_and_replay_the_same_rows() {
+    let (graph, top) = random_graph(23, 12, 6, 8, 3, &UNIVARIATE);
+    let context = RunContext::default();
+    let fiber = fiber((1, 10));
+    let groups = [&top[..3], &top[2..]];
+    for mode in [ReplayMode::Exact, ReplayMode::Modular { minimum_nodes: 0 }] {
+        let replay = |park: bool| {
+            let mut prepared = prepare_replay(&graph, &groups, &context).unwrap();
+            let estimate = (
+                prepared.retained(),
+                prepared.working_set(mode, ReplayBudget::Work(u128::MAX)),
+            );
+            if park {
+                prepared.park();
+                assert_eq!(
+                    estimate,
+                    (
+                        prepared.retained(),
+                        prepared.working_set(mode, ReplayBudget::Work(u128::MAX))
+                    )
+                );
+            }
+            let (replays, report) = prepared
+                .replay(
+                    &fiber,
+                    ExactSubstitution::Adaptive,
+                    &context,
+                    mode,
+                    ReplayBudget::Work(u128::MAX),
+                )
+                .unwrap();
+            assert_eq!(report.modular, mode != ReplayMode::Exact, "{report}");
+            replays
+                .into_iter()
+                .map(|r| match r {
+                    RawReplay::Reduced(r) => (r.rules, r.residuals, r.nonzero_conditions),
+                    RawReplay::Uncovered(_) => panic!("uncovered"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(replay(false), replay(true), "{mode:?}");
+    }
+}
+
+/// A backward replay releases each coefficient after its last edge: one
+/// coefficient shared by edges of the first and the last rank, and by
+/// edges of one rank, is read by every one of them.
+#[test]
+fn shared_coefficients_serve_every_edge_before_release() {
+    let shared = graph(
+        rules(&[
+            (4, &[(1, "x+eps"), (2, "x+eps"), (3, "1/(x-2)")]),
+            (5, &[(4, "1/(x-2)"), (1, "7")]),
+            (6, &[(5, "x+eps"), (4, "7"), (3, "x+eps")]),
+            (7, &[(6, "1/(x-2)"), (2, "x+eps")]),
+        ]),
+        &["x+eps+3"],
+    );
+    assert_matches(&shared, &[i(7), i(5)], &FIBERS);
+    assert_matches(&shared, &[i(4), i(7), i(6)], &FIBERS[..2]);
+}

@@ -1371,28 +1371,40 @@ fn evaluate_samples_on(
 /// Workers for the epsilon samples of a fit. One pool serves every refinement
 /// attempt, so later grids reuse the same threads and their allocator arenas
 /// instead of spawning a fresh pool per grid. A single worker runs on the
-/// calling thread; option validation rejects a zero count.
-pub(crate) struct SampleWorkers(Option<std::sync::Arc<rayon::ThreadPool>>);
+/// calling thread; option validation rejects a zero count. Several workers
+/// run beside an allocator [`Trimmer`](crate::allocator::Trimmer), which
+/// returns what their arenas free while the pool lives.
+pub(crate) struct SampleWorkers {
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+    /// Held for its lifetime: it stops when the workers are dropped.
+    _trimmer: Option<crate::allocator::Trimmer>,
+}
 
 impl SampleWorkers {
     pub(crate) fn new(workers: usize) -> Result<Self> {
         if workers <= 1 {
-            return Ok(Self(None));
+            return Ok(Self {
+                pool: None,
+                _trimmer: None,
+            });
         }
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
-            .map(|pool| Self(Some(std::sync::Arc::new(pool))))
+            .map(|pool| Self {
+                pool: Some(std::sync::Arc::new(pool)),
+                _trimmer: crate::allocator::Trimmer::start(),
+            })
             .map_err(|e| Error::InvalidInput(e.to_string()))
     }
 
     pub(crate) fn pool(&self) -> Option<&rayon::ThreadPool> {
-        self.0.as_deref()
+        self.pool.as_deref()
     }
 
     /// Let native searches of the fit in `context` use idle workers.
     pub(crate) fn share_with_native_searches(&self, context: &RunContext) {
-        if let (Some(pool), Some(dags)) = (&self.0, context.symbolic_dags()) {
+        if let (Some(pool), Some(dags)) = (&self.pool, context.symbolic_dags()) {
             dags.attach_pool(pool);
         }
     }
@@ -1403,7 +1415,7 @@ impl SampleWorkers {
         samples: &[Rational],
         evaluate: impl Fn((usize, &Rational)) -> Result<T> + Sync + Send,
     ) -> Result<Vec<T>> {
-        match &self.0 {
+        match &self.pool {
             None => samples.iter().enumerate().map(evaluate).collect(),
             Some(pool) => pool.install(|| samples.par_iter().enumerate().map(evaluate).collect()),
         }

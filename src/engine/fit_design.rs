@@ -186,15 +186,27 @@ pub(crate) fn fit_sample_grids(
         ));
     }
     // Refinement never changes the worker count, so all grids share one pool.
+    let trims = crate::allocator::stats();
     let workers = SampleWorkers::new(options.workers)?;
-    match options.epsilon_fit {
+    let fitted = match options.epsilon_fit {
         EpsilonFitDesign::Wide => wide_fit(
             targets, leading, last, options, context, &evaluate, &workers, 0,
         ),
         EpsilonFitDesign::Narrow { pole_depth } => narrow_fit(
             targets, leading, last, options, pole_depth, context, &evaluate, &workers,
         ),
+    };
+    drop(workers);
+    let trims = crate::allocator::stats() - trims;
+    if trims.trims > 0 {
+        context.emit(Progress::Stage {
+            name: format!(
+                "returned freed allocator pages {} times in {:.3} s (longest {:.3} s)",
+                trims.trims, trims.seconds, trims.max_seconds
+            ),
+        })?;
     }
+    fitted
 }
 
 /// Sequential wide attempts: 16-node grids on shrinking radii, accepted when

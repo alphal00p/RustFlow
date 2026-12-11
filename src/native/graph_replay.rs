@@ -281,12 +281,19 @@ pub(crate) fn replay_graph_groups(
 
 /// Target groups laid out on a graph for replay: the retained subgraph of
 /// their union is known before any coefficient is specialized, so a caller
-/// can bound concurrent large replays by it.
+/// can bound concurrent large replays by it. A replay that has to wait for
+/// its turn can [`park`](Self::park) its layout meanwhile.
 pub(crate) struct PreparedReplay<'a> {
     graph: &'a RawGraph,
     groups: Vec<Vec<Integral>>,
     targets: Vec<Integral>,
-    shape: Shape,
+    /// The layout, or `None` while parked.
+    shape: Option<Shape>,
+    /// Retained nodes, distinct retained coefficients, and whether every
+    /// target is interned: what the working set is estimated from.
+    retained: usize,
+    used: usize,
+    rooted: bool,
 }
 
 /// Lay out the union of `groups` on `graph`.
@@ -307,7 +314,10 @@ pub(crate) fn prepare_replay<'a>(
         graph,
         groups: groups.iter().map(|g| g.to_vec()).collect(),
         targets,
-        shape,
+        retained: shape.retained(),
+        used: shape.used.len(),
+        rooted: shape.roots.iter().all(Option::is_some),
+        shape: Some(shape),
     })
 }
 
@@ -319,13 +329,12 @@ pub(crate) fn prepare_replay<'a>(
 const MODULAR_UNIT_BYTES: usize = 640;
 const EXACT_UNIT_BYTES: usize = 384;
 
-/// Whether a replay of `shape` in `mode` with `budget` attempts a modular
-/// replay before any exact one.
-fn attempts_modular(shape: &Shape, mode: ReplayMode, budget: ReplayBudget) -> bool {
+/// Whether a replay of `retained` nodes, whose targets are all interned
+/// (`rooted`), attempts a modular replay in `mode` with `budget` before any
+/// exact one.
+fn attempts_modular(retained: usize, rooted: bool, mode: ReplayMode, budget: ReplayBudget) -> bool {
     let eligible = match mode {
-        ReplayMode::Modular { minimum_nodes } => {
-            shape.retained() >= minimum_nodes && shape.roots.iter().all(Option::is_some)
-        }
+        ReplayMode::Modular { minimum_nodes } => retained >= minimum_nodes && rooted,
         ReplayMode::Exact => false,
     };
     eligible && matches!(budget, ReplayBudget::Work(_))
@@ -334,17 +343,27 @@ fn attempts_modular(shape: &Shape, mode: ReplayMode, budget: ReplayBudget) -> bo
 impl PreparedReplay<'_> {
     /// Retained nodes of the union: rules on a path to a leaf, and leaves.
     pub(crate) fn retained(&self) -> usize {
-        self.shape.retained()
+        self.retained
     }
 
     /// Estimated peak bytes of [`Self::replay`] in `mode` with `budget`.
     pub(crate) fn working_set(&self, mode: ReplayMode, budget: ReplayBudget) -> usize {
-        let units = self.shape.retained() + self.shape.used.len();
-        units.saturating_mul(if attempts_modular(&self.shape, mode, budget) {
-            MODULAR_UNIT_BYTES
-        } else {
-            EXACT_UNIT_BYTES
-        })
+        let units = self.retained + self.used;
+        units.saturating_mul(
+            if attempts_modular(self.retained, self.rooted, mode, budget) {
+                MODULAR_UNIT_BYTES
+            } else {
+                EXACT_UNIT_BYTES
+            },
+        )
+    }
+
+    /// Release the layout until [`Self::replay`] lays it out again, the
+    /// same way: for a replay that waits for its turn, during which the
+    /// layout of a large subgraph (several megabytes, mostly a rank per
+    /// graph node) would only be held.
+    pub(crate) fn park(&mut self) {
+        self.shape = None;
     }
 
     /// Replay every group on one fiber.
@@ -361,7 +380,12 @@ impl PreparedReplay<'_> {
             groups,
             targets,
             shape,
+            ..
         } = self;
+        let shape = match shape {
+            Some(shape) => shape,
+            None => Shape::new(graph, &targets, context)?,
+        };
         let (rows, guards, report) = replay_rows(
             graph,
             &targets,
@@ -409,7 +433,12 @@ fn replay_rows(
         let started = std::time::Instant::now();
         let variables = compact::Variables::new(graph, shape, fiber, context)?;
         // Eligible for a modular attempt, whatever the budget.
-        let modular = attempts_modular(shape, mode, ReplayBudget::Work(0));
+        let modular = attempts_modular(
+            shape.retained(),
+            shape.roots.iter().all(Option::is_some),
+            mode,
+            ReplayBudget::Work(0),
+        );
         let mut exact_started = None;
         let coefficients = match budget {
             ReplayBudget::Work(max_work) if modular => {
@@ -421,20 +450,23 @@ fn replay_rows(
                     graph,
                     targets,
                     shape,
-                    &specialized,
+                    specialized,
                     &variables.variables,
                     context,
                     max_work,
                     &mut report,
                 )?;
                 report.modular_seconds = started.elapsed().as_secs_f64();
-                match rows {
+                let specialized = match rows {
                     Ok(rows) => {
                         report.modular = true;
                         return Ok((rows, guards, report));
                     }
-                    Err(reason) => report.declined = Some(reason),
-                }
+                    Err((reason, specialized)) => {
+                        report.declined = Some(reason);
+                        specialized
+                    }
+                };
                 // An exact replay alone specializes too.
                 exact_started = Some((specialization, std::time::Instant::now()));
                 compact::convert(specialized, workers, context)?
@@ -509,18 +541,19 @@ fn exact_rows(
         .filter_map(|r| shape.root_rank(*r))
         .collect::<Vec<_>>();
     let rows = if direction.is_backward() {
-        compact::backward(shape, &coefficients, &field, &ranks, context)?
+        compact::backward(shape, coefficients, &field, &ranks, context)?
     } else {
-        compact::forward_rows(
+        let rows = compact::forward_rows(
             shape,
             &coefficients,
             &variables.variables,
             &ranks,
             workers,
             context,
-        )?
+        )?;
+        drop(coefficients);
+        rows
     };
-    drop(coefficients);
     let leaf = |t: u32| graph.integral(shape.nodes[shape.terminals[t as usize] as usize]);
     let terms = workers.map(&rows, |row| {
         row.iter()
@@ -578,18 +611,21 @@ fn assemble(
 }
 
 /// The modular rows of `targets` from their specialized local
-/// coefficients, or why the subgraph must replay exactly.
+/// coefficients, or why the subgraph must replay exactly together with the
+/// coefficients for it. The attempt holds one copy of the coefficients:
+/// each specialized chunk is released once it is dense, and a decline
+/// hands the dense fractions back.
 #[allow(clippy::too_many_arguments)]
 fn modular_rows(
     graph: &RawGraph,
     targets: &[Integral],
     shape: &Shape,
-    specialized: &[Vec<(Polynomial, Polynomial)>],
+    specialized: Vec<Vec<(Polynomial, Polynomial)>>,
     variables: &Arc<Vec<PolyVariable>>,
     context: &RunContext,
     max_work: u128,
     report: &mut ReplayReport,
-) -> Result<std::result::Result<ExactRows, String>> {
+) -> Result<std::result::Result<ExactRows, (String, compact::Specialized)>> {
     let mut active = BTreeSet::new();
     for (numerator, denominator) in specialized.iter().flatten() {
         for polynomial in [numerator, denominator]
@@ -608,17 +644,19 @@ fn modular_rows(
         }
     }
     if active.len() > 1 {
-        return Ok(Err(format!("{} variables", active.len())));
+        return Ok(Err((
+            format!("{} variables", active.len()),
+            compact::Specialized::Polynomials(specialized),
+        )));
     }
     let variable = active.first().copied();
-    let coefficients = specialized
-        .iter()
-        .flatten()
-        .map(|(n, d)| Fraction {
-            numerator: modular::dense(n, variable).expect("one active variable"),
-            denominator: modular::dense(d, variable).expect("one active variable"),
-        })
-        .collect::<Vec<_>>();
+    let mut coefficients = Vec::with_capacity(specialized.iter().map(Vec::len).sum());
+    for chunk in specialized {
+        coefficients.extend(chunk.into_iter().map(|(n, d)| Fraction {
+            numerator: modular::dense(&n, variable).expect("one active variable"),
+            denominator: modular::dense(&d, variable).expect("one active variable"),
+        }));
+    }
 
     // The retained subgraph as a post-ordered program (first children
     // first); leaves in integral order.
@@ -698,7 +736,16 @@ fn modular_rows(
     let started = std::time::Instant::now();
     let rows = match replayed {
         Ok(rows) => rows,
-        Err(decline) => return Ok(Err(format!("{decline:?}"))),
+        Err(decline) => {
+            return Ok(Err((
+                format!("{decline:?}"),
+                compact::Specialized::Dense {
+                    fractions: std::mem::take(&mut program.coefficients),
+                    variables: variables.clone(),
+                    variable,
+                },
+            )));
+        }
     };
     drop(program);
 
