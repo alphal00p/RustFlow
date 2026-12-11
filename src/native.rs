@@ -178,6 +178,9 @@ type AheadJob<const N: usize> =
 /// it exactly as a search of its own.
 struct AheadGenerics<const N: usize> {
     job: Arc<AheadJob<N>>,
+    /// Reports a search that panicked and was never taken (its level no
+    /// longer needed it, or the build ended first).
+    untaken_panic: Arc<dyn Fn(&AheadItem<N>, &str) + Send + Sync>,
     batches: Vec<parallel::Ahead<AheadItem<N>, Option<parametric::GenericSearch<N>>>>,
     started: BTreeMap<[bool; N], (usize, usize)>,
 }
@@ -191,7 +194,12 @@ impl<const N: usize> AheadGenerics<N> {
     fn start(&mut self, shared: &parallel::Workers<'_>, items: Vec<AheadItem<N>>) -> usize {
         let sectors = items.iter().map(|(sector, _)| *sector).collect::<Vec<_>>();
         let job = self.job.clone();
-        let Some(batch) = shared.ahead(items, move |item| (*job)(item)) else {
+        let report = self.untaken_panic.clone();
+        let Some(batch) = shared.ahead(
+            items,
+            move |item| (*job)(item),
+            move |item, message| (*report)(item, message),
+        ) else {
             return 0;
         };
         for (item, sector) in sectors.iter().enumerate() {
@@ -202,11 +210,16 @@ impl<const N: usize> AheadGenerics<N> {
     }
 
     /// The outcome of `sector`'s search started ahead, run here if no
-    /// worker has started it, else waited for. `None` if none was started,
-    /// it was skipped (cancellation, no source copy) or already taken.
-    fn take(&self, sector: &[bool; N]) -> Option<parametric::GenericSearch<N>> {
+    /// worker has started it, else waited for until `cancellation`. `None`
+    /// if none was started, it was skipped (cancellation, no source copy) or
+    /// already taken.
+    fn take(
+        &self,
+        sector: &[bool; N],
+        cancellation: &crate::CancellationToken,
+    ) -> Option<parametric::GenericSearch<N>> {
         let &(batch, item) = self.started.get(sector)?;
-        self.batches[batch].take(item).flatten()
+        self.batches[batch].take(item, cancellation).flatten()
     }
 }
 
@@ -276,7 +289,7 @@ where
             let solver = &solvers[sector];
             if ahead.started(sector)
                 && bank.wants_generic(sources, solver, depth)
-                && let Some(searched) = ahead.take(sector)
+                && let Some(searched) = ahead.take(sector, &context.cancellation)
             {
                 bank.install_generic(searched, sources, solver, depth);
             }
@@ -310,7 +323,7 @@ where
     let taken_ahead = ordered.iter().filter(|sector| started_ahead(sector)).count();
     let generics = shared.map_on(&ordered, |sector, helper| {
         context.cancellation.check().ok()?;
-        if let Some(searched) = ahead.and_then(|ahead| ahead.take(sector)) {
+        if let Some(searched) = ahead.and_then(|ahead| ahead.take(sector, &context.cancellation)) {
             return Some(searched);
         }
         let solver = &solvers[sector];
@@ -1069,8 +1082,18 @@ fn solve<const N: usize>(
                     Some(parametric::Bank::search_generic(&solver, depth))
                 })
             });
+            let report = context.clone();
+            let untaken_panic: Arc<dyn Fn(&AheadItem<N>, &str) + Send + Sync> =
+                Arc::new(move |(sector, _): &AheadItem<N>, message: &str| {
+                    let _ = report.emit(Progress::Stage {
+                        name: format!(
+                            "a generic domain search started ahead for sector {sector:?} panicked and was not used: {message}"
+                        ),
+                    });
+                });
             AheadGenerics {
                 job,
+                untaken_panic,
                 batches: Vec::new(),
                 started: BTreeMap::new(),
             }

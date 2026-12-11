@@ -3,6 +3,23 @@
 ## Unreleased
 
 ### Fixed
+- A generic domain search started ahead (`native::parallel::Ahead`) is waited for only until cancellation, and one
+  that panicked without being used is reported. Both from a review of the board's background shares.
+  - `Ahead::take` waited on its condition variable without a timeout for an item another thread was running, without
+    looking at the cancellation token, and so did a helper whose item took a search started ahead. It now waits in
+    20 ms steps and returns `None` once the token is cancelled, which leaves the search to the caller's own search,
+    which reports the cancellation. The module note that a helper never waits is corrected: a helper waits only for
+    work already running on another thread (the share's claim lock, the running helpers of a share its item offers,
+    or a search started ahead that another thread runs), and every such wait ends on cancellation.
+  - A search started ahead that panicked and was never taken (its level no longer needed it, or the build ended
+    first) was dropped with its outcome. The last holder of its outcomes, possibly a helper finishing after the build,
+    now reports it as a `Progress::Stage` event naming the sector and the panic message. A taken panic still resumes
+    in the level that takes it.
+  - Known and unchanged: a sample worker blocked on a graph's build lock that helps with a search started ahead keeps
+    running it after the lock is released, and an `Ahead` dropped by its build lets the searches already started
+    finish on their helpers; neither changes a rule.
+  - Tests: `a_cancelled_owner_stops_waiting_for_an_item_a_helper_runs`,
+    `a_panic_no_owner_took_is_reported_once_with_its_item`.
 - Keep the MPFR sums for Frobenius bases that an exact-zero test reads.
   - The fixed-width right-hand sides sum exact products and round once, so they do not reproduce the exact zeros that MPFR's rounded products leave: `-7 - 3 round(-7/3)` is zero in the registers, where the rounded product is `-7`, and a residual below the rounding in the fixed-width sum. The sealed endpoint projection (`project_limit_at_digits`: spectral and supplied-connection flows, `ft`, `linear`, the algebraic and sampled-recovery paths) skips a divergent bucket only when it is exactly empty. On such a basis it reported an uncancelled divergence where it used to pass, at 128, 250 and 400 bits on a 3x3 example from review: an accuracy error, never a wrong value, and not seen on D186, D187, D216, D21 or the sector graphs.
   - `PreparedFrobenius::evaluate` takes the MPFR sums again. `evaluate_with_fixed_sums` is the fixed-width form, used for the streamed bases and for the ordinary flow's infinity basis, its refinements and its full endpoint basis, whose readers judge coefficients against tolerances, the working precision or a refined basis. The ordinary flow computes what it did before.

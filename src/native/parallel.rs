@@ -10,10 +10,13 @@
 //!
 //! No thread waits for a helper that has not started: the searching thread
 //! claims items itself until none remain, then closes the share and waits only
-//! for helpers already running an item. A helper never waits on anything but
-//! the share's own claim lock, so a busy or blocked worker cannot stall a
-//! search, and a worker holding a search lock never runs an unrelated sample
-//! (unlike a Rayon join inside the sample pool, which may steal one).
+//! for helpers already running an item. A helper waits only for work that is
+//! already running on another thread: the share's own claim lock, the
+//! running helpers of a share its item offers (below), or a search started
+//! ahead ([`Ahead::take`]) that another thread is running. So a busy or
+//! blocked worker cannot stall a search, and a worker holding a search lock
+//! never runs an unrelated sample (unlike a Rayon join inside the sample
+//! pool, which may steal one). Every such wait also ends on cancellation.
 //!
 //! Leaf work must not itself use Rayon or take locks a sample may hold. Each
 //! item runs under the searching thread's captured cooperative budgets, and
@@ -515,10 +518,16 @@ impl Workers<'_> {
     /// run them in the background, after any share whose owner is waiting
     /// on it, while this thread continues. [`Ahead::take`] returns an item's
     /// outcome. `None` without helpers.
+    ///
+    /// An item that panicked and was never taken (its owner no longer
+    /// needed it) is reported to `untaken_panic` with the panic message once
+    /// its outcome is dropped, possibly on a helper after the [`Ahead`] was
+    /// dropped. A taken panic resumes in [`Ahead::take`] instead.
     pub(crate) fn ahead<T, R>(
         &self,
         items: Vec<T>,
         f: impl Fn(&T) -> R + Send + Sync + 'static,
+        untaken_panic: impl Fn(&T, &str) + Send + Sync + 'static,
     ) -> Option<Ahead<T, R>>
     where
         T: Send + Sync + 'static,
@@ -529,6 +538,7 @@ impl Workers<'_> {
             outcomes: Mutex::new(items.iter().map(|_| Outcome::Pending).collect()),
             finished: Condvar::new(),
             items,
+            untaken_panic: Box::new(untaken_panic),
         });
         let run = state.clone();
         let owned: Arc<OwnedJob> = Arc::new(move |index: usize| {
@@ -630,11 +640,35 @@ struct AheadState<T, R> {
     items: Vec<T>,
     outcomes: Mutex<Vec<Outcome<R>>>,
     finished: Condvar,
+    untaken_panic: Box<dyn Fn(&T, &str) + Send + Sync>,
+}
+
+impl<T, R> Drop for AheadState<T, R> {
+    /// The last holder (the [`Ahead`] or the job of its last running item)
+    /// reports every panic no thread took.
+    fn drop(&mut self) {
+        let outcomes = std::mem::take(
+            self.outcomes
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (item, outcome) in self.items.iter().zip(outcomes) {
+            if let Outcome::Done(Err(panic)) = outcome {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|message| message.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic without a message".to_owned());
+                (self.untaken_panic)(item, &message);
+            }
+        }
+    }
 }
 
 /// Owned items offered ahead of need ([`Workers::ahead`]). Dropping it
 /// withdraws the items no thread has started; started ones finish on their
-/// helpers, and their outcomes are dropped.
+/// helpers (a helper does not stop an item it started), and their outcomes
+/// are dropped, a panic reported as untaken.
 pub(crate) struct Ahead<T, R> {
     board: Arc<Board>,
     share: Arc<Share>,
@@ -648,9 +682,10 @@ impl<T, R> Ahead<T, R> {
     }
 
     /// The outcome of item `index`: run on this thread if no thread has
-    /// started it, else waited for. `None` once taken. A panic in the item
-    /// resumes here.
-    pub(crate) fn take(&self, index: usize) -> Option<R> {
+    /// started it, else waited for. `None` once taken, or if `cancellation`
+    /// fires while another thread runs it (the caller's own search then
+    /// reports the cancellation). A panic in the item resumes here.
+    pub(crate) fn take(&self, index: usize, cancellation: &crate::CancellationToken) -> Option<R> {
         if !self.share.claimed[index].swap(true, Ordering::AcqRel) {
             let job = self.share.owned.as_ref().expect("an ahead share owns its job");
             (**job)(index);
@@ -666,11 +701,15 @@ impl<T, R> Ahead<T, R> {
                 Outcome::Taken => return None,
                 Outcome::Pending => {
                     outcomes[index] = Outcome::Pending;
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
                     outcomes = self
                         .state
                         .finished
-                        .wait(outcomes)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .wait_timeout(outcomes, IDLE_POLL)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
                 }
             }
         }
@@ -1045,16 +1084,19 @@ mod tests {
         board.attach_pool(&pool);
         let workers = Workers::new(Some(&board), 3);
         let me = std::thread::current().id();
-        let ahead = workers.ahead((0..32).collect::<Vec<u64>>(), slow).unwrap();
+        let ahead = workers
+            .ahead((0..32).collect::<Vec<u64>>(), slow, |_, _| unreachable!())
+            .unwrap();
+        let live = crate::CancellationToken::default();
         assert_eq!(ahead.items().len(), 32);
         // The owner takes the last item first: it runs it unless a helper
         // already has, and waits for any item a helper is running.
         let mut threads = HashSet::new();
         for index in (0..32).rev() {
-            let (square, thread) = ahead.take(index).unwrap();
+            let (square, thread) = ahead.take(index, &live).unwrap();
             assert_eq!(square, (index * index) as u64);
             threads.insert(thread);
-            assert!(ahead.take(index).is_none());
+            assert!(ahead.take(index, &live).is_none());
         }
         assert!(threads.iter().any(|t| *t != me), "no helper ran an item");
         drop(ahead);
@@ -1067,16 +1109,26 @@ mod tests {
         let me = std::thread::current().id();
         // No pool and nobody blocked: the owner runs what it takes.
         let ahead = Workers::new(Some(&board), 3)
-            .ahead(vec![3u64, 4], slow)
+            .ahead(vec![3u64, 4], slow, |_, _| unreachable!())
             .unwrap();
-        assert_eq!(ahead.take(1), Some((16, me)));
+        let live = crate::CancellationToken::default();
+        assert_eq!(ahead.take(1, &live), Some((16, me)));
         assert_eq!(board.open.lock().unwrap().len(), 1);
         // Dropping withdraws the item nobody started.
         drop(ahead);
         assert!(board.open.lock().unwrap().is_empty());
         // Without helpers nothing is offered.
-        assert!(Workers::new(None, 3).ahead(vec![1u64], slow).is_none());
-        assert!(Workers::new(Some(&board), 0).ahead(vec![1u64], slow).is_none());
+        let never = |_: &u64, _: &str| unreachable!();
+        assert!(
+            Workers::new(None, 3)
+                .ahead(vec![1u64], slow, never)
+                .is_none()
+        );
+        assert!(
+            Workers::new(Some(&board), 0)
+                .ahead(vec![1u64], slow, never)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1086,7 +1138,11 @@ mod tests {
         let later = {
             let ran = ran.clone();
             Workers::new(Some(&board), 1)
-                .ahead(vec![0u8; 4], move |_| ran.lock().unwrap().push("later"))
+                .ahead(
+                    vec![0u8; 4],
+                    move |_| ran.lock().unwrap().push("later"),
+                    |_, _| unreachable!(),
+                )
                 .unwrap()
         };
         // A helper joining while a foreground share is open takes its items
@@ -1115,5 +1171,75 @@ mod tests {
         assert!(ran[..first_later].iter().all(|r| *r == "now"), "{ran:?}");
         assert_eq!(ran.iter().filter(|r| **r == "now").count(), 8);
         drop(later);
+    }
+    #[test]
+    fn a_cancelled_owner_stops_waiting_for_an_item_a_helper_runs() {
+        let board = Arc::new(Board::default());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let ahead = {
+            let release = release.clone();
+            Workers::new(Some(&board), 1)
+                .ahead(
+                    vec![7u64],
+                    move |value| {
+                        let mut open = release.0.lock().unwrap();
+                        while !*open {
+                            open = release.1.wait(open).unwrap();
+                        }
+                        *value
+                    },
+                    |_, _| unreachable!(),
+                )
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| board.help_idle());
+            // Wait until the helper has claimed the item.
+            while !ahead.share.claimed[0].load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let cancelled = crate::CancellationToken::default();
+            cancelled.cancel();
+            let started = std::time::Instant::now();
+            assert_eq!(ahead.take(0, &cancelled), None);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+            assert!(helper.join().unwrap());
+        });
+        // The outcome is still there for a later, live take.
+        let live = crate::CancellationToken::default();
+        assert_eq!(ahead.take(0, &live), Some(7));
+    }
+
+    #[test]
+    fn a_panic_no_owner_took_is_reported_once_with_its_item() {
+        let board = Arc::new(Board::default());
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let ahead = {
+            let reports = reports.clone();
+            Workers::new(Some(&board), 1)
+                .ahead(
+                    vec![1u64, 2, 3],
+                    |value| {
+                        if *value == 2 {
+                            panic!("item {value} failed");
+                        }
+                        *value
+                    },
+                    move |item, message| reports.lock().unwrap().push((*item, message.to_owned())),
+                )
+                .unwrap()
+        };
+        // A helper runs every item; the owner takes only the first.
+        assert!(board.help_idle());
+        let live = crate::CancellationToken::default();
+        assert_eq!(ahead.take(0, &live), Some(1));
+        assert!(reports.lock().unwrap().is_empty());
+        drop(ahead);
+        assert_eq!(
+            reports.lock().unwrap().as_slice(),
+            &[(2, "item 2 failed".to_owned())]
+        );
     }
 }
