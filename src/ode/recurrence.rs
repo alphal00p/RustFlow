@@ -566,18 +566,28 @@ fn accumulate_tail(
 }
 
 /// The fraction `2^PREDICTION_MARGIN_LOG2` of its budget that
-/// [`Certificate::predicted_radius`] aims a first step at. The certificate
-/// bounds a chart's defect, and the error a chart leaves in the transported
-/// values follows the defect it is accepted at; endpoint matching after the
-/// transport cancels divergent combinations of those values far below the
-/// check tolerance. Aimed at a quarter of the budget, charts sat near it
-/// where a halved rejected trial used to sit far inside it: 11 heavy D186
-/// and D187 replays ended 60.7 digits accurate at worst instead of 64.1, and
-/// the D187 production fit took 30 auxiliary-mass retries instead of 16.
-/// Each factor `2^-16` shortens a step by `2^(-16/N)` at order `N` and gains
-/// about 4.5 digits; at `2^-32` the replays end at least as accurately as
-/// with the old proposals in 6 of 7 transports for 7% more charts.
+/// [`Certificate::predicted_radius`] aims the high-order tail of a first
+/// step's defect at. The certificate bounds a chart's defect, and the
+/// truncation error a chart leaves in the transported values follows the
+/// tail it is accepted at; endpoint matching after the transport cancels
+/// divergent combinations of those values far below the check tolerance.
+/// With the whole bound aimed at a quarter of the budget, the D187
+/// production fit took 30 auxiliary-mass retries instead of 16. Each factor
+/// `2^-16` shortens a step by `2^(-16/N)` at order `N`: on 11 heavy D186 and
+/// D187 replays (order 189, 415 bits) the tail aimed at `2^-8`, `2^-16`,
+/// `2^-32` and `2^-48` takes 288, 292, 303 and 316 charts, none rejected,
+/// and ends 36.5, 38.7, 43.4 and 47.9 digits accurate at worst against a
+/// replay aimed at `2^-150`.
 pub(super) const PREDICTION_MARGIN_LOG2: f64 = -32.0;
+
+/// The fraction of its budget that the prediction aims the low-order part of
+/// the bound at: the stored recurrence's discrepancy and rounding, which
+/// shrink only linearly with the step and leave the transported values at
+/// the working precision whatever the step. Aiming them at
+/// `2^PREDICTION_MARGIN_LOG2` too would ask for a step below the rounding
+/// floor whenever the tolerance is less than `2^32` units of the working
+/// precision away (guards below about 18 digits), and collapse the steps.
+pub(super) const ROUNDING_MARGIN_LOG2: f64 = -2.0;
 
 #[cfg(test)]
 thread_local! {
@@ -585,7 +595,7 @@ thread_local! {
     /// the MPFR balls by forcing the latter.
     pub(crate) static FORCE_BALL_CERTIFICATE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// Benchmarks compare step predictions at other margins (log2 of the
+    /// Benchmarks compare step predictions at other tail aims (log2 of the
     /// budget fraction); `None` keeps `PREDICTION_MARGIN_LOG2`.
     pub(crate) static PREDICTION_MARGIN: std::cell::Cell<Option<f64>> =
         const { std::cell::Cell::new(None) };
@@ -1150,9 +1160,10 @@ impl Certificate {
 
     /// The largest radius `r <= cap`, `cap = |step.re| + |step.im|`, at which
     /// the certificate's own model of [`Self::bounds`] predicts that every
-    /// row meets `2^PREDICTION_MARGIN_LOG2` (`2^-32`) of its budget,
-    /// `tolerance` times the larger of one and the endpoint value
-    /// `|y_i(r u)|`, `u = step / cap`; `None` when no radius down to
+    /// row meets its budget, `tolerance` times the larger of one and the
+    /// endpoint value `|y_i(r u)|`, `u = step / cap`, with the high-order tail
+    /// aimed at `2^PREDICTION_MARGIN_LOG2` of it and the low-order part at
+    /// `2^ROUNDING_MARGIN_LOG2`; `None` when no radius down to
     /// `2^-SEARCH_BITS` of the cap is predicted to pass. Like
     /// `bounds`, `r` and `cap` measure a step by `|re| + |im|`, and like
     /// `source::bounds_fit_budget` the value scale is the larger of `|re|`
@@ -1325,7 +1336,11 @@ impl Certificate {
                             .sum::<f64>()
                     };
                     let denominator = lower(row.expanded.0, &row.expanded.1, x).max(factored);
-                    let bound = log2_add(low, high) - denominator + x;
+                    // The tail aimed at `2^margin` of the budget, the rounding
+                    // part at `2^ROUNDING_MARGIN_LOG2`.
+                    let bound = log2_add(low - ROUNDING_MARGIN_LOG2, high - margin)
+                        - denominator
+                        + x;
                     // The endpoint value `|y(r u)|` less the rounding of its
                     // f64 sum, or the lower estimate `|y(0)| - Σ_{k >= 1}
                     // |P_k| r^k`, whichever is larger.
@@ -1343,7 +1358,7 @@ impl Certificate {
                         f64::NEG_INFINITY
                     };
                     let value = estimate.max(evaluated);
-                    bound <= tolerance + value.max(0.0) + margin
+                    bound <= tolerance + value.max(0.0)
                 })
         };
         let x_cap = log2_magnitude(&cap);
@@ -1764,7 +1779,8 @@ mod tests {
         let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
         let power = |k: u32| (0..k).fold(p.real(1), |x, _| x / p.real(2));
         let tolerance = power(50);
-        // The budget the prediction aims at.
+        // The budget the prediction aims the tail at; the rounding part is
+        // far below it at 112 bits.
         let aimed = tolerance.clone() * power((-PREDICTION_MARGIN_LOG2) as u32);
         for order in [12, 40] {
             let (generated, certificate) = proof(&system, &center, &initial, order)?;

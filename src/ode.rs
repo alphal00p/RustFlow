@@ -2501,10 +2501,11 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 // The chart's defect certificate predicts the endpoint and
                 // whole-segment defects, coupling included, which the
                 // retained tail does not see. Start at the largest step it
-                // predicts to fit 2^-32 of the budget, within the tail and
-                // pole proposals. Acceptance is unchanged. The certificate
-                // measures a step by `|re| + |im|`, which at order N moves
-                // its tail by up to 2^(N/2) against the Euclidean length.
+                // predicts to fit the budget (the tail at 2^-32 of it),
+                // within the tail and pole proposals. Acceptance is
+                // unchanged. The certificate measures a step by
+                // `|re| + |im|`, which at order N moves its tail by up to
+                // 2^(N/2) against the Euclidean length.
                 let cap = step.re.norm() + step.im.norm();
                 let certified = transport_trace::time(transport_trace::Slot::Prediction, || {
                     #[cfg(test)]
