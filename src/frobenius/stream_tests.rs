@@ -1,7 +1,8 @@
 //! A streamed basis gives its consumers what the full basis gives them: the
-//! same exponents, the same prefix and the same point values bit for bit,
-//! and a source-defect check with the same omitted powers whose evaluated
-//! parts agree to the working precision.
+//! same exponents, the same prefix and the same point values bit for bit
+//! with the MPFR digest sums (within their bound with the fixed-width sums
+//! of real orders), and a source-defect check with the same omitted powers
+//! whose evaluated parts agree to the working precision.
 use super::*;
 use crate::frobenius::defect::{DefectRows, defect_report};
 
@@ -28,8 +29,51 @@ pub(crate) fn samples(parameter: Option<Symbol>, p: Precision) -> Vec<ahash::Has
     super::super::recurrence::stepped_tests::samples(parameter, p)
 }
 
+/// Run `body` with real orders summed in the MPFR digest registers.
+pub(crate) fn with_mpfr_digest<T>(body: impl FnOnce() -> T) -> T {
+    stream::hooks::MPFR_DIGEST.with(|switch| switch.set(true));
+    let out = body();
+    stream::hooks::MPFR_DIGEST.with(|switch| switch.set(false));
+    out
+}
+
+pub(crate) fn fixed_terms() -> usize {
+    stream::hooks::FIXED_TERMS.with(std::cell::Cell::get)
+}
+
 #[test]
 fn streamed_consumers_see_the_full_basis() -> Result<()> {
+    with_mpfr_digest(|| consumers(false))
+}
+
+#[test]
+fn fixed_width_digest_sums_are_within_their_bound_of_the_full_basis() -> Result<()> {
+    consumers(true)
+}
+
+/// Point values against the full basis: the same bits for the MPFR digest,
+/// the bound of [`stream::fixed::tests::assert_point_sums`] for the
+/// fixed-width one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assert_points(
+    fixed: bool,
+    label: &str,
+    q: Precision,
+    values: &[Vec<C>],
+    expected: &[Vec<C>],
+    basis: &FrobeniusBasis,
+    z: &C,
+    parameters: &ahash::HashMap<Atom, C>,
+    orders: std::ops::Range<usize>,
+) {
+    if fixed {
+        stream::fixed::tests::assert_point_sums(label, q, values, basis, z, parameters, orders);
+    } else {
+        assert!(same_matrix(values, expected), "{label}");
+    }
+}
+
+fn consumers(fixed: bool) -> Result<()> {
     let context = RunContext::default();
     let mut transformed = 0;
     let mut defects = 0;
@@ -94,23 +138,32 @@ fn streamed_consumers_see_the_full_basis() -> Result<()> {
                         top,
                     }],
                 );
+                let before = fixed_terms();
                 stream.run(&mut digest)?;
+                assert_eq!(fixed_terms() > before, fixed, "{label}: the fixed-width sums ran");
                 digest.validate()?;
-                assert_eq!(digest.len(), full.columns[0].coefficients.len(), "{label}");
-                // Point values: the same operations in the same order.
-                assert!(same_matrix(&digest.matrix(0)?, &full.evaluate(&z, &values)?), "{label}");
+                let orders = digest.len();
+                assert_eq!(orders, full.columns[0].coefficients.len(), "{label}");
+                // Point values: the same operations in the same order, or
+                // the fixed-width sums within their bound.
+                let check = |q: Precision,
+                             values: &[Vec<C>],
+                             expected: &[Vec<C>],
+                             basis: &FrobeniusBasis,
+                             at: &C,
+                             parameters: &ahash::HashMap<Atom, C>,
+                             range: std::ops::Range<usize>| {
+                    assert_points(fixed, &label, q, values, expected, basis, at, parameters, range)
+                };
+                check(p, &digest.matrix(0)?, &full.evaluate(&z, &values)?, &full, &z, &values, 0..orders);
                 let (low, high) = full.evaluate_split(&far, &values, cut)?;
                 let (a, b) = digest.split(1)?;
-                assert!(same_matrix(&a, &low) && same_matrix(&b, &high), "{label}");
+                check(p, &a, &low, &full, &far, &values, 0..cut);
+                check(p, &b, &high, &full, &far, &values, cut..orders);
                 let mut fine = full.clone();
                 fine.precision = w;
-                assert!(
-                    same_matrix(
-                        &digest.matrix(2)?,
-                        &fine.evaluate(&C::new(w.real(0) + &z.re, w.real(0) + &z.im), &wide)?
-                    ),
-                    "{label}"
-                );
+                let lifted = C::new(w.real(0) + &z.re, w.real(0) + &z.im);
+                check(w, &digest.matrix(2)?, &fine.evaluate(&lifted, &wide)?, &fine, &lifted, &wide, 0..orders);
                 // The prefix: the first orders of every column.
                 let prefix = digest.prefix(p);
                 for (x, y) in prefix.columns.iter().zip(&full.columns) {

@@ -58,7 +58,7 @@
 //! error.
 
 use super::*;
-use crate::frobenius::stream::BasisSink;
+use crate::frobenius::stream::{BasisSink, RealRows};
 use crate::numeric::fixed::{Acc, MAX_OPERAND_EXPONENT, MAX_SUM_WORK, Real};
 use rug::Float as Mpfr;
 use std::collections::VecDeque;
@@ -537,7 +537,7 @@ fn emit<const L: usize, const A: usize>(
     state: &mut State<L, A>,
     k: usize,
     normal: &[Vec<Real<L>>],
-    zero: &Float,
+    words: &mut Vec<u64>,
     sink: &mut dyn BasisSink,
 ) -> std::result::Result<(), Stop> {
     let n = setup.n;
@@ -563,30 +563,33 @@ fn emit<const L: usize, const A: usize>(
         }
     }
     let finished = state.pending.pop_front().expect("a pending transformed order");
-    send(setup, state.start, k, &finished.rows, zero, sink)
+    send(setup, state.start, k, &finished.rows, words, sink)
 }
 
+/// Round a finished order and hand it to the sink in fixed-width form
+/// ([`BasisSink::real_order`]), every value checked to convert exactly.
 fn send<const L: usize, const A: usize>(
     setup: &Setup<L>,
     column: usize,
     k: usize,
     rows: &[Registers<A>],
-    zero: &Float,
+    words: &mut Vec<u64>,
     sink: &mut dyn BasisSink,
 ) -> std::result::Result<(), Stop> {
-    let mut out = Vec::with_capacity(rows.len());
+    words.clear();
     for registers in rows {
-        let mut values = Vec::with_capacity(setup.n);
+        debug_assert_eq!(registers.len(), setup.n);
         for register in registers {
             let value: Real<L> = register.round(setup.bits);
-            if !in_range(&value) {
+            if !in_range(&value) || !value.fits(setup.bits) {
                 return Err(Stop::Range);
             }
-            values.push(to_complex(&value, setup.bits, zero).ok_or(Stop::Range)?);
+            words.extend_from_slice(&value.m);
+            words.push(value.e as u64);
+            words.push(value.neg);
         }
-        out.push(values);
     }
-    sink.order(column, k, &out)?;
+    sink.real_order(column, k, &RealRows::new(L, setup.bits, setup.n, rows.len(), words))?;
     Ok(())
 }
 
@@ -603,6 +606,7 @@ fn recurrence<const L: usize, const A: usize>(
     let n = setup.n;
     let bits = setup.bits;
     let zero_real = p.real(0);
+    let mut words: Vec<u64> = Vec::new();
     let rational = prepared
         .eigenspaces
         .iter()
@@ -655,7 +659,7 @@ fn recurrence<const L: usize, const A: usize>(
                         logs,
                         pending: VecDeque::new(),
                     };
-                    emit::<L, A>(setup, &mut state, 0, &rows, &zero_real, sink)?;
+                    emit::<L, A>(setup, &mut state, 0, &rows, &mut words, sink)?;
                     state.window.push_back(rows);
                     Ok(state)
                 })();
@@ -742,7 +746,7 @@ fn recurrence<const L: usize, const A: usize>(
                         }
                         state.logs = state.logs.max(next.len());
                         domain.preflight_column(n, order, state.logs)?;
-                        emit::<L, A>(setup, state, k, &next, &zero_real, sink)?;
+                        emit::<L, A>(setup, state, k, &next, &mut words, sink)?;
                         #[cfg(test)]
                         if hooks::RANGE_AT.with(std::cell::Cell::get) == Some(k) {
                             return Err(Stop::Range);
@@ -771,7 +775,7 @@ fn recurrence<const L: usize, const A: usize>(
                 let last = order + 1;
                 let pending = std::mem::take(&mut state.pending);
                 for (offset, rows) in pending.into_iter().enumerate() {
-                    send::<L, A>(setup, state.start, last + offset, &rows.rows, &zero_real, sink)?;
+                    send::<L, A>(setup, state.start, last + offset, &rows.rows, &mut words, sink)?;
                 }
                 sink.column(state.start)?;
             }
