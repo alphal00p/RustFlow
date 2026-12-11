@@ -62,7 +62,7 @@ impl PreparedFlow {
         }
         let started = std::time::Instant::now();
         let estimate = self.divergent_factor_estimate(eps, options, context);
-        let (factor_digits, order) = match estimate {
+        let (factor_digits, order, parts) = match estimate {
             Ok(estimate) => estimate,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {
@@ -77,9 +77,10 @@ impl PreparedFlow {
                 return Ok(None);
             }
         };
+        // `options` validated above, so the rule cannot overflow; an error
+        // here would still be the estimate's, and leaves the attempt unsized.
         let guard = factor_digits
-            .map(|digits| transport_profile::divergent_bucket_guard(options, digits))
-            .transpose()?
+            .and_then(|digits| transport_profile::divergent_bucket_guard(options, digits).ok())
             .unwrap_or(0);
         crate::ode::transport_trace::record("first_attempt", || {
             serde_json::json!({
@@ -89,6 +90,14 @@ impl PreparedFlow {
                 "guard": guard,
                 "order": order,
                 "seconds": started.elapsed().as_secs_f64(),
+                "weights_seconds": parts[0],
+                "preparation_seconds": parts[1],
+                "skeleton_seconds": parts[2],
+                "order_seconds": parts[3],
+                "basis_seconds": parts[4],
+                "sums_seconds": parts[5],
+                "targets": self.reduced.targets.len(),
+                "masters": self.reduced.basis.len(),
             })
         });
         if guard <= options.arithmetic_guard_digits {
@@ -96,13 +105,16 @@ impl PreparedFlow {
         }
         let mut sized = options.clone();
         sized.arithmetic_guard_digits = guard;
-        sized.validate()?;
-        Ok(Some(sized))
+        // Options the estimate made invalid would fail the evaluation with
+        // the estimate's error: leave the attempt unsized instead.
+        Ok(sized.validate().is_ok().then_some(sized))
     }
 
     /// The largest divergent-bucket factor digits of the targets at `eps`
-    /// ([`frobenius::divergent_factor_digits`]) and the projection order they
-    /// were read at.
+    /// ([`frobenius::divergent_factor_digits`]), the projection order they
+    /// were read at, and for the trace the seconds of the weights, the
+    /// preparation, the order-one basis, the projection order, the basis at
+    /// that order and the factor sums.
     ///
     /// The endpoint basis is evaluated at the working precision and only to
     /// the order the projection reads ([`frobenius::limit_projection_order`]).
@@ -111,17 +123,26 @@ impl PreparedFlow {
         eps: &Rational,
         options: &FlowOptions,
         context: &RunContext,
-    ) -> Result<(Option<f64>, usize)> {
+    ) -> Result<(Option<f64>, usize, [f64; 6])> {
+        let mut parts = [0.0; 6];
+        let mut started = std::time::Instant::now();
+        let mut lap = |part: usize| {
+            parts[part] = started.elapsed().as_secs_f64();
+            started = std::time::Instant::now();
+        };
         let weights = self.target_weights();
+        lap(0);
         let working = transport_profile::working_precision(options)?;
         let parameters =
             ahash::HashMap::from_iter([(Atom::var(self.family.epsilon), working.rational(eps))]);
         let preparation = self
             .frobenius_preparations
             .get(&self.system, false, context)?;
+        lap(1);
         let mut skeleton =
             preparation.evaluate_with_fixed_sums(working, &parameters, 1, context)?;
         self.lift_exponents(&mut skeleton, false)?;
+        lap(2);
         let order = frobenius::limit_projection_order(
             &skeleton,
             &weights,
@@ -129,6 +150,7 @@ impl PreparedFlow {
             self.system.variable,
             options.series_order,
         );
+        lap(3);
         let basis = if order <= 1 {
             skeleton
         } else {
@@ -138,6 +160,7 @@ impl PreparedFlow {
             self.lift_exponents(&mut basis, false)?;
             basis
         };
+        lap(4);
         let factor_digits = frobenius::divergent_factor_digits(
             &basis,
             &weights,
@@ -145,7 +168,8 @@ impl PreparedFlow {
             self.system.variable,
             &parameters,
         )?;
-        Ok((factor_digits, order))
+        lap(5);
+        Ok((factor_digits, order, parts))
     }
 }
 

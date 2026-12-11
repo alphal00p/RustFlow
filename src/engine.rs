@@ -8,6 +8,8 @@ use symbolica::prelude::*;
 
 mod endpoint_match;
 mod euclidean;
+#[cfg(test)]
+mod first_attempt_review_tests;
 mod frobenius_cache;
 mod infinity_match;
 mod streamed_bases;
@@ -774,15 +776,24 @@ impl PreparedFlow {
             #[cfg(test)]
             let room = room.filter(|_| !room_tests::NO_ROOM.with(std::cell::Cell::get));
             let (candidate, candidate_path) = match room {
+                // The unmoved start and its path are planned already, so a
+                // moved path that cannot be planned only loses the nearer
+                // match: the flow keeps its unmoved candidates. Only
+                // cancellation is passed on.
                 Some(radius) => {
-                    let (moved_path, moved) =
-                        plan_candidates(&compiled, &ray(&radius), &end, &source_outer)?;
-                    if moved.is_empty() {
-                        (candidate, None)
-                    } else {
-                        #[cfg(test)]
-                        room_tests::ROOM_MOVES.with(|moves| moves.set(moves.get() + 1));
-                        (moved, Some(moved_path))
+                    match plan_candidates(&compiled, &ray(&radius), &end, &source_outer) {
+                        Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        Err(_) => (candidate, None),
+                        Ok((moved_path, moved)) => {
+                            let moved = infinity_match::gaining_candidates(pt, &start, moved);
+                            if moved.is_empty() {
+                                (candidate, None)
+                            } else {
+                                #[cfg(test)]
+                                room_tests::ROOM_MOVES.with(|moves| moves.set(moves.get() + 1));
+                                (moved, Some(moved_path))
+                            }
+                        }
                     }
                 }
                 None => (candidate, None),

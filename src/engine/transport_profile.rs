@@ -106,6 +106,14 @@ pub(super) fn endpoint_check_digits(options: &FlowOptions) -> Result<u32> {
 /// that excess, rounded up; zero when the working precision already
 /// suffices. The transport precision changes only where the guard exceeds
 /// its scratch digits, and no tolerance or target changes.
+///
+/// The guard is capped at the working digits. The estimate only advises the
+/// first attempt, so it may at most double the working precision; a bucket
+/// that needs more is left to the retries, which size themselves from what
+/// the attempt reports. Without the cap an enormous finite factor sum (a
+/// weight `10^400 / eta` beside a constant sector) asked for hundreds of
+/// guard digits, and a larger one overflowed the precision and failed the
+/// evaluation with an error of the estimate's making.
 pub(super) fn divergent_bucket_guard(options: &FlowOptions, factor_digits: f64) -> Result<u32> {
     let working = options
         .digits
@@ -113,7 +121,7 @@ pub(super) fn divergent_bucket_guard(options: &FlowOptions, factor_digits: f64) 
         .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?;
     let excess = factor_digits + f64::from(endpoint_check_digits(options)?) - f64::from(working);
     Ok(if excess.is_finite() && excess > 0.0 {
-        excess.ceil().min(f64::from(u32::MAX / 4)) as u32
+        excess.ceil().min(f64::from(working)) as u32
     } else {
         0
     })

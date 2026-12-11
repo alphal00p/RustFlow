@@ -50,7 +50,7 @@
   - Effect (one D187 coordinate on one core, side by side with the previous binary): full infinity regenerations 31 to 2 and full endpoint bases 25 to 0, their 25 real-coordinate bases now streamed (infinity streams 187 to 212, endpoint streams 419 to 444, check streams 21 to 25); the Frobenius CPU is the same within the noise of the shared host, and the sample is the same in all printed digits (about 80).
   - Measured (16-worker production fits with the profiling build, cold caches, against 3c5853f6): full infinity regenerations 461 to 32 on D186 and 521 to 32 on D187 (the 32 left belong to a boundary its planning prefix cannot plan, two per sample), 6.3 to 2.7 and 12.2 to 8.8 CPU s, the full-basis matches after them 4.5 to 0.1 and 4.1 to 0.3 CPU s, and D186's 365 full endpoint bases (1.8 CPU s) gone; the Frobenius, boundary, endpoint and differential-equation phases together 432 to 416 (D186) and 601 to 568 (D187), within which single phases move by several CPU s with the shared host's load. The recurrence-plus-matching live bytes summed over the workers peak at 0.294 GB on D186 and 0.615 GB on D187 (0.245 and 0.509 at 9757d94a; the D187 peak is the remaining regenerations, 0.464 GB, and depends on how many workers' coincide). The fitted coefficients agree with the sealed references to 31.6 and 32.3 digits.
 - Solve the resonant orders of the real Frobenius recurrence in fixed-width arithmetic (`frobenius::recurrence::real_recurrence::resonant`): where the fixed-width recurrence met an order `k` at which `lambda + k` is an eigenvalue of the residue, it converted the right-hand sides to MPFR values, solved with `solve_any` and converted the solution back; it now runs the same elimination on the fixed-width values.
-  - Form: the same system as `resonant_next` (blocks `(lambda + k) I - R` coupled through the logarithms by `l + 1`, with as many extra logarithms as it takes to become consistent), the same Gauss-Jordan elimination as `solve_any` on a non-strict domain: in each column the pivot is the last row of largest magnitude, a column whose largest remaining magnitude is below `10^(-p / 4)` has no pivot, the system is inconsistent when a row left without a pivot has a right-hand side above `10^(-p / 4)`, and unknowns without a pivot are zero. Magnitudes and the tolerance are compared exactly in both, so the same values give the same decisions. Every update `a - f b` sums its two terms exactly and rounds once to `p` bits, as the MPFR kernel's `mul_sub`; the pivot row is multiplied by the reciprocal of its pivot rounded to `p` bits where the MPFR solver divides, one more rounding per entry. Values that leave `MAX_OPERAND_EXPONENT` restart the evaluation on the MPFR recurrence, as every other order does. A strict domain never sums in fixed width, and keeps the MPFR solver.
+  - Form: the same system as `resonant_next` (blocks `(lambda + k) I - R` coupled through the logarithms by `l + 1`, with as many extra logarithms as it takes to become consistent), the same Gauss-Jordan elimination as `solve_any` on a non-strict domain: in each column the pivot is the last row of largest magnitude, a column whose largest remaining magnitude is below `10^(-p / 4)` has no pivot, the system is inconsistent when a row left without a pivot has a right-hand side above `10^(-p / 4)`, and unknowns without a pivot are zero. Magnitudes and the tolerance are compared exactly in both, so the same values give the same decisions. Every update `a - f b` sums its two terms exactly and rounds once to `p` bits, where the MPFR kernel's `mul_sub` rounds the product and then the difference; the pivot row is multiplied by the reciprocal of its pivot rounded to `p` bits where the MPFR solver divides, one more rounding per entry. Values that leave `MAX_OPERAND_EXPONENT` restart the evaluation on the MPFR recurrence, as every other order does. A strict domain never sums in fixed width, and keeps the MPFR solver.
   - Effect on values: the solution differs from the MPFR solver's by rounding at `p` bits, amplified by the system's conditioning as in the MPFR solver; the pivot and consistency decisions are the same unless a magnitude lies within rounding of the tolerance, where the MPFR solver's own decision depends on the order of its roundings.
   - Tests (`frobenius::recurrence::real_recurrence::tests`): on 400 random real systems of sizes 2 to 10 (regular, with columns that are exact combinations of earlier ones, with ties of magnitude, consistent and inconsistent right-hand sides, values spread over `2^±10`), the fixed-width elimination makes the same consistency decision as `solve_any` and its solution is within `10^-60` of the MPFR one, relative to the largest unknown (a singular system has many solutions: agreement means the same pivots, with the unknowns without one zero); the real bases with resonant orders, solved either way, are within the same bound of a wider reference, and the fixtures take the fixed-width resonant solve.
   - Speed (one D186 coordinate on one core, side by side with the previous binary, transport 30.9 and 28.9 s): streamed endpoint bases 4.39 to 3.76 s, infinity bases 3.20 to 2.47 s, check bases 1.87 to 1.49 s, ordinary infinity prefix 1.76 to 0.99 s and other full bases 3.07 to 2.13 s; the sample is the same in all printed digits (about 80).
@@ -65,7 +65,7 @@
   - Measured (16-worker production fits of D186 and D187 with the profiling build, cold caches, against the real recurrence 8a46be62): D186 streamed endpoint bases 94.7 to 57.1 CPU s, infinity bases 86.3 to 45.3, check bases 33.2 to 27.3, and the Frobenius, boundary, endpoint and differential-equation phases together 557 to 487; D187 83.0 against 122.3, 45.8 against 88.6, 35.2 against 43.0, together 645 against 733. The recurrence-plus-matching live bytes summed over the workers peak at 0.245 GB on D186 (0.325 before the real recurrence) and 0.509 GB on D187 (0.651), of which the infinity regenerations 0.362 GB. The fitted coefficients agree with the sealed 50e62768 references to 31.6 (D186) and 32.3 (D187) digits (20 requested).
 - Run the numerical Frobenius recurrence of a real sample in fixed-width arithmetic (`frobenius::real_recurrence`, on `numeric::fixed`) for the domains with fixed-width sums: the streamed infinity, check and endpoint bases are generated without allocating or rounding per operation.
   - Form: at a real `epsilon` sample every coefficient of the recurrence is real (the polynomial rows, the residue, the exponents, the leading vectors and the basis transformation; 4,052,488 real row orders and no complex one in the D186 and D187 fits), and the MPFR recurrence carried exactly zero imaginary parts through every operation. The coefficients are held as `Real<L>` at the working width (`L = ceil(p / 64)`, 2 to 16 limbs) and every value is one sum of exact products rounded once (`Acc`): the right-hand side of a row, log and order together with the triangular solve's `-(l + 1) next`, off-block and unit-lower forward terms of `(lambda + k) I - R` (factored per diagonal block with MPFR's partial pivoting); the back substitution; the quotient by the rounded reciprocal of the pivot; and each transformed entry over all the normal orders that reach it.
-  - Error bound: each sum of `T` stored products is within `(1 + (1 + u)(L + 1) T 2^-62) u Σ |a| |b|` of the exact one, at most `2u Σ |a| |b|` within `MAX_SUM_WORK`; the quotient `round(t · round(1 / U_rr))` of a rounded numerator is within `(2 + u) u |t / U_rr|` of `t / U_rr`. The MPFR recurrence rounds every product and partial sum (about `(T + 1) u Σ |a| |b|`) and every division (`u |t / U_rr|`), so the coefficients have error bounds of the same form and size, and they differ from the MPFR ones in the last bits.
+  - Error bound: each sum of `T` stored products is within `(1 + (1 + u)(L + 1) T 2^-62) u Σ |a| |b|` of the exact one, at most `2u Σ |a| |b|` within `MAX_SUM_WORK`; the quotient `round(t · round(1 / U_rr))` of a rounded numerator is within `(2 + u + (1 + u)^2 (L + 1) 2^-62) u |t / U_rr|`, at most `3u |t / U_rr|`, of `t / U_rr` (the product goes through the sum of one term; an earlier statement of `(2 + u) u` left its truncation out, and no code reads the bound). The MPFR recurrence rounds every product and partial sum (about `(T + 1) u Σ |a| |b|`) and every division (`u |t / U_rr|`), so the coefficients have error bounds of the same form and size, and they differ from the MPFR ones in the last bits.
   - Decisions and zeros: the resonance test, the MPFR solve of a resonant order (from the rounded right-hand side), the pivots and the dropping of a trailing logarithm row (every entry below the domain's tolerance, compared exactly) are those of the MPFR recurrence. A coefficient that no term reaches stays an exact zero; a cancelling sum of nonzero products can be an exact zero in one recurrence and a nonzero below the rounding in the other, so the recurrence serves only `evaluate_with_fixed_sums` and the streamed bases, whose readers judge coefficients against tolerances. `evaluate` and `evaluate_endpoint` keep the MPFR recurrence and give the same bits.
   - Fallback: a complex or nonconvertible input, a width outside 2 to 16 limbs, an exponent beyond `MAX_OPERAND_EXPONENT` or a sum beyond `MAX_SUM_WORK` runs the MPFR recurrence before the sink has seen anything; a solved value outside the exponent range restarts the sink (`BasisSink::restart`, which the streamed digest implements) on the MPFR recurrence.
   - Tests (`frobenius::real_recurrence::tests`): on the stepped and reuse fixtures at 30, 40 and 100 digits and orders 6 to 40, every coefficient of order `k` of the fixed and of the MPFR basis is within `2^(13 - p + bitlen(k + 1))` of a reference 256 bits wider, relative to the largest reference coefficient of its column through order `k`; structural zeros stay exact and imaginary parts zero; complex samples and the MPFR-sum domains never run it (same bits as with it disabled); a value forced out of range restarts the digest and the full basis onto the MPFR bits; four threads compute the same bits; the block solve agrees with the MPFR block solve to `10^-85` at 300 bits; exact magnitude comparisons and integer conversion.
@@ -117,6 +117,91 @@
 ### Fixed
 - The symbolic graph table's eviction (`SymbolicDags::evict`) subtracts an entry's bytes from its running totals with `saturating_sub` (from a review). An entry's memo can grow between the pass that sums the totals and the pass that sheds it, so a plain subtraction could underflow (a panic in debug builds, a wrapped total that sheds everything in release builds).
 - A level whose wait for a generic domain search started ahead ends with a cancellation no longer searches that domain again (from a review). `prepare_level` re-checks the cancellation after `AheadGenerics::take` returns nothing, in its map over two or more sectors and after a level of one sector; before, the map ran `Bank::search_generic` on the spot and a one-sector level left the search to the sector's own preparation, a search that does not look at the cancellation (up to 24 s on D187). Test: `native::level_tests::a_cancelled_wait_for_a_search_started_ahead_searches_nothing_again` (levels of one and two sectors whose searches started ahead wait for the cancellation: the level reports `Cancelled` and no bank has a domain installed).
+- First-attempt guard and infinity-match room: fixes from an independent review of both.
+  - The first-attempt guard for divergent endpoint buckets is capped at the working digits (`digits + guard_digits`).
+    The rule `ceil(log10(F_b / F_0) + e - w)` had no upper limit: a target weight `10^400 / eta + 3` on a constant
+    sector asked for 383 more digits, and `10^2000000 / eta + 3` gave sized options that passed validation and then
+    failed the evaluation with `precision overflow` before any of its own work, an error that is not retried. A first
+    attempt now runs at no more than twice the working digits; a bucket that needs more fails its check as an unsized
+    attempt does, and the precision retry decides. An estimate that fails, a rule that fails and sized options that do
+    not validate all leave the first attempt unsized, so the estimate never decides how an evaluation fails. The guards
+    chosen on D186 (0) and D187 (11 to 18 digits) are below the cap.
+  - A moved infinity-match retreat is kept only when its matching point is nearer than the unmoved outer start by
+    more than the room gain, a factor two (`infinity_match::gaining_candidates`). Moved candidates lie at one and
+    four matching ratios, so for an unmoved start between two and four ratios the farther one (ratio 8, start at 24
+    radii: candidate at 32) started at or beyond that start; had the nearer one been rejected and it accepted, the
+    flow would have been transported from farther out than without the room. The sized match of a moved start is
+    always kept, the retreat only beyond eight ratios.
+  - A planning error on the moved path falls back to the unmoved candidates and path, as a start without room
+    does; only cancellation is passed on.
+  - Tests (`engine::first_attempt_review_tests`, adapted from the review): the cap for weights of `10^400` and
+    `10^2000000` and the same end of the evaluation with and without the rule; every kept retreat is more than twice
+    nearer than the unmoved start; a start with any candidate is never moved (28,000 start and ratio pairs); a retry after a sized attempt is
+    never below the unsized retry (guards 0 to 400 on five profiles); an unsized flow is bit-identical whether the
+    estimate ran before, after or never; a single large pole on a real flow is not sized.
+  - Known limits from the review, unchanged. `Ambiguity::resolve` calls a smaller ambiguous bucket zero when it fell
+    by half the added digits since the earlier attempt; beside a sized bucket the first attempt's noise is lower, so a
+    persistent residue that the unsized retry resolved as zero (`10^-60` under `10^-40` of noise) can now be seen
+    again and rejected with an accuracy error instead. The sized bucket itself is never ambiguous. The per-sample
+    memo key carries the problem, epsilon and precision bits but not the options: a child reached by two sizing
+    chains with the same total can get series orders differing by one, the first one computed is kept, and values
+    then depend on sibling order at the rounding level, never within the requested digits. Retries already had this.
+  - What the estimate costs, measured after the review asked (D186, 16 workers, `first_attempt` trace records, which
+    now carry the seconds of each step): 2,953 estimates take 67 s in all (102 s in a run under heavier host load).
+    Of these, 43.5 s are the exact Frobenius preparation of the endpoint system and a part of the 17.2 s of the
+    order-one basis are its exact rows; the endpoint expansion needs both and finds them built, so they are work
+    done earlier, not added. The estimate's own work is the order-one recurrence, the basis at a projection order
+    above one (3.8 s) and the factor sums (1.7 s): at most 23 s over the 16 workers, under 1.5 s on a sample's
+    path. Every guard on D186 is 0. No rule to skip estimates was added.
+- Univariate exact replay and family cost policy: fixes from an independent review of both, which found no
+  exactness defect in the kernel or the policy.
+  - The factors of a denominator are ordered by degree and then coefficients before they enter the table of bases
+    (`univariate::factor`). Symbolica lists the factors of one polynomial in an order that varies between calls, so
+    the numbering of the bases varied from run to run. No value depends on the numbering, but the test
+    `lazy_backward_rows_make_each_coefficient_once` compared values of two separately built tables and failed in 11
+    of 24 runs.
+  - A numerator or base of degree 65536 or more is refused with a limit error when a row is converted to an
+    expression (`Converter::atom`); the exponent was cast to sixteen bits and would have wrapped. Not reachable at
+    present sizes (degree bounds of 15 on D186).
+  - The report of an exact replay names why its modular attempt was skipped (`ReplayReport::skip`): measured
+    costlier, an attempt of its family declined, another replay of the family measuring it, or admitted as an exact
+    replay. The last two cases and a family decline were all printed as "measured costlier".
+  - The module documentation states what the uniqueness proof checks and what it takes from Symbolica: bases are
+    checked to be primitive with a positive leading coefficient and positive degree and to multiply back to their
+    denominator; that they are irreducible is Symbolica's factorization, as for the generic rows. The arithmetic
+    does not use it, so values are exact either way; only the identity of the expression with the generic row
+    rests on it.
+  - Tests adopted from the review: 800 random sums of products with coefficients up to 2,000 bits, degree 30 and
+    12 adversarial bases against cross-multiplication, independently checked invariants and Symbolica's factorized
+    form (`univariate::differential`); graphs whose bases have equal images modulo the filter prime, a leading
+    coefficient that vanishes there, or factor only on the fiber; coefficients that are each in one variable but
+    not the same one; the word sentinel, regulator degrees beyond a byte and coefficients wider than a word of the
+    parsed terms.
+  - Known limits from the review, unchanged. The scan that rejects a non-scalar coefficient on an edge no row
+    retains runs only for a modular attempt and the generic fallback, so a graph with one would give rows on the
+    direct path and an error on the others; no graph of the reducer has one. The footprint of a snapshot does not
+    count its parsed-coefficient cache. The claim and deferral of a family's single unmeasured attempt in
+    `replay_admitted` have state-machine tests only: no test holds a probe while another replay of the family runs
+    through the backend, or checks its release after a failed or cancelled holder.
+- Fixed-width real Frobenius recurrence: corrections from an independent review, which found no code defect.
+  - The stated bound of the quotient by a rounded reciprocal left out the truncation of its one-product sum. It is
+    `(2 + u + (1 + u)^2 (L + 1) 2^-62) u |t / U_rr|`, at most `3u |t / U_rr|`, not `(2 + u) u |t / U_rr|` (module
+    documentation and the entry below). No code reads the bound: the accuracy of a basis is accounted afterwards,
+    by its defect check and check points.
+  - The fused update `round(a - f b)` of the resonant elimination is more accurate than the MPFR kernel's `mul_sub`,
+    which rounds the product and then the difference; the entry below said they were alike.
+  - Tests adopted from the review (`frobenius::recurrence::real_recurrence::width_tests`): the fixed-width basis
+    against the MPFR one and a reference 256 bits wider at 65, 128, 129, 192, 256, 259 (the production width), 320,
+    448, 512, 640 and 1024 bits, with errors within `2^(13 + log2(k + 1))` units of the last place from 128 bits,
+    the same logarithm counts and exact structural zeros; a digest that retains coefficients gives the full basis
+    bit for bit and, after a forced restart at order 5, the MPFR stream's retained values.
+  - Known gaps from the review, unchanged. No test places a pivot or a right-hand side within a few units of the
+    `10^(-p/4)` tolerance of the resonant elimination, where the fixed-width and the MPFR decision may differ
+    because the MPFR decision itself depends on its roundings there. The branches of
+    `RecursiveBoundary::plan_retained` that fall back to the complete basis (a plan that is not a region plan, an
+    error other than a retention miss) and a precision-refined match after a retained plan have no test. A complex
+    sample or an unsupported width compiles the polynomial rows before it declines to the MPFR recurrence, which
+    repeats that work; production samples are real.
 - A generic domain search started ahead (`native::parallel::Ahead`) is waited for only until cancellation, and one
   that panicked without being used is reported. Both from a review of the board's background shares.
   - `Ahead::take` waited on its condition variable without a timeout for an item another thread was running, without

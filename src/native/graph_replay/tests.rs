@@ -909,3 +909,72 @@ fn replays_of_one_set_share_their_layout_while_held() {
     // The next replay lays out again, the same way.
     assert_eq!(rows(prepare(&groups), (1, 10)), alone((1, 10)));
 }
+
+/// Bases with equal images modulo the filter prime, a leading coefficient
+/// that vanishes there, a base reducible modulo every prime, bases that
+/// factor or coincide only on the fiber, and a wide coefficient. From an
+/// independent review.
+const FILTER_ADVERSARIES: [&str; 16] = [
+    "1",
+    "-3/7",
+    "x",
+    "1/(x-1)",
+    "1/(x+4294967290)",
+    "(x-1)/(x+4294967290)^2",
+    "(x+4294967290)/(x-1)^2",
+    "1/(4294967291*x+1)",
+    "(4294967291*x+1)/(x-1)",
+    "1/(x^4+1)",
+    "(x^2+1)/(x^4+1)^2",
+    "1/(x^2-eps^2)",
+    "(x-eps)/(x+eps)^3",
+    "eps*x/(x^2-2*eps*x+eps^2)",
+    "(x^4+1)*(x-1)/(10*x+1)",
+    "340282366920938463463374607431768211457*x/(eps*x-1)",
+];
+
+/// A base whose modular filter cannot reject a non-multiple is still
+/// divided out only when it divides exactly.
+#[test]
+fn filter_colliding_and_fiber_factored_bases_match_the_expander() {
+    for seed in 0..6 {
+        let (graph, top) = random_graph(seed + 900, 10, 6, 8, 3, &FILTER_ADVERSARIES);
+        assert_matches(&graph, &top, &FIBERS[..3]);
+    }
+}
+
+/// Coefficients that are each in one variable, but not the same one, never
+/// reach the univariate arithmetic.
+#[test]
+fn separately_univariate_coefficients_in_two_variables_match_the_expander() {
+    let two = graph(
+        rules(&[
+            (10, &[(8, "1/(x+1)"), (9, "1/(y+1)")]),
+            (9, &[(1, "y"), (2, "1/(y-1)")]),
+            (8, &[(1, "1/(x+eps)"), (2, "x"), (9, "eps")]),
+        ]),
+        &[],
+    );
+    assert_matches(&two, &[i(10), i(8)], &FIBERS);
+}
+
+/// The word sentinel of the parsed terms, a regulator degree beyond a byte,
+/// and coefficients wider than a word.
+#[test]
+fn parsed_term_limits_match_the_expander() {
+    const LIMITS: [&str; 9] = [
+        "1",
+        "x",
+        "-9223372036854775808*x/(x-eps)",
+        "(x-9223372036854775808)/(9223372036854775807*x+eps)",
+        "eps^300*x/(x+1)",
+        "x^2/(eps^255*x+1)",
+        "(x+eps)^7/(x-eps)^9",
+        "-170141183460469231731687303715884105728/(x+2*eps)",
+        "(18446744073709551616*x-1)/(x^2+eps^2)",
+    ];
+    for seed in 0..4 {
+        let (graph, top) = random_graph(seed + 950, 8, 4, 6, 3, &LIMITS);
+        assert_matches(&graph, &top, &FIBERS[..2]);
+    }
+}

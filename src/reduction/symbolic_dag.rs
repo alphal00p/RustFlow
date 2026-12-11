@@ -277,15 +277,22 @@ impl DagEntry {
 
     /// The budget of a replay of `key` about to start, claiming the
     /// family's single unmeasured modular attempt if it would make it
-    /// ([`ReplayCost::claim`]); a claim is released by [`Self::release_probe`].
+    /// ([`ReplayCost::claim`]), and why that budget skips the modular replay
+    /// if it does; a claim is released by [`Self::release_probe`].
     fn claim_budget(
         &self,
         key: [u8; 32],
         eligible: impl FnOnce(ReplayBudget) -> bool,
-    ) -> Result<(ReplayBudget, crate::native::Probe)> {
+    ) -> Result<(ReplayBudget, crate::native::Probe, crate::native::Skipped)> {
         let mut costs = self.costs.lock().map_err(poisoned)?;
         let (cost, family) = costs.set(key);
-        Ok(cost.claim(family, eligible))
+        let skipped = cost.skipped_in(*family);
+        let (budget, probe) = cost.claim(family, eligible);
+        let skipped = match probe {
+            crate::native::Probe::Deferred => crate::native::Skipped::Deferred,
+            _ => skipped,
+        };
+        Ok((budget, probe, skipped))
     }
 
     fn release_probe(&self) {
@@ -1244,17 +1251,18 @@ impl<'a> DagBackend<'a> {
         // replay admitted for the working set of an exact replay replays
         // exactly, whatever the budget became meanwhile: like every budget,
         // this chooses the path only.
-        let (budget, probe) = if prepared.attempts_modular(mode, budget.get()) {
+        use crate::native::{Probe, Skipped};
+        let (budget, probe, skipped) = if prepared.attempts_modular(mode, budget.get()) {
             entry.claim_budget(key, |budget| prepared.attempts_modular(mode, budget))?
         } else {
             let (cost, family) = entry.cost(&key)?;
             let budget = cost.budget_in(family);
             if !prepared.attempts_modular(mode, budget) {
-                (budget, crate::native::Probe::None)
+                (budget, Probe::None, cost.skipped_in(family))
             } else if family.probing && !cost.measured_modular() {
-                (ReplayBudget::Skip, crate::native::Probe::Deferred)
+                (ReplayBudget::Skip, Probe::Deferred, Skipped::Deferred)
             } else {
-                (ReplayBudget::Skip, crate::native::Probe::None)
+                (ReplayBudget::Skip, Probe::None, Skipped::Admitted)
             }
         };
         struct Claim<'a>(&'a DagEntry, bool);
@@ -1268,7 +1276,7 @@ impl<'a> DagBackend<'a> {
         let claim = Claim(entry, probe == crate::native::Probe::Claimed);
         let (replays, mut report) =
             prepared.replay(fiber, self.profile.substitution, context, mode, budget)?;
-        report.deferred = probe == crate::native::Probe::Deferred;
+        report.skip = report.skipped.then_some(skipped);
         if replays.iter().all(|r| matches!(r, RawReplay::Reduced(_))) {
             entry.record_cost(key, &report)?;
         }

@@ -209,6 +209,34 @@ pub(super) fn matching_room(
     (outer >= worthwhile && outer < room && room.is_finite()).then_some(room)
 }
 
+/// The candidates planned from the moved radius of [`matching_room`] that
+/// are worth taking from the unmoved `start`: the sized match, and a retreat
+/// whose matching point lies nearer than `1 / ROOM_GAIN` of the way out.
+///
+/// The moved radius admits the sized match and one retreat, at `ratio` and
+/// `RETREAT_FACTOR * ratio` outer source radii, whatever the unmoved start.
+/// The window of [`matching_room`] puts the sized match about `ROOM_GAIN`
+/// times nearer than the start or more. For a start within `ROOM_GAIN *
+/// RETREAT_FACTOR * ratio` radii the retreat lies within a factor
+/// `ROOM_GAIN` of the start or beyond it. Accepting it would transport from
+/// hardly nearer, or from farther out, than without the room, where the
+/// absolute part of the chart budget is a larger relative error for a
+/// decaying component: such a retreat is dropped, and without the sized
+/// match the transport starts at the unmoved start.
+pub(super) fn gaining_candidates(
+    p: Precision,
+    start: &C,
+    moved: Vec<MatchingPoints>,
+) -> Vec<MatchingPoints> {
+    let outer = p.norm(start);
+    moved
+        .into_iter()
+        .enumerate()
+        .filter(|(index, candidate)| *index == 0 || p.norm(&candidate.start) * ROOM_GAIN < outer)
+        .map(|(_, candidate)| candidate)
+        .collect()
+}
+
 /// Candidate matching points, nearest first: the sized ratio (at least 8,
 /// lowered if its reference point would leave the guard-dominated exterior
 /// prefix of the contour, where both points stay below one eighth of the
