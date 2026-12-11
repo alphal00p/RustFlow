@@ -116,8 +116,13 @@ impl Fractions {
             .collect()
     }
 
-    /// The normalized atom `f.together().cancel()` of the function `f`.
+    /// The normalized atom `f.together().cancel()` of the function `f`. A
+    /// constant is written as its number, which `together` and `cancel`
+    /// leave as it is.
     pub(crate) fn write(f: &Fraction) -> Atom {
+        if f.is_constant() {
+            return f.to_expression();
+        }
         f.to_expression().together().cancel()
     }
 

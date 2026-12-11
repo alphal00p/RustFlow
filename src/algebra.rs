@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use symbolica::prelude::*;
 
 mod fractions;
-use fractions::Fractions;
+pub(crate) use fractions::{Fraction, Fractions};
 
 fn exact_atom_field() -> symbolica::domains::atom::AtomField {
     symbolica::domains::atom::AtomField {
