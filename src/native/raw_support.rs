@@ -755,4 +755,91 @@ mod tests {
             .map(|(node, _)| node.clone())
             .collect()))
     }
+
+    /// From an independent review: a coefficient nonzero exactly but
+    /// divisible by both primes of the images vanishes in both, so the
+    /// support pass drops the leaf behind it, which the exact pass would
+    /// search. That leaf is never marked searched, so a replay through the
+    /// graph such a build leaves reports it uncovered (the table then extends
+    /// the graph with it as a direct target) and never returns it as a
+    /// master; a target that does not reach it still replays.
+    #[test]
+    fn a_leaf_lost_to_both_images_is_reported_uncovered_by_replays() {
+        use super::super::graph_replay::{ReplayBudget, ReplayMode, replay_graph};
+        use super::super::raw_graph::RawGraph;
+        use super::super::substitution::ExactSubstitution;
+        use super::super::{EpsilonFiber, RawReplay};
+        use crate::RunContext;
+        use crate::reduction::Reduction;
+
+        const UNLUCKY: &str = "2147483647*1000000007";
+        let eps = atom("eps").get_symbol().unwrap();
+        let value = Rational::from((1, 11));
+        let fiber = EpsilonFiber {
+            symbol: eps,
+            value: value.clone(),
+        };
+        for coefficient in [
+            UNLUCKY.to_owned(),
+            format!("{UNLUCKY}*(eps+3)"),
+            format!("x*{UNLUCKY}/(eps-5)"),
+        ] {
+            // 10 -> c [1] + [2], 11 -> x [2]; c is nonzero on the fiber.
+            let rules: BTreeMap<Integral, LinearCombination> = [
+                (i(10), vec![(i(1), atom(&coefficient)), (i(2), atom("1"))]),
+                (i(11), vec![(i(2), atom("x"))]),
+            ]
+            .into_iter()
+            .map(|(lhs, terms)| (lhs, terms.into_iter().collect()))
+            .collect();
+            // The false zero: the exact support is {1, 2}.
+            assert_eq!(
+                support(&rules, &[i(10), i(11)], 0, (eps, &value)),
+                Ok(BTreeSet::from([i(2)])),
+                "{coefficient}"
+            );
+            // What the raw build leaves: [2] searched without a rule (a
+            // master), [1] never searched.
+            let reduction = Reduction {
+                rules,
+                residuals: vec![i(2)],
+                nonzero_conditions: Vec::new(),
+            };
+            let graph = RawGraph::new(reduction, BTreeSet::from([i(10), i(11), i(2)])).unwrap();
+            for substitution in [
+                ExactSubstitution::TerminalLimit(usize::MAX),
+                ExactSubstitution::TerminalLimit(0),
+                ExactSubstitution::Adaptive,
+                ExactSubstitution::TerminalLimit(3),
+            ] {
+                for mode in [ReplayMode::Exact, ReplayMode::Modular { minimum_nodes: 0 }] {
+                    let replay = |target: i16| {
+                        replay_graph(
+                            &graph,
+                            &[i(target)],
+                            &fiber,
+                            substitution,
+                            &RunContext::default(),
+                            mode,
+                            ReplayBudget::default(),
+                        )
+                        .unwrap()
+                        .0
+                    };
+                    match replay(10) {
+                        RawReplay::Uncovered(leaves) => {
+                            assert_eq!(leaves, BTreeSet::from([i(1)]), "{coefficient} {mode:?}")
+                        }
+                        RawReplay::Reduced(..) => panic!(
+                            "{coefficient} {mode:?}: an unsearched leaf was returned as a master"
+                        ),
+                    }
+                    assert!(
+                        matches!(replay(11), RawReplay::Reduced(..)),
+                        "{coefficient} {mode:?}"
+                    );
+                }
+            }
+        }
+    }
 }

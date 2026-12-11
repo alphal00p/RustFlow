@@ -970,6 +970,15 @@
   eps = 1/160000 (guard 160, order 80): identical values to 57/66 digits, transport 353 s -> 225 s and 729 s -> 436 s.
 
 ### Added
+- A test that a leaf lost to a false zero in both finite-field images is never returned as a master. A coefficient
+  that is nonzero exactly but divisible by both primes of the raw build's images vanishes in both, so the support pass
+  drops the leaf behind it and the build never searches it. From an independent review:
+  `native::raw_support::tests::a_leaf_lost_to_both_images_is_reported_uncovered_by_replays` builds the graph such a
+  build leaves (coefficients `2147483647*1000000007`, times `eps+3`, and `x/(eps-5)`) and replays it exactly and
+  modularly with four substitution settings: the target that reaches the lost leaf is reported `Uncovered` with that
+  leaf, which the table then searches as a direct target, and a target that does not reach it still replays. Not
+  covered: a false zero inside a real build driven through `reduce_shared`'s extension loop, which would need a test
+  hook to force one.
 - Chart measurements on real production transports: `ode::transport_capture` writes and reads self-contained snapshots of one certified transport (exact source rows with their numeric parameter values and nonzero domains, boundary data, waypoints and the options that select the chart and its checks; nothing in the solver writes them unless a measurement build adds an explicit call to `write`), and the ignored test `ode::chart_bench::chart_split_on_captured_transports` replays a directory of them (`RUSTFLOW_CHART_CAPTURES`, `RUSTFLOW_CHART_REPS`) and times each accepted chart piece by piece on the thread CPU clock: row set-up, the MPFR and the fixed-width recurrence, the recurrence certificate, the conditioning chart and one complete trial, plus the whole transport with either generator. `RUSTFLOW_CHART_ONLY=kernel` (or `fixed`) repeats only that recurrence, for a clean profile of the generator.
 - `RUSTFLOW_DAG_DUMP=<directory>` records every request a shared symbolic-graph backend receives, one JSON line per
   request in `<directory>/<family label>.jsonl`: the family (Symbolica atoms in their exported binary form, hex
