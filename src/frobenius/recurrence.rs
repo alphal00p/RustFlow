@@ -420,6 +420,12 @@ impl PreparedFrobenius {
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
         };
+        #[cfg(feature = "native")]
+        if domain.fixed_sums
+            && let Some(basis) = self.real_full_basis(&domain, order, context)?
+        {
+            return Ok(basis);
+        }
         let normal = self.recurrence_normal(&domain, order, context)?;
         let columns = self.transform_recurrence(&domain, normal, order, context)?;
         Ok(FrobeniusBasis {
@@ -490,7 +496,72 @@ impl PreparedFrobenius {
     }
 }
 
+/// Whole columns of a streamed basis, by basis index.
+#[cfg(feature = "native")]
+struct Collect {
+    columns: Vec<Vec<Vec<Vec<C>>>>,
+}
+
+#[cfg(feature = "native")]
+impl super::stream::BasisSink for Collect {
+    fn order(&mut self, column: usize, k: usize, rows: &[Vec<C>]) -> Result<()> {
+        let coefficients = self
+            .columns
+            .get_mut(column)
+            .filter(|coefficients| coefficients.len() == k)
+            .ok_or_else(|| Error::Numerical("Frobenius column order out of sequence".into()))?;
+        coefficients.push(rows.to_vec());
+        Ok(())
+    }
+
+    fn restart(&mut self) -> bool {
+        for column in &mut self.columns {
+            column.clear();
+        }
+        true
+    }
+}
+
 impl PreparedFrobenius {
+    /// [`Self::numerical_recurrence`] in fixed-width real arithmetic
+    /// ([`real_recurrence`]), or `None` when it does not apply. A
+    /// transformation that does not evaluate leaves its error to the MPFR
+    /// recurrence, which raises it after its own.
+    #[cfg(feature = "native")]
+    fn real_full_basis(
+        &self,
+        domain: &NumericalDomain<'_>,
+        order: usize,
+        context: &RunContext,
+    ) -> Result<Option<FrobeniusBasis>> {
+        let Ok(terms) = self.transform_terms(domain, order, context) else {
+            return Ok(None);
+        };
+        let n = self.source.matrix.len();
+        let mut collect = Collect {
+            columns: vec![Vec::new(); n],
+        };
+        match real_recurrence::run(self, domain, order, context, &terms, &mut collect)? {
+            real_recurrence::Outcome::Done => {}
+            real_recurrence::Outcome::NotReal | real_recurrence::Outcome::Restarted => {
+                return Ok(None);
+            }
+        }
+        let exponents = self.eigenspaces.iter().flat_map(|space| {
+            std::iter::repeat_n(transformed_exponent(&space.exponent, terms.low), space.leading.len())
+        });
+        Ok(Some(FrobeniusBasis {
+            columns: exponents
+                .zip(collect.columns)
+                .map(|(exponent, coefficients)| FrobeniusColumn {
+                    exponent,
+                    coefficients,
+                })
+                .collect(),
+            precision: domain.p,
+        }))
+    }
+
     fn numerical_domain<'a>(
         p: Precision,
         values: &'a ahash::HashMap<Atom, C>,
@@ -555,6 +626,15 @@ impl PreparedFrobenius {
         sink: &mut dyn super::stream::BasisSink,
     ) -> Result<()> {
         let domain = Self::numerical_domain(p, values, strict, prepared_rows, admission);
+        // A real evaluation with fixed-width sums runs in fixed-width real
+        // arithmetic ([`real_recurrence`]); the sink then has the whole basis.
+        #[cfg(feature = "native")]
+        if domain.fixed_sums {
+            match real_recurrence::run(self, &domain, order, context, terms, sink)? {
+                real_recurrence::Outcome::Done => return Ok(()),
+                real_recurrence::Outcome::NotReal | real_recurrence::Outcome::Restarted => {}
+            }
+        }
         let mut stage = TransformStream {
             domain: &domain,
             terms,
@@ -941,47 +1021,7 @@ impl PreparedFrobenius {
                                     }
                                     matrix
                                 });
-                                let mut result = None;
-                                for extra in 0..=n {
-                                    context.cancellation.check()?;
-                                    let count = *logs + extra;
-                                    let size = n.checked_mul(count).ok_or_else(|| {
-                                        Error::Limit("Frobenius resonant dimension overflow".into())
-                                    })?;
-                                    domain.preflight_matrix(size)?;
-                                    let mut system = vec![vec![domain.zero(); size]; size];
-                                    for l in 0..count {
-                                        for i in 0..n {
-                                            for j in 0..n {
-                                                system[l * n + i][l * n + j] = m[i][j].clone();
-                                            }
-                                            if l + 1 < count {
-                                                system[l * n + i][(l + 1) * n + i] =
-                                                    domain.integer((l + 1) as i64);
-                                            }
-                                        }
-                                    }
-                                    let mut extended = rhs.clone();
-                                    extended.resize(count, vec![domain.zero(); n]);
-                                    match domain.solve_singular(
-                                        system,
-                                        extended.into_iter().flatten().collect(),
-                                        context,
-                                    ) {
-                                        Ok(flat) => {
-                                            result = Some(flat.chunks(n).map(|r| r.to_vec()).collect());
-                                            break;
-                                        }
-                                        Err(Error::Numerical(_)) => continue,
-                                        Err(e) => return Err(e),
-                                    }
-                                }
-                                next = result.ok_or_else(|| {
-                                    Error::Numerical(
-                                        "resonant recurrence did not close with sufficient logarithms"
-                                            .into(),
-                                    )
-                                })?;
+                                next = resonant_next(domain, m, &rhs, *logs, n, context)?;
                             } else {
                                 if solver.is_none() {
                                     let residue = prepared_residue
@@ -1093,6 +1133,48 @@ impl PreparedFrobenius {
         }
         Ok(false)
     }
+}
+
+/// The solution of a resonant order: the system of `m = (lambda + k) I - R`
+/// coupled through the logarithms, with `extra` more logarithms than `rhs`
+/// until it closes.
+fn resonant_next<D: CoefficientDomain>(
+    domain: &D,
+    m: &[Vec<D::Scalar>],
+    rhs: &[Vec<D::Scalar>],
+    logs: usize,
+    n: usize,
+    context: &RunContext,
+) -> Result<Vec<Vec<D::Scalar>>> {
+    for extra in 0..=n {
+        context.cancellation.check()?;
+        let count = logs + extra;
+        let size = n
+            .checked_mul(count)
+            .ok_or_else(|| Error::Limit("Frobenius resonant dimension overflow".into()))?;
+        domain.preflight_matrix(size)?;
+        let mut system = vec![vec![domain.zero(); size]; size];
+        for l in 0..count {
+            for i in 0..n {
+                for j in 0..n {
+                    system[l * n + i][l * n + j] = m[i][j].clone();
+                }
+                if l + 1 < count {
+                    system[l * n + i][(l + 1) * n + i] = domain.integer((l + 1) as i64);
+                }
+            }
+        }
+        let mut extended = rhs.to_vec();
+        extended.resize(count, vec![domain.zero(); n]);
+        match domain.solve_singular(system, extended.into_iter().flatten().collect(), context) {
+            Ok(flat) => return Ok(flat.chunks(n).map(|r| r.to_vec()).collect()),
+            Err(Error::Numerical(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Numerical(
+        "resonant recurrence did not close with sufficient logarithms".into(),
+    ))
 }
 
 /// An exponent that is a complex rational number.
@@ -1442,6 +1524,10 @@ fn rhs_for_domain(
 #[cfg(feature = "native")]
 #[path = "fixed_rhs.rs"]
 mod fixed_rhs;
+
+#[cfg(feature = "native")]
+#[path = "real_recurrence.rs"]
+mod real_recurrence;
 
 /// [`polynomial_rhs`] for numerical coefficients, with each row's sums held
 /// in [`kernel`](crate::numeric::kernel) registers: the same products, sums

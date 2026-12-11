@@ -36,6 +36,11 @@ pub(crate) trait BasisSink {
     fn column(&mut self, _column: usize) -> Result<()> {
         Ok(())
     }
+    /// Forget every order received, for the basis to stream again from
+    /// the start; `false` if the sink cannot.
+    fn restart(&mut self) -> bool {
+        false
+    }
 }
 
 /// A full numerical basis ready to stream: the recurrence's rows and the
@@ -788,6 +793,28 @@ impl Digest {
 }
 
 impl BasisSink for Digest {
+    fn restart(&mut self) -> bool {
+        let n = self.n;
+        self.prefix = vec![Vec::new(); n];
+        self.lengths = vec![0; n];
+        self.finished = vec![false; n];
+        self.dimensions = false;
+        self.nonfinite = false;
+        for state in &mut self.points {
+            state.columns = (0..n).map(|_| None).collect();
+        }
+        for state in &mut self.defects {
+            state.columns = (0..n).map(|_| None).collect();
+        }
+        if let Some((_, columns)) = &mut self.retained {
+            for column in columns {
+                column.dense.clear();
+                column.tail.clear();
+            }
+        }
+        true
+    }
+
     fn order(&mut self, column: usize, k: usize, rows: &[Vec<C>]) -> Result<()> {
         let n = self.n;
         if column >= n || k != self.lengths[column] {

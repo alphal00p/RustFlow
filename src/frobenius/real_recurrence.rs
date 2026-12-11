@@ -1,0 +1,924 @@
+//! The numerical Frobenius recurrence of a real system in fixed-width
+//! arithmetic ([`crate::numeric::fixed`]).
+//!
+//! At a real parameter sample every coefficient of the recurrence is real:
+//! the polynomial rows, the residue, the exponents, the leading vectors and
+//! the basis transformation. The MPFR recurrence then carries exactly zero
+//! imaginary parts through every complex operation, and allocates every
+//! value. This recurrence keeps the coefficients as [`Real`] numbers of the
+//! working width instead and forms each value as a sum of exact products
+//! rounded once ([`Acc`]):
+//!
+//! - the right-hand side of row `i`, log `l`, order `k`: the row's numerator
+//!   terms `a_j c_{k-j,l}[column]` and its denominator terms `-b_j d` with the
+//!   derivative term `d = round((lambda + k - j) c_{k-j,l}[i] + (l + 1)
+//!   c_{k-j,l+1}[i])`, as [`super::fixed_rhs`] sums them;
+//! - in the same register, the triangular solve's `-(l + 1) next_{l+1}[i]`,
+//!   the off-block terms `-M_ij x_j` and the unit-lower forward terms
+//!   `-L_rs y_s` of `M = (lambda + k) I - R`, factored per diagonal block
+//!   with MPFR's partial pivoting ([`Self::factor`]); one rounding gives
+//!   `y_r`;
+//! - the back substitution `t_r = round(y_r - sum_{s > r} U_rs x_s)` and the
+//!   quotient `x_r = round(t_r · round(1 / U_rr))`;
+//! - each transformed entry, over all the normal orders that reach it, in
+//!   one register per entry, rounded once when final.
+//!
+//! Every sum of `T` exact products of stored operands rounded once has the
+//! one-norm error bound of the module, `(1 + (1 + u)(L + 1) T 2^-62) u
+//! sum |a| |b|` with `u = 2^-p`, at most `2u sum |a| |b|` at the sizes
+//! checked here ([`MAX_SUM_WORK`]). The MPFR registers round every product
+//! and every partial sum, a bound of about `(T + 1) u sum |a| |b|`. The
+//! quotient `round(t · round(1 / U_rr))` of a rounded numerator `t` takes
+//! two more roundings, `|x̂ - t / U_rr| <= (2 + u) u |t / U_rr|`, where
+//! MPFR's correctly rounded division takes one, `u |t / U_rr|`. So every
+//! coefficient has an error bound of the same form and size as the MPFR
+//! recurrence's, and the values differ from it in the last bits.
+//!
+//! Zeros: a sum without nonzero products is an exact zero, so every
+//! structurally zero coefficient (no term reaches it) stays an exact zero,
+//! as in MPFR. A sum of nonzero products that cancels is exact here and
+//! rounded per product there, so an accidental exact zero of either can be
+//! a nonzero below the rounding in the other. This recurrence serves only
+//! the domains with fixed-width sums (streamed bases and the full bases of
+//! the ordinary flow, see [`super::fixed_rhs`]): none of their readers
+//! decides by such a zero.
+//!
+//! The decisions of the recurrence are those of the MPFR one: resonance
+//! (exact or at the domain's tolerance) is the same test; a resonant order
+//! is solved by the same MPFR system from the rounded right-hand side; the
+//! factorization pivots on MPFR values; a trailing logarithm row is dropped
+//! when every entry is below the domain's tolerance, compared exactly.
+//!
+//! The recurrence applies when every input is real and converts exactly at
+//! `L = ceil(p / 64)` limbs (2 to 16) with exponents inside
+//! [`MAX_OPERAND_EXPONENT`]; otherwise the MPFR recurrence runs and the sink
+//! has seen nothing. A solved coefficient outside that exponent range (far
+//! beyond any series the admission lets through) restarts the sink, which
+//! then receives the MPFR recurrence; a sink that cannot restart gets an
+//! error.
+
+use super::*;
+use crate::frobenius::stream::BasisSink;
+use crate::numeric::fixed::{Acc, MAX_OPERAND_EXPONENT, MAX_SUM_WORK, Real};
+use rug::Float as Mpfr;
+use std::collections::VecDeque;
+
+/// The result of [`run`].
+pub(super) enum Outcome {
+    /// The sink received the whole basis.
+    Done,
+    /// The recurrence does not apply; the sink has seen nothing.
+    NotReal,
+    /// A value left the fixed-width range and the sink restarted.
+    Restarted,
+}
+
+/// `x` at `L` limbs if it is real, converts exactly and has an exponent
+/// inside [`MAX_OPERAND_EXPONENT`].
+fn real_of<const L: usize>(x: &C) -> Option<Real<L>> {
+    if !x.im.is_zero() {
+        return None;
+    }
+    let value = Real::<L>::from_mpfr(x.re.as_raw())?;
+    in_range(&value).then_some(value)
+}
+
+fn in_range<const L: usize>(x: &Real<L>) -> bool {
+    x.is_zero() || x.e.unsigned_abs() <= MAX_OPERAND_EXPONENT as u64
+}
+
+/// A positive integer exactly.
+fn integer<const L: usize>(v: u64) -> Real<L> {
+    debug_assert!(v > 0);
+    let shift = v.leading_zeros();
+    let mut m = [0u64; L];
+    m[L - 1] = v << shift;
+    Real {
+        m,
+        e: 64 - i64::from(shift),
+        neg: 0,
+    }
+}
+
+/// `round(x · y)`.
+#[inline]
+fn product<const L: usize, const A: usize>(x: &Real<L>, y: &Real<L>, bits: u32) -> Real<L> {
+    let mut sum = Acc::<A>::default();
+    sum.add_product(x, y, false);
+    sum.round(bits)
+}
+
+/// `|x| < t` for a positive `t`, compared exactly.
+fn below<const L: usize>(x: &Real<L>, t: &Real<L>) -> bool {
+    if x.is_zero() {
+        return true;
+    }
+    if x.e != t.e {
+        return x.e < t.e;
+    }
+    for i in (0..L).rev() {
+        if x.m[i] != t.m[i] {
+            return x.m[i] < t.m[i];
+        }
+    }
+    false
+}
+
+fn to_complex<const L: usize>(x: &Real<L>, bits: u32, zero: &Float) -> Option<C> {
+    x.fits(bits)
+        .then(|| C::new(Float::from_raw(x.to_mpfr(bits)), zero.clone()))
+}
+
+/// One polynomial row's terms of positive power.
+struct Row<const L: usize> {
+    entries: Vec<(usize, Vec<(usize, Real<L>)>)>,
+    denominator: Vec<(usize, Real<L>)>,
+}
+
+/// One diagonal block of `M = shift I - R` factored at one order.
+struct Block<const L: usize> {
+    /// The block's unknowns, in column order.
+    unknowns: Vec<usize>,
+    /// Row `r` of the factors is the equation of unknown `unknowns[rows[r]]`.
+    rows: Vec<usize>,
+    /// `lu[r][s]`: the unit-lower factor below the diagonal, the upper on and
+    /// above it.
+    lu: Vec<Vec<Real<L>>>,
+    /// `round(1 / U_rr)`.
+    reciprocal: Vec<Real<L>>,
+}
+
+/// The shift-independent parts of `M = shift I - R`: as
+/// [`crate::numeric::ShiftedResidue`], on real MPFR values.
+struct Residue<const L: usize> {
+    /// Per block, its unknowns and the negated entries `-R` among them.
+    blocks: Vec<(Vec<usize>, Vec<Vec<Mpfr>>)>,
+    /// Per row, the nonzero `-R_ij` of earlier blocks.
+    predecessors: Vec<Vec<(usize, Real<L>)>>,
+    invalid_order: bool,
+}
+
+impl<const L: usize> Residue<L> {
+    fn new(residue: &[Vec<Mpfr>], blocks: &[Vec<usize>]) -> Option<Self> {
+        let n = residue.len();
+        let mut owners = vec![usize::MAX; n];
+        for (k, block) in blocks.iter().enumerate() {
+            for &i in block {
+                owners[i] = k;
+            }
+        }
+        let invalid_order = residue.iter().enumerate().any(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .any(|(j, a)| owners[j] > owners[i] && !a.is_zero())
+        });
+        let blocks = blocks
+            .iter()
+            .map(|block| {
+                let entries = block
+                    .iter()
+                    .map(|&i| block.iter().map(|&j| -residue[i][j].clone()).collect())
+                    .collect();
+                (block.clone(), entries)
+            })
+            .collect();
+        let mut predecessors = Vec::with_capacity(n);
+        for (i, row) in residue.iter().enumerate() {
+            let mut kept = Vec::new();
+            for (j, value) in row.iter().enumerate() {
+                if owners[j] < owners[i] && !value.is_zero() {
+                    let negated = Real::<L>::from_mpfr(&-value.clone())?;
+                    if !in_range(&negated) {
+                        return None;
+                    }
+                    kept.push((j, negated));
+                }
+            }
+            predecessors.push(kept);
+        }
+        Some(Self {
+            blocks,
+            predecessors,
+            invalid_order,
+        })
+    }
+
+    /// The blocks of `shift I - R`, each with MPFR's partially pivoted LU
+    /// (the pivot of largest magnitude, the last of equal ones), in real
+    /// MPFR arithmetic at `bits`. `None` when a factor leaves the
+    /// fixed-width range.
+    fn factor(&self, shift: &Mpfr, bits: u32) -> Result<Option<Vec<Block<L>>>> {
+        if self.invalid_order {
+            return Err(Error::Numerical("invalid triangular block order".into()));
+        }
+        let mut factored = Vec::with_capacity(self.blocks.len());
+        for (unknowns, entries) in &self.blocks {
+            let size = unknowns.len();
+            let mut lu = entries.clone();
+            for (r, row) in lu.iter_mut().enumerate() {
+                row[r] = Mpfr::with_val(bits, &row[r] + shift);
+            }
+            let mut rows = (0..size).collect::<Vec<_>>();
+            for k in 0..size {
+                let mut pivot = k;
+                for i in k + 1..size {
+                    if lu[i][k].cmp_abs(&lu[pivot][k]) != Some(std::cmp::Ordering::Less) {
+                        pivot = i;
+                    }
+                }
+                if lu[pivot][k].is_zero() {
+                    return Err(Error::Numerical("singular Frobenius block".into()));
+                }
+                lu.swap(k, pivot);
+                rows.swap(k, pivot);
+                for i in k + 1..size {
+                    if lu[i][k].is_zero() {
+                        continue;
+                    }
+                    let quotient = Mpfr::with_val(bits, &lu[i][k] / &lu[k][k]);
+                    for j in k + 1..size {
+                        let update = Mpfr::with_val(bits, &quotient * &lu[k][j]);
+                        lu[i][j] = Mpfr::with_val(bits, &lu[i][j] - &update);
+                    }
+                    lu[i][k] = quotient;
+                }
+            }
+            let mut fixed = Vec::with_capacity(size);
+            let mut reciprocal = Vec::with_capacity(size);
+            for (r, row) in lu.iter().enumerate() {
+                let mut converted = Vec::with_capacity(size);
+                for value in row {
+                    let Some(value) = Real::<L>::from_mpfr(value).filter(in_range) else {
+                        return Ok(None);
+                    };
+                    converted.push(value);
+                }
+                fixed.push(converted);
+                let mut inverse = Mpfr::with_val(bits, 1);
+                inverse /= &row[r];
+                let Some(inverse) = Real::<L>::from_mpfr(&inverse).filter(in_range) else {
+                    return Ok(None);
+                };
+                reciprocal.push(inverse);
+            }
+            factored.push(Block {
+                unknowns: unknowns.clone(),
+                rows,
+                lu: fixed,
+                reciprocal,
+            });
+        }
+        Ok(Some(factored))
+    }
+}
+
+/// One column of a lane: its first basis index, its latest normal orders
+/// (`[order][log][component]`, at most the rows' depth of them, newest
+/// last), its logarithm count, and its pending transformed orders.
+struct State<const L: usize, const A: usize> {
+    start: usize,
+    window: VecDeque<Vec<Vec<Real<L>>>>,
+    logs: usize,
+    pending: VecDeque<Pending<A>>,
+}
+
+/// A transformed order still receiving terms: its logarithm rows of
+/// registers.
+struct Pending<const A: usize> {
+    rows: Vec<Registers<A>>,
+}
+
+type Registers<const A: usize> = Vec<Acc<A>>;
+
+/// The fixed-width inputs of one evaluation.
+struct Setup<const L: usize> {
+    n: usize,
+    bits: u32,
+    rows: Vec<Row<L>>,
+    depth: usize,
+    residue: Residue<L>,
+    /// The residue as MPFR values, for the resonant systems.
+    residue_c: Vec<Vec<C>>,
+    terms: Vec<(usize, usize, i64, Real<L>)>,
+    low: i64,
+    /// The distinct shifts of the terms, as offsets from `low`.
+    shifts: Vec<usize>,
+    span: usize,
+    tolerance: Real<L>,
+    /// Per eigenspace: its exponent and its columns' leading rows.
+    spaces: Vec<(C, Vec<Vec<Vec<Real<L>>>>)>,
+}
+
+/// Run the recurrence of `prepared` into `sink` if it applies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    prepared: &PreparedFrobenius,
+    domain: &NumericalDomain<'_>,
+    order: usize,
+    context: &RunContext,
+    terms: &TransformTerms<C>,
+    sink: &mut dyn BasisSink,
+) -> Result<Outcome> {
+    #[cfg(test)]
+    if hooks::OFF.with(std::cell::Cell::get) {
+        return Ok(Outcome::NotReal);
+    }
+    macro_rules! widths {
+        ($($l:literal => $a:literal),*) => {
+            match (domain.p.bits as usize).div_ceil(64) {
+                $($l => run_width::<$l, $a>(prepared, domain, order, context, terms, sink),)*
+                _ => Ok(Outcome::NotReal),
+            }
+        };
+    }
+    widths!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18)
+}
+
+fn setup<const L: usize>(
+    prepared: &PreparedFrobenius,
+    domain: &NumericalDomain<'_>,
+    order: usize,
+    context: &RunContext,
+    terms: &TransformTerms<C>,
+) -> Result<Option<Setup<L>>> {
+    let p = domain.p;
+    let n = prepared.normal.matrix.len();
+    domain.preflight(n, order)?;
+    let Some(rows) = domain.polynomial_rows(&prepared.normal, context)? else {
+        return Ok(None);
+    };
+    if rows.len() > n {
+        return Ok(None);
+    }
+    let mut residue_c = vec![vec![p.zero(); n]; n];
+    for (i, row) in rows.iter().enumerate() {
+        for (column, coefficients) in &row.entries {
+            if *column >= n {
+                return Ok(None);
+            }
+            residue_c[i][*column] = coefficients[0].clone();
+        }
+    }
+    let mut residue = Vec::with_capacity(n);
+    for row in &residue_c {
+        let mut values = Vec::with_capacity(n);
+        for value in row {
+            if real_of::<L>(value).is_none() {
+                return Ok(None);
+            }
+            values.push(value.re.as_raw().clone());
+        }
+        residue.push(values);
+    }
+    let Some(residue) = Residue::<L>::new(&residue, &prepared.blocks) else {
+        return Ok(None);
+    };
+    let sparse = sparse_rows(p, &rows);
+    let mut converted = Vec::with_capacity(sparse.len());
+    let mut depth = 0;
+    let mut most_terms = 0usize;
+    for row in &sparse {
+        let mut entries = Vec::with_capacity(row.entries.len());
+        let mut count = row.denominator.len();
+        for (column, powers) in &row.entries {
+            let mut kept = Vec::with_capacity(powers.len());
+            for (j, value) in powers {
+                let Some(value) = real_of::<L>(value) else {
+                    return Ok(None);
+                };
+                depth = depth.max(*j);
+                kept.push((*j, value));
+            }
+            count += powers.len();
+            entries.push((*column, kept));
+        }
+        let mut denominator = Vec::with_capacity(row.denominator.len());
+        for (j, value) in &row.denominator {
+            let Some(value) = real_of::<L>(value) else {
+                return Ok(None);
+            };
+            depth = depth.max(*j);
+            denominator.push((*j, value));
+        }
+        most_terms = most_terms.max(count);
+        converted.push(Row {
+            entries,
+            denominator,
+        });
+    }
+    // One right-hand-side register takes every term of its row once per
+    // order it reads, the logarithm coupling, the predecessors and the
+    // block's forward terms; a back-substitution or transformed register
+    // fewer than `n` or every transformation term over the span.
+    let work = (L as u128 + 1)
+        * (most_terms as u128 + 2 * n as u128 + 2 + (terms.terms.len() as u128) * (terms.span() as u128 + 1));
+    if work > MAX_SUM_WORK {
+        return Ok(None);
+    }
+    let mut fixed_terms = Vec::with_capacity(terms.terms.len());
+    let mut shifts = Vec::new();
+    for (i, j, shift, value) in &terms.terms {
+        let Some(value) = real_of::<L>(value) else {
+            return Ok(None);
+        };
+        if *i >= n || *j >= n {
+            return Ok(None);
+        }
+        let offset = (shift - terms.low) as usize;
+        if !shifts.contains(&offset) {
+            shifts.push(offset);
+        }
+        fixed_terms.push((*i, *j, *shift, value));
+    }
+    let Some(tolerance) = Real::<L>::from_mpfr(domain.tolerance.as_raw()).filter(in_range) else {
+        return Ok(None);
+    };
+    if tolerance.is_zero() || tolerance.neg != 0 {
+        return Ok(None);
+    }
+    let mut spaces = Vec::with_capacity(prepared.eigenspaces.len());
+    for space in &prepared.eigenspaces {
+        let Ok(exponent) = domain.evaluate(&space.exponent) else {
+            return Ok(None);
+        };
+        if real_of::<L>(&exponent).is_none() {
+            return Ok(None);
+        }
+        let mut columns = Vec::with_capacity(space.leading.len());
+        for vector in &space.leading {
+            let mut logs = Vec::with_capacity(vector.len());
+            for log in vector {
+                if log.len() != n {
+                    return Ok(None);
+                }
+                let mut values = Vec::with_capacity(n);
+                for entry in log {
+                    let Ok(value) = domain.evaluate(entry) else {
+                        return Ok(None);
+                    };
+                    let Some(value) = real_of::<L>(&value) else {
+                        return Ok(None);
+                    };
+                    values.push(value);
+                }
+                logs.push(values);
+            }
+            if logs.is_empty() {
+                return Ok(None);
+            }
+            columns.push(logs);
+        }
+        spaces.push((exponent, columns));
+    }
+    Ok(Some(Setup {
+        n,
+        bits: p.bits,
+        rows: converted,
+        depth,
+        residue,
+        residue_c,
+        terms: fixed_terms,
+        low: terms.low,
+        shifts,
+        span: terms.span(),
+        tolerance,
+        spaces,
+    }))
+}
+
+/// Why a column stopped early.
+enum Stop {
+    Failed(Error),
+    /// A value left the fixed-width range.
+    Range,
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Stop::Failed(error)
+    }
+}
+
+fn run_width<const L: usize, const A: usize>(
+    prepared: &PreparedFrobenius,
+    domain: &NumericalDomain<'_>,
+    order: usize,
+    context: &RunContext,
+    terms: &TransformTerms<C>,
+    sink: &mut dyn BasisSink,
+) -> Result<Outcome> {
+    let Some(setup) = setup::<L>(prepared, domain, order, context, terms)? else {
+        return Ok(Outcome::NotReal);
+    };
+    match recurrence::<L, A>(prepared, domain, &setup, order, context, sink) {
+        Ok(()) => {
+            #[cfg(test)]
+            hooks::RUNS.with(|runs| runs.set(runs.get() + 1));
+            Ok(Outcome::Done)
+        }
+        Err(Stop::Failed(error)) => Err(error),
+        Err(Stop::Range) => {
+            if sink.restart() {
+                Ok(Outcome::Restarted)
+            } else {
+                Err(Error::Numerical(
+                    "a Frobenius coefficient left the fixed-width exponent range".into(),
+                ))
+            }
+        }
+    }
+}
+
+/// The emitting half: transform normal order `k` of a column into its
+/// pending orders and hand the finished one to the sink.
+fn emit<const L: usize, const A: usize>(
+    setup: &Setup<L>,
+    state: &mut State<L, A>,
+    k: usize,
+    normal: &[Vec<Real<L>>],
+    zero: &Float,
+    sink: &mut dyn BasisSink,
+) -> std::result::Result<(), Stop> {
+    let n = setup.n;
+    let width = setup.span + 1;
+    while state.pending.len() < width {
+        state.pending.push_back(Pending {
+            rows: vec![vec![Acc::<A>::default(); n]],
+        });
+    }
+    for (l, row) in normal.iter().enumerate() {
+        for &offset in &setup.shifts {
+            let rows = &mut state.pending[offset].rows;
+            if rows.len() < l + 1 {
+                rows.resize_with(l + 1, || vec![Acc::<A>::default(); n]);
+            }
+        }
+        for (i, j, shift, value) in &setup.terms {
+            let x = &row[*j];
+            if x.is_zero() {
+                continue;
+            }
+            state.pending[(shift - setup.low) as usize].rows[l][*i].add_product(value, x, false);
+        }
+    }
+    let finished = state.pending.pop_front().expect("a pending transformed order");
+    send(setup, state.start, k, &finished.rows, zero, sink)
+}
+
+fn send<const L: usize, const A: usize>(
+    setup: &Setup<L>,
+    column: usize,
+    k: usize,
+    rows: &[Registers<A>],
+    zero: &Float,
+    sink: &mut dyn BasisSink,
+) -> std::result::Result<(), Stop> {
+    let mut out = Vec::with_capacity(rows.len());
+    for registers in rows {
+        let mut values = Vec::with_capacity(setup.n);
+        for register in registers {
+            let value: Real<L> = register.round(setup.bits);
+            if !in_range(&value) {
+                return Err(Stop::Range);
+            }
+            values.push(to_complex(&value, setup.bits, zero).ok_or(Stop::Range)?);
+        }
+        out.push(values);
+    }
+    sink.order(column, k, &out)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recurrence<const L: usize, const A: usize>(
+    prepared: &PreparedFrobenius,
+    domain: &NumericalDomain<'_>,
+    setup: &Setup<L>,
+    order: usize,
+    context: &RunContext,
+    sink: &mut dyn BasisSink,
+) -> std::result::Result<(), Stop> {
+    let p = domain.p;
+    let n = setup.n;
+    let bits = setup.bits;
+    let zero_real = p.real(0);
+    let rational = prepared
+        .eigenspaces
+        .iter()
+        .map(|space| RationalExponent::read(&space.exponent))
+        .collect::<Vec<_>>();
+    let mut first_column = 0;
+    for (index, (space, (exponent, leading))) in
+        prepared.eigenspaces.iter().zip(&setup.spaces).enumerate()
+    {
+        context.cancellation.check()?;
+        let mut resonances = Vec::new();
+        let mut resonance_at = |k: usize| -> Result<bool> {
+            if let Some(&resonant) = resonances.get(k - 1) {
+                return Ok(resonant);
+            }
+            let resonant = prepared.recurrence_resonance(domain, &rational, index, k)?;
+            resonances.push(resonant);
+            Ok(resonant)
+        };
+        // `round(lambda + m)`, as the MPFR right-hand side forms it.
+        let mut weights: Vec<Real<L>> = Vec::with_capacity(order + 1);
+        let mut weight = |m: usize| -> std::result::Result<Real<L>, Stop> {
+            while weights.len() <= m {
+                let value = p.add(exponent, &p.i(weights.len() as i64));
+                weights.push(real_of::<L>(&value).ok_or(Stop::Range)?);
+            }
+            Ok(weights[m])
+        };
+        let stepped = space.leading.len() > 1;
+        let lanes: Vec<Vec<usize>> = if stepped {
+            vec![(0..space.leading.len()).collect()]
+        } else {
+            (0..space.leading.len()).map(|column| vec![column]).collect()
+        };
+        for lane in lanes {
+            let mut states: Vec<State<L, A>> = Vec::with_capacity(lane.len());
+            let mut failure = None;
+            for &column in &lane {
+                let state = (|| -> std::result::Result<State<L, A>, Stop> {
+                    context.cancellation.check()?;
+                    let mut rows = leading[column].clone();
+                    while rows.len() > 1 && rows.last().unwrap().iter().all(Real::is_zero) {
+                        rows.pop();
+                    }
+                    let logs = rows.len();
+                    domain.preflight_column(n, order, logs)?;
+                    let mut state = State {
+                        start: first_column + column,
+                        window: VecDeque::new(),
+                        logs,
+                        pending: VecDeque::new(),
+                    };
+                    emit::<L, A>(setup, &mut state, 0, &rows, &zero_real, sink)?;
+                    state.window.push_back(rows);
+                    Ok(state)
+                })();
+                match state {
+                    Ok(state) => states.push(state),
+                    Err(Stop::Range) => return Err(Stop::Range),
+                    Err(stop) => {
+                        failure = Some(stop);
+                        break;
+                    }
+                }
+            }
+            for k in 1..=order {
+                if states.is_empty() {
+                    break;
+                }
+                let mut solver: Option<Vec<Block<L>>> = None;
+                let mut singular: Option<Vec<Vec<C>>> = None;
+                for c in 0..states.len() {
+                    let state = &mut states[c];
+                    let step = (|| -> std::result::Result<(), Stop> {
+                        context.cancellation.check()?;
+                        let resonance = resonance_at(k)?;
+                        let logs = state.logs;
+                        let rhs = right_hand_side::<L, A>(setup, &state.window, k, logs, &mut weight)?;
+                        let mut next: Vec<Vec<Real<L>>>;
+                        if resonance {
+                            let m = singular.get_or_insert_with(|| {
+                                let shift = p.add(exponent, &p.i(k as i64));
+                                let mut matrix = setup
+                                    .residue_c
+                                    .iter()
+                                    .map(|row| row.iter().map(|v| p.neg(v)).collect::<Vec<_>>())
+                                    .collect::<Vec<_>>();
+                                for (i, row) in matrix.iter_mut().enumerate() {
+                                    row[i] = p.add(&row[i], &shift);
+                                }
+                                matrix
+                            });
+                            let mut rounded = Vec::with_capacity(logs);
+                            for registers in &rhs {
+                                let mut values = Vec::with_capacity(n);
+                                for register in registers {
+                                    let value: Real<L> = register.round(bits);
+                                    values.push(to_complex(&value, bits, &zero_real).ok_or(Stop::Range)?);
+                                }
+                                rounded.push(values);
+                            }
+                            let solved = resonant_next(domain, m, &rounded, logs, n, context)?;
+                            next = Vec::with_capacity(solved.len());
+                            for row in &solved {
+                                let mut values = Vec::with_capacity(n);
+                                for value in row {
+                                    values.push(real_of::<L>(value).ok_or(Stop::Range)?);
+                                }
+                                next.push(values);
+                            }
+                        } else {
+                            if solver.is_none() {
+                                let shift = p.add(exponent, &p.i(k as i64));
+                                solver = Some(
+                                    setup
+                                        .residue
+                                        .factor(shift.re.as_raw(), bits)?
+                                        .ok_or(Stop::Range)?,
+                                );
+                            }
+                            let blocks = solver.as_ref().unwrap();
+                            next = vec![Vec::new(); logs];
+                            for l in (0..logs).rev() {
+                                let solved = solve::<L, A>(
+                                    setup,
+                                    blocks,
+                                    &rhs[l],
+                                    next.get(l + 1).filter(|_| l + 1 < logs).map(|v| (v.as_slice(), l + 1)),
+                                )?;
+                                next[l] = solved;
+                            }
+                        }
+                        while next.len() > 1
+                            && next.last().unwrap().iter().all(|v| below(v, &setup.tolerance))
+                        {
+                            next.pop();
+                        }
+                        state.logs = state.logs.max(next.len());
+                        domain.preflight_column(n, order, state.logs)?;
+                        emit::<L, A>(setup, state, k, &next, &zero_real, sink)?;
+                        #[cfg(test)]
+                        if hooks::RANGE_AT.with(std::cell::Cell::get) == Some(k) {
+                            return Err(Stop::Range);
+                        }
+                        state.window.push_back(next);
+                        while state.window.len() > setup.depth.max(1) {
+                            state.window.pop_front();
+                        }
+                        Ok(())
+                    })();
+                    match step {
+                        Ok(()) => {}
+                        // The sink restarts: nothing more is sent.
+                        Err(Stop::Range) => return Err(Stop::Range),
+                        Err(stop) => {
+                            states.truncate(c);
+                            failure = Some(stop);
+                            break;
+                        }
+                    }
+                }
+            }
+            for state in &mut states {
+                // The orders past the last normal one, as in the full
+                // transformation.
+                let last = order + 1;
+                let pending = std::mem::take(&mut state.pending);
+                for (offset, rows) in pending.into_iter().enumerate() {
+                    send::<L, A>(setup, state.start, last + offset, &rows.rows, &zero_real, sink)?;
+                }
+                sink.column(state.start)?;
+            }
+            if let Some(stop) = failure {
+                return Err(stop);
+            }
+        }
+        first_column += space.leading.len();
+    }
+    if first_column != n {
+        return Err(Stop::Failed(Error::Numerical(
+            "incomplete Frobenius eigenspaces".into(),
+        )));
+    }
+    Ok(())
+}
+
+/// The right-hand-side registers of order `k`, `[log][row]`, with the
+/// terms of [`super::fixed_rhs`].
+fn right_hand_side<const L: usize, const A: usize>(
+    setup: &Setup<L>,
+    window: &VecDeque<Vec<Vec<Real<L>>>>,
+    k: usize,
+    logs: usize,
+    weight: &mut dyn FnMut(usize) -> std::result::Result<Real<L>, Stop>,
+) -> std::result::Result<Vec<Registers<A>>, Stop> {
+    let n = setup.n;
+    let bits = setup.bits;
+    let mut sums = vec![vec![Acc::<A>::default(); n]; logs];
+    // Order `k - j` is `window[len - j]`.
+    let available = window.len();
+    let at = |j: usize| -> Option<&Vec<Vec<Real<L>>>> {
+        (j >= 1 && j <= available).then(|| &window[available - j])
+    };
+    for (i, row) in setup.rows.iter().enumerate() {
+        for (column, terms) in &row.entries {
+            for (j, value) in terms {
+                if *j > k {
+                    break;
+                }
+                let Some(previous) = at(*j) else {
+                    continue;
+                };
+                for (l, previous) in previous.iter().enumerate() {
+                    let c = &previous[*column];
+                    if !c.is_zero() {
+                        sums[l][i].add_product(value, c, false);
+                    }
+                }
+            }
+        }
+        for (j, value) in &row.denominator {
+            if *j > k {
+                break;
+            }
+            let Some(previous) = at(*j) else {
+                continue;
+            };
+            let w = weight(k - j)?;
+            for l in 0..previous.len() {
+                let mut derivative = Acc::<A>::default();
+                derivative.add_product(&w, &previous[l][i], false);
+                if let Some(next) = previous.get(l + 1) {
+                    derivative.add_product(&integer::<L>((l + 1) as u64), &next[i], false);
+                }
+                let d: Real<L> = derivative.round(bits);
+                if !in_range(&d) {
+                    return Err(Stop::Range);
+                }
+                sums[l][i].add_product(value, &d, true);
+            }
+        }
+    }
+    Ok(sums)
+}
+
+/// Solve `M x = rhs - (l + 1) next` blockwise, with `next` the solution of
+/// logarithm `l + 1` when there is one.
+fn solve<const L: usize, const A: usize>(
+    setup: &Setup<L>,
+    blocks: &[Block<L>],
+    rhs: &[Acc<A>],
+    next: Option<(&[Real<L>], usize)>,
+) -> std::result::Result<Vec<Real<L>>, Stop> {
+    let bits = setup.bits;
+    let mut out = vec![Real::<L>::ZERO; setup.n];
+    let coupling = next.map(|(values, l)| (values, integer::<L>(l as u64)));
+    let mut forward: Vec<Real<L>> = Vec::new();
+    for block in blocks {
+        let size = block.unknowns.len();
+        forward.clear();
+        for r in 0..size {
+            let i = block.unknowns[block.rows[r]];
+            let mut sum = rhs[i];
+            if let Some((values, factor)) = &coupling {
+                sum.add_product(factor, &values[i], true);
+            }
+            for (j, coefficient) in &setup.residue.predecessors[i] {
+                let x = &out[*j];
+                if !x.is_zero() {
+                    sum.add_product(coefficient, x, true);
+                }
+            }
+            for (s, y) in forward.iter().enumerate() {
+                sum.add_product(&block.lu[r][s], y, true);
+            }
+            let y: Real<L> = sum.round(bits);
+            if !in_range(&y) {
+                return Err(Stop::Range);
+            }
+            forward.push(y);
+        }
+        for r in (0..size).rev() {
+            let numerator = if r + 1 < size {
+                let mut sum = Acc::<A>::default();
+                sum.add_real(&forward[r], false);
+                for s in r + 1..size {
+                    sum.add_product(&block.lu[r][s], &out[block.unknowns[s]], true);
+                }
+                sum.round(bits)
+            } else {
+                forward[r]
+            };
+            let x = product::<L, A>(&numerator, &block.reciprocal[r], bits);
+            if !in_range(&x) {
+                return Err(Stop::Range);
+            }
+            out[block.unknowns[r]] = x;
+        }
+    }
+    Ok(out)
+}
+
+
+/// Test switches of the fixed-width recurrence, per thread: `OFF` sends
+/// every evaluation to the MPFR recurrence, `RUNS` counts completed
+/// fixed-width runs, `RANGE_AT` makes order `k` leave the range.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static OFF: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static RUNS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static RANGE_AT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+}
+
+#[cfg(test)]
+#[path = "real_recurrence_tests.rs"]
+mod tests;
