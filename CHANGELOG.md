@@ -183,6 +183,9 @@
     are, and its working precision follows the contracted radius.
 
 ### Changed
+- A large replay that has to wait for the replay memory budget releases its layout (`PreparedReplay::park`) and lays it out again when admitted, instead of holding it while it waits.
+  - The layout of a large retained subgraph is several megabytes (mostly a rank for every graph node), and at 16 workers up to 15 replays of the D186 and D187 grid tops can wait for a turn at once. A replay is parked only when the gate has no room for it at the moment it asks (`SymbolicDagCache::admits_replay_now`); one that is admitted at once keeps its layout.
+  - The admission still reads the retained node and coefficient counts, which the prepared replay now keeps beside the layout, so the estimate and the order of admission are unchanged. The second layout is computed by the same deterministic `Shape::new`, and a test checks that parked and unparked replays return the same rows in both replay modes.
 - The modular replay's acceptance proof memoizes the atoms of each coefficient polynomial by a slice of the program's own coefficients instead of a copy of them, and hands its integer atoms to the coprime base instead of cloning them. Bounding a large replay held the distinct numerators and denominators twice (the dense program and the memo); it now holds them once. The atoms, their numbering and every bound are unchanged.
 - Return the memory a multi-worker fit frees to the operating system while the fit runs (`allocator::Trimmer`, Linux with glibc only).
   - glibc keeps what a thread frees in that thread's arena, so a fit held the sum of its arenas' high-water marks instead of what was live: at 16 workers D186 and D187 peaked at 2.43 and 2.35 GB of resident memory with 0.5-0.6 GB of live allocations at the peak.

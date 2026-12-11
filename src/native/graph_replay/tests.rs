@@ -545,3 +545,49 @@ fn grouped_replays_equal_the_copied_rules_replay() {
         }
     }
 }
+
+/// A parked layout is laid out again identically: the replay is unchanged.
+#[test]
+fn parked_replays_lay_out_again_and_replay_the_same_rows() {
+    let (graph, top) = random_graph(23, 12, 6, 8, 3, &UNIVARIATE);
+    let context = RunContext::default();
+    let fiber = fiber((1, 10));
+    let groups = [&top[..3], &top[2..]];
+    for mode in [ReplayMode::Exact, ReplayMode::Modular { minimum_nodes: 0 }] {
+        let replay = |park: bool| {
+            let mut prepared = prepare_replay(&graph, &groups, &context).unwrap();
+            let estimate = (
+                prepared.retained(),
+                prepared.working_set(mode, ReplayBudget::Work(u128::MAX)),
+            );
+            if park {
+                prepared.park();
+                assert_eq!(
+                    estimate,
+                    (
+                        prepared.retained(),
+                        prepared.working_set(mode, ReplayBudget::Work(u128::MAX))
+                    )
+                );
+            }
+            let (replays, report) = prepared
+                .replay(
+                    &fiber,
+                    ExactSubstitution::Adaptive,
+                    &context,
+                    mode,
+                    ReplayBudget::Work(u128::MAX),
+                )
+                .unwrap();
+            assert_eq!(report.modular, mode != ReplayMode::Exact, "{report}");
+            replays
+                .into_iter()
+                .map(|r| match r {
+                    RawReplay::Reduced(r) => (r.rules, r.residuals, r.nonzero_conditions),
+                    RawReplay::Uncovered(_) => panic!("uncovered"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(replay(false), replay(true), "{mode:?}");
+    }
+}

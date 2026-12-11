@@ -281,12 +281,19 @@ pub(crate) fn replay_graph_groups(
 
 /// Target groups laid out on a graph for replay: the retained subgraph of
 /// their union is known before any coefficient is specialized, so a caller
-/// can bound concurrent large replays by it.
+/// can bound concurrent large replays by it. A replay that has to wait for
+/// its turn can [`park`](Self::park) its layout meanwhile.
 pub(crate) struct PreparedReplay<'a> {
     graph: &'a RawGraph,
     groups: Vec<Vec<Integral>>,
     targets: Vec<Integral>,
-    shape: Shape,
+    /// The layout, or `None` while parked.
+    shape: Option<Shape>,
+    /// Retained nodes, distinct retained coefficients, and whether every
+    /// target is interned: what the working set is estimated from.
+    retained: usize,
+    used: usize,
+    rooted: bool,
 }
 
 /// Lay out the union of `groups` on `graph`.
@@ -307,7 +314,10 @@ pub(crate) fn prepare_replay<'a>(
         graph,
         groups: groups.iter().map(|g| g.to_vec()).collect(),
         targets,
-        shape,
+        retained: shape.retained(),
+        used: shape.used.len(),
+        rooted: shape.roots.iter().all(Option::is_some),
+        shape: Some(shape),
     })
 }
 
@@ -319,13 +329,12 @@ pub(crate) fn prepare_replay<'a>(
 const MODULAR_UNIT_BYTES: usize = 640;
 const EXACT_UNIT_BYTES: usize = 384;
 
-/// Whether a replay of `shape` in `mode` with `budget` attempts a modular
-/// replay before any exact one.
-fn attempts_modular(shape: &Shape, mode: ReplayMode, budget: ReplayBudget) -> bool {
+/// Whether a replay of `retained` nodes, whose targets are all interned
+/// (`rooted`), attempts a modular replay in `mode` with `budget` before any
+/// exact one.
+fn attempts_modular(retained: usize, rooted: bool, mode: ReplayMode, budget: ReplayBudget) -> bool {
     let eligible = match mode {
-        ReplayMode::Modular { minimum_nodes } => {
-            shape.retained() >= minimum_nodes && shape.roots.iter().all(Option::is_some)
-        }
+        ReplayMode::Modular { minimum_nodes } => retained >= minimum_nodes && rooted,
         ReplayMode::Exact => false,
     };
     eligible && matches!(budget, ReplayBudget::Work(_))
@@ -334,17 +343,27 @@ fn attempts_modular(shape: &Shape, mode: ReplayMode, budget: ReplayBudget) -> bo
 impl PreparedReplay<'_> {
     /// Retained nodes of the union: rules on a path to a leaf, and leaves.
     pub(crate) fn retained(&self) -> usize {
-        self.shape.retained()
+        self.retained
     }
 
     /// Estimated peak bytes of [`Self::replay`] in `mode` with `budget`.
     pub(crate) fn working_set(&self, mode: ReplayMode, budget: ReplayBudget) -> usize {
-        let units = self.shape.retained() + self.shape.used.len();
-        units.saturating_mul(if attempts_modular(&self.shape, mode, budget) {
-            MODULAR_UNIT_BYTES
-        } else {
-            EXACT_UNIT_BYTES
-        })
+        let units = self.retained + self.used;
+        units.saturating_mul(
+            if attempts_modular(self.retained, self.rooted, mode, budget) {
+                MODULAR_UNIT_BYTES
+            } else {
+                EXACT_UNIT_BYTES
+            },
+        )
+    }
+
+    /// Release the layout until [`Self::replay`] lays it out again, the
+    /// same way: for a replay that waits for its turn, during which the
+    /// layout of a large subgraph (several megabytes, mostly a rank per
+    /// graph node) would only be held.
+    pub(crate) fn park(&mut self) {
+        self.shape = None;
     }
 
     /// Replay every group on one fiber.
@@ -361,7 +380,12 @@ impl PreparedReplay<'_> {
             groups,
             targets,
             shape,
+            ..
         } = self;
+        let shape = match shape {
+            Some(shape) => shape,
+            None => Shape::new(graph, &targets, context)?,
+        };
         let (rows, guards, report) = replay_rows(
             graph,
             &targets,
@@ -409,7 +433,12 @@ fn replay_rows(
         let started = std::time::Instant::now();
         let variables = compact::Variables::new(graph, shape, fiber, context)?;
         // Eligible for a modular attempt, whatever the budget.
-        let modular = attempts_modular(shape, mode, ReplayBudget::Work(0));
+        let modular = attempts_modular(
+            shape.retained(),
+            shape.roots.iter().all(Option::is_some),
+            mode,
+            ReplayBudget::Work(0),
+        );
         let mut exact_started = None;
         let coefficients = match budget {
             ReplayBudget::Work(max_work) if modular => {

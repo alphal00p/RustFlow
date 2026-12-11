@@ -495,6 +495,19 @@ impl SymbolicDags {
         Ok(Permit(self))
     }
 
+    /// Whether [`Self::admit_replay`] would admit a replay of `retained`
+    /// nodes estimated at `bytes` without waiting, were it asked now.
+    pub(crate) fn admits_replay_now(&self, retained: usize, bytes: usize) -> bool {
+        if retained < LARGE_REPLAY {
+            return true;
+        }
+        let gate = match self.replays.lock() {
+            Ok(gate) => gate,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        gate.free >= bytes.clamp(1, self.replay_budget)
+    }
+
     /// Admit a replay of `retained` nodes whose working set `bytes`
     /// estimates (called under the budget's lock whenever it is checked).
     /// A small replay runs at once. A larger one waits until its estimate,
@@ -1033,7 +1046,7 @@ impl<'a> DagBackend<'a> {
     fn replay_admitted(
         &self,
         entry: &DagEntry,
-        prepared: PreparedReplay<'_>,
+        mut prepared: PreparedReplay<'_>,
         key: [u8; 32],
         fiber: &EpsilonFiber,
         context: &RunContext,
@@ -1041,6 +1054,13 @@ impl<'a> DagBackend<'a> {
         let mode = self.dags.replay;
         // A small replay is admitted without checking its estimate.
         let budget = Cell::new(entry.cost(&key)?.budget());
+        // A replay that waits for its turn holds no layout meanwhile.
+        if !self.dags.admits_replay_now(
+            prepared.retained(),
+            prepared.working_set(mode, budget.get()),
+        ) {
+            prepared.park();
+        }
         let permit = self.dags.admit_replay(
             prepared.retained(),
             || {
