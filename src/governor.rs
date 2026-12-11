@@ -435,6 +435,25 @@ impl Reservation {
         self.bytes
     }
 
+    /// Keep the bytes as a [charge](Governor::charge): for a working set
+    /// whose result outlives the phase and may be held across work that
+    /// waits. It no longer counts as running, nor makes this thread's
+    /// admissions immediate.
+    pub(crate) fn into_charge(mut self) -> Reservation {
+        {
+            let mut state = self.governor.lock();
+            state.running -= usize::from(self.running);
+            state.stats.charges += 1;
+        }
+        if self.held {
+            HELD.with(|held| held.set(held.get() - 1));
+        }
+        self.running = false;
+        self.held = false;
+        self.governor.released.notify_all();
+        self
+    }
+
     /// Replace the estimate with `bytes` (a measured size, or what is still
     /// held); never waits. Part of the interface for the graph builds.
     #[cfg_attr(not(test), allow(dead_code))]

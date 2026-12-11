@@ -838,6 +838,9 @@ impl PreparedFlow {
         // coefficients only: it builds no set-up, which the recursive
         // children would otherwise hold while they run.
         let streamed_outer = std::cell::RefCell::new(None);
+        // The retained basis outlives its stream until the boundary match
+        // ends, possibly across recursive children: its bytes stay charged.
+        let retained_charge = std::cell::RefCell::new(None);
         let retained = |precision: Precision,
                         retention: &frobenius::stream::Retention,
                         reads: frobenius::stream::RetainedReads|
@@ -878,7 +881,7 @@ impl PreparedFlow {
                     top: 0,
                 },
             };
-            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusStream, || {
+            let admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusStream, || {
                 let orders = options.series_order + 1;
                 crate::governor::estimate::stream(retention.kept_values(n, orders), n, orders, precision)
             })?;
@@ -899,6 +902,9 @@ impl PreparedFlow {
                     ensure_generic_indicial(basis, &parameters)
                 },
             )?;
+            *retained_charge.borrow_mut() = admitted
+                .filter(|_| streamed.is_some())
+                .map(crate::governor::Reservation::into_charge);
             Ok(streamed.map(|(kept, outer)| {
                 if matched {
                     *streamed_outer.borrow_mut() = Some(outer);
@@ -945,6 +951,7 @@ impl PreparedFlow {
             )?;
             (constants, None)
         };
+        retained_charge.borrow_mut().take();
         // Constants matched on a retained basis leave `infinity` without
         // coefficients: its values are those streamed with the basis.
         let mut streamed = match kept {
@@ -1276,6 +1283,8 @@ impl PreparedFlow {
         } else {
             None
         };
+        // Admitted for as long as the full basis is held.
+        let mut endpoint_admitted = None;
         let full_endpoint = if streamed.is_some() {
             None
         } else {
@@ -1283,7 +1292,7 @@ impl PreparedFlow {
             // refined basis. The sealed projection of the other flows skips
             // a divergent bucket only when it is exactly empty, which needs
             // the exact zeros of the MPFR sums.
-            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+            endpoint_admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
                 crate::governor::estimate::basis(n, n, options.series_order + 1, pt)
             })?;
             let mut endpoint = if ordinary {
@@ -1436,6 +1445,7 @@ impl PreparedFlow {
         drop(refined_endpoint);
         drop(streamed);
         drop(full_endpoint);
+        drop(endpoint_admitted);
         let arm = spectral
             .map(|prepared| {
                 stage("transporting along the spectral arm")?;

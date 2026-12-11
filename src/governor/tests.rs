@@ -439,3 +439,30 @@ fn fits_do_not_depend_on_the_budget() {
     assert_eq!(stats.peak_running, 1, "{stats:?}");
     assert_eq!(governors[0].reserved(), 0);
 }
+
+/// An admission kept as a charge still counts its bytes, but no longer
+/// runs: a waiter is admitted once no admitted phase runs, and the charge
+/// returns its bytes when dropped.
+#[test]
+fn an_admission_kept_as_a_charge_counts_but_does_not_run() {
+    let governor = Arc::new(Governor::new(100, None));
+    let admitted = governor.admit(Phase::FrobeniusStream, || 90, &token()).unwrap();
+    assert_eq!(HELD.with(Cell::get), 1);
+    let charged = admitted.into_charge();
+    assert_eq!(HELD.with(Cell::get), 0);
+    assert_eq!(governor.reserved(), 90);
+    assert_eq!((charged.phase(), charged.bytes()), (Phase::FrobeniusStream, 90));
+    // Nothing runs: a request that does not fit next to the charge starts.
+    assert!(elsewhere(&governor, 50));
+    let next = std::thread::scope(|scope| {
+        scope
+            .spawn(|| governor.admit(Phase::Compile, || 50, &token()).map(|r| r.waited()))
+            .join()
+            .unwrap()
+    });
+    assert_eq!(next.unwrap(), false);
+    drop(charged);
+    assert_eq!(governor.reserved(), 0);
+    let stats = governor.stats();
+    assert_eq!((stats.charges, stats.overdrafts), (1, 1));
+}
