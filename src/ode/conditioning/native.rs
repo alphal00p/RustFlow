@@ -445,6 +445,10 @@ impl<const L: usize, const A: usize> FixedPolynomials for Fixed<L, A> {
     }
 
     fn coefficients(&self) -> Vec<Vec<C>> {
+        // `to_mpfr` checks that a part fits its precision only under
+        // `debug_assert`. Here it holds by construction: each center was read
+        // exactly from an MPFR part of precision `q` ([`perturbed`]) and goes
+        // back at the same `q`, with the same exponent.
         self.precisions
             .iter()
             .enumerate()
