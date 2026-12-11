@@ -22,7 +22,7 @@ use crate::reduction::{LinearCombination, Reduction, RustRedBackend};
 use crate::{Error, Integral, IntegralFamily, Progress, Result, RunContext};
 pub(crate) use graph_replay::{
     FamilyCost, PreparedReplay, Probe, ReplayBudget, ReplayCache, ReplayCost, ReplayMode,
-    ReplayReport, prepare_cached_replay,
+    ReplayReport, Skipped, prepare_cached_replay,
 };
 #[cfg(test)]
 pub(crate) use graph_replay::{prepare_replay, replay_graph, replay_graph_groups};

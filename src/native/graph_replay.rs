@@ -176,6 +176,15 @@ impl ReplayCost {
         }
     }
 
+    /// Why [`Self::budget_in`] skips the modular replay, when it does.
+    pub(crate) fn skipped_in(&self, family: FamilyCost) -> Skipped {
+        if family.declined && !self.measured_modular() {
+            Skipped::Family
+        } else {
+            Skipped::Costlier
+        }
+    }
+
     /// The budget [`Self::claim`] would give a replay now, without claiming:
     /// a replay that would be deferred to its family's attempt in progress
     /// is estimated as the exact replay it then makes.
@@ -259,6 +268,21 @@ pub(crate) enum Probe {
     Deferred,
 }
 
+/// Why the cost policy of a family skipped a replay's modular attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Skipped {
+    /// A modular replay of the set, or the estimate of one, was costlier
+    /// than its exact replay.
+    Costlier,
+    /// The set has no modular measurement and an unmeasured attempt of its
+    /// family was declined as too dear ([`FamilyCost::declined`]).
+    Family,
+    /// Another replay of the family was making its unmeasured attempt.
+    Deferred,
+    /// The replay was admitted for the working set of an exact replay.
+    Admitted,
+}
+
 /// How one replay ran, for progress reports.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReplayReport {
@@ -267,9 +291,8 @@ pub(crate) struct ReplayReport {
     pub(crate) declined: Option<String>,
     /// Whether the budget skipped the modular replay.
     pub(crate) skipped: bool,
-    /// Whether it skipped it because another replay of the family was
-    /// making an unmeasured modular attempt.
-    pub(crate) deferred: bool,
+    /// Why it skipped it, when the family's cost policy chose the budget.
+    pub(crate) skip: Option<Skipped>,
     /// Whether the proof's planned work was admitted.
     pub(crate) admitted: bool,
     /// Seconds of the modular attempt and of the exact expansion.
@@ -332,10 +355,11 @@ impl std::fmt::Display for ReplayReport {
                 "exact: {} nodes{}, modular skipped ({})",
                 self.retained,
                 if self.exact_forward { ", forward" } else { "" },
-                if self.deferred {
-                    "another replay of the family is measuring it"
-                } else {
-                    "measured costlier"
+                match self.skip {
+                    Some(Skipped::Deferred) => "another replay of the family is measuring it",
+                    Some(Skipped::Family) => "an attempt of its family was declined",
+                    Some(Skipped::Admitted) => "admitted as an exact replay",
+                    Some(Skipped::Costlier) | None => "measured costlier",
                 },
             )
         } else if let Some(reason) = &self.declined {
@@ -619,6 +643,12 @@ fn replay_rows(
             mode,
             ReplayBudget::Work(0),
         );
+        // The scan of every reachable coefficient, which also rejects a
+        // non-scalar one on an edge that no row retains. Only a modular
+        // attempt and the generic fallback make it. The direct exact rows
+        // read the retained coefficients alone, so a graph with such a
+        // coefficient would give rows on that path and this error on the
+        // others; no graph of the reducer has one.
         let variables = || compact::Variables::new(graph, shape, fiber, context);
         let mut exact_started = None;
         let input = match budget {

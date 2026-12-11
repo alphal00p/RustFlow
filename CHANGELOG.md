@@ -134,6 +134,36 @@
     memo key carries the problem, epsilon and precision bits but not the options: a child reached by two sizing
     chains with the same total can get series orders differing by one, the first one computed is kept, and values
     then depend on sibling order at the rounding level, never within the requested digits. Retries already had this.
+- Univariate exact replay and family cost policy: fixes from an independent review of both, which found no
+  exactness defect in the kernel or the policy.
+  - The factors of a denominator are ordered by degree and then coefficients before they enter the table of bases
+    (`univariate::factor`). Symbolica lists the factors of one polynomial in an order that varies between calls, so
+    the numbering of the bases varied from run to run. No value depends on the numbering, but the test
+    `lazy_backward_rows_make_each_coefficient_once` compared values of two separately built tables and failed in 11
+    of 24 runs.
+  - A numerator or base of degree 65536 or more is refused with a limit error when a row is converted to an
+    expression (`Converter::atom`); the exponent was cast to sixteen bits and would have wrapped. Not reachable at
+    present sizes (degree bounds of 15 on D186).
+  - The report of an exact replay names why its modular attempt was skipped (`ReplayReport::skip`): measured
+    costlier, an attempt of its family declined, another replay of the family measuring it, or admitted as an exact
+    replay. The last two cases and a family decline were all printed as "measured costlier".
+  - The module documentation states what the uniqueness proof checks and what it takes from Symbolica: bases are
+    checked to be primitive with a positive leading coefficient and positive degree and to multiply back to their
+    denominator; that they are irreducible is Symbolica's factorization, as for the generic rows. The arithmetic
+    does not use it, so values are exact either way; only the identity of the expression with the generic row
+    rests on it.
+  - Tests adopted from the review: 800 random sums of products with coefficients up to 2,000 bits, degree 30 and
+    12 adversarial bases against cross-multiplication, independently checked invariants and Symbolica's factorized
+    form (`univariate::differential`); graphs whose bases have equal images modulo the filter prime, a leading
+    coefficient that vanishes there, or factor only on the fiber; coefficients that are each in one variable but
+    not the same one; the word sentinel, regulator degrees beyond a byte and coefficients wider than a word of the
+    parsed terms.
+  - Known limits from the review, unchanged. The scan that rejects a non-scalar coefficient on an edge no row
+    retains runs only for a modular attempt and the generic fallback, so a graph with one would give rows on the
+    direct path and an error on the others; no graph of the reducer has one. The footprint of a snapshot does not
+    count its parsed-coefficient cache. The claim and deferral of a family's single unmeasured attempt in
+    `replay_admitted` have state-machine tests only: no test holds a probe while another replay of the family runs
+    through the backend, or checks its release after a failed or cancelled holder.
 - A generic domain search started ahead (`native::parallel::Ahead`) is waited for only until cancellation, and one
   that panicked without being used is reported. Both from a review of the board's background shares.
   - `Ahead::take` waited on its condition variable without a timeout for an item another thread was running, without
