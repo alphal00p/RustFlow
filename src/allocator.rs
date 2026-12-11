@@ -204,7 +204,8 @@ type Stop = Arc<(Mutex<bool>, Condvar)>;
 struct Running {
     stop: Stop,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Trims made by this thread.
+    /// Trims made by this thread (read by tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     trims: Arc<AtomicU64>,
 }
 
@@ -280,7 +281,10 @@ static PROCESS: Mutex<Weak<Running>> = Mutex::new(Weak::new());
 /// resident set has grown by [`GROWTH`] since the last trim, and at least
 /// every [`IDLE`]. Every handle from [`Trimmer::start`] shares the one
 /// process-wide thread, which stops when the last handle is dropped.
-pub(crate) struct Trimmer(Arc<Running>);
+pub(crate) struct Trimmer(
+    // Held for its count: the thread stops when the last handle drops.
+    #[cfg_attr(not(test), allow(dead_code))] Arc<Running>,
+);
 
 impl Trimmer {
     /// A handle to the process's trimmer, started if none runs, or `None`
