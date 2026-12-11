@@ -8,6 +8,7 @@ pub(crate) mod parallel;
 mod parametric;
 mod raw_graph;
 mod raw_support;
+mod rule_index;
 mod substitution;
 mod support_probe;
 mod symmetry;
@@ -1076,7 +1077,14 @@ fn solve<const N: usize>(
         });
     let mut last_saved = std::time::Instant::now();
     let mut completed_expansions = None;
-    let mut frontier_cache = FrontierCache::default();
+    let mut frontier_cache = FrontierCache {
+        // A raw build walks its whole graph twice per search round; the
+        // index keeps those walks off the rule map.
+        index: fiber
+            .is_some()
+            .then(|| rule_index::RuleIndex::new(&result.rules)),
+        ..Default::default()
+    };
     let mut raw_images = raw_support::Images::default();
     if let Some(seed) = seed {
         admit_identity_seed::<N>(
@@ -1699,7 +1707,18 @@ fn solve<const N: usize>(
             // integrals; searching those cancelled terms is unnecessary.
             // Validate the full original graph before any zero pruning, so a
             // cancelled or scaleless branch cannot conceal a cycle.
-            let mut structural = structural_frontier(&result, targets, context)?;
+            // Unit tests check every pass that the index holds the rules; the
+            // offline build bench, also a test, runs graphs too large for it.
+            #[cfg(test)]
+            if let Some(index) = &frontier_cache.index
+                && result.rules.len() <= 20_000
+            {
+                assert!(index.matches(&result.rules), "the rule index left its rules");
+            }
+            let mut structural = match frontier_cache.index.as_mut() {
+                Some(index) => index.structural_frontier(targets, &context.cancellation)?,
+                None => structural_frontier(&result, targets, context)?,
+            };
             prune_zero_leaves(
                 &mut result,
                 &mut frontier_cache,
@@ -1795,7 +1814,7 @@ fn solve<const N: usize>(
             } else if let Some(support) = match fiber.as_ref() {
                 Some(fiber) => {
                     raw_frontier_support(
-                        &result,
+                        frontier_cache.index.as_mut(),
                         targets,
                         active_lines,
                         fiber,
@@ -1825,7 +1844,7 @@ fn solve<const N: usize>(
                     } else {
                         let fiber = fiber.as_ref().expect("raw frontier fiber");
                         match raw_frontier_support(
-                            &result,
+                            frontier_cache.index.as_mut(),
                             targets,
                             0,
                             fiber,
@@ -2355,6 +2374,9 @@ struct FrontierCache {
     // A support-only proof leaves no weighted rows for the next exact round.
     continue_proof: bool,
     targets: Option<BTreeMap<Integral, Terms>>,
+    /// A raw build's rules by integer ids, updated with every rule inserted
+    /// or replaced here.
+    index: Option<rule_index::RuleIndex>,
 }
 impl FrontierCache {
     fn remember_frontier(&mut self, rows: Option<Expansions>) {
@@ -2377,11 +2399,17 @@ impl FrontierCache {
         for (integral, terms) in rules {
             match reduction.rules.entry(integral) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
+                    if let Some(index) = &mut self.index {
+                        index.insert(entry.key(), &terms);
+                    }
                     entry.insert(terms);
                 }
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     if entry.get() != &terms {
                         self.targets = None;
+                        if let Some(index) = &mut self.index {
+                            index.insert(entry.key(), &terms);
+                        }
                         entry.insert(terms);
                     }
                 }
@@ -2493,10 +2521,10 @@ thread_local! {
 
 /// The frontier support of a raw build's `targets` over terminal integrals
 /// with at least `minimum_lines` lines on its regulator fiber, decided by
-/// finite-field images ([`raw_support`]), or `None` where the images are
-/// unavailable and the exact expansion decides.
+/// finite-field images ([`raw_support`]) over the build's rule `index`, or
+/// `None` where the images are unavailable and the exact expansion decides.
 fn raw_frontier_support(
-    result: &Reduction,
+    index: Option<&mut rule_index::RuleIndex>,
     targets: &[Vec<i16>],
     minimum_lines: usize,
     fiber: &EpsilonFiber,
@@ -2507,10 +2535,11 @@ fn raw_frontier_support(
     if EXACT_RAW_SUPPORT.get() {
         return Ok(None);
     }
+    let index = index.ok_or_else(|| Error::Reduction("a raw build indexes its rules".into()))?;
     let started = std::time::Instant::now();
     let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
     let (retained, support) = raw_support::frontier_support(
-        &result.rules,
+        index,
         &roots,
         minimum_lines,
         (fiber.symbol, &fiber.value),

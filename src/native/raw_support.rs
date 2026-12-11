@@ -16,9 +16,10 @@
 //! integral and reports an unsearched one, and the family's graph is then
 //! extended by an exact search. The support thus only steers which integrals
 //! are searched; no reduction is ever accepted on its evidence.
-use crate::{CancellationToken, Integral, Result, reduction::LinearCombination};
+use super::rule_index::RuleIndex;
+use crate::{CancellationToken, Integral, Result};
 use ahash::HashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use symbolica::{domains::finite_field::ToFiniteField, prelude::*};
 
 const PRIMES: [u64; 3] = [2_147_483_647, 1_000_000_007, 1_000_000_009];
@@ -147,17 +148,20 @@ fn rational(field: &Zp64, value: &Rational) -> std::result::Result<Residue, Skip
 }
 
 /// Coefficient images at each prime's point on one fiber, kept across the
-/// raw frontier passes of a build. A build decides its frontier support many
-/// times over a dependency graph that only grows, and an image depends on
-/// nothing but the coefficient and the point (whose coordinates are drawn
-/// reproducibly from the prime and the symbol's name), so a pass reuses the
-/// images earlier passes evaluated instead of evaluating every coefficient
-/// again.
+/// raw frontier passes of a build, by coefficient id of the build's
+/// [`RuleIndex`]. A build decides its frontier support many times over a
+/// dependency graph that only grows, and an image depends on nothing but the
+/// coefficient and the point (whose coordinates are drawn reproducibly from
+/// the prime and the symbol's name), so a pass reuses the images earlier
+/// passes evaluated instead of evaluating every coefficient again.
+///
+/// The images belong to one index: its coefficient ids number them.
 #[derive(Default)]
 pub(super) struct Images {
     fiber: Option<(Symbol, Rational)>,
     points: Vec<std::result::Result<Point, Skip>>,
-    residues: HashMap<Atom, [Option<std::result::Result<Residue, Skip>>; PRIMES.len()]>,
+    /// Per prime, each coefficient's image, by coefficient id.
+    residues: Vec<Vec<Option<std::result::Result<Residue, Skip>>>>,
 }
 
 impl Images {
@@ -173,40 +177,44 @@ impl Images {
         *self = Self {
             fiber: Some((pinned.0, pinned.1.clone())),
             points: PRIMES.iter().map(|&prime| Point::new(prime, pinned)).collect(),
-            residues: HashMap::default(),
+            residues: PRIMES.iter().map(|_| Vec::new()).collect(),
         };
     }
+}
 
-    /// The image of `coefficient` at the regular point of prime `index`.
-    fn residue(
-        &mut self,
-        index: usize,
-        coefficient: &Atom,
-    ) -> std::result::Result<Residue, Skip> {
-        if let Some(Some(value)) = self.residues.get(coefficient).map(|images| images[index]) {
+/// One prime's point and its cached images.
+struct PrimeImages<'a> {
+    point: &'a mut Point,
+    residues: &'a mut Vec<Option<std::result::Result<Residue, Skip>>>,
+}
+
+impl PrimeImages<'_> {
+    /// The image of the coefficient numbered `id` in `index`.
+    fn residue(&mut self, index: &RuleIndex, id: u32) -> std::result::Result<Residue, Skip> {
+        let slot = id as usize;
+        if slot >= self.residues.len() {
+            self.residues.resize(index.coefficient_count().max(slot + 1), None);
+        }
+        if let Some(value) = self.residues[slot] {
             return value;
         }
-        let Ok(point) = self.points[index].as_mut() else {
-            unreachable!("images are only taken at regular points");
-        };
-        let value = point.eval(coefficient.as_view());
-        self.residues
-            .entry(coefficient.clone())
-            .or_insert([None; PRIMES.len()])[index] = Some(value);
+        let value = self.point.eval(index.coefficient(id).as_view());
+        self.residues[slot] = Some(value);
         value
     }
 }
 
-/// The dependency graph of a raw build's roots, indexed once per pass.
-struct Graph<'a> {
-    /// The reachable integrals, children before parents, in the order of
-    /// `native::dependency_plan` (the same depth-first search).
-    nodes: Vec<&'a Integral>,
+/// The dependency graph of a raw build's roots, laid out once per pass.
+struct Graph {
+    /// The reachable integrals' ids in the index, children before parents,
+    /// in the order of `native::dependency_plan` (the same depth-first
+    /// search).
+    nodes: Vec<u32>,
     /// Each integral's rule as a range of `edges`; `None` for a terminal.
     rules: Vec<Option<std::ops::Range<usize>>>,
-    /// Each rule's children (indices of `nodes`) and coefficients, in the
+    /// Each rule's children (indices of `nodes`) and coefficient ids, in the
     /// rule's order.
-    edges: Vec<(usize, &'a Atom)>,
+    edges: Vec<(usize, u32)>,
     /// The integrals on a dependency path to a terminal integral with at
     /// least the requested number of lines.
     retained: Vec<bool>,
@@ -214,71 +222,70 @@ struct Graph<'a> {
     roots: Vec<usize>,
 }
 
-impl<'a> Graph<'a> {
+impl Graph {
     fn new(
-        rules: &'a BTreeMap<Integral, LinearCombination>,
-        roots: &'a [Integral],
+        index: &RuleIndex,
+        roots: &[u32],
         minimum_lines: usize,
         cancellation: &CancellationToken,
     ) -> Result<Self> {
-        enum Step<'a> {
-            Enter(&'a Integral),
-            Leave(&'a Integral, Option<&'a LinearCombination>),
+        /// Not reached, and on the search path; any other value is a
+        /// finished integral's index in `nodes`.
+        const UNSEEN: usize = usize::MAX;
+        const OPEN: usize = usize::MAX - 1;
+        enum Step {
+            Enter(u32),
+            Leave(u32),
         }
-        // `None` while an integral is on the search path, then its index.
-        let mut index = HashMap::<&Integral, Option<usize>>::default();
+        let mut position = vec![UNSEEN; index.len()];
         let mut nodes = Vec::new();
-        let mut node_rules = Vec::new();
-        let mut stack = roots.iter().map(Step::Enter).collect::<Vec<_>>();
+        let mut stack = roots.iter().copied().map(Step::Enter).collect::<Vec<_>>();
         while let Some(step) = stack.pop() {
             cancellation.check()?;
             match step {
-                Step::Leave(node, terms) => {
-                    index.insert(node, Some(nodes.len()));
+                Step::Leave(node) => {
+                    position[node as usize] = nodes.len();
                     nodes.push(node);
-                    node_rules.push(terms);
                 }
                 Step::Enter(node) => {
-                    match index.get(node) {
-                        Some(Some(_)) => continue,
-                        Some(None) => {
+                    match position[node as usize] {
+                        UNSEEN => {}
+                        OPEN => {
                             return Err(crate::Error::IncompleteReduction(
                                 "cyclic native reduction".into(),
                             ));
                         }
-                        None => {}
+                        _ => continue,
                     }
-                    index.insert(node, None);
-                    let terms = rules.get(node);
-                    stack.push(Step::Leave(node, terms));
-                    if let Some(terms) = terms {
-                        stack.extend(terms.keys().map(Step::Enter));
+                    position[node as usize] = OPEN;
+                    stack.push(Step::Leave(node));
+                    if let Some(children) = index.rule(node) {
+                        stack.extend(children.iter().map(|&(child, _)| Step::Enter(child)));
                     }
                 }
             }
         }
         // Every child left the search before its parent did.
-        let finished = |node: &Integral| index[node].expect("a finished integral");
         let mut graph = Self {
             rules: Vec::with_capacity(nodes.len()),
             edges: Vec::new(),
             retained: Vec::with_capacity(nodes.len()),
-            roots: roots.iter().map(&finished).collect(),
+            roots: roots.iter().map(|&root| position[root as usize]).collect(),
             nodes: Vec::new(),
         };
-        for (node, terms) in nodes.iter().zip(node_rules) {
-            let keep = if let Some(terms) = terms {
+        for &node in &nodes {
+            let keep = if let Some(children) = index.rule(node) {
                 let first = graph.edges.len();
                 graph.edges.extend(
-                    terms
+                    children
                         .iter()
-                        .map(|(child, coefficient)| (finished(child), coefficient)),
+                        .map(|&(child, coefficient)| (position[child as usize], coefficient)),
                 );
                 graph.rules.push(Some(first..graph.edges.len()));
                 graph.edges[first..].iter().any(|&(child, _)| graph.retained[child])
             } else {
                 graph.rules.push(None);
-                node.0.iter().filter(|&&n| n > 0).count() >= minimum_lines
+                index.lines(node) >= minimum_lines
             };
             graph.retained.push(keep);
         }
@@ -288,21 +295,18 @@ impl<'a> Graph<'a> {
 }
 
 /// The retained integrals with a nonzero image of a random combination of
-/// the roots' coefficients at the point of prime `prime`.
+/// the roots' coefficients at the point of `images`.
 fn image(
-    graph: &Graph<'_>,
-    images: &mut Images,
-    prime: usize,
+    graph: &Graph,
+    index: &RuleIndex,
+    mut images: PrimeImages<'_>,
     cancellation: &CancellationToken,
 ) -> Result<std::result::Result<Vec<bool>, Skip>> {
-    let Ok(point) = &images.points[prime] else {
-        unreachable!("images are only taken at regular points");
-    };
-    let (field, modulus) = (point.field.clone(), point.prime);
+    let (field, modulus) = (images.point.field.clone(), images.point.prime);
     let mut row = vec![field.zero(); graph.nodes.len()];
-    for (index, &root) in graph.roots.iter().enumerate() {
+    for (position, &root) in graph.roots.iter().enumerate() {
         if graph.retained[root] {
-            let weight = draw(&field, modulus, b"root", &(index as u64).to_le_bytes());
+            let weight = draw(&field, modulus, b"root", &(position as u64).to_le_bytes());
             row[root] = field.add(&row[root], &weight);
         }
     }
@@ -325,7 +329,7 @@ fn image(
             if !graph.retained[child] {
                 continue;
             }
-            let value = match images.residue(prime, coefficient) {
+            let value = match images.residue(index, coefficient) {
                 Ok(value) => value,
                 Err(skip) => return Ok(Err(skip)),
             };
@@ -339,29 +343,35 @@ fn image(
 /// The support of the roots' expansion over the terminal integrals with at
 /// least `minimum_lines` lines on the fiber `pinned`, from the united images
 /// at [`IMAGES`] regular points, or why it is not available; with the number
-/// of integrals on a dependency path to such a terminal. `images` keeps the
-/// coefficient images for later calls on the same fiber.
+/// of integrals on a dependency path to such a terminal. `index` holds the
+/// build's rules; `images` keeps the coefficient images for later calls on
+/// the same fiber and index.
 pub(super) fn frontier_support(
-    rules: &BTreeMap<Integral, LinearCombination>,
+    index: &mut RuleIndex,
     roots: &[Integral],
     minimum_lines: usize,
     pinned: (Symbol, &Rational),
     images: &mut Images,
     cancellation: &CancellationToken,
 ) -> Result<(usize, std::result::Result<BTreeSet<Integral>, Skip>)> {
-    let graph = Graph::new(rules, roots, minimum_lines, cancellation)?;
+    let roots = roots.iter().map(|root| index.node(root)).collect::<Vec<_>>();
+    let index = &*index;
+    let graph = Graph::new(index, &roots, minimum_lines, cancellation)?;
     let retained = graph.retained.iter().filter(|&&keep| keep).count();
     images.pin(pinned);
     let mut nonzero = vec![false; graph.nodes.len()];
     let mut taken = 0;
     let mut skipped = Skip::Singular;
-    for prime in 0..PRIMES.len() {
+    for (point, residues) in images.points.iter_mut().zip(images.residues.iter_mut()) {
         cancellation.check()?;
-        if let Err(skip) = images.points[prime] {
-            skipped = skip;
-            continue;
-        }
-        match image(&graph, images, prime, cancellation)? {
+        let point = match point {
+            Ok(point) => point,
+            Err(skip) => {
+                skipped = *skip;
+                continue;
+            }
+        };
+        match image(&graph, index, PrimeImages { point, residues }, cancellation)? {
             Ok(witnessed) => {
                 for (all, one) in nonzero.iter_mut().zip(witnessed) {
                     *all |= one;
@@ -380,7 +390,7 @@ pub(super) fn frontier_support(
     }
     let support = (0..graph.nodes.len())
         .filter(|&id| graph.retained[id] && nonzero[id] && graph.rules[id].is_none())
-        .map(|id| graph.nodes[id].clone())
+        .map(|id| index.integral(graph.nodes[id]).clone())
         .collect();
     Ok((retained, Ok(support)))
 }
@@ -388,6 +398,8 @@ pub(super) fn frontier_support(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reduction::LinearCombination;
+    use std::collections::BTreeMap;
 
     fn atom(text: &str) -> Atom {
         Atom::parse(text, "raw_support", Default::default()).unwrap()
@@ -404,7 +416,7 @@ mod tests {
         pinned: (Symbol, &Rational),
     ) -> std::result::Result<BTreeSet<Integral>, Skip> {
         frontier_support(
-            rules,
+            &mut RuleIndex::new(rules),
             roots,
             minimum_lines,
             pinned,
@@ -481,7 +493,7 @@ mod tests {
         ]);
         let roots = [Integral(vec![2, 1]), Integral(vec![1, 2])];
         let (retained, found) = frontier_support(
-            &rules,
+            &mut RuleIndex::new(&rules),
             &roots,
             2,
             (eps, &one),
@@ -506,7 +518,7 @@ mod tests {
         let one = Rational::from(1);
         assert!(matches!(
             frontier_support(
-                &rules,
+                &mut RuleIndex::new(&rules),
                 &[i(1)],
                 0,
                 (eps, &one),
@@ -517,10 +529,11 @@ mod tests {
         ));
     }
 
-    /// The indexed pass, its images kept across passes over a growing graph,
-    /// decides what the original pass over `native::dependency_plan` decided:
-    /// the same retained count and the same support, singular primes skipped
-    /// and unsupported coefficients declined alike.
+    /// The indexed pass, its index updated and its images kept across passes
+    /// over a graph that grows and has rules replaced, decides what the
+    /// original pass over `native::dependency_plan` decided: the same
+    /// retained count and the same support, singular primes skipped and
+    /// unsupported coefficients declined alike.
     #[test]
     fn indexed_passes_with_kept_images_decide_as_the_original_pass() {
         let eps = symbol!("raw_support::raw_support_epsr");
@@ -567,11 +580,17 @@ mod tests {
                 nodes.swap(k, next(k + 1));
             }
             let mut rules = BTreeMap::<Integral, LinearCombination>::new();
+            let mut index = RuleIndex::new(&rules);
+            // Adds rules to a share of the terminals and replaces a share of
+            // the rules, in the map and in the index alike.
             let grow = |rules: &mut BTreeMap<Integral, LinearCombination>,
+                            index: &mut RuleIndex,
                             next: &mut dyn FnMut(usize) -> usize,
-                            share: usize| {
+                            share: usize,
+                            replaced: usize| {
                 for (k, node) in nodes.iter().enumerate() {
-                    if k + 1 >= nodes.len() || rules.contains_key(node) || next(100) >= share {
+                    let share = if rules.contains_key(node) { replaced } else { share };
+                    if k + 1 >= nodes.len() || next(100) >= share {
                         continue;
                     }
                     let mut terms = BTreeMap::new();
@@ -584,17 +603,18 @@ mod tests {
                         };
                         terms.insert(child, coefficient);
                     }
+                    index.insert(node, &terms);
                     rules.insert(node.clone(), terms);
                 }
             };
-            grow(&mut rules, &mut next, 45);
+            grow(&mut rules, &mut index, &mut next, 45, 0);
             let roots = (0..3).map(|_| nodes[next(8)].clone()).collect::<Vec<_>>();
             let mut kept = fibers.clone().map(|_| Images::default());
             for _pass in 0..4 {
                 for (fiber, images) in fibers.iter().zip(kept.iter_mut()) {
                     for minimum_lines in 0..=3 {
                         let found = frontier_support(
-                            &rules,
+                            &mut index,
                             &roots,
                             minimum_lines,
                             (eps, fiber),
@@ -622,16 +642,18 @@ mod tests {
                         }
                     }
                 }
-                // A later pass: some terminals have been searched.
-                grow(&mut rules, &mut next, 30);
+                assert!(index.matches(&rules));
+                // A later pass: some terminals have been searched, and some
+                // rules replaced.
+                grow(&mut rules, &mut index, &mut next, 30, 8);
             }
         }
         // Every outcome was exercised.
         assert!(compared.0 > 0 && compared.1 > 0 && compared.2 > 0, "{compared:?}");
     }
 
-    /// The pass before [`Images`] and [`Graph`], verbatim: the reference the
-    /// indexed pass must reproduce.
+    /// The pass before [`Images`], [`Graph`] and [`RuleIndex`], verbatim: the
+    /// reference the indexed pass must reproduce.
     fn reference_image(
         rules: &BTreeMap<Integral, LinearCombination>,
         order: &[Integral],

@@ -502,6 +502,20 @@
   hit is the exact outcome of an identical search. Its charged bytes count toward the table's 4 GiB graph budget and it
   is released with the family's graph on eviction. The samples' session memos are left to their own (sampled) solves.
   A build's progress report ends with the family memo's charge and its hits, admissions and refusals per table.
+- A raw build keeps one index of its rules for the whole build instead of walking its rule map twice per search round
+  (`native::rule_index::RuleIndex`). Before each search, the build checked its graph and collected its leaves
+  (`structural_frontier`), then laid the graph out again for the frontier support, both by looking each integral up
+  in the rule map, and the support hashed every visited coefficient for its image. On D186's `part0` (190,855 rules,
+  about 1,000,000 terms, 32 rounds) these walks took about 16 s of the build on its owner while every sample waited.
+  The index numbers each integral and distinct coefficient when a rule first mentions it, stores each rule's children
+  with coefficient ids in the rule's order, and is updated by `FrontierCache::insert_rules`, the only way the search
+  loop changes its rules (zero pruning included). Its walks push and pop integrals as the walks over the map did, so
+  they give the same leaves, the same first error (a cycle, or a rule raising its sector) and the same supports, and
+  the coefficient images are kept by coefficient id. `indexed_structural_frontier_matches_the_rule_map` compares the
+  indexed walk with the map walk on growing random graphs with cycles, sector raises, replaced and empty rules;
+  `indexed_passes_with_kept_images_decide_as_the_original_pass` now also replaces rules between passes; unit-test
+  builds check at every round that the index holds exactly the rules. Offline bench of D186 `part0` (16 workers,
+  same graph): build 55.7 s to 41.7 s, support passes 8.9 s to 1.2 s, structural walks 7.4 s to 1.4 s.
 - A raw build's frontier support pass indexes its dependency graph once per pass and keeps its coefficient images for
   the build (`raw_support::frontier_support`, `raw_support::Images`). The pass cloned every reachable integral into
   ordered maps (`dependency_plan`), looked each one up again by its integral, and evaluated every visited coefficient
