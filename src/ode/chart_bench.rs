@@ -24,7 +24,9 @@
 //! `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate's Taylor shifts and
 //! tails in MPFR balls, and `RUSTFLOW_SKIP_CERT_PROPOSAL=1` starts each chart
 //! from the tail and pole proposals only; `RUSTFLOW_MPFR_CONDITIONING=1`
-//! evaluates the conditioning check in MPFR balls. `RUSTFLOW_CHART_VALUES`
+//! evaluates the conditioning check in MPFR balls and
+//! `RUSTFLOW_MPFR_HORNER=1` the Taylor values and derivatives of the trials
+//! in the MPFR kernel. `RUSTFLOW_CHART_VALUES`
 //! names a directory for the transported endpoint values, one
 //! `<capture>.values` file of `re im` lines per capture, to compare two
 //! replays.
@@ -127,6 +129,9 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
     // `RUSTFLOW_MPFR_CONDITIONING=1` keeps the conditioning check in MPFR balls.
     let mpfr = std::env::var("RUSTFLOW_MPFR_CONDITIONING").is_ok_and(|v| v == "1");
     conditioning::FORCE_MPFR_CONDITIONING.with(|force| force.set(mpfr));
+    // `RUSTFLOW_MPFR_HORNER=1` keeps the Taylor values and derivatives in MPFR.
+    let mpfr = std::env::var("RUSTFLOW_MPFR_HORNER").is_ok_and(|v| v == "1");
+    FORCE_MPFR_HORNER.with(|force| force.set(mpfr));
     let context = RunContext::default();
     let transport = |mpfr: bool| -> Result<(f64, Vec<TaylorSegment>)> {
         let mut segments = Vec::new();
