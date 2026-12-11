@@ -15,8 +15,17 @@
 //! resident set holds or shrinks. Values never depend on it: a trim only
 //! returns pages no allocation uses.
 //!
-//! Elsewhere than on Linux with glibc both [`trim`] and the trimmer do
-//! nothing.
+//! The first trimmer also gives every allocation of at least
+//! [`MAP_THRESHOLD`] bytes its own mapping, which `free` unmaps at once
+//! ([`map_large_allocations`]). glibc starts out so at 128 KiB, but raises the
+//! threshold to the size of every mapped block freed, up to 32 MiB, after
+//! which the large buffers of replays and bases are carved from the arenas.
+//! Freed, their pages stay resident until the next trim, and those that small
+//! long-lived blocks are later placed on stay resident for good. The fixed
+//! threshold holds for the rest of the process.
+//!
+//! Elsewhere than on Linux with glibc the trimmer, [`trim`] and
+//! [`map_large_allocations`] do nothing.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -25,6 +34,9 @@ use std::time::Duration;
 const PERIOD: Duration = Duration::from_millis(50);
 /// Resident growth since the last trim that triggers the next one.
 const GROWTH: usize = 32 << 20;
+
+/// Allocations of at least this many bytes get their own mapping.
+const MAP_THRESHOLD: usize = 256 << 10;
 
 static TRIMS: AtomicU64 = AtomicU64::new(0);
 static TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
@@ -78,6 +90,32 @@ pub(crate) fn trim() {
     }
 }
 
+/// Give every later allocation of at least [`MAP_THRESHOLD`] bytes its own
+/// mapping, for the rest of the process, and keep glibc from raising that
+/// threshold: whether the allocator accepted it (glibc only; the first call
+/// sets it, later ones return its answer).
+pub(crate) fn map_large_allocations() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SET.get_or_init(|| {
+            unsafe extern "C" {
+                fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+            let Ok(threshold) = std::ffi::c_int::try_from(MAP_THRESHOLD) else {
+                return false;
+            };
+            // SAFETY: mallopt only changes how later allocations are placed.
+            unsafe { mallopt(M_MMAP_THRESHOLD, threshold) == 1 }
+        })
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
 /// The resident set in bytes, if the platform reports it.
 pub(crate) fn resident_bytes() -> Option<usize> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -110,8 +148,12 @@ pub(crate) struct Trimmer {
 
 impl Trimmer {
     /// Start a trimmer, or `None` where trimming does nothing or no thread
-    /// can be started (the fit then runs without one).
+    /// can be started (the fit then runs without one). Large allocations
+    /// are mapped on their own from the first start on.
     pub(crate) fn start() -> Option<Self> {
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            map_large_allocations();
+        }
         Self::with(PERIOD, GROWTH)
     }
 
@@ -203,6 +245,18 @@ mod tests {
         let after = stats() - before;
         assert!(after.trims >= 1, "{after:?}");
         assert!(after.seconds >= 0.0 && after.max_seconds >= 0.0);
+    }
+
+    #[test]
+    fn large_allocations_are_mapped_on_their_own() {
+        let accepted = map_large_allocations();
+        assert_eq!(accepted, cfg!(all(target_os = "linux", target_env = "gnu")));
+        // Later calls return the first answer.
+        assert_eq!(map_large_allocations(), accepted);
+        // Allocations on either side of the threshold keep their contents.
+        let small = vec![3u8; MAP_THRESHOLD - 1];
+        let large = vec![5u8; MAP_THRESHOLD];
+        assert!(small.iter().all(|b| *b == 3) && large.iter().all(|b| *b == 5));
     }
 
     #[test]
