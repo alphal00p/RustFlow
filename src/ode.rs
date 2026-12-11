@@ -3070,7 +3070,10 @@ mod recurrence_tests {
                     for (a, b) in actual.derivative.iter().flatten().zip(derivative.iter().flatten()) {
                         assert!(same_bits(a, b));
                     }
+                    // The MPFR Horner kernel, which rounds like the fold.
+                    FORCE_MPFR_HORNER.with(|force| force.set(true));
                     let (tail_values, _) = evaluate_taylor(p, &actual.coefficients, &center);
+                    FORCE_MPFR_HORNER.with(|force| force.set(false));
                     let reference = actual.coefficients.iter().rev().fold(
                         vec![p.zero(); values.len()],
                         |sum, row| sum.iter().zip(row).map(|(s, c)| p.add(&p.mul(s, &center), c)).collect(),
