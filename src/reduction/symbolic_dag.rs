@@ -33,8 +33,8 @@
 //! pool, so waiting cannot deadlock.
 use super::*;
 use crate::native::{
-    EpsilonFiber, ExactSubstitution, PreparedReplay, RawGraph, RawReplay, RawSearch, ReplayBudget,
-    ReplayCost, ReplayMode, ReplayReport,
+    EpsilonFiber, ExactSubstitution, FamilyCost, PreparedReplay, RawGraph, RawReplay, RawSearch,
+    ReplayBudget, ReplayCost, ReplayMode, ReplayReport,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -106,6 +106,11 @@ const TRIM_REPLAY: usize = 32_768;
 /// of every search, and every searched integral, in compact form.
 pub(crate) struct RawDag {
     pub(crate) graph: RawGraph,
+    // The graph's coefficients parsed for replay, filled by the first
+    // replays that need them and shared by every fiber's replay of this
+    // snapshot (no fiber-dependent data), and the layouts its running
+    // replays share.
+    replay: crate::native::ReplayCache,
     // Digests of the request sets already searched together. A searched leaf
     // without a rule is not final: like a sampled session, which searches
     // requested residuals again, a new request containing it searches it
@@ -125,6 +130,7 @@ impl RawDag {
         let bytes = graph.footprint() + 64 * requests.len();
         Self {
             graph,
+            replay: Default::default(),
             requests,
             bytes,
         }
@@ -144,9 +150,10 @@ struct DagEntry {
     last_use: AtomicU64,
     // The family name and a short digest of its typed key, for reports.
     label: String,
-    // Measured replay costs by target set ([`request_key`]), which choose
-    // between modular and exact replay on later fibers.
-    costs: Mutex<ahash::HashMap<[u8; 32], ReplayCost>>,
+    // Measured replay costs by target set ([`request_key`]) and what the
+    // family's sets learned together, which choose between modular and
+    // exact replay on later fibers.
+    costs: Mutex<Costs>,
     // The target set requested next after each target set on earlier
     // fibers, replayed jointly with it on later ones.
     follow: Mutex<Follow>,
@@ -160,6 +167,24 @@ struct DagEntry {
     memo: Mutex<Option<Arc<crate::native::RayMemo>>>,
     // Table tick of the last raw search that took the memo.
     memo_use: AtomicU64,
+}
+
+/// Replay costs of one family's target sets.
+#[derive(Default)]
+struct Costs {
+    sets: ahash::HashMap<[u8; 32], ReplayCost>,
+    family: FamilyCost,
+}
+
+impl Costs {
+    /// The costs of `key`, making room for a new set first.
+    fn set(&mut self, key: [u8; 32]) -> (&mut ReplayCost, &mut FamilyCost) {
+        if self.sets.len() >= MAX_COSTS && !self.sets.contains_key(&key) {
+            // The family's claim and what it learned stay.
+            self.sets.clear();
+        }
+        (self.sets.entry(key).or_default(), &mut self.family)
+    }
 }
 
 /// Predicted next requests of one family and the bytes they hold, charged
@@ -228,17 +253,51 @@ impl DagEntry {
         Ok(self.snapshot.lock().map_err(poisoned)?.clone())
     }
 
-    fn cost(&self, key: &[u8; 32]) -> Result<ReplayCost> {
+    /// The costs of `key` and its family's.
+    fn cost(&self, key: &[u8; 32]) -> Result<(ReplayCost, FamilyCost)> {
         let costs = self.costs.lock().map_err(poisoned)?;
-        Ok(costs.get(key).copied().unwrap_or_default())
+        Ok((
+            costs.sets.get(key).copied().unwrap_or_default(),
+            costs.family,
+        ))
+    }
+
+    /// The budget a replay of `key` would be given now
+    /// ([`ReplayCost::peek`]), for its admission estimate.
+    fn peek_budget(
+        &self,
+        key: &[u8; 32],
+        eligible: impl FnOnce(ReplayBudget) -> bool,
+    ) -> ReplayBudget {
+        self.cost(key).map_or_else(
+            |_| ReplayBudget::default(),
+            |(cost, family)| cost.peek(family, eligible),
+        )
+    }
+
+    /// The budget of a replay of `key` about to start, claiming the
+    /// family's single unmeasured modular attempt if it would make it
+    /// ([`ReplayCost::claim`]); a claim is released by [`Self::release_probe`].
+    fn claim_budget(
+        &self,
+        key: [u8; 32],
+        eligible: impl FnOnce(ReplayBudget) -> bool,
+    ) -> Result<(ReplayBudget, crate::native::Probe)> {
+        let mut costs = self.costs.lock().map_err(poisoned)?;
+        let (cost, family) = costs.set(key);
+        Ok(cost.claim(family, eligible))
+    }
+
+    fn release_probe(&self) {
+        if let Ok(mut costs) = self.costs.lock() {
+            costs.family.probing = false;
+        }
     }
 
     fn record_cost(&self, key: [u8; 32], report: &crate::native::ReplayReport) -> Result<()> {
         let mut costs = self.costs.lock().map_err(poisoned)?;
-        if costs.len() >= MAX_COSTS && !costs.contains_key(&key) {
-            costs.clear();
-        }
-        costs.entry(key).or_default().record(report);
+        let (cost, family) = costs.set(key);
+        cost.record_in(family, report);
         Ok(())
     }
 
@@ -1111,8 +1170,13 @@ impl<'a> DagBackend<'a> {
     ) -> Result<Option<(RawReplay, ReplayReport)>> {
         let union = targets.iter().chain(next).cloned().collect::<Vec<_>>();
         let key = request_key(&union);
-        let replayed = crate::native::prepare_replay(&dag.graph, &[targets, next], context)
-            .and_then(|prepared| self.replay_admitted(entry, prepared, key, fiber, context));
+        let replayed = crate::native::prepare_cached_replay(
+            &dag.graph,
+            Some(&dag.replay),
+            &[targets, next],
+            context,
+        )
+        .and_then(|prepared| self.replay_admitted(entry, prepared, key, fiber, context));
         let (mut replays, report) = match replayed {
             Ok(replayed) => replayed,
             Err(error) => {
@@ -1162,8 +1226,11 @@ impl<'a> DagBackend<'a> {
         context: &RunContext,
     ) -> Result<(Vec<RawReplay>, ReplayReport)> {
         let mode = self.dags.replay;
-        // A small replay is admitted without checking its estimate.
-        let budget = Cell::new(entry.cost(&key)?.budget());
+        // A small replay is admitted without checking its estimate. The
+        // estimate is of the replay the budget would choose now; a replay
+        // that would be deferred to its family's attempt in progress is
+        // estimated as the exact replay it makes.
+        let budget = Cell::new(entry.peek_budget(&key, |b| prepared.attempts_modular(mode, b)));
         // A replay that waits for its turn holds no layout meanwhile.
         if !self.dags.admits_replay_now(
             prepared.retained(),
@@ -1174,25 +1241,45 @@ impl<'a> DagBackend<'a> {
         let permit = self.dags.admit_replay(
             prepared.retained(),
             || {
-                budget.set(
-                    entry
-                        .cost(&key)
-                        .map_or_else(|_| ReplayBudget::default(), |c| c.budget()),
-                );
+                budget.set(entry.peek_budget(&key, |b| prepared.attempts_modular(mode, b)));
                 prepared.working_set(mode, budget.get())
             },
             context,
         )?;
-        let (replays, report) = prepared.replay(
-            fiber,
-            self.profile.substitution,
-            context,
-            mode,
-            budget.get(),
-        )?;
+        // The budget at the start, with the set's single unmeasured modular
+        // attempt claimed or deferred to the replay that claimed it. A
+        // replay admitted for the working set of an exact replay replays
+        // exactly, whatever the budget became meanwhile: like every budget,
+        // this chooses the path only.
+        let (budget, probe) = if prepared.attempts_modular(mode, budget.get()) {
+            entry.claim_budget(key, |budget| prepared.attempts_modular(mode, budget))?
+        } else {
+            let (cost, family) = entry.cost(&key)?;
+            let budget = cost.budget_in(family);
+            if !prepared.attempts_modular(mode, budget) {
+                (budget, crate::native::Probe::None)
+            } else if family.probing && !cost.measured_modular() {
+                (ReplayBudget::Skip, crate::native::Probe::Deferred)
+            } else {
+                (ReplayBudget::Skip, crate::native::Probe::None)
+            }
+        };
+        struct Claim<'a>(&'a DagEntry, bool);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.release_probe();
+                }
+            }
+        }
+        let claim = Claim(entry, probe == crate::native::Probe::Claimed);
+        let (replays, mut report) =
+            prepared.replay(fiber, self.profile.substitution, context, mode, budget)?;
+        report.deferred = probe == crate::native::Probe::Deferred;
         if replays.iter().all(|r| matches!(r, RawReplay::Reduced(_))) {
             entry.record_cost(key, &report)?;
         }
+        drop(claim);
         drop(permit);
         Ok((replays, report))
     }
@@ -1271,12 +1358,16 @@ impl<'a> DagBackend<'a> {
             let (replayed, report) = match joint {
                 Some(joint) => joint,
                 None => {
-                    let mut replays =
-                        crate::native::prepare_replay(&dag.graph, &[targets], context)
-                            .and_then(|prepared| {
-                                self.replay_admitted(&entry, prepared, key, &fiber, context)
-                            })
-                            .map_err(|e| self.fail(e))?;
+                    let mut replays = crate::native::prepare_cached_replay(
+                        &dag.graph,
+                        Some(&dag.replay),
+                        &[targets],
+                        context,
+                    )
+                    .and_then(|prepared| {
+                        self.replay_admitted(&entry, prepared, key, &fiber, context)
+                    })
+                    .map_err(|e| self.fail(e))?;
                     (replays.0.pop().expect("one group"), replays.1)
                 }
             };

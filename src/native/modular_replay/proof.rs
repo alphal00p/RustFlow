@@ -27,7 +27,7 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 /// Upper bound of `log2 |n|` (`-inf` for zero), safely rounded up.
-pub(super) fn log2_up(n: &Integer) -> f64 {
+pub(in crate::native) fn log2_up(n: &Integer) -> f64 {
     let bits = n.significant_bits();
     if bits == 0 {
         return f64::NEG_INFINITY;
@@ -91,11 +91,11 @@ fn small_primes() -> &'static [i64] {
 /// The proven size of one root's exact row: `D_t` and, over every leaf,
 /// `N_{t,l} = D_t row_{t,l}`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RowBound {
-    pub(super) denominator_degree: usize,
-    pub(super) denominator_bits: f64,
-    pub(super) numerator_degree: usize,
-    pub(super) numerator_bits: f64,
+pub(in crate::native) struct RowBound {
+    pub(in crate::native) denominator_degree: usize,
+    pub(in crate::native) denominator_bits: f64,
+    pub(in crate::native) numerator_degree: usize,
+    pub(in crate::native) numerator_bits: f64,
 }
 
 /// Atoms of all coefficients: degree and `log2` norm bound per atom, and
@@ -585,7 +585,7 @@ pub(super) const MAX_PROOF_BYTES: usize = 128 << 20;
 /// Proven bounds of every root's row, or a decline if an exponent or
 /// degree overflows ([`Decline::Overflow`]) or the live atom maps would
 /// exceed [`MAX_PROOF_BYTES`] ([`Decline::ProofMemory`]).
-pub(super) fn row_bounds(
+pub(in crate::native) fn row_bounds(
     program: &Program,
     telemetry: &mut ProofTelemetry,
     check: &dyn Fn() -> Result<()>,

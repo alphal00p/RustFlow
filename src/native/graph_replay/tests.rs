@@ -84,6 +84,7 @@ fn compact_rows(
     let shape = Shape::new(graph, targets, context)?;
     let (rows, _, report) = replay_rows(
         graph,
+        None,
         targets,
         &shape,
         fiber,
@@ -563,6 +564,7 @@ fn declined_modular_attempts_replay_the_exact_rows() {
                 let shape = Shape::new(&graph, &top, &context).unwrap();
                 let (rows, _, report) = replay_rows(
                     &graph,
+                    None,
                     &top,
                     &shape,
                     &fiber,
@@ -648,4 +650,262 @@ fn shared_coefficients_serve_every_edge_before_release() {
     );
     assert_matches(&shared, &[i(7), i(5)], &FIBERS);
     assert_matches(&shared, &[i(4), i(7), i(6)], &FIBERS[..2]);
+}
+
+/// Coefficients with repeated, non-monic, quadratic and cancelling bases,
+/// and bases that factor only on the fiber (`x^2 - eps^2`).
+const FACTORED: [&str; 14] = [
+    "1",
+    "-3/7",
+    "x",
+    "1/(x+1)",
+    "1/(x+1)^2",
+    "(x+1)/(x-1)",
+    "(x-1)/(x+1)^3",
+    "1/(2*x-1)",
+    "(4*x-1)/(x^2+x+1)",
+    "1/(x^2-eps^2)",
+    "(x^2+eps)/(x^2-4*eps^2)",
+    "eps^3*x^2/(3*x+eps)^2",
+    "(x^2+x+1)*(2*x-1)/(x+1)",
+    "123456789012345678901234567890*eps^5/(x-eps)",
+];
+
+#[test]
+fn univariate_rows_with_repeated_and_fiber_factored_bases_match_the_expander() {
+    for seed in 0..8 {
+        let (graph, top) = random_graph(seed + 200, 10, 6, 8, 3, &FACTORED);
+        assert_matches(&graph, &top, &FIBERS[..3]);
+    }
+}
+
+#[test]
+fn univariate_and_generic_rows_agree_with_helpers() {
+    // The same replays through the generic arithmetic, with and without
+    // helpers sharing forward rows.
+    for seed in 0..4 {
+        let (graph, top) = random_graph(seed + 300, 12, 6, 8, 3, &FACTORED);
+        for substitution in SUBSTITUTIONS {
+            let context = RunContext::default();
+            let fiber = fiber((1, 160000));
+            let univariate = compact_rows(&graph, &top, &fiber, substitution, &context).unwrap();
+            GENERIC_ROWS.with(|g| g.set(true));
+            let generic = compact_rows(&graph, &top, &fiber, substitution, &context);
+            GENERIC_ROWS.with(|g| g.set(false));
+            assert_eq!(univariate, generic.unwrap(), "{substitution:?}");
+        }
+    }
+}
+
+#[test]
+fn rows_that_cancel_to_zero_in_one_variable_are_empty() {
+    // Each path's sum vanishes only after reduction over a common
+    // denominator: 1/(x-1) - 1/(x+1) - 2/((x-1)(x+1)) = 0.
+    let graph = graph(
+        rules(&[
+            (20, &[(11, "1"), (12, "-1"), (13, "-2")]),
+            (11, &[(1, "1/(x-1)")]),
+            (12, &[(1, "1/(x+1)")]),
+            (13, &[(1, "1/((x-1)*(x+1))")]),
+            (21, &[(20, "x"), (2, "(x-1)/(x+1)")]),
+        ]),
+        &[],
+    );
+    assert_matches(&graph, &[i(20), i(21)], &FIBERS);
+}
+
+/// One snapshot cache shared by concurrent replays of several fibers, in
+/// both directions, gives every replay the rows it computes with a cache of
+/// its own, whichever replay parses a chunk first; a fiber of another
+/// regulator does not use the cache and replays generically.
+#[test]
+fn a_shared_cache_serves_concurrent_fibers_like_a_cache_of_their_own() {
+    let (graph, top) = random_graph(400, 12, 6, 8, 3, &FACTORED);
+    let context = RunContext::default();
+    let shape = Shape::new(&graph, &top, &context).unwrap();
+    let cases = [(1, 10), (-3, 7), (1, 160000)]
+        .into_iter()
+        .flat_map(|value| [BACKWARD, FORWARD].map(|s| (value, s)))
+        .collect::<Vec<_>>();
+    let own = |cache: Option<&ReplayCache>, value, substitution| {
+        replay_rows(
+            &graph,
+            cache,
+            &top,
+            &shape,
+            &fiber(value),
+            substitution,
+            &context,
+            ReplayMode::Exact,
+            ReplayBudget::default(),
+        )
+        .unwrap()
+        .0
+    };
+    let expected = cases
+        .iter()
+        .map(|&(value, substitution)| own(None, value, substitution))
+        .collect::<Vec<_>>();
+    for round in 0..3 {
+        let shared = ReplayCache::default();
+        let actual = std::thread::scope(|scope| {
+            let handles = cases
+                .iter()
+                .enumerate()
+                .map(|(k, &(value, substitution))| {
+                    let shared = &shared;
+                    let own = &own;
+                    scope.spawn(move || {
+                        // Different start orders in different rounds.
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            ((k * 7 + round * 3) % 5) as u64,
+                        ));
+                        own(Some(shared), value, substitution)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(expected, actual, "round {round}");
+        // The cache now belongs to `eps`: another regulator is replayed by
+        // the generic arithmetic, as without a cache.
+        let other = EpsilonFiber {
+            symbol: atom("d").get_symbol().unwrap(),
+            value: Rational::from((1, 10)),
+        };
+        let shared_rows = replay_rows(
+            &graph,
+            Some(&shared),
+            &top,
+            &shape,
+            &other,
+            BACKWARD,
+            &context,
+            ReplayMode::Exact,
+            ReplayBudget::default(),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(
+            reference(&graph, &top, &other, BACKWARD, &context).unwrap(),
+            shared_rows
+        );
+    }
+}
+
+/// Lazy backward rows make each used coefficient exactly once and equal
+/// the rows of values made beforehand.
+#[test]
+fn lazy_backward_rows_make_each_coefficient_once() {
+    for seed in 0..4 {
+        let (graph, top) = random_graph(seed + 500, 12, 6, 8, 3, &FACTORED);
+        let context = RunContext::default();
+        let shape = Shape::new(&graph, &top, &context).unwrap();
+        let ranks = shape
+            .roots
+            .iter()
+            .filter_map(|r| shape.root_rank(*r))
+            .collect::<Vec<_>>();
+        let fiber = fiber((-3, 7));
+        let cache = ReplayCache::default();
+        compact::with_workers(&context, |workers| {
+            let (symbol, fractions) =
+                cache::specialize(&cache, &graph, &shape, &fiber, workers, &context)?
+                    .expect("one variable");
+            let variables = Arc::new(
+                symbol
+                    .map(PolyVariable::Symbol)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            );
+            let (table, values) =
+                univariate::values_of(fractions, &variables, workers, &context)?.expect("factored");
+            let made = univariate::backward_values(&shape, &table, values, &ranks, &context)?;
+            let (_, dens) = cache::denominators(&cache, &graph, &shape, &fiber, workers, &context)?
+                .expect("one variable");
+            let (lazy_table, denominators, ids) =
+                univariate::factored(dens, &variables, workers, &context)?.expect("factored");
+            assert_eq!(table.len(), lazy_table.len());
+            let mut specializer = cache::Specializer::new(&cache, &graph, &fiber);
+            let mut calls = vec![0u32; ids.len()];
+            let lazy = univariate::backward(
+                &shape,
+                &lazy_table,
+                ids.len(),
+                |ws, c| {
+                    calls[c] += 1;
+                    univariate::made(
+                        &lazy_table,
+                        &denominators,
+                        ws,
+                        ids[c],
+                        specializer.fraction(shape.used[c]),
+                    )
+                },
+                &ranks,
+                &context,
+            )?;
+            let mut read = vec![0u32; ids.len()];
+            for &c in &shape.coefficient {
+                read[c as usize] = 1;
+            }
+            assert_eq!(calls, read, "seed {seed}");
+            // The same bases in the same order, so equal values.
+            assert_eq!(made, lazy, "seed {seed}");
+            Ok::<(), crate::Error>(())
+        })
+        .unwrap();
+    }
+}
+
+/// Replays of one target set prepared through a snapshot's cache share
+/// one layout while any of them holds it, another set has its own, a
+/// layout no replay holds is dropped, and the rows are those of replays
+/// that lay out alone.
+#[test]
+fn replays_of_one_set_share_their_layout_while_held() {
+    let (graph, top) = random_graph(23, 12, 6, 8, 3, &FACTORED);
+    let context = RunContext::default();
+    let cache = ReplayCache::default();
+    let groups = [&top[..3], &top[2..]];
+    let prepare = |groups: &[&[Integral]]| {
+        prepare_cached_replay(&graph, Some(&cache), groups, &context).unwrap()
+    };
+    let a = prepare(&groups);
+    let mut b = prepare(&groups);
+    let other = prepare(&[&top[..2]]);
+    let shape = |p: &PreparedReplay<'_>| p.shape.clone().expect("laid out");
+    assert!(Arc::ptr_eq(&shape(&a), &shape(&b)));
+    assert!(!Arc::ptr_eq(&shape(&a), &shape(&other)));
+    let held = Arc::downgrade(&shape(&a));
+    // A parked replay laid out again shares the held layout.
+    b.park();
+    let rows = |p: PreparedReplay<'_>, value| {
+        p.replay(
+            &fiber(value),
+            ExactSubstitution::Adaptive,
+            &context,
+            ReplayMode::Exact,
+            ReplayBudget::default(),
+        )
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|r| match r {
+            RawReplay::Reduced(r) => (r.rules, r.residuals, r.nonzero_conditions),
+            RawReplay::Uncovered(_) => panic!("uncovered"),
+        })
+        .collect::<Vec<_>>()
+    };
+    let alone = |value| rows(prepare_replay(&graph, &groups, &context).unwrap(), value);
+    assert_eq!(rows(b, (1, 10)), alone((1, 10)));
+    assert!(held.upgrade().is_some(), "held by the other replay");
+    assert_eq!(rows(a, (-3, 7)), alone((-3, 7)));
+    assert!(held.upgrade().is_none(), "dropped with its last replay");
+    drop(other);
+    // The next replay lays out again, the same way.
+    assert_eq!(rows(prepare(&groups), (1, 10)), alone((1, 10)));
 }

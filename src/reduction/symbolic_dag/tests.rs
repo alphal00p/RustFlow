@@ -1025,6 +1025,129 @@ fn replay_costs_admit_only_proofs_cheaper_than_exact_replay() {
     }
 }
 
+/// The time an attempt spent bounding the rows counts toward its estimate:
+/// bounds of 9 s against an 8 s exact replay skip later attempts even when
+/// the proof itself would be cheap.
+#[test]
+fn bounding_time_counts_toward_a_declined_attempt() {
+    use crate::native::{ReplayBudget, ReplayCost, ReplayReport};
+    let mut report = ReplayReport {
+        exact_seconds: 8.0,
+        declined: Some("Proof".into()),
+        ..Default::default()
+    };
+    report.proof.work = 1;
+    report.proof.bounds_seconds = 9.0;
+    let mut cost = ReplayCost::default();
+    cost.record(&report);
+    assert_eq!(cost.estimate, Some(9.0 + 12e-9));
+    assert_eq!(cost.budget(), ReplayBudget::Skip);
+}
+
+/// One unmeasured modular attempt per family at a time: other replays of
+/// any of its sets are deferred to exact replays (and estimated as such
+/// before admission) until the claim is released; an attempt declined as
+/// too dear makes the family's unmeasured sets replay exactly, which a
+/// measured modular replay of the family undoes. Sets with modular
+/// measurements of their own follow them.
+#[test]
+fn unmeasured_modular_attempts_are_single_flight_per_family() {
+    use crate::native::{FamilyCost, Probe, ReplayBudget, ReplayCost, ReplayReport};
+    let always = |_: ReplayBudget| true;
+    let attempts = |b: ReplayBudget| matches!(b, ReplayBudget::Work(_));
+    let mut family = FamilyCost::default();
+    let (a, b) = (ReplayCost::default(), ReplayCost::default());
+    assert_eq!(a.peek(family, attempts), ReplayBudget::default());
+    assert_eq!(
+        a.claim(&mut family, attempts),
+        (ReplayBudget::default(), Probe::Claimed)
+    );
+    // Another set of the family, and the same set again, are deferred.
+    assert_eq!(b.peek(family, attempts), ReplayBudget::Skip);
+    assert_eq!(
+        b.claim(&mut family, attempts),
+        (ReplayBudget::Skip, Probe::Deferred)
+    );
+    assert_eq!(
+        a.claim(&mut family, attempts),
+        (ReplayBudget::Skip, Probe::Deferred)
+    );
+    // A replay that would not attempt one is neither deferred nor counted.
+    assert_eq!(
+        b.claim(&mut family, |_| false),
+        (ReplayBudget::default(), Probe::None)
+    );
+    // A set whose exact replay was timed but has no modular measurement
+    // still waits for the family's attempt.
+    let mut timed = ReplayCost::default();
+    timed.record_in(
+        &mut family,
+        &ReplayReport {
+            exact_seconds: 10.0,
+            ..Default::default()
+        },
+    );
+    assert!(!family.declined);
+    assert_eq!(
+        timed.claim(&mut family, attempts),
+        (ReplayBudget::Skip, Probe::Deferred)
+    );
+    // The attempt declines as too dear: the family's unmeasured sets
+    // replay exactly from now on, without claiming.
+    let mut declined = ReplayReport {
+        exact_seconds: 10.0,
+        declined: Some("Proof".into()),
+        ..Default::default()
+    };
+    declined.proof.bounds_seconds = 9.0;
+    let mut a = a;
+    a.record_in(&mut family, &declined);
+    family.probing = false;
+    assert!(family.declined);
+    for cost in [a, b, timed] {
+        assert_eq!(cost.budget_in(family), ReplayBudget::Skip);
+        assert_eq!(cost.peek(family, always), ReplayBudget::Skip);
+        assert_eq!(
+            cost.claim(&mut family, attempts),
+            (ReplayBudget::Skip, Probe::None)
+        );
+    }
+    assert!(!family.probing);
+    // A set measured faster modularly keeps its own budget.
+    let mut fast = ReplayCost::default();
+    fast.record(&ReplayReport {
+        exact_seconds: 10.0,
+        ..Default::default()
+    });
+    fast.record(&ReplayReport {
+        modular: true,
+        admitted: true,
+        modular_seconds: 2.0,
+        ..Default::default()
+    });
+    let budget = fast.budget_in(family);
+    assert!(matches!(budget, ReplayBudget::Work(_)));
+    assert_eq!(fast.claim(&mut family, attempts), (budget, Probe::None));
+    // Its next measured modular replay clears the family's verdict.
+    fast.record_in(
+        &mut family,
+        &ReplayReport {
+            modular: true,
+            admitted: true,
+            modular_seconds: 2.0,
+            ..Default::default()
+        },
+    );
+    assert!(!family.declined);
+    assert_eq!(b.budget_in(family), ReplayBudget::default());
+    // A cheap declined estimate does not mark the family.
+    let mut cheap = ReplayCost::default();
+    let mut report = declined.clone();
+    report.proof.bounds_seconds = 1.0;
+    cheap.record_in(&mut family, &report);
+    assert!(!family.declined);
+}
+
 /// A target set measured cheaper to replay exactly skips modular replay on
 /// later fibers, and still reduces like a fresh sampled reduction.
 #[test]
@@ -1042,14 +1165,14 @@ fn measured_costs_choose_the_replay_path_on_later_fibers() {
         prepare(&family, &targets, epsilon, &shared);
     }
     let entry = only_entry(&dags);
-    let recorded = entry.costs.lock().unwrap().clone();
+    let recorded = entry.costs.lock().unwrap().sets.clone();
     assert!(!recorded.is_empty());
     assert!(
         recorded.values().all(|c| c.modular.is_some()),
         "{recorded:?}"
     );
     // Pretend every target set replayed far faster exactly than modularly.
-    for cost in entry.costs.lock().unwrap().values_mut() {
+    for cost in entry.costs.lock().unwrap().sets.values_mut() {
         cost.exact = Some(1e-9);
         cost.modular = Some(f64::INFINITY);
     }
@@ -1064,7 +1187,12 @@ fn measured_costs_choose_the_replay_path_on_later_fibers() {
     // on a later fiber start from the default budget.
     let costs = entry.costs.lock().unwrap();
     for key in recorded.keys() {
-        assert_eq!(costs[key].modular, Some(f64::INFINITY), "{:?}", costs[key]);
+        assert_eq!(
+            costs.sets[key].modular,
+            Some(f64::INFINITY),
+            "{:?}",
+            costs.sets[key]
+        );
     }
     assert!(after.modular_skips > before.modular_skips, "{after:?}");
     assert_eq!(
@@ -1908,7 +2036,7 @@ fn admitted_replays_use_the_costs_recorded_while_they_waited() {
                 .unwrap()
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
-        entry.costs.lock().unwrap().insert(
+        entry.costs.lock().unwrap().sets.insert(
             key,
             ReplayCost {
                 exact: Some(1.0),
@@ -1922,6 +2050,6 @@ fn admitted_replays_use_the_costs_recorded_while_they_waited() {
         assert!(matches!(replays[..], [RawReplay::Reduced(_)]));
     });
     // The replay's own cost was recorded before its share returned.
-    assert_ne!(entry.cost(&key).unwrap().exact, Some(1.0));
+    assert_ne!(entry.cost(&key).unwrap().0.exact, Some(1.0));
     assert_eq!(dags.stats().large_replays, 2);
 }

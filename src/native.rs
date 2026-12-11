@@ -21,10 +21,11 @@ use crate::family::{ConvertedFamily, substitute};
 use crate::reduction::{LinearCombination, Reduction, RustRedBackend};
 use crate::{Error, Integral, IntegralFamily, Progress, Result, RunContext};
 pub(crate) use graph_replay::{
-    PreparedReplay, ReplayBudget, ReplayCost, ReplayMode, ReplayReport, prepare_replay,
+    FamilyCost, PreparedReplay, Probe, ReplayBudget, ReplayCache, ReplayCost, ReplayMode,
+    ReplayReport, prepare_cached_replay,
 };
 #[cfg(test)]
-pub(crate) use graph_replay::{replay_graph, replay_graph_groups};
+pub(crate) use graph_replay::{prepare_replay, replay_graph, replay_graph_groups};
 pub(crate) use parametric::memo::Memo as RayMemo;
 #[cfg(test)]
 pub(crate) use parametric::memo::Telemetry;
