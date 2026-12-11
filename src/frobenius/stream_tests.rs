@@ -1,10 +1,12 @@
 //! A streamed basis gives its consumers what the full basis gives them: the
 //! same exponents, the same prefix and the same point values bit for bit
 //! with the MPFR digest sums (within their bound with the fixed-width sums
-//! of real orders), and a source-defect check with the same omitted powers
-//! whose evaluated parts agree to the working precision.
+//! of real orders, and at real coordinates in `(0, 1]`, where the full basis
+//! takes its real Horner form), and a source-defect check with the same
+//! omitted powers whose evaluated parts agree to the working precision.
 use super::*;
 use crate::frobenius::defect::{DefectRows, defect_report};
+pub(crate) use stream::fixed::tests::assert_point_sums;
 
 pub(crate) fn same(a: &C, b: &C) -> bool {
     a.re == b.re && a.im == b.im && a.re.prec() == b.re.prec() && a.im.prec() == b.im.prec()
@@ -77,6 +79,7 @@ fn consumers(fixed: bool) -> Result<()> {
     let context = RunContext::default();
     let mut transformed = 0;
     let mut defects = 0;
+    let mut horner = 0;
     for (index, (system, parameter)) in systems().into_iter().enumerate() {
         let prepared = system.prepare_frobenius(&context)?;
         for (digits, order) in [(40, 8), (60, 24)] {
@@ -104,6 +107,10 @@ fn consumers(fixed: bool) -> Result<()> {
                     .collect::<ahash::HashMap<_, _>>();
                 let z = C::new(p.real(1) / 7, p.real(1) / 11);
                 let far = C::new(p.real(-1) / 5, p.real(1) / 9);
+                // Real coordinates where the full basis takes its real
+                // Horner form, inside the unit disk and on its edge.
+                let real = C::new(p.real(1) / 3, p.real(0));
+                let one = C::new(p.real(1), p.real(0));
                 let cut = order / 2;
                 let compiled = system.compile(p, &values)?;
                 let top = DefectRows::top_orders_at_origin(&compiled.polynomial_rows);
@@ -130,13 +137,33 @@ fn consumers(fixed: bool) -> Result<()> {
                             z: C::new(w.real(0) + &z.re, w.real(0) + &z.im),
                             cut: None,
                         },
+                        stream::PointRequest {
+                            precision: p,
+                            parameters: values.clone(),
+                            z: real.clone(),
+                            cut: None,
+                        },
+                        stream::PointRequest {
+                            precision: p,
+                            parameters: values.clone(),
+                            z: one.clone(),
+                            cut: Some(cut),
+                        },
                     ],
-                    vec![stream::DefectRequest {
-                        precision: p,
-                        parameters: values.clone(),
-                        z: z.clone(),
-                        top,
-                    }],
+                    vec![
+                        stream::DefectRequest {
+                            precision: p,
+                            parameters: values.clone(),
+                            z: z.clone(),
+                            top,
+                        },
+                        stream::DefectRequest {
+                            precision: p,
+                            parameters: values.clone(),
+                            z: real.clone(),
+                            top,
+                        },
+                    ],
                 );
                 let before = fixed_terms();
                 stream.run(&mut digest)?;
@@ -164,6 +191,28 @@ fn consumers(fixed: bool) -> Result<()> {
                 fine.precision = w;
                 let lifted = C::new(w.real(0) + &z.re, w.real(0) + &z.im);
                 check(w, &digest.matrix(2)?, &fine.evaluate(&lifted, &wide)?, &fine, &lifted, &wide, 0..orders);
+                // At real coordinates both digests sum the power form, not
+                // the full basis' Horner form: the streamed values and the
+                // Horner values are each within the bound of the exact sum.
+                let bound = |sums: &[Vec<C>], at: &C, range: std::ops::Range<usize>| {
+                    stream::fixed::tests::assert_point_sums(&label, p, sums, &full, at, &values, range)
+                };
+                bound(&digest.matrix(3)?, &real, 0..orders);
+                // The full basis took its real Horner form there.
+                let log = p.log(&real);
+                if full.columns.iter().all(|column| {
+                    let power = p.exp(&p.mul(&log, &p.eval(&column.exponent, &values).unwrap()));
+                    super::super::evaluate::real_column(p, &real, &log, &power, column).is_some()
+                }) {
+                    horner += 1;
+                }
+                bound(&full.evaluate(&real, &values)?, &real, 0..orders);
+                let (a, b) = digest.split(4)?;
+                let (low, high) = full.evaluate_split(&one, &values, cut)?;
+                bound(&a, &one, 0..cut);
+                bound(&b, &one, cut..orders);
+                bound(&low, &one, 0..cut);
+                bound(&high, &one, cut..orders);
                 // The prefix: the first orders of every column.
                 let prefix = digest.prefix(p);
                 for (x, y) in prefix.columns.iter().zip(&full.columns) {
@@ -174,17 +223,19 @@ fn consumers(fixed: bool) -> Result<()> {
                     }
                 }
                 // The source defect of the solution matched to unit values
-                // at the point, and of a sparse set of constants.
+                // at the point, and of a sparse set of constants, at a
+                // complex and at a real coordinate.
                 let rows = DefectRows::at_origin(p, &compiled.polynomial_rows);
                 let ones = vec![p.i(1); full.columns.len()];
-                let matched = full.match_values(&z, &ones, &values)?;
+                for (index, at) in [(0, &z), (1, &real)] {
+                let matched = full.match_values(at, &ones, &values)?;
                 let mut sparse = vec![p.zero(); full.columns.len()];
                 sparse[0] = p.i(3);
                 for constants in [matched, sparse] {
                     for tolerance in [p.tolerance(digits / 2), p.tolerance(4)] {
                         let expected =
-                            defect_report(&rows, &full, &values, &constants, &z, &tolerance)?;
-                        let streamed = digest.defect(0, &rows, &constants, &tolerance)?;
+                            defect_report(&rows, &full, &values, &constants, at, &tolerance)?;
+                        let streamed = digest.defect(index, &rows, &constants, &tolerance)?;
                         assert_eq!(expected.rows.len(), streamed.rows.len());
                         for (e, s) in expected.rows.iter().zip(&streamed.rows) {
                             assert!(e.omitted == s.omitted, "{label}: {e:?} {s:?}");
@@ -226,28 +277,13 @@ fn consumers(fixed: bool) -> Result<()> {
                         defects += 1;
                     }
                 }
+                }
             }
         }
     }
     assert!(transformed > 0, "a fixture has a nontrivial transformation span");
     assert!(defects > 50);
-    Ok(())
-}
-
-#[test]
-fn a_real_unit_coordinate_is_reported_for_the_full_basis() -> Result<()> {
-    let p = Precision::decimal(30)?;
-    let request = |z: C| stream::PointRequest {
-        precision: p,
-        parameters: Default::default(),
-        z,
-        cut: None,
-    };
-    assert!(request(C::new(p.real(1) / 2, p.real(0))).may_be_real());
-    assert!(request(C::new(p.real(1), p.real(0))).may_be_real());
-    assert!(!request(C::new(p.real(2), p.real(0))).may_be_real());
-    assert!(!request(C::new(p.real(-1) / 2, p.real(0))).may_be_real());
-    assert!(!request(C::new(p.real(1) / 2, p.real(1) / 1000)).may_be_real());
+    assert!(horner > 10, "{horner} real Horner evaluations");
     Ok(())
 }
 

@@ -4,9 +4,11 @@
 //! infinity match are read only at a few points, through a source-defect
 //! check there, and (for the projection) through their lowest orders. Their
 //! consumers state these up front and the basis streams past them
-//! ([`crate::frobenius::stream`]) instead of being held whole. A point where
-//! the full evaluation would take its real Horner form, an exponent that does
-//! not lift, or a transformation that fails to evaluate keeps the full basis.
+//! ([`crate::frobenius::stream`]) instead of being held whole. An exponent
+//! that does not lift or a transformation that fails to evaluate keeps the
+//! full basis. A real coordinate in `(0, 1]`, where the full evaluation takes
+//! its real Horner form, streams as every other point: its values are the
+//! digest's sums, within their bound of the Horner values' exact sum.
 use super::endpoint_match::{EndpointBasis, truncated_powers};
 use super::infinity_match::MatchingPoints;
 use crate::frobenius::defect::DefectRows;
@@ -127,9 +129,6 @@ impl<'a> StreamedEndpoint<'a> {
             z: point.clone(),
             cut: Some(cut),
         };
-        if request.may_be_real() {
-            return Ok(None);
-        }
         let mut digest = Digest::new(
             exponents.to_vec(),
             prefix,
@@ -275,9 +274,6 @@ pub(super) fn stream_points(
             cut: None,
         })
         .collect::<Vec<_>>();
-    if requests.iter().any(PointRequest::may_be_real) {
-        return Ok(None);
-    }
     let Some(stream) = preparation.stream(precision, parameters, order, context)? else {
         return Ok(None);
     };
@@ -347,9 +343,9 @@ pub(super) struct InfinityPoints<'a> {
 /// and `order`, keeping what `retention` states and the values at `points`.
 /// `lift` lifts and checks the exponents of a basis without coefficients;
 /// they must be those the retention was planned for. `Ok(None)` when the
-/// full basis must be evaluated instead: a real coordinate, an exponent
-/// that does not lift or differs, a transformation that fails to evaluate,
-/// or coefficients the full basis would reject.
+/// full basis must be evaluated instead: an exponent that does not lift or
+/// differs, a transformation that fails to evaluate, or coefficients the
+/// full basis would reject.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_infinity(
     preparation: &PreparedFrobenius,
@@ -457,9 +453,6 @@ fn stream_outer(
         }
         None => points.streamed.start..points.streamed.start,
     };
-    if requests.iter().any(PointRequest::may_be_real) {
-        return Ok(None);
-    }
     let Some(stream) = preparation.stream(precision, parameters, order, context)? else {
         return Ok(None);
     };

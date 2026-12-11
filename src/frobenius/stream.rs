@@ -16,9 +16,11 @@
 //! Point values are accumulated order by order with the operations of
 //! [`FrobeniusBasis::evaluate`] in the same order, so they are the same bits,
 //! except for the real orders of the fixed-width recurrence, whose sums are
-//! fixed-width registers rounded once ([`fixed`]). A point where `evaluate` would take its real Horner form (a real
-//! coordinate in `(0, 1]`) is not streamed: its caller evaluates the full
-//! basis. The source defect needs the matched constants, which a match
+//! fixed-width registers rounded once ([`fixed`]). At a real coordinate in
+//! `(0, 1]`, where `evaluate` takes its real Horner form
+//! ([`super::evaluate::real_column`]), the digest still sums the power form
+//! order by order: the same value within the rounding bounds of either form.
+//! The source defect needs the matched constants, which a match
 //! computes from this very pass; the streamed check therefore keeps each
 //! column's evaluated sums and majorants and combines them with the
 //! constants afterwards (see [`DefectReport`] and [`Digest::defect`]).
@@ -154,14 +156,6 @@ pub(crate) struct PointRequest {
     pub(crate) parameters: ahash::HashMap<Atom, C>,
     pub(crate) z: C,
     pub(crate) cut: Option<usize>,
-}
-
-impl PointRequest {
-    /// Whether `evaluate` could take its real Horner form at this point.
-    pub(crate) fn may_be_real(&self) -> bool {
-        let p = self.precision;
-        self.z.im.is_zero() && self.z.re > p.real(0) && self.z.re <= p.real(1)
-    }
 }
 
 /// The per-column parts of a source-defect check at `z`, evaluated with

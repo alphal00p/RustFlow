@@ -647,6 +647,8 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                     );
                 }
             };
+        #[cfg(test)]
+        planning_tests::record(0);
         let check_digits = pending.check_digits;
         let precision = solutions.precision;
         *solutions = FrobeniusBasis {
@@ -700,6 +702,8 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                         .map(|constants| (constants, None));
                 }
             };
+        #[cfg(test)]
+        planning_tests::record(0);
         let check_digits = pending.check_digits;
         let precision = solutions.precision;
         let exponents = solutions
@@ -776,8 +780,6 @@ impl RecursiveBoundary<'_> {
         // Should the complete basis plan others, plan and collect again:
         // the values already collected are memoized.
         let (powers, orders) = planned;
-        #[cfg(test)]
-        planning_tests::record(0);
         if solutions.region_orders_at_digits(&powers, MAX_REGION_HALF_ORDER, check_digits)?
             != orders
         {
@@ -826,6 +828,8 @@ impl RecursiveBoundary<'_> {
         ) {
             Ok(complete) if &complete == orders => None,
             Ok(_) => {
+                #[cfg(test)]
+                planning_tests::record(3);
                 match self.plan_boundary_from(
                     family,
                     basis,
@@ -1306,13 +1310,26 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
 #[cfg(all(test, feature = "automatic"))]
 #[test]
 fn retained_infinity_bases_give_the_full_basis_values() -> Result<()> {
-    use crate::frobenius::stream::retention_stats as stats;
-    use std::sync::atomic::Ordering::SeqCst;
     // Three distinct masses above threshold, so the flow takes the causal
     // complex contour: the boundary is matched by asymptotic regions and
-    // recursive values. (A Euclidean flow starts on the real axis, where
-    // the full basis is evaluated in its real form and not streamed.)
-    let gram = vec![vec![Atom::num(30)]];
+    // recursive values.
+    retained_sunset(30)
+}
+
+#[cfg(all(test, feature = "automatic"))]
+#[test]
+fn retained_infinity_bases_stream_on_the_real_axis() -> Result<()> {
+    // A Euclidean momentum: the flow starts on the real axis, where the full
+    // basis takes its real Horner form and the stream sums the power form.
+    // The values agree to the rounding level, not bit for bit.
+    retained_sunset(-30)
+}
+
+#[cfg(all(test, feature = "automatic"))]
+fn retained_sunset(momentum: i64) -> Result<()> {
+    use crate::frobenius::stream::retention_stats as stats;
+    use std::sync::atomic::Ordering::SeqCst;
+    let gram = vec![vec![Atom::num(momentum)]];
     let family = IntegralFamily {
         name: "retained_infinity_sunset".into(),
         loops: vec!["k".into(), "l".into()],
@@ -1351,7 +1368,19 @@ fn retained_infinity_bases_give_the_full_basis_values() -> Result<()> {
     stats::FULL.store(true, SeqCst);
     let full = evaluate();
     stats::FULL.store(false, SeqCst);
-    assert_eq!(format!("{streamed:?}"), format!("{:?}", full?));
+    let full = full?;
+    if momentum > 0 {
+        assert_eq!(format!("{streamed:?}"), format!("{full:?}"));
+    } else {
+        // Well past the requested digits.
+        let tolerance = p.tolerance(options.digits + options.guard_digits / 2);
+        for (s, f) in streamed.iter().zip(&full) {
+            let norm = p.norm(f);
+            let scale = if norm > p.real(1) { norm } else { p.real(1) };
+            assert!(p.norm(&p.sub(s, f)) <= tolerance.clone() * scale, "{s:?} {f:?}");
+        }
+        assert_eq!(streamed.len(), full.len());
+    }
     Ok(())
 }
 
