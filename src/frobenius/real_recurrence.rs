@@ -29,8 +29,11 @@
 //! checked here ([`MAX_SUM_WORK`]). The MPFR registers round every product
 //! and every partial sum, a bound of about `(T + 1) u sum |a| |b|`. The
 //! quotient `round(t · round(1 / U_rr))` of a rounded numerator `t` takes
-//! two more roundings, `|x̂ - t / U_rr| <= (2 + u) u |t / U_rr|`, where
-//! MPFR's correctly rounded division takes one, `u |t / U_rr|`. So every
+//! two more roundings, the second through the sum of one product:
+//! `|x̂ - t / U_rr| <= (2 + u + (1 + u)^2 (L + 1) 2^-62) u |t / U_rr|`, at
+//! most `3u |t / U_rr|`, where MPFR's correctly rounded division takes one,
+//! `u |t / U_rr|`. No code reads this bound: the accuracy of a basis is
+//! accounted afterwards, by its defect check and check points. So every
 //! coefficient has an error bound of the same form and size as the MPFR
 //! recurrence's, and the values differ from it in the last bits.
 //!
@@ -1146,3 +1149,7 @@ pub(crate) mod hooks {
 #[cfg(test)]
 #[path = "real_recurrence_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "real_recurrence_width_tests.rs"]
+mod width_tests;
