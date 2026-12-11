@@ -213,8 +213,17 @@ fn constant_fractions_write_their_number() {
     }
 }
 
+thread_local! {
+    /// Normalizations that ran on fractions from start to end.
+    pub(super) static ON_FRACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn assert_same_normalization(system: &DifferentialSystem, label: &str) -> bool {
-    match (system.fuchsian_form(32), original_fuchsian_form(system, 32)) {
+    assert_same_normalization_within(system, label, 32)
+}
+
+fn assert_same_normalization_within(system: &DifferentialSystem, label: &str, budget: usize) -> bool {
+    match (system.fuchsian_form(budget), original_fuchsian_form(system, budget)) {
         (Ok((normal, t)), Ok((expected, expected_t))) => {
             assert_eq!(normal.variable, expected.variable, "{label}");
             assert_identical(&normal.matrix, &expected.matrix, label);
@@ -277,9 +286,33 @@ fn fuchsian_forms_equal_the_original_normalization() {
             vec![Atom::num(-1) / &x, Atom::new(), Atom::num(-1) / &x, Atom::new()],
         ],
     };
-    for (label, system) in [("cubic", cubic), ("mixing", mixing)] {
+    for (label, system) in [("cubic", &cubic), ("mixing", &mixing)] {
         assert!(system.diagonal_fuchsian_form().is_err(), "{label}");
-        assert!(assert_same_normalization(&system, label), "{label}");
+        assert!(assert_same_normalization(system, label), "{label}");
     }
     assert!(balanced > 10 && refined > 3, "{balanced} {refined} {rejected}");
+    // Every system above is a matrix of rational functions of `x` with
+    // rational coefficients: each normalized on fractions throughout.
+    assert_eq!(ON_FRACTIONS.with(std::cell::Cell::take), 43);
+    // A budget too small for the cubic pole: the same error after the same
+    // balances, and the same result with one more.
+    let needed = (0..8)
+        .find(|&budget| original_fuchsian_form(&cubic, budget).is_ok())
+        .expect("the cubic pole normalizes within eight balances");
+    assert!(needed > 0);
+    assert!(!assert_same_normalization_within(&cubic, "short budget", needed - 1));
+    assert!(assert_same_normalization_within(&cubic, "exact budget", needed));
+    assert_eq!(ON_FRACTIONS.with(std::cell::Cell::take), 2);
+    // Another symbol among the coefficients: the atom loop, as before.
+    let y = Atom::var(symbol!("normalize_fraction_tests::y"));
+    let parametric = DifferentialSystem {
+        variable: symbol,
+        matrix: cubic
+            .matrix
+            .iter()
+            .map(|row| row.iter().map(|a| (a * &y).together().cancel()).collect())
+            .collect(),
+    };
+    assert_same_normalization(&parametric, "parametric");
+    assert_eq!(ON_FRACTIONS.with(std::cell::Cell::take), 0);
 }
