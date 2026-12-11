@@ -130,6 +130,15 @@ impl Mag {
     }
 
     /// An upper bound on `self · other`.
+    ///
+    /// The exponents add as plain `i64`, unchecked. Centers stay within
+    /// [`MAX_OPERAND_EXPONENT`], but a radius read from an MPFR ball
+    /// ([`Mag::of_mpfr`]) may carry any exponent of MPFR's range, and a
+    /// Horner evaluation multiplies the running radius by `|z| + r` once per
+    /// power. In MPFR's default range (`|e| < 2^30`) that takes about `2^33`
+    /// powers to wrap; only a range widened towards `2^62` with a radius near
+    /// its ends could wrap at a realistic degree, and nothing would catch it
+    /// in a release build.
     #[inline]
     pub(crate) fn mul(self, other: Self) -> Self {
         if self.is_zero() || other.is_zero() {

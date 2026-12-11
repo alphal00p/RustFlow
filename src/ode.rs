@@ -969,6 +969,11 @@ thread_local! {
 /// `(L + 1) 3 ulp + u |s'|` per part (see the module), no more than the
 /// kernel's. The sum is within `2 (N + 1) u Σ |c_k|₁ |h|₁^k` of the exact one
 /// for `N + 1` terms, up to the register errors.
+///
+/// A part whose sum is exactly zero comes back as +0, where the MPFR kernel
+/// may give -0 (from `(-0) + (-0)` or a product with a negative factor).
+/// The values and derivatives are only read through their magnitudes and
+/// differences, never through the sign of a zero.
 #[cfg(feature = "native")]
 fn fixed_taylor(p: Precision, coefficients: &[Vec<C>], h: &C, derivative: bool) -> Option<Vec<C>> {
     #[cfg(test)]
@@ -1512,9 +1517,9 @@ pub(crate) trait SeriesSystem {
     fn certified_step_radius(
         &self,
         _chart: &Self::Chart,
-        _values: &[C],
+        _coefficients: &[Vec<C>],
+        _step: &C,
         _tolerance: &Float,
-        _cap: &Float,
     ) -> Option<Float> {
         None
     }
@@ -1750,11 +1755,11 @@ impl SeriesSystem for CompiledSystem {
     fn certified_step_radius(
         &self,
         chart: &Self::Chart,
-        values: &[C],
+        coefficients: &[Vec<C>],
+        step: &C,
         tolerance: &Float,
-        cap: &Float,
     ) -> Option<Float> {
-        chart.predicted_radius(self.p, values, tolerance, cap)
+        chart.predicted_radius(self.p, coefficients, step, tolerance)
     }
     fn rhs(&self, point: &C, values: &[C], _: &Self::Chart) -> Result<Vec<C>> {
         #[cfg(feature = "native")]
@@ -2384,6 +2389,9 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 }
             };
             let mut step = delta.clone();
+            // The first local trial: later than zero when a prediction has
+            // already shortened the proposal by that many halvings.
+            let mut first_trial = 0;
             // Only identity-coordinate Taylor charts predict their first
             // proposal; mapped and Padé charts keep the halving proposals.
             let predicted = options.step_size_strategy == StepSizeStrategy::Predicted
@@ -2501,17 +2509,18 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 // The chart's defect certificate predicts the endpoint and
                 // whole-segment defects, coupling included, which the
                 // retained tail does not see. Start at the largest step it
-                // predicts to fit 2^-32 of the budget, within the tail and
-                // pole proposals. Acceptance is unchanged. The certificate
-                // measures a step by `|re| + |im|`, which at order N moves
-                // its tail by up to 2^(N/2) against the Euclidean length.
+                // predicts to fit the budget (the tail at 2^-32 of it),
+                // within the tail and pole proposals. Acceptance is
+                // unchanged. The certificate measures a step by
+                // `|re| + |im|`, which at order N moves its tail by up to
+                // 2^(N/2) against the Euclidean length.
                 let cap = step.re.norm() + step.im.norm();
                 let certified = transport_trace::time(transport_trace::Slot::Prediction, || {
                     #[cfg(test)]
                     if SKIP_CERTIFIED_PROPOSAL.with(|skip| skip.get()) {
                         return None;
                     }
-                    system.certified_step_radius(&chart, &values, &tolerance, &cap)
+                    system.certified_step_radius(&chart, &coefficients, &step, &tolerance)
                 });
                 if let (Some(serde_json::Value::Object(map)), Some(radius)) =
                     (&mut trace, &certified)
@@ -2521,6 +2530,17 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 if let Some(radius) = certified
                     && radius < cap
                 {
+                    // A prediction counts as the halvings it skips, so the
+                    // trials stop at 2^-(LOCAL_TRIALS - 1) of the unshortened
+                    // proposal with the accuracy error, as without it.
+                    let skipped = transport_trace::log2(&cap)
+                        .zip(transport_trace::log2(&radius))
+                        .map_or(0.0, |(cap, radius)| (cap - radius).ceil());
+                    first_trial = if skipped > 0.0 {
+                        (skipped as usize).min(LOCAL_TRIALS - 1)
+                    } else {
+                        0
+                    };
                     step = p.mul(
                         &step,
                         &p.div(&C::new(radius, p.real(0)), &C::new(cap, p.real(0))),
@@ -2591,7 +2611,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             let mut failed_upper = None;
             let mut rejection = String::new();
             let mut first_rejection = None;
-            for attempt in 0..LOCAL_TRIALS {
+            for attempt in first_trial..LOCAL_TRIALS {
                 context.cancellation.check()?;
                 if diagnostics.predicate_evaluations >= options.max_steps {
                     return Err(Error::Limit(
@@ -2644,7 +2664,8 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 }
             }
             let mut accepted = accepted.ok_or_else(|| Error::Accuracy(format!(
-                "Taylor tail or local chart did not meet tolerance after {LOCAL_TRIALS} local rejections ({} accepted, {} rejected, {} predicates overall) at {center} toward {target}; first rejection: {}; last rejection: {rejection}",
+                "Taylor tail or local chart did not meet tolerance after {} local rejections ({} accepted, {} rejected, {} predicates overall) at {center} toward {target}; first rejection: {}; last rejection: {rejection}",
+                LOCAL_TRIALS - first_trial,
                 diagnostics.steps, diagnostics.rejected_steps, diagnostics.predicate_evaluations,
                 first_rejection.as_deref().unwrap_or("unavailable"),
             )))?;
@@ -3376,3 +3397,11 @@ mod high_order_tests;
 #[cfg(test)]
 #[path = "ode/transport_accuracy_tests.rs"]
 mod transport_accuracy_tests;
+
+#[cfg(test)]
+#[path = "ode/step_size_tests.rs"]
+mod step_size_tests;
+
+#[cfg(all(test, feature = "native"))]
+#[path = "ode/prediction_tests.rs"]
+mod prediction_tests;

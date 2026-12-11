@@ -1447,9 +1447,12 @@ fn retained_sunset(momentum: i64) -> Result<()> {
     let streamed = evaluate()?;
     assert!(stats::RETAINED.load(SeqCst) > retained);
     assert_eq!(stats::MISSED.load(SeqCst), missed);
-    stats::FULL.store(true, SeqCst);
+    let switched = stats::SWITCHED.load(SeqCst);
+    stats::set_full(Some(family.epsilon));
     let full = evaluate();
-    stats::FULL.store(false, SeqCst);
+    stats::set_full(None);
+    // The switch reached this family's flows, so `full` is the other path.
+    assert!(stats::SWITCHED.load(SeqCst) > switched);
     let full = full?;
     if momentum > 0 {
         assert_eq!(format!("{streamed:?}"), format!("{full:?}"));

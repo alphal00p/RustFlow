@@ -24,8 +24,8 @@
 //! `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate's Taylor shifts and
 //! tails in MPFR balls, and `RUSTFLOW_SKIP_CERT_PROPOSAL=1` starts each chart
 //! from the tail and pole proposals only, while `RUSTFLOW_PREDICTION_MARGIN`
-//! (such as `-2`) aims the certificate's prediction at that log2 fraction of
-//! the budget; `RUSTFLOW_MPFR_CONDITIONING=1`
+//! (such as `-16`) aims the high-order tail of the certificate's prediction
+//! at that log2 fraction of the budget; `RUSTFLOW_MPFR_CONDITIONING=1`
 //! evaluates the conditioning check in MPFR balls and
 //! `RUSTFLOW_MPFR_HORNER=1` the Taylor values and derivatives of the trials
 //! in the MPFR kernel. `RUSTFLOW_CHART_VALUES`
