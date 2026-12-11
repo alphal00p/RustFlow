@@ -124,6 +124,172 @@ fn below<const L: usize>(x: &Real<L>, t: &Real<L>) -> bool {
     false
 }
 
+/// `|x|` against `|y|`, exactly.
+fn magnitude_cmp<const L: usize>(x: &Real<L>, y: &Real<L>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (x.is_zero(), y.is_zero()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        _ => {}
+    }
+    if x.e != y.e {
+        return x.e.cmp(&y.e);
+    }
+    for i in (0..L).rev() {
+        if x.m[i] != y.m[i] {
+            return x.m[i].cmp(&y.m[i]);
+        }
+    }
+    Ordering::Equal
+}
+
+/// `round(x - f y)`.
+#[inline]
+fn eliminated<const L: usize, const A: usize>(x: &Real<L>, f: &Real<L>, y: &Real<L>, bits: u32) -> Real<L> {
+    let mut sum = Acc::<A>::default();
+    sum.add_real(x, false);
+    sum.add_product(f, y, true);
+    sum.round(bits)
+}
+
+/// [`super::resonant_next`] on real values: the system of `m = (lambda + k)
+/// I - R` coupled through the logarithms (`(l + 1)` from log `l + 1` into
+/// log `l`), with `extra` more logarithms than `rhs` until it is consistent,
+/// solved as [`super::super::solve_any`] solves it on a non-strict domain.
+/// Column by column, the pivot is the last row of largest magnitude; a
+/// column whose largest remaining magnitude is below `tolerance` (`10^(-p /
+/// 4)`, the solver's) has no pivot; the system is inconsistent when a row
+/// left without a pivot has a right-hand side above `tolerance`; unknowns
+/// without a pivot are zero. Every update `round(a - f b)` sums its two
+/// terms exactly and rounds once; a pivot row is multiplied by the rounded
+/// reciprocal of its pivot, where the MPFR solver divides (correctly
+/// rounded, two roundings here). Magnitudes are compared exactly, as the
+/// MPFR solver compares the norms of its real values.
+#[allow(clippy::too_many_arguments)]
+fn resonant<const L: usize, const A: usize>(
+    domain: &NumericalDomain<'_>,
+    m: &[Vec<Real<L>>],
+    rhs: &[Vec<Real<L>>],
+    logs: usize,
+    n: usize,
+    bits: u32,
+    tolerance: &Real<L>,
+    context: &RunContext,
+) -> std::result::Result<Vec<Vec<Real<L>>>, Stop> {
+    for extra in 0..=n {
+        context.cancellation.check()?;
+        let count = logs + extra;
+        let size = n
+            .checked_mul(count)
+            .ok_or_else(|| Error::Limit("Frobenius resonant dimension overflow".into()))?;
+        domain.preflight_matrix(size)?;
+        let mut a = vec![Real::<L>::ZERO; size * size];
+        for l in 0..count {
+            for i in 0..n {
+                let row = (l * n + i) * size;
+                a[row + l * n..row + (l + 1) * n].copy_from_slice(&m[i]);
+                if l + 1 < count {
+                    a[row + (l + 1) * n + i] = integer::<L>(l as u64 + 1);
+                }
+            }
+        }
+        let mut b = vec![Real::<L>::ZERO; size];
+        for (l, row) in rhs.iter().enumerate() {
+            b[l * n..(l + 1) * n].copy_from_slice(row);
+        }
+        if let Some(flat) = eliminate::<L, A>(&mut a, &mut b, size, bits, tolerance, context)? {
+            return Ok(flat.chunks(n).map(<[Real<L>]>::to_vec).collect());
+        }
+    }
+    Err(Stop::Failed(Error::Numerical(
+        "resonant recurrence did not close with sufficient logarithms".into(),
+    )))
+}
+
+/// The Gauss-Jordan elimination of [`resonant`] on the row-major `size`
+/// square `a` and `b`: the solution, or `None` when inconsistent.
+fn eliminate<const L: usize, const A: usize>(
+    a: &mut [Real<L>],
+    b: &mut [Real<L>],
+    size: usize,
+    bits: u32,
+    tolerance: &Real<L>,
+    context: &RunContext,
+) -> std::result::Result<Option<Vec<Real<L>>>, Stop> {
+    let checked = |x: Real<L>| if in_range(&x) { Ok(x) } else { Err(Stop::Range) };
+    let mut row = 0;
+    let mut pivots = Vec::new();
+    for col in 0..size {
+        context.cancellation.check()?;
+        // The last of the largest magnitudes, as `max_by` picks it.
+        let mut pivot = row;
+        for r in row + 1..size {
+            if magnitude_cmp(&a[r * size + col], &a[pivot * size + col]).is_ge() {
+                pivot = r;
+            }
+        }
+        if below(&a[pivot * size + col], tolerance) {
+            continue;
+        }
+        if pivot != row {
+            for j in 0..size {
+                a.swap(row * size + j, pivot * size + j);
+            }
+            b.swap(row, pivot);
+        }
+        let v = a[row * size + col];
+        let mut inverse = Mpfr::with_val(bits, 1);
+        inverse /= &v.to_mpfr(bits);
+        let reciprocal = real_of_mpfr::<L>(&inverse).ok_or(Stop::Range)?;
+        for j in col + 1..size {
+            let x = a[row * size + j];
+            if !x.is_zero() {
+                a[row * size + j] = checked(product::<L, A>(&x, &reciprocal, bits))?;
+            }
+        }
+        a[row * size + col] = integer::<L>(1);
+        if !b[row].is_zero() {
+            b[row] = checked(product::<L, A>(&b[row], &reciprocal, bits))?;
+        }
+        for i in 0..size {
+            let f = a[i * size + col];
+            if i == row || f.is_zero() {
+                continue;
+            }
+            for j in col + 1..size {
+                let y = a[row * size + j];
+                if !y.is_zero() {
+                    a[i * size + j] = checked(eliminated::<L, A>(&a[i * size + j], &f, &y, bits))?;
+                }
+            }
+            if !b[row].is_zero() {
+                b[i] = checked(eliminated::<L, A>(&b[i], &f, &b[row], bits))?;
+            }
+            a[i * size + col] = Real::ZERO;
+        }
+        pivots.push(col);
+        row += 1;
+        if row == size {
+            break;
+        }
+    }
+    if b[row..].iter().any(|v| magnitude_cmp(v, tolerance).is_gt()) {
+        return Ok(None);
+    }
+    let mut result = vec![Real::<L>::ZERO; size];
+    for (i, &j) in pivots.iter().enumerate() {
+        result[j] = b[i];
+    }
+    Ok(Some(result))
+}
+
+/// `x` exactly at `L` limbs inside [`MAX_OPERAND_EXPONENT`].
+fn real_of_mpfr<const L: usize>(x: &Mpfr) -> Option<Real<L>> {
+    let value = Real::<L>::from_mpfr(x)?;
+    in_range(&value).then_some(value)
+}
+
 fn to_complex<const L: usize>(x: &Real<L>, bits: u32, zero: &Float) -> Option<C> {
     x.fits(bits)
         .then(|| C::new(Float::from_raw(x.to_mpfr(bits)), zero.clone()))
@@ -607,6 +773,9 @@ fn recurrence<const L: usize, const A: usize>(
     let bits = setup.bits;
     let zero_real = p.real(0);
     let mut words: Vec<u64> = Vec::new();
+    // The resonant solver's tolerance (`solve_any`).
+    let resonance_tolerance =
+        real_of_mpfr::<L>(p.tolerance(p.bits / 4).as_raw()).ok_or(Stop::Range)?;
     let rational = prepared
         .eigenspaces
         .iter()
@@ -678,6 +847,7 @@ fn recurrence<const L: usize, const A: usize>(
                 }
                 let mut solver: Option<Vec<Block<L>>> = None;
                 let mut singular: Option<Vec<Vec<C>>> = None;
+                let mut singular_fixed: Option<Vec<Vec<Real<L>>>> = None;
                 for c in 0..states.len() {
                     let state = &mut states[c];
                     let step = (|| -> std::result::Result<(), Stop> {
@@ -686,7 +856,9 @@ fn recurrence<const L: usize, const A: usize>(
                         let logs = state.logs;
                         let rhs = right_hand_side::<L, A>(setup, &state.window, k, logs, &mut weight)?;
                         let mut next: Vec<Vec<Real<L>>>;
-                        if resonance {
+                        // Only non-strict domains sum in fixed width; a strict
+                        // one would keep the MPFR solver's exact-zero tests.
+                        if resonance && (domain.strict || hooks::mpfr_resonance()) {
                             let m = singular.get_or_insert_with(|| {
                                 let shift = p.add(exponent, &p.i(k as i64));
                                 let mut matrix = setup
@@ -717,6 +889,36 @@ fn recurrence<const L: usize, const A: usize>(
                                 }
                                 next.push(values);
                             }
+                        } else if resonance {
+                            if singular_fixed.is_none() {
+                                // `(lambda + k) I - R` as the MPFR solver forms it.
+                                let shift = p.add(exponent, &p.i(k as i64));
+                                let mut matrix = Vec::with_capacity(n);
+                                for (i, row) in setup.residue_c.iter().enumerate() {
+                                    let mut values = Vec::with_capacity(n);
+                                    for (j, v) in row.iter().enumerate() {
+                                        let entry = if i == j { p.add(&p.neg(v), &shift) } else { p.neg(v) };
+                                        values.push(real_of::<L>(&entry).ok_or(Stop::Range)?);
+                                    }
+                                    matrix.push(values);
+                                }
+                                singular_fixed = Some(matrix);
+                            }
+                            let m = singular_fixed.as_ref().unwrap();
+                            let mut rounded = Vec::with_capacity(logs);
+                            for registers in &rhs {
+                                let mut values = Vec::with_capacity(n);
+                                for register in registers {
+                                    let value: Real<L> = register.round(bits);
+                                    if !in_range(&value) {
+                                        return Err(Stop::Range);
+                                    }
+                                    values.push(value);
+                                }
+                                rounded.push(values);
+                            }
+                            next = resonant::<L, A>(domain, m, &rounded, logs, n, bits, &resonance_tolerance, context)?;
+                            hooks::resonant();
                         } else {
                             if solver.is_none() {
                                 let shift = p.add(exponent, &p.i(k as i64));
@@ -909,17 +1111,35 @@ fn solve<const L: usize, const A: usize>(
     Ok(out)
 }
 
-
 /// Test switches of the fixed-width recurrence, per thread: `OFF` sends
 /// every evaluation to the MPFR recurrence, `RUNS` counts completed
-/// fixed-width runs, `RANGE_AT` makes order `k` leave the range.
-#[cfg(test)]
+/// fixed-width runs, `RANGE_AT` makes order `k` leave the range,
+/// `MPFR_RESONANCE` solves resonant orders with the MPFR solver and
+/// `RESONANT` counts the fixed-width resonant solves.
 pub(crate) mod hooks {
+    #[cfg(test)]
     use std::cell::Cell;
+    #[cfg(test)]
     thread_local! {
         pub(crate) static OFF: Cell<bool> = const { Cell::new(false) };
         pub(crate) static RUNS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static RANGE_AT: Cell<Option<usize>> = const { Cell::new(None) };
+        pub(crate) static MPFR_RESONANCE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static RESONANT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    pub(crate) fn mpfr_resonance() -> bool {
+        #[cfg(test)]
+        return MPFR_RESONANCE.with(Cell::get);
+        #[cfg(not(test))]
+        false
+    }
+
+    #[inline]
+    pub(crate) fn resonant() {
+        #[cfg(test)]
+        RESONANT.with(|count| count.set(count.get() + 1));
     }
 }
 

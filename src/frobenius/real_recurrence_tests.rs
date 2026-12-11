@@ -119,6 +119,7 @@ fn assert_accurate(
 fn real_bases_agree_with_a_wider_reference_as_closely_as_the_mpfr_recurrence() -> Result<()> {
     let context = RunContext::default();
     let mut checked = 0;
+    let resonant_before = hooks::RESONANT.with(std::cell::Cell::get);
     for (index, (system, parameter)) in systems().into_iter().enumerate() {
         let prepared = system.prepare_frobenius(&context)?;
         for (digits, order) in [(30, 6), (40, 24), (100, 40)] {
@@ -136,6 +137,12 @@ fn real_bases_agree_with_a_wider_reference_as_closely_as_the_mpfr_recurrence() -
                         assert_eq!(runs(), before + 1, "{label}: the fixed-width recurrence ran");
                         let reference = prepared.evaluate(high, &wide, order, &context)?;
                         assert_accurate(&label, p, high, &fast, &mpfr, &reference);
+                        // The MPFR resonant solver on the same fixed-width
+                        // right-hand sides: the same bound.
+                        hooks::MPFR_RESONANCE.with(|switch| switch.set(true));
+                        let solver = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
+                        hooks::MPFR_RESONANCE.with(|switch| switch.set(false));
+                        assert_accurate(&label, p, high, &solver, &mpfr, &reference);
                         checked += 1;
                     }
                     (Err(fast), Err(mpfr)) => {
@@ -151,6 +158,8 @@ fn real_bases_agree_with_a_wider_reference_as_closely_as_the_mpfr_recurrence() -
         }
     }
     assert!(checked >= 20, "{checked} bases checked");
+    let resonant = hooks::RESONANT.with(std::cell::Cell::get) - resonant_before;
+    assert!(resonant > 0, "the fixtures have resonant orders");
     Ok(())
 }
 
@@ -405,4 +414,94 @@ fn magnitudes_compare_exactly_and_integers_convert_exactly() {
             assert_eq!(below(&fx, &ft), p.norm(&x) < t.re, "|{a}| < {b}");
         }
     }
+}
+
+/// A random real at `p`: a ratio of small integers, scaled by `2^±10`; zero
+/// for a third of the draws when `zeros`. Rounding noise of eliminated
+/// dependent columns stays far below the solver's tolerance `10^-(bits/4)`,
+/// and nonzero entries far above it, so both solvers see the same ranks.
+fn draw(p: Precision, seed: &mut u64, zeros: bool) -> C {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let r = (*seed >> 33) as i64;
+    if zeros && r % 3 == 0 {
+        return p.zero();
+    }
+    let k = (r >> 7) % 21 - 10;
+    let power = p.real(2).pow(k.unsigned_abs());
+    let ratio = p.real(r % 2001 - 1000) / p.real(r % 97 + 1);
+    let value = if k >= 0 { ratio * power } else { ratio / power };
+    C::new(value, p.real(0))
+}
+
+#[test]
+fn the_resonant_elimination_decides_as_the_mpfr_solver() -> Result<()> {
+    const L: usize = 5;
+    const A: usize = 7;
+    let p = Precision { bits: 300 };
+    let context = RunContext::default();
+    let tolerance = real_of_mpfr::<L>(p.tolerance(p.bits / 4).as_raw()).unwrap();
+    let mut seed = 17u64;
+    let (mut solved, mut inconsistent, mut deficient) = (0, 0, 0);
+    for trial in 0..400 {
+        let size = 2 + trial % 9;
+        // Columns: random, or a combination of two earlier ones (exactly
+        // dependent in exact arithmetic, dependent to rounding here).
+        let mut columns: Vec<Vec<C>> = Vec::new();
+        let mut singular = false;
+        for j in 0..size {
+            let dependent = j >= 2 && trial % 4 != 0 && (trial + j) % 3 == 0;
+            singular |= dependent;
+            let column = if dependent {
+                let (u, v) = (draw(p, &mut seed, false), draw(p, &mut seed, false));
+                (0..size)
+                    .map(|i| p.add(&p.mul(&u, &columns[j - 1][i]), &p.mul(&v, &columns[j - 2][i])))
+                    .collect()
+            } else {
+                (0..size).map(|_| draw(p, &mut seed, trial % 2 == 0)).collect()
+            };
+            columns.push(column);
+        }
+        // Ties in magnitude: a column with equal and opposite entries.
+        if trial % 5 == 0 && size > 2 {
+            let v = draw(p, &mut seed, false);
+            for i in 0..size {
+                columns[0][i] = if i % 2 == 0 { v.clone() } else { p.neg(&v) };
+            }
+        }
+        let matrix = (0..size).map(|i| (0..size).map(|j| columns[j][i].clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        // A consistent right-hand side `M x`, or a random one.
+        let rhs = if trial % 3 == 0 {
+            (0..size).map(|_| draw(p, &mut seed, false)).collect::<Vec<_>>()
+        } else {
+            let x = (0..size).map(|_| draw(p, &mut seed, true)).collect::<Vec<_>>();
+            (0..size)
+                .map(|i| (0..size).fold(p.zero(), |s, j| p.add(&s, &p.mul(&matrix[i][j], &x[j]))))
+                .collect()
+        };
+        let mut a = matrix.iter().flatten().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
+        let mut b = rhs.iter().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
+        let fixed = eliminate::<L, A>(&mut a, &mut b, size, p.bits, &tolerance, &context)
+            .map_err(|_| Error::Numerical("range".into()))?;
+        let mpfr = super::super::super::solve_any(p, matrix.clone(), rhs.clone(), &context, false);
+        match (fixed, mpfr) {
+            (None, Err(Error::Numerical(_))) => inconsistent += 1,
+            (Some(x), Ok(y)) => {
+                let scale = y.iter().map(|v| p.norm(v)).fold(p.real(1), |a, b| if a > b { a } else { b });
+                for (j, (u, v)) in x.iter().zip(&y).enumerate() {
+                    let u = to_complex(u, p.bits, &p.real(0)).unwrap();
+                    // A singular system has many solutions: agreement means the
+                    // same pivots, with the unknowns without one set to zero.
+                    let error = p.norm(&p.sub(&u, v));
+                    assert!(error <= scale.clone() * p.tolerance(60), "trial {trial}, unknown {j}: {error:?}");
+                }
+                if singular {
+                    deficient += 1;
+                }
+                solved += 1;
+            }
+            (x, y) => panic!("trial {trial}: the solvers disagree: {:?} against {:?}", x.is_some(), y.map(|_| ())),
+        }
+    }
+    assert!(solved > 100 && inconsistent > 20 && deficient > 20, "{solved} {inconsistent} {deficient}");
+    Ok(())
 }
