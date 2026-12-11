@@ -93,6 +93,15 @@ impl FrobeniusPreparations {
             entry.take();
         }
     }
+
+    /// Whether the endpoint (zero) and infinity slots hold a preparation.
+    #[cfg(test)]
+    pub(super) fn holds(&self) -> (bool, bool) {
+        let held = |slot: &Mutex<Option<CachedPreparation>>| {
+            slot.lock().map(|entry| entry.is_some()).unwrap_or(true)
+        };
+        (held(&self.zero), held(&self.infinity))
+    }
 }
 
 #[cfg(test)]

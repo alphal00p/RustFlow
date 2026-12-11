@@ -453,7 +453,36 @@ impl PreparedFlow {
     /// is repeated, at most `LOCAL_PRECISION_RETRIES` times, with more
     /// arithmetic digits and unchanged accuracy targets. Any other failure,
     /// and a precision failure after the last retry, is returned.
+    ///
+    /// A sample's flow then returns the exact preparation of its endpoint
+    /// basis (normal form, eigenspaces and exact rows): a recursive boundary
+    /// keeps its sampled child flows until the sample ends, and evaluates one
+    /// again only at another precision, which prepares it again with the
+    /// same exact result. A flow shared by several samples keeps it.
     fn evaluate_with(
+        &self,
+        eps: &Rational,
+        options: &FlowOptions,
+        boundary: &dyn BoundaryProvider,
+        context: &RunContext,
+        spectral: Option<SpectralRequest<'_>>,
+    ) -> Result<(Vec<ComplexFloat>, Option<SpectralArmValues>)> {
+        let result = self.evaluate_attempts(eps, options, boundary, context, spectral);
+        if self.epsilon_sample.is_some() {
+            self.frobenius_preparations.release(false);
+            self.frobenius_preparations.release(true);
+        }
+        result
+    }
+
+    /// Whether this flow holds the exact preparations of its endpoint and
+    /// infinity bases now.
+    #[cfg(test)]
+    pub(crate) fn holds_preparations(&self) -> (bool, bool) {
+        self.frobenius_preparations.holds()
+    }
+
+    fn evaluate_attempts(
         &self,
         eps: &Rational,
         options: &FlowOptions,
