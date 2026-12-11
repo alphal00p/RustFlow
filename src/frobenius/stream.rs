@@ -14,10 +14,13 @@
 //! source-defect check at each requested point, and a prefix of orders.
 //!
 //! Point values are accumulated order by order with the operations of
-//! [`FrobeniusBasis::evaluate`] in the same order, so they are the same bits.
-//! A point where `evaluate` would take its real Horner form (a real
-//! coordinate in `(0, 1]`) is not streamed: its caller evaluates the full
-//! basis. The source defect needs the matched constants, which a match
+//! [`FrobeniusBasis::evaluate`] in the same order, so they are the same bits,
+//! except for the real orders of the fixed-width recurrence, whose sums are
+//! fixed-width registers rounded once ([`fixed`]). At a real coordinate in
+//! `(0, 1]`, where `evaluate` takes its real Horner form
+//! ([`super::evaluate::real_column`]), the digest still sums the power form
+//! order by order: the same value within the rounding bounds of either form.
+//! The source defect needs the matched constants, which a match
 //! computes from this very pass; the streamed check therefore keeps each
 //! column's evaluated sums and majorants and combines them with the
 //! constants afterwards (see [`DefectReport`] and [`Digest::defect`]).
@@ -27,6 +30,12 @@ use super::*;
 use std::collections::VecDeque;
 use symbolica::domains::float::Float;
 
+#[cfg(feature = "native")]
+#[path = "stream_fixed.rs"]
+mod fixed;
+#[cfg(feature = "native")]
+pub(crate) use fixed::RealRows;
+
 /// Receives the transformed orders of a full basis: order `k` of column
 /// `column`, its rows by logarithm power, once final. A column's orders
 /// arrive in increasing order; the columns of one eigenspace interleave.
@@ -35,6 +44,17 @@ pub(crate) trait BasisSink {
     /// Every order of `column` has arrived.
     fn column(&mut self, _column: usize) -> Result<()> {
         Ok(())
+    }
+    /// Forget every order received, for the basis to stream again from
+    /// the start; `false` if the sink cannot.
+    fn restart(&mut self) -> bool {
+        false
+    }
+    /// Order `k` of `column` with every value real, in fixed-width form;
+    /// the default hands the MPFR values to [`Self::order`].
+    #[cfg(feature = "native")]
+    fn real_order(&mut self, column: usize, k: usize, rows: &RealRows<'_>) -> Result<()> {
+        self.order(column, k, &rows.to_complex())
     }
 }
 
@@ -138,14 +158,6 @@ pub(crate) struct PointRequest {
     pub(crate) cut: Option<usize>,
 }
 
-impl PointRequest {
-    /// Whether `evaluate` could take its real Horner form at this point.
-    pub(crate) fn may_be_real(&self) -> bool {
-        let p = self.precision;
-        self.z.im.is_zero() && self.z.re > p.real(0) && self.z.re <= p.real(1)
-    }
-}
-
 /// The per-column parts of a source-defect check at `z`, evaluated with
 /// `precision`. `top` is the number of highest orders the omitted powers
 /// read ([`DefectRows::top_orders`]).
@@ -180,6 +192,18 @@ pub(crate) struct Retention {
     pub(crate) exponents: Vec<Atom>,
     pub(crate) dense: Vec<usize>,
     pub(crate) rows: Vec<Vec<usize>>,
+}
+
+/// What reads a retained stream of a flow's infinity basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedReads {
+    /// A boundary plan only: the stream keeps what the [`Retention`]
+    /// states and nothing else, and the flow builds no transport set-up for
+    /// it, so the recursive children the plan requests do not hold one.
+    Plan,
+    /// The boundary match and the flow's transport: the stream also keeps
+    /// the basis' values at the outer start and the nearer-match candidates.
+    Match,
 }
 
 /// What a [`Retention`] kept of a streamed basis.
@@ -397,11 +421,66 @@ impl Sums {
     }
 }
 
+/// [`Sums`] allocated at their first term; zero until then.
+struct LazySums {
+    p: Precision,
+    n: usize,
+    sums: Option<Sums>,
+}
+
+impl LazySums {
+    fn new(p: Precision, n: usize) -> Self {
+        Self { p, n, sums: None }
+    }
+
+    #[inline]
+    fn mul_add(&mut self, i: usize, a: &C, b: &C) {
+        let (p, n) = (self.p, self.n);
+        self.sums.get_or_insert_with(|| Sums::new(p, n)).mul_add(i, a, b);
+    }
+
+    fn get(&self, i: usize) -> Option<C> {
+        self.sums.as_ref().map(|sums| sums.get(i))
+    }
+}
+
+/// `fixed + mpfr`, either part absent when it received no term.
+fn combined(p: Precision, fixed: Option<C>, mpfr: Option<C>) -> C {
+    match (fixed, mpfr) {
+        (Some(a), Some(b)) => p.add(&a, &b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => p.zero(),
+    }
+}
+
 struct PointState {
     request: PointRequest,
     log: Result<C>,
-    /// Per column: `(power, low, high)`, or the exponent's evaluation error.
-    columns: Vec<Option<Result<(C, Sums, Sums)>>>,
+    /// Per column, or the exponent's evaluation error.
+    columns: Vec<Option<Result<PointColumn>>>,
+}
+
+/// One column of a point request: the running power `z^(lambda + k)` and
+/// the sums below and from the cut, in MPFR registers and, for real orders,
+/// fixed-width ones.
+struct PointColumn {
+    power: C,
+    low: LazySums,
+    high: LazySums,
+    #[cfg(feature = "native")]
+    lane: Option<Box<dyn fixed::PointLane>>,
+}
+
+impl PointColumn {
+    fn value(&self, p: Precision, high: bool, i: usize) -> Result<C> {
+        #[cfg(feature = "native")]
+        let fixed = self.lane.as_ref().map(|lane| lane.get(high, i)).transpose()?;
+        #[cfg(not(feature = "native"))]
+        let fixed = None;
+        let mpfr = if high { &self.high } else { &self.low }.get(i);
+        Ok(combined(p, fixed, mpfr))
+    }
 }
 
 struct DefectState {
@@ -418,19 +497,113 @@ struct DefectSetup {
 
 /// One column's share of a source-defect check: its evaluated sums of the
 /// solution and of `theta` of it, with their no-cancellation majorants, its
-/// logarithm count per order and its highest orders.
+/// logarithm count per order and its highest orders. Real orders of the
+/// fixed-width recurrence are summed in fixed-width registers (`lane`),
+/// every other term in the MPFR ones.
 struct ColumnDefect {
     lambda: C,
     prefactor: C,
     weight: Float,
     zk: C,
     rk: Float,
-    y: Sums,
-    theta: Sums,
+    y: LazySums,
+    theta: LazySums,
     y_major: Vec<Float>,
     theta_major: Vec<Float>,
     logs: Vec<usize>,
-    top: VecDeque<Vec<Vec<C>>>,
+    top: VecDeque<TopOrder>,
+    #[cfg(feature = "native")]
+    lane: Option<Box<dyn fixed::DefectLane>>,
+}
+
+/// One of the highest orders a defect check reads.
+enum TopOrder {
+    Complex(Vec<Vec<C>>),
+    #[cfg(feature = "native")]
+    Real(fixed::RealOrder),
+}
+
+impl ColumnDefect {
+    fn y(&self, p: Precision, i: usize) -> Result<C> {
+        #[cfg(feature = "native")]
+        let fixed = self.lane.as_ref().map(|lane| lane.y(i)).transpose()?;
+        #[cfg(not(feature = "native"))]
+        let fixed = None;
+        Ok(combined(p, fixed, self.y.get(i)))
+    }
+
+    fn theta(&self, p: Precision, i: usize) -> Result<C> {
+        #[cfg(feature = "native")]
+        let fixed = self.lane.as_ref().map(|lane| lane.theta(i)).transpose()?;
+        #[cfg(not(feature = "native"))]
+        let fixed = None;
+        Ok(combined(p, fixed, self.theta.get(i)))
+    }
+
+    /// The majorants of component `i`: the MPFR sums plus the fixed-width
+    /// sums times the weight.
+    fn majorants(&self, i: usize) -> Result<(Float, Float)> {
+        #[cfg(feature = "native")]
+        if let Some(lane) = &self.lane {
+            let (y, theta) = lane.majorants(i)?;
+            return Ok((
+                self.y_major[i].clone() + &(y * &self.weight),
+                self.theta_major[i].clone() + &(theta * &self.weight),
+            ));
+        }
+        Ok((self.y_major[i].clone(), self.theta_major[i].clone()))
+    }
+
+    /// The highest orders as MPFR values.
+    fn top(&self, n: usize) -> VecDeque<Vec<Vec<C>>> {
+        self.top
+            .iter()
+            .map(|order| match order {
+                TopOrder::Complex(rows) => rows.clone(),
+                #[cfg(feature = "native")]
+                TopOrder::Real(order) => order.rows(n).to_complex(),
+            })
+            .collect()
+    }
+
+    /// The MPFR terms of log row `l` of one order, as [`Digest::defect`]'s
+    /// materialized form sums them.
+    #[allow(clippy::too_many_arguments)]
+    fn mpfr_terms(&mut self, p: Precision, n: usize, l: usize, rows: &[Vec<C>], factor: &C, size: &Float, shift: &C) {
+        for i in 0..n {
+            let a = &rows[l][i];
+            let mut b = p.mul(shift, a);
+            if let Some(next) = rows.get(l + 1) {
+                b = p.add(&b, &p.scale(&next[i], (l + 1) as i64, 1));
+            }
+            self.y.mul_add(i, factor, a);
+            self.theta.mul_add(i, factor, &b);
+            self.y_major[i] += size.clone() * p.norm(a) * &self.weight;
+            self.theta_major[i] += size.clone() * p.norm(&b) * &self.weight;
+        }
+    }
+}
+
+impl ColumnDefect {
+    fn new(p: Precision, n: usize, lambda: C, setup: &DefectSetup) -> Self {
+        let prefactor = p.exp(&p.mul(&lambda, &setup.log));
+        let weight = super::defect::circle_power_bound(p, &lambda, &setup.r);
+        ColumnDefect {
+            lambda,
+            prefactor,
+            weight,
+            zk: p.i(1),
+            rk: p.real(1),
+            y: LazySums::new(p, n),
+            theta: LazySums::new(p, n),
+            y_major: vec![p.real(0); n],
+            theta_major: vec![p.real(0); n],
+            logs: Vec::new(),
+            top: VecDeque::new(),
+            #[cfg(feature = "native")]
+            lane: None,
+        }
+    }
 }
 
 impl Digest {
@@ -566,14 +739,14 @@ impl Digest {
         let mut low = vec![vec![p.zero(); n]; n];
         let mut high = vec![vec![p.zero(); n]; n];
         for (j, column) in state.columns.iter().enumerate() {
-            let (_, a, b) = column
+            let column = column
                 .as_ref()
                 .expect("a validated column has its values")
                 .as_ref()
                 .map_err(reraise)?;
             for i in 0..n {
-                low[i][j] = a.get(i);
-                high[i][j] = b.get(i);
+                low[i][j] = column.value(p, false, i)?;
+                high[i][j] = column.value(p, true, i)?;
             }
         }
         Ok((low, high))
@@ -625,21 +798,15 @@ impl Digest {
             parts.push((j, constant, column));
         }
         let length = self.len();
+        let tops = parts.iter().map(|(_, _, column)| column.top(n)).collect::<Vec<_>>();
         let classes = super::defect::streamed_classes(
             p,
             n,
             &self.exponents,
             &parts
                 .iter()
-                .map(|(j, constant, column)| {
-                    (
-                        *j,
-                        *constant,
-                        &column.lambda,
-                        &column.logs,
-                        &column.top,
-                    )
-                })
+                .zip(&tops)
+                .map(|((j, constant, column), top)| (*j, *constant, &column.lambda, &column.logs, top))
                 .collect::<Vec<_>>(),
             length,
         );
@@ -650,10 +817,11 @@ impl Digest {
         for (_, constant, column) in &parts {
             let size = p.norm(constant);
             for i in 0..n {
-                y[i] = p.add(&y[i], &p.mul(constant, &column.y.get(i)));
-                theta[i] = p.add(&theta[i], &p.mul(constant, &column.theta.get(i)));
-                y_major[i] += size.clone() * &column.y_major[i];
-                theta_major[i] += size.clone() * &column.theta_major[i];
+                y[i] = p.add(&y[i], &p.mul(constant, &column.y(p, i)?));
+                theta[i] = p.add(&theta[i], &p.mul(constant, &column.theta(p, i)?));
+                let (column_y, column_theta) = column.majorants(i)?;
+                y_major[i] += size.clone() * &column_y;
+                theta_major[i] += size.clone() * &column_theta;
             }
         }
         let mut operations = parts.len();
@@ -697,25 +865,28 @@ impl Digest {
         };
         let slot = &mut state.columns[column];
         if slot.is_none() {
-            *slot = Some(
-                p.eval(exponent, &state.request.parameters)
-                    .map(|exponent| (p.exp(&p.mul(log, &exponent)), Sums::new(p, n), Sums::new(p, n))),
-            );
+            *slot = Some(p.eval(exponent, &state.request.parameters).map(|exponent| PointColumn {
+                power: p.exp(&p.mul(log, &exponent)),
+                low: LazySums::new(p, n),
+                high: LazySums::new(p, n),
+                #[cfg(feature = "native")]
+                lane: None,
+            }));
         }
-        let Some(Ok((power, low, high))) = slot else {
+        let Some(Ok(c)) = slot else {
             return;
         };
         let values = if state.request.cut.is_some_and(|cut| k >= cut) {
-            high
+            &mut c.high
         } else {
-            low
+            &mut c.low
         };
         let mut logpower = p.i(1);
         for (index, row) in rows.iter().enumerate() {
             let term_power = if index == 0 {
-                power.clone()
+                c.power.clone()
             } else {
-                p.mul(power, &logpower)
+                p.mul(&c.power, &logpower)
             };
             for (i, value) in row.iter().enumerate().take(n) {
                 values.mul_add(i, &term_power, value);
@@ -724,7 +895,66 @@ impl Digest {
                 logpower = p.mul(&logpower, log);
             }
         }
-        *power = p.mul(power, &state.request.z);
+        c.power = p.mul(&c.power, &state.request.z);
+    }
+
+    /// [`Self::point_order`] for a real order: each log row in the
+    /// fixed-width registers, or in the MPFR ones from the converted rows.
+    #[cfg(feature = "native")]
+    #[allow(clippy::too_many_arguments)]
+    fn point_real(
+        state: &mut PointState,
+        exponent: &Atom,
+        n: usize,
+        column: usize,
+        k: usize,
+        rows: &RealRows<'_>,
+        converted: &mut Option<Vec<Vec<C>>>,
+    ) {
+        let p = state.request.precision;
+        let Ok(log) = &state.log else {
+            return;
+        };
+        let slot = &mut state.columns[column];
+        if slot.is_none() {
+            *slot = Some(p.eval(exponent, &state.request.parameters).map(|exponent| PointColumn {
+                power: p.exp(&p.mul(log, &exponent)),
+                low: LazySums::new(p, n),
+                high: LazySums::new(p, n),
+                lane: if hooks::mpfr_digest() {
+                    None
+                } else {
+                    fixed::point_lane(p.bits, n, rows.limbs())
+                },
+            }));
+        }
+        let Some(Ok(c)) = slot else {
+            return;
+        };
+        let high = state.request.cut.is_some_and(|cut| k >= cut);
+        let mut logpower = p.i(1);
+        for l in 0..rows.logs() {
+            let owned;
+            let term_power = if l == 0 {
+                &c.power
+            } else {
+                owned = p.mul(&c.power, &logpower);
+                &owned
+            };
+            if c.lane.as_mut().is_some_and(|lane| lane.add(high, term_power, rows, l)) {
+                hooks::fixed_term();
+            } else {
+                let row = &converted.get_or_insert_with(|| rows.to_complex())[l];
+                let values = if high { &mut c.high } else { &mut c.low };
+                for (i, value) in row.iter().enumerate().take(n) {
+                    values.mul_add(i, term_power, value);
+                }
+            }
+            if l + 1 < rows.logs() {
+                logpower = p.mul(&logpower, log);
+            }
+        }
+        c.power = p.mul(&c.power, &state.request.z);
     }
 
     fn defect_order(state: &mut DefectState, exponent: &Atom, n: usize, column: usize, k: usize, rows: &[Vec<C>]) {
@@ -734,23 +964,10 @@ impl Digest {
         };
         let slot = &mut state.columns[column];
         if slot.is_none() {
-            *slot = Some(p.eval(exponent, &state.request.parameters).map(|lambda| {
-                let prefactor = p.exp(&p.mul(&lambda, &setup.log));
-                let weight = super::defect::circle_power_bound(p, &lambda, &setup.r);
-                ColumnDefect {
-                    lambda,
-                    prefactor,
-                    weight,
-                    zk: p.i(1),
-                    rk: p.real(1),
-                    y: Sums::new(p, n),
-                    theta: Sums::new(p, n),
-                    y_major: vec![p.real(0); n],
-                    theta_major: vec![p.real(0); n],
-                    logs: Vec::new(),
-                    top: VecDeque::new(),
-                }
-            }));
+            *slot = Some(
+                p.eval(exponent, &state.request.parameters)
+                    .map(|lambda| ColumnDefect::new(p, n, lambda, setup)),
+            );
         }
         let Some(Ok(c)) = slot else {
             return;
@@ -761,17 +978,7 @@ impl Digest {
         for l in 0..rows.len() {
             let factor = p.mul(&p.mul(&c.prefactor, &c.zk), &ll);
             let size = c.rk.clone() * &lrl;
-            for i in 0..n {
-                let a = &rows[l][i];
-                let mut b = p.mul(&shift, a);
-                if let Some(next) = rows.get(l + 1) {
-                    b = p.add(&b, &p.scale(&next[i], (l + 1) as i64, 1));
-                }
-                c.y.mul_add(i, &factor, a);
-                c.theta.mul_add(i, &factor, &b);
-                c.y_major[i] += size.clone() * p.norm(a) * &c.weight;
-                c.theta_major[i] += size.clone() * p.norm(&b) * &c.weight;
-            }
+            c.mpfr_terms(p, n, l, rows, &factor, &size, &shift);
             ll = p.mul(&ll, &setup.log);
             lrl *= &setup.lr;
         }
@@ -782,12 +989,103 @@ impl Digest {
             if c.top.len() == state.request.top {
                 c.top.pop_front();
             }
-            c.top.push_back(rows.to_vec());
+            c.top.push_back(TopOrder::Complex(rows.to_vec()));
+        }
+    }
+
+    /// [`Self::defect_order`] for a real order: each log row in the
+    /// fixed-width registers, or in the MPFR ones from the converted rows;
+    /// the highest orders kept in their fixed-width form.
+    #[cfg(feature = "native")]
+    #[allow(clippy::too_many_arguments)]
+    fn defect_real(
+        state: &mut DefectState,
+        exponent: &Atom,
+        n: usize,
+        column: usize,
+        k: usize,
+        rows: &RealRows<'_>,
+        converted: &mut Option<Vec<Vec<C>>>,
+    ) {
+        let p = state.request.precision;
+        let Ok(setup) = &state.setup else {
+            return;
+        };
+        let slot = &mut state.columns[column];
+        if slot.is_none() {
+            *slot = Some(p.eval(exponent, &state.request.parameters).map(|lambda| {
+                let mut c = ColumnDefect::new(p, n, lambda, setup);
+                if c.weight.is_finite() && !hooks::mpfr_digest() {
+                    c.lane = fixed::defect_lane(p.bits, n, rows.limbs());
+                }
+                c
+            }));
+        }
+        let Some(Ok(c)) = slot else {
+            return;
+        };
+        let shift = p.add(&c.lambda, &p.i(k as i64));
+        let mut ll = p.i(1);
+        let mut lrl = p.real(1);
+        for l in 0..rows.logs() {
+            let factor = p.mul(&p.mul(&c.prefactor, &c.zk), &ll);
+            let size = c.rk.clone() * &lrl;
+            if c.lane.as_mut().is_some_and(|lane| lane.add(&factor, &size, &shift, rows, l)) {
+                hooks::fixed_term();
+            } else {
+                let complex = converted.get_or_insert_with(|| rows.to_complex());
+                c.mpfr_terms(p, n, l, complex, &factor, &size, &shift);
+            }
+            ll = p.mul(&ll, &setup.log);
+            lrl *= &setup.lr;
+        }
+        c.zk = p.mul(&c.zk, &state.request.z);
+        c.rk *= &setup.r;
+        c.logs.push(rows.logs());
+        if state.request.top > 0 {
+            let mut words = if c.top.len() == state.request.top {
+                match c.top.pop_front() {
+                    Some(TopOrder::Real(order)) => order.words,
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            words.clear();
+            words.extend_from_slice(rows.words());
+            c.top.push_back(TopOrder::Real(fixed::RealOrder {
+                limbs: rows.limbs(),
+                bits: rows.bits(),
+                logs: rows.logs(),
+                words,
+            }));
         }
     }
 }
 
 impl BasisSink for Digest {
+    fn restart(&mut self) -> bool {
+        let n = self.n;
+        self.prefix = vec![Vec::new(); n];
+        self.lengths = vec![0; n];
+        self.finished = vec![false; n];
+        self.dimensions = false;
+        self.nonfinite = false;
+        for state in &mut self.points {
+            state.columns = (0..n).map(|_| None).collect();
+        }
+        for state in &mut self.defects {
+            state.columns = (0..n).map(|_| None).collect();
+        }
+        if let Some((_, columns)) = &mut self.retained {
+            for column in columns {
+                column.dense.clear();
+                column.tail.clear();
+            }
+        }
+        true
+    }
+
     fn order(&mut self, column: usize, k: usize, rows: &[Vec<C>]) -> Result<()> {
         let n = self.n;
         if column >= n || k != self.lengths[column] {
@@ -843,6 +1141,81 @@ impl BasisSink for Digest {
             *finished = true;
         }
         Ok(())
+    }
+
+    /// [`Self::order`] on real values: the same checks, prefix and
+    /// retention (converted to MPFR values exactly), with the point and
+    /// defect sums in fixed-width registers where they apply.
+    #[cfg(feature = "native")]
+    fn real_order(&mut self, column: usize, k: usize, rows: &RealRows<'_>) -> Result<()> {
+        let n = self.n;
+        if column >= n || k != self.lengths[column] {
+            self.dimensions = true;
+            return Ok(());
+        }
+        self.lengths[column] += 1;
+        if rows.logs() == 0 || rows.n() != n {
+            self.dimensions = true;
+            return Ok(());
+        }
+        let mut converted: Option<Vec<Vec<C>>> = None;
+        if k < self.prefix_orders {
+            let complex = converted.get_or_insert_with(|| rows.to_complex());
+            self.prefix[column].push(complex.clone());
+        }
+        if let Some((retention, columns)) = &mut self.retained
+            && let Some(kept) = columns.get_mut(column)
+        {
+            if k < retention.dense[column] {
+                kept.dense.push(converted.get_or_insert_with(|| rows.to_complex()).clone());
+            } else {
+                // A coefficient equals zero as `value != zero` decides it on
+                // the converted value.
+                let mut entries = Vec::new();
+                for &i in &kept.rows {
+                    for l in 0..rows.logs() {
+                        if !rows.is_zero(l, i) {
+                            entries.push((i, l, rows.complex(l, i)));
+                        }
+                    }
+                }
+                kept.tail.push((rows.logs(), entries));
+            }
+        }
+        let exponent = &self.exponents[column];
+        for state in &mut self.points {
+            Self::point_real(state, exponent, n, column, k, rows, &mut converted);
+        }
+        for state in &mut self.defects {
+            Self::defect_real(state, exponent, n, column, k, rows, &mut converted);
+        }
+        Ok(())
+    }
+}
+
+/// Test switch and counter: with `MPFR_DIGEST`, digests sum real orders in
+/// their MPFR registers, as [`BasisSink::order`] does; `FIXED_TERMS` counts
+/// the log rows summed in fixed-width registers.
+#[cfg(feature = "native")]
+pub(crate) mod hooks {
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static MPFR_DIGEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static FIXED_TERMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[inline]
+    pub(crate) fn fixed_term() {
+        #[cfg(test)]
+        FIXED_TERMS.with(|count| count.set(count.get() + 1));
+    }
+
+    #[inline]
+    pub(crate) fn mpfr_digest() -> bool {
+        #[cfg(test)]
+        return MPFR_DIGEST.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        false
     }
 }
 

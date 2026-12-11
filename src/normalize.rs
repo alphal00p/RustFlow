@@ -1,4 +1,15 @@
 //! Bounded exact rational Fuchsian normalization by nilpotent balances.
+//!
+//! When every entry of the system is a rational function of its variable
+//! with rational coefficients, the whole normalization runs on the entries'
+//! normalized fractions: the Laurent coefficients are read from them, the
+//! changes of basis and the transformation's products stay fractions from
+//! one balance to the next, and atoms are written once, for the result.
+//! Every written atom is the normalized atom of its value, as the operations
+//! on atoms give it (see [`crate::algebra`]'s fractions), and every decision
+//! reads the same values, so the normalization and its transformation are
+//! unchanged. The inverses of number matrices are taken on fractions too.
+use crate::algebra::{Fraction, Fractions};
 use crate::{DifferentialSystem, Error, Result, algebra};
 use symbolica::prelude::*;
 
@@ -6,12 +17,119 @@ use symbolica::prelude::*;
 #[path = "normalize_tests.rs"]
 mod nilpotent_candidate_tests;
 
+#[cfg(test)]
+#[path = "normalize_fraction_tests.rs"]
+mod fraction_tests;
+
 fn identity(n: usize) -> Vec<Vec<Atom>> {
     (0..n)
         .map(|i| (0..n).map(|j| Atom::num(i64::from(i == j))).collect())
         .collect()
 }
+/// The entries of `system` as fractions of its variable, if every entry is a
+/// rational function of it with rational coefficients and no nonzero atom is
+/// the zero function; otherwise None, and the atoms decide.
+fn fractions(system: &DifferentialSystem) -> Option<Vec<Vec<Fraction>>> {
+    let domain = Fractions::of_symbol(&[&system.matrix], system.variable)?;
+    let matrix = domain.read_matrix(&system.matrix)?;
+    system
+        .matrix
+        .iter()
+        .flatten()
+        .zip(matrix.iter().flatten())
+        .all(|(atom, fraction)| atom.is_zero() == fraction.is_zero())
+        .then_some(matrix)
+}
+
+/// The order at zero of `f`, as [`crate::frobenius::valuation`] gives it for
+/// its atom.
+fn order_of(f: &Fraction) -> i64 {
+    Fractions::order_at_zero(f).unwrap_or(i64::MAX / 4)
+}
+
+/// The coefficient of `x^k` in the Laurent series of `f` at zero, the atom
+/// `f.series(x, 0, k + 1).coefficient(k).unwrap_or_default()` of its atom:
+/// with `f = x^v n(x) / d(x)`, `n(0) d(0) != 0`, the series of `n / d` by
+/// exact long division, zero below `v`.
+fn laurent(f: &Fraction, k: i64) -> Atom {
+    type Poly = symbolica::poly::polynomial::MultivariatePolynomial<IntegerRing, u32>;
+    let terms = |p: &Poly| {
+        p.coefficients
+            .iter()
+            .zip(p.exponents_iter())
+            .map(|(c, e)| (e.first().map_or(0, |&e| i64::from(e)), Rational::from(c)))
+            .collect::<Vec<_>>()
+    };
+    let (numerator, denominator) = (terms(&f.numerator), terms(&f.denominator));
+    let (Some(&(low, _)), Some(&(base, _))) = (numerator.first(), denominator.first()) else {
+        return Atom::new();
+    };
+    if k < low - base {
+        return Atom::new();
+    }
+    let steps = (k - (low - base)) as usize;
+    let coefficient = |terms: &[(i64, Rational)], power: i64| {
+        terms
+            .iter()
+            .find(|(e, _)| *e == power)
+            .map_or_else(|| Rational::from(0), |(_, c)| c.clone())
+    };
+    let lead = coefficient(&denominator, base);
+    let mut series: Vec<Rational> = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let mut value = coefficient(&numerator, low + i as i64);
+        for j in 1..=i {
+            value = value - &(coefficient(&denominator, base + j as i64) * &series[i - j]);
+        }
+        series.push(value / &lead);
+    }
+    let value = series.pop().expect("one step at least");
+    if value.is_zero() { Atom::new() } else { Atom::num(value) }
+}
+
+/// [`leading`] read from the fractions of the entries.
+fn leading_of(fractions: &[Vec<Fraction>]) -> (i64, Vec<Vec<Atom>>) {
+    let n = fractions.len();
+    let order = fractions.iter().flatten().map(order_of).min().unwrap();
+    if order >= -1 {
+        return (order, identity(n));
+    }
+    (order, coefficients_of(fractions, order))
+}
+
+/// The Laurent coefficients of order `k` of the entries.
+fn coefficients_of(fractions: &[Vec<Fraction>], k: i64) -> Vec<Vec<Atom>> {
+    fractions
+        .iter()
+        .map(|row| row.iter().map(|f| laurent(f, k)).collect())
+        .collect()
+}
+
+/// [`algebra::inverse`] of a matrix of rational functions of at most one
+/// symbol with rational coefficients, inverted on fractions: the same
+/// normalized atoms. A matrix the fractions find singular, or outside their
+/// domain, takes the atom inverse and its error.
+fn inverse(a: &[Vec<Atom>]) -> Result<Vec<Vec<Atom>>> {
+    let square = !a.is_empty() && a.iter().all(|row| row.len() == a.len());
+    if square
+        && let Some(domain) = Fractions::of(&[a])
+        && let Some(matrix) = domain.read_matrix(a)
+        && let Some(inverse) = domain.inverse(matrix)
+    {
+        return Ok(Fractions::write_matrix(&inverse));
+    }
+    algebra::inverse(a)
+}
+
 fn leading(system: &DifferentialSystem) -> Result<(i64, Vec<Vec<Atom>>)> {
+    if let Some(fractions) = fractions(system) {
+        return Ok(leading_of(&fractions));
+    }
+    leading_on_atoms(system)
+}
+
+/// [`leading`] from the atoms' valuations and series.
+fn leading_on_atoms(system: &DifferentialSystem) -> Result<(i64, Vec<Vec<Atom>>)> {
     let order = system
         .matrix
         .iter()
@@ -172,7 +290,7 @@ fn refined_projector(
     let jordan = (0..n)
         .map(|i| vectors.iter().map(|v| v[i].clone()).collect())
         .collect::<Vec<Vec<_>>>();
-    let inverse = algebra::inverse(&jordan)?;
+    let inverse = self::inverse(&jordan)?;
     let mut offset = 0;
     let starts = lengths
         .iter()
@@ -243,7 +361,7 @@ fn refined_projector(
         }
     }
     let basis = algebra::matmul(&jordan, &mixing);
-    let inverse = algebra::inverse(&basis)?;
+    let inverse = self::inverse(&basis)?;
     Ok((0..n)
         .map(|i| {
             (0..n)
@@ -261,91 +379,266 @@ fn refined_projector(
         .collect())
 }
 
+/// `diag(x^shifts)`, the transformation of a diagonal shearing.
+fn diagonal_of(shifts: &[i64], x: &Atom) -> Vec<Vec<Atom>> {
+    let n = shifts.len();
+    (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| if i == j { x.clone().pow(shifts[i]) } else { Atom::new() })
+                .collect()
+        })
+        .collect()
+}
+
+/// The Jordan basis of `chains` (their vectors as columns, in chain order)
+/// and the column at which each chain starts.
+fn jordan_of(chains: &[Vec<Vec<Atom>>], n: usize) -> (Vec<Vec<Atom>>, Vec<usize>) {
+    let vectors = chains.iter().flatten().collect::<Vec<_>>();
+    let jordan = (0..n)
+        .map(|i| vectors.iter().map(|v| v[i].clone()).collect())
+        .collect::<Vec<Vec<_>>>();
+    let mut offset = 0;
+    let starts = chains
+        .iter()
+        .map(|c| {
+            let start = offset;
+            offset += c.len();
+            start
+        })
+        .collect::<Vec<_>>();
+    (jordan, starts)
+}
+
+/// The number of Jordan-chain subset masks to search, one past the last.
+/// Large systems go directly to projector refinement instead of
+/// enumerating exponentially many Jordan-chain subsets.
+fn chain_subsets(chains: &[Vec<Vec<Atom>>]) -> usize {
+    1usize
+        .checked_shl(chains.len() as u32)
+        .filter(|&n| n <= 1024)
+        .unwrap_or(1)
+}
+
+/// The projector `J E J^-1` onto the first vectors of the chains in `mask`.
+fn chain_projector(
+    jordan: &[Vec<Atom>],
+    inverse: &[Vec<Atom>],
+    starts: &[usize],
+    mask: usize,
+) -> Vec<Vec<Atom>> {
+    let n = jordan.len();
+    let chosen = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &j)| (mask & (1 << k) != 0).then_some(j))
+        .collect::<Vec<_>>();
+    (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| {
+                    chosen
+                        .iter()
+                        .fold(Atom::new(), |s, &k| s + &jordan[i][k] * &inverse[k][j])
+                        .together()
+                        .cancel()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The balance `I - P + P / x` of the projector `P`.
+fn balance_of(projector: &[Vec<Atom>], x: &Atom) -> Vec<Vec<Atom>> {
+    let n = projector.len();
+    (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| {
+                    (Atom::num(i64::from(i == j)) - &projector[i][j] + &projector[i][j] / x)
+                        .together()
+                        .cancel()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The connection `T^-1 (A T - dT/dx)` on fractions, computed as
+/// [`algebra::rational_change_basis`] computes it before writing its atoms;
+/// `None` if `T` is singular.
+fn change_on_fractions(
+    domain: &Fractions,
+    a: &[Vec<Fraction>],
+    t: &[Vec<Fraction>],
+) -> Option<Vec<Vec<Fraction>>> {
+    let inverse = domain.inverse(t.to_vec())?;
+    let mut product = domain.matmul(a, t);
+    for (row, basis) in product.iter_mut().zip(t) {
+        for (value, entry) in row.iter_mut().zip(basis) {
+            if !entry.is_constant() {
+                *value = domain.sub(value, &domain.derivative(entry));
+            }
+        }
+    }
+    Some(domain.matmul(&inverse, &product))
+}
+
+/// [`DifferentialSystem::diagonal_fuchsian_form`] on fractions: the
+/// shearing `diag(x^shifts)` and the system it gives, or `None` where that
+/// fails. The orders are those its valuations read (an entry's order at zero
+/// is that of its fraction).
+fn diagonal_on_fractions(
+    domain: &Fractions,
+    a: &[Vec<Fraction>],
+    x: &Atom,
+) -> Option<(Vec<Vec<Fraction>>, Vec<Vec<Fraction>>)> {
+    let orders = a
+        .iter()
+        .map(|row| row.iter().map(|f| (!f.is_zero()).then(|| order_of(f))).collect())
+        .collect::<Vec<Vec<_>>>();
+    let mut shifts = crate::integer_shearing::integer_potentials(&orders, 1, 10000, None).ok()?;
+    let minimum = *shifts.iter().min()?;
+    for s in &mut shifts {
+        *s -= minimum;
+    }
+    if shifts.iter().any(|&s| s > 10000) {
+        return None;
+    }
+    let diagonal = domain.read_matrix(&diagonal_of(&shifts, x))?;
+    let normal = change_on_fractions(domain, a, &diagonal)?;
+    Some((normal, diagonal))
+}
+
+/// [`DifferentialSystem::fuchsian_form`] of a system whose entries are the
+/// fractions `a` of `variable`, kept as fractions from one balance to the
+/// next: atoms are written once, for the result. The atom loop already
+/// changed basis on these fractions and wrote each intermediate system and
+/// transformation as the normalized atoms of their values, which depend
+/// only on the values; every order, rank, chain, projector and balance is
+/// read from the same values, so the decisions, the result and its
+/// transformation are the same. `None` if a balance leaves the fractions or
+/// a change of basis is singular (neither happens: balances are rational
+/// numbers and their quotients by the variable, and invertible); the atom
+/// loop then normalizes from the start.
+fn fuchsian_on_fractions(
+    variable: Symbol,
+    mut a: Vec<Vec<Fraction>>,
+    max_balances: usize,
+) -> Option<Result<(DifferentialSystem, Vec<Vec<Atom>>)>> {
+    macro_rules! attempt {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            }
+        };
+    }
+    let domain = Fractions::of_symbol(&[], variable)?;
+    let n = a.len();
+    let x = Atom::var(variable);
+    let mut transformation = domain.read_matrix(&identity(n))?;
+    for iteration in 0..=max_balances {
+        if let Some((normal, diagonal)) = diagonal_on_fractions(&domain, &a, &x) {
+            let transformation = domain.matmul(&transformation, &diagonal);
+            return Some(Ok((
+                DifferentialSystem {
+                    variable,
+                    matrix: Fractions::write_matrix(&normal),
+                },
+                Fractions::write_matrix(&transformation),
+            )));
+        }
+        if iteration == max_balances {
+            break;
+        }
+        let (order, coefficient) = leading_of(&a);
+        let rank = algebra::rref(coefficient.clone()).1.len();
+        let chains = attempt!(nilpotent_chains(&coefficient));
+        let (jordan, starts) = jordan_of(&chains, n);
+        let inverse = attempt!(self::inverse(&jordan));
+        let mut best = None;
+        for mask in 1..chain_subsets(&chains) {
+            let balance = balance_of(&chain_projector(&jordan, &inverse, &starts, mask), &x);
+            let balance = domain.read_matrix(&balance)?;
+            let candidate = change_on_fractions(&domain, &a, &balance)?;
+            let (new_order, new_leading) = leading_of(&candidate);
+            let new_rank = if new_order >= -1 {
+                0
+            } else {
+                algebra::rref(new_leading).1.len()
+            };
+            let score = (-new_order, new_rank);
+            if score < (-order, rank) && best.as_ref().is_none_or(|(old, _, _)| score < *old) {
+                best = Some((score, candidate, balance));
+            }
+        }
+        if best.is_none() {
+            let subleading = coefficients_of(&a, order + 1);
+            let projector = attempt!(refined_projector(&chains, &subleading));
+            let balance = domain.read_matrix(&balance_of(&projector, &x))?;
+            let candidate = change_on_fractions(&domain, &a, &balance)?;
+            let (new_order, new_leading) = leading_of(&candidate);
+            let new_rank = if new_order >= -1 {
+                0
+            } else {
+                algebra::rref(new_leading).1.len()
+            };
+            if (-new_order, new_rank) < (-order, rank) {
+                best = Some(((-new_order, new_rank), candidate, balance));
+            }
+        }
+        let Some((_, next, balance)) = best else {
+            return Some(Err(Error::Unsupported(
+                "Moser projector did not reduce the singular rank".into(),
+            )));
+        };
+        transformation = domain.matmul(&transformation, &balance);
+        a = next;
+    }
+    Some(Err(Error::Limit(
+        "Fuchsian normalization balance budget exhausted".into(),
+    )))
+}
+
 impl DifferentialSystem {
     /// Return (Fuchsian system, T) with old_y=T*new_y. First attempt diagonal
     /// shearing, then exact nilpotent rank-reducing balances. A search that does
     /// not find a decreasing balance reports an unsupported normalization.
     pub fn fuchsian_form(&self, max_balances: usize) -> Result<(Self, Vec<Vec<Atom>>)> {
         self.validate()?;
+        if let Some(read) = fractions(self)
+            && let Some(normalized) = fuchsian_on_fractions(self.variable, read, max_balances)
+        {
+            #[cfg(test)]
+            fraction_tests::ON_FRACTIONS.with(|count| count.set(count.get() + 1));
+            return normalized;
+        }
         let n = self.matrix.len();
         let x = Atom::var(self.variable);
         let mut system = self.clone();
         let mut transformation = identity(n);
         for iteration in 0..=max_balances {
             if let Ok((normal, shifts)) = system.diagonal_fuchsian_form() {
-                let diagonal = (0..n)
-                    .map(|i| {
-                        (0..n)
-                            .map(|j| {
-                                if i == j {
-                                    x.clone().pow(shifts[i])
-                                } else {
-                                    Atom::new()
-                                }
-                            })
-                            .collect()
-                    })
-                    .collect::<Vec<_>>();
-                return Ok((normal, algebra::matmul(&transformation, &diagonal)));
+                return Ok((normal, algebra::matmul(&transformation, &diagonal_of(&shifts, &x))));
             }
             if iteration == max_balances {
                 break;
             }
-            let (order, coefficient) = leading(&system)?;
+            // The fractions of the entries, read once for both coefficients.
+            let read = fractions(&system);
+            let (order, coefficient) = match &read {
+                Some(read) => leading_of(read),
+                None => leading_on_atoms(&system)?,
+            };
             let rank = algebra::rref(coefficient.clone()).1.len();
             let chains = nilpotent_chains(&coefficient)?;
-            let vectors = chains.iter().flatten().collect::<Vec<_>>();
-            let jordan = (0..n)
-                .map(|i| vectors.iter().map(|v| v[i].clone()).collect())
-                .collect::<Vec<Vec<_>>>();
-            let inverse = algebra::inverse(&jordan)?;
-            let mut offset = 0;
-            let starts = chains
-                .iter()
-                .map(|c| {
-                    let start = offset;
-                    offset += c.len();
-                    start
-                })
-                .collect::<Vec<_>>();
-            // Large systems go directly to projector refinement instead of
-            // enumerating exponentially many Jordan-chain subsets.
-            let subsets = 1usize
-                .checked_shl(chains.len() as u32)
-                .filter(|&n| n <= 1024)
-                .unwrap_or(1);
+            let (jordan, starts) = jordan_of(&chains, n);
+            let inverse = self::inverse(&jordan)?;
+            let subsets = chain_subsets(&chains);
             let mut best = None;
             for mask in 1..subsets {
-                let chosen = starts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, &j)| (mask & (1 << k) != 0).then_some(j))
-                    .collect::<Vec<_>>();
-                let projector = (0..n)
-                    .map(|i| {
-                        (0..n)
-                            .map(|j| {
-                                chosen
-                                    .iter()
-                                    .fold(Atom::new(), |s, &k| s + &jordan[i][k] * &inverse[k][j])
-                                    .together()
-                                    .cancel()
-                            })
-                            .collect()
-                    })
-                    .collect::<Vec<Vec<_>>>();
-                let balance = (0..n)
-                    .map(|i| {
-                        (0..n)
-                            .map(|j| {
-                                (Atom::num(i64::from(i == j)) - &projector[i][j]
-                                    + &projector[i][j] / &x)
-                                    .together()
-                                    .cancel()
-                            })
-                            .collect()
-                    })
-                    .collect::<Vec<Vec<_>>>();
+                let balance = balance_of(&chain_projector(&jordan, &inverse, &starts, mask), &x);
                 let candidate = system.change_basis(&balance)?;
                 let (new_order, new_leading) = leading(&candidate)?;
                 let new_rank = if new_order >= -1 {
@@ -359,33 +652,25 @@ impl DifferentialSystem {
                 }
             }
             if best.is_none() {
-                let subleading = system
-                    .matrix
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .map(|a| {
-                                Ok(a.series(system.variable, 0, order + 2)
-                                    .map_err(|e| Error::Unsupported(e.to_string()))?
-                                    .coefficient(Rational::from(order + 1))
-                                    .unwrap_or_default())
-                            })
-                            .collect::<Result<_>>()
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let subleading = match &read {
+                    Some(read) => coefficients_of(read, order + 1),
+                    None => system
+                        .matrix
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|a| {
+                                    Ok(a.series(system.variable, 0, order + 2)
+                                        .map_err(|e| Error::Unsupported(e.to_string()))?
+                                        .coefficient(Rational::from(order + 1))
+                                        .unwrap_or_default())
+                                })
+                                .collect::<Result<_>>()
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                };
                 let projector = refined_projector(&chains, &subleading)?;
-                let balance = (0..n)
-                    .map(|i| {
-                        (0..n)
-                            .map(|j| {
-                                (Atom::num(i64::from(i == j)) - &projector[i][j]
-                                    + &projector[i][j] / &x)
-                                    .together()
-                                    .cancel()
-                            })
-                            .collect()
-                    })
-                    .collect::<Vec<Vec<_>>>();
+                let balance = balance_of(&projector, &x);
                 let candidate = system.change_basis(&balance)?;
                 let (new_order, new_leading) = leading(&candidate)?;
                 let new_rank = if new_order >= -1 {

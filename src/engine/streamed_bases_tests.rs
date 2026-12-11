@@ -1,12 +1,26 @@
 //! The streamed endpoint and check bases answer their consumers as the
-//! full basis does: the same orders, prefix and point values bit for bit,
-//! including after a retreat to another point, and a source-defect
-//! decision that agrees away from the rounding level.
+//! full basis does: the same orders and prefix, the same point values bit
+//! for bit with the MPFR digest sums (within their bound with the
+//! fixed-width sums of real orders, and at real coordinates in `(0, 1]`,
+//! where the full basis takes its real Horner form), including after a
+//! retreat to another point, and a source-defect decision that agrees away
+//! from the rounding level.
 use super::*;
-use crate::frobenius::stream::tests::{same_matrix, samples, systems};
+use crate::frobenius::stream::tests::{
+    assert_point_sums, assert_points, fixed_terms, same_matrix, samples, systems, with_mpfr_digest,
+};
 
 #[test]
 fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
+    with_mpfr_digest(|| endpoint(false))
+}
+
+#[test]
+fn a_streamed_endpoint_with_fixed_width_sums_answers_within_their_bound() -> Result<()> {
+    endpoint(true)
+}
+
+fn endpoint(fixed: bool) -> Result<()> {
     let context = RunContext::default();
     let mut passes = 0;
     for (index, (system, parameter)) in systems().into_iter().enumerate() {
@@ -21,6 +35,7 @@ fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
             let rows = DefectRows::at_origin(p, &compiled.polynomial_rows);
             let point = C::new(p.real(1) / 7, p.real(1) / 11);
             let nearer = C::new(p.real(1) / 13, p.real(-1) / 17);
+            let before = fixed_terms();
             let streamed = StreamedEndpoint::new(
                 &prepared,
                 p,
@@ -52,7 +67,9 @@ fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
             ] {
                 let (a, b) = streamed.split(at, &values, cut)?;
                 let (c, d) = full.split(at, &values, cut)?;
-                assert!(same_matrix(&a, &c) && same_matrix(&b, &d), "{label}");
+                assert_points(fixed, &label, p, &a, &c, &full, at, &values, 0..cut);
+                assert_points(fixed, &label, p, &b, &d, &full, at, &values, cut..orders);
+                assert_eq!(fixed_terms() > before, fixed, "{label}: the fixed-width sums ran");
                 let ones = vec![p.i(1); full.columns.len()];
                 let constants = full.match_values(at, &ones, &values)?;
                 for tolerance in [p.tolerance(digits / 2), p.tolerance(4)] {
@@ -73,9 +90,41 @@ fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
                     .deficit(&rows, &values, &vec![p.i(1); full.columns.len()], &nearer, &p.tolerance(4))
                     .is_err()
             );
-            // A real unit coordinate or an exponent that does not lift keeps
-            // the full basis.
+            // A real coordinate streams: its values within their bound of
+            // the exact sum (as the full basis' Horner values), and the same
+            // defect decision away from the rounding level.
             let real = C::new(p.real(1) / 2, p.real(0));
+            let at_real = StreamedEndpoint::new(
+                &prepared,
+                p,
+                &values,
+                order,
+                &context,
+                top,
+                &real,
+                |_| Ok(()),
+                |_| 2,
+            )?
+            .expect("a real coordinate streams");
+            let cut = truncated_powers(orders);
+            let (a, b) = at_real.split(&real, &values, cut)?;
+            let (c, d) = full.split(&real, &values, cut)?;
+            for (sums, range) in [(&a, 0..cut), (&b, cut..orders), (&c, 0..cut), (&d, cut..orders)] {
+                assert_point_sums(&label, p, sums, &full, &real, &values, range);
+            }
+            let ones = vec![p.i(1); full.columns.len()];
+            let constants = full.match_values(&real, &ones, &values)?;
+            for tolerance in [p.tolerance(digits / 2), p.tolerance(4)] {
+                let e = full.deficit(&rows, &values, &constants, &real, &tolerance);
+                let s = at_real.deficit(&rows, &values, &constants, &real, &tolerance);
+                match (&e, &s) {
+                    (Ok(e), Ok(s)) if e.abs() > 1.0 || s.abs() > 1.0 => {
+                        assert_eq!(*e > 0.0, *s > 0.0, "{label}: {e} {s}");
+                    }
+                    _ => assert_eq!(e.is_ok(), s.is_ok(), "{label}: {e:?} {s:?}"),
+                }
+            }
+            // An exponent that does not lift keeps the full basis.
             let kept = |point: &C, fails: bool| {
                 StreamedEndpoint::new(
                     &prepared,
@@ -90,8 +139,8 @@ fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
                 )
                 .map(|s| s.is_none())
             };
-            assert!(kept(&real, false)?, "{label}");
             assert!(kept(&point, true)?, "{label}");
+            assert!(kept(&real, true)?, "{label}");
         }
     }
     assert!(passes > 30);
@@ -100,6 +149,15 @@ fn a_streamed_endpoint_answers_like_the_full_basis() -> Result<()> {
 
 #[test]
 fn streamed_check_points_are_the_full_basis_values() -> Result<()> {
+    with_mpfr_digest(|| check_points(false))
+}
+
+#[test]
+fn streamed_check_points_with_fixed_width_sums_are_within_their_bound() -> Result<()> {
+    check_points(true)
+}
+
+fn check_points(fixed: bool) -> Result<()> {
     let context = RunContext::default();
     let mut compared = 0;
     for (index, (system, parameter)) in systems().into_iter().enumerate() {
@@ -118,26 +176,36 @@ fn streamed_check_points_are_the_full_basis_values() -> Result<()> {
             let streamed =
                 stream_points(&prepared, p, &values, order, &context, &z, w, &wide, |_| Ok(()))?
                     .expect("complex points stream");
-            let mut full = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
-            full.precision = w;
-            let full = CheckBasis::Full(full);
+            let mut basis = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
+            basis.precision = w;
+            let orders = basis.orders()?;
+            let full = CheckBasis::Full(basis.clone());
             assert_eq!(streamed.exponents(), full.exponents(), "{label}");
             for (i, z) in z.iter().enumerate() {
-                assert!(
-                    same_matrix(&streamed.matrix(i, z, &wide)?, &full.matrix(i, z, &wide)?),
-                    "{label}, point {i}"
-                );
+                let label = format!("{label}, point {i}");
+                let (a, b) = (streamed.matrix(i, z, &wide)?, full.matrix(i, z, &wide)?);
+                assert_points(fixed, &label, w, &a, &b, &basis, z, &wide, 0..orders);
                 compared += 1;
             }
-            let real = [C::new(w.real(1) / 2, w.real(0))];
+            // Real coordinates stream, within the bound of the exact sum.
+            let real = [C::new(w.real(1) / 2, w.real(0)), C::new(w.real(1), w.real(0))];
+            let at_real =
+                stream_points(&prepared, p, &values, order, &context, &real, w, &wide, |_| Ok(()))?
+                    .expect("real points stream");
+            for (i, z) in real.iter().enumerate() {
+                let label = format!("{label}, real point {i}");
+                assert_point_sums(&label, w, &at_real.matrix(i, z, &wide)?, &basis, z, &wide, 0..orders);
+                assert_point_sums(&label, w, &full.matrix(i, z, &wide)?, &basis, z, &wide, 0..orders);
+                compared += 1;
+            }
             let none = |z: &[C], fails: bool| {
                 stream_points(&prepared, p, &values, order, &context, z, w, &wide, |_| {
                     if fails { Err(Error::Numerical("unlifted".into())) } else { Ok(()) }
                 })
                 .map(|s| s.is_none())
             };
-            assert!(none(&real, false)?, "{label}");
             assert!(none(&z, true)?, "{label}");
+            assert!(none(&real, true)?, "{label}");
         }
     }
     assert!(compared > 40);

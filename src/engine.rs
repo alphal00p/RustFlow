@@ -808,33 +808,49 @@ impl PreparedFlow {
         // what its plan and match read, together with the values at the
         // outer start and at the nearer-match candidates from it, the only
         // other reads of the basis. A spectral arm reads the whole basis.
+        // A plan its prefix cannot certify reads a stream of the retained
+        // coefficients only: it builds no set-up, which the recursive
+        // children would otherwise hold while they run.
         let streamed_outer = std::cell::RefCell::new(None);
         let retained = |precision: Precision,
-                        retention: &frobenius::stream::Retention|
+                        retention: &frobenius::stream::Retention,
+                        reads: frobenius::stream::RetainedReads|
          -> Result<Option<frobenius::stream::RetainedBasis>> {
-            stage(if precision.bits == pi.bits {
+            let matched = reads == frobenius::stream::RetainedReads::Match;
+            stage(if !matched {
+                "completing the infinity boundary basis for the boundary plan"
+            } else if precision.bits == pi.bits {
                 "completing the infinity boundary basis after the boundary plan"
             } else {
                 "regenerating the infinity boundary basis at higher precision"
             })?;
-            if setup.get().is_none() {
+            if matched && setup.get().is_none() {
                 let built = build_setup()?;
                 let _ = setup.set(built);
             }
-            let setup: &InfinitySetup = setup.get().expect("the set-up was just built");
             let parameters = ahash::HashMap::from_iter([(
                 Atom::var(self.family.epsilon),
                 precision.rational(eps),
             )]);
-            let points = streamed_bases::InfinityPoints {
-                start: Some(&setup.start),
-                parameters: infinity_parameters,
-                candidates: &setup.candidate,
-                streamed: 0..infinity_match::STREAMED_CANDIDATES.min(setup.candidate.len()),
-                check: infinity_match::check_precision(precision, pt).map(|w| {
-                    (w, infinity_match::check_parameters(w, self.family.epsilon, eps))
-                }),
-                top: setup.infinity_rows.top_orders(),
+            let points = match setup.get().filter(|_| matched) {
+                Some(setup) => streamed_bases::InfinityPoints {
+                    start: Some(&setup.start),
+                    parameters: infinity_parameters,
+                    candidates: &setup.candidate,
+                    streamed: 0..infinity_match::STREAMED_CANDIDATES.min(setup.candidate.len()),
+                    check: infinity_match::check_precision(precision, pt).map(|w| {
+                        (w, infinity_match::check_parameters(w, self.family.epsilon, eps))
+                    }),
+                    top: setup.infinity_rows.top_orders(),
+                },
+                None => streamed_bases::InfinityPoints {
+                    start: None,
+                    parameters: infinity_parameters,
+                    candidates: &[],
+                    streamed: 0..0,
+                    check: None,
+                    top: 0,
+                },
             };
             let streamed = streamed_bases::stream_infinity(
                 &preparation,
@@ -854,7 +870,9 @@ impl PreparedFlow {
                 },
             )?;
             Ok(streamed.map(|(kept, outer)| {
-                *streamed_outer.borrow_mut() = Some(outer);
+                if matched {
+                    *streamed_outer.borrow_mut() = Some(outer);
+                }
                 kept
             }))
         };
