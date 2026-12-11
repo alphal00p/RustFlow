@@ -356,9 +356,33 @@ fn accumulate_tail(
 
 #[cfg(test)]
 thread_local! {
-    /// Benchmarks and tests compare the shifts by forcing the MPFR balls.
-    pub(crate) static FORCE_BALL_SHIFT: std::cell::Cell<bool> =
+    /// Benchmarks and tests compare the fixed-width shifts and tails with
+    /// the MPFR balls by forcing the latter.
+    pub(crate) static FORCE_BALL_CERTIFICATE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "native")]
+#[path = "recurrence_fixed.rs"]
+mod fixed;
+
+/// The rows of the certificate from [`fixed::rows`], or `None` where the
+/// fixed form does not apply.
+fn fixed_rows(
+    p: Precision,
+    exact: &[ExactPolynomialRow],
+    balls: &[BallRow],
+    center: &C,
+    generated: &TaylorRecurrence,
+    lower: bool,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<fixed::FixedRow>>> {
+    #[cfg(test)]
+    if FORCE_BALL_CERTIFICATE.with(|force| force.get()) {
+        return Ok(None);
+    }
+    let order = generated.derivative.len();
+    fixed::rows(p, exact, balls, center, &generated.coefficients, order, lower, cancellation)
 }
 
 /// The Taylor shift of `a` about the stored point `center` in fixed-width
@@ -370,7 +394,7 @@ thread_local! {
 /// the same way. A constant is left to the ball path, which returns it as is.
 fn fixed_shift(p: Precision, a: &[ComplexBall], center: &C) -> Option<Vec<ComplexBall>> {
     #[cfg(test)]
-    if FORCE_BALL_SHIFT.with(|force| force.get()) {
+    if FORCE_BALL_CERTIFICATE.with(|force| force.get()) {
         return None;
     }
     #[cfg(feature = "native")]
@@ -483,8 +507,10 @@ impl Certificate {
         let ring = FloatField::from_rep(zero.clone());
         let variable = Arc::new(PolyVariable::Temporary(0));
         let balls = exact_balls(p, exact);
-        let mut shift = |a: &[ComplexBall]| {
-            let shifted = match fixed_shift(p, a, point) {
+        // Translate a source polynomial, or take its translation from the
+        // fixed path, and check the result.
+        let mut shift = |a: &[ComplexBall], translated: Option<Vec<ComplexBall>>| {
+            let shifted = match translated.or_else(|| fixed_shift(p, a, point)) {
                 Some(shifted) => {
                     UnivariatePolynomial::from_coefficients(&ring, shifted, variable.clone())
                 }
@@ -513,6 +539,9 @@ impl Certificate {
 
         let y_start = order.saturating_sub(MAX_SOURCE_LEN - 1);
         let q_start = y_start;
+        // The translated rows and their tails in fixed-width arithmetic,
+        // where it applies; otherwise MPFR balls below.
+        let mut fixed = fixed_rows(p, exact, &balls.rows, point, generated, complex_lane, cancellation)?;
         let suffix = |i| {
             generated.coefficients[y_start..]
                 .iter()
@@ -521,21 +550,32 @@ impl Certificate {
         };
         // Only the suffix can contribute at powers N or higher. The
         // derivative here comes from P itself, since the stored Q is rounded.
-        let suffixes = (0..n).map(suffix).collect::<Vec<_>>();
+        let suffixes = if fixed.is_none() {
+            (0..n).map(suffix).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut kernel = source::scratch::BallKernel::new(p.bits);
         let mut rows = Vec::with_capacity(n);
         for (i, ((exact, rounded), source)) in
             exact.iter().zip(&generated.rows).zip(&balls.rows).enumerate()
         {
             cancellation.check()?;
-            let Some(expanded) = shift(&source.denominator) else {
+            let mut fixed_row = fixed.as_mut().map(|rows| std::mem::take(&mut rows[i]));
+            let Some(expanded) = shift(
+                &source.denominator,
+                fixed_row.as_mut().map(|row| std::mem::take(&mut row.expanded)),
+            ) else {
                 return Ok(None);
             };
+            let mut fixed_factors = fixed_row.as_mut().map(|row| std::mem::take(&mut row.factors).into_iter());
             let Some(factors) = exact
                 .denominator_factors
                 .iter()
                 .zip(&source.factors)
-                .map(|((_, k), a)| Some((shift(a)?, *k)))
+                .map(|((_, k), a)| {
+                    Some((shift(a, fixed_factors.as_mut().and_then(Iterator::next))?, *k))
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 return Ok(None);
@@ -549,25 +589,28 @@ impl Certificate {
             else {
                 return Ok(None);
             };
-            let mut tail = vec![zero.clone(); MAX_SOURCE_LEN];
-            let derivative_suffix = suffixes[i]
-                .iter()
-                .skip(1)
-                .enumerate()
-                .map(|(k, value)| {
-                    let weight = dyadic_ball(p, &p.i((q_start + k + 1) as i64));
-                    polynomials::multiply_coefficient(value, &weight)
-                })
-                .collect::<Vec<_>>();
-            accumulate_tail(
-                &mut tail,
-                order,
-                &expanded,
-                &derivative_suffix,
-                q_start,
-                false,
-                &mut kernel,
-            );
+            let mut tail = Vec::new();
+            if fixed_row.is_none() {
+                tail = vec![zero.clone(); MAX_SOURCE_LEN];
+                let derivative_suffix = suffixes[i]
+                    .iter()
+                    .skip(1)
+                    .enumerate()
+                    .map(|(k, value)| {
+                        let weight = dyadic_ball(p, &p.i((q_start + k + 1) as i64));
+                        polynomials::multiply_coefficient(value, &weight)
+                    })
+                    .collect::<Vec<_>>();
+                accumulate_tail(
+                    &mut tail,
+                    order,
+                    &expanded,
+                    &derivative_suffix,
+                    q_start,
+                    false,
+                    &mut kernel,
+                );
+            }
 
             // Each scalar monomial contribution sees a product rounding, at
             // most one complex component combination and at most M summation
@@ -579,11 +622,14 @@ impl Certificate {
             let mut entries = Vec::with_capacity(exact.entries.len());
             let mut tail_len = expanded.coefficients().len();
             let mut convolution_depth = 2 * tail_len + 4;
+            let mut fixed_entries = fixed_row.as_mut().map(|row| std::mem::take(&mut row.entries).into_iter());
             for (((j, _), polynomial), (_, numeric)) in
                 exact.entries.iter().zip(&source.entries).zip(&rounded_row.entries)
             {
                 cancellation.check()?;
-                let Some(polynomial) = shift(polynomial) else {
+                let Some(polynomial) =
+                    shift(polynomial, fixed_entries.as_mut().and_then(Iterator::next))
+                else {
                     return Ok(None);
                 };
                 let Some(term) = Term::new(p, &polynomial, numeric, &divisor, &mut kernel) else {
@@ -593,45 +639,62 @@ impl Certificate {
                 let source_len = polynomial.coefficients().len();
                 tail_len = tail_len.max(source_len);
                 convolution_depth += 2 * source_len + 1;
-                accumulate_tail(
-                    &mut tail,
-                    order,
-                    &polynomial,
-                    &suffixes[*j],
-                    y_start,
-                    true,
-                    &mut kernel,
-                );
+                if fixed_row.is_none() {
+                    accumulate_tail(
+                        &mut tail,
+                        order,
+                        &polynomial,
+                        &suffixes[*j],
+                        y_start,
+                        true,
+                        &mut kernel,
+                    );
+                }
                 entries.push((*j, term));
             }
             let gamma = mul(&constant(2 * (operations as i64 + 2)), &u);
             if gamma > constant(1) || !tail.iter().all(ball_is_finite) {
                 return Ok(None);
             }
+            // One-norm bounds on the tail coefficients: from the fixed sums,
+            // whose powers cover every translated polynomial, or from the
+            // ball tail.
+            let (tail_upper, tail_lower) = match fixed_row {
+                Some(mut row) => {
+                    row.tail_upper.truncate(tail_len);
+                    row.tail_lower.truncate(tail_len);
+                    (row.tail_upper, row.tail_lower)
+                }
+                None => (
+                    tail[..tail_len].iter().map(|a| complex_upper(a, p)).collect(),
+                    if complex_lane {
+                        tail[..tail_len].iter().map(|part| {
+                            let abs_lower = |value: &symbolica::domains::float::RealBall| {
+                                let lower = value.lower_bound();
+                                let upper = value.upper_bound();
+                                if lower > constant(0) { lower }
+                                else if upper < constant(0) { -upper }
+                                else { constant(0) }
+                            };
+                            abs_lower(&part.re).add_round(&abs_lower(&part.im), MAJORANT_BITS, Down)
+                        }).collect()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+            };
             rows.push(Row {
                 scale: norm(&rounded.divisor),
                 gamma,
                 denominator,
                 width_guard: complex_lane.then(|| WidthGuard {
                     gamma: mul(&constant(2 * convolution_depth as i64), &division_roundoff),
-                    tail_lower: tail[..tail_len].iter().map(|part| {
-                        let abs_lower = |value: &symbolica::domains::float::RealBall| {
-                            let lower = value.lower_bound();
-                            let upper = value.upper_bound();
-                            if lower > constant(0) { lower }
-                            else if upper < constant(0) { -upper }
-                            else { constant(0) }
-                        };
-                        abs_lower(&part.re).add_round(&abs_lower(&part.im), MAJORANT_BITS, Down)
-                    }).collect(),
+                    tail_lower,
                     denominator_upper: complex_upper(&expanded.get_constant(), p),
                 }),
                 enclosure: DenominatorEnclosure { expanded, factors },
                 entries,
-                tail: tail[..tail_len]
-                    .iter()
-                    .map(|a| complex_upper(a, p))
-                    .collect(),
+                tail: tail_upper,
             });
         }
         cancellation.check()?;
@@ -997,6 +1060,121 @@ mod tests {
         Ok(())
     }
 
+    fn complex_fixture(p: Precision) -> Result<CompiledSystem> {
+        let x = symbol!("recurrence_complex::x");
+        let z = Atom::var(x);
+        let i = Atom::var(crate::family::imaginary_parameter());
+        let one = Atom::num(1);
+        compile(
+            p,
+            x,
+            vec![
+                vec![
+                    (one.clone() + &i * &z) / (one.clone() - Atom::num(2) * &z),
+                    z.pow(5) / Atom::num(3),
+                ],
+                vec![
+                    (Atom::num(2) * &z - i) / Atom::num(7),
+                    one / (Atom::num(2) - z),
+                ],
+            ],
+        )
+    }
+
+    /// The fixed path's tail bounds bracket the one-norm of the exact tail
+    /// `Σ D_i (j + 1) P_{j+1} - Σ A_i P_j` of the exactly translated source,
+    /// with and without a suffix of P (orders 7 and 30).
+    #[test]
+    fn fixed_tail_brackets_the_exact_rational_tail() -> Result<()> {
+        type Pair = (Rational, Rational);
+        let p = Precision { bits: 112 };
+        let system = complex_fixture(p)?;
+        let center = p.scale(&p.complex(1, -1), 1, 31);
+        let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+        let dyadic = |a: &C| -> Pair { (a.re.to_rational(), a.im.to_rational()) };
+        let multiply = |a: &Pair, b: &Pair| -> Pair {
+            (&a.0 * &b.0 - &a.1 * &b.1, &a.0 * &b.1 + &a.1 * &b.0)
+        };
+        let c = dyadic(&center);
+        // b_k = Σ_{j >= k} binom(j, k) a_j c^(j - k), exactly.
+        let translate = |a: &[Gaussian]| -> Vec<Pair> {
+            let mut powers = vec![(Rational::one(), Rational::zero())];
+            for _ in 1..a.len() {
+                let next = multiply(powers.last().unwrap(), &c);
+                powers.push(next);
+            }
+            (0..a.len())
+                .map(|k| {
+                    let mut sum = (Rational::zero(), Rational::zero());
+                    let mut binomial = Rational::one();
+                    for j in k..a.len() {
+                        if j > k {
+                            binomial = &binomial * &Rational::from(j as i64)
+                                / &Rational::from((j - k) as i64);
+                        }
+                        let term = multiply(&(a[j].re.clone(), a[j].im.clone()), &powers[j - k]);
+                        sum = (&sum.0 + &(&term.0 * &binomial), &sum.1 + &(&term.1 * &binomial));
+                    }
+                    sum
+                })
+                .collect()
+        };
+        for order in [7, 30] {
+            let (generated, certificate) = proof(&system, &center, &initial, order)?;
+            let balls = exact_balls(p, &system.exact_source_rows);
+            assert!(
+                fixed_rows(p, &system.exact_source_rows, &balls.rows, &center, &generated, true,
+                    &CancellationToken::default())?.is_some()
+            );
+            let start = order.saturating_sub(MAX_SOURCE_LEN - 1);
+            for (index, row) in system.exact_source_rows.iter().enumerate() {
+                let mut tail = vec![(Rational::zero(), Rational::zero()); MAX_SOURCE_LEN];
+                let mut add = |slot: usize, t: Pair, negate: bool| {
+                    let (re, im) = &mut tail[slot];
+                    if negate {
+                        *re = &*re - &t.0;
+                        *im = &*im - &t.1;
+                    } else {
+                        *re = &*re + &t.0;
+                        *im = &*im + &t.1;
+                    }
+                };
+                for (i, a) in translate(&row.denominator).iter().enumerate() {
+                    for j in start.max(order.saturating_sub(i))..order {
+                        let w = dyadic(&generated.coefficients[j + 1][index]);
+                        let weight = Rational::from((j + 1) as i64);
+                        let t = multiply(a, &(&w.0 * &weight, &w.1 * &weight));
+                        add(i + j - order, t, false);
+                    }
+                }
+                for (column, entry) in &row.entries {
+                    for (i, a) in translate(entry).iter().enumerate() {
+                        for j in start.max(order.saturating_sub(i))..=order {
+                            let t = multiply(a, &dyadic(&generated.coefficients[j][*column]));
+                            add(i + j - order, t, true);
+                        }
+                    }
+                }
+                let certified = &certificate.rows[index];
+                let guard = certified.width_guard.as_ref().expect("a complex lane");
+                for (s, (re, im)) in tail.iter().enumerate() {
+                    let norm = re.abs() + im.abs();
+                    let Some(upper) = certified.tail.get(s) else {
+                        assert!(norm.is_zero(), "power {s} beyond the tail");
+                        continue;
+                    };
+                    assert!(upper.to_rational() >= norm, "order {order}, row {index}, power {s}");
+                    assert!(guard.tail_lower[s].to_rational() <= norm);
+                    if !norm.is_zero() {
+                        let spread = (upper.to_rational() - guard.tail_lower[s].to_rational()) / &norm;
+                        assert!(spread < Rational::from((1, 1i64 << 40)), "{spread}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn complex_proof_bounds_the_exact_rational_defect_with_mixed_precision() -> Result<()> {
         // A center wider than the working limbs leaves the shifts to the MPFR
@@ -1005,9 +1183,9 @@ mod tests {
         complex_proof_bounds_the_exact_rational_defect(p, Precision { bits: 156 }, false)?;
         complex_proof_bounds_the_exact_rational_defect(p, p, true)?;
         let fixed = complex_proof_bounds_the_exact_rational_defect(p, p, false)?;
-        FORCE_BALL_SHIFT.with(|force| force.set(true));
+        FORCE_BALL_CERTIFICATE.with(|force| force.set(true));
         let balls = complex_proof_bounds_the_exact_rational_defect(p, p, false);
-        FORCE_BALL_SHIFT.with(|force| force.set(false));
+        FORCE_BALL_CERTIFICATE.with(|force| force.set(false));
         // Both shifts enclose the same exact source; their bounds agree to
         // within the rounding of the shifts.
         for (fixed, balls) in fixed.iter().zip(&balls?) {
@@ -1023,24 +1201,7 @@ mod tests {
         wide: Precision,
         check_path: bool,
     ) -> Result<Vec<Float>> {
-        let x = symbol!("recurrence_complex::x");
-        let z = Atom::var(x);
-        let i = Atom::var(crate::family::imaginary_parameter());
-        let one = Atom::num(1);
-        let system = compile(
-            p,
-            x,
-            vec![
-                vec![
-                    (one.clone() + &i * &z) / (one.clone() - Atom::num(2) * &z),
-                    z.pow(5) / Atom::num(3),
-                ],
-                vec![
-                    (Atom::num(2) * &z - i) / Atom::num(7),
-                    one / (Atom::num(2) - z),
-                ],
-            ],
-        )?;
+        let system = complex_fixture(p)?;
         // 1/31 at the center's precision: inexact, so all of its bits count.
         let center = wide.scale(&wide.complex(1, -1), 1, 31);
         if check_path {

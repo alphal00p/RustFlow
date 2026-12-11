@@ -21,7 +21,8 @@
 //! (or `fixed`) only that recurrence runs, repeatedly, for a clean profile of
 //! the generator; `cert` does the same for the recurrence certificate.
 //! `RUSTFLOW_CHART_ORDER` replays the transports at another Taylor order, and
-//! `RUSTFLOW_BALL_SHIFT=1` keeps the certificate's Taylor shifts in MPFR balls.
+//! `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate's Taylor shifts and
+//! tails in MPFR balls.
 use super::*;
 
 fn thread_seconds() -> f64 {
@@ -109,9 +110,9 @@ fn replay(path: &std::path::Path, reps: usize, only: Option<&str>) -> Result<(us
         options.series_order = order;
     }
     let options = &options;
-    // `RUSTFLOW_BALL_SHIFT=1` keeps the certificate's shifts in MPFR balls.
-    let ball_shift = std::env::var("RUSTFLOW_BALL_SHIFT").is_ok_and(|v| v == "1");
-    recurrence::FORCE_BALL_SHIFT.with(|force| force.set(ball_shift));
+    // `RUSTFLOW_BALL_CERTIFICATE=1` keeps the certificate in MPFR balls.
+    let balls = std::env::var("RUSTFLOW_BALL_CERTIFICATE").is_ok_and(|v| v == "1");
+    recurrence::FORCE_BALL_CERTIFICATE.with(|force| force.set(balls));
     let context = RunContext::default();
     let transport = |mpfr: bool| -> Result<(f64, Vec<TaylorSegment>)> {
         let mut segments = Vec::new();

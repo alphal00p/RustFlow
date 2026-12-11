@@ -45,7 +45,10 @@ fn random_mag(rng: &mut Rng, spread: i64) -> Mag {
         return Mag::ZERO;
     }
     let m = 1.0 + (rng.next() >> 12) as f64 / (1u64 << 52) as f64;
-    Mag { m, e: rng.signed(spread) }
+    Mag {
+        m,
+        e: rng.signed(spread),
+    }
 }
 
 /// A finite value of exactly `bits` significand bits (or fewer, for the
@@ -89,11 +92,20 @@ fn magnitudes_round_up_and_stay_within_two_units() {
     }
     // A gap beyond the exact scaling still bounds the sum.
     for gap in [999, 1000, 1001, 1022, 1023, 1100, 1 << 30] {
-        let (a, b) = (Mag { m: 1.0, e: 0 }, Mag { m: 2.0f64.next_down(), e: -gap });
+        let (a, b) = (
+            Mag { m: 1.0, e: 0 },
+            Mag {
+                m: 2.0f64.next_down(),
+                e: -gap,
+            },
+        );
         let got = mag(a.add(b));
         assert!(got > mag(a) + mag(b) && got <= Rational::from(1) + pow2(-51));
     }
-    assert_eq!(mag(Mag::integer(1 << 53)), Rational::from(Integer::from(1) << 53));
+    assert_eq!(
+        mag(Mag::integer(1 << 53)),
+        Rational::from(Integer::from(1) << 53)
+    );
     assert_eq!(mag(Mag::integer(3 * 17)), Rational::from(51));
 }
 
@@ -121,13 +133,30 @@ fn magnitudes_of_stored_values_bound_them() {
         let p = 2 + rng.below(1100) as u32;
         let up = Mag::of_mpfr(&x).unwrap().to_mpfr(p).unwrap();
         assert_eq!(up.prec(), p);
-        assert!(exact(&up) >= m && exact(&up) <= m.clone() * (Rational::from(1) + pow2(1 - i64::from(p))));
+        assert!(
+            exact(&up) >= m
+                && exact(&up) <= m.clone() * (Rational::from(1) + pow2(1 - i64::from(p)))
+        );
     }
     assert!(Mag::of_mpfr(&Mpfr::with_val(64, f64::INFINITY)).is_none());
     assert!(Mag::of_mpfr(&Mpfr::with_val(64, f64::NAN)).is_none());
     assert_eq!(Mag::of_mpfr(&Mpfr::new(64)), Some(Mag::ZERO));
-    assert!(Mag { m: 1.0, e: i64::from(rug::float::exp_max()) }.to_mpfr(64).is_none());
-    assert!(Mag { m: 1.0, e: i64::from(rug::float::exp_min()) - 2 }.to_mpfr(64).is_none());
+    assert!(
+        Mag {
+            m: 1.0,
+            e: i64::from(rug::float::exp_max())
+        }
+        .to_mpfr(64)
+        .is_none()
+    );
+    assert!(
+        Mag {
+            m: 1.0,
+            e: i64::from(rug::float::exp_min()) - 2
+        }
+        .to_mpfr(64)
+        .is_none()
+    );
     assert!(Mag::ZERO.to_mpfr(64).unwrap().is_zero());
 }
 
@@ -163,14 +192,24 @@ fn check_enclosure(input: &[ComplexBall], c: &Gauss, output: &[ComplexBall]) -> 
             let (wr, wi) = &powers[j - k];
             re += (Rational::from(xr * wr) - Rational::from(xi * wi)) * &binomial;
             im += (Rational::from(xr * wi) + Rational::from(xi * wr)) * &binomial;
-            dev_re += (Rational::from(rr * wr.clone().abs()) + Rational::from(ri * wi.clone().abs())) * &binomial;
-            dev_im += (Rational::from(rr * wi.clone().abs()) + Rational::from(ri * wr.clone().abs())) * &binomial;
+            dev_re += (Rational::from(rr * wr.clone().abs())
+                + Rational::from(ri * wi.clone().abs()))
+                * &binomial;
+            dev_im += (Rational::from(rr * wi.clone().abs())
+                + Rational::from(ri * wr.clone().abs()))
+                * &binomial;
         }
         let [(or, orad), (oi, oirad)] = ball_parts(&output[k]);
         let need_re = Rational::from(&re - &or).abs() + &dev_re;
         let need_im = Rational::from(&im - &oi).abs() + &dev_im;
-        assert!(need_re <= orad, "re of t^{k}: need {need_re}, radius {orad}");
-        assert!(need_im <= oirad, "im of t^{k}: need {need_im}, radius {oirad}");
+        assert!(
+            need_re <= orad,
+            "re of t^{k}: need {need_re}, radius {orad}"
+        );
+        assert!(
+            need_im <= oirad,
+            "im of t^{k}: need {need_im}, radius {oirad}"
+        );
         // Report how much of the radius is slack, relative to the value.
         let scale = Rational::from(re.clone().abs() + im.clone().abs() + &dev_re + &dev_im);
         if scale > 0 {
@@ -186,8 +225,14 @@ fn check_enclosure(input: &[ComplexBall], c: &Gauss, output: &[ComplexBall]) -> 
 
 fn complex_ball(re: Mpfr, re_radius: Mpfr, im: Mpfr, im_radius: Mpfr) -> ComplexBall {
     ComplexBall::new(
-        RealBall { center: Float::from_raw(re), radius: Float::from_raw(re_radius) },
-        RealBall { center: Float::from_raw(im), radius: Float::from_raw(im_radius) },
+        RealBall {
+            center: Float::from_raw(re),
+            radius: Float::from_raw(re_radius),
+        },
+        RealBall {
+            center: Float::from_raw(im),
+            radius: Float::from_raw(im_radius),
+        },
     )
 }
 
@@ -210,7 +255,11 @@ fn source(rng: &mut Rng, bits: u32, degree: usize, e: i64, real: bool) -> Vec<Co
                 (x, radius)
             };
             let (re, rr) = part(rng);
-            let (im, ri) = if real { (Mpfr::new(bits), Mpfr::new(bits)) } else { part(rng) };
+            let (im, ri) = if real {
+                (Mpfr::new(bits), Mpfr::new(bits))
+            } else {
+                part(rng)
+            };
             complex_ball(re, rr, im, ri)
         })
         .collect()
@@ -256,7 +305,9 @@ fn cancelling(bits: u32, degree: usize, c: &Gauss) -> Vec<ComplexBall> {
 
 fn widths() -> Vec<u32> {
     // Every limb count from 2 to 16, at a full and a partial top limb.
-    (2..=16u32).flat_map(|l| [64 * l, 64 * l - 1 - (l * 37) % 60]).collect()
+    (2..=16u32)
+        .flat_map(|l| [64 * l, 64 * l - 1 - (l * 37) % 60])
+        .collect()
 }
 
 #[test]
@@ -281,7 +332,11 @@ fn shift_encloses_the_exact_translation_at_every_width() {
             let real = round % 5 == 0;
             let input = source(&mut rng, bits, degree, e, real);
             let cr = float(&mut rng, bits, ce);
-            let ci = if real || round % 7 == 0 { Mpfr::new(bits) } else { float(&mut rng, bits, ce) };
+            let ci = if real || round % 7 == 0 {
+                Mpfr::new(bits)
+            } else {
+                float(&mut rng, bits, ce)
+            };
             let output = shift_balls(bits, &input, &cr, &ci).expect("fixed shift");
             let ratio = check_enclosure(&input, &(exact(&cr), exact(&ci)), &output);
             if ratio > worst {
@@ -289,11 +344,18 @@ fn shift_encloses_the_exact_translation_at_every_width() {
             }
             if real {
                 // A real source about a real center stays exactly real.
-                assert!(output.iter().all(|z| z.im.center.as_raw().is_zero() && z.im.radius.as_raw().is_zero()));
+                assert!(
+                    output
+                        .iter()
+                        .all(|z| z.im.center.as_raw().is_zero() && z.im.radius.as_raw().is_zero())
+                );
             }
         }
     }
-    println!("largest radius slack relative to the value: {}", worst.to_f64());
+    println!(
+        "largest radius slack relative to the value: {}",
+        worst.to_f64()
+    );
 }
 
 #[test]
@@ -317,7 +379,10 @@ fn shift_encloses_total_cancellation() {
             // enclosed by a few units of the magnitudes the shift sums,
             // `M_k = Σ_j binom(j, k) |a_j|₁ |c|₁^(j-k)`, however small the
             // exact value.
-            if input.iter().all(|z| z.re.radius.as_raw().is_zero() && z.im.radius.as_raw().is_zero()) {
+            if input
+                .iter()
+                .all(|z| z.re.radius.as_raw().is_zero() && z.im.radius.as_raw().is_zero())
+            {
                 let size = |z: &ComplexBall| {
                     exact(z.re.center.as_raw()).abs() + exact(z.im.center.as_raw()).abs()
                 };
@@ -334,7 +399,10 @@ fn shift_encloses_total_cancellation() {
                     let spread = re.abs() + rr + im.abs() + ri;
                     let units = (spread / (sum * pow2(-i64::from(bits)))).to_f64();
                     worst = worst.max(units);
-                    assert!(units <= 4.0 * (degree * degree) as f64, "{bits} bits, t^{k} of {degree}: {units} units");
+                    assert!(
+                        units <= 4.0 * (degree * degree) as f64,
+                        "{bits} bits, t^{k} of {degree}: {units} units"
+                    );
                 }
             }
         }
@@ -389,4 +457,184 @@ fn shift_declines_outside_the_fixed_form() {
     let constant = source(&mut rng, 128, 0, 0, false);
     let output = shift_balls(128, &constant, &c, &zero).unwrap();
     check_enclosure(&constant, &(exact(&c), Rational::new()), &output);
+}
+
+fn value<const L: usize>(x: &Real<L>) -> Rational {
+    if x.is_zero() {
+        return Rational::new();
+    }
+    let m = Integer::from_digits(&x.m, rug::integer::Order::Lsf);
+    let v = Rational::from(m) * pow2(x.e - 64 * L as i64);
+    if x.neg != 0 { -v } else { v }
+}
+
+fn random_ball<const L: usize>(
+    rng: &mut Rng,
+    bits: u32,
+    e: i64,
+    radius: bool,
+) -> (Ball<L>, [Rational; 4]) {
+    let part = |rng: &mut Rng| {
+        if rng.below(9) == 0 {
+            return Real::<L>::ZERO;
+        }
+        let at = e + rng.signed(30);
+        Real::<L>::from_mpfr(&float(rng, bits, at)).unwrap()
+    };
+    let c = Complex {
+        re: part(rng),
+        im: part(rng),
+    };
+    let mut r = [Mag::ZERO; 2];
+    if radius {
+        for (k, part) in [c.re, c.im].iter().enumerate() {
+            r[k] = match rng.below(4) {
+                0 => Mag::ZERO,
+                1 => Mag::of_real(part).scale(-i64::from(bits)),
+                2 => Mag::of_real(part).scale(-i64::from(bits) / 3),
+                _ => random_mag(rng, 20).scale(e - 40),
+            };
+        }
+    }
+    let exact = [value(&c.re), value(&c.im), mag(r[0]), mag(r[1])];
+    (Ball { c, r }, exact)
+}
+
+/// A point of the ball: its center moved by `s_k` times each radius.
+fn point(ball: &[Rational; 4], s: [i32; 2]) -> (Rational, Rational) {
+    (
+        Rational::from(&ball[0] + Rational::from(s[0]) * &ball[2]),
+        Rational::from(&ball[1] + Rational::from(s[1]) * &ball[3]),
+    )
+}
+
+fn ball_sums<const L: usize, const A: usize>() -> f64 {
+    let mut rng = Rng(0x5eed_0000 + L as u64);
+    let mut worst = 0.0f64;
+    for round in 0..60 {
+        let bits = 64 * L as u32 - (rng.below(64) as u32) * (round % 2);
+        let terms = match round % 5 {
+            0 => 1,
+            1 => 700,
+            _ => 1 + rng.below(60) as usize,
+        };
+        let mut sum = BallSum::<A>::default();
+        let mut balls = Vec::with_capacity(terms);
+        for t in 0..terms {
+            // Spread exponents widely, or cancel the previous term exactly.
+            let e = match round % 4 {
+                0 => rng.signed(6),
+                1 => rng.signed(3000),
+                2 => {
+                    if t % 3 == 0 {
+                        2000
+                    } else {
+                        -2000 + rng.signed(50)
+                    }
+                }
+                _ => rng.signed(200),
+            };
+            let (wide, eb_at, narrow) = (rng.below(3) != 0, rng.signed(10), rng.below(3) == 0);
+            let (a, ea) = random_ball::<L>(&mut rng, bits, e, wide);
+            let (b, eb) = random_ball::<L>(&mut rng, bits, eb_at, narrow);
+            let negate = rng.below(2) == 1;
+            sum.add(&a.c, a.norms(), &b.c, b.norms(), negate);
+            balls.push((ea.clone(), eb.clone(), negate));
+            if round % 3 == 2 && t + 1 < terms {
+                // The same product with the other sign: an exact cancellation.
+                sum.add(&a.c, a.norms(), &b.c, b.norms(), !negate);
+                balls.push((ea, eb, !negate));
+            }
+        }
+        let upper = mag(sum.upper::<L>());
+        let lower = exact(&sum.lower::<L>(96).unwrap());
+        // The center sum and random corners of every ball.
+        for corner in 0..12 {
+            let mut re = Rational::new();
+            let mut im = Rational::new();
+            for (a, b, negate) in &balls {
+                let pick = |rng: &mut Rng| {
+                    if corner == 0 {
+                        [0, 0]
+                    } else {
+                        [rng.below(3) as i32 - 1, rng.below(3) as i32 - 1]
+                    }
+                };
+                let (ar, ai) = point(a, pick(&mut rng));
+                let (br, bi) = point(b, pick(&mut rng));
+                let (pr, pi) = (
+                    Rational::from(&ar * &br) - Rational::from(&ai * &bi),
+                    Rational::from(&ar * &bi) + Rational::from(&ai * &br),
+                );
+                if *negate {
+                    re -= pr;
+                    im -= pi;
+                } else {
+                    re += pr;
+                    im += pi;
+                }
+            }
+            let norm = re.abs() + im.abs();
+            assert!(
+                norm <= upper,
+                "{L} limbs, round {round}: |z| {} > upper {}",
+                norm.to_f64(),
+                upper.to_f64()
+            );
+            assert!(
+                norm >= lower,
+                "{L} limbs, round {round}: |z| {} < lower {}",
+                norm.to_f64(),
+                lower.to_f64()
+            );
+            // How tight the bracket is, for sums without exact cancellation.
+            if corner == 0 && norm > 0 && round % 3 != 2 {
+                let spread = Rational::from(&upper - &lower) / &norm;
+                worst = worst.max(spread.to_f64());
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn ball_sums_bracket_every_sum_of_values_in_the_balls() {
+    let mut spreads = Vec::new();
+    macro_rules! run {
+        ($($l:literal => $a:literal),*) => {$( spreads.push(ball_sums::<$l, $a>()); )*};
+    }
+    run!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18);
+    println!("largest (upper - lower) / |sum| over the widths: {spreads:?}");
+}
+
+#[test]
+fn integer_multiples_enclose_the_exact_product() {
+    fn check<const L: usize, const A: usize>(rng: &mut Rng) {
+        for _ in 0..500 {
+            let bits = 64 * L as u32 - rng.below(70.min(64 * L as u64 - 1)) as u32;
+            let at = rng.signed(5000);
+            let (x, ex) = random_ball::<L>(rng, bits, at, false);
+            let k = match rng.below(4) {
+                0 => 1 + rng.below(300),
+                1 => 1u64 << rng.below(63),
+                2 => u64::MAX >> rng.below(63),
+                _ => rng.next() | 1,
+            };
+            let b = Ball::<L>::of_multiple::<A>(&x.c, k);
+            let [re, im, rr, ri] = [value(&b.c.re), value(&b.c.im), mag(b.r[0]), mag(b.r[1])];
+            let k = Rational::from(k);
+            assert!((Rational::from(&ex[0] * &k) - &re).abs() <= rr);
+            assert!((Rational::from(&ex[1] * &k) - &im).abs() <= ri);
+            // A product of at most 64L bits by k is exact, or within 2^-60.
+            let size = Rational::from(&ex[0] * &k).abs() + Rational::from(&ex[1] * &k).abs();
+            assert!(Rational::from(&rr + &ri) <= size * pow2(-(64 * L as i64) + 4));
+        }
+    }
+    let mut rng = Rng(0xabcdef);
+    macro_rules! run {
+        ($($l:literal => $a:literal),*) => {$( check::<$l, $a>(&mut rng); )*};
+    }
+    run!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18);
 }

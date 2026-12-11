@@ -46,6 +46,7 @@
 use super::fixed::{Complex, ComplexAcc, MAX_OPERAND_EXPONENT, Real};
 use rug::Float as Mpfr;
 use rug::float::Round;
+use rug::ops::SubAssignRound;
 use symbolica::domains::float::{ComplexBall, Float, RealBall};
 
 /// An upper bound `m · 2^e` on a nonnegative real number.
@@ -96,7 +97,11 @@ impl Mag {
         if other.is_zero() {
             return self;
         }
-        let (high, low) = if self.e >= other.e { (self, other) } else { (other, self) };
+        let (high, low) = if self.e >= other.e {
+            (self, other)
+        } else {
+            (other, self)
+        };
         let gap = high.e - low.e;
         // `2^-gap` is a normal double here, so the scaling is exact; past it,
         // `low.m · 2^-gap < 2^-1000 < 2^-999`.
@@ -120,7 +125,14 @@ impl Mag {
     /// Exactly `self · 2^k`.
     #[inline]
     pub(crate) fn scale(self, k: i64) -> Self {
-        if self.is_zero() { self } else { Self { m: self.m, e: self.e + k } }
+        if self.is_zero() {
+            self
+        } else {
+            Self {
+                m: self.m,
+                e: self.e + k,
+            }
+        }
     }
 
     /// An upper bound on `|x|` from its top 53 significand bits `t`:
@@ -186,6 +198,12 @@ fn guarded<const L: usize>(x: &Real<L>) -> bool {
 }
 
 impl<const L: usize> Ball<L> {
+    /// Whether the fixed kernel may multiply the center.
+    #[inline]
+    pub(crate) fn guarded(&self) -> bool {
+        guarded(&self.c.re) && guarded(&self.c.im)
+    }
+
     /// The enclosure of `z` with its center held exactly, or `None` when a
     /// center has more than `64L` bits, a value is not finite, or an exponent
     /// is outside the fixed kernel's guard.
@@ -196,7 +214,10 @@ impl<const L: usize> Ball<L> {
         }
         Some(Self {
             c,
-            r: [Mag::of_mpfr(z.re.radius.as_raw())?, Mag::of_mpfr(z.im.radius.as_raw())?],
+            r: [
+                Mag::of_mpfr(z.re.radius.as_raw())?,
+                Mag::of_mpfr(z.im.radius.as_raw())?,
+            ],
         })
     }
 
@@ -213,15 +234,21 @@ impl<const L: usize> Ball<L> {
                 radius: Float::from_raw(r.to_mpfr(bits)?),
             })
         };
-        Some(ComplexBall::new(part(&self.c.re, self.r[0])?, part(&self.c.im, self.r[1])?))
+        Some(ComplexBall::new(
+            part(&self.c.re, self.r[0])?,
+            part(&self.c.im, self.r[1])?,
+        ))
     }
 }
 
-/// The module's bound `(L + 1) · 3 · ulp` on the register error of one part
-/// of a shift step, zero for a register that received no product.
+/// The bound `(L + 1) T ulp` of [`super::fixed`] on the register error of
+/// one part after `T` real products, zero for a register that received no
+/// nonzero product (its value is then exact).
 #[inline]
-fn register_error<const L: usize>(ulp_exponent: Option<i64>) -> Mag {
-    ulp_exponent.map_or(Mag::ZERO, |e| Mag::integer(3 * (L as u64 + 1)).scale(e))
+fn register_error<const L: usize>(ulp_exponent: Option<i64>, products: u64) -> Mag {
+    ulp_exponent.map_or(Mag::ZERO, |e| {
+        Mag::integer(products * (L as u64 + 1)).scale(e)
+    })
 }
 
 /// Translate `a(x) = Σ a_k x^k` to `a(c + t)` in place, in the triangular
@@ -255,17 +282,162 @@ pub(crate) fn shift<const L: usize, const A: usize>(
             let re = x.r[0]
                 .add(yr.mul(cr))
                 .add(yi.mul(ci))
-                .add(register_error::<L>(acc.re.ulp_exponent()))
+                .add(register_error::<L>(acc.re.ulp_exponent(), 3))
                 .add(Mag::of_real(&center.re).scale(-i64::from(bits)));
             let im = x.r[1]
                 .add(yr.mul(ci))
                 .add(yi.mul(cr))
-                .add(register_error::<L>(acc.im.ulp_exponent()))
+                .add(register_error::<L>(acc.im.ulp_exponent(), 3))
                 .add(Mag::of_real(&center.im).scale(-i64::from(bits)));
-            a[j] = Ball { c: center, r: [re, im] };
+            a[j] = Ball {
+                c: center,
+                r: [re, im],
+            };
         }
     }
     Some(())
+}
+
+impl<const L: usize> Ball<L> {
+    /// Upper bounds on the center's one-norm `|c|₁` and on the one-norm
+    /// radius `r_re + r_im`: every value in the ball is within the latter of
+    /// the center in the one-norm.
+    #[inline]
+    pub(crate) fn norms(&self) -> (Mag, Mag) {
+        (
+            Mag::of_real(&self.c.re).add(Mag::of_real(&self.c.im)),
+            self.r[0].add(self.r[1]),
+        )
+    }
+
+    /// The ball of `k x` for a stored `x` and a positive integer `k`: each
+    /// part is one product in a register, rounded to nearest at all `64L`
+    /// bits, so its radius is the register error of one product plus
+    /// `2^-64L` of the rounded value.
+    pub(crate) fn of_multiple<const A: usize>(x: &Complex<L>, k: u64) -> Self {
+        debug_assert!(k > 0 && A == L + 2);
+        let zeros = k.leading_zeros();
+        let mut m = [0u64; L];
+        m[L - 1] = k << zeros;
+        // `(k 2^zeros / 2^64) 2^(64 - zeros) = k`.
+        let k = Real::<L> {
+            m,
+            e: 64 - i64::from(zeros),
+            neg: 0,
+        };
+        let mut acc = ComplexAcc::<A>::default();
+        acc.re.add_product(&x.re, &k, false);
+        acc.im.add_product(&x.im, &k, false);
+        let bits = 64 * L as u32;
+        let c: Complex<L> = acc.round(bits);
+        let radius = |register: &super::fixed::Acc<A>, part: &Real<L>| {
+            register_error::<L>(register.ulp_exponent(), 1)
+                .add(Mag::of_real(part).scale(-i64::from(bits)))
+        };
+        Self {
+            r: [radius(&acc.re, &c.re), radius(&acc.im, &c.im)],
+            c,
+        }
+    }
+}
+
+/// A sum `Σ ± a_t b_t` of products of balls, with one fixed register per
+/// part and one one-norm radius.
+///
+/// For values `a + δ` and `b + ε` in the balls, `(a + δ)(b + ε) - a b` is
+/// `δ b + a ε + δ ε`, whose one-norm is at most `|δ|₁ |b|₁ + |a|₁ |ε|₁ +
+/// |δ|₁ |ε|₁` because the one-norm of a complex product is at most the
+/// product of the one-norms. The registers hold `S'` with
+/// `|S'_part - S_part| < (L + 1) T ulp_part` for the exact sum `S` of the
+/// center products, `T = 2` real products per part and complex product.
+/// Rounding a part of `S'` to nearest at 64 bits changes it by at most
+/// `2^-64` of the rounded value. Hence the one-norm of every sum of values in
+/// the balls lies within [`Self::upper`] and [`Self::lower`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BallSum<const A: usize> {
+    acc: ComplexAcc<A>,
+    radius: Mag,
+    products: u64,
+}
+
+impl Default for Mag {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl<const A: usize> BallSum<A> {
+    /// Add `a b`, or subtract it when `negate`, for balls given by their
+    /// centers and their [`Ball::norms`].
+    #[inline(always)]
+    pub(crate) fn add<const L: usize>(
+        &mut self,
+        a: &Complex<L>,
+        (a_norm, a_radius): (Mag, Mag),
+        b: &Complex<L>,
+        (b_norm, b_radius): (Mag, Mag),
+        negate: bool,
+    ) {
+        self.acc.mul_add(a, b, negate);
+        self.products += 1;
+        if !a_radius.is_zero() {
+            self.radius = self.radius.add(a_radius.mul(b_norm.add(b_radius)));
+        }
+        if !b_radius.is_zero() {
+            self.radius = self.radius.add(a_norm.mul(b_radius));
+        }
+    }
+
+    /// The register parts rounded at 64 bits, and the bound on everything
+    /// else: the radius plus the register errors.
+    fn parts<const L: usize>(&self) -> (Real<L>, Real<L>, Mag) {
+        let error = self
+            .radius
+            .add(register_error::<L>(
+                self.acc.re.ulp_exponent(),
+                2 * self.products,
+            ))
+            .add(register_error::<L>(
+                self.acc.im.ulp_exponent(),
+                2 * self.products,
+            ));
+        (self.acc.re.round(64), self.acc.im.round(64), error)
+    }
+
+    /// An upper bound on `|z|₁` for every sum `z` of values in the balls:
+    /// `|S|₁ <= (1 + 2^-64)(|re| + |im|) + register errors`, plus the radius.
+    pub(crate) fn upper<const L: usize>(&self) -> Mag {
+        let (re, im, error) = self.parts::<L>();
+        // `1 + 2^-52` exceeds `1 + 2^-64`.
+        let slack = Mag {
+            m: 1.0f64.next_up(),
+            e: 0,
+        };
+        Mag::of_real(&re)
+            .add(Mag::of_real(&im))
+            .mul(slack)
+            .add(error)
+    }
+
+    /// A lower bound on `|z|₁` for every sum `z` of values in the balls,
+    /// rounded down at `bits` (zero when the bound is not positive), or
+    /// `None` outside MPFR's exponent range.
+    pub(crate) fn lower<const L: usize>(&self, bits: u32) -> Option<Mpfr> {
+        let (re, im, error) = self.parts::<L>();
+        if !re.fits(64) || !im.fits(64) {
+            return None;
+        }
+        let (re, im) = (re.to_mpfr(64).abs(), im.to_mpfr(64).abs());
+        let mut sum = Mpfr::with_val_round(bits, &re + &im, Round::Down).0;
+        // `(1 - 2^-64)(|re| + |im|)`, both steps rounded down.
+        let part = Mpfr::with_val_round(bits, &sum >> 64u32, Round::Up).0;
+        sum.sub_assign_round(&part, Round::Down);
+        sum.sub_assign_round(&error.to_mpfr(bits)?, Round::Down);
+        if sum.is_sign_negative() {
+            sum = Mpfr::new(bits);
+        }
+        Some(sum)
+    }
 }
 
 /// [`shift`] of `ComplexBall` coefficients about the stored point
@@ -286,7 +458,10 @@ pub(crate) fn shift_balls(
         im: &Mpfr,
     ) -> Option<Vec<ComplexBall>> {
         let c = Complex::<L>::from_mpfr(re, im)?;
-        let mut balls = a.iter().map(Ball::of_complex_ball).collect::<Option<Vec<_>>>()?;
+        let mut balls = a
+            .iter()
+            .map(Ball::of_complex_ball)
+            .collect::<Option<Vec<_>>>()?;
         shift::<L, A>(&mut balls, &c, bits)?;
         balls.iter().map(|b| b.to_complex_ball(bits)).collect()
     }
