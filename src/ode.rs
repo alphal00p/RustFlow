@@ -2384,6 +2384,9 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 }
             };
             let mut step = delta.clone();
+            // The first local trial: later than zero when a prediction has
+            // already shortened the proposal by that many halvings.
+            let mut first_trial = 0;
             // Only identity-coordinate Taylor charts predict their first
             // proposal; mapped and Padé charts keep the halving proposals.
             let predicted = options.step_size_strategy == StepSizeStrategy::Predicted
@@ -2522,6 +2525,17 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 if let Some(radius) = certified
                     && radius < cap
                 {
+                    // A prediction counts as the halvings it skips, so the
+                    // trials stop at 2^-(LOCAL_TRIALS - 1) of the unshortened
+                    // proposal with the accuracy error, as without it.
+                    let skipped = transport_trace::log2(&cap)
+                        .zip(transport_trace::log2(&radius))
+                        .map_or(0.0, |(cap, radius)| (cap - radius).ceil());
+                    first_trial = if skipped > 0.0 {
+                        (skipped as usize).min(LOCAL_TRIALS - 1)
+                    } else {
+                        0
+                    };
                     step = p.mul(
                         &step,
                         &p.div(&C::new(radius, p.real(0)), &C::new(cap, p.real(0))),
@@ -2592,7 +2606,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             let mut failed_upper = None;
             let mut rejection = String::new();
             let mut first_rejection = None;
-            for attempt in 0..LOCAL_TRIALS {
+            for attempt in first_trial..LOCAL_TRIALS {
                 context.cancellation.check()?;
                 if diagnostics.predicate_evaluations >= options.max_steps {
                     return Err(Error::Limit(
@@ -2645,7 +2659,8 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                 }
             }
             let mut accepted = accepted.ok_or_else(|| Error::Accuracy(format!(
-                "Taylor tail or local chart did not meet tolerance after {LOCAL_TRIALS} local rejections ({} accepted, {} rejected, {} predicates overall) at {center} toward {target}; first rejection: {}; last rejection: {rejection}",
+                "Taylor tail or local chart did not meet tolerance after {} local rejections ({} accepted, {} rejected, {} predicates overall) at {center} toward {target}; first rejection: {}; last rejection: {rejection}",
+                LOCAL_TRIALS - first_trial,
                 diagnostics.steps, diagnostics.rejected_steps, diagnostics.predicate_evaluations,
                 first_rejection.as_deref().unwrap_or("unavailable"),
             )))?;

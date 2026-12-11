@@ -589,6 +589,14 @@ pub(super) const PREDICTION_MARGIN_LOG2: f64 = -32.0;
 /// precision away (guards below about 18 digits), and collapse the steps.
 pub(super) const ROUNDING_MARGIN_LOG2: f64 = -2.0;
 
+/// The prediction never proposes less than `2^-PREDICTION_FLOOR_BITS` of the
+/// tail and pole proposals: below that it leaves them unchanged. With the
+/// transport's [`LOCAL_TRIALS`](crate::ode) halvings counted from the
+/// unshortened proposal, a chart that cannot meet its tolerance then ends
+/// with the same accuracy error at the same smallest trial as without a
+/// prediction, never at a step that rounds back to its center.
+pub(super) const PREDICTION_FLOOR_BITS: u32 = 31;
+
 #[cfg(test)]
 thread_local! {
     /// Benchmarks and tests compare the fixed-width shifts and tails with
@@ -1164,7 +1172,7 @@ impl Certificate {
     /// endpoint value `|y_i(r u)|`, `u = step / cap`, with the high-order tail
     /// aimed at `2^PREDICTION_MARGIN_LOG2` of it and the low-order part at
     /// `2^ROUNDING_MARGIN_LOG2`; `None` when no radius down to
-    /// `2^-SEARCH_BITS` of the cap is predicted to pass. Like
+    /// `2^-PREDICTION_FLOOR_BITS` of the cap is predicted to pass. Like
     /// `bounds`, `r` and `cap` measure a step by `|re| + |im|`, and like
     /// `source::bounds_fit_budget` the value scale is the larger of `|re|`
     /// and `|im|`. `coefficients` are the chart's Taylor coefficients
@@ -1195,7 +1203,6 @@ impl Certificate {
             .unwrap_or(PREDICTION_MARGIN_LOG2);
         #[cfg(not(test))]
         let margin = PREDICTION_MARGIN_LOG2;
-        const SEARCH_BITS: f64 = 64.0;
         // A proposal within 1.1% of the predicted radius.
         const RESOLUTION_LOG2: f64 = 1.0 / 64.0;
         let n = self.rows.len();
@@ -1368,13 +1375,15 @@ impl Certificate {
         if passes(x_cap) {
             return Some(cap);
         }
+        // Trial radii 1, 2, 4, 8 and 16 bits down, then the floor.
+        let floor = x_cap - f64::from(PREDICTION_FLOOR_BITS);
         let (mut low, mut high) = (x_cap - 1.0, x_cap);
         while !passes(low) {
-            high = low;
-            low -= (x_cap - low).max(1.0);
-            if x_cap - low > SEARCH_BITS {
+            if low <= floor {
                 return None;
             }
+            high = low;
+            low = (low - (x_cap - low).max(1.0)).max(floor);
         }
         while high - low > RESOLUTION_LOG2 {
             let middle = 0.5 * (low + high);
@@ -1807,8 +1816,8 @@ mod tests {
                 let returned =
                     certificate.predicted_radius(p, &generated.coefficients, &small, &tolerance);
                 assert_eq!(returned, Some(small.re.norm() + small.im.norm()), "{case}");
-                // Below the rounding of the stored recurrence nothing passes:
-                // the proposal is left alone.
+                // Below the rounding of the stored recurrence nothing passes
+                // down to the floor: the proposal is left alone.
                 let unreachable = power(400);
                 let none = certificate.predicted_radius(
                     p,
