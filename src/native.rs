@@ -150,7 +150,9 @@ fn ensure_solver<'s, const N: usize>(
                     .try_into()
                     .expect("bubble permutation arity")
             }),
-            numerical_exact_backend: NumericalExactBackend::SparseFactorized,
+            // Ray lifts rebuild only their targets' rows from a block
+            // elimination; each is the factorized lift's monic row.
+            numerical_exact_backend: NumericalExactBackend::SparseTargetOnlyFactorized,
             symbolic_exact_backend: rustred::solver::SymbolicExactBackend::SparseFactorized,
             ..Default::default()
         };

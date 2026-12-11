@@ -615,6 +615,49 @@ fn factorized_symbolic_lifts_give_the_sparse_lifts_rules() {
     assert_eq!(rules(SymbolicExactBackend::SparseFactorized), sparse);
 }
 
+/// Production lifts ray searches with RustRed's target-block lift. Its rules
+/// equal the factorized sparse lift's term for term: every rebuilt row is the
+/// row of the eliminated system with a unit at its target and no term on a
+/// forbidden column, which is the factorized lift's monic U row, and a block
+/// with a dependent row falls back to the factorized lift.
+#[test]
+fn target_block_ray_lifts_give_the_factorized_lifts_rules() {
+    use rustred::solver::{NumericalExactBackend, SymbolicExactBackend};
+    let sources = setup();
+    let targets = [
+        [-3, 2, 0, 0, 2, 0, 2, 0, 0],
+        [-2, 2, 0, 0, 2, 0, 1, 0, 0],
+        [-1, 1, 0, 0, 3, 0, 2, 0, 0],
+        [0, 3, 0, 0, 1, 0, 2, 0, 0],
+        [0, 2, 0, -1, 2, 0, 2, 0, 0],
+    ];
+    let reduce = |numerical_exact_backend| {
+        let config = SectorConfig {
+            numerical_exact_backend,
+            symbolic_exact_backend: SymbolicExactBackend::SparseFactorized,
+            ..Default::default()
+        };
+        let solver = SectorSolver::new(&sources, sector(), config).unwrap();
+        let mut bank = Bank::new(&sources, &solver, None);
+        let reduced = targets
+            .iter()
+            .map(|&target| {
+                bank.try_reduce(target, &sources, &solver, 3)
+                    .unwrap()
+                    .map(|applied| format!("{:?} {:?}", applied.terms, applied.conditions))
+            })
+            .collect::<Vec<_>>();
+        assert!(bank.generated > 0);
+        reduced
+    };
+    let factorized = reduce(NumericalExactBackend::SparseFactorized);
+    assert!(factorized.iter().all(Option::is_some));
+    assert_eq!(
+        reduce(NumericalExactBackend::SparseTargetOnlyFactorized),
+        factorized
+    );
+}
+
 #[test]
 fn only_complete_or_case_budget_domains_are_deterministic() {
     let sources = setup();

@@ -437,6 +437,16 @@
   registration) the build took 99.8 s instead of 132.2 s and 205 CPU-s instead of 248, peaking at 563 MB instead of 606,
   with the same 25,649 rules; generic hits/admitted/refused/oversized 15/14/0/0 instead of 12/12/5/5. The per-entry and
   session limits are unchanged and count the census; a census that overflows still refuses.
+- Ray (numeric-case) searches lift only their targets' rows (`NumericalExactBackend::SparseTargetOnlyFactorized`,
+  RustRed 3832bfd2) instead of factorizing every row of the search. The new backend eliminates the block of columns up
+  to the last target, solves one transposed triangular system per target for the weights of the source rows, and
+  rebuilds that row as one sparse combination, checking that it has a unit at its target and no term on a forbidden
+  column. That row is unique, so it is the factorized lift's monic row term for term; a block with a dependent row falls
+  back to the factorized lift. In the offline 16-thread build bench of the recorded requests of D187's
+  `amflow_boundary_single_mass_child#06ce0523bd1f` the build took 58.0 s instead of 95.3 s (the largest extension 36.8 s
+  instead of 70.2 s) and 123 CPU-s instead of 179, peaking at 492 MB instead of 549, with the same 25,649 rules,
+  185,798 terms, 6,671 guards and 44,791 distinct coefficients. `target_block_ray_lifts_give_the_factorized_lifts_rules`
+  compares the reductions of five three-line ray targets under both backends.
 - Symbolic native searches lift their exact rows with RustRed's factorized sparse backend
   (`SymbolicExactBackend::SparseFactorized`), as numeric-case searches already did (`ensure_solver`). Both backends
   eliminate the same rows with the same pivots; the factorized one keeps coefficient denominators factored during the
