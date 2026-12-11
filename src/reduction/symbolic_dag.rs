@@ -772,8 +772,8 @@ impl SymbolicDags {
             }
             if let Ok(_building) = entry.build.try_lock() {
                 entry.forget_memo()?;
-                memo_total -= bytes;
-                total -= bytes;
+                memo_total = memo_total.saturating_sub(bytes);
+                total = total.saturating_sub(bytes);
             }
         }
         let mut held = Vec::new();
@@ -798,7 +798,7 @@ impl SymbolicDags {
                 let had = entry.snapshot.lock().map_err(poisoned)?.take().is_some();
                 entry.forget_predictions()?;
                 entry.forget_memo()?;
-                total -= bytes;
+                total = total.saturating_sub(bytes);
                 evicted += usize::from(had);
             }
         }
