@@ -888,8 +888,7 @@ impl PreparedFlow {
             }))
         };
         #[cfg(test)]
-        let streams = !frobenius::stream::retention_stats::FULL
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let streams = !frobenius::stream::retention_stats::full(self.family.epsilon);
         #[cfg(not(test))]
         let streams = true;
         let (constants, kept) = if planning.is_some() && spectral.is_none() && streams {

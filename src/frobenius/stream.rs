@@ -229,17 +229,43 @@ struct RetainedColumn {
     tail: Vec<(usize, Vec<(usize, usize, C)>)>,
 }
 
-/// Test switch and counters of retained infinity bases: `FULL` makes a flow
-/// build its complete infinity basis in full, `RETAINED` counts boundary
-/// matches on a retained basis and `MISSED` reads outside one. `LOCK`
-/// serializes the tests that set the switch.
+/// Test switch and counters of retained infinity bases: `FULL` names the ε
+/// symbol of the one family whose flows build their complete infinity basis
+/// in full and `SWITCHED` counts the flows that found the switch on,
+/// `RETAINED` counts boundary matches on a retained basis and `MISSED` reads
+/// outside one. `LOCK` serializes the tests that set the switch or read the
+/// counters.
+///
+/// The switch is scoped to a family because the tests share one process: a
+/// process-wide switch reached the flows of whatever test ran meanwhile, and
+/// a test comparing two of its own evaluations bit for bit then compared a
+/// full basis with a retained one. Derived families copy their parent's ε
+/// symbol, so the nested flows of the named family are switched with it.
 #[cfg(test)]
 pub(crate) mod retention_stats {
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    pub(crate) static FULL: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::AtomicUsize;
+    use symbolica::atom::Symbol;
+    pub(crate) static FULL: std::sync::Mutex<Option<Symbol>> = std::sync::Mutex::new(None);
+    pub(crate) static SWITCHED: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static RETAINED: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static MISSED: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Makes the flows of the family with ε symbol `epsilon` build full
+    /// bases (`None`: no family).
+    pub(crate) fn set_full(epsilon: Option<Symbol>) {
+        *FULL.lock().unwrap_or_else(|e| e.into_inner()) = epsilon;
+    }
+
+    /// Whether a flow of the family with ε symbol `epsilon` builds its full
+    /// basis; counts the flow when it does.
+    pub(crate) fn full(epsilon: Symbol) -> bool {
+        let full = *FULL.lock().unwrap_or_else(|e| e.into_inner()) == Some(epsilon);
+        if full {
+            SWITCHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        full
+    }
 }
 
 /// The message of a read outside a [`RetainedBasis`]: the reader falls back
