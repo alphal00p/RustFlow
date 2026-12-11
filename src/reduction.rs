@@ -373,7 +373,7 @@ impl RustRedBackend {
         context: &RunContext,
         substitution: crate::native::ExactSubstitution,
         raw: &mut crate::native::RawSearch,
-    ) -> Result<Reduction> {
+    ) -> Result<crate::native::RawGraph> {
         if self.max_sector_batch == 0 {
             return Err(Error::InvalidInput(
                 "max_sector_batch must be positive".into(),

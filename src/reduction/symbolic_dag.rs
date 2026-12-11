@@ -33,8 +33,8 @@
 //! pool, so waiting cannot deadlock.
 use super::*;
 use crate::native::{
-    EpsilonFiber, ExactSubstitution, FamilyCost, PreparedReplay, RawGraph, RawReplay, RawSearch,
-    ReplayBudget, ReplayCost, ReplayMode, ReplayReport,
+    EpsilonFiber, ExactSubstitution, FamilyCost, PreparedReplay, RawGraph, RawReplay, RawRestart,
+    RawSearch, ReplayBudget, ReplayCost, ReplayMode, ReplayReport,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1071,21 +1071,17 @@ impl<'a> DagBackend<'a> {
         let key = request_key(targets);
         let permit = self.dags.acquire(context)?;
         context.cancellation.check()?;
-        // Take the snapshot out and expand it to ordered maps for the search;
-        // an unshared compact graph is released before the search runs.
+        // Take the snapshot out and index its rules for the search, without
+        // expanding them to ordered maps; an unshared compact graph is
+        // released before the search runs.
         let mut requests = BTreeSet::new();
         drop(previous);
         let restart = entry.snapshot.lock().map_err(poisoned)?.take().map(|dag| {
             requests = dag.requests.clone();
-            let (reduction, mut visited) = dag.graph.to_parts();
-            drop(dag);
-            for target in &missing {
-                visited.remove(&Integral(target.clone()));
-            }
-            (reduction, visited)
+            RawRestart::new(&dag.graph, &missing)
         });
         requests.insert(key);
-        let before = restart.as_ref().map_or(0, |(r, _)| r.rules.len());
+        let before = restart.as_ref().map_or(0, RawRestart::rules);
         let extending = restart.is_some();
         let started = std::time::Instant::now();
         let backend = self.profile.backend;
@@ -1102,17 +1098,14 @@ impl<'a> DagBackend<'a> {
             let mut raw = RawSearch {
                 frontier: fiber.clone(),
                 restart,
-                visited: BTreeSet::new(),
             };
-            let reduction =
-                backend.search_raw(family, &missing, &search_context, substitution, &mut raw)?;
-            Ok((reduction, raw.visited))
+            backend.search_raw(family, &missing, &search_context, substitution, &mut raw)
         });
         drop(permit);
-        let (reduction, visited) = searched.map_err(|e| self.fail(e))?;
-        let added = reduction.rules.len().saturating_sub(before);
+        let graph = searched.map_err(|e| self.fail(e))?;
+        let added = graph.rules().saturating_sub(before);
         let searched_seconds = started.elapsed().as_secs_f64();
-        let dag = Arc::new(RawDag::new(RawGraph::new(reduction, visited)?, requests));
+        let dag = Arc::new(RawDag::new(graph, requests));
         // A search that observed the probe-point override is used once and
         // never published; the next lookup searches again.
         let unshared = crate::native::probe_override_active()
