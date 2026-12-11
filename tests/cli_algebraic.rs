@@ -10,12 +10,16 @@ use symbolica_amflow::{ComplexFloat, Precision};
 struct Temporary(PathBuf);
 impl Temporary {
     fn new() -> Self {
+        // One directory per call: the process id and the clock alone can
+        // give two tests of this binary the same one (see `tests/cli.rs`).
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let result = Self(std::env::temp_dir().join(format!(
-            "rustflow-cli-algebraic-{}-{id}",
+            "rustflow-cli-algebraic-{}-{id}-{serial}",
             std::process::id()
         )));
         fs::create_dir_all(&result.0).unwrap();

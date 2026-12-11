@@ -10,12 +10,18 @@ use symbolica_amflow::{ComplexFloat, Precision};
 struct Temporary(PathBuf);
 impl Temporary {
     fn new() -> Self {
+        // The tests of this binary run on several threads of one process:
+        // the process id and the clock alone gave two of them the same
+        // directory, and with it the same `input.json`.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let result =
-            Self(std::env::temp_dir().join(format!("rustflow-cli-{}-{id}", std::process::id())));
+        let result = Self(
+            std::env::temp_dir().join(format!("rustflow-cli-{}-{id}-{serial}", std::process::id())),
+        );
         fs::create_dir_all(&result.0).unwrap();
         result
     }
