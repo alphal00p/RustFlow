@@ -608,6 +608,58 @@ fn modular_frontier_support_builds_the_exact_frontier_graph() {
     }
 }
 
+/// A raw build prunes a frontier by its finite-field support even when the
+/// frontier is larger than `max_exact_frontier`, which bounds only exact
+/// coefficient expansion; zero still disables pruning. Both build the same
+/// prepared system, and the pruned build searches no more integrals. (At five
+/// loops the unpruned structural frontiers made up much of the closure:
+/// D2302's main graph took 101,291 rules unpruned and 83,632 pruned.)
+#[test]
+fn raw_frontiers_above_the_exact_frontier_bound_are_pruned_by_their_support() {
+    let build = |family: &IntegralFamily, targets: &[Integral], bound: usize| {
+        let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+        let (context, stages) = staged(RunContext::default());
+        let context = context.with_symbolic_dags(&dags);
+        let flow = PreparedFlow::new_at_epsilon(
+            family,
+            targets,
+            &KinematicPoint::default(),
+            &RustRedBackend {
+                max_exact_frontier: bound,
+                ..backend()
+            },
+            &FlowOptions::default(),
+            &context,
+            &Rational::from((1, 10)),
+        )
+        .unwrap();
+        let dag = only_entry(&dags).current().unwrap().unwrap();
+        let pruned = stages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("raw frontier support") && s.contains(", support "))
+            .count();
+        (flow, dag.graph.to_parts().1.len(), pruned)
+    };
+    for (family, targets) in [
+        (sunrise(), sunrise_targets()),
+        (
+            sunset(),
+            vec![Integral(vec![2, 2, 1]), Integral(vec![1, 2, 2])],
+        ),
+    ] {
+        let (structural, structural_searched, none) = build(&family, &targets, 0);
+        let (flow, searched, pruned) = build(&family, &targets, 1);
+        assert_eq!(none, 0, "{}", family.name);
+        assert!(pruned > 0, "{}: no pruned frontier above the bound", family.name);
+        assert!(searched <= structural_searched, "{}", family.name);
+        assert_eq!(flow.reduced.basis, structural.reduced.basis);
+        assert_eq!(flow.reduced.matrix, structural.reduced.matrix);
+        assert_eq!(flow.reduced.targets, structural.reduced.targets);
+    }
+}
+
 /// Every raw search of a family shares the family's search memo, whichever
 /// sample (session) requests it: an extension requested by another sample
 /// finds the first build's searches there. The requesting samples' session

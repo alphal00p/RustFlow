@@ -113,3 +113,24 @@ numerators expands into many terms across the nine numerator slots of a
 six-line sector at 15 slots. Four-loop coefficients change within their
 verified digits (the nonzero ones of D186 agree with the earlier build to 31
 and 40 digits, D187's to 34 and 46; both verified to 20).
+
+## Frontier pruning in raw builds
+
+Between line levels a search continues only from the integrals that the
+targets' reductions still contain (the support of the frontier); the rest of
+the structural frontier is left unsearched. `max_exact_frontier` (512) bounds
+the frontiers whose coefficients are expanded exactly. Raw builds (the shared
+graphs of sampled runs) decide the support from finite-field images on their
+fiber instead, at a cost that follows the rule graph rather than the frontier,
+but they used to share the bound: every frontier above 512 integrals was
+searched whole. Five-loop graphs pass 512 at almost every level (D2302's
+7-to-6-line frontier holds 29,554 integrals, D1992's run to 41,050), so most
+of their closures came from unpruned frontiers.
+
+Raw builds now prune every frontier by its support whenever the images
+exist; the bound still applies to exact expansion, and `max_exact_frontier:
+0` still disables pruning. The reduction identity carries
+`raw-frontier-support-v1`. Measured on D2302 (unlocked, 262,144 targets): the
+main graph closes at 83,632 rules instead of 101,291 with the same 32
+masters. Four-loop coefficients change in digits beyond those verified (D187's
+nonzero parts agree to 62 digits).

@@ -1930,7 +1930,28 @@ fn solve<const N: usize>(
                 }
             }
             let mut frontier;
-            if current_count > options.max_exact_frontier {
+            // `max_exact_frontier` bounds exact coefficient expansion. A raw
+            // build decides its frontiers from finite-field images instead,
+            // whose cost follows the rule graph rather than the frontier, so
+            // it prunes every frontier by its support whenever the images
+            // exist; zero still disables pruning. The structural frontier it
+            // replaces grows with the number of subsectors: D2302's unpruned
+            // five-loop frontiers of 1,700 to 30,000 integrals took its main
+            // closure to 101,291 rules, against 83,632 when pruned.
+            let exact_capped = current_count > options.max_exact_frontier
+                || (current_count == 0 && lower_count > options.max_exact_frontier);
+            let raw_support = match fiber.as_ref() {
+                Some(fiber) if options.max_exact_frontier > 0 => raw_frontier_support(
+                    frontier_cache.index.as_mut(),
+                    targets,
+                    active_lines,
+                    fiber,
+                    &mut raw_images,
+                    context,
+                )?,
+                _ => None,
+            };
+            if raw_support.is_none() && current_count > options.max_exact_frontier {
                 // Extra searches are safe; unsearched leaves are never returned as
                 // masters. Avoid constructing thousands of coefficients of lower
                 // integrals that will subsequently be eliminated anyway.
@@ -1938,24 +1959,12 @@ fn solve<const N: usize>(
                     .into_iter()
                     .filter(|i| line_count(i) <= active_lines)
                     .collect::<BTreeSet<_>>();
-            } else if current_count == 0 && lower_count > options.max_exact_frontier {
+            } else if raw_support.is_none() && exact_capped {
                 frontier = structural
                     .into_iter()
                     .filter(|i| line_count(i) < active_lines)
                     .collect();
-            } else if let Some(support) = match fiber.as_ref() {
-                Some(fiber) => {
-                    raw_frontier_support(
-                        frontier_cache.index.as_mut(),
-                        targets,
-                        active_lines,
-                        fiber,
-                        &mut raw_images,
-                        context,
-                    )?
-                }
-                None => None,
-            } {
+            } else if let Some(support) = raw_support {
                 // A raw build keeps no coefficients; it needs only their
                 // support on its fiber, which finite-field images decide
                 // without exact arithmetic. Later exact levels restart from
@@ -1968,31 +1977,27 @@ fn solve<const N: usize>(
                     .any(|i| line_count(i) == active_lines && unsearched(i));
                 let has_lower = structural.iter().any(|i| line_count(i) < active_lines);
                 if !unfinished && has_lower {
-                    frontier = if lower_count > options.max_exact_frontier {
-                        structural
+                    let fiber = fiber.as_ref().expect("raw frontier fiber");
+                    frontier = match raw_frontier_support(
+                        frontier_cache.index.as_mut(),
+                        targets,
+                        0,
+                        fiber,
+                        &mut raw_images,
+                        context,
+                    )? {
+                        Some(support) => support,
+                        None if lower_count > options.max_exact_frontier => structural
                             .into_iter()
                             .filter(|i| line_count(i) < active_lines)
-                            .collect()
-                    } else {
-                        let fiber = fiber.as_ref().expect("raw frontier fiber");
-                        match raw_frontier_support(
-                            frontier_cache.index.as_mut(),
-                            targets,
-                            0,
-                            fiber,
-                            &mut raw_images,
-                            context,
-                        )? {
-                            Some(support) => support,
-                            None => {
-                                let roots =
-                                    targets.iter().cloned().map(Integral).collect::<Vec<_>>();
-                                let rules = frontier_cache.materialized(&result);
-                                Expander::on_fiber(rules.as_ref().unwrap_or(&result), context, Some(fiber))?
-                                    .with_substitution(substitution)
-                                    .expand_frontier(&roots, 0, None, false, |_| false)?
-                                    .0
-                            }
+                            .collect(),
+                        None => {
+                            let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
+                            let rules = frontier_cache.materialized(&result);
+                            Expander::on_fiber(rules.as_ref().unwrap_or(&result), context, Some(fiber))?
+                                .with_substitution(substitution)
+                                .expand_frontier(&roots, 0, None, false, |_| false)?
+                                .0
                         }
                     };
                 }

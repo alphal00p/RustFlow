@@ -218,6 +218,10 @@ impl ReductionBackend for RustRedBackend {
             ":bridge-arities={:?}",
             rustred::compiled_runtime_arities()
         ));
+        // Raw builds prune every frontier by its finite-field support.
+        if self.max_exact_frontier > 0 {
+            identity.push_str(":raw-frontier-support-v1");
+        }
         if self.symmetry_rules {
             // Automorphisms (v1) plus sector-census routes.
             identity.push_str(":symmetry-v1:sector-routes-v1");
