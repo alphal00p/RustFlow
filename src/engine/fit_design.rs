@@ -188,6 +188,7 @@ pub(crate) fn fit_sample_grids(
     // Refinement never changes the worker count, so all grids share one pool.
     let trims = crate::allocator::TrimLedger::open();
     let governed = crate::governor::Ledger::open(context);
+    let paths = crate::path_ledger::PathLedger::open();
     let workers = SampleWorkers::new(options.workers)?;
     let fitted = match options.epsilon_fit {
         EpsilonFitDesign::Wide => wide_fit(
@@ -213,6 +214,11 @@ pub(crate) fn fit_sample_grids(
     if fitted.is_ok()
         && let Some(line) = governed.as_ref().and_then(crate::governor::Ledger::report)
     {
+        let _ = context.emit(Progress::Stage { name: line });
+    }
+    // Which fast paths and checks the fit's samples took, also when it
+    // failed: the line only informs.
+    if let Some(line) = paths.report() {
         let _ = context.emit(Progress::Stage { name: line });
     }
     fitted

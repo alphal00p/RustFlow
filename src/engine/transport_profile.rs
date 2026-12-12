@@ -20,7 +20,7 @@ pub(super) const MAX_AUTOMATIC_ORDER: usize = 240;
 /// time than two; four (order 240 at 20 digits) cost more than they saved.
 const ORDER_PER_CHECK_DIGIT: usize = 3;
 /// Bounded local precision retries of one evaluation.
-pub(super) const LOCAL_PRECISION_RETRIES: usize = 2;
+pub(crate) const LOCAL_PRECISION_RETRIES: usize = 2;
 /// An uncancelled endpoint divergence whose terms already cancelled through
 /// this many digits is attributed to arithmetic precision and retried; one
 /// with less cancellation is a genuine divergence and is rejected.

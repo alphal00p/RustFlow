@@ -164,3 +164,55 @@ fn sparse_constraints_keep_failures_ties_and_hints() {
     compare(p, &zeros, &[p.i(4), p.i(5)], 2, "explicit zeros");
     compare(p, &zeros, &[p.i(4), p.i(5)], 3, "empty column");
 }
+
+/// Rows of size `10^50` that are proportional in exact arithmetic leave
+/// rounding near `10^-15` after elimination at 60 digits, far above a
+/// 20-digit absolute tolerance. Taken as a pivot it fixes the second
+/// constant from rounding alone, and the solution satisfies both equations,
+/// so no residual check sees it. Both eliminations report the rank
+/// deficiency instead.
+#[test]
+fn a_pivot_at_the_rounding_of_large_rows_is_rank_deficiency() {
+    let p = Precision::decimal(60).unwrap();
+    let s = p.powi(&p.i(10), 50);
+    let third = p.div(&s, &p.i(3));
+    let seventh = p.div(&s, &p.i(7));
+    let rows: Vec<ConstraintRow> = vec![
+        vec![(0, s.clone()), (1, third.clone())],
+        vec![(0, seventh.clone()), (1, p.div(&third, &p.i(7)))],
+    ];
+    let rhs = vec![s.clone(), seventh.clone()];
+    // The absolute test alone would take the eliminated entry as a pivot.
+    let residue = p.sub(&p.div(&third, &p.i(7)), &p.mul(&seventh, &p.div(&third, &s)));
+    assert!(p.norm(&residue) > p.tolerance(20), "{residue}");
+    let dense = rows
+        .iter()
+        .map(|row| row.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    for result in [
+        solve_sparse_constraints(p, rows.clone(), rhs.clone(), 2, 20),
+        solve_dense_constraints(p, dense, rhs.clone(), 2, 20),
+    ] {
+        match result {
+            Err(ConstraintFailure {
+                error: Error::IncompleteReduction(message),
+                ..
+            }) => assert!(message.contains("fix 1 of 2"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // The same rows at unit size keep their decisions: one pivot.
+    let unit = p.powi(&p.i(10), -50);
+    let small = rows
+        .iter()
+        .map(|row| row.iter().map(|(j, v)| (*j, p.mul(v, &unit))).collect())
+        .collect::<Vec<ConstraintRow>>();
+    let small_rhs = rhs.iter().map(|v| p.mul(v, &unit)).collect::<Vec<_>>();
+    assert!(matches!(
+        solve_sparse_constraints(p, small, small_rhs, 2, 20),
+        Err(ConstraintFailure {
+            error: Error::IncompleteReduction(_),
+            ..
+        })
+    ));
+}

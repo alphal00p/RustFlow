@@ -535,12 +535,12 @@ Full sample values and the cross-basis comparison remain in the
 | Ordinary propagation | `ode` | Pole-bounded Taylor steps with tail checks |
 | Singular endpoints/infinity | `frobenius` | Rational indicial roots; integer shearing, Jordan-chain projector refinement, resonant logarithms |
 | Auxiliary-mass placement | `MassMode`, `IntegralFamily::deform` | Intrinsic-mass groups, propagators, branches, loops, all lines, explicit positions; ordinary quadratic lines |
-| Region enumeration/expansion | `regions` | Ordinary rank-one quadratic propagators; bounded routing budget |
+| Region enumeration/expansion | `regions` | Ordinary rank-one quadratic propagators; every routing examined, up to `regions::MAX_REGION_CANDIDATES` routings x hard/soft assignments (seven loops of cubic graphs fit) |
 | Tensor reduction | HEPKit/Spenso via `tensor` | Repeated single hard vector: rank 32; general rank 20 with native projector/output budgets |
 | Massless bubble subloops | `bubble`, native adapter | Tensor rank at most eight, sum of bubble powers at most 32; transfer square must be external or an active denominator |
 | Partial fractions/ISP completion | `integrand` | Affine scalar-product denominators, bounded term budget |
 | Automatic boundary recursion | `recursive` | Depth 32; adaptive boundary order at most 16 in inverse mass; half-power numerator series |
-| Feynman trick | `ft` | Recursive parameter DEs, regular rational reference points, Gaussian tensor terminals; Euclidean sectors only |
+| Feynman trick | `ft` | Recursive parameter DEs, regular rational reference points, Gaussian tensor terminals; endpoint series matched where their omitted orders reach the working precision; an ambiguous endpoint bucket repeats the integral with more guard digits (at most twice) and passes only if it shrinks with them; Euclidean sectors only |
 | Epsilon reconstruction | `epsilon`, `engine` | Conservative -2L pole bound; independent sample/precision refinement |
 | Cache restart | `cache` | Reduction, native RHS-search checkpoints, and prepared AMF/FT systems; numerical memo is in-memory |
 
@@ -585,7 +585,11 @@ restarting from the symbolic system cache with reducer calls disabled. Changing
 cache-relevant options requires a new preparation. Numerical memo keys include
 requested accuracy: tightening the tolerance at unchanged working precision and
 series order triggers fresh continuation, while an identical request reuses the
-value.
+value. A fit's concurrent samples share one evaluator; a request for a parameter
+system that another worker is reducing waits for that reduction, running the
+fit's offered leaf searches meanwhile, so each system is reduced once per fit
+(`concurrent_requests_reduce_a_feynman_parameter_system_once`,
+`a_request_waiting_for_a_system_helps_with_offered_leaf_searches`).
 
 The final [release-check report](../reports/validation/2026-10-04-release-checks.json)
 records 124 passing release tests, including doctests, strict all-target Clippy,

@@ -311,7 +311,7 @@ impl RegionCache {
         if let Some(Value::Plan(plan)) = self.lookup(&key) {
             return Ok(plan);
         }
-        let regions = crate::regions::enumerate_regions(family, 10000)?;
+        let regions = crate::regions::enumerate_regions(family, crate::regions::MAX_REGION_CANDIDATES)?;
         let transformed = regions
             .iter()
             .map(|region| family.transform_loops(&region.transformation))
@@ -712,7 +712,7 @@ mod tests {
             format!("{:?}", plan.regions),
             format!(
                 "{:?}",
-                crate::regions::enumerate_regions(&family, 10000).unwrap()
+                crate::regions::enumerate_regions(&family, crate::regions::MAX_REGION_CANDIDATES).unwrap()
             )
         );
         let mut nonempty = 0;
@@ -979,6 +979,68 @@ mod tests {
             let stats = shared.stats();
             assert!(stats.bytes <= budget, "{stats:?}");
             assert!(stats.hits > 0, "{stats:?}");
+        }
+    }
+
+    /// The five-loop cube graph: 12 lines with distinct momenta, unit masses,
+    /// completed by three irreducible numerators.
+    fn five_loop_cube() -> IntegralFamily {
+        const LINES: [[i64; 5]; 15] = [
+            [-1, -1, 0, 0, -1],
+            [1, 0, -1, 0, 1],
+            [0, 1, 1, 0, 0],
+            [-1, 0, 0, -1, -1],
+            [0, -1, 0, 1, 0],
+            [1, 0, 0, 0, 0],
+            [0, 0, -1, 0, 1],
+            [0, 0, 0, -1, -1],
+            [0, 1, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+            [0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 1],
+            [1, 1, 0, 0, 0],
+            [1, 0, 1, 0, 0],
+            [0, 0, 1, 1, 0],
+        ];
+        IntegralFamily {
+            name: "region_cache_five_loop_cube".into(),
+            loops: (0..5).map(|i| format!("k{i}")).collect(),
+            external: vec![],
+            external_gram: vec![],
+            propagators: LINES
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let mass = if i < 12 { Atom::one() } else { Atom::new() };
+                    Propagator::quadratic(line, &[], mass, &[]).unwrap()
+                })
+                .collect(),
+            physical_propagators: 12,
+            epsilon: symbol!("region_cache_tests::eps"),
+            dimension: 3,
+        }
+    }
+
+    #[test]
+    fn a_five_loop_family_with_twelve_lines_plans_every_region() {
+        // C(12, 5) = 792 routings: the solver's former budget of 10,000
+        // candidates allowed 312 at five loops and failed this family.
+        let family = five_loop_cube();
+        let shifted = mask(&family, &MassMode::All);
+        let cache = RegionCache::default();
+        let plan = cache.plan(&family, &shifted).unwrap();
+        // The flats of the cube's momentum matroid, counted independently.
+        assert_eq!(plan.regions.len(), 163);
+        assert_eq!(plan.transformed.len(), 163);
+        // The integral with every line once: its leading power in every
+        // region, as the direct expansion gives it.
+        let integral = Integral([vec![1; 12], vec![0; 3]].concat());
+        let powers = cache.powers(&plan, &family, &integral, &shifted).unwrap();
+        assert_eq!(powers.powers.len(), 163);
+        for (r, region) in plan.regions.iter().enumerate().step_by(17) {
+            let expansion =
+                crate::regions::expand_region(&family, &integral, &shifted, region, 0).unwrap();
+            assert_eq!(powers.powers[r], -expansion.eta_power.clone());
         }
     }
 }

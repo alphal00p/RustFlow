@@ -23,6 +23,7 @@ mod fit_design;
 pub(crate) use fit_design::{FitGrid, GridSlot, fit_sample_grids};
 mod supplied;
 mod transport_profile;
+pub(crate) use transport_profile::LOCAL_PRECISION_RETRIES;
 mod divergent_guard;
 pub use supplied::SuppliedAuxiliarySystem;
 mod spectral;
@@ -46,9 +47,9 @@ enum Resolution {
 /// ordinary evaluation, by target and bucket: their `log10` norms and the
 /// transport precision they were seen at.
 #[derive(Default)]
-struct Ambiguity {
+pub(crate) struct Ambiguity {
     /// Whether a failure of this attempt is retried at higher precision.
-    retry: std::cell::Cell<bool>,
+    pub(crate) retry: std::cell::Cell<bool>,
     seen: std::cell::RefCell<Vec<(usize, (Rational, usize), f64, u32)>>,
 }
 
@@ -96,7 +97,7 @@ impl Ambiguity {
 /// takes precedence over a precision retry, and every target's ambiguous
 /// buckets are resolved in the same pass so multi-target ambiguities share
 /// one retry.
-fn resolve_projected_limits(
+pub(crate) fn resolve_projected_limits(
     limits: Vec<frobenius::ProjectedLimit>,
     p: Precision,
     transport_bits: u32,
@@ -129,9 +130,15 @@ fn resolve_projected_limits(
                 match ambiguity.map_or(Resolution::Reject, |a| {
                     a.resolve(target, divergence, transport_bits)
                 }) {
-                    Resolution::Zero => {}
-                    Resolution::Retry => record_retry(divergence),
+                    Resolution::Zero => {
+                        crate::path_ledger::count(crate::path_ledger::Path::DivergenceZero);
+                    }
+                    Resolution::Retry => {
+                        crate::path_ledger::count(crate::path_ledger::Path::DivergenceRetry);
+                        record_retry(divergence)
+                    }
                     Resolution::Reject => {
+                        crate::path_ledger::count(crate::path_ledger::Path::DivergenceReject);
                         reject.get_or_insert_with(|| {
                             format!(
                                 "{} (persists at {} bits, or no precision retry remains)",
@@ -509,6 +516,7 @@ impl PreparedFlow {
                     minimum_bits,
                     context: reason,
                 }) if retry < transport_profile::LOCAL_PRECISION_RETRIES => {
+                    crate::path_ledger::count(crate::path_ledger::Path::EvaluationRetry);
                     let next = transport_profile::retry_options(&current, minimum_bits)?;
                     crate::ode::transport_trace::record("retry", || {
                         serde_json::json!({
@@ -1153,6 +1161,7 @@ impl PreparedFlow {
             })
         };
         if candidate.is_empty() {
+            crate::path_ledger::count(crate::path_ledger::Path::InfinityOuterStart);
             drop(infinity);
             drop(streamed);
         } else if let Some(matched) = infinity_match::check_point_at(
@@ -1207,6 +1216,7 @@ impl PreparedFlow {
             }
             true
         }) {
+            crate::path_ledger::count(crate::path_ledger::Path::InfinityNearerMatch);
             let points = &candidate[matched.index];
             matched_index = Some(matched.index);
             let skip = points.first_waypoint;
@@ -1226,6 +1236,7 @@ impl PreparedFlow {
             };
             remaining = &candidate_route[skip..];
         } else {
+            crate::path_ledger::count(crate::path_ledger::Path::InfinityOuterStart);
             stage(&format!(
                 "retaining the outer infinity match after checking {} nearer points",
                 candidate.len()
