@@ -121,6 +121,25 @@ fn rebuilt(family: &IntegralFamily) -> Option<IntegralFamily> {
     .ok()
 }
 
+/// Whether a sector census could route anything. Equivalent sectors have
+/// equally many lines, so when no two nonzero sectors of the physical lines
+/// share a line count every class is a singleton, and the census, which
+/// analyzes every subsector of the top sector again, is skipped. `zero` lists
+/// the sectors the caller's analyzer proved zero. Families the census refuses
+/// (no or too many physical lines) answer `true`, so that `route_sectors`
+/// reports why.
+pub(super) fn census_can_route<const N: usize>(physical: usize, zero: &[[bool; N]]) -> bool {
+    if physical == 0 || physical > N.min(MAX_CENSUS_LINES) {
+        return true;
+    }
+    let zero = zero.iter().collect::<std::collections::HashSet<_>>();
+    let mut seen = vec![false; physical + 1];
+    (0usize..1 << physical).any(|bits| {
+        let sector: [bool; N] = std::array::from_fn(|i| i < physical && bits & (1 << i) != 0);
+        !zero.contains(&sector) && std::mem::replace(&mut seen[bits.count_ones() as usize], true)
+    })
+}
+
 impl Bank {
     /// Discovery is deliberately incomplete. Symbolic Gram entries, non-square
     /// branches, and missing independent branch anchors simply give no maps.
@@ -660,6 +679,56 @@ mod tests {
             assert!(terms[0].coefficient == family.coefficient_context().one());
         }
         assert_eq!(bank.statistics.routed, 2);
+    }
+
+    /// The census is needed only where two nonzero sectors share a line
+    /// count: the equal-mass sunset has three nonzero two-line sectors, the
+    /// sunset with one massive line has the top sector alone.
+    #[test]
+    fn the_census_runs_only_where_two_nonzero_sectors_share_a_line_count() {
+        let sunset = |masses: [i64; 3]| {
+            let line = |loops: &[i64], mass: i64| {
+                crate::Propagator::quadratic(loops, &[], Atom::num(mass), &[]).unwrap()
+            };
+            crate::IntegralFamily {
+                name: format!("symmetry_tests_sunset_{masses:?}"),
+                loops: vec!["l1".into(), "l2".into()],
+                external: vec![],
+                external_gram: vec![],
+                propagators: vec![
+                    line(&[1, 0], masses[0]),
+                    line(&[0, 1], masses[1]),
+                    line(&[1, 1], masses[2]),
+                ],
+                physical_propagators: 3,
+                epsilon: symbol!("symmetry_tests::eps_sunset"),
+                dimension: 3,
+            }
+            .convert_at_epsilon(Some(&Rational::from((1, 7))))
+            .unwrap()
+            .family
+        };
+        let zero = |family: &IntegralFamily| {
+            let analyzer = Analyzer::try_unrestricted(family).unwrap();
+            (0usize..8)
+                .map(|bits| std::array::from_fn::<bool, 3, _>(|i| bits & (1 << i) != 0))
+                .filter(|sector| {
+                    matches!(
+                        analyzer.analyze(&Mask::try_new(*sector).unwrap()).unwrap(),
+                        rustred::sector::zero::Decision::ProvedZero(_)
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let equal = sunset([-1, -1, -1]);
+        assert!(census_can_route(3, &zero(&equal)));
+        let single = sunset([-1, 0, 0]);
+        let single_zero = zero(&single);
+        // Only the top sector survives: every subsector holds a massless tadpole.
+        assert_eq!(single_zero.len(), 7);
+        assert!(!census_can_route(3, &single_zero));
+        // Families the census refuses are left to report why.
+        assert!(census_can_route::<3>(0, &[]));
     }
 
     /// Five loops, all fifteen slots: the equal-mass banana (lines l1..l5 and

@@ -1123,7 +1123,12 @@ fn solve<const N: usize>(
         })?;
         // Cut families keep the automorphisms only: a route may not leave the
         // sectors that contain every cut line.
-        if cuts.is_none() {
+        if cuts.is_none() && !symmetry::census_can_route(original.physical_propagators, &zero) {
+            context.emit(Progress::Stage {
+                name: "sector census skipped: no two nonzero sectors have the same number of lines"
+                    .into(),
+            })?;
+        } else if cuts.is_none() {
             let started = std::time::Instant::now();
             let census = bank.route_sectors(
                 &family.family,

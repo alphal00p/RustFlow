@@ -98,7 +98,12 @@ sector census: 41 nonzero sectors in 23 classes in 1290 ms
 ```
 
 or `sector census unavailable: <reason>` when the census fails or does not
-apply (it then routes nothing). Families above 16 physical lines (vacuum
+apply (it then routes nothing). Equivalent sectors have equally many lines,
+so when no two nonzero sectors (by the solve's own zero census) share a line
+count, the census is not built and the solve prints
+`sector census skipped: no two nonzero sectors have the same number of
+lines`. A census analyzes every subsector again; on D2937's nine one-sector
+families it cost 3 to 103 ms each, 0.4 s of a 3.5 s run. Families above 16 physical lines (vacuum
 graphs have at most 3L-3 lines: 12 at five loops, 15 at six) report the bound
 instead of building the 2^lines representative order. The cache identities
 change (`symmetry-v1:sector-routes-v1`), so stage caches and shared graphs
