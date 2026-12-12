@@ -127,6 +127,30 @@ grids. Eight spare union nodes instead of six would accept six loops on one
 test `deeper_pole_bounds_keep_their_values_and_five_loops_keeps_one_pair`
 pins this behaviour from four to seven loops.
 
+Sizing the union nodes from a model of that check was tried and dropped. The
+model takes the union fit's truncation from `|c_p| <= |c_j| R^(j-p)` through
+the exact aliases of its nodes, multiplies by the second grid's leak and
+compares with a quarter tolerance; a pair whose model fails takes two more
+nodes per grid. On the integrand above it accepts six loops at 10, 15, 20 and
+40 digits on one 12 + 12 pair, but its error is larger than the gap it would
+have to resolve. It is about two digits optimistic for a triple singularity
+at `R` (the `(k+1)(k+2)/2` growth and a vanishing `c_-1`), so six loops at 25
+and 30 digits pass it on 10 + 10 nodes and are still rejected, and seven and
+eight loops at 20 digits are rejected on the pairs it sizes (14 + 14 at
+`R = 1/14`, 16 + 16). At the same time it fails pairs that are sized and used
+today: five-loop `narrow:1` pairs to `epsilon^0` by 0.3 to 0.4 digits at about
+a third of the digit requests (19, 23 and 26 digits among them; not 20), and
+five-loop pairs to `epsilon^2` by up to 1.9 digits, while four-loop
+`narrow:1` passes by only 0.32. No threshold keeps every four- and five-loop
+pair and still accepts seven and eight loops at once, so the node count stays
+`max(8, 2w + 2, ceil((P + 6)/2))`. The nearest singularity as a function of
+the loop count and dimension (`1/(2l)` for odd `l D0`, `1/l` for even `l D0`,
+nearest over `l <= L`, never assumed farther than `1/10`) was dropped with it:
+it changes nothing up to six loops in `d = 3 - 2 epsilon` and only acts on the
+first pairs of seven and more loops, whose rejection comes from the union
+check. A retry of a pair whose union check failed with more nodes on the same
+window, instead of the wide design, would leave every first pair unchanged.
+
 ## Profiles of the wide design
 
 `epsilon::EpsilonFitProfile::new(digits, guard_digits, leading, last, refinement)`
