@@ -117,6 +117,12 @@ impl CoefficientField {
     }
 
     pub(super) fn mul(&self, a: &Coefficient, b: &Coefficient) -> Coefficient {
+        if let Some((a, b)) = on_one_map(&a.value, &b.value) {
+            return Coefficient {
+                value: self.0.mul(&a, &b),
+                reduced_prime_bases: false,
+            };
+        }
         // Symbolica cancels each unshared denominator base against the opposite
         // numerator. Shared prime bases divide neither numerator. Primitivity
         // and the signs of the bases are preserved in the same variable order.
@@ -133,6 +139,12 @@ impl CoefficientField {
         if b.is_zero() {
             return a.clone();
         }
+        if let Some((a, b)) = on_one_map(&a.value, &b.value) {
+            return Coefficient {
+                value: self.0.add(&a, &b),
+                reduced_prime_bases: false,
+            };
+        }
         let reduced_prime_bases = a.shares_prime_bases_with(b);
         let a = &a.value;
         let b = &b.value;
@@ -147,6 +159,50 @@ impl CoefficientField {
             reduced_prime_bases,
         }
     }
+}
+
+/// Both operands rewritten onto one variable map, or `None` if every part of
+/// both already uses the left numerator's map.
+///
+/// Symbolica unifies operands with differing maps only in their numerators
+/// and the left operand's denominator bases. The right operand's bases keep
+/// their old map, so the result holds bases in two maps. A later operation
+/// whose left bases disagree with the right numerator then remaps that
+/// numerator back and forth and recurses until the stack overflows. Native
+/// expansion meets differing maps when a seed from an earlier rule set lacks
+/// a parameter of the current one. Rewriting every part onto the union of
+/// all their maps first keeps each result in a single map.
+fn on_one_map(a: &Rational, b: &Rational) -> Option<(Rational, Rational)> {
+    fn parts(value: &Rational) -> impl Iterator<Item = &Polynomial> + '_ {
+        std::iter::once(&value.numerator).chain(value.denominators.iter().map(|(base, _)| base))
+    }
+    let map = a.numerator.variables();
+    if parts(a).chain(parts(b)).all(|part| part.variables() == map) {
+        return None;
+    }
+    // Unification keeps the left map and appends the right one's new
+    // variables, so the union extends the left numerator's map.
+    let mut union = a.numerator.zero();
+    for part in parts(a).chain(parts(b)) {
+        union.unify_variables(&mut part.zero());
+    }
+    let remap = |part: &Polynomial| {
+        let mut part = part.clone();
+        union.clone().unify_variables(&mut part);
+        debug_assert!(part.variables() == union.variables());
+        part
+    };
+    let rewrite = |value: &Rational| Rational {
+        numerator: remap(&value.numerator),
+        numer_coeff: value.numer_coeff.clone(),
+        denom_coeff: value.denom_coeff.clone(),
+        denominators: value
+            .denominators
+            .iter()
+            .map(|(base, power)| (remap(base), *power))
+            .collect(),
+    };
+    Some((rewrite(a), rewrite(b)))
 }
 
 fn add_reduced(a: &Rational, b: &Rational) -> Rational {
@@ -409,5 +465,43 @@ mod tests {
         );
         assert!(!sum.reduced_prime_bases);
         assert!(!first.mul(&a, &b).reduced_prime_bases);
+    }
+
+    fn one_map(value: &Coefficient) -> bool {
+        let map = value.value.numerator.variables();
+        value.value.denominators.iter().all(|(base, _)| base.variables() == map)
+    }
+
+    /// Symbolica leaves the right operand's denominator bases in their old
+    /// map. The first product below then held bases in two maps, and the
+    /// second recursed until the stack overflowed.
+    #[test]
+    fn operands_in_differing_variable_maps_give_results_in_one_map() {
+        let (first, variables) = field(&["coefficient_test::x", "coefficient_test::y"]);
+        let (_, opposite) = field(&["coefficient_test::y", "coefficient_test::x"]);
+        let (_, partial) = field(&["coefficient_test::y"]);
+        let a = parse("1/(x+2*y+1)", &variables);
+        let b = parse("(x-y)/(2*x+y+3)", &opposite);
+        let product = first.mul(&a, &b);
+        assert!(one_map(&product));
+        assert!(!product.reduced_prime_bases);
+        let c = parse("(x+1)/(3*y+1)", &opposite);
+        let twice = first.mul(&product, &c);
+        assert!(one_map(&twice));
+        let d = parse("y/(y^2+5)", &partial);
+        let thrice = first.mul(&twice, &d);
+        assert!(one_map(&thrice));
+        let sum = first.add(&thrice, &parse("1/(2*x+y+3)", &opposite));
+        assert!(one_map(&sum));
+        assert!(!sum.reduced_prime_bases);
+        let expected = parse(
+            "(x-y)*(x+1)*y/((x+2*y+1)*(2*x+y+3)*(3*y+1)*(y^2+5))+1/(2*x+y+3)",
+            &variables,
+        );
+        let difference = &sum.value - &expected.value;
+        assert!(difference.is_zero(), "{:?}", difference);
+        // Equal maps take the unchanged path.
+        let same = first.mul(&a, &parse("1/(x+2*y+1)", &variables));
+        assert!(one_map(&same) && same.reduced_prime_bases);
     }
 }
