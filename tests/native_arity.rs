@@ -5,15 +5,13 @@ use symbolica_amflow::{
     reduction::{ReductionBackend, RustRedBackend},
 };
 
-#[test]
-fn fifteen_slot_five_loop_tadpole_product_obeys_exact_euler_ibp() -> Result<()> {
-    // A custom RustRed build may intentionally omit this arity. The same host
-    // must then report that capability limit, rather than hard-code a new list.
-    let epsilon = symbol!("native_arity::epsilon");
-    let mass_squared = Atom::var(symbol!("native_arity::mass_squared"));
-    let coordinates = (0..5)
-        .flat_map(|i| (i..5).map(move |j| (i, j)))
+/// L massive one-loop tadpoles with the complete irreducible-numerator basis:
+/// a vacuum family of L(L+1)/2 slots (15 at five loops, 21 at six).
+fn tadpole_product(loops: usize, epsilon: Symbol, mass_squared: &Atom) -> IntegralFamily {
+    let coordinates = (0..loops)
+        .flat_map(|i| (i..loops).map(move |j| (i, j)))
         .collect::<Vec<_>>();
+    let slots = coordinates.len();
     let order = coordinates
         .iter()
         .enumerate()
@@ -26,23 +24,47 @@ fn fifteen_slot_five_loop_tadpole_product_obeys_exact_euler_ibp() -> Result<()> 
             } else {
                 Atom::new()
             },
-            scalar_products: (0..15)
+            scalar_products: (0..slots)
                 .map(|column| Atom::num(i64::from(column == index)))
                 .collect(),
         })
         .collect();
-    let family = IntegralFamily {
-        name: "five_massive_tadpoles_with_complete_isp_basis".into(),
-        loops: (0..5).map(|i| format!("k{i}")).collect(),
+    IntegralFamily {
+        name: format!("{loops}_massive_tadpoles_with_complete_isp_basis"),
+        loops: (0..loops).map(|i| format!("k{i}")).collect(),
         external: Vec::new(),
         external_gram: Vec::new(),
         propagators,
-        physical_propagators: 5,
+        physical_propagators: loops,
         epsilon,
         dimension: 4,
-    };
-    let mut powers = vec![0; 15];
-    powers[..5].fill(1);
+    }
+}
+
+/// An uncompiled slot count is a typed capability error that names what
+/// lifts it: the cargo feature and the build variable, with the slot count.
+fn assert_names_the_registry_switch<T: std::fmt::Debug>(result: Result<T>, slots: usize) {
+    match result {
+        Err(symbolica_amflow::Error::Unsupported(message)) => {
+            assert!(message.contains("runtime-arity-selection"), "{message}");
+            assert!(message.contains("RUSTRED_RUNTIME_ARITIES"), "{message}");
+            assert!(message.contains(&slots.to_string()), "{message}");
+        }
+        other => panic!("expected an Unsupported arity error, got {other:?}"),
+    }
+}
+
+/// Reduces a raised tadpole of the L-loop product to its master with the
+/// exact Euler IBP coefficient, or reports the uncompiled registry.
+fn tadpole_product_obeys_exact_euler_ibp(loops: usize) -> Result<()> {
+    // A custom RustRed build may intentionally omit this arity. The same host
+    // must then report that capability limit, rather than hard-code a new list.
+    let epsilon = symbol!("native_arity::epsilon");
+    let mass_squared = Atom::var(symbol!("native_arity::mass_squared"));
+    let family = tadpole_product(loops, epsilon, &mass_squared);
+    let slots = family.propagators.len();
+    let mut powers = vec![0; slots];
+    powers[..loops].fill(1);
     let master = Integral(powers.clone());
     powers[0] = 2;
     let raised = Integral(powers);
@@ -62,11 +84,8 @@ fn fifteen_slot_five_loop_tadpole_product_obeys_exact_euler_ibp() -> Result<()> 
             std::slice::from_ref(&raised),
             &RunContext::default(),
         );
-        if !rustred::compiled_runtime_arities().contains(&15) {
-            assert!(matches!(
-                result,
-                Err(symbolica_amflow::Error::Unsupported(_))
-            ));
+        if !rustred::compiled_runtime_arities().contains(&slots) {
+            assert_names_the_registry_switch(result, slots);
             continue;
         }
         let reduction = result?;
@@ -93,6 +112,18 @@ fn fifteen_slot_five_loop_tadpole_product_obeys_exact_euler_ibp() -> Result<()> 
         );
     }
     Ok(())
+}
+
+#[test]
+fn fifteen_slot_five_loop_tadpole_product_obeys_exact_euler_ibp() -> Result<()> {
+    tadpole_product_obeys_exact_euler_ibp(5)
+}
+
+/// Six loops need 21 slots, outside the default registry (1-16): the default
+/// build reports how to compile them; a build that has them reduces exactly.
+#[test]
+fn twenty_one_slot_six_loop_tadpole_product_reduces_or_names_the_registry_switch() -> Result<()> {
+    tadpole_product_obeys_exact_euler_ibp(6)
 }
 
 #[test]
@@ -124,10 +155,10 @@ fn uncompiled_arity_is_a_typed_capability_limit_in_both_backends() -> Result<()>
             factorized,
             ..Default::default()
         };
-        assert!(matches!(
+        assert_names_the_registry_switch(
             backend.reduce(&family, &[Integral(powers.clone())], &RunContext::default()),
-            Err(symbolica_amflow::Error::Unsupported(_))
-        ));
+            count,
+        );
     }
     Ok(())
 }

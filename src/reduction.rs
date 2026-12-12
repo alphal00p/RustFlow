@@ -552,9 +552,14 @@ impl RustRedBackend {
             {
                 Error::Limit(e.to_string())
             }
+            // Name the switches that lift the limit, as the native path does.
             rustred::solver::SolverError::InvalidInput(ref message)
-                if message.starts_with("the runtime bridge supports")
-                    || message.starts_with("runtime bridge was compiled for arities") =>
+                if message.starts_with("runtime bridge was compiled for arities") =>
+            {
+                crate::native::uncompiled_arity(converted.family.denominator_count())
+            }
+            rustred::solver::SolverError::InvalidInput(ref message)
+                if message.starts_with("the runtime bridge supports") =>
             {
                 Error::Unsupported(e.to_string())
             }

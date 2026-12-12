@@ -45,6 +45,30 @@ use substitution::{AdaptivePlan, Direction, ForwardReason};
 use support_probe::{ProbeBudget, ProofBudget, Witness};
 use symbolica::prelude::*;
 
+/// The capability error for a family with `slots` scalar products (lines and
+/// irreducible numerators) that RustRed's arity registry was not compiled
+/// for. A vacuum family of L loops has L(L+1)/2 slots: 15 at five loops, 21 at
+/// six. The default registry is 1-16; the registry is chosen when RustRed is
+/// built, not at run time (`docs/higher-loop-reduction.md`).
+pub(crate) fn uncompiled_arity(slots: usize) -> Error {
+    let compiled = rustred::compiled_runtime_arities();
+    let wanted = compiled
+        .iter()
+        .copied()
+        .chain([slots])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    Error::Unsupported(format!(
+        "native runtime was compiled for {compiled:?} scalar-product slots; received {slots}. \
+         Rebuild with the cargo feature runtime-arity-selection and \
+         RUSTRED_RUNTIME_ARITIES={wanted} in the build environment \
+         (see docs/higher-loop-reduction.md)"
+    ))
+}
+
 pub(crate) fn reduce(
     family: &ConvertedFamily,
     original: &IntegralFamily,
@@ -73,10 +97,7 @@ pub(crate) fn reduce(
     rustred::dispatch_arity!(
         family.family.denominator_count(),
         solve(family, original, dimension, targets, options, context, cuts, seed, provider, substitution, epsilon, None),
-        n => Err(Error::Unsupported(format!(
-            "native runtime was compiled for {:?} scalar-product slots; received {n}",
-            rustred::compiled_runtime_arities()
-        )))
+        n => Err(uncompiled_arity(n))
     )
 }
 
@@ -157,10 +178,7 @@ pub(crate) fn reduce_raw(
     rustred::dispatch_arity!(
         family.family.denominator_count(),
         solve(family, original, dimension, targets, options, context, None, None, None, substitution, None, Some((&mut *raw, &mut graph))),
-        n => Err(Error::Unsupported(format!(
-            "native runtime was compiled for {:?} scalar-product slots; received {n}",
-            rustred::compiled_runtime_arities()
-        )))
+        n => Err(uncompiled_arity(n))
     )?;
     graph.ok_or_else(|| Error::Reduction("a raw search returns its graph".into()))
 }
