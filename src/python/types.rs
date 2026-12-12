@@ -320,6 +320,20 @@ impl PyLaurentExpansion {
     fn fit_window(&self) -> Option<(i32, i32)> {
         self.inner.fit_window
     }
+    /// What an automatic fit was asked for and what it did, as a dict:
+    /// `requested` (the `epsilon_fit` option), `pole_bound` (the proven
+    /// lowest power), `requested_window` (the first narrow window, or
+    /// `None` for the wide design), `accepted_by` (`"narrow"` or `"wide"`)
+    /// and `attempts` (every grid batch and refit with its window, nodes,
+    /// radii, digits and outcome). `None` for a plain `fit`.
+    #[getter]
+    fn epsilon_fit<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(record) = &self.inner.epsilon_fit else {
+            return Ok(None);
+        };
+        let text = record.to_json().to_string();
+        py.import("json")?.call_method1("loads", (text,)).map(Some)
+    }
     #[getter]
     fn comparison_errors(&self) -> BTreeMap<i32, PythonMultiPrecisionFloat> {
         self.inner

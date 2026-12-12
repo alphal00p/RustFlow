@@ -35,6 +35,149 @@ pub struct LaurentExpansion {
     /// are exact zeros bounded by their comparison errors. `None` when every
     /// power was fitted.
     pub fit_window: Option<(i32, i32)>,
+    /// What the automatic fit was asked for and what it did; `None` for a
+    /// plain [`fit_epsilon`].
+    pub epsilon_fit: Option<EpsilonFitRecord>,
+}
+
+/// The receipt of an automatic Laurent fit: the requested grid design, the
+/// proven pole bound, and every grid batch or refit in order. It shows
+/// whether the narrow window of the request was confirmed, widened to a
+/// deeper pole, or replaced by the wide design. It changes no value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EpsilonFitRecord {
+    /// The design requested in [`crate::FlowOptions::epsilon_fit`].
+    pub requested: crate::EpsilonFitDesign,
+    /// The proven lower bound of the Laurent series: `-2` per loop, deepened
+    /// by the epsilon valuations of the projection weights. Every power from
+    /// it to the last requested one is reported; none below it exists.
+    pub pole_bound: i32,
+    /// The window a narrow design fits first: `epsilon^-n..epsilon^last` for
+    /// `narrow:n`, raised to the pole bound and to at least two powers.
+    /// `None` for the wide design.
+    pub requested_window: Option<(i32, i32)>,
+    /// Every grid batch and refit of the fit, in order.
+    pub attempts: Vec<FitAttempt>,
+}
+
+/// One grid batch of a fit, or a refit of a batch already evaluated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitAttempt {
+    pub stage: FitStage,
+    /// Each grid fitted: node count, radius and working decimal digits.
+    pub grids: Vec<(usize, Rational, u32)>,
+    pub outcome: FitOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FitStage {
+    /// Pair `rung` of the narrow design fitting `window`. A refit fits
+    /// the samples of that pair again with a wider window.
+    Narrow {
+        rung: usize,
+        window: (i32, i32),
+        refit: bool,
+    },
+    /// Attempt `attempt` of the wide design, fitting every power.
+    Wide { attempt: usize },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FitOutcome {
+    /// The fit was accepted and is reported.
+    Accepted,
+    /// A narrow pair failed its checks: the deepest omitted power the union
+    /// fit found relevant, and the largest `log10` of a window difference
+    /// over its tolerance.
+    Rejected {
+        relevant: Option<i32>,
+        excess_digits: Option<f64>,
+    },
+    /// A wide attempt that had no earlier attempt to agree with, or
+    /// disagreed with it.
+    Unconfirmed,
+    /// The evaluation or fit failed with an error that more digits may cure;
+    /// the next grid starts at the digits the error demands.
+    Failed(String),
+    /// A narrow pair that was not evaluated, and why.
+    Skipped(String),
+}
+
+impl EpsilonFitRecord {
+    /// Whether the narrow design or the wide design was accepted: the
+    /// stage of the last accepted attempt.
+    pub fn accepted_by(&self) -> Option<&'static str> {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.outcome == FitOutcome::Accepted)
+            .map(|attempt| match attempt.stage {
+                FitStage::Narrow { .. } => "narrow",
+                FitStage::Wide { .. } => "wide",
+            })
+    }
+
+    /// The record as the `rustflow` CLI writes it under `epsilon_fit` and
+    /// Python returns it from `LaurentExpansion.epsilon_fit`.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let attempts = self
+            .attempts
+            .iter()
+            .map(|attempt| {
+                let mut entry = match attempt.stage {
+                    FitStage::Narrow {
+                        rung,
+                        window,
+                        refit,
+                    } => json!({
+                        "design": "narrow", "rung": rung, "window": [window.0, window.1],
+                        "refit": refit,
+                    }),
+                    FitStage::Wide { attempt } => json!({"design": "wide", "attempt": attempt}),
+                };
+                entry["nodes"] = json!(attempt.grids.iter().map(|g| g.0).collect::<Vec<_>>());
+                entry["radii"] = json!(
+                    attempt
+                        .grids
+                        .iter()
+                        .map(|g| g.1.to_string())
+                        .collect::<Vec<_>>()
+                );
+                entry["digits"] = json!(attempt.grids.iter().map(|g| g.2).collect::<Vec<_>>());
+                match &attempt.outcome {
+                    FitOutcome::Accepted => entry["outcome"] = json!("accepted"),
+                    FitOutcome::Rejected {
+                        relevant,
+                        excess_digits,
+                    } => {
+                        entry["outcome"] = json!("rejected");
+                        entry["relevant_power"] = json!(relevant);
+                        // Rounded up to a tenth: a receipt, not a value.
+                        entry["excess_digits"] =
+                            json!(excess_digits.map(|x| (x.max(0.0) * 10.0).ceil() / 10.0));
+                    }
+                    FitOutcome::Unconfirmed => entry["outcome"] = json!("unconfirmed"),
+                    FitOutcome::Failed(error) => {
+                        entry["outcome"] = json!("failed");
+                        entry["error"] = json!(error);
+                    }
+                    FitOutcome::Skipped(reason) => {
+                        entry["outcome"] = json!("skipped");
+                        entry["reason"] = json!(reason);
+                    }
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "requested": self.requested.as_str(),
+            "pole_bound": self.pole_bound,
+            "requested_window": self.requested_window.map(|(a, b)| [a, b]),
+            "accepted_by": self.accepted_by(),
+            "attempts": attempts,
+        })
+    }
 }
 
 /// Fit using all samples, returning powers `leading..=last`.
@@ -169,6 +312,7 @@ pub fn fit_epsilon(
         refinements: 0,
         comparison_errors: BTreeMap::new(),
         fit_window: None,
+        epsilon_fit: None,
     })
 }
 

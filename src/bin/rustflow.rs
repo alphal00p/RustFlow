@@ -381,6 +381,11 @@ fn graph(request: GraphRequest, directory: &Path) -> CliResult<Value> {
     if let Some((start, last)) = result.fit_window {
         output["fit_window"] = json!([start, last]);
     }
+    // The requested grid design, the proven pole bound and every grid
+    // batch: whether the requested window was confirmed or corrected.
+    if let Some(record) = &result.epsilon_fit {
+        output["epsilon_fit"] = record.to_json();
+    }
     Ok(output)
 }
 

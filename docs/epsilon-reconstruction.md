@@ -1,5 +1,84 @@
 # High-precision numerical Laurent reconstruction
 
+## Grid designs and the pole depth `n`
+
+An automatic fit evaluates the integral at exact nonzero regulator values and
+fits its Laurent coefficients from `epsilon^b` to `epsilon^last`. The lower
+end `b` is proven, not chosen: `-2` per loop of the family, deepened by the
+epsilon valuation of any projection weight (a weight `1/(d - 3)` in
+`d = 3 - 2 epsilon` deepens it by one). Every power from `b` on is reported,
+and no power below it exists. How the coefficients are fitted is the option
+`epsilon_fit` (`FlowOptions::epsilon_fit`, the `options.epsilon_fit` of a CLI
+card, the `epsilon_fit` keyword of the Python `EvaluationOptions`):
+
+- `"narrow:n"` (`n` from 1 to 64; `"narrow"` is `"narrow:2"`, the default)
+  fits the window `epsilon^-n..epsilon^last` first, raised to `b` if `-n` lies
+  below it and widened to at least two powers.
+- `"wide"` fits every power from `b` (the design before the narrow window,
+  described in the next section).
+
+`n` is a guess of the deepest pole that the fit checks; it is never assumed.
+A narrow pair evaluates two grids in one batch. Each grid has
+`N = max(8, 2w + 2, ceil((P + 6)/2))` balanced nodes, rounded up to an even
+number, where `w` is the window's width and `P = last - b + 1` the number of
+powers from the bound (8 per grid at four loops, 10 at five and six loops,
+12 at seven). The first grid's radius is the largest `{1, 2, 5} 10^-k` whose
+modelled truncation stays `10^-(d+6)` relative for `d` requested digits, with
+the nearest regulator singularity assumed at `|epsilon| = 1/10`; the second
+grid has disjoint nodes on `8/45` of that radius and more digits. The pair is
+accepted only if
+
+1. both grids agree on every window coefficient,
+2. a union fit of both grids over every power from `b` agrees with the second
+   grid on the window, and
+3. every power below the window that the union fit sees is an absolute zero,
+   too small to move a reported coefficient by a quarter of its tolerance, and
+   no single such power could pass the two-grid comparison unseen,
+
+each at two digits beyond the requested ones. The reported coefficients are
+the second grid's; the powers below the window are exact zeros whose
+comparison error is the bound condition 3 proved.
+
+**`n` too small.** A pole below the window leaks into the window coefficients
+differently on the two radii, and the union fit, which fits every power from
+`b`, sees it: the pair is rejected and the next pair fits the window from the
+deepest pole the union fit found relevant (or, if that pair would cost more
+than half of the wide design's first two attempts, the same window on a ten
+times smaller radius with more digits). A second rejected pair hands the fit
+to the wide design. The value is never wrong; the cost is the second batch of
+grids, sized for the wider window (for example 12 + 12 nodes for
+`epsilon^-4..epsilon^0`). The samples of the first pair are not refitted with
+the wider window: extracting one more pole power from samples at radius `r`
+amplifies their noise by about `1/r`, more than the digits they were
+evaluated at allow. At five loops (20 digits) the pair for
+`epsilon^-3..epsilon^0` has the same 10 + 10 nodes and radii as the default
+pair but needs 106 and 109 working digits instead of 101 and 103; at four
+loops the grids of `narrow:1` also lie on a 20 times larger radius than
+`epsilon^-2..epsilon^0` allows (modelled truncation `10^-18.7` against
+`10^-26`). A refit could pass only with a weaker guarantee than a fresh pair.
+
+**`n` too large.** The window covers powers that vanish. They are fitted like
+the others and come out zero within their comparison errors (fitted values,
+not exact zeros), and the pair is accepted at once. The cost is the larger
+grids and digits of the wider window: two more nodes per grid for each power
+beyond `2w + 2 > N`, and about `log10(1/r)` more working digits per power
+for the noise of the deeper coefficients. A depth below the bound (`n > -b`)
+fits every power from `b` on narrow grids.
+
+Every automatic fit reports what it did in `LaurentExpansion::epsilon_fit`
+(the CLI's `epsilon_fit` object, Python's `LaurentExpansion.epsilon_fit`
+dict): the `requested` design, the proven `pole_bound`, the
+`requested_window` of a narrow design, `accepted_by` (`narrow` or `wide`) and
+every grid batch in order with its window, nodes, radii, digits and
+outcome (`accepted`, `rejected` with the relevant power and the
+disagreement in digits, `unconfirmed` for a wide attempt without an agreeing
+predecessor, `failed` with the error, or `skipped`). A receipt therefore
+shows whether `n` was confirmed (one accepted pair on the requested window)
+or corrected (a wider accepted window, or the wide design). `fit_window` is
+the accepted window; it is absent after the wide design.
+
+## Profiles of the wide design
+
 `epsilon::EpsilonFitProfile::new(digits, guard_digits, leading, last, refinement)`
 proposes exact balanced nonzero regulator samples, their radius, and the required
 working decimal precision. `epsilon::symmetric_epsilon_samples(count, &radius)`

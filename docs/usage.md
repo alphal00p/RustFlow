@@ -169,6 +169,26 @@ an in-progress native reduction.
 
 See `docs/coverage.md` for the current completion status and explicit limits.
 
+## The pole depth of the Laurent fit
+
+`FlowOptions::epsilon_fit` chooses how automatic fits find the Laurent
+coefficients (`options.epsilon_fit` in a CLI card, `epsilon_fit=` in Python's
+`EvaluationOptions`). The default `EpsilonFitDesign::Narrow { pole_depth: 2 }`
+(`"narrow:2"`, or `"narrow"`) fits the window `epsilon^-2..epsilon^last` on
+two small grids and checks with a union fit over every power from the proven
+bound (`-2` per loop) that no deeper pole was left out. Set the depth `n` of
+`"narrow:n"` (1 to 64) to the deepest pole you expect: a graph with an
+`epsilon^-4` pole runs fastest with `"narrow:4"`. A wrong `n` never gives a
+wrong value. Too small, the first pair is rejected and a second pair fits the
+window from the pole the union fit found (or the wide design takes over);
+too large, the extra powers are fitted and come out zero, on somewhat larger
+grids at more digits. `"wide"` fits every power from the bound. Every result
+records the requested design, the bound, the accepted window (`fit_window`)
+and each grid batch in `LaurentExpansion::epsilon_fit`, so a receipt shows
+whether `n` was confirmed or corrected. See
+[`epsilon-reconstruction.md`](epsilon-reconstruction.md) for the grids, the
+acceptance conditions and the costs.
+
 ## Supplied auxiliary-mass equations
 
 `PreparedFlow::from_supplied` accepts an `engine::SuppliedAuxiliarySystem` with

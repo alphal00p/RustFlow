@@ -128,7 +128,9 @@ pub use engine::{
     solve_integral_projections, solve_integral_projections_normalized, solve_integrals,
     solve_prepared,
 };
-pub use epsilon::{LaurentExpansion, fit_epsilon};
+pub use epsilon::{
+    EpsilonFitRecord, FitAttempt, FitOutcome, FitStage, LaurentExpansion, fit_epsilon,
+};
 pub use epsilon_flow::EpsilonShearedFlow;
 pub use epsilon_shearing::EpsilonShearing;
 pub use error::{Error, Result};

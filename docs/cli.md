@@ -120,6 +120,19 @@ add half this margin per attempt, with an independent minimum precision
 increase of 32 decimal digits between grids. The sample radii, node counts,
 pole bounds and coefficient agreement requirements stay the same.
 
+`options.epsilon_fit` (also a Python `EvaluationOptions` keyword) chooses the
+grid design of automatic Laurent fits: `"narrow:n"` (pole depth `n` from 1 to
+64; `"narrow"` is the default `"narrow:2"`) fits `epsilon^-n..epsilon^last`
+on two small grids and widens the window when a union fit over every power
+from the proven bound finds a deeper pole; `"wide"` fits every power from the
+bound on the grids below. Any other value is refused before work starts. A
+graph result writes `fit_window` (the accepted narrow window) and
+`epsilon_fit`: the `requested` design, the proven `pole_bound`, the
+`requested_window`, `accepted_by` and every grid batch (`attempts`, each with
+its window or attempt, `nodes`, `radii`, `digits` and `outcome`). See
+[`epsilon-reconstruction.md`](epsilon-reconstruction.md).
+
+The wide design's grids:
 Automatic Laurent fits of at most 40 digits and 12 powers `w` use compact
 grids: `max(2w - 2, 16)` balanced nodes for the first two attempts, at a radius
 of the form `{1,2,5} 10^-k` sized for the requested digits (1/20000 for 20

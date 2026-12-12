@@ -93,6 +93,71 @@ fn native_dot_graph_cli_matches_the_massless_bubble() {
 }
 
 #[test]
+fn graph_results_record_the_requested_epsilon_fit_and_what_it_did() {
+    let tmp = Temporary::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut card: Value =
+        serde_json::from_str(include_str!("../examples/cli/massless-bubble.json")).unwrap();
+    card["model"] = root
+        .join("fixtures/hepkit/massless_phi3.json")
+        .display()
+        .to_string()
+        .into();
+    card["diagram"] = root
+        .join("fixtures/hepkit/massless_bubble.dot")
+        .display()
+        .to_string()
+        .into();
+    // The default design names itself, the one-loop bound epsilon^-2 and
+    // its single accepted pair.
+    let result = tmp.run("graph", &card);
+    let record = &result["epsilon_fit"];
+    assert_eq!(record["requested"], "narrow:2");
+    assert_eq!(record["pole_bound"], -2);
+    assert_eq!(record["requested_window"], json!([-2, 0]));
+    assert_eq!(record["accepted_by"], "narrow");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{record}");
+    assert_eq!(attempts[0]["design"], "narrow");
+    assert_eq!(attempts[0]["window"], json!([-2, 0]));
+    assert_eq!(attempts[0]["outcome"], "accepted");
+    assert_eq!(attempts[0]["nodes"], json!([8, 8]));
+    assert_eq!(result["fit_window"], json!([-2, 0]));
+    // The bubble's simple pole lies inside narrow:1, whose window is the
+    // request's; the wide design records its two attempts.
+    for (design, window, accepted, count) in [
+        ("narrow:1", json!([-1, 0]), "narrow", 1),
+        ("wide", Value::Null, "wide", 2),
+    ] {
+        card["options"]["epsilon_fit"] = design.into();
+        let result = tmp.run("graph", &card);
+        let record = &result["epsilon_fit"];
+        assert_eq!(record["requested"], design);
+        assert_eq!(record["requested_window"], window);
+        assert_eq!(record["accepted_by"], accepted);
+        assert_eq!(
+            record["attempts"].as_array().unwrap().len(),
+            count,
+            "{record}"
+        );
+        assert_eq!(result["fit_window"], window);
+        let p = Precision::decimal(80).unwrap();
+        assert!(p.close(&number(&result["coefficients"]["-1"], p), &p.i(1), 20));
+    }
+    // A depth outside 1..=64 is refused before any work.
+    for design in ["narrow:0", "narrow:65", "narrow:-1", "deep"] {
+        card["options"]["epsilon_fit"] = design.into();
+        let output = tmp.execute("graph", &card);
+        assert!(!output.status.success(), "{design}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("epsilon_fit must be"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn cli_reuses_a_growing_binary_bank_across_processes() {
     let tmp = Temporary::new();
     let mut card: Value =
