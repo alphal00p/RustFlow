@@ -581,11 +581,11 @@ impl SymbolicDags {
     ///
     /// Each search may share its leaf searches with the other `workers - 1`
     /// sample workers while they are blocked on a search or idle. The heavy
-    /// phases of the fit share the memory budget `memory` (bytes, see
-    /// [`crate::governor::configured_budget`]; `0` admits them at once).
-    pub(crate) fn for_workers(workers: usize, memory: usize) -> Arc<Self> {
+    /// phases of the fit share the memory budget `memory` (see
+    /// [`crate::governor::budget_for`]; `0` bytes admit them at once).
+    pub(crate) fn for_workers(workers: usize, memory: crate::MemoryBudget) -> Arc<Self> {
         let mut dags = Self::with_helpers(workers.clamp(1, 4), 4 << 30, workers.saturating_sub(1));
-        dags.governor = Arc::new(crate::governor::Governor::new(memory, Some(dags.board.clone())));
+        dags.governor = Arc::new(crate::governor::Governor::of(memory, Some(dags.board.clone())));
         #[cfg(test)]
         crate::governor::CREATED.with(|created| created.borrow_mut().push(dags.governor.clone()));
         Arc::new(dags)

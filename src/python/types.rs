@@ -23,7 +23,7 @@ pub struct PyEvaluationOptions {
 #[pymethods]
 impl PyEvaluationOptions {
     #[new]
-    #[pyo3(signature = (*, digits=20, guard_digits=40, series_order=80, max_steps=1000, workers=1, dimension=4, recursion="auxiliary_mass", prescription="+i0", mass_mode=None, deformed_propagator_slots=None, refine_basis=false, skip_reduction=false, sampled_reduction=true, max_precision_attempts=3, max_boundary_attempts=8, cache_directory=None, local_coordinate="identity", sample_cache_directory=None, reuse_samples=true, pade_degree=None, residual_arithmetic="ball", boundary_error_strategy="automatic", recursive_cache_directory=None, arithmetic_guard_digits=0, interpolation_margin_digits=64, epsilon_fit="narrow"))]
+    #[pyo3(signature = (*, digits=20, guard_digits=40, series_order=80, max_steps=1000, workers=1, dimension=4, recursion="auxiliary_mass", prescription="+i0", mass_mode=None, deformed_propagator_slots=None, refine_basis=false, skip_reduction=false, sampled_reduction=true, max_precision_attempts=3, max_boundary_attempts=8, cache_directory=None, local_coordinate="identity", sample_cache_directory=None, reuse_samples=true, pade_degree=None, residual_arithmetic="ball", boundary_error_strategy="automatic", recursive_cache_directory=None, arithmetic_guard_digits=0, interpolation_margin_digits=64, epsilon_fit="narrow", memory_budget=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         digits: u32,
@@ -52,6 +52,7 @@ impl PyEvaluationOptions {
         arithmetic_guard_digits: u32,
         interpolation_margin_digits: u32,
         epsilon_fit: &str,
+        memory_budget: Option<usize>,
     ) -> PyResult<Self> {
         let inner = crate::FlowOptions {
             digits,
@@ -107,6 +108,7 @@ impl PyEvaluationOptions {
             sample_cache_directory,
             recursive_cache_directory,
             reuse_samples,
+            memory_budget,
             ..Default::default()
         };
         inner.validate().map_err(error)?;
@@ -128,6 +130,12 @@ impl PyEvaluationOptions {
     #[getter]
     fn epsilon_fit(&self) -> String {
         self.inner.epsilon_fit.as_str()
+    }
+    /// Memory budget in bytes of a sampled fit's heavy phases (0: none);
+    /// None takes RUSTFLOW_MEMORY_BUDGET, or 512 MiB without it.
+    #[getter]
+    fn memory_budget(&self) -> Option<usize> {
+        self.inner.memory_budget
     }
     #[getter]
     fn series_order(&self) -> usize {
@@ -319,6 +327,20 @@ impl PyLaurentExpansion {
     #[getter]
     fn fit_window(&self) -> Option<(i32, i32)> {
         self.inner.fit_window
+    }
+    /// What an automatic fit was asked for and what it did, as a dict:
+    /// `requested` (the `epsilon_fit` option), `pole_bound` (the proven
+    /// lowest power), `requested_window` (the first narrow window, or
+    /// `None` for the wide design), `accepted_by` (`"narrow"` or `"wide"`)
+    /// and `attempts` (every grid batch with its window, nodes,
+    /// radii, digits and outcome). `None` for a plain `fit`.
+    #[getter]
+    fn epsilon_fit<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(record) = &self.inner.epsilon_fit else {
+            return Ok(None);
+        };
+        let text = record.to_json().to_string();
+        py.import("json")?.call_method1("loads", (text,)).map(Some)
     }
     #[getter]
     fn comparison_errors(&self) -> BTreeMap<i32, PythonMultiPrecisionFloat> {

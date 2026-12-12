@@ -6,7 +6,7 @@ use symbolica::prelude::*;
 
 mod narrow;
 pub(crate) use narrow::NOISE_MARGIN as NARROW_NOISE_MARGIN;
-pub use narrow::{NarrowGrid, NarrowPair, NarrowSpec};
+pub use narrow::{NarrowGrid, NarrowPair, NarrowSpec, singularity_digits};
 
 #[derive(Clone, Debug)]
 pub struct LaurentExpansion {
@@ -35,6 +35,187 @@ pub struct LaurentExpansion {
     /// are exact zeros bounded by their comparison errors. `None` when every
     /// power was fitted.
     pub fit_window: Option<(i32, i32)>,
+    /// What the automatic fit was asked for and what it did; `None` for a
+    /// plain [`fit_epsilon`].
+    pub epsilon_fit: Option<EpsilonFitRecord>,
+}
+
+/// The receipt of an automatic Laurent fit: the requested grid design, the
+/// proven pole bound, and every grid batch in order. It shows
+/// whether the narrow window of the request was confirmed, widened to a
+/// deeper pole, or replaced by the wide design. It changes no value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EpsilonFitRecord {
+    /// The design requested in [`crate::FlowOptions::epsilon_fit`].
+    pub requested: crate::EpsilonFitDesign,
+    /// The proven lower bound of the Laurent series: `-2` per loop, deepened
+    /// by the epsilon valuations of the projection weights. Every power from
+    /// it to the last requested one is reported; none below it exists.
+    pub pole_bound: i32,
+    /// The window a narrow design fits first: `epsilon^-n..epsilon^last` for
+    /// `narrow:n`, raised to the pole bound and to at least two powers.
+    /// `None` for the wide design.
+    pub requested_window: Option<(i32, i32)>,
+    /// Every grid batch of the fit, in order.
+    pub attempts: Vec<FitAttempt>,
+    /// The memory budget its heavy phases shared and where it came from;
+    /// `None` for a fit without sampled reduction, which has no governor.
+    pub memory_budget: Option<crate::MemoryBudget>,
+}
+
+/// One grid batch of a fit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitAttempt {
+    pub stage: FitStage,
+    /// Each grid fitted: node count, radius and working decimal digits.
+    pub grids: Vec<(usize, Rational, u32)>,
+    pub outcome: FitOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FitStage {
+    /// Pair `rung` of the narrow design fitting `window`. A wider window
+    /// is always fitted on a fresh pair: refitting a pair's samples with
+    /// more powers would need radii and digits it was not sized for
+    /// (`docs/epsilon-reconstruction.md`). `union_retry` marks a pair that
+    /// repeats the window of a pair whose union fit could not show the
+    /// omitted powers harmless, with the nodes that union fit needs.
+    Narrow {
+        rung: usize,
+        window: (i32, i32),
+        union_retry: bool,
+    },
+    /// Attempt `attempt` of the wide design, fitting every power.
+    Wide { attempt: usize },
+}
+
+/// The grids of one batch of an epsilon fit before it is evaluated: the
+/// first batch is what `first_fit_batch` plans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitBatch {
+    pub stage: FitStage,
+    /// Each grid: node count, radius and working decimal digits.
+    pub grids: Vec<(usize, Rational, u32)>,
+}
+
+impl FitBatch {
+    /// The samples the batch evaluates at once, and so the sample workers
+    /// it can keep busy.
+    pub fn samples(&self) -> usize {
+        self.grids.iter().map(|grid| grid.0).sum()
+    }
+
+    /// The batch as an attempt of the record's JSON without its outcome.
+    pub fn to_json(&self) -> serde_json::Value {
+        batch_json(&self.stage, &self.grids)
+    }
+}
+
+fn batch_json(stage: &FitStage, grids: &[(usize, Rational, u32)]) -> serde_json::Value {
+    use serde_json::json;
+    let mut entry = match *stage {
+        FitStage::Narrow {
+            rung,
+            window,
+            union_retry,
+        } => {
+            let mut entry = json!({
+                "design": "narrow", "rung": rung, "window": [window.0, window.1],
+            });
+            // Only a retry carries the key, so other records keep their form.
+            if union_retry {
+                entry["union_retry"] = json!(true);
+            }
+            entry
+        }
+        FitStage::Wide { attempt } => json!({"design": "wide", "attempt": attempt}),
+    };
+    entry["nodes"] = json!(grids.iter().map(|g| g.0).collect::<Vec<_>>());
+    entry["radii"] = json!(grids.iter().map(|g| g.1.to_string()).collect::<Vec<_>>());
+    entry["digits"] = json!(grids.iter().map(|g| g.2).collect::<Vec<_>>());
+    entry
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FitOutcome {
+    /// The fit was accepted and is reported.
+    Accepted,
+    /// A narrow pair failed its checks: the deepest omitted power the union
+    /// fit found relevant, and the largest `log10` of a window difference
+    /// over its tolerance.
+    Rejected {
+        relevant: Option<i32>,
+        excess_digits: Option<f64>,
+    },
+    /// A wide attempt that had no earlier attempt to agree with, or
+    /// disagreed with it.
+    Unconfirmed,
+    /// The evaluation or fit failed with an error that more digits may cure;
+    /// the next grid starts at the digits the error demands.
+    Failed(String),
+    /// A narrow pair that was not evaluated, and why.
+    Skipped(String),
+}
+
+impl EpsilonFitRecord {
+    /// Whether the narrow design or the wide design was accepted: the
+    /// stage of the last accepted attempt.
+    pub fn accepted_by(&self) -> Option<&'static str> {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.outcome == FitOutcome::Accepted)
+            .map(|attempt| match attempt.stage {
+                FitStage::Narrow { .. } => "narrow",
+                FitStage::Wide { .. } => "wide",
+            })
+    }
+
+    /// The record as the `rustflow` CLI writes it under `epsilon_fit` and
+    /// Python returns it from `LaurentExpansion.epsilon_fit`.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let attempts = self
+            .attempts
+            .iter()
+            .map(|attempt| {
+                let mut entry = batch_json(&attempt.stage, &attempt.grids);
+                match &attempt.outcome {
+                    FitOutcome::Accepted => entry["outcome"] = json!("accepted"),
+                    FitOutcome::Rejected {
+                        relevant,
+                        excess_digits,
+                    } => {
+                        entry["outcome"] = json!("rejected");
+                        entry["relevant_power"] = json!(relevant);
+                        // Rounded up to a tenth: a receipt, not a value.
+                        entry["excess_digits"] =
+                            json!(excess_digits.map(|x| (x.max(0.0) * 10.0).ceil() / 10.0));
+                    }
+                    FitOutcome::Unconfirmed => entry["outcome"] = json!("unconfirmed"),
+                    FitOutcome::Failed(error) => {
+                        entry["outcome"] = json!("failed");
+                        entry["error"] = json!(error);
+                    }
+                    FitOutcome::Skipped(reason) => {
+                        entry["outcome"] = json!("skipped");
+                        entry["reason"] = json!(reason);
+                    }
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "requested": self.requested.as_str(),
+            "pole_bound": self.pole_bound,
+            "requested_window": self.requested_window.map(|(a, b)| [a, b]),
+            "accepted_by": self.accepted_by(),
+            "attempts": attempts,
+            "memory_budget": self.memory_budget.map(|budget| json!({
+                "bytes": budget.bytes, "source": budget.source.as_str(),
+            })),
+        })
+    }
 }
 
 /// Fit using all samples, returning powers `leading..=last`.
@@ -169,6 +350,7 @@ pub fn fit_epsilon(
         refinements: 0,
         comparison_errors: BTreeMap::new(),
         fit_window: None,
+        epsilon_fit: None,
     })
 }
 
@@ -226,8 +408,12 @@ const COMPACT_MAX_WIDTH: u64 = 12;
 /// Minimum node count of a compact grid; even, so nodes stay balanced.
 const COMPACT_MIN_NODES: u64 = 16;
 /// Assumed nearest regulator singularity when sizing a compact radius, as
-/// log10(1/R). Measured four-loop systems have R between 0.13 and 0.17.
-/// Independent refinement, not this estimate, certifies a fit.
+/// log10(1/R). Measured four-loop systems have R between 0.13 and 0.17;
+/// five-loop D2947 has 0.1003, closer than this estimate, but at 20 digits
+/// the rounded radius is the same 1/5000 either way and its wide fits were
+/// accepted at their second attempt. Six loops exceed
+/// [`COMPACT_MAX_WIDTH`] and use the legacy grids. Independent refinement,
+/// not this estimate, certifies a fit.
 const COMPACT_SINGULARITY_DIGITS: f64 = 0.8;
 /// Truncation digits demanded beyond the requested accuracy.
 const COMPACT_TRUNCATION_MARGIN: f64 = 4.0;

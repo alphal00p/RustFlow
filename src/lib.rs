@@ -125,11 +125,14 @@ pub use cut_flow::PreparedCutFlow;
 pub use cut_projection::PreparedCutProjections;
 #[cfg(feature = "automatic")]
 pub use engine::{
-    PreparedFlow, SpectralExpansion, SpectralSample, evaluate_samples, solve_integral_combinations,
+    PreparedFlow, SpectralExpansion, SpectralSample, evaluate_samples, first_fit_batch,
+    solve_integral_combinations,
     solve_integral_projections, solve_integral_projections_normalized, solve_integrals,
     solve_prepared,
 };
-pub use epsilon::{LaurentExpansion, fit_epsilon};
+pub use epsilon::{
+    EpsilonFitRecord, FitAttempt, FitBatch, FitOutcome, FitStage, LaurentExpansion, fit_epsilon,
+};
 pub use epsilon_flow::EpsilonShearedFlow;
 pub use epsilon_shearing::EpsilonShearing;
 pub use error::{Error, Result};
@@ -138,8 +141,9 @@ pub use local_coordinates::LocalCoordinate;
 pub use numeric::{ComplexFloat, Precision};
 pub use ode::{BoundaryData, DifferentialSystem, FlowDiagnostics, FlowResult};
 pub use options::{
-    BoundaryErrorStrategy, CancellationToken, EpsilonFitDesign, FlowOptions, MassMode, PadeOptions,
-    Prescription, Progress, RecursionMode, ResidualArithmetic, RunContext, StepSizeStrategy,
+    BoundaryErrorStrategy, CancellationToken, EpsilonFitDesign, FlowOptions, MassMode, MemoryBudget,
+    MemoryBudgetSource, PadeOptions, Prescription, Progress, RecursionMode, ResidualArithmetic,
+    RunContext, StepSizeStrategy, parse_memory_budget,
 };
 #[cfg(feature = "automatic")]
 pub use physical_family::PreparedPhysicalFamily;

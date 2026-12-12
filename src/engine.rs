@@ -20,6 +20,7 @@ mod room_tests;
 pub(crate) mod sampled_recovery;
 use sampled_recovery::{RecoveryGrid, SampleRetry};
 mod fit_design;
+pub use fit_design::first_fit_batch;
 pub(crate) use fit_design::{FitGrid, GridSlot, fit_sample_grids};
 mod supplied;
 mod transport_profile;
@@ -1730,7 +1731,7 @@ pub fn solve_integrals(
         // fit shares one raw symbolic reduction graph per family.
         let dags = crate::reduction::SymbolicDags::for_workers(
             options.workers,
-            crate::governor::configured_budget()?,
+            crate::governor::budget_for(options)?,
         );
         let context = &context.with_symbolic_dags(&dags);
         let mut specialized = family.at(point);
@@ -1747,6 +1748,7 @@ pub fn solve_integrals(
             targets.len(),
             leading,
             last,
+            Some(family.loops.len()),
             options,
             context,
             |grids, workers| {
@@ -2030,7 +2032,7 @@ pub(crate) fn solve_integral_projections_with_preparer(
     // Sampled families and their recursive children share one raw symbolic
     // reduction graph per family across every coordinate of this fit.
     let dags = (options.sampled_reduction && !options.refine_basis)
-        .then(crate::governor::configured_budget)
+        .then(|| crate::governor::budget_for(options))
         .transpose()?
         .map(|budget| crate::reduction::SymbolicDags::for_workers(options.workers, budget));
     let scoped;
@@ -2161,10 +2163,14 @@ pub(crate) fn solve_integral_projections_with_preparer(
         .iter()
         .any(|(_, _, _, preparation)| matches!(preparation, Preparation::Sampled(_)));
     let batches = std::cell::Cell::new(0usize);
+    // A union retry assumes the nearest regulator singularity of the most
+    // loops.
+    let loops = prepared.iter().map(|(family, ..)| family.loops.len()).max();
     fit_sample_grids(
         outputs,
         leading,
         last,
+        loops,
         options,
         context,
         |grids, workers| {
@@ -2373,7 +2379,14 @@ fn fit_samples_refined(
     evaluate: impl Fn(&[Rational], &FlowOptions, &SampleWorkers) -> Result<Vec<Vec<ComplexFloat>>>,
 ) -> Result<Vec<LaurentExpansion>> {
     let leading = -2 * (loops as i32);
-    fit_samples_refined_leading(targets, leading, last, options, evaluate)
+    fit_samples_with_attempt(
+        targets,
+        leading,
+        last,
+        Some(loops),
+        options,
+        |samples, refined, _, workers| evaluate(samples, refined, workers),
+    )
 }
 
 pub(crate) fn fit_samples_refined_leading(
@@ -2387,6 +2400,7 @@ pub(crate) fn fit_samples_refined_leading(
         targets,
         leading,
         last,
+        None,
         options,
         |samples, refined, _, workers| evaluate(samples, refined, workers),
     )
@@ -2430,11 +2444,14 @@ fn release_search_memos(batch: usize, context: &RunContext) -> Result<()> {
 
 /// Fit through `evaluate(samples, refined options, grid index, workers)`,
 /// evaluating the grids of a batch one after another. Fits whose coordinates
-/// can share the sample workers use [`fit_sample_grids`] directly.
+/// can share the sample workers use [`fit_sample_grids`] directly. `loops`
+/// sets the nearest regulator singularity a union retry of a narrow pair
+/// assumes (`epsilon::singularity_digits`); without it `1/10`.
 fn fit_samples_with_attempt(
     targets: usize,
     leading: i32,
     last: i32,
+    loops: Option<usize>,
     options: &FlowOptions,
     evaluate: impl Fn(
         &[Rational],
@@ -2447,6 +2464,7 @@ fn fit_samples_with_attempt(
         targets,
         leading,
         last,
+        loops,
         options,
         &RunContext::default(),
         |grids, workers| {
@@ -3092,32 +3110,39 @@ mod tests {
             ..Default::default()
         };
         let attempts = std::sync::Mutex::new(Vec::new());
-        fit_samples_with_attempt(1, 0, 0, &options, |samples, refined, attempt, pool| {
-            let p = Precision::decimal(refined.digits + refined.guard_digits)?;
-            let members = pool.pool().map(|pool| {
-                pool.broadcast(|_| std::thread::current().id())
-                    .into_iter()
-                    .collect::<Threads>()
-            });
-            let ran = std::sync::Mutex::new(Threads::new());
-            let evaluate = |_: (usize, &Rational)| {
-                ran.lock().unwrap().insert(std::thread::current().id());
-                Ok(vec![p.i(1)])
-            };
-            let values = if sampled {
-                // The initial grid exceeds the pool, so it is fed through par_bridge.
-                assert!(attempt > 0 || samples.len() > workers);
-                let grid = RecoveryGrid::new(&options, 0, 0, GridSlot::Wide(attempt));
-                grid.evaluate_samples(samples, pool, &RunContext::default(), evaluate)
-            } else {
-                pool.map(samples, evaluate)
-            }?;
-            attempts
-                .lock()
-                .unwrap()
-                .push((members, ran.into_inner().unwrap()));
-            Ok(values)
-        })?;
+        fit_samples_with_attempt(
+            1,
+            0,
+            0,
+            None,
+            &options,
+            |samples, refined, attempt, pool| {
+                let p = Precision::decimal(refined.digits + refined.guard_digits)?;
+                let members = pool.pool().map(|pool| {
+                    pool.broadcast(|_| std::thread::current().id())
+                        .into_iter()
+                        .collect::<Threads>()
+                });
+                let ran = std::sync::Mutex::new(Threads::new());
+                let evaluate = |_: (usize, &Rational)| {
+                    ran.lock().unwrap().insert(std::thread::current().id());
+                    Ok(vec![p.i(1)])
+                };
+                let values = if sampled {
+                    // The initial grid exceeds the pool, so it is fed through par_bridge.
+                    assert!(attempt > 0 || samples.len() > workers);
+                    let grid = RecoveryGrid::new(&options, 0, 0, GridSlot::Wide(attempt));
+                    grid.evaluate_samples(samples, pool, &RunContext::default(), evaluate)
+                } else {
+                    pool.map(samples, evaluate)
+                }?;
+                attempts
+                    .lock()
+                    .unwrap()
+                    .push((members, ran.into_inner().unwrap()));
+                Ok(values)
+            },
+        )?;
         Ok(attempts.into_inner().unwrap())
     }
 

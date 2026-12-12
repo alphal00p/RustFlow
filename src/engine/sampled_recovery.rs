@@ -596,6 +596,7 @@ mod tests {
             1,
             -8,
             0,
+            Some(4),
             &base,
             |nodes, refined, attempt, _| {
                 let recovery = RecoveryGrid::new(&base, -8, 0, GridSlot::Wide(attempt));
@@ -642,8 +643,14 @@ mod tests {
         let base = base();
         let calls = AtomicUsize::new(0);
         let context = RunContext::default();
-        let complete =
-            super::super::fit_sample_grids(1, -8, 0, &base, &context, |grids, workers| {
+        let complete = super::super::fit_sample_grids(
+            1,
+            -8,
+            0,
+            Some(4),
+            &base,
+            &context,
+            |grids, workers| {
                 let recovery =
                     RecoveryGrid::batch(&base, -8, 0, grids.iter().map(|grid| grid.slot));
                 let batch = recovery
@@ -686,7 +693,8 @@ mod tests {
                     )?;
                     Ok(values)
                 })
-            })?;
+            },
+        )?;
         assert_eq!(calls.load(Ordering::Relaxed), 6);
         let fit = &complete[0];
         assert_eq!((fit.samples, fit.validation_samples), (16, 16));
