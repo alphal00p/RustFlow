@@ -7,7 +7,8 @@ use symbolica::prelude::*;
 /// (at most 1/8), unless its omitted terms there, about `8^-order` of the
 /// solution, would not reach the working precision of `digits` digits with
 /// eight to spare. Then at the fraction `10^(-(digits + 8) / order)` of the
-/// radius, where they are about `10^-(digits + 8)`.
+/// radius, clamped below at `1e-4` so an extreme precision-to-order ratio
+/// never underflows to zero or amplifies subdominant endpoint exponents.
 ///
 /// The matched constants are only as accurate as the omitted terms. Taken
 /// at an eighth of the radius they limit the value to about `0.9 order`
@@ -20,7 +21,9 @@ use symbolica::prelude::*;
 /// only the matching point moves, and only for an order too low for the
 /// precision.
 fn match_radius(eighth: Float, order: usize, digits: u32) -> Float {
-    let fraction = 10_f64.powf(-(f64::from(digits) + 8.0) / order.max(1) as f64);
+    let fraction = 10_f64
+        .powf(-(f64::from(digits) + 8.0) / order.max(1) as f64)
+        .max(1e-4);
     if fraction >= 0.125 {
         eighth
     } else {
@@ -201,10 +204,36 @@ struct FtSystem {
 #[derive(Default)]
 struct FtMemo {
     systems: BTreeMap<String, Arc<FtSystem>>,
+    /// Non-cancellation errors from reducing a system, remembered so waiting
+    /// requests fail immediately instead of repeating the same failing
+    /// exact reduction one at a time.
+    failed: BTreeMap<String, Error>,
     /// Systems one worker is reducing; a request for one of them waits on
     /// [`FtEvaluator::ready`] instead of reducing it again.
     building: std::collections::BTreeSet<String>,
     values: BTreeMap<String, ComplexFloat>,
+}
+
+fn clone_system_error(error: &Error) -> Option<Error> {
+    Some(match error {
+        Error::Cancelled => return None,
+        Error::InvalidInput(s) => Error::InvalidInput(s.clone()),
+        Error::Unsupported(s) => Error::Unsupported(s.clone()),
+        Error::Reduction(s) => Error::Reduction(s.clone()),
+        Error::IncompleteReduction(s) => Error::IncompleteReduction(s.clone()),
+        Error::Numerical(s) => Error::Numerical(s.clone()),
+        Error::Limit(s) => Error::Limit(s.clone()),
+        Error::Accuracy(s) => Error::Accuracy(s.clone()),
+        Error::InsufficientPrecision {
+            minimum_bits,
+            context,
+        } => Error::InsufficientPrecision {
+            minimum_bits: *minimum_bits,
+            context: context.clone(),
+        },
+        Error::Cache(s) => Error::Cache(s.clone()),
+        Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
+    })
 }
 
 thread_local! {
@@ -214,8 +243,9 @@ thread_local! {
 
 /// A worker's claim to reduce one system, or (`claimed` false) leave to
 /// reduce it next to another worker's claim. Dropped without
-/// [`SystemClaim::finish`] (an error or an unwind), a claim is withdrawn
-/// and the waiters woken, one of which then reduces the system itself.
+/// [`SystemClaim::finish`] or [`SystemClaim::fail`] (cancellation or an
+/// unwind), a claim is withdrawn and the waiters woken, one of which then
+/// reduces the system itself.
 struct SystemClaim<'e, 'a> {
     evaluator: &'e FtEvaluator<'a>,
     key: String,
@@ -230,6 +260,7 @@ impl SystemClaim<'_, '_> {
             .lock()
             .map_err(|_| Error::Numerical("FT memo poisoned".into()))?;
         memo.systems.entry(self.key.clone()).or_insert(system);
+        memo.failed.remove(&self.key);
         self.finished = true;
         if self.claimed {
             memo.building.remove(&self.key);
@@ -238,6 +269,24 @@ impl SystemClaim<'_, '_> {
             self.evaluator.ready.changed();
         }
         Ok(())
+    }
+
+    fn fail(mut self, error: &Error) {
+        let Some(cached) = clone_system_error(error) else {
+            return;
+        };
+        if let Ok(mut memo) = self.evaluator.memo.lock() {
+            if !memo.systems.contains_key(&self.key) {
+                memo.failed.entry(self.key.clone()).or_insert(cached);
+            }
+            self.finished = true;
+            if self.claimed {
+                memo.building.remove(&self.key);
+                drop(memo);
+                CLAIMS_HELD.set(CLAIMS_HELD.get() - 1);
+                self.evaluator.ready.changed();
+            }
+        }
     }
 }
 impl Drop for SystemClaim<'_, '_> {
@@ -317,6 +366,9 @@ impl<'a> FtEvaluator<'a> {
             if let Some(system) = memo.systems.get(key) {
                 return Ok(Ok(system.clone()));
             }
+            if let Some(error) = memo.failed.get(key) {
+                return Err(clone_system_error(error).expect("cached FT failure is cloneable"));
+            }
             let claimed = memo.building.insert(key.to_owned());
             if claimed || CLAIMS_HELD.get() > 0 {
                 crate::path_ledger::count(crate::path_ledger::Path::FeynmanParameterSystem);
@@ -334,8 +386,11 @@ impl<'a> FtEvaluator<'a> {
                 crate::path_ledger::count(crate::path_ledger::Path::FeynmanParameterSystemWait);
                 waited = true;
             }
-            let ready =
-                |memo: &FtMemo| memo.systems.contains_key(key) || !memo.building.contains(key);
+            let ready = |memo: &FtMemo| {
+                memo.systems.contains_key(key)
+                    || memo.failed.contains_key(key)
+                    || !memo.building.contains(key)
+            };
             if let Some(dags) = self.context.symbolic_dags() {
                 drop(memo);
                 // The changes counted when `ready` was last asked; it is asked
@@ -401,12 +456,15 @@ impl<'a> FtEvaluator<'a> {
                     crate::path_ledger::count(crate::path_ledger::Path::FeynmanParameterRetry);
                     let working = current.digits + current.guard_digits;
                     let digits = Precision::refinement_digits(working, minimum_bits)?;
+                    let extra = digits.saturating_sub(working);
                     let mut next = current.into_owned();
                     next.guard_digits = digits - next.digits;
+                    next.series_order += extra as usize * 4 / 5;
+                    next.refine_rational_order(extra.div_ceil(20) as usize);
                     self.context.emit(Progress::Stage {
                         name: format!(
-                            "retrying the Feynman-parameter integral with {} guard digits ({reason})",
-                            next.guard_digits
+                            "retrying the Feynman-parameter integral with {} guard digits and order {} ({reason})",
+                            next.guard_digits, next.series_order
                         ),
                     })?;
                     current = std::borrow::Cow::Owned(next);
@@ -503,109 +561,119 @@ impl<'a> FtEvaluator<'a> {
             let system = match self.claim_system(&key)? {
                 Ok(system) => system,
                 Err(claim) => {
-                    let x = symbol!("symbolica_amflow::ft_parameter");
-                    // Prefer a pair with the same loop quadratic form.
-                    let mut pair = [active[0], active[1]];
-                    'pairs: for (position, &i) in active.iter().enumerate() {
-                        for &j in &active[..position] {
-                            let n = family.loops.len() * (family.loops.len() + 1) / 2;
-                            if family.propagators[i].scalar_products[..n]
-                                == family.propagators[j].scalar_products[..n]
-                            {
-                                pair = [j, i];
-                                break 'pairs;
+                    let built = (|| -> Result<Arc<FtSystem>> {
+                        let x = symbol!("symbolica_amflow::ft_parameter");
+                        // Prefer a pair with the same loop quadratic form.
+                        let mut pair = [active[0], active[1]];
+                        'pairs: for (position, &i) in active.iter().enumerate() {
+                            for &j in &active[..position] {
+                                let n = family.loops.len() * (family.loops.len() + 1) / 2;
+                                if family.propagators[i].scalar_products[..n]
+                                    == family.propagators[j].scalar_products[..n]
+                                {
+                                    pair = [j, i];
+                                    break 'pairs;
+                                }
                             }
                         }
-                    }
-                    let [left, right] = pair;
-                    let mut combined = family.clone();
-                    combined.propagators[left] =
-                        combine(&family.propagators[left], &family.propagators[right], x)?;
-                    let mut target = integral.clone();
-                    target.0[left] = target.0[left]
-                        .checked_add(target.0[right])
-                        .ok_or_else(|| Error::Limit("combined FT power overflow".into()))?;
-                    target.0[right] = 0;
-                    let cache = options
-                        .cache_directory
-                        .as_ref()
-                        .map(|directory| -> Result<_> {
-                            Ok((
-                                directory,
-                                format!(
-                                    "ft-{}",
-                                    crate::cache::system_key(
-                                        &combined,
-                                        std::slice::from_ref(&target),
-                                        self.backend,
-                                        options
-                                    )?
-                                ),
-                            ))
-                        })
-                        .transpose()?;
-                    let stored = if let Some((directory, key)) = &cache {
-                        crate::cache::read_system(directory, key)?
-                    } else {
-                        None
-                    };
-                    let reduced = if let Some((reduced, _)) = stored {
-                        reduced
-                    } else {
-                        let session = crate::reduction::ReductionSession::new(self.backend);
-                        let build = if options.skip_reduction {
-                            crate::reduction::parameter_differential_system_skip_initial
-                        } else {
-                            crate::reduction::parameter_differential_system
-                        };
-                        let mut reduced =
-                            build(&session, &combined, &[target], x, 12, self.context)?;
-                        let refinement = if options.refine_basis {
-                            Some(crate::refine::refine_basis(
-                                &mut reduced,
-                                x,
-                                family.epsilon,
-                                32,
-                            )?)
+                        let [left, right] = pair;
+                        let mut combined = family.clone();
+                        combined.propagators[left] =
+                            combine(&family.propagators[left], &family.propagators[right], x)?;
+                        let mut target = integral.clone();
+                        target.0[left] = target.0[left]
+                            .checked_add(target.0[right])
+                            .ok_or_else(|| Error::Limit("combined FT power overflow".into()))?;
+                        target.0[right] = 0;
+                        let cache = options
+                            .cache_directory
+                            .as_ref()
+                            .map(|directory| -> Result<_> {
+                                Ok((
+                                    directory,
+                                    format!(
+                                        "ft-{}",
+                                        crate::cache::system_key(
+                                            &combined,
+                                            std::slice::from_ref(&target),
+                                            self.backend,
+                                            options
+                                        )?
+                                    ),
+                                ))
+                            })
+                            .transpose()?;
+                        let stored = if let Some((directory, key)) = &cache {
+                            crate::cache::read_system(directory, key)?
                         } else {
                             None
                         };
-                        if let Some((directory, key)) = cache {
-                            crate::cache::write_system(directory, &key, &reduced, &refinement)?;
+                        let reduced = if let Some((reduced, _)) = stored {
+                            reduced
+                        } else {
+                            let session = crate::reduction::ReductionSession::new(self.backend);
+                            let build = if options.skip_reduction {
+                                crate::reduction::parameter_differential_system_skip_initial
+                            } else {
+                                crate::reduction::parameter_differential_system
+                            };
+                            let mut reduced =
+                                build(&session, &combined, &[target], x, 12, self.context)?;
+                            let refinement = if options.refine_basis {
+                                Some(crate::refine::refine_basis(
+                                    &mut reduced,
+                                    x,
+                                    family.epsilon,
+                                    32,
+                                )?)
+                            } else {
+                                None
+                            };
+                            if let Some((directory, key)) = cache {
+                                crate::cache::write_system(directory, &key, &reduced, &refinement)?;
+                            }
+                            reduced
+                        };
+                        let z = Atom::var(x);
+                        let weight = z.clone().pow(i64::from(integral.0[left]) - 1)
+                            * (Atom::num(1) - &z).pow(i64::from(integral.0[right]) - 1);
+                        let mut matrix = reduced
+                            .matrix
+                            .iter()
+                            .map(|r| r.iter().cloned().chain([Atom::new()]).collect::<Vec<_>>())
+                            .collect::<Vec<_>>();
+                        let last = reduced
+                            .basis
+                            .iter()
+                            .map(|i| {
+                                (&weight * reduced.targets[0].get(i).cloned().unwrap_or_default())
+                                    .together()
+                                    .cancel()
+                            })
+                            .chain([Atom::new()])
+                            .collect();
+                        matrix.push(last);
+                        let child = combined;
+                        Ok(Arc::new(FtSystem {
+                            child,
+                            reduced,
+                            augmented: DifferentialSystem {
+                                variable: x,
+                                matrix,
+                            },
+                            powers: [integral.0[left], integral.0[right]],
+                        }))
+                    })();
+                    match built {
+                        Ok(system) => {
+                            claim.finish(system.clone())?;
+                            system
                         }
-                        reduced
-                    };
-                    let z = Atom::var(x);
-                    let weight = z.clone().pow(i64::from(integral.0[left]) - 1)
-                        * (Atom::num(1) - &z).pow(i64::from(integral.0[right]) - 1);
-                    let mut matrix = reduced
-                        .matrix
-                        .iter()
-                        .map(|r| r.iter().cloned().chain([Atom::new()]).collect::<Vec<_>>())
-                        .collect::<Vec<_>>();
-                    let last = reduced
-                        .basis
-                        .iter()
-                        .map(|i| {
-                            (&weight * reduced.targets[0].get(i).cloned().unwrap_or_default())
-                                .together()
-                                .cancel()
-                        })
-                        .chain([Atom::new()])
-                        .collect();
-                    matrix.push(last);
-                    let child = combined;
-                    let system = Arc::new(FtSystem {
-                        child,
-                        reduced,
-                        augmented: DifferentialSystem {
-                            variable: x,
-                            matrix,
-                        },
-                        powers: [integral.0[left], integral.0[right]],
-                    });
-                    claim.finish(system.clone())?;
-                    system
+                        Err(error) => {
+                            claim.fail(&error);
+                            return Err(error);
+                        }
+                    }
                 }
             };
             let mut ancestry = self.ancestry.clone();
@@ -847,5 +915,54 @@ mod tests {
                 "the waiting request ran none of the offered leaf searches"
             );
         });
+    }
+
+    #[test]
+    fn a_failed_system_reduction_is_remembered_for_waiting_requests() {
+        use std::sync::Barrier;
+        let backend = crate::RustRedBackend::default();
+        let context = RunContext::default();
+        let evaluator = FtEvaluator::new(&backend, &context);
+        let claim = evaluator.claim_system("failing").unwrap().err().unwrap();
+        let barrier = Barrier::new(5);
+        std::thread::scope(|scope| {
+            let handles = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        evaluator.claim_system("failing")
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            claim.fail(&Error::Limit("closure cap reached".into()));
+            for handle in handles {
+                match handle.join().unwrap() {
+                    Err(Error::Limit(msg)) => assert!(msg.contains("closure cap reached"), "{msg}"),
+                    Err(other) => panic!("expected cached Limit error, got {other:?}"),
+                    Ok(_) => panic!("expected cached Limit error, got Ok"),
+                }
+            }
+        });
+        assert_eq!(CLAIMS_HELD.get(), 0);
+        // Cancellation is NOT cached: a waiting request can reclaim the system.
+        let claim = evaluator.claim_system("cancelled").unwrap().err().unwrap();
+        claim.fail(&Error::Cancelled);
+        assert_eq!(CLAIMS_HELD.get(), 0);
+        let reclaimed = evaluator.claim_system("cancelled").unwrap().err().unwrap();
+        assert!(reclaimed.claimed);
+        drop(reclaimed);
+        assert_eq!(CLAIMS_HELD.get(), 0);
+    }
+
+    #[test]
+    fn match_radius_stays_above_its_floor_at_extreme_precision() {
+        let p = Precision::decimal(60).unwrap();
+        let eighth = p.scale(&p.i(1), 1, 8).re;
+        let radius = match_radius(eighth.clone(), 8, 3000);
+        assert!(radius > p.real(0), "match radius underflowed to zero");
+        let expected = Float::with_val(eighth.prec(), 8.0 * 1e-4) * &eighth;
+        assert_eq!(radius, expected);
     }
 }

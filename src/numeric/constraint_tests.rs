@@ -196,12 +196,15 @@ fn a_pivot_at_the_rounding_of_large_rows_is_rank_deficiency() {
         match result {
             Err(ConstraintFailure {
                 error: Error::IncompleteReduction(message),
-                ..
-            }) => assert!(message.contains("fix 1 of 2"), "{message}"),
+                refined_precision,
+            }) => {
+                assert!(message.contains("fix 1 of 2"), "{message}");
+                assert_eq!(refined_precision.map(|q| q.bits), Some(p.bits + 64));
+            }
             other => panic!("{other:?}"),
         }
     }
-    // The same rows at unit size keep their decisions: one pivot.
+    // The same rows at unit size keep their decisions: one pivot, no rounding hint.
     let unit = p.powi(&p.i(10), -50);
     let small = rows
         .iter()
@@ -212,7 +215,7 @@ fn a_pivot_at_the_rounding_of_large_rows_is_rank_deficiency() {
         solve_sparse_constraints(p, small, small_rhs, 2, 20),
         Err(ConstraintFailure {
             error: Error::IncompleteReduction(_),
-            ..
+            refined_precision: None,
         })
     ));
 }

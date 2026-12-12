@@ -620,6 +620,7 @@ pub(crate) fn solve_sparse_constraints(
     let mut row = 0;
     let mut pivots = Vec::new();
     let mut pivot_rows = Vec::new();
+    let mut rejected_at_rounding = false;
     for col in 0..columns {
         if row >= m {
             break;
@@ -680,6 +681,7 @@ pub(crate) fn solve_sparse_constraints(
                 }
             }
             let Some((pivot, _)) = fallback else {
+                rejected_at_rounding = true;
                 continue;
             };
             pivot
@@ -727,11 +729,16 @@ pub(crate) fn solve_sparse_constraints(
     }
     drop(blocks);
     if pivots.len() != columns {
-        return Err(Error::IncompleteReduction(format!(
-            "boundary data fix {} of {columns} constants",
-            pivots.len()
-        ))
-        .into());
+        let refined_precision = rejected_at_rounding
+            .then(|| p.bits.checked_add(64).map(|bits| Precision { bits }))
+            .flatten();
+        return Err(ConstraintFailure {
+            error: Error::IncompleteReduction(format!(
+                "boundary data fix {} of {columns} constants",
+                pivots.len()
+            )),
+            refined_precision,
+        });
     }
     let mut out = vec![p.zero(); columns];
     for (&j, &i) in pivots.iter().zip(&pivot_rows) {
@@ -764,6 +771,7 @@ fn solve_dense_constraints(
     let equations = (a.clone(), b.clone());
     let mut row = 0;
     let mut pivots = Vec::new();
+    let mut rejected_at_rounding = false;
     let tolerance = p.tolerance(check_digits);
     let mut magnitude = a
         .iter()
@@ -793,6 +801,7 @@ fn solve_dense_constraints(
                 })
                 .max_by(|&i, &j| p.norm(&a[i][col]).partial_cmp(&p.norm(&a[j][col])).unwrap())
             else {
+                rejected_at_rounding = true;
                 continue;
             };
             pivot
@@ -830,11 +839,16 @@ fn solve_dense_constraints(
         row += 1;
     }
     if pivots.len() != columns {
-        return Err(Error::IncompleteReduction(format!(
-            "boundary data fix {} of {columns} constants",
-            pivots.len()
-        ))
-        .into());
+        let refined_precision = rejected_at_rounding
+            .then(|| p.bits.checked_add(64).map(|bits| Precision { bits }))
+            .flatten();
+        return Err(ConstraintFailure {
+            error: Error::IncompleteReduction(format!(
+                "boundary data fix {} of {columns} constants",
+                pivots.len()
+            )),
+            refined_precision,
+        });
     }
     let mut out = vec![p.zero(); columns];
     for (i, &j) in pivots.iter().enumerate() {
