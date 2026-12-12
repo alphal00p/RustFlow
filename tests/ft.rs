@@ -431,3 +431,69 @@ fn an_endpoint_logarithm_at_the_rounding_of_its_constants_is_resolved_with_more_
     let p = Precision::decimal(50).unwrap();
     assert!(p.close(&value, &reference, 40), "{value} != {reference}");
 }
+
+/// The fit's concurrent samples share one evaluator and reach the same
+/// Feynman-parameter systems together. A request for a system that another
+/// worker is reducing waits for that reduction instead of repeating it next
+/// to it (D2877 of L5_g8_lambda0 ran the same searches once per sample).
+#[test]
+fn concurrent_requests_reduce_a_feynman_parameter_system_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counting {
+        inner: RustRedBackend,
+        calls: AtomicUsize,
+    }
+    impl reduction::ReductionBackend for Counting {
+        fn identity(&self) -> String {
+            self.inner.identity()
+        }
+        fn reduce(
+            &self,
+            family: &IntegralFamily,
+            targets: &[Integral],
+            context: &RunContext,
+        ) -> Result<reduction::Reduction> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // Long enough for every thread to request the system meanwhile.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.inner.reduce(family, targets, context)
+        }
+    }
+    let counting = || Counting {
+        inner: RustRedBackend::default(),
+        calls: AtomicUsize::new(0),
+    };
+    let family = bubble();
+    let target = Integral(vec![1, 1]);
+    let eps = Rational::from((1, 10));
+    let options = FlowOptions::default();
+    let context = RunContext::default();
+    let alone = counting();
+    let expected = ft::FtEvaluator::new(&alone, &context)
+        .evaluate(&family, &target, &eps, &options)
+        .unwrap();
+    let single = alone.calls.load(Ordering::SeqCst);
+    assert!(single > 0);
+
+    let shared = counting();
+    let evaluator = ft::FtEvaluator::new(&shared, &context);
+    let values = std::thread::scope(|scope| {
+        let handles = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    evaluator
+                        .evaluate(&family, &target, &eps, &options)
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(shared.calls.load(Ordering::SeqCst), single);
+    for value in values {
+        assert_eq!(value.to_string(), expected.to_string());
+    }
+}

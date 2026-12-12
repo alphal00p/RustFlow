@@ -72,6 +72,12 @@ pub(crate) enum Path {
     FeynmanParameterIntegral,
     /// ... repeated with more guard digits for an ambiguous endpoint bucket.
     FeynmanParameterRetry,
+    /// A Feynman-parameter differential system reduced (or read from the
+    /// reduction cache) for the fit's evaluator.
+    FeynmanParameterSystem,
+    /// ... requested while another worker was reducing it: the request
+    /// waited for that reduction instead of repeating it.
+    FeynmanParameterSystemWait,
     /// An ordinary evaluation repeated with more arithmetic digits.
     EvaluationRetry,
     /// An ambiguous divergent endpoint bucket resolved as a numerical zero.
@@ -148,7 +154,7 @@ impl PathLedger {
              stream lanes {} fixed-width, {} MPFR; \
              infinity starts {} outer (checked to digits+8), {} nearer (checked to the transport tolerance); \
              {} region plans (at most {} regions from {} routing candidates), {} refined boundary matches, {} pivots at rounding noise; \
-             {} Feynman-parameter integrals ({} repeated with more guard digits); \
+             {} Feynman-parameter integrals ({} repeated with more guard digits; {} systems reduced, {} waits for a system in reduction); \
              {} evaluation precision retries; ambiguous endpoint buckets {} zero, {} retried, {} rejected, {} sealed failures",
             c(TaylorFixed),
             c(TaylorMpfrWidth) + c(TaylorMpfrRange),
@@ -177,6 +183,8 @@ impl PathLedger {
             c(RankAtRoundingNoise),
             c(FeynmanParameterIntegral),
             c(FeynmanParameterRetry),
+            c(FeynmanParameterSystem),
+            c(FeynmanParameterSystemWait),
             c(EvaluationRetry),
             c(DivergenceZero),
             c(DivergenceRetry),
