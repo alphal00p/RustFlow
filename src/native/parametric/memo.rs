@@ -38,13 +38,14 @@ use symbolica::prelude::{Integer, Rational};
 
 /// Everything one reduction session retains in its native tables, including
 /// the bound source, container capacities and per-entry metadata. Sixteen
-/// simultaneous preparations can therefore retain at most 16 times this. The
-/// charge is conservative: every polynomial pays for its own copy of the
-/// variable context that an artifact's polynomials share, so the tables hold
-/// about half of it (D186: 268 MB charged, 126 MB released when the session
-/// drops). Charging the context once per artifact under this cap doubles the
-/// real footprint without a measurable speedup; under half the cap it changes
-/// the admission mix and was slower in three of four D186 runs.
+/// simultaneous preparations can therefore retain at most 16 times this.
+/// Rule sets are kept packed and charged their packed size, which is close
+/// to their real bytes: a memo at this cap holds about this much. (Sets that
+/// stay plain are still charged conservatively, every polynomial paying for
+/// its own copy of the variable context its artifact's polynomials share.
+/// When all sets were plain the tables held about half of the charge: D186,
+/// 268 MB charged, 126 MB released when the session dropped.) D186's largest
+/// family charges 64 MB packed, far below the cap.
 pub(crate) const MAX_SESSION_BYTES: usize = 256 * 1024 * 1024;
 /// Largest single retained artifact: one ray vector, one generic domain or
 /// one rule-bearing batch. Larger results stay local to their solve.

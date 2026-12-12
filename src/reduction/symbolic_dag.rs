@@ -162,6 +162,9 @@ struct DagEntry {
     memo: Mutex<Option<Arc<crate::native::RayMemo>>>,
     // Table tick of the last raw search that took the memo.
     memo_use: AtomicU64,
+    // Whether a memo of this family was dropped: a raw search that then
+    // starts with a new one repeats searches the dropped one had kept.
+    memo_dropped: AtomicBool,
 }
 
 /// Replay costs of one family's target sets.
@@ -342,14 +345,13 @@ impl DagEntry {
         Ok(())
     }
 
-    /// The search memo of this family's raw searches.
-    fn search_memo(&self) -> Result<Arc<crate::native::RayMemo>> {
-        Ok(self
-            .memo
-            .lock()
-            .map_err(poisoned)?
-            .get_or_insert_with(Default::default)
-            .clone())
+    /// The search memo of this family's raw searches, and whether it is a
+    /// new one in place of one that was dropped (the search then repeats
+    /// what the dropped memo had kept).
+    fn search_memo(&self) -> Result<(Arc<crate::native::RayMemo>, bool)> {
+        let mut memo = self.memo.lock().map_err(poisoned)?;
+        let again = memo.is_none() && self.memo_dropped.load(Ordering::Relaxed);
+        Ok((memo.get_or_insert_with(Default::default).clone(), again))
     }
 
     /// Bytes charged to the family's search memo.
@@ -364,7 +366,9 @@ impl DagEntry {
 
     /// Release the search memo, with the family's evicted graph.
     fn forget_memo(&self) -> Result<()> {
-        self.memo.lock().map_err(poisoned)?.take();
+        if self.memo.lock().map_err(poisoned)?.take().is_some() {
+            self.memo_dropped.store(true, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -413,6 +417,10 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> Error {
 pub(crate) struct DagStats {
     pub(crate) builds: usize,
     pub(crate) extensions: usize,
+    /// Builds and extensions that started with a new search memo after the
+    /// family's memo was dropped: they repeat searches it had kept. The
+    /// cost of [`MAX_IDLE_MEMO_BYTES`] shows here.
+    pub(crate) memo_restarts: usize,
     pub(crate) replays: usize,
     pub(crate) modular_replays: usize,
     pub(crate) modular_declines: usize,
@@ -1095,7 +1103,7 @@ impl<'a> DagBackend<'a> {
         let overrides_before = crate::native::probe_override_events();
         // Every raw search of the family shares one memo, not the requesting
         // sample's session memo.
-        let memo = entry.search_memo()?;
+        let (memo, memo_again) = entry.search_memo()?;
         entry
             .memo_use
             .store(self.dags.tick.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
@@ -1129,6 +1137,7 @@ impl<'a> DagBackend<'a> {
             } else {
                 stats.builds += 1;
             }
+            stats.memo_restarts += usize::from(memo_again);
         });
         let (graphs, total) = self.dags.evict(entry)?;
         if added >= TRIM_RULES {
@@ -1136,7 +1145,7 @@ impl<'a> DagBackend<'a> {
         }
         context.emit(Progress::Stage {
             name: format!(
-                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}",
+                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}{}",
                 if extending { "extended" } else { "built" },
                 entry.label,
                 fiber.value,
@@ -1149,6 +1158,11 @@ impl<'a> DagBackend<'a> {
                 total as f64 / 1e6,
                 dag.graph.distinct_coefficients(),
                 memo.report(),
+                if memo_again {
+                    " (a new memo: the family's earlier one was dropped, its searches are repeated)"
+                } else {
+                    ""
+                },
             ),
         })?;
         Ok(dag)

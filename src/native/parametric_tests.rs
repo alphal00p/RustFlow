@@ -995,3 +995,275 @@ fn extreme_terms_and_variable_maps_pack_exactly_and_wide_maps_stay_plain() {
     let empty = RuleSet::<9>::pack(Vec::new());
     assert!(empty.is_packed() && empty.is_empty());
 }
+
+/// Strict equality of a decoded polynomial: equal map, the same Integer
+/// variant and value for every coefficient, the same exponent vector.
+fn strictly_same(a: &CoefficientPolynomial, b: &CoefficientPolynomial) {
+    assert_eq!(a.variables(), b.variables());
+    assert_eq!(a.nvars(), b.nvars());
+    assert_eq!(a.coefficients.len(), b.coefficients.len());
+    for (x, y) in a.coefficients.iter().zip(&b.coefficients) {
+        assert_eq!(std::mem::discriminant(x), std::mem::discriminant(y), "{x} {y}");
+        assert_eq!(x, y);
+    }
+    assert_eq!(a.exponents, b.exponents);
+}
+
+fn strictly_same_rules(plain: &[SectorRule<9>], packed: &RuleSet<9>) -> usize {
+    let mut n = 0;
+    assert_eq!(plain.len(), packed.len());
+    for (rule, packed) in plain.iter().zip(packed.iter()) {
+        assert_eq!(packed.branch_count(), rule.exceptions.branches.len());
+        for (b, branch) in rule.exceptions.branches.iter().enumerate() {
+            let decoded = packed.branch(b).collect::<Vec<_>>();
+            assert_eq!(decoded.len(), branch.len());
+            for (p, q) in branch.iter().zip(&decoded) {
+                strictly_same(p, q);
+                n += 1;
+            }
+        }
+        assert_eq!(packed.rhs_len(), rule.candidate.rhs.len());
+        for (j, term) in rule.candidate.rhs.iter().enumerate() {
+            assert_eq!(packed.rhs_integral(j), term.integral);
+            strictly_same(&term.coefficient.numerator, &packed.numerator(j));
+            strictly_same(&term.coefficient.denominator, &packed.denominator(j));
+            n += 2;
+        }
+    }
+    n
+}
+
+fn boundary_context(tag: &str, n: usize) -> CoefficientPolynomial {
+    let symbols = (0..n)
+        .map(|i| {
+            symbolica::poly::PolyVariable::Symbol(symbol!(&format!(
+                "parametric_tests::boundary_{tag}_{i}"
+            )))
+        })
+        .collect::<Vec<_>>();
+    MultivariatePolynomial::new(&Z, None, Arc::new(symbols))
+}
+
+fn boundary_coefficients() -> Vec<Integer> {
+    let mut singles: Vec<i64> = vec![0, 1, -1, i64::MAX, i64::MAX - 1, i64::MIN, i64::MIN + 1];
+    for bits in [6u32, 7, 13, 14, 20, 21, 27, 28, 31, 32, 34, 35, 41, 42, 48, 49, 55, 56, 62] {
+        let v = 1i64 << bits;
+        singles.extend([v - 1, v, v + 1, -v + 1, -v, -v - 1]);
+    }
+    let mut all = singles.into_iter().map(Integer::Single).collect::<Vec<_>>();
+    let m = Integer::from(i64::MAX);
+    let large = &(&m * &m) * &m;
+    assert!(matches!(large, Integer::Large(_)));
+    all.extend([
+        Integer::from(i64::MAX as i128 + 1),
+        Integer::from(i64::MIN as i128 - 1),
+        Integer::from(i128::MAX),
+        Integer::from(i128::MIN),
+        large.clone(),
+        -large,
+    ]);
+    assert!(all.iter().any(|c| matches!(c, Integer::Double(_))));
+    all
+}
+
+/// Encoding boundaries: every coefficient width, both wide variants, wide
+/// table indices and term counts beyond one varint byte, every exponent
+/// width, terms with no and with all exponents nonzero, 0/1/255/256
+/// variables, zero polynomials and empty branches.
+#[test]
+fn packed_boundaries_round_trip() {
+    let sources = setup();
+    let base = rule(&sources, -1);
+    let coefficients = boundary_coefficients();
+    let exps = [1u16, 2, 127, 128, 255, 256, 16383, 16384, u16::MAX - 1, u16::MAX];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let mut rules = Vec::new();
+    let sizes = [0usize, 1, 2, 12, 255, 256];
+    for &nvars in &sizes {
+        let zero = boundary_context(&format!("v{nvars}"), nvars);
+        assert_eq!(zero.nvars(), nvars);
+        let mut polys = vec![zero.clone()];
+        // One term per coefficient, sparse random exponents.
+        for c in &coefficients {
+            let mut p = zero.clone();
+            p.coefficients.push(c.clone());
+            let mut e = vec![0u16; nvars];
+            for _ in 0..next(4) {
+                if nvars > 0 {
+                    e[next(nvars)] = exps[next(exps.len())];
+                }
+            }
+            p.exponents.extend(e);
+            polys.push(p);
+        }
+        // Many terms: term count and wide index beyond one varint byte.
+        let mut many = zero.clone();
+        for t in 0..700 {
+            many.coefficients
+                .push(coefficients[t % coefficients.len()].clone());
+            let mut e = vec![0u16; nvars];
+            if nvars > 0 {
+                e[t % nvars] = exps[t % exps.len()];
+                e[(t * 7 + 3) % nvars] = exps[(t / 3) % exps.len()];
+            }
+            many.exponents.extend(e);
+        }
+        polys.push(many);
+        // Every exponent nonzero, and none.
+        let mut full = zero.clone();
+        full.coefficients.push(Integer::Single(-129));
+        full.exponents
+            .extend((0..nvars).map(|v| exps[v % exps.len()]));
+        full.coefficients.push(Integer::Single(i64::MIN));
+        full.exponents.extend(std::iter::repeat_n(u16::MAX, nvars));
+        full.coefficients.push(Integer::Single(5));
+        full.exponents.extend(std::iter::repeat_n(0, nvars));
+        polys.push(full);
+        let mut r = copy(&base);
+        let reversed = polys.iter().rev().cloned().collect::<Vec<_>>();
+        r.exceptions.branches = vec![polys.clone(), vec![], reversed.clone(), vec![zero.clone()]];
+        r.candidate.rhs = polys
+            .iter()
+            .zip(&reversed)
+            .map(|(n, d)| Term {
+                integral: base.candidate.rhs[0].integral,
+                coefficient: RationalPolynomial {
+                    numerator: n.clone(),
+                    denominator: d.clone(),
+                },
+            })
+            .collect();
+        rules.push(r);
+    }
+    // Wide-table indices beyond two varint bytes.
+    {
+        let zero = boundary_context("wide", 1);
+        let mut p = zero.clone();
+        for t in 0..20_000usize {
+            p.coefficients.push(Integer::from(i64::MAX as i128 + 1 + t as i128));
+            p.exponents.push((t % 65_535) as u16 + 1);
+        }
+        let mut r = copy(&base);
+        r.exceptions.branches = vec![vec![p]];
+        r.candidate.rhs.clear();
+        rules.push(r);
+    }
+    // A rule without branches or RHS between rules that have them.
+    let mut bare = copy(&base);
+    bare.candidate.rhs.clear();
+    rules.insert(2, bare);
+    let packed = RuleSet::pack(rules.iter().map(copy).collect());
+    assert!(packed.is_packed());
+    let (maps, wide) = packed.tables().unwrap();
+    assert_eq!(maps, sizes.len() + 1);
+    assert!(wide > 16384, "{wide}");
+    let n = strictly_same_rules(&rules, &packed);
+    assert_packs(&rules, &packed);
+    assert!(n > 2000, "{n}");
+    for (rule, packed) in rules.iter().zip(packed.iter()) {
+        let vars = |k: usize| rule.exceptions.branches.first().map(|b| b[k].variables().clone());
+        if let Some(variables) = vars(0) {
+            assert!(!packed.mismatches(variables.as_slice()));
+            assert!(packed.mismatches(sources.coefficient_variables()));
+        }
+    }
+}
+
+/// 256 distinct variable maps pack (map index 255 round-trips); the 257th,
+/// met after 256 polynomials were already encoded, keeps the set plain.
+#[test]
+fn sets_of_256_maps_pack_and_257_stay_plain() {
+    let sources = setup();
+    let base = rule(&sources, -1);
+    let poly = |i: usize| {
+        let mut p = boundary_context(&format!("m{i}"), 1 + i % 3);
+        p.coefficients.push(Integer::Single(i as i64 - 128));
+        p.exponents.extend(std::iter::repeat_n(i as u16 + 1, 1 + i % 3));
+        p
+    };
+    // The rule's RHS denominator adds the sources' own map to `count`.
+    for count in [254usize, 255, 256, 300] {
+        let mut r = copy(&base);
+        r.exceptions.branches = vec![(0..count).map(poly).collect()];
+        // The last map is used again at the very end.
+        r.candidate.rhs[0].coefficient.numerator = poly(count - 1);
+        let plain = vec![copy(&r)];
+        let set = RuleSet::pack(vec![r]);
+        assert_eq!(set.is_packed(), count + 1 <= 256, "{count}");
+        assert_eq!(set.len(), 1);
+        if count + 1 <= 256 {
+            assert_eq!(set.tables().unwrap().0, count + 1);
+            strictly_same_rules(&plain, &set);
+        } else {
+            assert!(set.iter().all(|rule| matches!(rule, RuleRef::Plain(_))));
+            assert_eq!(set.plain().unwrap().len(), 1);
+            let kept = &set.plain().unwrap()[0];
+            assert_eq!(kept.exceptions, plain[0].exceptions);
+            assert_eq!(kept.candidate.rhs, plain[0].candidate.rhs);
+        }
+    }
+}
+
+/// A scan of a packed set finds the same first rule as a scan of the plain
+/// set, on searched rays: same result, or the same miss or error.
+#[test]
+fn packed_sets_scan_like_plain_sets() {
+    let sources = setup();
+    let solver = SectorSolver::new(&sources, sector(), SectorConfig::default()).unwrap();
+    let (mut applied, mut missed) = (0, 0);
+    for seed in [
+        [-3, 2, 0, 0, 2, 0, 2, 0, 0],
+        [-1, 1, 0, 0, 3, 0, 2, 0, 0],
+        [0, 2, 0, -1, 2, 0, 2, 0, 0],
+    ] {
+        let ray = Bank::ray_of(&solver, seed);
+        let (searched, _) = memo::solve_domains_checked(
+            &solver,
+            vec![CoordinateCase::new(ray).unwrap().into()],
+            SectorSolveOptions {
+                symbolic: SearchOptions {
+                    max_depth: Some(3),
+                    ..Default::default()
+                },
+                numerical_depth: 3,
+                max_symbolic_cases: Some(32),
+                ..Default::default()
+            },
+        );
+        let rules = searched.unwrap().rules;
+        let plain: RuleSet<9> = rules.iter().map(copy).collect::<Vec<_>>().into();
+        let packed = RuleSet::pack(rules.iter().map(copy).collect());
+        assert!(packed.is_packed() && !plain.is_packed());
+        // The position of the first applying rule, rule by rule.
+        let first = |set: &RuleSet<9>, target| {
+            set.iter()
+                .position(|rule| matches!(apply(rule, target, &sources, &solver), Ok(Some(_)) | Err(_)))
+        };
+        for active in 0..125 {
+            let a = |k: i16| 1 + (active / 5i16.pow(k as u32)) % 5;
+            let mut target = seed;
+            (target[1], target[4], target[6]) = (a(0), a(1), a(2));
+            assert_eq!(first(&plain, target), first(&packed, target));
+            match (
+                apply_first(&plain, target, &sources, &solver),
+                apply_first(&packed, target, &sources, &solver),
+            ) {
+                (Ok(Some(a)), Ok(Some(b))) => {
+                    assert_eq!(a.terms, b.terms);
+                    assert_eq!(a.conditions, b.conditions);
+                    applied += 1;
+                }
+                (Ok(None), Ok(None)) => missed += 1,
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                _ => panic!("plain and packed scans differ at {target:?}"),
+            }
+        }
+    }
+    assert!(applied > 50, "applied {applied}, missed {missed}");
+}

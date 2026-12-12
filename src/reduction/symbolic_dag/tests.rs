@@ -2180,3 +2180,74 @@ fn a_gated_replay_parks_waits_lays_out_again_and_replays_the_same_rows() {
     let stats = dags.stats();
     assert_eq!((stats.large_replays, stats.replay_waits), (2, 1));
 }
+
+/// A family extended after its idle search memo was dropped (memo budget 0)
+/// holds the same raw graph, number for number, and gives the same
+/// reductions as the family extended with its memo kept (which answers part
+/// of the extension from the memo); the table counts the extension that
+/// repeated searches.
+#[test]
+fn an_extension_after_a_dropped_memo_builds_the_same_graph() {
+    let inner = backend();
+    let profile = inner.native_dag_profile().unwrap();
+    let context = RunContext::default();
+    let entry_of = |dags: &SymbolicDags, name: &str| {
+        let entries = dags.entries.lock().unwrap();
+        entries
+            .values()
+            .flatten()
+            .find(|(f, _, _)| f.name == name)
+            .map(|(_, _, e)| e.clone())
+            .unwrap()
+    };
+    let first_targets = vec![
+        Integral(vec![2, 1, 1, -1, 0]),
+        Integral(vec![1, 2, 1, 0, -1]),
+    ];
+    let later_targets = vec![
+        Integral(vec![3, 1, 1, -1, 0]),
+        Integral(vec![2, 2, 1, -1, -1]),
+        Integral(vec![1, 2, 2, 0, -1]),
+        Integral(vec![2, 1, 2, -2, 0]),
+    ];
+    let mut seen = Vec::new();
+    for budget in [0, usize::MAX] {
+        let mut dags = SymbolicDags::new(1, usize::MAX);
+        dags.memo_budget = budget;
+        let dags = Arc::new(dags);
+        let reduce = |family: &IntegralFamily, epsilon: (i64, i64), targets: &[Integral]| {
+            DagBackend::new(&inner, profile, Rational::from(epsilon), dags.clone())
+                .reduce(family, targets, &context)
+                .unwrap()
+        };
+        let a = reduce(&sunrise(), (1, 10), &first_targets);
+        reduce(&sunset(), (1, 5), &[Integral(vec![2, 2, 1])]);
+        let first = entry_of(&dags, &sunrise().name);
+        let kept = first.memo.lock().unwrap().clone();
+        let hits_before = kept.as_ref().map(|memo| {
+            let t = memo.telemetry();
+            t.rays.hits + t.generic.hits + t.batches.hits
+        });
+        let extensions = dags.stats().extensions;
+        let b = reduce(&sunrise(), (1, 10), &later_targets);
+        assert_eq!(dags.stats().extensions, extensions + 1);
+        let hits = kept.as_ref().map(|memo| {
+            let t = memo.telemetry();
+            t.rays.hits + t.generic.hits + t.batches.hits
+        });
+        let dag = first.current().unwrap().unwrap();
+        seen.push((kept.is_some(), hits_before, hits, dag, a, b, dags.stats().memo_restarts));
+    }
+    let (dropped, kept) = (&seen[0], &seen[1]);
+    assert!(!dropped.0 && kept.0);
+    // The extension that started without the memo it once had is counted.
+    assert_eq!((dropped.6, kept.6), (1, 0));
+    // The kept memo answered part of the extension; the dropped one could not.
+    assert!(kept.2.unwrap() > kept.1.unwrap(), "the extension took nothing from the memo");
+    assert_eq!(dropped.3.graph, kept.3.graph);
+    for (x, y) in [(&dropped.4, &kept.4), (&dropped.5, &kept.5)] {
+        assert_eq!(x.rules, y.rules);
+        assert_eq!(x.residuals, y.residuals);
+        assert_eq!(x.nonzero_conditions, y.nonzero_conditions);
+    }
+}
