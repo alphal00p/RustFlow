@@ -129,7 +129,9 @@ bound on the grids below. Any other value is refused before work starts. A
 graph result writes `fit_window` (the accepted narrow window) and
 `epsilon_fit`: the `requested` design, the proven `pole_bound`, the
 `requested_window`, `accepted_by` and every grid batch (`attempts`, each with
-its window or attempt, `nodes`, `radii`, `digits` and `outcome`). See
+its window or attempt, `nodes`, `radii`, `digits` and `outcome`; a pair that
+repeats a rejected window on more nodes for its union fit also writes
+`"union_retry": true`). See
 [`epsilon-reconstruction.md`](epsilon-reconstruction.md).
 
 `rustflow fit-plan INPUT.json` prints the first grid batch a graph fit would

@@ -44,8 +44,9 @@ differently on the two radii, and the union fit, which fits every power from
 `b`, sees it: the pair is rejected and the next pair fits the window from the
 deepest pole the union fit found relevant (or, if that pair would cost more
 than half of the wide design's first two attempts, the same window on a ten
-times smaller radius with more digits). A second rejected pair hands the fit
-to the wide design. The value is never wrong; the cost is the second batch of
+times smaller radius with more digits; a rejection that only the proven bound
+itself caused takes a union retry first, see "Above four loops"). A second
+rejected pair hands the fit to the wide design. The value is never wrong; the cost is the second batch of
 grids, sized for the wider window (for example 12 + 12 nodes for
 `epsilon^-4..epsilon^0`). The samples of the first pair are not refitted with
 the wider window: extracting one more pole power from samples at radius `r`
@@ -79,7 +80,8 @@ dict): the `requested` design, the proven `pole_bound`, the
 every grid batch in order with its window, nodes, radii, digits and
 outcome (`accepted`, `rejected` with the relevant power and the
 disagreement in digits, `unconfirmed` for a wide attempt without an agreeing
-predecessor, `failed` with the error, or `skipped`). A receipt therefore
+predecessor, `failed` with the error, or `skipped`); a union retry (see
+"Above four loops") also writes `"union_retry": true`. A receipt therefore
 shows whether `n` was confirmed (one accepted pair on the requested window)
 or corrected (a wider accepted window, or the wide design). `fit_window` is
 the accepted window; it is absent after the wide design.
@@ -103,53 +105,93 @@ therefore exact at five loops and conservative at four, and the compact
 grids' `10^-0.8` (0.158) is optimistic at five loops; at 20 digits it rounds
 to the same 1/5000 first radius that `1/10` gives, and the wide five-loop
 fits measured (D2875, D2937, D2947, D2948) were accepted at their second
-20-node attempt. Neither constant was made a function of the loop count:
-the radius sets only how quickly a pair is accepted, while the acceptance
+20-node attempt. Neither constant depends on the loop count for a first pair
+(only the union retry below takes the loop count's singularity): the radius
+sets only how quickly a pair is accepted, while the acceptance
 compares two radii and the union fit, so a singularity closer than assumed
 leads to a rejected pair and a retry
 (`a_regulator_singularity_near_the_origin_is_never_accepted_wrongly`).
 
-Six loops (`b = -12`) is where the narrow design stops paying. No six-loop
-graph was run; for a synthetic integrand with poles to `epsilon^-2` and a
-singularity at `1/10` (`1/6` and `1/8` behave alike) the first pair (10 + 10 nodes at 20 digits) is always
-rejected, whatever radius or margin: the union fit's truncation of its
-deepest omitted powers on the first radius, times their leak into the window
-on the second, exceeds a quarter tolerance by about 1.4 digits, and that
-margin shrinks like `(45/8)^|k|` with the omitted power `k`. The fit then
-skips the second pair (it would cost more than half the wide design) and
-the wide design accepts at its second attempt on legacy grids (32 and 36
-nodes at 144 and 188 digits). Values stay correct; the cost is the rejected
-pair and the larger wide grids. Thirteen powers exceed the compact grids'
-twelve (`COMPACT_MAX_WIDTH`), so six loops always uses the legacy wide
-grids. Eight spare union nodes instead of six would accept six loops on one
-12 + 12 pair, but they would also turn the four-loop pair from 8 + 8 into
-10 + 10 nodes, and seven loops (`1/14`) falls back even with twelve. The
-test `deeper_pole_bounds_keep_their_values_and_five_loops_keeps_one_pair`
-pins this behaviour from four to seven loops.
+From six loops (`b = -12`) a first narrow pair whose omitted powers vanish
+is rejected anyway: the union fit's truncation of its deepest omitted powers
+on the first radius, times their leak into the window on the second, exceeds
+a quarter tolerance (by about 1.4 digits at six loops and 20 digits), and the
+leak grows like `(45/8)^|k|` with the omitted power `k`. The rejection names
+the proven bound as its relevant power. A pair widened to the bound costs more
+than half the wide design at most requests (at six loops it is affordable at
+15 digits, not at 10 or from 20), so the fit used to go to the wide design,
+on legacy grids (thirteen powers exceed the compact grids'
+twelve, `COMPACT_MAX_WIDTH`): 32 + 36 nodes at six loops and 20 digits, 88
+samples with the rejected pair. Eight spare union nodes instead of six would
+accept six loops on one 12 + 12 pair, but they would also turn the four-loop
+pair from 8 + 8 into 10 + 10 nodes, and seven loops (`1/14`) falls back even
+with twelve, so first pairs keep `max(8, 2w + 2, ceil((P + 6)/2))` nodes.
 
-Sizing the union nodes from a model of that check was tried and dropped. The
-model takes the union fit's truncation from `|c_p| <= |c_j| R^(j-p)` through
-the exact aliases of its nodes, multiplies by the second grid's leak and
-compares with a quarter tolerance; a pair whose model fails takes two more
-nodes per grid. On the integrand above it accepts six loops at 10, 15, 20 and
-40 digits on one 12 + 12 pair, but its error is larger than the gap it would
-have to resolve. It is about two digits optimistic for a triple singularity
-at `R` (the `(k+1)(k+2)/2` growth and a vanishing `c_-1`), so six loops at 25
-and 30 digits pass it on 10 + 10 nodes and are still rejected, and seven and
-eight loops at 20 digits are rejected on the pairs it sizes (14 + 14 at
-`R = 1/14`, 16 + 16). At the same time it fails pairs that are sized and used
-today: five-loop `narrow:1` pairs to `epsilon^0` by 0.3 to 0.4 digits at about
-a third of the digit requests (19, 23 and 26 digits among them; not 20), and
-five-loop pairs to `epsilon^2` by up to 1.9 digits, while four-loop
-`narrow:1` passes by only 0.32. No threshold keeps every four- and five-loop
-pair and still accepts seven and eight loops at once, so the node count stays
-`max(8, 2w + 2, ceil((P + 6)/2))`. The nearest singularity as a function of
-the loop count and dimension (`1/(2l)` for odd `l D0`, `1/l` for even `l D0`,
-nearest over `l <= L`, never assumed farther than `1/10`) was dropped with it:
-it changes nothing up to six loops in `d = 3 - 2 epsilon` and only acts on the
-first pairs of seven and more loops, whose rejection comes from the union
-check. A retry of a pair whose union check failed with more nodes on the same
-window, instead of the wide design, would leave every first pair unchanged.
+Such a pair is now retried once on the same window with more nodes, a *union
+retry* (`NarrowPair::union_retry`), when the union fit flagged the proven bound
+itself, the two grids agreed on the window, and every omitted power the union
+fit estimated lies below the zero tolerance, so that its truncation, not a
+pole, explains the estimates. A widened pair that is affordable still comes
+first; the retry takes the place of the smaller radius and of the wide
+design. Its node count is the fewest, at least two more per grid, for which
+a model of the union check passes with two digits to spare after adding how
+far the rejected pair's measured excess exceeded the model. The model takes
+the union fit's truncation from `|c_p| <= |c_j| R^(j-p)` through the exact
+aliases of all its nodes; an omitted power so estimated, times the second
+grid's leak `G_B(k -> j)`, is compared with a quarter of `c_j`'s tolerance,
+and the union fit's own window coefficients with the tolerance. Its radius is
+sized like a first pair's, for the nearest regulator singularity of the loop
+count and dimension (`epsilon::singularity_digits`): an `l`-loop subgraph has
+Gamma poles at `epsilon = (l D0 - 2m)/(2l)`, the nearest at `1/(2l)` for odd
+`l D0` and `1/l` for even `l D0`; the nearest over `l <= L` is taken, never
+farther than `1/10`. In `d = 3 - 2 epsilon` that is `1/10` up to six loops and
+`1/14` at seven and eight; in `d = 4 - 2 epsilon` `1/10` up to ten loops. The
+acceptance is unchanged: a retry is accepted only as any pair is, and a
+rejected retry hands the fit to the wide design. A pole at the bound above
+the zero tolerance is measured by the union fit and is never retried.
+
+First pairs use neither the model nor the loop count's singularity, so every
+first batch (`first_fit_batch`, `rustflow fit-plan`) and every fit accepted
+at its first pair is what it was before the retry. On the synthetic
+integrand `(3 - i)/epsilon^2 + (-2 + 5i)/(1 - epsilon/R)^3` in
+`d = 3 - 2 epsilon` (test options, interpolation margin 32) the samples of
+the default design are, before and with the retry:
+
+| loops, `R` | 10 digits | 15 | 20 | 25 | 30 | 40 |
+|---|---|---|---|---|---|---|
+| 4, 1/6 | 16, 16 | 16, 16 | 16, 16 | 16, 16 | 16, 16 | 16, 16 |
+| 5, 1/10 | 20, 20 | 20, 20 | 20, 20 | 20, 20 | 20, 20 | 20, 20 |
+| 6, 1/10 | 88 wide, 44 | 76, 76 | 88 wide, 44 | 88 wide, 44 | 88 wide, 44 | 88 wide, 44 |
+| 7, 1/14 | 88, 88 | 92 wide, 56 | 92 wide, 52 | 92 wide, 52 | 92 wide, 52 | 92 wide, 52 |
+| 8, 1/14 | 120 wide, 64 | 120 wide, 64 | 120 wide, 60 | 120 wide, 60 | 120 wide, 56 | 120 wide, 56 |
+
+Every power is correct to the requested digits in every case. The retries
+take 12 + 12 nodes at six loops, 14 + 14 or 16 + 16 at seven and 16 + 16 to
+20 + 20 at eight, and cost 13 to 21 percent of the fits they replace
+(modelled as nodes times digits squared). Six loops at 15 digits and seven at
+10 accept a widened pair as before (28 + 28 and 32 + 32 nodes). No six- to
+eight-loop graph was run. The tests
+`deeper_pole_bounds_keep_their_values_and_retry_the_union_from_six_loops`
+(four to eight loops), `a_genuine_pole_at_the_bound_is_never_retried_away`
+and `the_planned_first_batch_is_the_one_the_fit_evaluates` (the first batches
+of three to eight loops) pin this behaviour.
+
+Sizing the first pair's union nodes from the same model was tried before the
+retry and dropped. On the integrand above it accepts six loops at 10, 15, 20
+and 40 digits on one 12 + 12 pair, but its error is larger than the gap it
+would have to resolve. It is about two digits optimistic for a triple
+singularity at `R` (the `(k+1)(k+2)/2` growth and a vanishing `c_-1`), so six
+loops at 25 and 30 digits pass it on 10 + 10 nodes and are still rejected,
+and seven and eight loops at 20 digits are rejected on the pairs it sizes
+(14 + 14 at `R = 1/14`, 16 + 16). At the same time it fails pairs that are
+sized and used today: five-loop `narrow:1` pairs to `epsilon^0` by 0.3 to 0.4
+digits at about a third of the digit requests (19, 23 and 26 digits among
+them; not 20), and five-loop pairs to `epsilon^2` by up to 1.9 digits, while
+four-loop `narrow:1` passes by only 0.32. No threshold keeps every four- and
+five-loop pair and still accepts seven and eight loops at once. The retry
+avoids both problems: it runs only after a rejection that the first pair's
+model never sees, and the rejected pair's measured excess corrects the
+model's optimism.
 
 ## Profiles of the wide design
 

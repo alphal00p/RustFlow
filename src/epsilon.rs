@@ -6,7 +6,7 @@ use symbolica::prelude::*;
 
 mod narrow;
 pub(crate) use narrow::NOISE_MARGIN as NARROW_NOISE_MARGIN;
-pub use narrow::{NarrowGrid, NarrowPair, NarrowSpec};
+pub use narrow::{NarrowGrid, NarrowPair, NarrowSpec, singularity_digits};
 
 #[derive(Clone, Debug)]
 pub struct LaurentExpansion {
@@ -77,10 +77,13 @@ pub enum FitStage {
     /// Pair `rung` of the narrow design fitting `window`. A wider window
     /// is always fitted on a fresh pair: refitting a pair's samples with
     /// more powers would need radii and digits it was not sized for
-    /// (`docs/epsilon-reconstruction.md`).
+    /// (`docs/epsilon-reconstruction.md`). `union_retry` marks a pair that
+    /// repeats the window of a pair whose union fit could not show the
+    /// omitted powers harmless, with the nodes that union fit needs.
     Narrow {
         rung: usize,
         window: (i32, i32),
+        union_retry: bool,
     },
     /// Attempt `attempt` of the wide design, fitting every power.
     Wide { attempt: usize },
@@ -111,9 +114,20 @@ impl FitBatch {
 fn batch_json(stage: &FitStage, grids: &[(usize, Rational, u32)]) -> serde_json::Value {
     use serde_json::json;
     let mut entry = match *stage {
-        FitStage::Narrow { rung, window } => json!({
-            "design": "narrow", "rung": rung, "window": [window.0, window.1],
-        }),
+        FitStage::Narrow {
+            rung,
+            window,
+            union_retry,
+        } => {
+            let mut entry = json!({
+                "design": "narrow", "rung": rung, "window": [window.0, window.1],
+            });
+            // Only a retry carries the key, so other records keep their form.
+            if union_retry {
+                entry["union_retry"] = json!(true);
+            }
+            entry
+        }
         FitStage::Wide { attempt } => json!({"design": "wide", "attempt": attempt}),
     };
     entry["nodes"] = json!(grids.iter().map(|g| g.0).collect::<Vec<_>>());

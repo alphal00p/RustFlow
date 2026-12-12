@@ -22,7 +22,12 @@
 //! found relevant, or else drawn on a ten times smaller radius, with more
 //! digits after a disagreement; it runs only while it costs at most
 //! [`WIDE_SHARE`] of the wide design's first two attempts. A widened pair
-//! that costs more gives way to the smaller radius with more digits.
+//! that costs more gives way to a union retry, then to the smaller radius
+//! with more digits. A union retry repeats the window on more nodes
+//! ([`NarrowPair::union_retry`]) when the union fit flagged the proven bound
+//! itself, both grids agreed and its truncation explains every omitted
+//! power it estimated: from bound `-12` the union fit's truncation, leaked
+//! into the window, rejects a first pair whose omitted powers vanish.
 use super::{FIT_ORDER_INCREMENT, SampleWorkers, fit_attempt_digits, next_fit_digits};
 use crate::epsilon::{
     self, EpsilonFitProfile, EpsilonFitRecord, FitAttempt, FitBatch, FitOutcome, FitStage,
@@ -174,11 +179,15 @@ fn column(rows: &[Vec<ComplexFloat>], target: usize) -> Vec<ComplexFloat> {
 }
 
 /// Fit `targets` Laurent expansions from powers `leading..=last`, where
-/// `leading` is a proven pole bound, by the design in `options`.
+/// `leading` is a proven pole bound, by the design in `options`. `loops`,
+/// the most loops of the integrals fitted when known, sets the nearest
+/// regulator singularity a union retry assumes
+/// ([`epsilon::singularity_digits`]).
 pub(crate) fn fit_sample_grids(
     targets: usize,
     leading: i32,
     last: i32,
+    loops: Option<usize>,
     options: &FlowOptions,
     context: &RunContext,
     evaluate: impl Fn(&[FitGrid], &SampleWorkers) -> Result<GridValues>,
@@ -203,7 +212,16 @@ pub(crate) fn fit_sample_grids(
         ),
         EpsilonFitDesign::Narrow { pole_depth } => (
             narrow_fit(
-                targets, leading, last, options, pole_depth, context, &evaluate, &workers, &mut log,
+                targets,
+                leading,
+                last,
+                options,
+                pole_depth,
+                epsilon::singularity_digits(loops, options.dimension),
+                context,
+                &evaluate,
+                &workers,
+                &mut log,
             ),
             Some((first_window_start(leading, last, pole_depth)?, last)),
         ),
@@ -377,6 +395,13 @@ enum Assessment {
         relevant: Option<i32>,
         /// The largest `log10` of a window difference over its tolerance.
         excess: Option<f64>,
+        /// Whether the two grids agreed on every window coefficient.
+        pair_agrees: bool,
+        /// How far the union fit exceeded the acceptance's limits, measured
+        /// as [`NarrowPair::union_excess`] models it; `None` when the union
+        /// fit estimates an omitted power above the zero tolerance, which
+        /// its truncation does not explain.
+        union: Option<f64>,
     },
 }
 
@@ -404,6 +429,9 @@ fn assess(
     let quarter = 0.25f64.log10();
     let mut accepted = Vec::with_capacity(values[0].first().map_or(0, Vec::len));
     let mut shortfall = f64::NEG_INFINITY;
+    let mut pair_agrees = true;
+    let mut union_excess = f64::NEG_INFINITY;
+    let mut union_explained = true;
     let mut relevant: Option<i32> = None;
     let targets = values[0].first().map_or(0, Vec::len);
     for target in 0..targets {
@@ -433,10 +461,11 @@ fn assess(
                 &a.coefficients[&k],
                 &union.coefficients[&k],
             );
-            for (pass, excess) in [
-                agreement(p, strict, a_k, b_k),
-                agreement(p, strict, u_k, b_k),
-            ] {
+            let between = agreement(p, strict, a_k, b_k);
+            let joint = agreement(p, strict, u_k, b_k);
+            pair_agrees &= between.0;
+            union_excess = union_excess.max(joint.1);
+            for (pass, excess) in [between, joint] {
                 if !pass {
                     shortfall = shortfall.max(excess);
                 }
@@ -477,11 +506,15 @@ fn assess(
             let mut detected = bound > zero_tolerance;
             if k >= union_start {
                 let estimate = p.norm(&union.coefficients[&k]);
-                let leaks = tolerances.iter().any(|(j, tolerance)| {
+                let leak = |(j, tolerance): &(i32, Float)| {
                     crate::frobenius::defect::log10_ratio(&estimate, tolerance)
                         + pair.leak_digits(1, k, *j)
-                        > quarter
-                });
+                };
+                let leaks = tolerances.iter().any(|entry| leak(entry) > quarter);
+                for entry in &tolerances {
+                    union_excess = union_excess.max(leak(entry) - quarter);
+                }
+                union_explained &= estimate <= zero_tolerance;
                 detected |= leaks || estimate > zero_tolerance;
                 if estimate > bound {
                     bound = estimate;
@@ -516,7 +549,12 @@ fn assess(
     Ok(if relevant.is_none() && excess.is_none() {
         Assessment::Accepted(accepted)
     } else {
-        Assessment::Rejected { relevant, excess }
+        Assessment::Rejected {
+            relevant,
+            excess,
+            pair_agrees,
+            union: union_explained.then_some(union_excess),
+        }
     })
 }
 
@@ -572,6 +610,8 @@ fn raise_after(excess: f64) -> u32 {
 }
 
 /// Narrow pairs, then the wide design; see the module documentation.
+/// `singularity_digits` is the nearest regulator singularity a union retry
+/// assumes.
 #[allow(clippy::too_many_arguments)]
 fn narrow_fit(
     targets: usize,
@@ -579,6 +619,7 @@ fn narrow_fit(
     last: i32,
     options: &FlowOptions,
     pole_depth: u32,
+    singularity_digits: f64,
     context: &RunContext,
     evaluate: &impl Fn(&[FitGrid], &SampleWorkers) -> Result<GridValues>,
     workers: &SampleWorkers,
@@ -591,14 +632,20 @@ fn narrow_fit(
     };
     // Each pair is sized for the digits its comparisons run at.
     let strict = acceptance_digits(options.digits)?;
-    // Candidate plans of the next pair, in order of preference.
-    let mut candidates = vec![first];
+    // Candidate plans of the next pair, in order of preference, with the
+    // pair of a union retry, which is sized when its rejection is measured.
+    let mut candidates: Vec<(Plan, Option<NarrowPair>)> = vec![(first, None)];
     let mut earlier = HashSet::new();
     let mut floor_digits = 0;
     for rung in 0..NARROW_RUNGS {
         let mut chosen = None;
-        for plan in &candidates {
-            let pair = NarrowPair::new(&narrow_spec(options, strict, leading, last, plan), &earlier);
+        for (plan, retry) in &candidates {
+            let pair = match retry {
+                Some(pair) => Ok(pair.clone()),
+                None => {
+                    NarrowPair::new(&narrow_spec(options, strict, leading, last, plan), &earlier)
+                }
+            };
             // A pair that cannot be built leaves the fit to the wide design.
             let pair = match pair {
                 Err(Error::Limit(_) | Error::Numerical(_)) => continue,
@@ -613,10 +660,10 @@ fn narrow_fit(
                     continue;
                 }
             }
-            chosen = Some((*plan, pair, first_digits, second_digits));
+            chosen = Some((*plan, pair, retry.is_some(), first_digits, second_digits));
             break;
         }
-        let Some((plan, pair, first_digits, second_digits)) = chosen else {
+        let Some((plan, pair, union_retry, first_digits, second_digits)) = chosen else {
             let reason = if rung == 0 {
                 "the first pair cannot be built".to_string()
             } else {
@@ -629,9 +676,12 @@ fn narrow_fit(
                 stage: FitStage::Narrow {
                     rung,
                     window: (
-                        candidates.first().map_or(first.start, |plan| plan.start),
+                        candidates
+                            .first()
+                            .map_or(first.start, |(plan, _)| plan.start),
                         last,
                     ),
+                    union_retry: false,
                 },
                 grids: Vec::new(),
                 outcome: FitOutcome::Skipped(reason),
@@ -642,7 +692,8 @@ fn narrow_fit(
         earlier.extend(grids.iter().flat_map(|grid| grid.samples.iter().cloned()));
         context.emit(Progress::Stage {
             name: format!(
-                "Narrow epsilon fit {rung}: powers {}..{last} on {}+{} nodes, radii {} and {}, {} and {} digits",
+                "Narrow epsilon fit {rung}{}: powers {}..{last} on {}+{} nodes, radii {} and {}, {} and {} digits",
+                if union_retry { " (union retry)" } else { "" },
                 plan.start,
                 grids[0].samples.len(),
                 grids[1].samples.len(),
@@ -656,6 +707,7 @@ fn narrow_fit(
             stage: FitStage::Narrow {
                 rung,
                 window: pair.window,
+                union_retry,
             },
             grids: pair_record(&pair, &grids),
             outcome: FitOutcome::Unconfirmed,
@@ -677,7 +729,12 @@ fn narrow_fit(
             // grid, or truncation, by omitted powers: a disagreement raises
             // the digits of the widened pair too, and when no widened pair
             // is affordable, the smaller radius with more digits follows.
-            Ok(Assessment::Rejected { relevant, excess }) => {
+            Ok(Assessment::Rejected {
+                relevant,
+                excess,
+                pair_agrees,
+                union,
+            }) => {
                 entry.outcome = FitOutcome::Rejected {
                     relevant,
                     excess_digits: excess,
@@ -687,18 +744,43 @@ fn narrow_fit(
                     raise_digits: plan.raise_digits.saturating_add(raise_after(excess)),
                     ..plan
                 });
-                let mut next = Vec::with_capacity(3);
+                let mut next = Vec::with_capacity(4);
                 if let Some(k) = relevant {
                     let widened = Plan { start: k, ..plan };
                     if let Some(excess) = excess {
-                        next.push(Plan {
-                            raise_digits: plan.raise_digits.saturating_add(raise_after(excess)),
-                            ..widened
-                        });
+                        next.push((
+                            Plan {
+                                raise_digits: plan.raise_digits.saturating_add(raise_after(excess)),
+                                ..widened
+                            },
+                            None,
+                        ));
                     }
-                    next.push(widened);
+                    next.push((widened, None));
                 }
-                next.extend(shrunk);
+                // The union fit flagged the proven bound itself, the grids
+                // agreed, and its truncation explains every omitted power it
+                // estimated: the same window on more nodes, when a widened
+                // pair is not affordable, before a smaller radius.
+                if relevant == Some(leading)
+                    && pair_agrees
+                    && !union_retry
+                    && let Some(observed) = union
+                {
+                    let spec = narrow_spec(options, strict, leading, last, &plan);
+                    match NarrowPair::union_retry(
+                        &spec,
+                        &earlier,
+                        &pair,
+                        observed,
+                        singularity_digits,
+                    ) {
+                        Ok(Some(retry)) => next.push((plan, Some(retry))),
+                        Ok(None) | Err(Error::Limit(_) | Error::Numerical(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                next.extend(shrunk.map(|plan| (plan, None)));
                 let reason = match (relevant, excess) {
                     (Some(k), Some(excess)) => format!(
                         "a relevant omitted power epsilon^{k} and a disagreement {:.1} digits beyond the tolerance",
@@ -716,7 +798,7 @@ fn narrow_fit(
                 Some(digits) => {
                     floor_digits = digits?;
                     entry.outcome = FitOutcome::Failed(error.to_string());
-                    (vec![plan], format!("{error}"))
+                    (vec![(plan, None)], format!("{error}"))
                 }
                 None => return Err(error),
             },
@@ -864,6 +946,7 @@ pub fn first_fit_batch(pole_bound: i32, last: i32, options: &FlowOptions) -> Res
                     stage: FitStage::Narrow {
                         rung: 0,
                         window: pair.window,
+                        union_retry: false,
                     },
                     grids: pair_record(&pair, &grids),
                 });
@@ -913,6 +996,8 @@ mod tests {
             1,
             leading,
             0,
+            // The tests' bounds are those of -leading/2 loops.
+            Some(leading.unsigned_abs() as usize / 2),
             options,
             &RunContext::default(),
             |grids, _| {
@@ -1044,6 +1129,7 @@ mod tests {
                 stage: FitStage::Narrow {
                     rung: 0,
                     window: (-2, 0),
+                    union_retry: false,
                 },
                 grids: vec![
                     (8, Rational::from((1, 200000)), 71),
@@ -1482,58 +1568,166 @@ mod tests {
     fn triple_singularity(p: Precision, epsilon: &ComplexFloat, denominator: i64) -> ComplexFloat {
         let base = p.sub(&p.i(1), &p.scale(epsilon, denominator, 1));
         let regular = p.div(&p.complex(-2, 5), &p.mul(&base, &p.mul(&base, &base)));
-        p.add(&p.div(&p.complex(3, -1), &p.mul(epsilon, epsilon)), &regular)
+        p.add(
+            &p.div(&p.complex(3, -1), &p.mul(epsilon, epsilon)),
+            &regular,
+        )
+    }
+
+    /// The coefficient of `epsilon^k` of [`triple_singularity`].
+    fn triple_coefficient(p: Precision, denominator: i64, k: i32) -> ComplexFloat {
+        let mut expected = if k >= 0 {
+            let growth = p.mul(&p.complex(-2, 5), &p.powi(&p.i(denominator), i64::from(k)));
+            p.scale(&growth, i64::from((k + 1) * (k + 2)), 2)
+        } else {
+            p.zero()
+        };
+        if k == -2 {
+            expected = p.add(&expected, &p.complex(3, -1));
+        }
+        expected
     }
 
     #[test]
-    fn deeper_pole_bounds_keep_their_values_and_five_loops_keeps_one_pair() -> Result<()> {
+    fn deeper_pole_bounds_keep_their_values_and_retry_the_union_from_six_loops() -> Result<()> {
         let p = Precision::decimal(100)?;
-        for (loops, denominator) in [(4, 6), (5, 10), (6, 10), (7, 14)] {
+        // Loops, nearest singularity (that of d = 3 - 2 epsilon) and the nodes
+        // per grid of the union retry at 20 digits.
+        let cases = [
+            (4, 6, None),
+            (5, 10, None),
+            (6, 10, Some(12)),
+            (7, 14, Some(14)),
+            (8, 14, Some(18)),
+        ];
+        for (loops, denominator, retry) in cases {
             let leading = -2 * loops;
-            let (outcome, seen) = fit(&options(20), leading, |p, epsilon, _| {
+            let options = FlowOptions {
+                dimension: 3,
+                ..options(20)
+            };
+            let (outcome, seen) = fit(&options, leading, |p, epsilon, _| {
                 Ok(triple_singularity(p, epsilon, denominator))
             });
             let fit = &outcome?[0];
             for k in leading..=0 {
-                let mut expected = if k >= 0 {
-                    let growth = p.mul(&p.complex(-2, 5), &p.powi(&p.i(denominator), i64::from(k)));
-                    p.scale(&growth, i64::from((k + 1) * (k + 2)), 2)
-                } else {
-                    p.zero()
-                };
-                if k == -2 {
-                    expected = p.add(&expected, &p.complex(3, -1));
-                }
                 assert!(
-                    correct(p, &fit.coefficients[&k], &expected, 20),
+                    correct(
+                        p,
+                        &fit.coefficients[&k],
+                        &triple_coefficient(p, denominator, k),
+                        20
+                    ),
                     "{loops} loops, epsilon^{k} after {:?}",
                     slots(&seen)
                 );
             }
             let record = fit.epsilon_fit.as_ref().unwrap();
             assert_eq!(record.pole_bound, leading);
-            if loops <= 5 {
+            assert_eq!(record.accepted_by(), Some("narrow"));
+            let json = record.to_json();
+            let Some(nodes) = retry else {
                 // One pair, accepted at once: 8 nodes per grid at four
                 // loops, 10 at five, whose singularity is the assumed 1/10.
                 assert_eq!(slots(&seen), [GridSlot::Narrow(0), GridSlot::Narrow(1)]);
                 assert_eq!(seen[0].1, if loops == 4 { 8 } else { 10 });
-                assert_eq!(record.accepted_by(), Some("narrow"));
-            } else {
-                // From bound -12 the union fit of a pair cannot show its
-                // deepest omitted powers harmless: its own truncation at
-                // the first radius, times their leak into the window on the
-                // second, exceeds a quarter tolerance whatever R is. The
-                // fit then falls back to the wide design, at several times
-                // the cost, and stays correct (docs/epsilon-reconstruction.md).
-                assert!(seen.len() > 2, "{loops} loops: {:?}", slots(&seen));
+                assert!(json["attempts"][0].get("union_retry").is_none());
+                continue;
+            };
+            // From bound -12 the union fit of the first pair cannot show its
+            // deepest omitted powers harmless: its own truncation, times their
+            // leak into the window on the second grid, exceeds a quarter
+            // tolerance. The pair is rejected with the bound as its relevant
+            // power, and the same window on more nodes, sized for the union
+            // fit and the loop count's singularity, is accepted instead of
+            // the wide design (docs/epsilon-reconstruction.md).
+            assert_eq!(
+                slots(&seen),
+                (0..4).map(GridSlot::Narrow).collect::<Vec<_>>(),
+                "{loops} loops"
+            );
+            assert_eq!(record.attempts.len(), 2);
+            assert!(matches!(
+                record.attempts[0].outcome,
+                FitOutcome::Rejected { relevant: Some(k), .. } if k == leading
+            ));
+            assert_eq!(
+                record.attempts[1].stage,
+                FitStage::Narrow {
+                    rung: 1,
+                    window: (-2, 0),
+                    union_retry: true
+                }
+            );
+            assert_eq!(record.attempts[1].outcome, FitOutcome::Accepted);
+            assert_eq!((seen[2].1, seen[3].1), (nodes, nodes), "{loops} loops");
+            assert_eq!(fit.samples, 2 * nodes);
+            assert_eq!(fit.fit_window, Some((-2, 0)));
+            // Only the retry carries the key.
+            assert!(json["attempts"][0].get("union_retry").is_none());
+            assert_eq!(json["attempts"][1]["union_retry"], true);
+            assert_eq!(
+                json["attempts"][1]["nodes"],
+                serde_json::json!([nodes, nodes])
+            );
+        }
+        Ok(())
+    }
+
+    /// A genuine pole at the proven bound is not a union fit's truncation: a
+    /// large one is never retried, a small one may be, and both are fitted
+    /// by the wide design with every window coefficient correct.
+    #[test]
+    fn a_genuine_pole_at_the_bound_is_never_retried_away() -> Result<()> {
+        let p = Precision::decimal(100)?;
+        let options = FlowOptions {
+            dimension: 3,
+            ..options(20)
+        };
+        for exponent in [0, -30] {
+            let pole = |p: Precision| p.mul(&p.complex(1, 2), &p.powi(&p.i(10), exponent));
+            let (outcome, seen) = fit(&options, -12, |p, epsilon, _| {
+                let deep = p.div(&pole(p), &p.powi(epsilon, 12));
+                Ok(p.add(&triple_singularity(p, epsilon, 10), &deep))
+            });
+            let fit = &outcome?[0];
+            for k in -12..=0 {
+                let mut expected = triple_coefficient(p, 10, k);
+                if k == -12 {
+                    expected = p.add(&expected, &pole(p));
+                }
+                // Window coefficients relative, the bound absolutely below 1.
+                assert!(
+                    correct(p, &fit.coefficients[&k], &expected, 20),
+                    "10^{exponent}: epsilon^{k} after {:?}",
+                    slots(&seen)
+                );
+            }
+            let record = fit.epsilon_fit.as_ref().unwrap();
+            assert_eq!(record.accepted_by(), Some("wide"), "10^{exponent}");
+            let retried = record.attempts.iter().any(|attempt| {
+                matches!(
+                    attempt.stage,
+                    FitStage::Narrow {
+                        union_retry: true,
+                        ..
+                    }
+                )
+            });
+            // A pole above the zero tolerance is measured by the union fit
+            // and never taken for its truncation.
+            if exponent == 0 {
+                assert!(!retried);
             }
         }
         Ok(())
     }
 
     /// The planned first batch is the batch every fit evaluates first and
-    /// records first, for each design from four to seven loops; its sample
-    /// count is what a driver gives the fit as sample workers.
+    /// records first, for each design from four to eight loops; its sample
+    /// count is what a driver gives the fit as sample workers. The union
+    /// retry changes no first batch: those of three to eight loops at 20
+    /// digits are pinned as they were before it.
     #[test]
     fn the_planned_first_batch_is_the_one_the_fit_evaluates() -> Result<()> {
         let designs = [
@@ -1542,10 +1736,11 @@ mod tests {
             EpsilonFitDesign::Narrow { pole_depth: 4 },
             EpsilonFitDesign::Wide,
         ];
-        for loops in 4..=7 {
+        for loops in 4..=8 {
             for design in designs {
                 let options = FlowOptions {
                     epsilon_fit: design,
+                    dimension: 3,
                     ..options(20)
                 };
                 let leading = -2 * loops;
@@ -1563,11 +1758,66 @@ mod tests {
                 );
                 let evaluated = seen[..planned.grids.len()].iter().map(|grid| grid.1);
                 assert_eq!(planned.samples(), evaluated.sum::<usize>());
-                assert_eq!(planned.to_json()["nodes"], record.to_json()["attempts"][0]["nodes"]);
+                assert_eq!(
+                    planned.to_json()["nodes"],
+                    record.to_json()["attempts"][0]["nodes"]
+                );
+            }
+        }
+        // The first batches of three to eight loops at 20 digits and the
+        // production margins, as d21dc39c planned them (nodes, radii, digits).
+        let unchanged = [
+            ("narrow:1", 3, [8, 8], ["1/10000", "1/56250"], [95, 97]),
+            ("narrow:2", 3, [8, 8], ["1/200000", "1/1125000"], [103, 105]),
+            ("narrow:4", 3, [12, 12], ["1/20000", "1/112500"], [111, 115]),
+            ("narrow:1", 4, [8, 8], ["1/10000", "1/56250"], [95, 97]),
+            ("narrow:2", 4, [8, 8], ["1/200000", "1/1125000"], [103, 105]),
+            ("narrow:4", 4, [12, 12], ["1/20000", "1/112500"], [111, 115]),
+            ("narrow:1", 5, [10, 10], ["1/5000", "1/28125"], [95, 97]),
+            ("narrow:2", 5, [10, 10], ["1/20000", "1/112500"], [101, 103]),
+            ("narrow:4", 5, [12, 12], ["1/20000", "1/112500"], [111, 115]),
+            ("narrow:1", 6, [10, 10], ["1/5000", "1/28125"], [95, 97]),
+            ("narrow:2", 6, [10, 10], ["1/20000", "1/112500"], [101, 103]),
+            ("narrow:4", 6, [12, 12], ["1/20000", "1/112500"], [111, 115]),
+            ("narrow:2", 7, [12, 12], ["1/5000", "1/28125"], [100, 102]),
+            ("narrow:2", 8, [12, 12], ["1/5000", "1/28125"], [100, 102]),
+        ];
+        let wide = [
+            (3, 16, "1/5000", 108),
+            (4, 16, "1/20000", 124),
+            (5, 20, "1/5000", 124),
+            (6, 32, "1/100000", 144),
+        ];
+        let batch = |loops: i32, design: &str| -> Result<serde_json::Value> {
+            let options = FlowOptions {
+                epsilon_fit: design.parse()?,
+                dimension: 3,
+                ..FlowOptions::default()
+            };
+            Ok(first_fit_batch(-2 * loops, 0, &options)?.to_json())
+        };
+        for (design, loops, nodes, radii, digits) in unchanged {
+            let planned = batch(loops, design)?;
+            let expected = serde_json::json!({"nodes": nodes, "radii": radii, "digits": digits});
+            for key in ["nodes", "radii", "digits"] {
+                assert_eq!(
+                    planned[key], expected[key],
+                    "{loops} loops, {design}, {key}"
+                );
+            }
+            assert!(planned.get("union_retry").is_none());
+        }
+        for (loops, nodes, radius, digits) in wide {
+            let planned = batch(loops, "wide")?;
+            let expected =
+                serde_json::json!({"nodes": [nodes], "radii": [radius], "digits": [digits]});
+            for key in ["nodes", "radii", "digits"] {
+                assert_eq!(planned[key], expected[key], "{loops} loops, wide, {key}");
             }
         }
         // The batches a driver sizes its sample workers for at 20 digits:
-        // 8+8 nodes at four loops, 10+10 at five, 12+12 for narrow:4.
+        // 8+8 nodes at four loops, 10+10 at five and six, 12+12 for narrow:4
+        // and at seven and eight loops.
         let at = |leading, design| {
             let options = FlowOptions {
                 epsilon_fit: design,
@@ -1579,6 +1829,9 @@ mod tests {
         assert_eq!(at(-10, EpsilonFitDesign::default())?, 20);
         assert_eq!(at(-10, EpsilonFitDesign::Narrow { pole_depth: 4 })?, 24);
         assert_eq!(at(-10, EpsilonFitDesign::Wide)?, 20);
+        assert_eq!(at(-12, EpsilonFitDesign::default())?, 20);
+        assert_eq!(at(-14, EpsilonFitDesign::default())?, 24);
+        assert_eq!(at(-16, EpsilonFitDesign::default())?, 24);
         assert!(first_fit_batch(0, -1, &options(20)).is_err());
         Ok(())
     }

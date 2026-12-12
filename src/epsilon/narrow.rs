@@ -22,6 +22,14 @@
 //!   `|G_A - G_B| = |alias| r_B^(k-j) (1 - (r_B/r_A)^(j-k))`, so a two-grid
 //!   comparison at tolerance `tol_j` cannot miss a single omitted
 //!   coefficient larger than `tol_j / |G_A - G_B|`.
+//! * Union retry: the union fit of both grids estimates every omitted power
+//!   from the bound; the powers above its nodes alias into those estimates,
+//!   which leak into the window on the second grid. From bound `-12` that
+//!   rejects the first pair however small the omitted powers are. A pair
+//!   rejected so is repeated once with more nodes, sized by
+//!   [`NarrowPair::union_retry`] from this model, the measured excess of the
+//!   rejected pair and the nearest regulator singularity of the loop count
+//!   ([`singularity_digits`]). First pairs never use it.
 //!
 //! None of these estimates certifies a fit: two independent grids and a
 //! union fit over every power from the proven pole bound do.
@@ -37,6 +45,30 @@ use symbolica::prelude::*;
 /// closer singularity only costs a rejected pair: the acceptance compares
 /// two radii and a union fit (`docs/epsilon-reconstruction.md`).
 pub(crate) const SINGULARITY_DIGITS: f64 = 1.0;
+/// `log10(1/R)` of the nearest regulator singularity of vacuum integrals of
+/// `loops` loops in `d = dimension - 2 epsilon`, never farther than the
+/// `1/10` of [`SINGULARITY_DIGITS`]. An `l`-loop subgraph has Gamma poles at
+/// `epsilon = (l D0 - 2m) / (2l)`, `m` an integer: the nearest nonzero one is
+/// `1/(2l)` when `l D0` is odd and `1/l` when it is even. `R` is the nearest
+/// over `l <= loops`: `1/10` up to six loops at `D0 = 3` (and up to ten at
+/// `D0 = 4`), `1/14` at seven and eight loops at `D0 = 3`. Without a loop
+/// count `1/10`. Only a union retry assumes it; first pairs keep `1/10`.
+pub fn singularity_digits(loops: Option<usize>, dimension: i64) -> f64 {
+    let nearest = loops.map_or(1, |loops| {
+        (1..=loops)
+            .map(|l| {
+                let odd = (l as i64).wrapping_mul(dimension) % 2 != 0;
+                if odd { 2 * l } else { l }
+            })
+            .max()
+            .unwrap_or(1)
+    });
+    if nearest <= 10 {
+        SINGULARITY_DIGITS
+    } else {
+        (nearest as f64).log10()
+    }
+}
 /// Truncation digits demanded beyond the requested accuracy.
 pub(crate) const TRUNCATION_MARGIN: f64 = 4.0;
 /// Noise digits demanded beyond the requested accuracy.
@@ -50,6 +82,13 @@ pub(crate) const MIN_NODES: usize = 8;
 /// `10^-11` of the tolerance and five `10^-6`, while three exceed it a
 /// thousandfold and reject every pair.
 const UNION_SPARE_NODES: usize = 6;
+/// Node counts a union retry tries beyond the rejected pair's, two per grid
+/// at a time.
+const UNION_RETRY_STEPS: usize = 16;
+/// Digits by which the modelled union fit of a retried pair stays below the
+/// acceptance's limits, beyond the model's measured optimism on the
+/// rejected pair.
+pub(crate) const UNION_RETRY_MARGIN: f64 = 2.0;
 /// Powers above the window included in the truncation model.
 const TRUNCATION_TERMS: usize = 12;
 /// Radius ratio of the second grid. Its nodes `2 r m / 45` never meet the
@@ -233,10 +272,7 @@ pub struct NarrowPair {
 
 impl NarrowPair {
     pub fn new(spec: &NarrowSpec, earlier: &HashSet<Rational>) -> Result<Self> {
-        validate_interpolation_margin(spec.loss_digits)?;
-        if spec.digits == 0 || spec.last < spec.window_start || spec.window_start < spec.bound {
-            return Err(Error::InvalidInput("narrow epsilon fit parameters".into()));
-        }
+        Self::check(spec)?;
         let width = (i64::from(spec.last) - i64::from(spec.window_start) + 1) as usize;
         let powers = (i64::from(spec.last) - i64::from(spec.bound) + 1) as usize;
         let count = MIN_NODES
@@ -244,6 +280,72 @@ impl NarrowPair {
             .max(powers.saturating_add(UNION_SPARE_NODES).div_ceil(2));
         // Balanced nodes come in pairs.
         let count = count.saturating_add(count % 2);
+        Self::sized(spec, earlier, count, SINGULARITY_DIGITS)
+    }
+
+    fn check(spec: &NarrowSpec) -> Result<()> {
+        validate_interpolation_margin(spec.loss_digits)?;
+        if spec.digits == 0 || spec.last < spec.window_start || spec.window_start < spec.bound {
+            return Err(Error::InvalidInput("narrow epsilon fit parameters".into()));
+        }
+        Ok(())
+    }
+
+    /// The pair repeating the window of `rejected`, whose union fit could
+    /// not show the omitted powers harmless (`observed` digits beyond the
+    /// acceptance's limits, the largest excess of
+    /// [`NarrowPair::union_excess`]'s two terms as measured), for
+    /// `spec` with its earlier nodes: the fewest nodes, at least two more
+    /// per grid, whose modelled union fit stays [`UNION_RETRY_MARGIN`] below
+    /// the limits after adding the model's optimism on `rejected`. The
+    /// radius is sized as a first pair's, for the nearest regulator
+    /// singularity `singularity_digits` (at least [`SINGULARITY_DIGITS`]).
+    /// `None` when no node count within [`UNION_RETRY_STEPS`] passes, as
+    /// when the excess is a genuine omitted power rather than the union
+    /// fit's truncation.
+    pub fn union_retry(
+        spec: &NarrowSpec,
+        earlier: &HashSet<Rational>,
+        rejected: &NarrowPair,
+        observed: f64,
+        singularity_digits: f64,
+    ) -> Result<Option<Self>> {
+        Self::check(spec)?;
+        if rejected.window != (spec.window_start, spec.last)
+            || !(singularity_digits >= SINGULARITY_DIGITS)
+            || observed.is_nan()
+        {
+            return Err(Error::InvalidInput("narrow epsilon union retry".into()));
+        }
+        let optimism = (observed
+            - rejected.union_excess(spec.bound, spec.digits, singularity_digits))
+        .max(0.0);
+        if !optimism.is_finite() {
+            return Ok(None);
+        }
+        let first = rejected.grids[0].samples.len();
+        for step in 1..=UNION_RETRY_STEPS {
+            let pair = match Self::sized(spec, earlier, first + 2 * step, singularity_digits) {
+                Err(Error::Limit(_) | Error::Numerical(_)) => return Ok(None),
+                pair => pair?,
+            };
+            let modelled = pair.union_excess(spec.bound, spec.digits, singularity_digits);
+            if modelled + optimism + UNION_RETRY_MARGIN <= 0.0 {
+                return Ok(Some(pair));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The pair of `count` nodes per grid, its radius sized for a nearest
+    /// regulator singularity of `singularity_digits`.
+    fn sized(
+        spec: &NarrowSpec,
+        earlier: &HashSet<Rational>,
+        count: usize,
+        singularity_digits: f64,
+    ) -> Result<Self> {
+        let width = (i64::from(spec.last) - i64::from(spec.window_start) + 1) as usize;
         if count > 10000 {
             return Err(Error::Limit(
                 "epsilon reconstruction exceeds 10000 samples".into(),
@@ -264,14 +366,14 @@ impl NarrowPair {
                 .enumerate()
                 .map(|(m, row)| {
                     log10_sum(row.iter().enumerate().map(|(s, alias)| {
-                        alias + (count + s - m) as f64 * (log_radius + SINGULARITY_DIGITS)
+                        alias + (count + s - m) as f64 * (log_radius + singularity_digits)
                     }))
                 })
                 .fold(f64::NEG_INFINITY, f64::max)
         };
         let target = -(f64::from(spec.digits) + TRUNCATION_MARGIN);
         // Keep the radius within half the assumed singularity.
-        let mut high = -(SINGULARITY_DIGITS + std::f64::consts::LOG10_2);
+        let mut high = -(singularity_digits + std::f64::consts::LOG10_2);
         let mut low = high - 1.0;
         while truncation(low) > target {
             low = high - 2.0 * (high - low);
@@ -346,6 +448,65 @@ impl NarrowPair {
             grids: [first, second],
             unit,
         })
+    }
+
+    /// `log10` of how far the modelled union fit of both grids exceeds the
+    /// acceptance's limits, for a pole bound `bound` and comparisons at
+    /// `digits`; the pair passes the model at or below 0. The union fit
+    /// interpolates every power from the bound on all nodes, and the powers
+    /// above its nodes, modelled as `|c_p| <= |c_j| R^(j-p)` with `R` of
+    /// `singularity_digits`, move its coefficients by their exact aliases.
+    /// The larger of two terms: an omitted `c_k` so estimated, times its
+    /// leak `G_B(k -> j)` into a reported `c_j` on the second grid, against
+    /// a quarter of `c_j`'s tolerance `10^-digits |c_j|`; and the union
+    /// fit's own `c_j` against that tolerance. Noise is left to the working
+    /// digits. `-inf` when the union fit omits no power.
+    pub fn union_excess(&self, bound: i32, digits: u32, singularity_digits: f64) -> f64 {
+        let (start, last) = self.window;
+        let nodes = self
+            .grids
+            .iter()
+            .flat_map(|grid| grid.samples.iter().cloned())
+            .collect::<Vec<_>>();
+        let total = nodes.len() as i64;
+        let union_start = i64::from(bound).max(i64::from(last) - total + 1);
+        if union_start >= i64::from(start) {
+            return f64::NEG_INFINITY;
+        }
+        // aliases[s][m]: log10 |t^m coefficient| of the union interpolant of
+        // epsilon^(total + s), the first powers above its nodes.
+        let aliases = (0..TRUNCATION_TERMS as u64)
+            .map(|s| {
+                let values = nodes
+                    .iter()
+                    .map(|node| node.pow(total as u64 + s))
+                    .collect::<Vec<_>>();
+                interpolant(&nodes, &values)
+                    .iter()
+                    .map(log10_rational)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        // log10 of the modelled change of the union fit's c_(union_start + m)
+        // relative to |c_j|.
+        let truncation = |m: usize, j: i64| {
+            log10_sum(aliases.iter().enumerate().map(|(s, row)| {
+                let p = union_start + total + s as i64;
+                row[m] + (p - j) as f64 * singularity_digits
+            }))
+        };
+        let digits = f64::from(digits);
+        let quarter = 0.25f64.log10();
+        let mut worst = f64::NEG_INFINITY;
+        for j in i64::from(start)..=i64::from(last) {
+            worst = worst.max(truncation((j - union_start) as usize, j) + digits);
+            for k in union_start..i64::from(start) {
+                let leak = self.leak_digits(1, k as i32, j as i32);
+                worst =
+                    worst.max(truncation((k - union_start) as usize, j) + leak + digits - quarter);
+            }
+        }
+        worst
     }
 
     /// `log10 |G(k -> j)|` of grid `grid`: the change of the reported `c_j`
@@ -561,5 +722,112 @@ mod tests {
         let difference = pair.leak_difference_digits(-3, -1);
         assert!(difference < pair.leak_digits(1, -3, -1));
         assert!(difference > pair.leak_digits(1, -3, -1) - 0.02);
+    }
+
+    #[test]
+    fn the_assumed_singularity_is_the_nearest_gamma_pole_within_one_tenth() {
+        // d = 3 - 2 epsilon: an odd subgraph l has its nearest pole at
+        // 1/(2l), an even one at 1/l.
+        for loops in 1..=6 {
+            assert_eq!(singularity_digits(Some(loops), 3), SINGULARITY_DIGITS);
+        }
+        assert_eq!(singularity_digits(Some(7), 3), 14f64.log10());
+        assert_eq!(singularity_digits(Some(8), 3), 14f64.log10());
+        assert_eq!(singularity_digits(Some(9), 3), 18f64.log10());
+        // d = 4 - 2 epsilon: every subgraph has its nearest pole at 1/l.
+        for loops in 1..=10 {
+            assert_eq!(singularity_digits(Some(loops), 4), SINGULARITY_DIGITS);
+        }
+        assert_eq!(singularity_digits(Some(11), 4), 11f64.log10());
+        assert_eq!(singularity_digits(Some(6), 5), SINGULARITY_DIGITS);
+        assert_eq!(singularity_digits(Some(7), 5), 14f64.log10());
+        assert_eq!(singularity_digits(None, 3), SINGULARITY_DIGITS);
+    }
+
+    #[test]
+    fn a_union_retry_takes_the_nodes_its_modelled_union_fit_needs() {
+        // Six loops at 20 digits: bound -12, window -2..0, compared at 22.
+        let deep = NarrowSpec {
+            bound: -12,
+            ..spec(22, -2)
+        };
+        let first = NarrowPair::new(&deep, &HashSet::new()).unwrap();
+        assert_eq!(first.grids[0].samples.len(), 10);
+        // The first pair fails the model: its union fit's truncation, leaked
+        // into the window, exceeds a quarter tolerance.
+        let modelled = first.union_excess(-12, 22, SINGULARITY_DIGITS);
+        assert!(modelled > 0.0, "{modelled}");
+        let earlier = first
+            .grids
+            .iter()
+            .flat_map(|grid| grid.samples.iter().cloned())
+            .collect::<HashSet<_>>();
+        let retry = |observed: f64, singularity: f64| {
+            NarrowPair::union_retry(&deep, &earlier, &first, observed, singularity)
+        };
+        // Measured as modelled: the fewest nodes the model passes with the
+        // margin, on fresh nodes and the same window.
+        let pair = retry(modelled, SINGULARITY_DIGITS).unwrap().unwrap();
+        let nodes = pair.grids[0].samples.len();
+        assert!(nodes >= 12 && nodes % 2 == 0, "{nodes}");
+        assert_eq!(pair.window, first.window);
+        assert!(pair.union_excess(-12, 22, SINGULARITY_DIGITS) <= -UNION_RETRY_MARGIN);
+        let fewer = NarrowPair::sized(&deep, &earlier, nodes - 2, SINGULARITY_DIGITS).unwrap();
+        assert!(
+            nodes == 12 || fewer.union_excess(-12, 22, SINGULARITY_DIGITS) > -UNION_RETRY_MARGIN
+        );
+        for grid in &pair.grids {
+            assert!(grid.samples.iter().all(|t| !earlier.contains(t)));
+            assert!(grid.truncation_digits <= -(22.0 + TRUNCATION_MARGIN));
+        }
+        // A model below the measurement is not trusted: three digits of
+        // optimism take as many more digits of margin, and so more nodes.
+        let optimistic = retry(modelled + 3.0, SINGULARITY_DIGITS).unwrap().unwrap();
+        assert!(optimistic.grids[0].samples.len() >= nodes);
+        assert!(optimistic.union_excess(-12, 22, SINGULARITY_DIGITS) + 3.0 <= -UNION_RETRY_MARGIN);
+        // A measurement below the model keeps the model.
+        let pessimistic = retry(modelled - 5.0, SINGULARITY_DIGITS).unwrap().unwrap();
+        assert_eq!(pessimistic.grids[0].samples.len(), nodes);
+        // A closer singularity (1/14) keeps the modelled truncation within
+        // the target, on a radius never larger at the same node count.
+        let close = retry(modelled, 14f64.log10()).unwrap().unwrap();
+        let count = close.grids[0].samples.len();
+        let far = NarrowPair::sized(&deep, &earlier, count, SINGULARITY_DIGITS).unwrap();
+        assert!(close.grids[0].radius <= far.grids[0].radius);
+        assert!(close.grids[0].truncation_digits <= -(22.0 + TRUNCATION_MARGIN));
+        assert!(close.union_excess(-12, 22, 14f64.log10()) <= -UNION_RETRY_MARGIN);
+        // An excess no node count explains is not the union fit's
+        // truncation: no retry.
+        assert!(
+            retry(modelled + 500.0, SINGULARITY_DIGITS)
+                .unwrap()
+                .is_none()
+        );
+        assert!(retry(f64::INFINITY, SINGULARITY_DIGITS).unwrap().is_none());
+        // A farther singularity than 1/10, another window and an unmeasured
+        // excess are refused.
+        assert!(retry(modelled, 0.5).is_err());
+        assert!(retry(f64::NAN, SINGULARITY_DIGITS).is_err());
+        let other = NarrowSpec {
+            window_start: -3,
+            ..deep.clone()
+        };
+        assert!(NarrowPair::union_retry(&other, &earlier, &first, modelled, 1.0).is_err());
+        // Up to five loops the first pairs pass the model: no retry sizing
+        // is ever asked of them by a union rejection they do not have.
+        for bound in [-6, -8, -10] {
+            let pair = NarrowPair::new(
+                &NarrowSpec {
+                    bound,
+                    ..spec(22, -2)
+                },
+                &HashSet::new(),
+            )
+            .unwrap();
+            assert!(
+                pair.union_excess(bound, 22, SINGULARITY_DIGITS) < 0.0,
+                "{bound}"
+            );
+        }
     }
 }
