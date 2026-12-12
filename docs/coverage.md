@@ -586,8 +586,10 @@ cache-relevant options requires a new preparation. Numerical memo keys include
 requested accuracy: tightening the tolerance at unchanged working precision and
 series order triggers fresh continuation, while an identical request reuses the
 value. A fit's concurrent samples share one evaluator; a request for a parameter
-system that another worker is reducing waits for that reduction, so each system
-is reduced once per fit (`concurrent_requests_reduce_a_feynman_parameter_system_once`).
+system that another worker is reducing waits for that reduction, running the
+fit's offered leaf searches meanwhile, so each system is reduced once per fit
+(`concurrent_requests_reduce_a_feynman_parameter_system_once`,
+`a_request_waiting_for_a_system_helps_with_offered_leaf_searches`).
 
 The final [release-check report](../reports/validation/2026-10-04-release-checks.json)
 records 124 passing release tests, including doctests, strict all-target Clippy,

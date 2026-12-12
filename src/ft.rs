@@ -235,7 +235,7 @@ impl SystemClaim<'_, '_> {
             memo.building.remove(&self.key);
             drop(memo);
             CLAIMS_HELD.set(CLAIMS_HELD.get() - 1);
-            self.evaluator.ready.notify_all();
+            self.evaluator.ready.changed();
         }
         Ok(())
     }
@@ -249,7 +249,22 @@ impl Drop for SystemClaim<'_, '_> {
             memo.building.remove(&self.key);
         }
         CLAIMS_HELD.set(CLAIMS_HELD.get() - 1);
-        self.evaluator.ready.notify_all();
+        self.evaluator.ready.changed();
+    }
+}
+
+/// Wakes the requests waiting for claimed systems.
+#[derive(Default)]
+struct SystemsReady {
+    condvar: std::sync::Condvar,
+    /// Claims finished or withdrawn, each counted after the memo changed.
+    changes: std::sync::atomic::AtomicUsize,
+}
+impl SystemsReady {
+    fn changed(&self) {
+        self.changes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.condvar.notify_all();
     }
 }
 
@@ -265,7 +280,7 @@ pub struct FtEvaluator<'a> {
     memo: Arc<Mutex<FtMemo>>,
     /// Signalled when a system claimed in [`FtMemo::building`] is stored or
     /// its claim withdrawn.
-    ready: Arc<std::sync::Condvar>,
+    ready: Arc<SystemsReady>,
     ancestry: Vec<String>,
 }
 impl<'a> FtEvaluator<'a> {
@@ -283,7 +298,10 @@ impl<'a> FtEvaluator<'a> {
     /// concurrent samples share this evaluator and reach the same systems at
     /// about the same time: while one worker reduces a system, the others
     /// wait for it (checking for cancellation) rather than repeat the
-    /// reduction next to it. A reduction evaluates no integral, but a Rayon
+    /// reduction next to it. In a fit a waiting request runs the leaf searches
+    /// offered on the fit's board meanwhile, as a worker waiting for a shared
+    /// graph search does; a reduction repeated next to the claimant would
+    /// have helped the same way. A reduction evaluates no integral, but a Rayon
     /// worker blocked in a nested pool during one may run a queued sample on
     /// the same stack; such a request, on a thread already holding a claim,
     /// never waits (it could be waiting for its own claim) and reduces the
@@ -316,8 +334,30 @@ impl<'a> FtEvaluator<'a> {
                 crate::path_ledger::count(crate::path_ledger::Path::FeynmanParameterSystemWait);
                 waited = true;
             }
+            let ready =
+                |memo: &FtMemo| memo.systems.contains_key(key) || !memo.building.contains(key);
+            if let Some(dags) = self.context.symbolic_dags() {
+                drop(memo);
+                // The changes counted when `ready` was last asked; it is asked
+                // under the memo's lock and every change is counted after it
+                // is made, so a change `ready` did not see moves the count.
+                let changes = &self.ready.changes;
+                let seen = std::cell::Cell::new(0);
+                memo = dags.board().wait_helping(
+                    &self.memo,
+                    &self.ready.condvar,
+                    |memo| {
+                        seen.set(changes.load(std::sync::atomic::Ordering::Acquire));
+                        ready(memo)
+                    },
+                    &|| changes.load(std::sync::atomic::Ordering::Acquire) != seen.get(),
+                    &self.context.cancellation,
+                )?;
+                continue;
+            }
             memo = self
                 .ready
+                .condvar
                 .wait_timeout(memo, std::time::Duration::from_millis(100))
                 .map_err(|_| Error::Numerical("FT memo poisoned".into()))?
                 .0;
@@ -767,5 +807,45 @@ mod tests {
         receiver
             .recv_timeout(std::time::Duration::from_secs(60))
             .expect("a request on the claiming thread waited for its own claim");
+    }
+
+    /// In a fit, a request waiting for a system that another worker is
+    /// reducing runs the leaf searches offered on the fit's board meanwhile,
+    /// as a worker waiting for a shared graph search does, instead of
+    /// sleeping until the system is stored.
+    #[test]
+    fn a_request_waiting_for_a_system_helps_with_offered_leaf_searches() {
+        use std::time::Duration;
+        let dags = Arc::new(crate::reduction::SymbolicDags::with_helpers(
+            1,
+            usize::MAX,
+            4,
+        ));
+        let context = RunContext::default().with_symbolic_dags(&dags);
+        let backend = crate::RustRedBackend::default();
+        let evaluator = FtEvaluator::new(&backend, &context);
+        let claim = evaluator.claim_system("system").unwrap().err().unwrap();
+        let owner = std::thread::current().id();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let next = evaluator.claim_system("system").unwrap().err().unwrap();
+                assert!(next.claimed);
+            });
+            // Let the waiter start waiting, then offer leaf work while the
+            // claim is held.
+            std::thread::sleep(Duration::from_millis(200));
+            let items = (0..40).collect::<Vec<usize>>();
+            let elsewhere =
+                crate::native::parallel::Workers::new(Some(dags.board()), 4).map(&items, |_| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::current().id() != owner
+                });
+            drop(claim);
+            waiter.join().unwrap();
+            assert!(
+                elsewhere.iter().any(|&helped| helped),
+                "the waiting request ran none of the offered leaf searches"
+            );
+        });
     }
 }
