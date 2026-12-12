@@ -23,6 +23,7 @@ mod fit_design;
 pub(crate) use fit_design::{FitGrid, GridSlot, fit_sample_grids};
 mod supplied;
 mod transport_profile;
+pub(crate) use transport_profile::LOCAL_PRECISION_RETRIES;
 mod divergent_guard;
 pub use supplied::SuppliedAuxiliarySystem;
 mod spectral;
@@ -46,9 +47,9 @@ enum Resolution {
 /// ordinary evaluation, by target and bucket: their `log10` norms and the
 /// transport precision they were seen at.
 #[derive(Default)]
-struct Ambiguity {
+pub(crate) struct Ambiguity {
     /// Whether a failure of this attempt is retried at higher precision.
-    retry: std::cell::Cell<bool>,
+    pub(crate) retry: std::cell::Cell<bool>,
     seen: std::cell::RefCell<Vec<(usize, (Rational, usize), f64, u32)>>,
 }
 
@@ -96,7 +97,7 @@ impl Ambiguity {
 /// takes precedence over a precision retry, and every target's ambiguous
 /// buckets are resolved in the same pass so multi-target ambiguities share
 /// one retry.
-fn resolve_projected_limits(
+pub(crate) fn resolve_projected_limits(
     limits: Vec<frobenius::ProjectedLimit>,
     p: Precision,
     transport_bits: u32,

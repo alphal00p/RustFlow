@@ -67,6 +67,11 @@ pub(crate) enum Path {
     /// entry passed the absolute tolerance but not the rounding its
     /// elimination could leave: the entry was taken as zero.
     RankAtRoundingNoise,
+    /// A Feynman-parameter integral (a vacuum integral of one massive line in
+    /// a recursive boundary) whose two endpoint limits were projected.
+    FeynmanParameterIntegral,
+    /// ... repeated with more guard digits for an ambiguous endpoint bucket.
+    FeynmanParameterRetry,
     /// An ordinary evaluation repeated with more arithmetic digits.
     EvaluationRetry,
     /// An ambiguous divergent endpoint bucket resolved as a numerical zero.
@@ -143,6 +148,7 @@ impl PathLedger {
              stream lanes {} fixed-width, {} MPFR; \
              infinity starts {} outer (checked to digits+8), {} nearer (checked to the transport tolerance); \
              {} region plans (at most {} regions from {} routing candidates), {} refined boundary matches, {} pivots at rounding noise; \
+             {} Feynman-parameter integrals ({} repeated with more guard digits); \
              {} evaluation precision retries; ambiguous endpoint buckets {} zero, {} retried, {} rejected, {} sealed failures",
             c(TaylorFixed),
             c(TaylorMpfrWidth) + c(TaylorMpfrRange),
@@ -169,6 +175,8 @@ impl PathLedger {
             MAX_REGION_CANDIDATES.load(Ordering::Relaxed),
             c(BoundaryRefinedMatch),
             c(RankAtRoundingNoise),
+            c(FeynmanParameterIntegral),
+            c(FeynmanParameterRetry),
             c(EvaluationRetry),
             c(DivergenceZero),
             c(DivergenceRetry),

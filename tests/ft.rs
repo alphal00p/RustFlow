@@ -347,3 +347,87 @@ fn a_low_series_order_moves_the_endpoint_match_to_reach_the_working_precision() 
     ));
     assert!(p.close(&answer, &expected, 40), "{answer} != {expected}");
 }
+
+/// The four-loop vacuum integral of one massive line in d = 3 - 2 eps that
+/// the recursive boundary of D2877 of L5_g8_lambda0 evaluates by Feynman
+/// parameters (that family's child at its reference point x = 1/2; lines 4
+/// and 5 are (k0+k1+k2)^2 and (k0+k2-k3)^2). Each endpoint basis has a
+/// divergent x^0 log x column whose constant is analytically zero and alone
+/// in its bucket. Matched from transported values, the constant stays about
+/// a thousand times above the rounding of one sum at the working precision
+/// (2.97e-42 against 2.09e-45 here), so the sealed endpoint check rejected
+/// the integral at every precision. Repeated with more guard digits, the
+/// bucket falls by more than half of them and is a numerical zero; the
+/// value agrees with an evaluation at 110 more guard digits and order 200.
+#[test]
+fn an_endpoint_logarithm_at_the_rounding_of_its_constants_is_resolved_with_more_guard_digits() {
+    use std::sync::{Arc, Mutex};
+    let form = |entries: [(i64, i64); 10]| -> Vec<Atom> {
+        entries
+            .iter()
+            .map(|&(n, d)| if n == 0 { Atom::new() } else { Atom::num((n, d)) })
+            .collect()
+    };
+    let line = |entries, constant: i64| Propagator {
+        constant: if constant == 0 { Atom::new() } else { Atom::num(constant) },
+        scalar_products: form(entries),
+    };
+    let (z, one, half, two, minus_two) = ((0, 1), (1, 1), (1, 2), (2, 1), (-2, 1));
+    // Scalar products in the order k0k0, k0k1, k0k2, k0k3, k1k1, k1k2,
+    // k1k3, k2k2, k2k3, k3k3.
+    let family = IntegralFamily {
+        name: "d2877_boundary_ft".into(),
+        loops: vec!["k0".into(), "k1".into(), "k2".into(), "k3".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![
+            line([half, z, z, z, half, z, z, z, z, z], 0),
+            line([z, z, z, z, one, z, z, z, z, z], 0),
+            line([z, z, z, z, z, z, z, z, z, one], 0),
+            line([z, z, z, z, z, z, z, one, z, z], -1),
+            line([one, two, two, z, one, two, z, one, z, z], 0),
+            line([one, z, two, minus_two, z, z, z, one, minus_two, one], 0),
+            line([z, one, z, z, z, z, z, z, z, z], 0),
+            line([z, z, one, z, z, z, z, z, z, z], 0),
+            line([z, z, z, one, z, z, z, z, z, z], 0),
+            line([z, z, z, z, z, z, one, z, z, z], 0),
+        ],
+        physical_propagators: 10,
+        epsilon: symbol!("eps"),
+        dimension: 3,
+    };
+    let target = Integral(vec![1, 0, 1, 1, 1, 1, 0, 0, 0, 0]);
+    let eps = Rational::from((-1, 50000));
+    let backend = RustRedBackend::default();
+    let stages = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = stages.clone();
+    let context = RunContext {
+        progress: Some(Arc::new(move |progress: Progress| {
+            if let Progress::Stage { name } = progress {
+                sink.lock().unwrap().push(name);
+            }
+        })),
+        ..RunContext::default()
+    };
+    let options = |guard_digits, series_order| FlowOptions {
+        digits: 20,
+        guard_digits,
+        series_order,
+        ..FlowOptions::default()
+    };
+    let value = ft::FtEvaluator::new(&backend, &context)
+        .evaluate(&family, &target, &eps, &options(30, 80))
+        .unwrap();
+    let retries = stages
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.starts_with("retrying the Feynman-parameter integral"))
+        .count();
+    assert!(retries >= 1, "{:?}", stages.lock().unwrap());
+    let reference = ft::FtEvaluator::new(&backend, &RunContext::default())
+        .evaluate(&family, &target, &eps, &options(140, 200))
+        .unwrap();
+    let p = Precision::decimal(50).unwrap();
+    assert!(p.close(&value, &reference, 40), "{value} != {reference}");
+}

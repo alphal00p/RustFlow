@@ -225,12 +225,93 @@ impl<'a> FtEvaluator<'a> {
             ancestry: vec![],
         }
     }
+    /// The value of `integral` at the working precision of `options`.
+    ///
+    /// Its two endpoint limits are decided as an ordinary flow's
+    /// (`engine::resolve_projected_limits`): a divergent bucket within its
+    /// constants' own uncertainty or cancelled passes; one that is neither,
+    /// yet within what imprecise constants could leave, is ambiguous. The
+    /// evaluation is then repeated with more guard digits, at most
+    /// `engine::LOCAL_PRECISION_RETRIES` times; the bucket is a numerical
+    /// zero only if its norm fell by at least half the added digits, and is
+    /// rejected if it stayed within a factor of ten. A genuine divergence
+    /// with little cancellation is rejected at once, as before. An
+    /// evaluation whose buckets all pass at the first attempt is unchanged.
     pub fn evaluate(
         &self,
         family: &IntegralFamily,
         integral: &Integral,
         epsilon: &Rational,
         options: &FlowOptions,
+    ) -> Result<ComplexFloat> {
+        let ambiguity = crate::engine::Ambiguity::default();
+        let mut current = std::borrow::Cow::Borrowed(options);
+        for retry in 0.. {
+            ambiguity
+                .retry
+                .set(retry < crate::engine::LOCAL_PRECISION_RETRIES);
+            match self.evaluate_at(family, integral, epsilon, &current, &ambiguity) {
+                Err(Error::InsufficientPrecision {
+                    minimum_bits,
+                    context: reason,
+                }) if retry < crate::engine::LOCAL_PRECISION_RETRIES => {
+                    crate::path_ledger::count(crate::path_ledger::Path::FeynmanParameterRetry);
+                    let working = current.digits + current.guard_digits;
+                    let digits = Precision::refinement_digits(working, minimum_bits)?;
+                    let mut next = current.into_owned();
+                    next.guard_digits = digits - next.digits;
+                    self.context.emit(Progress::Stage {
+                        name: format!(
+                            "retrying the Feynman-parameter integral with {} guard digits ({reason})",
+                            next.guard_digits
+                        ),
+                    })?;
+                    current = std::borrow::Cow::Owned(next);
+                }
+                Ok(value) if retry > 0 => {
+                    // The retry's value at the requested working precision,
+                    // remembered for the requested options too.
+                    let p = Precision::decimal(options.digits + options.guard_digits)?;
+                    let value = p.round(&value);
+                    let key = Self::value_key(family, integral, epsilon, options)?;
+                    self.memo
+                        .lock()
+                        .map_err(|_| Error::Numerical("FT memo poisoned".into()))?
+                        .values
+                        .insert(key, value.clone());
+                    return Ok(value);
+                }
+                result => return result,
+            }
+        }
+        unreachable!("the retry loop returns")
+    }
+
+    /// The memo key of a value: the problem, epsilon, the working precision,
+    /// series order and digits (which set the Taylor tolerance apart from
+    /// the guard digits).
+    fn value_key(
+        family: &IntegralFamily,
+        integral: &Integral,
+        epsilon: &Rational,
+        options: &FlowOptions,
+    ) -> Result<String> {
+        let p = Precision::decimal(options.digits + options.guard_digits)?;
+        let problem = family.integral_key(integral)?;
+        Ok(format!(
+            "{problem}:{epsilon}:{}:{}:{}",
+            p.bits, options.series_order, options.digits
+        ))
+    }
+
+    /// One attempt of [`Self::evaluate`] at the precision of `options`.
+    fn evaluate_at(
+        &self,
+        family: &IntegralFamily,
+        integral: &Integral,
+        epsilon: &Rational,
+        options: &FlowOptions,
+        ambiguity: &crate::engine::Ambiguity,
     ) -> Result<ComplexFloat> {
         options.validate()?;
         self.context.cancellation.check()?;
@@ -246,10 +327,7 @@ impl<'a> FtEvaluator<'a> {
         let problem = family.integral_key(integral)?;
         // Equal working precision and series order can still request different
         // Taylor tolerances: digits contributes independently of guard_digits.
-        let value_key = format!(
-            "{problem}:{epsilon}:{}:{}:{}",
-            p.bits, options.series_order, options.digits
-        );
+        let value_key = Self::value_key(family, integral, epsilon, options)?;
         if let Some(value) = self
             .memo
             .lock()
@@ -453,7 +531,7 @@ impl<'a> FtEvaluator<'a> {
                 point: reference,
                 values: initial,
             };
-            let mut ends = Vec::new();
+            let mut limits = Vec::new();
             for right in [false, true] {
                 let anchor = p.i(i64::from(right));
                 let distance = ComplexFloat::new(
@@ -494,15 +572,24 @@ impl<'a> FtEvaluator<'a> {
                 let constants = basis.match_values(&distance, &values.values, &parameters)?;
                 let mut weights = vec![Atom::new(); initial.values.len()];
                 *weights.last_mut().unwrap() = Atom::num(1);
-                ends.push(crate::engine::project_limit(
+                // `engine::project_limit`'s projection (constants exact at
+                // `p`, checked to `p.bits / 5` digits); its divergent
+                // buckets are decided below, both ends together.
+                limits.push(crate::frobenius::project_limit_terms(
                     &basis,
                     &constants,
+                    None,
                     &weights,
                     family.epsilon,
                     x,
                     &parameters,
+                    p.bits / 5,
+                    None,
                 )?);
             }
+            crate::path_ledger::count(crate::path_ledger::Path::FeynmanParameterIntegral);
+            let ends =
+                crate::engine::resolve_projected_limits(limits, p, p.bits, Some(ambiguity))?;
             let [a, b] = system.powers.map(i64::from);
             let prefactor = p.div(
                 &p.gamma_real(&p.real(a + b))?,
