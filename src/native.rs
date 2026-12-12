@@ -1965,6 +1965,10 @@ fn solve<const N: usize>(
                     .filter(|i| line_count(i) < active_lines)
                     .collect();
             } else if let Some(support) = raw_support {
+                #[cfg(test)]
+                if exact_capped {
+                    PRUNED_ABOVE_BOUND.set(PRUNED_ABOVE_BOUND.get() + 1);
+                }
                 // A raw build keeps no coefficients; it needs only their
                 // support on its fiber, which finite-field images decide
                 // without exact arithmetic. Later exact levels restart from
@@ -1986,7 +1990,13 @@ fn solve<const N: usize>(
                         &mut raw_images,
                         context,
                     )? {
-                        Some(support) => support,
+                        Some(support) => {
+                            #[cfg(test)]
+                            if lower_count > options.max_exact_frontier {
+                                PRUNED_ABOVE_BOUND.set(PRUNED_ABOVE_BOUND.get() + 1);
+                            }
+                            support
+                        }
                         None if lower_count > options.max_exact_frontier => structural
                             .into_iter()
                             .filter(|i| line_count(i) < active_lines)
@@ -2736,6 +2746,10 @@ thread_local! {
     /// Test-only switch deciding every raw frontier by exact expansion.
     pub(crate) static EXACT_RAW_SUPPORT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Test-only count of raw frontiers above `max_exact_frontier` that were
+    /// pruned by their support.
+    pub(crate) static PRUNED_ABOVE_BOUND: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The frontier support of a raw build's `targets` over terminal integrals

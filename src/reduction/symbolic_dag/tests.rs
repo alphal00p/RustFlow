@@ -617,6 +617,7 @@ fn modular_frontier_support_builds_the_exact_frontier_graph() {
 #[test]
 fn raw_frontiers_above_the_exact_frontier_bound_are_pruned_by_their_support() {
     let build = |family: &IntegralFamily, targets: &[Integral], bound: usize| {
+        crate::native::PRUNED_ABOVE_BOUND.set(0);
         let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
         let (context, stages) = staged(RunContext::default());
         let context = context.with_symbolic_dags(&dags);
@@ -640,7 +641,8 @@ fn raw_frontiers_above_the_exact_frontier_bound_are_pruned_by_their_support() {
             .iter()
             .filter(|s| s.starts_with("raw frontier support") && s.contains(", support "))
             .count();
-        (flow, dag.graph.to_parts().1.len(), pruned)
+        let above = crate::native::PRUNED_ABOVE_BOUND.get();
+        (flow, dag.graph.to_parts().1.len(), pruned, above)
     };
     for (family, targets) in [
         (sunrise(), sunrise_targets()),
@@ -649,10 +651,12 @@ fn raw_frontiers_above_the_exact_frontier_bound_are_pruned_by_their_support() {
             vec![Integral(vec![2, 2, 1]), Integral(vec![1, 2, 2])],
         ),
     ] {
-        let (structural, structural_searched, none) = build(&family, &targets, 0);
-        let (flow, searched, pruned) = build(&family, &targets, 1);
-        assert_eq!(none, 0, "{}", family.name);
-        assert!(pruned > 0, "{}: no pruned frontier above the bound", family.name);
+        let (structural, structural_searched, none, none_above) = build(&family, &targets, 0);
+        let (flow, searched, pruned, above) = build(&family, &targets, 1);
+        // Above the bound the old rule searched the structural frontier whole.
+        assert!(above > 0, "{}: no frontier above the bound was pruned", family.name);
+        assert!(pruned >= above, "{}", family.name);
+        assert_eq!((none, none_above), (0, 0), "{}: pruned at zero", family.name);
         assert!(searched <= structural_searched, "{}", family.name);
         assert_eq!(flow.reduced.basis, structural.reduced.basis);
         assert_eq!(flow.reduced.matrix, structural.reduced.matrix);
