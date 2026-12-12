@@ -608,6 +608,62 @@ fn modular_frontier_support_builds_the_exact_frontier_graph() {
     }
 }
 
+/// A raw build prunes a frontier by its finite-field support even when the
+/// frontier is larger than `max_exact_frontier`, which bounds only exact
+/// coefficient expansion; zero still disables pruning. Both build the same
+/// prepared system, and the pruned build searches no more integrals. (At five
+/// loops the unpruned structural frontiers made up much of the closure:
+/// D2302's main graph took 101,291 rules unpruned and 83,632 pruned.)
+#[test]
+fn raw_frontiers_above_the_exact_frontier_bound_are_pruned_by_their_support() {
+    let build = |family: &IntegralFamily, targets: &[Integral], bound: usize| {
+        crate::native::PRUNED_ABOVE_BOUND.set(0);
+        let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+        let (context, stages) = staged(RunContext::default());
+        let context = context.with_symbolic_dags(&dags);
+        let flow = PreparedFlow::new_at_epsilon(
+            family,
+            targets,
+            &KinematicPoint::default(),
+            &RustRedBackend {
+                max_exact_frontier: bound,
+                ..backend()
+            },
+            &FlowOptions::default(),
+            &context,
+            &Rational::from((1, 10)),
+        )
+        .unwrap();
+        let dag = only_entry(&dags).current().unwrap().unwrap();
+        let pruned = stages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("raw frontier support") && s.contains(", support "))
+            .count();
+        let above = crate::native::PRUNED_ABOVE_BOUND.get();
+        (flow, dag.graph.to_parts().1.len(), pruned, above)
+    };
+    for (family, targets) in [
+        (sunrise(), sunrise_targets()),
+        (
+            sunset(),
+            vec![Integral(vec![2, 2, 1]), Integral(vec![1, 2, 2])],
+        ),
+    ] {
+        let (structural, structural_searched, none, none_above) = build(&family, &targets, 0);
+        let (flow, searched, pruned, above) = build(&family, &targets, 1);
+        // Above the bound the old rule searched the structural frontier whole.
+        assert!(above > 0, "{}: no frontier above the bound was pruned", family.name);
+        assert!(pruned >= above, "{}", family.name);
+        assert_eq!((none, none_above), (0, 0), "{}: pruned at zero", family.name);
+        assert!(searched <= structural_searched, "{}", family.name);
+        assert_eq!(flow.reduced.basis, structural.reduced.basis);
+        assert_eq!(flow.reduced.matrix, structural.reduced.matrix);
+        assert_eq!(flow.reduced.targets, structural.reduced.targets);
+    }
+}
+
 /// Every raw search of a family shares the family's search memo, whichever
 /// sample (session) requests it: an extension requested by another sample
 /// finds the first build's searches there. The requesting samples' session
@@ -2250,4 +2306,42 @@ fn an_extension_after_a_dropped_memo_builds_the_same_graph() {
         assert_eq!(x.residuals, y.residuals);
         assert_eq!(x.nonzero_conditions, y.nonzero_conditions);
     }
+}
+
+/// A fresh search whose RHS closure outgrows `max_targets` fails with an
+/// error naming the cap, where the pending integrals sit and the option that
+/// raises it. The family's later requests on other fibers return that error
+/// at once instead of repeating the search. (At five loops the production
+/// runs of D1992, D2302 and D0434 show the same: one search, 15 repeats
+/// answered from it; a five-loop banana returns its targets as residuals
+/// without growing a closure, so it cannot stand in here.)
+#[test]
+fn a_closure_over_max_targets_fails_later_fibers_without_searching_again() {
+    let (family, targets) = (sunset(), vec![Integral(vec![3, 3, 2])]);
+    let inner = RustRedBackend {
+        max_targets: 3,
+        ..backend()
+    };
+    let profile = inner.native_dag_profile().unwrap();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let request = |epsilon: (i64, i64)| {
+        DagBackend::new(&inner, profile, Rational::from(epsilon), dags.clone()).reduce(
+            &family,
+            &targets,
+            &RunContext::default(),
+        )
+    };
+    let first = request((1, 10)).unwrap_err();
+    assert!(crate::native::is_closure_limit(&first), "{first:?}");
+    let message = first.to_string();
+    assert!(message.contains("max_targets=3"), "{message}");
+    assert!(message.contains("reduction_targets"), "{message}");
+    assert!(message.contains(" lines in "), "{message}");
+    assert_eq!(dags.stats().closure_limits, 1);
+    let second = request((3, 7)).unwrap_err();
+    assert!(crate::native::is_closure_limit(&second), "{second:?}");
+    assert!(second.to_string().contains("not searched again"), "{second}");
+    assert_eq!(dags.stats().closure_limits, 1);
+    assert_eq!(dags.stats().closure_limit_repeats, 1);
+    assert_eq!(dags.stats().builds, 0);
 }

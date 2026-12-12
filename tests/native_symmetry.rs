@@ -49,7 +49,7 @@ fn verified_routing_runs_through_native_reduction_and_isolates_restarts() {
     };
     assert_eq!(
         symmetric.identity(),
-        format!("{}:symmetry-v1", baseline.identity())
+        format!("{}:symmetry-v1:sector-routes-v1", baseline.identity())
     );
     let expected = baseline
         .reduce_at_epsilon(&deformed, &targets, &epsilon, &RunContext::default())
@@ -143,4 +143,61 @@ fn verified_routing_runs_through_native_reduction_and_isolates_restarts() {
         );
     }
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// The sunset with one massive line has a single nonzero sector, so no two
+/// nonzero sectors share a line count and the sector census is not built.
+/// The reduction equals the one without symmetry rules.
+#[test]
+fn a_single_nonzero_sector_per_line_count_skips_the_sector_census() {
+    let line = |loops: &[i64], mass: i64| {
+        Propagator::quadratic(loops, &[], Atom::num(mass), &[]).unwrap()
+    };
+    let family = IntegralFamily {
+        name: "native_symmetry_one_mass_sunset".into(),
+        loops: vec!["l1".into(), "l2".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![line(&[1, 0], -1), line(&[0, 1], 0), line(&[1, 1], 0)],
+        physical_propagators: 3,
+        epsilon: symbol!("native_symmetry_one_mass_sunset_eps"),
+        dimension: 3,
+    };
+    let epsilon = Rational::from((1, 10));
+    let targets = [Integral(vec![2, 1, 1]), Integral(vec![1, 2, 1])];
+    let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&stages);
+    let context = RunContext {
+        progress: Some(Arc::new(move |event| {
+            if let Progress::Stage { name } = event
+                && name.starts_with("sector census")
+            {
+                observed.lock().unwrap().push(name);
+            }
+        })),
+        ..Default::default()
+    };
+    let symmetric = RustRedBackend {
+        symmetry_rules: true,
+        ..Default::default()
+    };
+    let actual = symmetric
+        .reduce_at_epsilon(&family, &targets, &epsilon, &context)
+        .unwrap();
+    let stages = stages.lock().unwrap().clone();
+    assert!(!stages.is_empty());
+    assert!(
+        stages.iter().all(|name| name.starts_with("sector census skipped")),
+        "{stages:?}"
+    );
+    let expected = RustRedBackend::default()
+        .reduce_at_epsilon(&family, &targets, &epsilon, &RunContext::default())
+        .unwrap();
+    for target in &targets {
+        let (actual, expected) = (actual.expand(target).unwrap(), expected.expand(target).unwrap());
+        assert_eq!(actual.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+        for (integral, coefficient) in expected {
+            assert!((&actual[&integral] - coefficient).together().cancel().is_zero());
+        }
+    }
 }

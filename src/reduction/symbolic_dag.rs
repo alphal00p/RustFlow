@@ -165,6 +165,21 @@ struct DagEntry {
     // Whether a memo of this family was dropped: a raw search that then
     // starts with a new one repeats searches the dropped one had kept.
     memo_dropped: AtomicBool,
+    // A fresh search of this family whose RHS closure outgrew `max_targets`.
+    closure_limit: Mutex<Option<ClosureLimit>>,
+}
+
+/// The targets and error of a fresh raw search that outgrew `max_targets`.
+/// Every request of a family in one table belongs to the same evaluation,
+/// which that error fails; a later fresh search of the same or more targets
+/// on another fiber returns the error at once instead of searching again.
+/// (At five loops D1992's sample workers repeated the failing search one
+/// after another: 208.8 s to the error under the fit lock, 80.0 s with one
+/// search and 15 repeats answered from it.)
+struct ClosureLimit {
+    targets: BTreeSet<Vec<i16>>,
+    epsilon: Rational,
+    message: String,
 }
 
 /// Replay costs of one family's target sets.
@@ -255,6 +270,24 @@ fn reduction_bytes(reduction: &Reduction) -> usize {
 impl DagEntry {
     fn current(&self) -> Result<Option<Arc<RawDag>>> {
         Ok(self.snapshot.lock().map_err(poisoned)?.clone())
+    }
+
+    /// The remembered closure-limit error if a fresh search of a subset of
+    /// `targets` already outgrew `max_targets`.
+    fn closure_limited(&self, targets: &[Vec<i16>]) -> Result<Option<Error>> {
+        let limit = self.closure_limit.lock().map_err(poisoned)?;
+        Ok(limit
+            .as_ref()
+            .filter(|limit| {
+                let targets = targets.iter().collect::<BTreeSet<_>>();
+                limit.targets.iter().all(|t| targets.contains(t))
+            })
+            .map(|limit| {
+                Error::Limit(format!(
+                    "{} (this family's search at epsilon={} hit the limit; not searched again)",
+                    limit.message, limit.epsilon
+                ))
+            }))
     }
 
     /// The costs of `key` and its family's.
@@ -444,6 +477,10 @@ pub(crate) struct DagStats {
     pub(crate) evictions: usize,
     pub(crate) bytes: usize,
     pub(crate) peak_bytes: usize,
+    /// Fresh raw searches that outgrew `max_targets`, and later requests
+    /// answered with that remembered error instead of a new search.
+    pub(crate) closure_limits: usize,
+    pub(crate) closure_limit_repeats: usize,
 }
 
 #[cfg(test)]
@@ -1082,6 +1119,12 @@ impl<'a> DagBackend<'a> {
             })
             .map(|t| t.0.clone())
             .collect::<Vec<_>>();
+        if previous.is_none()
+            && let Some(error) = entry.closure_limited(&missing)?
+        {
+            self.dags.record(|stats| stats.closure_limit_repeats += 1);
+            return Err(error);
+        }
         let key = request_key(targets);
         let permit = self.dags.acquire(context)?;
         context.cancellation.check()?;
@@ -1116,7 +1159,25 @@ impl<'a> DagBackend<'a> {
             backend.search_raw(family, &missing, &search_context, substitution, &mut raw)
         });
         drop(permit);
-        let graph = searched.map_err(|e| self.fail(e))?;
+        let graph = match searched {
+            Ok(graph) => graph,
+            Err(error) => {
+                // An extension also searched the earlier graph's closure; only
+                // a fresh search's failure says what these targets need.
+                if !extending && crate::native::is_closure_limit(&error) {
+                    let Error::Limit(message) = &error else {
+                        unreachable!("a closure limit is a resource limit")
+                    };
+                    *entry.closure_limit.lock().map_err(poisoned)? = Some(ClosureLimit {
+                        targets: missing.iter().cloned().collect(),
+                        epsilon: self.epsilon.clone(),
+                        message: message.clone(),
+                    });
+                    self.dags.record(|stats| stats.closure_limits += 1);
+                }
+                return Err(self.fail(error));
+            }
+        };
         let added = graph.rules().saturating_sub(before);
         let searched_seconds = started.elapsed().as_secs_f64();
         let dag = Arc::new(RawDag::new(graph, requests));

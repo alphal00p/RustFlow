@@ -14,7 +14,11 @@ use rustred::algebra::{Coefficient, CoefficientContext};
 use rustred::family::{IntegralFamily, IntegralKey, ScalarProductCoordinate};
 use rustred::sector::Mask;
 use rustred::sector::symmetry::integral_transport::{self, ExpansionLimits, Prepared};
-use rustred::sector::symmetry::{self, CoefficientMatrix, DenominatorAction, MomentumMap};
+use rustred::sector::symmetry::{
+    self, CoefficientMatrix, DenominatorAction, MomentumMap, RepresentativePolicy,
+    SectorSymmetryCensus, SectorSymmetryCensusControl, SectorSymmetryCensusOptions,
+};
+use rustred::sector::zero::Analyzer;
 use rustred::solver::{Integral, IntegralOrder, Term};
 use symbolica::domains::rational::RationalField;
 use symbolica::domains::rational_polynomial::FromNumeratorAndDenominator;
@@ -73,14 +77,67 @@ pub(super) struct Statistics {
     pub missed: usize,
     pub transport_failures: usize,
     pub search_limited: bool,
+    /// Nonzero physical sectors classified by the sector census, its classes,
+    /// and the integrals it routed to their class representative.
+    pub census_sectors: usize,
+    pub census_classes: usize,
+    pub routed: usize,
 }
+
+/// The rule set in cache identities: automorphisms (v1) and sector-census
+/// routes. Stage keys and reduction identities change with it, so a cache
+/// written with another rule set is not reused.
+pub(super) const IDENTITY: &str = "symmetry-v1/sector-routes-v1";
 
 pub(super) struct Bank {
     fingerprint: String,
     arity: usize,
     maps: Vec<Prepared>,
     expansion: ExpansionLimits,
+    census: Option<SectorSymmetryCensus>,
     pub statistics: Statistics,
+}
+
+/// Largest physical line count whose subsectors the sector census ranks: the
+/// representative order lists all 2^lines masks (about 70 bytes each, 4.6 MB
+/// at 16 lines). Vacuum graphs have at most 3L-3 lines, 12 at five loops and
+/// 15 at six; above the bound the census reports itself unavailable.
+pub(super) const MAX_CENSUS_LINES: usize = 16;
+
+/// An exact copy of `family` (IntegralFamily intentionally is not Clone),
+/// rebuilt through its public validator with the same coefficient context
+/// and ordering.
+fn rebuilt(family: &IntegralFamily) -> Option<IntegralFamily> {
+    IntegralFamily::new(
+        family.name().to_owned(),
+        family.loop_momenta().to_vec(),
+        family.external_momenta().to_vec(),
+        family.coefficient_context().clone(),
+        family.dimension().clone(),
+        family.denominators().to_vec(),
+        family.external_gram().to_vec(),
+        family.power_shifts().to_vec(),
+    )
+    .ok()
+}
+
+/// Whether a sector census could route anything. Equivalent sectors have
+/// equally many lines, so when no two nonzero sectors of the physical lines
+/// share a line count every class is a singleton, and the census, which
+/// analyzes every subsector of the top sector again, is skipped. `zero` lists
+/// the sectors the caller's analyzer proved zero. Families the census refuses
+/// (no or too many physical lines) answer `true`, so that `route_sectors`
+/// reports why.
+pub(super) fn census_can_route<const N: usize>(physical: usize, zero: &[[bool; N]]) -> bool {
+    if physical == 0 || physical > N.min(MAX_CENSUS_LINES) {
+        return true;
+    }
+    let zero = zero.iter().collect::<std::collections::HashSet<_>>();
+    let mut seen = vec![false; physical + 1];
+    (0usize..1 << physical).any(|bits| {
+        let sector: [bool; N] = std::array::from_fn(|i| i < physical && bits & (1 << i) != 0);
+        !zero.contains(&sector) && std::mem::replace(&mut seen[bits.count_ones() as usize], true)
+    })
 }
 
 impl Bank {
@@ -92,6 +149,7 @@ impl Bank {
             arity: family.denominator_count(),
             maps: Vec::new(),
             expansion: limits.expansion,
+            census: None,
             statistics: Statistics::default(),
         };
         if physical > bank.arity
@@ -109,18 +167,7 @@ impl Bank {
             return bank;
         };
         bank.statistics.search_limited = candidates.limited;
-        // IntegralFamily intentionally is not Clone. Rebuild through its public
-        // validator while retaining the exact coefficient context and ordering.
-        let Ok(target) = IntegralFamily::new(
-            family.name().to_owned(),
-            family.loop_momenta().to_vec(),
-            family.external_momenta().to_vec(),
-            family.coefficient_context().clone(),
-            family.dimension().clone(),
-            family.denominators().to_vec(),
-            family.external_gram().to_vec(),
-            family.power_shifts().to_vec(),
-        ) else {
+        let Some(target) = rebuilt(family) else {
             return bank;
         };
         let target = Arc::new(target);
@@ -157,6 +204,66 @@ impl Bank {
         }
         bank.statistics.automorphisms = bank.maps.len();
         bank
+    }
+
+    /// Route integrals of equivalent sectors to one representative.
+    ///
+    /// RustRed's sector census classifies the nonzero subsectors of the
+    /// physical top sector by the canonical graph of each sector and keeps,
+    /// for every non-representative member, an exactly verified loop-momentum
+    /// map onto its representative (unit Jacobian, active lines mapped by a
+    /// unit bijection, constants included). The representative of a class is
+    /// its easiest member under the solver's default order, so a routed
+    /// integral is replaced by terms in an easier sector (checked term by term
+    /// in `apply`). Without external momenta the automorphism search above
+    /// finds nothing, and equivalent subsectors are otherwise searched one by
+    /// one: D1992's 160 nonzero sectors form 66 classes. A failed or
+    /// cancelled census leaves the bank as it was and says why.
+    pub fn route_sectors(
+        &mut self,
+        family: &IntegralFamily,
+        physical: usize,
+        analyzer: &Analyzer,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if physical == 0 || physical > self.arity {
+            return Err(format!("{physical} physical lines of {}", self.arity));
+        }
+        if physical > MAX_CENSUS_LINES {
+            return Err(format!(
+                "{physical} physical lines exceed the {MAX_CENSUS_LINES} whose 2^lines sectors it ranks"
+            ));
+        }
+        let copy = rebuilt(family).ok_or("the family could not be rebuilt")?;
+        let top = Mask::try_new((0..self.arity).map(|i| i < physical))
+            .map_err(|e| e.to_string())?;
+        // Easiest first: at the first slot where two sectors of equal line
+        // count differ, the default order ranks the one with the line harder.
+        let mut preferred = (0..1usize << physical)
+            .map(|bits| (0..self.arity).map(|i| i < physical && bits & (1 << i) != 0).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        preferred.sort();
+        let preferred = preferred
+            .into_iter()
+            .map(Mask::try_new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let options = SectorSymmetryCensusOptions {
+            expansion: self.expansion,
+            representative: RepresentativePolicy::Preferred(preferred.into()),
+            ..Default::default()
+        };
+        let control = SectorSymmetryCensusControl {
+            cancelled: Some(cancelled),
+            progress: None,
+        };
+        let census =
+            SectorSymmetryCensus::discover_subsectors(Arc::new(copy), &top, analyzer, options, &control)
+                .map_err(|e| e.to_string())?;
+        self.statistics.census_sectors = census.statistics().declared_sectors;
+        self.statistics.census_classes = census.statistics().classes;
+        self.census = Some(census);
+        Ok(())
     }
 
     /// Return a complete exact identity or no rule. Partial transport results,
@@ -218,8 +325,49 @@ impl Bank {
                 return Some(terms);
             }
         }
-        None
+        let census = self.census.as_ref()?;
+        let member = census.member(&Mask::try_new(powers.iter().map(|&p| p > 0)).ok()?)?;
+        if member.is_representative() {
+            return None;
+        }
+        let transported = match census.transport_to_representative(&key) {
+            Ok(value) => value,
+            Err(_) => {
+                self.statistics.transport_failures += 1;
+                return None;
+            }
+        };
+        let terms = descending_terms(transported.terms(), &lhs, order)?;
+        self.statistics.routed += 1;
+        Some(terms)
     }
+}
+
+/// Transported terms as solver terms if every one strictly descends below
+/// `lhs` under `order`; otherwise none.
+fn descending_terms<const N: usize>(
+    terms: &[integral_transport::Endpoint],
+    lhs: &Integral<N>,
+    order: &IntegralOrder<N>,
+) -> Option<Vec<Term<N, Coefficient>>> {
+    terms
+        .iter()
+        .map(|term| {
+            let values = term
+                .key()
+                .powers()
+                .iter()
+                .copied()
+                .map(i16::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let integral = Integral::numeric(values.try_into().ok()?).ok()?;
+            (order.compare(lhs, &integral) == Ordering::Less).then(|| Term {
+                integral,
+                coefficient: term.coefficient().clone(),
+            })
+        })
+        .collect()
 }
 
 type RationalMatrix = Matrix<RationalField>;
@@ -485,6 +633,174 @@ mod tests {
 
     fn order<const N: usize>(powers: [i16; N]) -> IntegralOrder<N> {
         IntegralOrder::new(powers.map(|n| n > 0), [false; N])
+    }
+
+    /// Without external momenta the automorphism search finds nothing, but
+    /// the sector census routes equivalent sectors: the three two-line sectors
+    /// of the equal-mass sunset form one class, represented by its easiest
+    /// member under the default order (lines 2 and 3), and an integral of
+    /// another member is transported onto it exactly, with its dot.
+    #[test]
+    fn vacuum_census_routes_equivalent_sectors_to_the_easiest_member() {
+        let massive = |line: &[i64]| {
+            crate::Propagator::quadratic(line, &[], Atom::num(-1), &[]).unwrap()
+        };
+        let family = crate::IntegralFamily {
+            name: "symmetry_tests_equal_mass_sunset".into(),
+            loops: vec!["l1".into(), "l2".into()],
+            external: vec![],
+            external_gram: vec![],
+            propagators: vec![massive(&[1, 0]), massive(&[0, 1]), massive(&[1, 1])],
+            physical_propagators: 3,
+            epsilon: symbol!("symmetry_tests::eps"),
+            dimension: 3,
+        };
+        let family = family
+            .convert_at_epsilon(Some(&Rational::from((1, 7))))
+            .unwrap()
+            .family;
+        let mut bank = Bank::discover(&family, 3, Limits::default());
+        assert_eq!(bank.statistics.automorphisms, 0);
+        assert!(bank.apply(&family, [2, 1, 0], &order([2, 1, 0])).is_none());
+        let analyzer = Analyzer::try_unrestricted(&family).unwrap();
+        bank.route_sectors(&family, 3, &analyzer, &|| false).unwrap();
+        // The two-line sectors and the top sector; single lines are scaleless.
+        assert_eq!(bank.statistics.census_sectors, 4);
+        assert_eq!(bank.statistics.census_classes, 2);
+        assert!(bank.apply(&family, [0, 2, 1], &order([0, 2, 1])).is_none());
+        for source in [[2, 1, 0], [1, 0, 2]] {
+            let terms = bank.apply(&family, source, &order(source)).unwrap();
+            assert_eq!(terms.len(), 1, "{source:?}");
+            let powers = (0..3).map(|axis| terms[0].integral[axis].value()).collect::<Vec<_>>();
+            assert_eq!(powers[0], 0, "{source:?} -> {powers:?}");
+            let mut active = powers[1..].to_vec();
+            active.sort();
+            assert_eq!(active, [1, 2], "{source:?} -> {powers:?}");
+            assert!(terms[0].coefficient == family.coefficient_context().one());
+        }
+        assert_eq!(bank.statistics.routed, 2);
+    }
+
+    /// The census is needed only where two nonzero sectors share a line
+    /// count: the equal-mass sunset has three nonzero two-line sectors, the
+    /// sunset with one massive line has the top sector alone.
+    #[test]
+    fn the_census_runs_only_where_two_nonzero_sectors_share_a_line_count() {
+        let sunset = |masses: [i64; 3]| {
+            let line = |loops: &[i64], mass: i64| {
+                crate::Propagator::quadratic(loops, &[], Atom::num(mass), &[]).unwrap()
+            };
+            crate::IntegralFamily {
+                name: format!("symmetry_tests_sunset_{masses:?}"),
+                loops: vec!["l1".into(), "l2".into()],
+                external: vec![],
+                external_gram: vec![],
+                propagators: vec![
+                    line(&[1, 0], masses[0]),
+                    line(&[0, 1], masses[1]),
+                    line(&[1, 1], masses[2]),
+                ],
+                physical_propagators: 3,
+                epsilon: symbol!("symmetry_tests::eps_sunset"),
+                dimension: 3,
+            }
+            .convert_at_epsilon(Some(&Rational::from((1, 7))))
+            .unwrap()
+            .family
+        };
+        let zero = |family: &IntegralFamily| {
+            let analyzer = Analyzer::try_unrestricted(family).unwrap();
+            (0usize..8)
+                .map(|bits| std::array::from_fn::<bool, 3, _>(|i| bits & (1 << i) != 0))
+                .filter(|sector| {
+                    matches!(
+                        analyzer.analyze(&Mask::try_new(*sector).unwrap()).unwrap(),
+                        rustred::sector::zero::Decision::ProvedZero(_)
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let equal = sunset([-1, -1, -1]);
+        assert!(census_can_route(3, &zero(&equal)));
+        let single = sunset([-1, 0, 0]);
+        let single_zero = zero(&single);
+        // Only the top sector survives: every subsector holds a massless tadpole.
+        assert_eq!(single_zero.len(), 7);
+        assert!(!census_can_route(3, &single_zero));
+        // Families the census refuses are left to report why.
+        assert!(census_can_route::<3>(0, &[]));
+    }
+
+    /// Five loops, all fifteen slots: the equal-mass banana (lines l1..l5 and
+    /// l1+..+l5, nine massless numerators). Its nonzero sectors are the top
+    /// sector and the six five-line products of tadpoles, which form one
+    /// class; every member routes onto the easiest, the one without line 1,
+    /// with its numerators transported exactly.
+    #[test]
+    fn five_loop_banana_census_routes_tadpole_products_to_one_sector() {
+        let line = |loops: &[i64], mass: i64| {
+            crate::Propagator::quadratic(loops, &[], Atom::num(mass), &[]).unwrap()
+        };
+        let mut propagators = (0..5)
+            .map(|i| line(&std::array::from_fn::<i64, 5, _>(|j| i64::from(i == j)), -1))
+            .collect::<Vec<_>>();
+        propagators.push(line(&[1; 5], -1));
+        for (i, j) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3), (0, 4), (1, 4), (2, 4)] {
+            propagators.push(line(&std::array::from_fn::<i64, 5, _>(|k| i64::from(k == i || k == j)), 0));
+        }
+        let family = crate::IntegralFamily {
+            name: "symmetry_tests_five_loop_banana".into(),
+            loops: (1..=5).map(|i| format!("l{i}")).collect(),
+            external: vec![],
+            external_gram: vec![],
+            propagators,
+            physical_propagators: 6,
+            epsilon: symbol!("symmetry_tests::eps5"),
+            dimension: 4,
+        };
+        let family = family
+            .convert_at_epsilon(Some(&Rational::from((1, 11))))
+            .unwrap()
+            .family;
+        assert_eq!(family.denominator_count(), 15);
+        let mut bank = Bank::discover(&family, 6, Limits::default());
+        assert_eq!(bank.statistics.automorphisms, 0);
+        let analyzer = Analyzer::try_unrestricted(&family).unwrap();
+        bank.route_sectors(&family, 6, &analyzer, &|| false).unwrap();
+        assert_eq!(bank.statistics.census_sectors, 7);
+        assert_eq!(bank.statistics.census_classes, 2);
+        let with = |active: [i16; 6], numerators: [i16; 9]| -> [i16; 15] {
+            std::array::from_fn(|i| if i < 6 { active[i] } else { -numerators[i - 6] })
+        };
+        let representative = with([0, 1, 1, 1, 1, 1], [0; 9]);
+        assert!(bank.apply(&family, representative, &order(representative)).is_none());
+        for (active, numerators) in [
+            ([1, 0, 1, 1, 1, 1], [0; 9]),
+            ([1, 1, 1, 1, 1, 0], [0; 9]),
+            ([2, 1, 1, 0, 1, 1], [0; 9]),
+            ([1, 1, 0, 1, 1, 1], [1, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let source = with(active, numerators);
+            let terms = bank.apply(&family, source, &order(source)).unwrap();
+            assert!(!terms.is_empty(), "{source:?}");
+            for term in &terms {
+                let powers = (0..15).map(|axis| term.integral[axis].value()).collect::<Vec<_>>();
+                // Every term lies in the representative sector or below it.
+                assert!(powers[0] <= 0, "{source:?} -> {powers:?}");
+            }
+            if numerators == [0; 9] {
+                assert_eq!(terms.len(), 1, "{source:?}");
+                let powers = (0..15).map(|axis| terms[0].integral[axis].value()).collect::<Vec<_>>();
+                let mut lines = powers[1..6].to_vec();
+                lines.sort();
+                let mut expected = active.iter().copied().filter(|&p| p > 0).collect::<Vec<_>>();
+                expected.sort();
+                assert_eq!(lines, expected, "{source:?} -> {powers:?}");
+                assert!(powers[6..].iter().all(|&p| p == 0), "{source:?} -> {powers:?}");
+                assert!(terms[0].coefficient == family.coefficient_context().one());
+            }
+        }
+        assert_eq!(bank.statistics.routed, 4);
     }
 
     #[test]

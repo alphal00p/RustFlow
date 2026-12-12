@@ -45,6 +45,30 @@ use substitution::{AdaptivePlan, Direction, ForwardReason};
 use support_probe::{ProbeBudget, ProofBudget, Witness};
 use symbolica::prelude::*;
 
+/// The capability error for a family with `slots` scalar products (lines and
+/// irreducible numerators) that RustRed's arity registry was not compiled
+/// for. A vacuum family of L loops has L(L+1)/2 slots: 15 at five loops, 21 at
+/// six. The default registry is 1-16; the registry is chosen when RustRed is
+/// built, not at run time (`docs/higher-loop-reduction.md`).
+pub(crate) fn uncompiled_arity(slots: usize) -> Error {
+    let compiled = rustred::compiled_runtime_arities();
+    let wanted = compiled
+        .iter()
+        .copied()
+        .chain([slots])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    Error::Unsupported(format!(
+        "native runtime was compiled for {compiled:?} scalar-product slots; received {slots}. \
+         Rebuild with the cargo feature runtime-arity-selection and \
+         RUSTRED_RUNTIME_ARITIES={wanted} in the build environment \
+         (see docs/higher-loop-reduction.md)"
+    ))
+}
+
 pub(crate) fn reduce(
     family: &ConvertedFamily,
     original: &IntegralFamily,
@@ -73,10 +97,7 @@ pub(crate) fn reduce(
     rustred::dispatch_arity!(
         family.family.denominator_count(),
         solve(family, original, dimension, targets, options, context, cuts, seed, provider, substitution, epsilon, None),
-        n => Err(Error::Unsupported(format!(
-            "native runtime was compiled for {:?} scalar-product slots; received {n}",
-            rustred::compiled_runtime_arities()
-        )))
+        n => Err(uncompiled_arity(n))
     )
 }
 
@@ -157,10 +178,7 @@ pub(crate) fn reduce_raw(
     rustred::dispatch_arity!(
         family.family.denominator_count(),
         solve(family, original, dimension, targets, options, context, None, None, None, substitution, None, Some((&mut *raw, &mut graph))),
-        n => Err(Error::Unsupported(format!(
-            "native runtime was compiled for {:?} scalar-product slots; received {n}",
-            rustred::compiled_runtime_arities()
-        )))
+        n => Err(uncompiled_arity(n))
     )?;
     graph.ok_or_else(|| Error::Reduction("a raw search returns its graph".into()))
 }
@@ -564,6 +582,16 @@ fn admit_identity_seed<const N: usize>(
     pending.retain(|powers| !visited.contains(powers));
     Ok(())
 }
+/// The rule set of `symmetry_rules` in stage keys; `false` keeps the keys of
+/// runs without symmetry rules unchanged.
+fn symmetry_identity(options: &RustRedBackend) -> &'static str {
+    if options.symmetry_rules {
+        symmetry::IDENTITY
+    } else {
+        "false"
+    }
+}
+
 fn family_stage_key(
     family: &ConvertedFamily,
     physical_propagators: usize,
@@ -579,7 +607,7 @@ fn family_stage_key(
             options.include_lorentz,
             options.bubble_subloops,
             options.parametric_rules,
-            options.symmetry_rules,
+            symmetry_identity(options),
             env!("RUSTRED_SOURCE_DIGEST"),
             env!("DEPENDENCY_SOURCE_DIGEST"),
         )
@@ -904,7 +932,7 @@ fn solve<const N: usize>(
             legacy_key
         };
         if options.symmetry_rules {
-            blake3::hash(format!("symmetry-v1:{key}").as_bytes())
+            blake3::hash(format!("{}:{key}", symmetry::IDENTITY).as_bytes())
                 .to_hex()
                 .to_string()
         } else {
@@ -1079,7 +1107,7 @@ fn solve<const N: usize>(
     let mut symmetry_bank = if options.symmetry_rules {
         context.cancellation.check()?;
         let started = std::time::Instant::now();
-        let bank = symmetry::Bank::discover(
+        let mut bank = symmetry::Bank::discover(
             &family.family,
             original.physical_propagators,
             symmetry::Limits::default(),
@@ -1093,6 +1121,34 @@ fn solve<const N: usize>(
             search_limited: bank.statistics.search_limited,
             elapsed_ms: started.elapsed().as_millis(),
         })?;
+        // Cut families keep the automorphisms only: a route may not leave the
+        // sectors that contain every cut line.
+        if cuts.is_none() && !symmetry::census_can_route(original.physical_propagators, &zero) {
+            context.emit(Progress::Stage {
+                name: "sector census skipped: no two nonzero sectors have the same number of lines"
+                    .into(),
+            })?;
+        } else if cuts.is_none() {
+            let started = std::time::Instant::now();
+            let census = bank.route_sectors(
+                &family.family,
+                original.physical_propagators,
+                &analyzer,
+                &|| context.cancellation.is_cancelled(),
+            );
+            context.cancellation.check()?;
+            context.emit(Progress::Stage {
+                name: match census {
+                    Ok(()) => format!(
+                        "sector census: {} nonzero sectors in {} classes in {} ms",
+                        bank.statistics.census_sectors,
+                        bank.statistics.census_classes,
+                        started.elapsed().as_millis()
+                    ),
+                    Err(reason) => format!("sector census unavailable: {reason}"),
+                },
+            })?;
+        }
         Some(bank)
     } else {
         None
@@ -1261,10 +1317,7 @@ fn solve<const N: usize>(
                 break;
             }
             if visited.len() + pending.len() > options.max_targets {
-                return Err(Error::Limit(format!(
-                    "Laporta RHS closure exceeds max_targets={}",
-                    options.max_targets
-                )));
+                return Err(closure_limit(options.max_targets, visited.len(), &pending));
             }
             // Finish higher sectors before introducing their descendants into
             // lower-sector searches. Otherwise direct rules in a higher sector
@@ -1882,7 +1935,28 @@ fn solve<const N: usize>(
                 }
             }
             let mut frontier;
-            if current_count > options.max_exact_frontier {
+            // `max_exact_frontier` bounds exact coefficient expansion. A raw
+            // build decides its frontiers from finite-field images instead,
+            // whose cost follows the rule graph rather than the frontier, so
+            // it prunes every frontier by its support whenever the images
+            // exist; zero still disables pruning. The structural frontier it
+            // replaces grows with the number of subsectors: D2302's unpruned
+            // five-loop frontiers of 1,700 to 30,000 integrals took its main
+            // closure to 101,291 rules, against 83,632 when pruned.
+            let exact_capped = current_count > options.max_exact_frontier
+                || (current_count == 0 && lower_count > options.max_exact_frontier);
+            let raw_support = match fiber.as_ref() {
+                Some(fiber) if options.max_exact_frontier > 0 => raw_frontier_support(
+                    frontier_cache.index.as_mut(),
+                    targets,
+                    active_lines,
+                    fiber,
+                    &mut raw_images,
+                    context,
+                )?,
+                _ => None,
+            };
+            if raw_support.is_none() && current_count > options.max_exact_frontier {
                 // Extra searches are safe; unsearched leaves are never returned as
                 // masters. Avoid constructing thousands of coefficients of lower
                 // integrals that will subsequently be eliminated anyway.
@@ -1890,24 +1964,16 @@ fn solve<const N: usize>(
                     .into_iter()
                     .filter(|i| line_count(i) <= active_lines)
                     .collect::<BTreeSet<_>>();
-            } else if current_count == 0 && lower_count > options.max_exact_frontier {
+            } else if raw_support.is_none() && exact_capped {
                 frontier = structural
                     .into_iter()
                     .filter(|i| line_count(i) < active_lines)
                     .collect();
-            } else if let Some(support) = match fiber.as_ref() {
-                Some(fiber) => {
-                    raw_frontier_support(
-                        frontier_cache.index.as_mut(),
-                        targets,
-                        active_lines,
-                        fiber,
-                        &mut raw_images,
-                        context,
-                    )?
+            } else if let Some(support) = raw_support {
+                #[cfg(test)]
+                if exact_capped {
+                    PRUNED_ABOVE_BOUND.set(PRUNED_ABOVE_BOUND.get() + 1);
                 }
-                None => None,
-            } {
                 // A raw build keeps no coefficients; it needs only their
                 // support on its fiber, which finite-field images decide
                 // without exact arithmetic. Later exact levels restart from
@@ -1920,31 +1986,33 @@ fn solve<const N: usize>(
                     .any(|i| line_count(i) == active_lines && unsearched(i));
                 let has_lower = structural.iter().any(|i| line_count(i) < active_lines);
                 if !unfinished && has_lower {
-                    frontier = if lower_count > options.max_exact_frontier {
-                        structural
+                    let fiber = fiber.as_ref().expect("raw frontier fiber");
+                    frontier = match raw_frontier_support(
+                        frontier_cache.index.as_mut(),
+                        targets,
+                        0,
+                        fiber,
+                        &mut raw_images,
+                        context,
+                    )? {
+                        Some(support) => {
+                            #[cfg(test)]
+                            if lower_count > options.max_exact_frontier {
+                                PRUNED_ABOVE_BOUND.set(PRUNED_ABOVE_BOUND.get() + 1);
+                            }
+                            support
+                        }
+                        None if lower_count > options.max_exact_frontier => structural
                             .into_iter()
                             .filter(|i| line_count(i) < active_lines)
-                            .collect()
-                    } else {
-                        let fiber = fiber.as_ref().expect("raw frontier fiber");
-                        match raw_frontier_support(
-                            frontier_cache.index.as_mut(),
-                            targets,
-                            0,
-                            fiber,
-                            &mut raw_images,
-                            context,
-                        )? {
-                            Some(support) => support,
-                            None => {
-                                let roots =
-                                    targets.iter().cloned().map(Integral).collect::<Vec<_>>();
-                                let rules = frontier_cache.materialized(&result);
-                                Expander::on_fiber(rules.as_ref().unwrap_or(&result), context, Some(fiber))?
-                                    .with_substitution(substitution)
-                                    .expand_frontier(&roots, 0, None, false, |_| false)?
-                                    .0
-                            }
+                            .collect(),
+                        None => {
+                            let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
+                            let rules = frontier_cache.materialized(&result);
+                            Expander::on_fiber(rules.as_ref().unwrap_or(&result), context, Some(fiber))?
+                                .with_substitution(substitution)
+                                .expand_frontier(&roots, 0, None, false, |_| false)?
+                                .0
                         }
                     };
                 }
@@ -2199,6 +2267,45 @@ fn specialize_guard(guard: &Atom, fiber: &EpsilonFiber) -> Result<Vec<Atom>> {
         .filter(|p| !p.is_constant())
         .map(|p| p.to_expression())
         .collect())
+}
+
+/// Start of the error a search returns when the RHS closure of its targets
+/// (searched and pending integrals) outgrows `max_targets`.
+pub(crate) const CLOSURE_LIMIT: &str = "Laporta RHS closure exceeds max_targets";
+
+pub(crate) fn is_closure_limit(error: &Error) -> bool {
+    matches!(error, Error::Limit(message) if message.starts_with(CLOSURE_LIMIT))
+}
+
+/// The closure-limit error: the cap, how far the search got, where the
+/// pending integrals sit (by line count, with their distinct sectors) and
+/// the option that raises the cap.
+fn closure_limit<const N: usize>(
+    cap: usize,
+    searched: usize,
+    pending: &BTreeSet<[i16; N]>,
+) -> Error {
+    let mut by_lines = BTreeMap::<usize, (usize, BTreeSet<[bool; N]>)>::new();
+    for powers in pending {
+        let sector = powers.map(|n| n > 0);
+        let lines = sector.iter().filter(|&&active| active).count();
+        let (count, sectors) = by_lines.entry(lines).or_default();
+        *count += 1;
+        sectors.insert(sector);
+    }
+    let pending_by_lines = by_lines
+        .iter()
+        .rev()
+        .map(|(lines, (count, sectors))| {
+            format!("{count} at {lines} lines in {} sectors", sectors.len())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::Limit(format!(
+        "{CLOSURE_LIMIT}={cap}: {searched} integrals searched and {} pending ({pending_by_lines}); \
+         raise max_targets (request option reduction_targets) to search a larger closure",
+        pending.len()
+    ))
 }
 
 fn line_count(integral: &Integral) -> usize {
@@ -2644,6 +2751,10 @@ thread_local! {
     /// Test-only switch deciding every raw frontier by exact expansion.
     pub(crate) static EXACT_RAW_SUPPORT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Test-only count of raw frontiers above `max_exact_frontier` that were
+    /// pruned by their support.
+    pub(crate) static PRUNED_ABOVE_BOUND: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The frontier support of a raw build's `targets` over terminal integrals
