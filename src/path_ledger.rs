@@ -63,6 +63,10 @@ pub(crate) enum Path {
     RegionPlan,
     /// A boundary match repeated on a basis at more bits.
     BoundaryRefinedMatch,
+    /// A rank decision (boundary plan or constraint solve) whose largest
+    /// entry passed the absolute tolerance but not the rounding its
+    /// elimination could leave: the entry was taken as zero.
+    RankAtRoundingNoise,
     /// An ordinary evaluation repeated with more arithmetic digits.
     EvaluationRetry,
     /// An ambiguous divergent endpoint bucket resolved as a numerical zero.
@@ -138,7 +142,7 @@ impl PathLedger {
              Frobenius bases {} full, {} streamed, {} streams declined, {} retained reads, {} retained misses; \
              stream lanes {} fixed-width, {} MPFR; \
              infinity starts {} outer (checked to digits+8), {} nearer (checked to the transport tolerance); \
-             {} region plans (at most {} regions from {} routing candidates), {} refined boundary matches; \
+             {} region plans (at most {} regions from {} routing candidates), {} refined boundary matches, {} pivots at rounding noise; \
              {} evaluation precision retries; ambiguous endpoint buckets {} zero, {} retried, {} rejected, {} sealed failures",
             c(TaylorFixed),
             c(TaylorMpfrWidth) + c(TaylorMpfrRange),
@@ -164,6 +168,7 @@ impl PathLedger {
             MAX_REGIONS.load(Ordering::Relaxed),
             MAX_REGION_CANDIDATES.load(Ordering::Relaxed),
             c(BoundaryRefinedMatch),
+            c(RankAtRoundingNoise),
             c(EvaluationRetry),
             c(DivergenceZero),
             c(DivergenceRetry),
