@@ -608,6 +608,7 @@ impl SymbolicDags {
             &self.permits,
             &self.released,
             |free| *free > 0,
+            &|| false,
             &context.cancellation,
         )?;
         *free -= 1;

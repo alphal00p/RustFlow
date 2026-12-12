@@ -284,12 +284,17 @@ impl Board {
 
     /// Lock `mutex` once `ready` holds, waiting on `condvar` and helping
     /// with offered work, never while holding the lock, in between. A
+    /// helper leaves offered work between two items once `changed` holds
+    /// (what `ready` reads may have changed since it was last asked) and
+    /// asks `ready` again, so a wait ends at most one item after its
+    /// condition holds rather than when no offered work is left. A
     /// cancelled waiter returns [`crate::Error::Cancelled`].
     pub(crate) fn wait_helping<'a, T>(
         &self,
         mutex: &'a Mutex<T>,
         condvar: &Condvar,
         ready: impl Fn(&T) -> bool,
+        changed: &dyn Fn() -> bool,
         cancellation: &crate::CancellationToken,
     ) -> crate::Result<MutexGuard<'a, T>> {
         loop {
@@ -311,7 +316,7 @@ impl Board {
             }
             drop(guard);
             cancellation.check()?;
-            self.help_any(&|| cancellation.is_cancelled());
+            self.help_any(&|| cancellation.is_cancelled() || changed());
         }
     }
 
@@ -944,6 +949,7 @@ mod tests {
                         &free,
                         &released,
                         |free| *free > 0,
+                        &|| false,
                         &crate::CancellationToken::default(),
                     )
                     .unwrap();
@@ -973,7 +979,7 @@ mod tests {
             let locker = scope.spawn(|| board.lock_helping(&lock, &token).map(|_| ()));
             let waiter = scope.spawn(|| {
                 board
-                    .wait_helping(&free, &released, |free| *free > 0, &token)
+                    .wait_helping(&free, &released, |free| *free > 0, &|| false, &token)
                     .map(|_| ())
             });
             std::thread::sleep(Duration::from_millis(50));

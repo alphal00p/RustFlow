@@ -1391,11 +1391,15 @@ impl PreparedFlow {
                 "refining the physical endpoint expansion to check a divergent power (order {order} of {})",
                 options.series_order
             ))?;
-            let preparation = self.frobenius_preparations.get(&self.system, false, context)?;
+            // The preparation the endpoint basis was evaluated from, held
+            // since then: the flow's cache may have returned its copy
+            // meanwhile (a flow evaluated on two threads at once), and an
+            // admitted phase does not wait for another thread to rebuild it.
             let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
                 crate::governor::estimate::basis(n, n, order + 1, fine)
             })?;
-            let mut basis = preparation.evaluate_with_fixed_sums(fine, &parameters, order, context)?;
+            let mut basis =
+                endpoint_preparation.evaluate_with_fixed_sums(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
             Ok(refined_endpoint.get_or_init(|| basis))
         };

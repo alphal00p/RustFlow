@@ -466,3 +466,136 @@ fn an_admission_kept_as_a_charge_counts_but_does_not_run() {
     let stats = governor.stats();
     assert_eq!((stats.charges, stats.overdrafts), (1, 1));
 }
+
+/// A waiter that helps with offered work looks at its admission again
+/// between two items when the governor's state has changed: once the budget
+/// is returned, the oldest waiter and the request behind it start while
+/// items of the share remain, not when the share is drained. (Only the
+/// queue's front may start, so a front that helped to the end held back
+/// every waiter behind it for as long as work was offered.)
+#[test]
+fn the_head_waiter_takes_a_free_budget_between_helped_items() {
+    use crate::native::parallel::{Board, Workers};
+    const ITEMS: usize = 600;
+    let board = Arc::new(Board::default());
+    let governor = Arc::new(Governor::new(100, Some(board.clone())));
+    let first = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+    let started = AtomicUsize::new(0);
+    let helped = AtomicUsize::new(0);
+    // Items started when the head and the request behind it were admitted.
+    let (head_at, small_at) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX));
+    std::thread::scope(|scope| {
+        let (governor, started, helped, head_at, small_at, board) =
+            (&governor, &started, &helped, &head_at, &small_at, &board);
+        scope.spawn(move || {
+            let held = governor.admit(Phase::Replay, || 60, &token()).unwrap();
+            head_at.store(started.load(Ordering::SeqCst), Ordering::SeqCst);
+            until(|| small_at.load(Ordering::SeqCst) != usize::MAX);
+            drop(held);
+        });
+        until(|| governor.lock().queue.len() == 1);
+        scope.spawn(move || {
+            let _held = governor.admit(Phase::Compile, || 10, &token()).unwrap();
+            small_at.store(started.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        until(|| governor.lock().queue.len() == 2);
+        // Another worker (a graph build, say) offers a long list of leaf items.
+        scope.spawn(move || {
+            let owner = std::thread::current().id();
+            let workers = Workers::new(Some(board), 2);
+            let items = (0..ITEMS).collect::<Vec<_>>();
+            workers.map(&items, |_| {
+                started.fetch_add(1, Ordering::SeqCst);
+                if std::thread::current().id() != owner {
+                    helped.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            });
+        });
+        // Both waiters help; then the whole budget is returned.
+        until(|| helped.load(Ordering::SeqCst) >= 2);
+        let at_release = started.load(Ordering::SeqCst);
+        drop(first);
+        until(|| {
+            head_at.load(Ordering::SeqCst) != usize::MAX && small_at.load(Ordering::SeqCst) != usize::MAX
+        });
+        let (head, small) = (head_at.load(Ordering::SeqCst), small_at.load(Ordering::SeqCst));
+        assert!(
+            head < ITEMS && small < ITEMS,
+            "the budget was free from item {at_release}, but the head started at item {head} and the request behind it at item {small} of {ITEMS}: only when no offered work was left"
+        );
+    });
+    assert_eq!(governor.reserved(), 0);
+}
+
+/// Accounting under concurrency: many threads admit, nest, resize, keep
+/// charges, are cancelled while waiting and unwind while admitted; every
+/// byte is returned, the queue empties, and nothing hangs.
+#[test]
+fn concurrent_admissions_charges_cancellations_and_panics_return_every_byte() {
+    use crate::native::parallel::Board;
+    for board in [None, Some(Arc::new(Board::default()))] {
+        let governor = Arc::new(Governor::new(1000, board));
+        let done = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for t in 0..24usize {
+                let (governor, done) = (&governor, &done);
+                scope.spawn(move || {
+                    let mut seed = 0x9e3779b97f4a7c15u64.wrapping_mul(t as u64 + 1);
+                    let mut next = || {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed
+                    };
+                    let mut kept: Vec<Reservation> = Vec::new();
+                    for round in 0..200 {
+                        let size = (next() % 1500) as usize;
+                        let context = crate::RunContext::default();
+                        if next() % 7 == 0 {
+                            context.cancellation.cancel();
+                        }
+                        let phase = Phase::ALL[round % Phase::ALL.len()];
+                        match governor.admit(phase, || size, &context.cancellation) {
+                            Err(Error::Cancelled) => continue,
+                            Err(other) => panic!("{other}"),
+                            Ok(mut held) => {
+                                match next() % 6 {
+                                    0 => {
+                                        let inner = governor.admit(Phase::Transport, || 900, &token()).unwrap();
+                                        assert!(!inner.waited());
+                                        drop(inner);
+                                    }
+                                    1 => held.resize((next() % 2000) as usize),
+                                    2 => {
+                                        kept.push(held.into_charge());
+                                        if kept.len() > 3 {
+                                            kept.remove(0);
+                                        }
+                                        continue;
+                                    }
+                                    3 => {
+                                        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                            let _held = held;
+                                            std::panic::resume_unwind(Box::new("unwinding an admitted phase"));
+                                        }));
+                                        assert!(unwound.is_err());
+                                        continue;
+                                    }
+                                    _ => std::thread::yield_now(),
+                                }
+                                drop(held);
+                            }
+                        }
+                    }
+                    drop(kept);
+                    assert_eq!(HELD.with(Cell::get), 0);
+                    done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(done.load(Ordering::SeqCst), 24);
+        let state = governor.lock();
+        assert_eq!((state.reserved, state.running, state.queue.len()), (0, 0, 0));
+    }
+}

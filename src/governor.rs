@@ -11,7 +11,10 @@
 //! budget is exhausted the worker waits in arrival order, helping meanwhile
 //! with work offered on the fit's board (leaf searches of graph builds,
 //! parallel parts of replays), and is admitted once its estimate fits next
-//! to those admitted. Admission only decides when a phase runs, never what
+//! to those admitted. A helping waiter looks at its admission again between
+//! two offered items whenever the governor's state has changed, so a freed
+//! budget is taken at most one item later, not when the offered work ends.
+//! Admission only decides when a phase runs, never what
 //! it computes: every phase that takes a reservation computes the same
 //! values whenever it runs.
 //!
@@ -47,6 +50,7 @@ use crate::{Error, Result};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -192,6 +196,9 @@ pub(crate) struct Governor {
     budget: usize,
     state: Mutex<State>,
     released: Condvar,
+    /// Counts the changes of `state` that may admit a waiter (see
+    /// [`Self::wake`]).
+    changes: AtomicU64,
     /// Where waiters help with offered work.
     board: Option<Arc<crate::native::parallel::Board>>,
 }
@@ -204,6 +211,7 @@ impl Governor {
             budget,
             state: Mutex::default(),
             released: Condvar::new(),
+            changes: AtomicU64::new(0),
             board,
         }
     }
@@ -224,6 +232,16 @@ impl Governor {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Tell the waiters that `state` changed in a way that may admit one:
+    /// bytes were returned, an admission stopped running, or the queue's
+    /// front moved. Called after the change. Waiters asleep are woken;
+    /// waiters helping with offered work see the count move and look again
+    /// after their current item.
+    fn wake(&self) {
+        self.changes.fetch_add(1, Ordering::Release);
+        self.released.notify_all();
     }
 
     pub(crate) fn stats(&self) -> GovernorStats {
@@ -281,7 +299,7 @@ impl Governor {
             fn drop(&mut self) {
                 if let Some(ticket) = self.1 {
                     self.0.lock().queue.retain(|t| *t != ticket);
-                    self.0.released.notify_all();
+                    self.0.wake();
                 }
             }
         }
@@ -315,7 +333,7 @@ impl Governor {
         }
         drop(state);
         // The next waiter may fit too.
-        self.released.notify_all();
+        self.wake();
         Ok(Reservation::new(self.clone(), phase, cost.get(), true, waited, true))
     }
 
@@ -327,7 +345,20 @@ impl Governor {
     ) -> Result<MutexGuard<'_, State>> {
         let _helping = Helping::enter();
         if let Some(board) = &self.board {
-            return board.wait_helping(&self.state, &self.released, |s| ready(s), cancellation);
+            // The changes counted when `ready` was last asked. It is asked
+            // under the governor's lock and every change is counted after
+            // it is made, so a change `ready` did not see moves the count.
+            let seen = Cell::new(self.changes.load(Ordering::Acquire));
+            return board.wait_helping(
+                &self.state,
+                &self.released,
+                |s| {
+                    seen.set(self.changes.load(Ordering::Acquire));
+                    ready(s)
+                },
+                &|| self.changes.load(Ordering::Acquire) != seen.get(),
+                cancellation,
+            );
         }
         let mut state = self.lock();
         loop {
@@ -363,7 +394,7 @@ impl Governor {
         state.reserved -= bytes as u128;
         state.running -= usize::from(running);
         drop(state);
-        self.released.notify_all();
+        self.wake();
     }
 }
 
@@ -452,7 +483,7 @@ impl Reservation {
         }
         self.running = false;
         self.held = false;
-        self.governor.released.notify_all();
+        self.governor.wake();
         self
     }
 
@@ -467,7 +498,7 @@ impl Reservation {
         let shrunk = bytes < self.bytes;
         self.bytes = bytes;
         if shrunk {
-            self.governor.released.notify_all();
+            self.governor.wake();
         }
     }
 }
