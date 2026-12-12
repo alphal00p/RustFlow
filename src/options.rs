@@ -726,8 +726,10 @@ mod tests {
     use super::*;
 
     /// The fields of [`Options`] without the memory budget, with the
-    /// derived debug form that archived sample keys were made from.
+    /// derived debug form that archived sample keys were made from. Its
+    /// fields are only read by that debug form.
     #[derive(Debug)]
+    #[allow(dead_code)]
     struct FlowOptions {
         digits: u32,
         guard_digits: u32,
