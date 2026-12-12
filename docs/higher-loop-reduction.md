@@ -73,3 +73,43 @@ graph's closure. Before, each of the 16 sample workers repeated the failing
 search in turn; under the fit lock D1992 failed after 208.8 s and 844 CPU
 seconds, and now fails after 80.0 s and 651 CPU seconds with one search and
 15 answered repeats (D2302: 862 s before in an unlocked run, 347 s now).
+
+## Sector symmetries of vacuum families
+
+The automorphism search of `symmetry_rules` maps a family onto itself
+through its external momenta, so it finds nothing in a vacuum family, and
+before this change every vacuum family ran without sector symmetries: the
+equivalent subsectors of a graph were searched one by one, and their masters
+were all kept. RustRed's sector census classifies the nonzero subsectors of
+the physical top sector by the canonical graph of each sector and keeps, for
+every member that is not its class representative, an exactly verified
+loop-momentum map onto the representative (unit Jacobian, lines mapped by a
+bijection, constants included).
+
+With `symmetry_rules` on, the native solve now runs the census for every
+family without cut lines and routes an integral of a non-representative
+sector onto its representative through that map. The representative is the
+easiest member under the solver's default order, and a route is installed
+only when every transported term is easier than the integral it replaces,
+so routes never cycle. Each solve prints one line, either
+
+```text
+sector census: 41 nonzero sectors in 23 classes in 1290 ms
+```
+
+or `sector census unavailable: <reason>` when the census fails or does not
+apply (it then routes nothing). Families above 16 physical lines (vacuum
+graphs have at most 3L-3 lines: 12 at five loops, 15 at six) report the bound
+instead of building the 2^lines representative order. The cache identities
+change (`symmetry-v1:sector-routes-v1`), so stage caches and shared graphs
+written without routes are not reused.
+
+The routes identify equivalent masters. Measured (leaves of the main graph):
+D186 70 to 10, D2302 32 to 18, D2947 4 to 3. They also change the closure:
+D1992's pending seven-line integrals fall into 11 sectors instead of 34, and
+its main closure ends at 246,328 rules instead of exceeding 290,000; D2302's
+grows from 83,664 to 158,097 rules, because a routed six-line integral with
+numerators expands into many terms across the nine numerator slots of a
+six-line sector at 15 slots. Four-loop coefficients change within their
+verified digits (the nonzero ones of D186 agree with the earlier build to 31
+and 40 digits, D187's to 34 and 46; both verified to 20).

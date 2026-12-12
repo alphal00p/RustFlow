@@ -582,6 +582,16 @@ fn admit_identity_seed<const N: usize>(
     pending.retain(|powers| !visited.contains(powers));
     Ok(())
 }
+/// The rule set of `symmetry_rules` in stage keys; `false` keeps the keys of
+/// runs without symmetry rules unchanged.
+fn symmetry_identity(options: &RustRedBackend) -> &'static str {
+    if options.symmetry_rules {
+        symmetry::IDENTITY
+    } else {
+        "false"
+    }
+}
+
 fn family_stage_key(
     family: &ConvertedFamily,
     physical_propagators: usize,
@@ -597,7 +607,7 @@ fn family_stage_key(
             options.include_lorentz,
             options.bubble_subloops,
             options.parametric_rules,
-            options.symmetry_rules,
+            symmetry_identity(options),
             env!("RUSTRED_SOURCE_DIGEST"),
             env!("DEPENDENCY_SOURCE_DIGEST"),
         )
@@ -922,7 +932,7 @@ fn solve<const N: usize>(
             legacy_key
         };
         if options.symmetry_rules {
-            blake3::hash(format!("symmetry-v1:{key}").as_bytes())
+            blake3::hash(format!("{}:{key}", symmetry::IDENTITY).as_bytes())
                 .to_hex()
                 .to_string()
         } else {
@@ -1097,7 +1107,7 @@ fn solve<const N: usize>(
     let mut symmetry_bank = if options.symmetry_rules {
         context.cancellation.check()?;
         let started = std::time::Instant::now();
-        let bank = symmetry::Bank::discover(
+        let mut bank = symmetry::Bank::discover(
             &family.family,
             original.physical_propagators,
             symmetry::Limits::default(),
@@ -1111,6 +1121,29 @@ fn solve<const N: usize>(
             search_limited: bank.statistics.search_limited,
             elapsed_ms: started.elapsed().as_millis(),
         })?;
+        // Cut families keep the automorphisms only: a route may not leave the
+        // sectors that contain every cut line.
+        if cuts.is_none() {
+            let started = std::time::Instant::now();
+            let census = bank.route_sectors(
+                &family.family,
+                original.physical_propagators,
+                &analyzer,
+                &|| context.cancellation.is_cancelled(),
+            );
+            context.cancellation.check()?;
+            context.emit(Progress::Stage {
+                name: match census {
+                    Ok(()) => format!(
+                        "sector census: {} nonzero sectors in {} classes in {} ms",
+                        bank.statistics.census_sectors,
+                        bank.statistics.census_classes,
+                        started.elapsed().as_millis()
+                    ),
+                    Err(reason) => format!("sector census unavailable: {reason}"),
+                },
+            })?;
+        }
         Some(bank)
     } else {
         None

@@ -219,7 +219,8 @@ impl ReductionBackend for RustRedBackend {
             rustred::compiled_runtime_arities()
         ));
         if self.symmetry_rules {
-            identity.push_str(":symmetry-v1");
+            // Automorphisms (v1) plus sector-census routes.
+            identity.push_str(":symmetry-v1:sector-routes-v1");
         }
         if self.max_backward_frontier != DEFAULT_BACKWARD_FRONTIER {
             identity.push_str(&format!(
