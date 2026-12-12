@@ -394,8 +394,12 @@ const COMPACT_MAX_WIDTH: u64 = 12;
 /// Minimum node count of a compact grid; even, so nodes stay balanced.
 const COMPACT_MIN_NODES: u64 = 16;
 /// Assumed nearest regulator singularity when sizing a compact radius, as
-/// log10(1/R). Measured four-loop systems have R between 0.13 and 0.17.
-/// Independent refinement, not this estimate, certifies a fit.
+/// log10(1/R). Measured four-loop systems have R between 0.13 and 0.17;
+/// five-loop D2947 has 0.1003, closer than this estimate, but at 20 digits
+/// the rounded radius is the same 1/5000 either way and its wide fits were
+/// accepted at their second attempt. Six loops exceed
+/// [`COMPACT_MAX_WIDTH`] and use the legacy grids. Independent refinement,
+/// not this estimate, certifies a fit.
 const COMPACT_SINGULARITY_DIGITS: f64 = 0.8;
 /// Truncation digits demanded beyond the requested accuracy.
 const COMPACT_TRUNCATION_MARGIN: f64 = 4.0;

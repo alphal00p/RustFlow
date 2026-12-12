@@ -1472,6 +1472,65 @@ mod tests {
         Ok(())
     }
 
+    /// `a / epsilon^2 + b / (1 - R epsilon)^3`: a double pole and a triple
+    /// regulator singularity at `1 / R`, coefficients `b R^k (k+1)(k+2)/2`.
+    /// The nearest singularity of an `L`-loop vacuum graph in
+    /// `d = 3 - 2 epsilon` is the Gamma pole `1 / (2 L')`, `L'` the largest
+    /// odd loop count of a subgraph: 1/6 at four loops, 1/10 at five and six
+    /// (five-loop D2947 measures 0.100 from its coefficients up to
+    /// epsilon^6), 1/14 at seven and eight.
+    fn triple_singularity(p: Precision, epsilon: &ComplexFloat, denominator: i64) -> ComplexFloat {
+        let base = p.sub(&p.i(1), &p.scale(epsilon, denominator, 1));
+        let regular = p.div(&p.complex(-2, 5), &p.mul(&base, &p.mul(&base, &base)));
+        p.add(&p.div(&p.complex(3, -1), &p.mul(epsilon, epsilon)), &regular)
+    }
+
+    #[test]
+    fn deeper_pole_bounds_keep_their_values_and_five_loops_keeps_one_pair() -> Result<()> {
+        let p = Precision::decimal(100)?;
+        for (loops, denominator) in [(4, 6), (5, 10), (6, 10), (7, 14)] {
+            let leading = -2 * loops;
+            let (outcome, seen) = fit(&options(20), leading, |p, epsilon, _| {
+                Ok(triple_singularity(p, epsilon, denominator))
+            });
+            let fit = &outcome?[0];
+            for k in leading..=0 {
+                let mut expected = if k >= 0 {
+                    let growth = p.mul(&p.complex(-2, 5), &p.powi(&p.i(denominator), i64::from(k)));
+                    p.scale(&growth, i64::from((k + 1) * (k + 2)), 2)
+                } else {
+                    p.zero()
+                };
+                if k == -2 {
+                    expected = p.add(&expected, &p.complex(3, -1));
+                }
+                assert!(
+                    correct(p, &fit.coefficients[&k], &expected, 20),
+                    "{loops} loops, epsilon^{k} after {:?}",
+                    slots(&seen)
+                );
+            }
+            let record = fit.epsilon_fit.as_ref().unwrap();
+            assert_eq!(record.pole_bound, leading);
+            if loops <= 5 {
+                // One pair, accepted at once: 8 nodes per grid at four
+                // loops, 10 at five, whose singularity is the assumed 1/10.
+                assert_eq!(slots(&seen), [GridSlot::Narrow(0), GridSlot::Narrow(1)]);
+                assert_eq!(seen[0].1, if loops == 4 { 8 } else { 10 });
+                assert_eq!(record.accepted_by(), Some("narrow"));
+            } else {
+                // From bound -12 the union fit of a pair cannot show its
+                // deepest omitted powers harmless: its own truncation at
+                // the first radius, times their leak into the window on the
+                // second, exceeds a quarter tolerance whatever R is. The
+                // fit then falls back to the wide design, at several times
+                // the cost, and stays correct (docs/epsilon-reconstruction.md).
+                assert!(seen.len() > 2, "{loops} loops: {:?}", slots(&seen));
+            }
+        }
+        Ok(())
+    }
+
     /// The planned first batch is the batch every fit evaluates first and
     /// records first, for each design from four to seven loops; its sample
     /// count is what a driver gives the fit as sample workers.

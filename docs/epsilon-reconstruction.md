@@ -56,6 +56,13 @@ pair but needs 106 and 109 working digits instead of 101 and 103; at four
 loops the grids of `narrow:1` also lie on a 20 times larger radius than
 `epsilon^-2..epsilon^0` allows (modelled truncation `10^-18.7` against
 `10^-26`). A refit could pass only with a weaker guarantee than a fresh pair.
+On D121 (four loops, a nonzero `epsilon^-2` coefficient, 20 digits, 16
+workers) `narrow:1` evaluates a rejected `epsilon^-1..epsilon^0` pair (8 + 8
+nodes, radius 1/10000) and an accepted `epsilon^-2..epsilon^0` pair (8 + 8
+nodes, radius 1/200000, 129 and 131 digits): 32 samples instead of 16, about
+1.7 s instead of 1.3 s and 8.5 instead of 5.2 CPU seconds, with coefficients
+that agree with the default fit to `10^-89` (the wide design also evaluates
+32 samples, in 1.9 s and 11 CPU seconds).
 
 **`n` too large.** The window covers powers that vanish. They are fitted like
 the others and come out zero within their comparison errors (fitted values,
@@ -76,6 +83,49 @@ predecessor, `failed` with the error, or `skipped`). A receipt therefore
 shows whether `n` was confirmed (one accepted pair on the requested window)
 or corrected (a wider accepted window, or the wide design). `fit_window` is
 the accepted window; it is absent after the wide design.
+
+## Above four loops
+
+Nothing in either design is tied to four loops: the bound, the node counts,
+the radii and the acceptance follow from `b`, `last` and the requested digits,
+and `first_fit_batch` (CLI `rustflow fit-plan`) gives the first batch of any
+request before it runs. Two constants model the integrand instead: the
+nearest regulator singularity, assumed at `1/10` by the narrow design
+(`SINGULARITY_DIGITS`) and at `10^-0.8` by the compact wide grids
+(`COMPACT_SINGULARITY_DIGITS`). For vacuum integrals in `d = 3 - 2 epsilon`
+the nearest singularity comes from Gamma functions of `l d/2` for the loop
+subsets `l`: odd `l` puts it at `epsilon = 1/(2l)`, so the nearest lies at
+`1/6` for four loops, `1/10` for five and six, `1/14` for seven and eight.
+Measured at five loops on D2947 (40 samples, `epsilon^-2..epsilon^6`), the
+ratios `|c_k / c_(k+1)|` converge to 0.1003; D2948 gives 0.17 to 0.22 and
+D2937 alternates between 0.55 and 0.08 to 0.19. The narrow assumption is
+therefore exact at five loops and conservative at four, and the compact
+grids' `10^-0.8` (0.158) is optimistic at five loops; at 20 digits it rounds
+to the same 1/5000 first radius that `1/10` gives, and the wide five-loop
+fits measured (D2875, D2937, D2947, D2948) were accepted at their second
+20-node attempt. Neither constant was made a function of the loop count:
+the radius sets only how quickly a pair is accepted, while the acceptance
+compares two radii and the union fit, so a singularity closer than assumed
+leads to a rejected pair and a retry
+(`a_regulator_singularity_near_the_origin_is_never_accepted_wrongly`).
+
+Six loops (`b = -12`) is where the narrow design stops paying. No six-loop
+graph was run; for a synthetic integrand with poles to `epsilon^-2` and a
+singularity at `1/10` (`1/6` and `1/8` behave alike) the first pair (10 + 10 nodes at 20 digits) is always
+rejected, whatever radius or margin: the union fit's truncation of its
+deepest omitted powers on the first radius, times their leak into the window
+on the second, exceeds a quarter tolerance by about 1.4 digits, and that
+margin shrinks like `(45/8)^|k|` with the omitted power `k`. The fit then
+skips the second pair (it would cost more than half the wide design) and
+the wide design accepts at its second attempt on legacy grids (32 and 36
+nodes at 144 and 188 digits). Values stay correct; the cost is the rejected
+pair and the larger wide grids. Thirteen powers exceed the compact grids'
+twelve (`COMPACT_MAX_WIDTH`), so six loops always uses the legacy wide
+grids. Eight spare union nodes instead of six would accept six loops on one
+12 + 12 pair, but they would also turn the four-loop pair from 8 + 8 into
+10 + 10 nodes, and seven loops (`1/14`) falls back even with twelve. The
+test `deeper_pole_bounds_keep_their_values_and_five_loops_keeps_one_pair`
+pins this behaviour from four to seven loops.
 
 ## Profiles of the wide design
 

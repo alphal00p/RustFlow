@@ -31,7 +31,11 @@ use std::collections::HashSet;
 use symbolica::prelude::*;
 
 /// Assumed nearest regulator singularity `R` as `log10(1/R)`. Measured
-/// four-loop and three-loop systems have `R` between 0.11 and 0.17.
+/// four-loop and three-loop systems have `R` between 0.11 and 0.17; the
+/// five-loop D2947 has 0.1003, the `1/10` that Gamma functions of `5d/2`
+/// put there. Six loops share `1/10`, seven and eight loops have `1/14`. A
+/// closer singularity only costs a rejected pair: the acceptance compares
+/// two radii and a union fit (`docs/epsilon-reconstruction.md`).
 pub(crate) const SINGULARITY_DIGITS: f64 = 1.0;
 /// Truncation digits demanded beyond the requested accuracy.
 pub(crate) const TRUNCATION_MARGIN: f64 = 4.0;
