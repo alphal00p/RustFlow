@@ -332,7 +332,7 @@ impl PyLaurentExpansion {
     /// `requested` (the `epsilon_fit` option), `pole_bound` (the proven
     /// lowest power), `requested_window` (the first narrow window, or
     /// `None` for the wide design), `accepted_by` (`"narrow"` or `"wide"`)
-    /// and `attempts` (every grid batch and refit with its window, nodes,
+    /// and `attempts` (every grid batch with its window, nodes,
     /// radii, digits and outcome). `None` for a plain `fit`.
     #[getter]
     fn epsilon_fit<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {

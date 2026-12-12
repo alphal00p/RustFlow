@@ -665,7 +665,6 @@ fn narrow_fit(
                         candidates.first().map_or(first.start, |plan| plan.start),
                         last,
                     ),
-                    refit: false,
                 },
                 grids: Vec::new(),
                 outcome: FitOutcome::Skipped(reason),
@@ -703,7 +702,6 @@ fn narrow_fit(
             stage: FitStage::Narrow {
                 rung,
                 window: pair.window,
-                refit: false,
             },
             grids: grids
                 .iter()
@@ -961,7 +959,6 @@ mod tests {
                 stage: FitStage::Narrow {
                     rung: 0,
                     window: (-2, 0),
-                    refit: false
                 },
                 grids: vec![
                     (8, Rational::from((1, 200000)), 71),

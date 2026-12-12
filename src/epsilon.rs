@@ -41,7 +41,7 @@ pub struct LaurentExpansion {
 }
 
 /// The receipt of an automatic Laurent fit: the requested grid design, the
-/// proven pole bound, and every grid batch or refit in order. It shows
+/// proven pole bound, and every grid batch in order. It shows
 /// whether the narrow window of the request was confirmed, widened to a
 /// deeper pole, or replaced by the wide design. It changes no value.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,14 +56,14 @@ pub struct EpsilonFitRecord {
     /// `narrow:n`, raised to the pole bound and to at least two powers.
     /// `None` for the wide design.
     pub requested_window: Option<(i32, i32)>,
-    /// Every grid batch and refit of the fit, in order.
+    /// Every grid batch of the fit, in order.
     pub attempts: Vec<FitAttempt>,
     /// The memory budget its heavy phases shared and where it came from;
     /// `None` for a fit without sampled reduction, which has no governor.
     pub memory_budget: Option<crate::MemoryBudget>,
 }
 
-/// One grid batch of a fit, or a refit of a batch already evaluated.
+/// One grid batch of a fit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FitAttempt {
     pub stage: FitStage,
@@ -74,12 +74,13 @@ pub struct FitAttempt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FitStage {
-    /// Pair `rung` of the narrow design fitting `window`. A refit fits
-    /// the samples of that pair again with a wider window.
+    /// Pair `rung` of the narrow design fitting `window`. A wider window
+    /// is always fitted on a fresh pair: refitting a pair's samples with
+    /// more powers would need radii and digits it was not sized for
+    /// (`docs/epsilon-reconstruction.md`).
     Narrow {
         rung: usize,
         window: (i32, i32),
-        refit: bool,
     },
     /// Attempt `attempt` of the wide design, fitting every power.
     Wide { attempt: usize },
@@ -129,13 +130,8 @@ impl EpsilonFitRecord {
             .iter()
             .map(|attempt| {
                 let mut entry = match attempt.stage {
-                    FitStage::Narrow {
-                        rung,
-                        window,
-                        refit,
-                    } => json!({
+                    FitStage::Narrow { rung, window } => json!({
                         "design": "narrow", "rung": rung, "window": [window.0, window.1],
-                        "refit": refit,
                     }),
                     FitStage::Wide { attempt } => json!({"design": "wide", "attempt": attempt}),
                 };
