@@ -31,6 +31,36 @@ fn budgets_parse_from_text() {
     assert_eq!(parse_budget("lots"), None);
     assert_eq!(parse_budget(""), None);
     assert_eq!(parse_budget("99999999999999999999G"), None);
+    // The unit may be spelled out; it stays binary.
+    assert_eq!(parse_budget("2GB"), Some(2 << 30));
+    assert_eq!(parse_budget("512MiB"), Some(512 << 20));
+    assert_eq!(parse_budget("64 kb"), Some(64 << 10));
+    assert_eq!(parse_budget("4096B"), Some(4096));
+    assert_eq!(parse_budget("OFF"), Some(0));
+    assert_eq!(parse_budget("1.5G"), None);
+    assert_eq!(parse_budget("unlimited"), None);
+    assert_eq!(parse_budget("G"), None);
+    assert_eq!(parse_budget("2T"), None);
+}
+
+/// An unset or empty variable gives the default budget; a value that is set
+/// but is not a size is an error that names it, not the default.
+#[test]
+fn a_set_but_invalid_budget_is_an_error() {
+    use std::ffi::OsStr;
+    assert_eq!(budget_from(None).unwrap(), DEFAULT_BUDGET);
+    assert_eq!(budget_from(Some(OsStr::new(""))).unwrap(), DEFAULT_BUDGET);
+    assert_eq!(budget_from(Some(OsStr::new("  "))).unwrap(), DEFAULT_BUDGET);
+    assert_eq!(budget_from(Some(OsStr::new("off"))).unwrap(), 0);
+    assert_eq!(budget_from(Some(OsStr::new("2GB"))).unwrap(), 2 << 30);
+    for invalid in ["1.5G", "unlimited", "none", "-1"] {
+        match budget_from(Some(OsStr::new(invalid))) {
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.contains(BUDGET_VARIABLE) && message.contains(invalid), "{message}")
+            }
+            other => panic!("{invalid}: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -361,18 +391,24 @@ fn waiters_help_and_offered_work_is_never_stalled() {
         });
         until(|| governor.lock().queue.len() == 1);
         // The owner offers items; each asks for an admission of its own.
+        // It offers them again until the waiter has taken one: on a loaded
+        // host the waiter may not be scheduled within one list.
         let workers = Workers::new(Some(&board), 1);
         let items = (0..128).collect::<Vec<_>>();
-        let out = workers.map(&items, |k| {
-            let held = governor.admit(Phase::Replay, || 30, &token()).unwrap();
-            if !std::thread::current().name().is_some_and(|n| n.contains("waiters_help")) {
-                helped.fetch_add(1, Ordering::SeqCst);
-            }
-            std::thread::sleep(Duration::from_millis(1));
-            drop(held);
-            k * 2
-        });
-        assert_eq!(out, items.iter().map(|k| k * 2).collect::<Vec<_>>());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while helped.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the waiter never helped");
+            let out = workers.map(&items, |k| {
+                let held = governor.admit(Phase::Replay, || 30, &token()).unwrap();
+                if !std::thread::current().name().is_some_and(|n| n.contains("waiters_help")) {
+                    helped.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                drop(held);
+                k * 2
+            });
+            assert_eq!(out, items.iter().map(|k| k * 2).collect::<Vec<_>>());
+        }
         drop(owner);
         until(|| waiter_done.load(Ordering::SeqCst));
     });
@@ -436,6 +472,66 @@ fn fits_do_not_depend_on_the_budget() {
     for phase in [Phase::FrobeniusBasis, Phase::Compile, Phase::Transport] {
         assert!(stats.admissions[phase.index()] > 0, "{phase:?}: {stats:?}");
     }
+    assert_eq!(stats.peak_running, 1, "{stats:?}");
+    assert_eq!(governors[0].reserved(), 0);
+}
+
+/// The same on a two-loop sampled fit with three workers, whose samples
+/// share one reduction graph and whose flows also stream bases and keep
+/// what they retain of them charged.
+#[test]
+fn sampled_two_loop_fits_do_not_depend_on_the_budget() {
+    use crate::{FlowOptions, Integral, IntegralFamily, KinematicPoint, Propagator, RunContext};
+    use symbolica::prelude::*;
+    let family = IntegralFamily {
+        name: "governed_sunset".into(),
+        loops: vec!["k".into(), "l".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![
+            Propagator::quadratic(&[1, 0], &[], Atom::num(3), &[]).unwrap(),
+            Propagator::quadratic(&[0, 1], &[], Atom::num(2), &[]).unwrap(),
+            Propagator::quadratic(&[1, 1], &[], Atom::one(), &[]).unwrap(),
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("governed_sunset::eps"),
+        dimension: 4,
+    };
+    let options = FlowOptions {
+        workers: 3,
+        sampled_reduction: true,
+        ..Default::default()
+    };
+    let backend = crate::reduction::RustRedBackend::default();
+    let run = |budget: usize| {
+        TEST_BUDGET.with(|b| b.set(Some(budget)));
+        CREATED.with(|c| c.borrow_mut().clear());
+        let combination = std::collections::BTreeMap::from([
+            (Integral(vec![1, 1, 1]), Atom::num(1)),
+            (Integral(vec![2, 1, 1]), Atom::num(3)),
+        ]);
+        let result = crate::solve_integral_combinations(
+            &[(family.clone(), combination)],
+            &KinematicPoint::default(),
+            0,
+            &options,
+            &backend,
+            &RunContext::default(),
+        );
+        TEST_BUDGET.with(|b| b.set(None));
+        (format!("{:?}", result.unwrap()), CREATED.with(|c| c.take()))
+    };
+    let (free, governors) = run(0);
+    assert_eq!(governors.len(), 1);
+    assert_eq!(governors[0].stats().waits, [0; PHASES]);
+    let (tight, governors) = run(1);
+    assert_eq!(free, tight);
+    assert_eq!(governors.len(), 1);
+    let stats = governors[0].stats();
+    for phase in [Phase::FrobeniusStream, Phase::FrobeniusBasis, Phase::Compile, Phase::Transport] {
+        assert!(stats.admissions[phase.index()] > 0, "{phase:?}: {stats:?}");
+    }
+    assert!(stats.charges > 0, "{stats:?}");
     assert_eq!(stats.peak_running, 1, "{stats:?}");
     assert_eq!(governors[0].reserved(), 0);
 }

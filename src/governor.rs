@@ -61,8 +61,9 @@ use std::time::{Duration, Instant};
 pub(crate) const DEFAULT_BUDGET: usize = 512 << 20;
 
 /// The environment variable that overrides the budget: bytes, or a number
-/// with a `K`, `M` or `G` suffix (binary units); `0` or `off` disables
-/// admission control.
+/// with a `K`, `M` or `G` suffix (binary units, also written `KB` or `KiB`);
+/// `0` or `off` disables admission control. A value that is neither is an
+/// error when a fit starts.
 pub(crate) const BUDGET_VARIABLE: &str = "RUSTFLOW_MEMORY_BUDGET";
 
 /// The heavy phases that take reservations.
@@ -252,6 +253,13 @@ impl Governor {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reserved(&self) -> usize {
         usize::try_from(self.lock().reserved).unwrap_or(usize::MAX)
+    }
+
+    /// Admissions waiting now, for tests that must not go on before a
+    /// waiter has arrived.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.lock().queue.len()
     }
 
     /// Whether `ticket`'s admission of `bytes` may start now.
@@ -650,35 +658,54 @@ pub(crate) fn admit_in(
     }
 }
 
-/// The budget a fit uses: [`BUDGET_VARIABLE`] if it is set and valid,
-/// otherwise [`DEFAULT_BUDGET`]. It is read when the fit starts. (It is a
-/// process setting rather than a `FlowOptions` field: it never changes
-/// values, and the options' debug form is compared against archived fits.)
-pub(crate) fn configured_budget() -> usize {
+/// The budget a fit uses: [`BUDGET_VARIABLE`] if it is set, otherwise
+/// [`DEFAULT_BUDGET`]. It is read when the fit starts. (It is a process
+/// setting rather than a `FlowOptions` field: it never changes values, and
+/// the options' debug form is compared against archived fits.)
+pub(crate) fn configured_budget() -> Result<usize> {
     #[cfg(test)]
     if let Some(budget) = TEST_BUDGET.with(Cell::get) {
-        return budget;
+        return Ok(budget);
     }
-    std::env::var(BUDGET_VARIABLE)
-        .ok()
-        .and_then(|text| parse_budget(&text))
-        .unwrap_or(DEFAULT_BUDGET)
+    budget_from(std::env::var_os(BUDGET_VARIABLE).as_deref())
 }
 
-/// Bytes, or a number with a binary `K`, `M` or `G` suffix; `off` is 0.
+/// The budget for the variable's value: [`DEFAULT_BUDGET`] if it is unset
+/// or empty. A value that is set but is not a size is an error rather than
+/// the default: a fit meant to run without a budget, or with a larger one,
+/// would otherwise wait for the default unnoticed.
+fn budget_from(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_BUDGET);
+    };
+    let text = value.to_string_lossy();
+    if text.trim().is_empty() {
+        return Ok(DEFAULT_BUDGET);
+    }
+    parse_budget(&text).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{BUDGET_VARIABLE}={text:?} is not a memory size: give bytes, or a whole number with a K, M or G suffix (binary units), or `off`"
+        ))
+    })
+}
+
+/// Bytes, or a whole number with a binary `K`, `M` or `G` suffix, which may
+/// be followed by `B` or `iB`; `off` is 0. Case is ignored.
 pub(crate) fn parse_budget(text: &str) -> Option<usize> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("off") {
         return Some(0);
     }
-    let (number, shift) = match text.char_indices().last()? {
-        (i, 'k' | 'K') => (&text[..i], 10),
-        (i, 'm' | 'M') => (&text[..i], 20),
-        (i, 'g' | 'G') => (&text[..i], 30),
-        _ => (text, 0),
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        _ => return None,
     };
-    let value = number.trim().parse::<usize>().ok()?;
-    value.checked_mul(1usize << shift)
+    number.parse::<usize>().ok()?.checked_mul(1usize << shift)
 }
 
 #[cfg(test)]

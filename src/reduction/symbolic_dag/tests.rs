@@ -2164,8 +2164,14 @@ fn a_gated_replay_parks_waits_lays_out_again_and_replays_the_same_rows() {
     let held = dags.admit_replay(LARGE_REPLAY, || 100, &context).unwrap();
     std::thread::scope(|scope| {
         let waiter = scope.spawn(|| replay(&dags));
-        // It parks and waits: not admitted while the budget is held.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // It parks and waits: not admitted while the budget is held. (Wait
+        // for it to ask rather than for a fixed time, which a loaded host
+        // can exceed before the replay has reached the gate.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while dags.governor().waiting() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the replay never asked for admission");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert!(!waiter.is_finished());
         assert_eq!(dags.stats().large_replays, 1);
         drop(held);

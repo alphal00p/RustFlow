@@ -168,7 +168,16 @@ pub(crate) fn map_large_allocations() -> bool {
             // instead of a mapping of its own, or the reverse). That changes
             // where memory lives and when it returns to the system, never
             // the contents of any allocation.
-            unsafe { mallopt(M_MMAP_THRESHOLD, threshold) == 1 }
+            // A `free` of a mapped block on another thread can race it too:
+            // it checks that the threshold is still dynamic and then stores
+            // the block's size as the threshold, without a lock, so a free
+            // that made its check before this call can overwrite the value
+            // set here, which then stays (at most 32 MiB). The second call
+            // sets it again: only a free that spans both calls can still
+            // undo it. This too changes placement only.
+            unsafe {
+                mallopt(M_MMAP_THRESHOLD, threshold) == 1 && mallopt(M_MMAP_THRESHOLD, threshold) == 1
+            }
         })
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]

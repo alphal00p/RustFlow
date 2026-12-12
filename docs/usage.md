@@ -281,8 +281,12 @@ decides when a phase runs: every phase computes the same values whenever it
 runs, and a fit's results do not depend on the budget.
 
 The budget is `RUSTFLOW_MEMORY_BUDGET`, read when a fit starts: bytes, or a
-number with a `K`, `M` or `G` suffix (binary units); `0` or `off` admits every
-phase at once. Without it the budget is 512 MiB. It is a process setting, not
+whole number with a `K`, `M` or `G` suffix (binary units; `KB` and `KiB` mean
+the same); `0` or `off` admits every phase at once. Without it, or if it is
+empty, the budget is 512 MiB. A value that is set but is not such a size
+(`1.5G`, `unlimited`) fails the fit when it starts with an error that names
+the variable. Each fit has its own budget: two fits that run at once in one
+process each get the whole of it. It is a process setting, not
 a `FlowOptions` field, because it never changes values and the options' debug
 form identifies archived fits. A fit's progress log ends with a line
 `memory governor (budget ...)` that counts its admissions, those that waited
@@ -297,7 +301,11 @@ search memos of graph builds stay outside it, and so does memory C libraries
 allocate (MPFR limbs are counted in the estimates of the phases that make
 them). The process's peak is therefore the memory held at that time plus
 about the budget: admissions nested in another, and charges, may go past it
-(the progress line reports the most bytes reserved). On the 16-worker D186
+(the progress line reports the most bytes reserved). Once what is charged
+reaches the budget by itself, no estimate fits next to it and the governed
+phases run one at a time, each starting when no other runs: a budget far
+below what a fit's flows keep costs wall time, never values, and shows only
+in the waits of the progress line. On the 16-worker D186
 and D187 fits the memory outside the governed phases sets the peak, and
 budgets from 256 MiB to unlimited give the same peak within the run-to-run
 spread; smaller budgets only add waiting.

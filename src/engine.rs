@@ -1719,7 +1719,7 @@ pub fn solve_integrals(
         // fit shares one raw symbolic reduction graph per family.
         let dags = crate::reduction::SymbolicDags::for_workers(
             options.workers,
-            crate::governor::configured_budget(),
+            crate::governor::configured_budget()?,
         );
         let context = &context.with_symbolic_dags(&dags);
         let mut specialized = family.at(point);
@@ -2019,12 +2019,9 @@ pub(crate) fn solve_integral_projections_with_preparer(
     // Sampled families and their recursive children share one raw symbolic
     // reduction graph per family across every coordinate of this fit.
     let dags = (options.sampled_reduction && !options.refine_basis)
-        .then(|| {
-            crate::reduction::SymbolicDags::for_workers(
-                options.workers,
-                crate::governor::configured_budget(),
-            )
-        });
+        .then(crate::governor::configured_budget)
+        .transpose()?
+        .map(|budget| crate::reduction::SymbolicDags::for_workers(options.workers, budget));
     let scoped;
     let context = if let Some(dags) = &dags {
         scoped = context.with_symbolic_dags(dags);
