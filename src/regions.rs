@@ -77,15 +77,49 @@ pub(crate) fn branch(p: &Propagator, loops: usize) -> Result<Vec<Atom>> {
     Ok(vector)
 }
 
+/// The most candidates, routings times hard/soft assignments, that
+/// [`enumerate_regions`] examines when called by the solver.
+///
+/// A family with `b` distinct line momenta and `L` loops has `C(b, L)`
+/// routings and `2^L` assignments. Every routing is examined: the regions are
+/// the distinct hard-line sets of all of them. Cubic vacuum graphs have
+/// `b = 3 (L - 1)` lines: four loops 126 x 16 = 2,016 candidates, five loops
+/// 792 x 32 = 25,344, six loops 5,005 x 64 = 320,320 and seven loops
+/// 31,824 x 128 = 4,073,472. The limit only bounds the symbolic work of a
+/// family beyond that; [`enumerate_regions`] names it when it is exceeded.
+pub const MAX_REGION_CANDIDATES: usize = 1 << 22;
+
+/// The routings and hard/soft assignments [`enumerate_regions`] examines for
+/// `branches` distinct line momenta of a family with `loops` loops, and their
+/// product, or `None` when the product exceeds `u128`.
+pub fn region_candidates(branches: usize, loops: usize) -> Option<(u128, u128, u128)> {
+    let routings = if loops > branches {
+        0
+    } else {
+        // C(b, L) = prod_{i<L} (b - i) / (i + 1); every partial product is
+        // itself a binomial coefficient, so each division is exact.
+        (0..loops).try_fold(1_u128, |acc, i| {
+            Some(acc.checked_mul((branches - i) as u128)? / (i as u128 + 1))
+        })?
+    };
+    let assignments = 1_u128.checked_shl(u32::try_from(loops).ok()?)?;
+    Some((routings, assignments, routings.checked_mul(assignments)?))
+}
+
+/// The loop regions of `family`: every hard/soft assignment of every routing
+/// of the loop momenta through `L` independent line momenta, once per
+/// distinct set of hard lines, in the order of the routings (lexicographic in
+/// the lines) and their assignments.
+///
+/// `max_candidates` bounds the routings times assignments examined; a family
+/// above it fails with [`Error::Limit`] naming both counts before any work.
+/// The solver passes [`MAX_REGION_CANDIDATES`].
 pub fn enumerate_regions(
     family: &IntegralFamily,
     max_candidates: usize,
 ) -> Result<Vec<LoopRegion>> {
     family.validate()?;
     let loops = family.loops.len();
-    let assignments = 1_usize
-        .checked_shl(loops as u32)
-        .ok_or_else(|| Error::Limit("too many hard/soft assignments".into()))?;
     let mut branches = Vec::new();
     for p in &family.propagators[..family.physical_propagators] {
         let b = branch(p, loops)?;
@@ -93,40 +127,33 @@ pub fn enumerate_regions(
             branches.push(b);
         }
     }
-    let mut choices = Vec::new();
-    fn choose(
-        n: usize,
-        k: usize,
-        start: usize,
-        current: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-        limit: usize,
-    ) -> Result<()> {
+    let (routings, assignments, candidates) = region_candidates(branches.len(), loops)
+        .ok_or_else(|| {
+            Error::Limit(format!(
+                "region enumeration of {} distinct lines at {loops} loops overflows its count",
+                branches.len()
+            ))
+        })?;
+    if candidates > max_candidates as u128 {
+        return Err(Error::Limit(format!(
+            "region enumeration needs C({}, {loops}) = {routings} routings x {assignments} hard/soft assignments = {candidates} candidates, above the limit of {max_candidates} (regions::MAX_REGION_CANDIDATES)",
+            branches.len()
+        )));
+    }
+    let assignments = assignments as usize;
+    let mut choices = Vec::with_capacity(routings as usize);
+    fn choose(n: usize, k: usize, start: usize, current: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
         if current.len() == k {
-            if out.len() >= limit {
-                return Err(Error::Limit("region routing budget exhausted".into()));
-            }
             out.push(current.clone());
-            return Ok(());
+            return;
         }
         for i in start..n {
             current.push(i);
-            choose(n, k, i + 1, current, out, limit)?;
+            choose(n, k, i + 1, current, out);
             current.pop();
         }
-        Ok(())
     }
-    if assignments > max_candidates {
-        return Err(Error::Limit("hard/soft assignment budget exhausted".into()));
-    }
-    choose(
-        branches.len(),
-        loops,
-        0,
-        &mut Vec::new(),
-        &mut choices,
-        max_candidates / assignments,
-    )?;
+    choose(branches.len(), loops, 0, &mut Vec::new(), &mut choices);
     let mut seen = BTreeSet::new();
     let mut regions = Vec::new();
     for choice in choices {

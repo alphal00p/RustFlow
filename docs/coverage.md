@@ -535,7 +535,7 @@ Full sample values and the cross-basis comparison remain in the
 | Ordinary propagation | `ode` | Pole-bounded Taylor steps with tail checks |
 | Singular endpoints/infinity | `frobenius` | Rational indicial roots; integer shearing, Jordan-chain projector refinement, resonant logarithms |
 | Auxiliary-mass placement | `MassMode`, `IntegralFamily::deform` | Intrinsic-mass groups, propagators, branches, loops, all lines, explicit positions; ordinary quadratic lines |
-| Region enumeration/expansion | `regions` | Ordinary rank-one quadratic propagators; bounded routing budget |
+| Region enumeration/expansion | `regions` | Ordinary rank-one quadratic propagators; every routing examined, up to `regions::MAX_REGION_CANDIDATES` routings x hard/soft assignments (seven loops of cubic graphs fit) |
 | Tensor reduction | HEPKit/Spenso via `tensor` | Repeated single hard vector: rank 32; general rank 20 with native projector/output budgets |
 | Massless bubble subloops | `bubble`, native adapter | Tensor rank at most eight, sum of bubble powers at most 32; transfer square must be external or an active denominator |
 | Partial fractions/ISP completion | `integrand` | Affine scalar-product denominators, bounded term budget |
