@@ -187,6 +187,7 @@ pub fn enumerate_regions(
             "loop branch momenta do not span loop space".into(),
         ));
     }
+    crate::path_ledger::regions(regions.len(), candidates);
     Ok(regions)
 }
 

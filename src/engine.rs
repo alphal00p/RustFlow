@@ -129,9 +129,15 @@ fn resolve_projected_limits(
                 match ambiguity.map_or(Resolution::Reject, |a| {
                     a.resolve(target, divergence, transport_bits)
                 }) {
-                    Resolution::Zero => {}
-                    Resolution::Retry => record_retry(divergence),
+                    Resolution::Zero => {
+                        crate::path_ledger::count(crate::path_ledger::Path::DivergenceZero);
+                    }
+                    Resolution::Retry => {
+                        crate::path_ledger::count(crate::path_ledger::Path::DivergenceRetry);
+                        record_retry(divergence)
+                    }
                     Resolution::Reject => {
+                        crate::path_ledger::count(crate::path_ledger::Path::DivergenceReject);
                         reject.get_or_insert_with(|| {
                             format!(
                                 "{} (persists at {} bits, or no precision retry remains)",
@@ -509,6 +515,7 @@ impl PreparedFlow {
                     minimum_bits,
                     context: reason,
                 }) if retry < transport_profile::LOCAL_PRECISION_RETRIES => {
+                    crate::path_ledger::count(crate::path_ledger::Path::EvaluationRetry);
                     let next = transport_profile::retry_options(&current, minimum_bits)?;
                     crate::ode::transport_trace::record("retry", || {
                         serde_json::json!({
@@ -1153,6 +1160,7 @@ impl PreparedFlow {
             })
         };
         if candidate.is_empty() {
+            crate::path_ledger::count(crate::path_ledger::Path::InfinityOuterStart);
             drop(infinity);
             drop(streamed);
         } else if let Some(matched) = infinity_match::check_point_at(
@@ -1207,6 +1215,7 @@ impl PreparedFlow {
             }
             true
         }) {
+            crate::path_ledger::count(crate::path_ledger::Path::InfinityNearerMatch);
             let points = &candidate[matched.index];
             matched_index = Some(matched.index);
             let skip = points.first_waypoint;
@@ -1226,6 +1235,7 @@ impl PreparedFlow {
             };
             remaining = &candidate_route[skip..];
         } else {
+            crate::path_ledger::count(crate::path_ledger::Path::InfinityOuterStart);
             stage(&format!(
                 "retaining the outer infinity match after checking {} nearer points",
                 candidate.len()

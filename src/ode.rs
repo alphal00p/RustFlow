@@ -776,15 +776,25 @@ impl CompiledSystem {
         let zero = p.zero();
         let rows = self.normalized_rows(center, order)?;
         #[cfg(feature = "native")]
-        if fixed_width
-            && let Some((coefficients, derivative)) =
+        if fixed_width {
+            if let Some((coefficients, derivative)) =
                 fixed_recurrence(p, &rows, n, channels, order, values)
-        {
-            return Ok(TaylorRecurrence {
-                coefficients,
-                derivative,
-                rows,
-            });
+            {
+                crate::path_ledger::count(crate::path_ledger::Path::TaylorFixed);
+                return Ok(TaylorRecurrence {
+                    coefficients,
+                    derivative,
+                    rows,
+                });
+            }
+            let limbs = (p.bits as usize).div_ceil(64);
+            crate::path_ledger::count(
+                if (2..=crate::numeric::fixed::MAX_LIMBS).contains(&limbs) {
+                    crate::path_ledger::Path::TaylorMpfrRange
+                } else {
+                    crate::path_ledger::Path::TaylorMpfrWidth
+                },
+            );
         }
         let mut y = vec![vec![zero.clone(); size]; order + 1];
         // Store y' coefficients as well as y. Then the denominator convolution
@@ -989,8 +999,14 @@ fn fixed_taylor(p: Precision, coefficients: &[Vec<C>], h: &C, derivative: bool) 
             }
         };
     }
-    widths!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
-        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18)
+    let out = widths!(2 => 4, 3 => 5, 4 => 6, 5 => 7, 6 => 8, 7 => 9, 8 => 10, 9 => 11, 10 => 12,
+        11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18);
+    crate::path_ledger::count(if out.is_some() {
+        crate::path_ledger::Path::HornerFixed
+    } else {
+        crate::path_ledger::Path::HornerMpfr
+    });
+    out
 }
 
 /// [`fixed_taylor`] at `L` limbs, with accumulators of `A = L + 2` limbs.
@@ -1635,8 +1651,10 @@ impl SeriesSystem for CompiledSystem {
         drop((derivative, rows));
         let coefficients = Arc::new(coefficients);
         let chart = if let Some(proof) = proof {
+            crate::path_ledger::count(crate::path_ledger::Path::CertificateRecurrence);
             OrdinaryResidualChart::from_recurrence(proof, center, &coefficients, context)
         } else {
+            crate::path_ledger::count(crate::path_ledger::Path::CertificateResidualChart);
             OrdinaryResidualChart::Complete(transport_trace::time(
                 transport_trace::Slot::ResidualChart,
                 || {
@@ -2487,6 +2505,7 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
             // Keep the same truncation target under either proposal policy.
             let tolerance = p.tolerance(transport_check_digits(p, options));
             if predicted {
+                crate::path_ledger::count(crate::path_ledger::Path::PredictedProposal);
                 // Start at the largest step whose retained Taylor tail meets
                 // 2^-16 of the tolerance, within the pole-based proposal.
                 // This chooses a proposal only; acceptance is unchanged.
@@ -2645,9 +2664,13 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
                     ]));
                 }
                 if let Some(candidate) = outcome {
+                    if attempt == first_trial {
+                        crate::path_ledger::count(crate::path_ledger::Path::FirstTrialAccepted);
+                    }
                     accepted = Some(candidate);
                     break;
                 }
+                crate::path_ledger::count(crate::path_ledger::Path::RejectedTrial);
                 first_rejection.get_or_insert_with(|| rejection.clone());
                 if bracketed {
                     failed_upper = Some(step.clone());

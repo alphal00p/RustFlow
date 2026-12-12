@@ -235,6 +235,11 @@ struct PointRegisters<const M: usize, const A: usize> {
 /// `None` when the fixed form does not apply.
 pub(super) fn point_lane(bits: u32, n: usize, limbs: usize) -> Option<Box<dyn PointLane>> {
     let width = (bits as usize).div_ceil(64);
+    crate::path_ledger::count(if limbs <= width && (2..=16).contains(&width) {
+        crate::path_ledger::Path::LaneFixed
+    } else {
+        crate::path_ledger::Path::LaneMpfr
+    });
     if limbs > width {
         return None;
     }
@@ -314,6 +319,11 @@ struct DefectRegisters<const M: usize, const A: usize> {
 /// limbs, or `None` when the fixed form does not apply.
 pub(super) fn defect_lane(bits: u32, n: usize, limbs: usize) -> Option<Box<dyn DefectLane>> {
     let width = (bits as usize).div_ceil(64);
+    crate::path_ledger::count(if limbs <= width && (2..=16).contains(&width) {
+        crate::path_ledger::Path::LaneFixed
+    } else {
+        crate::path_ledger::Path::LaneMpfr
+    });
     if limbs > width {
         return None;
     }
