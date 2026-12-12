@@ -2251,3 +2251,41 @@ fn an_extension_after_a_dropped_memo_builds_the_same_graph() {
         assert_eq!(x.nonzero_conditions, y.nonzero_conditions);
     }
 }
+
+/// A fresh search whose RHS closure outgrows `max_targets` fails with an
+/// error naming the cap, where the pending integrals sit and the option that
+/// raises it. The family's later requests on other fibers return that error
+/// at once instead of repeating the search. (At five loops the production
+/// runs of D1992, D2302 and D0434 show the same: one search, 15 repeats
+/// answered from it; a five-loop banana returns its targets as residuals
+/// without growing a closure, so it cannot stand in here.)
+#[test]
+fn a_closure_over_max_targets_fails_later_fibers_without_searching_again() {
+    let (family, targets) = (sunset(), vec![Integral(vec![3, 3, 2])]);
+    let inner = RustRedBackend {
+        max_targets: 3,
+        ..backend()
+    };
+    let profile = inner.native_dag_profile().unwrap();
+    let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+    let request = |epsilon: (i64, i64)| {
+        DagBackend::new(&inner, profile, Rational::from(epsilon), dags.clone()).reduce(
+            &family,
+            &targets,
+            &RunContext::default(),
+        )
+    };
+    let first = request((1, 10)).unwrap_err();
+    assert!(crate::native::is_closure_limit(&first), "{first:?}");
+    let message = first.to_string();
+    assert!(message.contains("max_targets=3"), "{message}");
+    assert!(message.contains("reduction_targets"), "{message}");
+    assert!(message.contains(" lines in "), "{message}");
+    assert_eq!(dags.stats().closure_limits, 1);
+    let second = request((3, 7)).unwrap_err();
+    assert!(crate::native::is_closure_limit(&second), "{second:?}");
+    assert!(second.to_string().contains("not searched again"), "{second}");
+    assert_eq!(dags.stats().closure_limits, 1);
+    assert_eq!(dags.stats().closure_limit_repeats, 1);
+    assert_eq!(dags.stats().builds, 0);
+}

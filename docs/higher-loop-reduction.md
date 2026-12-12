@@ -48,3 +48,28 @@ and RustFlow) take 604 s and the binary is the same size; adding 21 takes
 665 s and 1,188,232,808 bytes (+27 MB, +2.3 %); 1-21 takes 688 s and
 1,287,242,320 bytes (+126 MB, +10.9 %). The default stays 1-16: no six-loop
 input exists yet, and a six-loop binary is one build variable away.
+
+## RHS closure limit
+
+A native search fails with a resource limit when its searched and pending
+integrals together exceed `max_targets` (the request option
+`reduction_targets`; 65,536 in the five-loop production request, 262,144 in
+the four-loop recipe). The error names the cap, how many integrals were
+searched, how many are pending and in which sectors, for example (D1992)
+
+```text
+Laporta RHS closure exceeds max_targets=65536: 62759 integrals searched and
+48855 pending (32092 at 7 lines in 34 sectors, 16763 at 6 lines in 12
+sectors); raise max_targets (request option reduction_targets) to search a
+larger closure
+```
+
+Every sample of a fit needs the same family graph, and any sample's failure
+fails the evaluation, so the shared graph table remembers a fresh search that
+hit the limit: a later request of the same or more targets on another fiber
+returns the same error, marked "not searched again", without searching. A
+failed extension is not remembered, since it also searched the earlier
+graph's closure. Before, each of the 16 sample workers repeated the failing
+search in turn; under the fit lock D1992 failed after 208.8 s and 844 CPU
+seconds, and now fails after 80.0 s and 651 CPU seconds with one search and
+15 answered repeats (D2302: 862 s before in an unlocked run, 347 s now).

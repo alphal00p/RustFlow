@@ -1279,10 +1279,7 @@ fn solve<const N: usize>(
                 break;
             }
             if visited.len() + pending.len() > options.max_targets {
-                return Err(Error::Limit(format!(
-                    "Laporta RHS closure exceeds max_targets={}",
-                    options.max_targets
-                )));
+                return Err(closure_limit(options.max_targets, visited.len(), &pending));
             }
             // Finish higher sectors before introducing their descendants into
             // lower-sector searches. Otherwise direct rules in a higher sector
@@ -2217,6 +2214,45 @@ fn specialize_guard(guard: &Atom, fiber: &EpsilonFiber) -> Result<Vec<Atom>> {
         .filter(|p| !p.is_constant())
         .map(|p| p.to_expression())
         .collect())
+}
+
+/// Start of the error a search returns when the RHS closure of its targets
+/// (searched and pending integrals) outgrows `max_targets`.
+pub(crate) const CLOSURE_LIMIT: &str = "Laporta RHS closure exceeds max_targets";
+
+pub(crate) fn is_closure_limit(error: &Error) -> bool {
+    matches!(error, Error::Limit(message) if message.starts_with(CLOSURE_LIMIT))
+}
+
+/// The closure-limit error: the cap, how far the search got, where the
+/// pending integrals sit (by line count, with their distinct sectors) and
+/// the option that raises the cap.
+fn closure_limit<const N: usize>(
+    cap: usize,
+    searched: usize,
+    pending: &BTreeSet<[i16; N]>,
+) -> Error {
+    let mut by_lines = BTreeMap::<usize, (usize, BTreeSet<[bool; N]>)>::new();
+    for powers in pending {
+        let sector = powers.map(|n| n > 0);
+        let lines = sector.iter().filter(|&&active| active).count();
+        let (count, sectors) = by_lines.entry(lines).or_default();
+        *count += 1;
+        sectors.insert(sector);
+    }
+    let pending_by_lines = by_lines
+        .iter()
+        .rev()
+        .map(|(lines, (count, sectors))| {
+            format!("{count} at {lines} lines in {} sectors", sectors.len())
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::Limit(format!(
+        "{CLOSURE_LIMIT}={cap}: {searched} integrals searched and {} pending ({pending_by_lines}); \
+         raise max_targets (request option reduction_targets) to search a larger closure",
+        pending.len()
+    ))
 }
 
 fn line_count(integral: &Integral) -> usize {
