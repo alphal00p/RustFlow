@@ -74,14 +74,15 @@ search in turn; under the fit lock D1992 failed after 208.8 s and 844 CPU
 seconds, and now fails after 80.0 s and 651 CPU seconds with one search and
 15 answered repeats (D2302: 862 s before in an unlocked run, 347 s now).
 
-## Sector symmetries of vacuum families
+## Sector symmetries without cut lines
 
 The automorphism search of `symmetry_rules` maps a family onto itself
 through its external momenta, so it finds nothing in a vacuum family, and
 before this change every vacuum family ran without sector symmetries: the
 equivalent subsectors of a graph were searched one by one, and their masters
 were all kept. RustRed's sector census classifies the nonzero subsectors of
-the physical top sector by the canonical graph of each sector and keeps, for
+the physical top sector by the canonical graph of each sector (including
+external-momentum families without cut lines) and keeps, for
 every member that is not its class representative, an exactly verified
 loop-momentum map onto the representative (unit Jacobian, lines mapped by a
 bijection, constants included).
@@ -113,7 +114,7 @@ The routes identify equivalent masters. Measured (leaves of the main graph):
 D186 70 to 10, D2302 32 to 18, D2947 4 to 3. They also change the closure:
 D1992's pending seven-line integrals fall into 11 sectors instead of 34, and
 its main closure ends at 246,328 rules instead of exceeding 290,000; D2302's
-grows from 83,664 to 158,097 rules, because a routed six-line integral with
+grows from 83,632 to 158,097 rules, because a routed six-line integral with
 numerators expands into many terms across the nine numerator slots of a
 six-line sector at 15 slots. Four-loop coefficients change within their
 verified digits (the nonzero ones of D186 agree with the earlier build to 31
@@ -137,5 +138,6 @@ exist; the bound still applies to exact expansion, and `max_exact_frontier:
 0` still disables pruning. The reduction identity carries
 `raw-frontier-support-v1`. Measured on D2302 (unlocked, 262,144 targets): the
 main graph closes at 83,632 rules instead of 101,291 with the same 32
-masters. Four-loop coefficients change in digits beyond those verified (D187's
-nonzero parts agree to 62 digits).
+masters. With sector routes enabled, four-loop coefficients are bit-identical
+with and without raw frontier pruning; without sector routes, D187's nonzero
+parts agree to 62 digits (beyond the 20 verified digits).
