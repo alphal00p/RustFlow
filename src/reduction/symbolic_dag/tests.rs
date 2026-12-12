@@ -2345,3 +2345,52 @@ fn a_closure_over_max_targets_fails_later_fibers_without_searching_again() {
     assert_eq!(dags.stats().closure_limit_repeats, 1);
     assert_eq!(dags.stats().builds, 0);
 }
+
+/// A raw build that reduces its targets over a bounded seed envelope first
+/// prepares exactly the system of a fresh sampled reduction by the closure,
+/// on every fiber; the envelope's exact rules enter the shared graph and its
+/// leaves are searched by the level loop.
+#[test]
+fn a_bounded_closure_builds_a_raw_graph_with_the_closures_prepared_system() {
+    for (family, targets) in [
+        (sunrise(), sunrise_targets()),
+        (
+            sunset(),
+            vec![Integral(vec![2, 2, 1]), Integral(vec![1, 2, 2])],
+        ),
+    ] {
+        let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+        let (context, stages) = staged(RunContext::default());
+        let context = context.with_symbolic_dags(&dags);
+        let enveloped = RustRedBackend {
+            envelope: Some(crate::reduction::EnvelopeOptions::default()),
+            ..backend()
+        };
+        for epsilon in fibers() {
+            let replayed = PreparedFlow::new_at_epsilon(
+                &family,
+                &targets,
+                &KinematicPoint::default(),
+                &enveloped,
+                &FlowOptions::default(),
+                &context,
+                &epsilon,
+            )
+            .unwrap();
+            let fresh = prepare(&family, &targets, &epsilon, &RunContext::default());
+            assert_same_system(&replayed, &fresh);
+        }
+        let stages = stages.lock().unwrap().clone();
+        let solved = stages
+            .iter()
+            .filter(|s| s.starts_with("envelope dots") && !s.contains(" 0 rules"))
+            .count();
+        assert!(solved > 0, "{}: {stages:?}", family.name);
+        assert!(
+            !stages.iter().any(|s| s.starts_with("envelope declined")),
+            "{}: {stages:?}",
+            family.name
+        );
+        assert_eq!(dags.stats().fallbacks, 0, "{}", family.name);
+    }
+}

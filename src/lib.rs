@@ -148,8 +148,8 @@ pub use physical_transport::RustFlow;
 pub use projections::{ProjectionFactors, SampleNormalization};
 #[cfg(feature = "automatic")]
 pub use reduction::{
-    FallbackBackend, LiteRedBackendOptions, LiteRedRustRedBackend, NativeIdentityBank,
-    NativeIdentityLimits, NativeIdentityProvider, ProvidedRustRedBackend, ReductionBackend,
-    RustRedBackend, ScopedTableBackend, SeededRustRedBackend, TableBackend,
+    EnvelopeOptions, FallbackBackend, LiteRedBackendOptions, LiteRedRustRedBackend,
+    NativeIdentityBank, NativeIdentityLimits, NativeIdentityProvider, ProvidedRustRedBackend,
+    ReductionBackend, RustRedBackend, ScopedTableBackend, SeededRustRedBackend, TableBackend,
 };
 pub use transport_cache::RustFlowCache;

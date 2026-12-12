@@ -139,3 +139,80 @@ exist; the bound still applies to exact expansion, and `max_exact_frontier:
 main graph closes at 83,632 rules instead of 101,291 with the same 32
 masters. Four-loop coefficients change in digits beyond those verified (D187's
 nonzero parts agree to 62 digits).
+
+## Bounded closure (`envelope`)
+
+The level loop reduces its targets by searching every integral on the
+right-hand side of a rule it found, level by level. On five-loop families that
+closure reaches 10^5 integrals although the targets reduce onto a few dozen:
+D2302's main graph searched 158,097 rules' worth of integrals (710 s) to reduce
+six targets onto 18 masters. `RustRedBackend::envelope` (the request option
+`reduction_envelope`, off by default) instead reduces each uncut native call's
+targets first over one fixed seed box, and starts the level loop from the
+integrals the targets reduce onto.
+
+The seeds are every nonzero subsector of the targets' sectors, with at most
+`dots` more dots and `rank` more numerator powers than the targets have. The
+box's IBP rows are evaluated modulo a 61-bit prime at a fixed pseudo-random
+point of every parameter and eliminated harder integrals first, in the order
+of the sector solvers (bubble permutations included). The pivots the targets
+reach, and every pivot used in forming them, are then eliminated again
+exactly, over rational functions of the parameters, in the same order; each
+exact pivot must have the modular lead and evaluate to the modular row. Any
+difference, a vanishing exact row, a term without a modular image, a row
+leaving the targets' subsectors, or a box with more than `max_equations`
+equations (8,000,000) declines the envelope, and the closure runs as before.
+The exact pivots become ordinary rules. Their leaves with a nonzero
+coefficient are searched by the level loop like any other integral, so a box
+that is too small costs time, never correctness, and the final replays still
+require every leaf to be a searched integral. An extension of an earlier
+graph (the derivatives of its targets) keeps the rules it holds and adds the
+envelope's rules only for integrals without one.
+
+A leaf outside the box (a row of a seed reached it), or one in a target's own
+sector on a nonzero face of the box, shows that the box is too small; with
+`widenings` the box grows by one dot or one rank, as the leaves require, and is
+solved again, unless the next box exceeds `max_equations`. With `masters`, the
+final box is solved once more with one more dot, and the leaves strictly
+inside that box which were leaves of the smaller box too, and which symmetry
+does not map, are kept as masters without the level loop's sector search; the
+rules come from the larger box. A leaf that a larger search would reduce then
+stays in the basis: reduction and flow remain exact, only the basis is larger
+than it need be. The check matters because derivatives add dots, and a
+reducible leaf kept as a master brings its derivatives into the basis: without
+it, D2302's boundary family `amflow_boundary_single_mass_child#6e83bd45e436`
+reached a differential-equation basis of 62 masters instead of 45, and the
+exact Frobenius normalization of that system did not end within 35 minutes.
+Each call prints one line, for example
+
+```text
+envelope dots <= 1, rank <= 1: 6 targets, 2926 seeds over 41 sectors, 73150
+equations (735601 entries), 60359 unknowns, 50719 pivots; 5484 rules (73974
+terms) from 19158 exact rows; 31 leaves with a nonzero coefficient, 0 outside
+the box, 4 on its face in the targets' sectors; elimination 5.3 s, exact rows
+4.7 s; 31 integrals enter the level loop, 10.9 s in all
+```
+
+or `envelope declined, the closure reduces the targets: <reason>`, plus
+`envelope widened from ...`, `envelope not widened from ...` and
+`envelope: N leaves inside its box kept as masters without a sector search`
+where they apply. The reduction identity carries
+`envelope-v1=<dots>,<rank>,<widenings>[,masters]`.
+
+Measured (16 workers, unlocked unless stated):
+
+* D2302's main graph closes at 5,497 rules (73,987 terms) and the same 18
+  masters instead of 158,097 rules, in 224 to 239 s instead of 710 s. With
+  `masters`, its one-dot check box has 327,625 equations and the build takes
+  259 s (157 s without the check).
+* Exactness against the pin with symmetry rules off: D2947's prepared flows
+  (basis, target combinations and matrices at two rational points) are
+  identical; on D2948 the envelope finds one more relation in a boundary
+  family (27 masters for 28), and the coefficients agree to 58 digits or more
+  (20 verified). D186's coefficients agree with the pin to 31.7 digits.
+* Four-loop graphs are not for the envelope: D186's part0 box (dots <= 1,
+  rank <= 3 over 194 sectors) has 806,880 equations and takes 1,382 s to
+  eliminate on one core, the whole run 1,763 s against 137 s. With the option
+  off (the default), D186's and D187's coefficients are bit-identical to the
+  build without it, at the same wall time, CPU time and peak memory (D186
+  69.8 s, 292 CPU s, 0.63 GB against 68.1 s, 290 CPU s, 0.65 GB).

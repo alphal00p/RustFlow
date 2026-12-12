@@ -2,6 +2,7 @@
 //! factorized coefficient field. Source derivation, zero certificates, seed
 //! search and exact replay remain entirely in RustRed.
 mod coefficient;
+mod envelope;
 mod graph_replay;
 mod modular_replay;
 pub(crate) mod parallel;
@@ -580,6 +581,127 @@ fn admit_identity_seed<const N: usize>(
         })
         .collect::<Result<BTreeSet<_>>>()?;
     pending.retain(|powers| !visited.contains(powers));
+    Ok(())
+}
+/// Reduce the pending targets over one bounded seed envelope
+/// ([RustRedBackend::envelope]). On success its exact rules enter the frontier
+/// cache, their integrals count as searched, and the leaves with a nonzero
+/// coefficient replace the targets as the level loop's first frontier. A
+/// declined envelope changes nothing: the closure reduces the targets.
+///
+/// An extension of an earlier graph (a raw restart, e.g. the derivatives of
+/// a graph's targets) keeps every rule it holds; the envelope adds rules only
+/// for integrals without one. Both descend in the sector solvers' order, so
+/// together they cannot form a cycle.
+#[allow(clippy::too_many_arguments)]
+fn bounded_closure<const N: usize>(
+    envelope_options: &crate::reduction::EnvelopeOptions,
+    sources: &SourceSystem<N>,
+    original: &IntegralFamily,
+    dimension: &Atom,
+    options: &RustRedBackend,
+    family: &ConvertedFamily,
+    zero: &[[bool; N]],
+    patterns: &mut BTreeMap<[bool; N], Option<crate::bubble::Bubble>>,
+    result: &mut Reduction,
+    cache: &mut FrontierCache,
+    visited: &mut BTreeSet<[i16; N]>,
+    pending: &mut BTreeSet<[i16; N]>,
+    presumed: &mut BTreeSet<[i16; N]>,
+    context: &RunContext,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let targets = pending
+        .iter()
+        .filter(|t| !zero.contains(&t.map(|n| n > 0)))
+        .copied()
+        .collect::<Vec<_>>();
+    let sectors = envelope::sectors(&targets, zero);
+    // The sector solvers' orders, bubble permutations included, so that the
+    // envelope's rules descend in the order of every later search.
+    let mut orders = std::collections::HashMap::new();
+    for sector in &sectors {
+        let mut order = rustred::solver::IntegralOrder::new(*sector, [false; N]);
+        if options.bubble_subloops {
+            if let std::collections::btree_map::Entry::Vacant(entry) = patterns.entry(*sector) {
+                entry.insert(crate::bubble::Bubble::find(
+                    original,
+                    sector,
+                    dimension.clone(),
+                )?);
+            }
+            if let Some(pattern) = &patterns[sector] {
+                order = order
+                    .with_permutation(
+                        pattern
+                            .permutation()
+                            .try_into()
+                            .expect("bubble permutation arity"),
+                    )
+                    .map_err(native_error)?;
+            }
+        }
+        orders.insert(*sector, order);
+    }
+    let outcome = envelope::reduce(
+        sources,
+        &targets,
+        &sectors,
+        &orders,
+        zero,
+        envelope_options,
+        &|| context.cancellation.check(),
+        &mut |name| context.emit(Progress::Stage { name }),
+    )?;
+    match outcome {
+        envelope::Outcome::Reduced {
+            batch,
+            leaves,
+            interior,
+            summary,
+        } => {
+            let mut batch = batch;
+            let ruled = |powers: &[i16; N]| {
+                let integral = Integral(powers.to_vec());
+                match &cache.index {
+                    Some(index) => index.has_rule(&integral),
+                    None => result.rules.contains_key(&integral),
+                }
+            };
+            let before = batch.rules.len();
+            batch.rules.retain(|rule| !ruled(&rule.target));
+            let kept = before - batch.rules.len();
+            if kept > 0 {
+                context.emit(Progress::Stage {
+                    name: format!("envelope: {kept} of its pivots already have a rule, which is kept"),
+                })?;
+            }
+            let reduction = convert_raw(&batch, family);
+            visited.extend(batch.rules.iter().map(|rule| rule.target));
+            cache.insert_rules(result, reduction.rules);
+            result.nonzero_conditions.extend(reduction.nonzero_conditions);
+            pending.retain(|t| !visited.contains(t));
+            pending.extend(leaves.into_iter().filter(|l| !visited.contains(l)));
+            if envelope_options.masters {
+                presumed.extend(interior.into_iter().filter(|l| pending.contains(l)));
+            }
+            context.emit(Progress::Stage {
+                name: format!(
+                    "{summary}; {} integrals enter the level loop, {:.1} s in all",
+                    pending.len(),
+                    started.elapsed().as_secs_f64()
+                ),
+            })?;
+        }
+        envelope::Outcome::Declined(reason) => {
+            context.emit(Progress::Stage {
+                name: format!(
+                    "envelope declined, the closure reduces the targets: {reason} ({:.1} s)",
+                    started.elapsed().as_secs_f64()
+                ),
+            })?;
+        }
+    }
     Ok(())
 }
 /// The rule set of `symmetry_rules` in stage keys; `false` keeps the keys of
@@ -1245,6 +1367,30 @@ fn solve<const N: usize>(
             targets,
         )?;
     }
+    // Leaves an envelope with `masters` keeps without a sector search.
+    let mut presumed: BTreeSet<[i16; N]> = BTreeSet::new();
+    if let Some(envelope_options) = &options.envelope
+        && cuts.is_none()
+        && seed.is_none()
+        && provider.is_none()
+    {
+        bounded_closure::<N>(
+            envelope_options,
+            &sources,
+            original,
+            dimension,
+            options,
+            family,
+            &zero,
+            &mut patterns,
+            &mut result,
+            &mut frontier_cache,
+            &mut visited,
+            &mut pending,
+            &mut presumed,
+            context,
+        )?;
+    }
     let mut provider_calls = 0usize;
     let mut provider_checked = BTreeSet::new();
     let mut saved_before_exact = BTreeSet::new();
@@ -1424,6 +1570,7 @@ fn solve<const N: usize>(
                     .push(CoordinateCase::new(target.map(Some)).map_err(native_error)?);
             }
             let mut jobs = Vec::new();
+            let mut kept_as_masters = 0usize;
             // Symmetry first, for every sector of the level, then the
             // parametric pass. The two never share a target or any state,
             // so the rules, guards and visited set equal a per-sector pass.
@@ -1502,7 +1649,31 @@ fn solve<const N: usize>(
                     })?;
                     cases = uncovered;
                 }
+                // Leaves the envelope keeps as masters (`masters`): searched
+                // integrals without a rule, once symmetry has not mapped them.
+                if !presumed.is_empty() {
+                    let before = cases.len();
+                    cases.retain(|case| {
+                        let powers: [i16; N] =
+                            std::array::from_fn(|i| case.integral().powers()[i].value());
+                        if presumed.remove(&powers) {
+                            pending.remove(&powers);
+                            visited.insert(powers);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    kept_as_masters += before - cases.len();
+                }
                 remaining.push((sector, cases));
+            }
+            if kept_as_masters > 0 {
+                context.emit(Progress::Stage {
+                    name: format!(
+                        "envelope: {kept_as_masters} leaves inside its box kept as masters without a sector search"
+                    ),
+                })?;
             }
             if options.parametric_rules && shared.parallel() {
                 prepare_level(
