@@ -1,10 +1,10 @@
-//! A raw build's rules indexed by integer ids, kept in step with every rule
-//! the build inserts.
+//! A raw build's rules indexed by integer ids: the only place a raw build
+//! holds them.
 //!
 //! Between two searches a raw build walks its whole dependency graph twice:
 //! [`super::structural_frontier`] validates it and collects its leaves, and
 //! the finite-field frontier support ([`super::raw_support`]) evaluates it.
-//! Over the rule map, every walk looked up each integral by value and every
+//! Over a rule map, every walk looked up each integral by value and every
 //! support pass hashed each visited coefficient again, although a pass adds a
 //! few hundred rules to a graph of up to 190,000 (D186's `part0`: 32 passes
 //! of 0.5 to 0.9 s each for the support and up to 0.4 s for the structural
@@ -13,12 +13,20 @@
 //! The index numbers each integral and each distinct coefficient when a rule
 //! first mentions it, and stores each rule's children with their coefficient
 //! ids in the rule's own order. [`super::FrontierCache::insert_rules`], the
-//! only way a build's search loop changes its rules, updates it for every rule
-//! it adds or replaces. A walk over the index pushes and pops the same
-//! integrals in the same order as the walk over the map it replaces, so it
-//! returns the same leaves, raises the same error first, and visits the same
-//! coefficients in the same order. Ids follow the order of insertion, which
-//! the build fixes; no hash or thread timing decides anything.
+//! only way a build's search loop changes its rules, records every rule it
+//! adds or replaces here, and a raw build keeps no other copy of its rules:
+//! ordered maps repeat an integral allocation for every rule side and edge
+//! and a coefficient expression for every edge (D186's `part0`: 191,000
+//! rules with 1,004,000 terms over 125,500 distinct coefficients). The build
+//! starts an extension from an index of the earlier graph
+//! ([`RuleIndex::from_graph`]) and assembles its graph from the index
+//! ([`RawGraph::from_index`]), each numbering exactly as the ordered maps
+//! would. A walk over the index pushes and pops the same integrals in the
+//! same order as the walk over the map it replaces, so it returns the same
+//! leaves, raises the same error first, and visits the same coefficients in
+//! the same order. Ids follow the order of insertion, which the build fixes;
+//! no hash or thread timing decides anything.
+use super::raw_graph::RawGraph;
 use crate::{CancellationToken, Error, Integral, Result, reduction::LinearCombination};
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::atom::Atom;
@@ -83,6 +91,8 @@ pub(super) struct RuleIndex {
     /// rule's order; `None` for an integral without a rule.
     rules: Vec<Option<Box<[(u32, u32)]>>>,
     coefficients: Interned<Atom>,
+    /// The number of integrals with a rule.
+    rule_count: usize,
 }
 
 impl RuleIndex {
@@ -93,9 +103,32 @@ impl RuleIndex {
             lines: Vec::new(),
             rules: Vec::new(),
             coefficients: Interned::default(),
+            rule_count: 0,
         };
         for (integral, terms) in rules {
             index.insert(integral, terms);
+        }
+        index
+    }
+
+    /// The index [`Self::new`] makes of `graph`'s rules
+    /// ([`RawGraph::to_parts`]), numbered in the same order, without
+    /// expanding the graph to ordered maps.
+    pub(super) fn from_graph(graph: &RawGraph) -> Self {
+        let mut index = Self::new(&BTreeMap::new());
+        for id in 0..graph.len() as u32 {
+            if !graph.has_rule(id) {
+                continue;
+            }
+            // A graph's children are in integral order, as in an ordered map.
+            let terms = graph
+                .rule(id)
+                .map(|(child, c)| (graph.integral(child), graph.coefficient(c)))
+                .collect::<Vec<_>>();
+            index.insert_terms(
+                &graph.integral(id),
+                terms.iter().map(|(child, c)| (child, *c)),
+            );
         }
         index
     }
@@ -113,6 +146,15 @@ impl RuleIndex {
 
     /// Record `integral`'s rule `terms`, replacing any earlier rule.
     pub(super) fn insert(&mut self, integral: &Integral, terms: &LinearCombination) {
+        self.insert_terms(integral, terms.iter());
+    }
+
+    /// [`Self::insert`] of terms given in the rule's order.
+    fn insert_terms<'a>(
+        &mut self,
+        integral: &Integral,
+        terms: impl ExactSizeIterator<Item = (&'a Integral, &'a Atom)>,
+    ) {
         let id = self.node(integral);
         let mut children = Vec::with_capacity(terms.len());
         for (child, coefficient) in terms {
@@ -120,7 +162,65 @@ impl RuleIndex {
             let (coefficient, _) = self.coefficients.intern(&self.hasher, coefficient);
             children.push((child, coefficient));
         }
-        self.rules[id as usize] = Some(children.into_boxed_slice());
+        let slot = &mut self.rules[id as usize];
+        self.rule_count += usize::from(slot.is_none());
+        *slot = Some(children.into_boxed_slice());
+    }
+
+    /// The id of `integral`, if the index has numbered it.
+    pub(super) fn find(&self, integral: &Integral) -> Option<u32> {
+        self.integrals
+            .find(self.hasher.hash_one(integral), integral)
+    }
+
+    /// Whether `integral` has a rule.
+    pub(super) fn has_rule(&self, integral: &Integral) -> bool {
+        self.find(integral)
+            .is_some_and(|id| self.rules[id as usize].is_some())
+    }
+
+    /// Whether `integral`'s rule is exactly `terms`, in order; `None` for an
+    /// integral without a rule.
+    pub(super) fn rule_equals(
+        &self,
+        integral: &Integral,
+        terms: &LinearCombination,
+    ) -> Option<bool> {
+        let children = self.rule(self.find(integral)?)?;
+        Some(
+            children.len() == terms.len()
+                && children
+                    .iter()
+                    .zip(terms)
+                    .all(|(&(child, coefficient), (c, a))| {
+                        self.integral(child) == c && self.coefficient(coefficient) == a
+                    }),
+        )
+    }
+
+    /// The number of integrals with a rule.
+    pub(super) fn rule_count(&self) -> usize {
+        self.rule_count
+    }
+
+    /// The rules as ordered maps, as a build that keeps them so holds them.
+    pub(super) fn to_rules(&self) -> BTreeMap<Integral, LinearCombination> {
+        (0..self.len() as u32)
+            .filter_map(|id| {
+                let children = self.rule(id)?;
+                let terms = children
+                    .iter()
+                    .map(|&(child, c)| (self.integral(child).clone(), self.coefficient(c).clone()))
+                    .collect();
+                Some((self.integral(id).clone(), terms))
+            })
+            .collect()
+    }
+
+    /// Move the distinct coefficients out, in id order. The index has no
+    /// coefficients afterwards; [`Self::coefficient`] must not be called.
+    pub(super) fn take_coefficients(&mut self) -> Vec<Atom> {
+        std::mem::take(&mut self.coefficients.values)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -200,12 +300,24 @@ impl RuleIndex {
         Ok(leaves)
     }
 
+    /// Whether two indexes number the same integrals and coefficients and
+    /// hold the same rules under the same ids.
+    #[cfg(test)]
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.integrals.values == other.integrals.values
+            && self.lines == other.lines
+            && self.rules == other.rules
+            && self.coefficients.values == other.coefficients.values
+            && self.rule_count == other.rule_count
+    }
+
     /// Whether the index holds exactly `rules`: every rule with its children
     /// and coefficients in order, and no other rule.
     #[cfg(test)]
     pub(super) fn matches(&self, rules: &BTreeMap<Integral, LinearCombination>) -> bool {
         let with_rules = self.rules.iter().filter(|rule| rule.is_some()).count();
         with_rules == rules.len()
+            && self.rule_count == with_rules
             && rules.iter().all(|(integral, terms)| {
                 let hash = self.hasher.hash_one(integral);
                 let Some(id) = self.integrals.find(hash, integral) else {
@@ -318,5 +430,46 @@ mod tests {
         index.insert(&a, &BTreeMap::new());
         assert_eq!(index.rule(0), Some(&[][..]));
         assert_eq!((index.len(), index.lines(0), index.lines(1)), (2, 2, 1));
+    }
+
+    /// The index of a compact graph numbers integrals and coefficients as the
+    /// index of the graph's rules expanded to ordered maps does, so an
+    /// extension starts from the same ids either way.
+    #[test]
+    fn an_index_of_a_graph_equals_the_index_of_its_maps() {
+        let mut state = 0x5851_f42d_4c95_7f2du64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let pool = ["1", "-3", "rule_index_x", "1/(rule_index_x - 2)", "rule_index_x^2"].map(atom);
+        for _ in 0..200 {
+            let nodes = (0..20)
+                .map(|_| Integral((0..3).map(|_| next(4) as i16 - 1).collect()))
+                .collect::<Vec<_>>();
+            let mut rules = BTreeMap::<Integral, LinearCombination>::new();
+            for _ in 0..30 {
+                let mut terms = BTreeMap::new();
+                for _ in 0..next(4) {
+                    terms.insert(nodes[next(nodes.len())].clone(), pool[next(pool.len())].clone());
+                }
+                rules.insert(nodes[next(nodes.len())].clone(), terms);
+            }
+            let visited = nodes.iter().filter(|_| next(2) == 0).cloned().collect();
+            let graph = RawGraph::new(
+                crate::reduction::Reduction {
+                    rules,
+                    ..Default::default()
+                },
+                visited,
+            )
+            .unwrap();
+            let from_maps = RuleIndex::new(&graph.to_parts().0.rules);
+            let from_graph = RuleIndex::from_graph(&graph);
+            assert!(from_graph.same(&from_maps));
+            assert_eq!(from_graph.rule_count(), graph.rules());
+        }
     }
 }

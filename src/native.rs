@@ -86,14 +86,57 @@ pub(crate) fn reduce(
 /// and are never flattened. Exact frontier pruning between rounds runs on the
 /// `frontier` fiber only, so a leaf whose coefficient cancels on that fiber
 /// alone may stay unsearched; every replay on another fiber must therefore
-/// check that its residual leaves were searched (see `RawSearch::visited`).
+/// check that its residual leaves were searched (the graph's visited flags).
+///
+/// A raw search holds its rules only in its [`rule_index::RuleIndex`]: each
+/// distinct integral and coefficient once, each rule as a row of ids. It
+/// starts an extension from the earlier graph's index and returns its graph
+/// assembled from the index, so the rules are never held as ordered maps of
+/// integrals and coefficient expressions (D186's `part0`: 191,000 rules with
+/// 1,004,000 terms over 125,500 distinct coefficients).
 pub(crate) struct RawSearch {
     pub(crate) frontier: EpsilonFiber,
-    /// Raw rules and searched integrals of earlier searches of this family.
-    pub(crate) restart: Option<(Reduction, BTreeSet<Integral>)>,
-    /// Every searched integral on return: rule left-hand sides, certified
-    /// zeros and searched leaves without a rule.
-    pub(crate) visited: BTreeSet<Integral>,
+    /// The rules and searched integrals of earlier searches of this family.
+    pub(crate) restart: Option<RawRestart>,
+}
+
+/// The state an extension of a raw graph starts from: the graph's rules as
+/// an index, its residuals and guards, and its searched integrals except the
+/// requested ones, which are searched again.
+pub(crate) struct RawRestart {
+    index: rule_index::RuleIndex,
+    residuals: Vec<Integral>,
+    guards: Vec<Atom>,
+    visited: BTreeSet<Integral>,
+}
+
+impl RawRestart {
+    /// What [`RawGraph::to_parts`] gives a restart, without its ordered maps.
+    pub(crate) fn new(graph: &RawGraph, requested: &[Vec<i16>]) -> Self {
+        let ids = 0..graph.len() as u32;
+        let mut visited = ids
+            .clone()
+            .filter(|&id| graph.visited(id))
+            .map(|id| graph.integral(id))
+            .collect::<BTreeSet<_>>();
+        for target in requested {
+            visited.remove(&Integral(target.clone()));
+        }
+        Self {
+            index: rule_index::RuleIndex::from_graph(graph),
+            residuals: ids
+                .filter(|&id| graph.residual(id))
+                .map(|id| graph.integral(id))
+                .collect(),
+            guards: graph.guards().to_vec(),
+            visited,
+        }
+    }
+
+    /// The number of rules the search starts from.
+    pub(crate) fn rules(&self) -> usize {
+        self.index.rule_count()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,20 +149,22 @@ pub(crate) fn reduce_raw(
     context: &RunContext,
     substitution: ExactSubstitution,
     raw: &mut RawSearch,
-) -> Result<Reduction> {
+) -> Result<RawGraph> {
     if options.checkpoints.is_some() {
         return Err(Error::Unsupported(
             "raw symbolic native searches do not use stage checkpoints".into(),
         ));
     }
+    let mut graph = None;
     rustred::dispatch_arity!(
         family.family.denominator_count(),
-        solve(family, original, dimension, targets, options, context, None, None, None, substitution, None, Some(&mut *raw)),
+        solve(family, original, dimension, targets, options, context, None, None, None, substitution, None, Some((&mut *raw, &mut graph))),
         n => Err(Error::Unsupported(format!(
             "native runtime was compiled for {:?} scalar-product slots; received {n}",
             rustred::compiled_runtime_arities()
         )))
-    )
+    )?;
+    graph.ok_or_else(|| Error::Reduction("a raw search returns its graph".into()))
 }
 fn cut_stage_key(key: String, cuts: Option<&str>) -> String {
     cuts.map_or_else(
@@ -295,6 +340,9 @@ where
                 bank.install_generic(searched, sources, solver, depth);
             }
         }
+        // A search started ahead and cut short by a cancellation is not
+        // searched again by the sector's own preparation.
+        context.cancellation.check()?;
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -327,6 +375,9 @@ where
         if let Some(searched) = ahead.and_then(|ahead| ahead.take(sector, &context.cancellation)) {
             return Some(searched);
         }
+        // `take` gives up on a search started ahead when the run is
+        // cancelled: that search is not run again here.
+        context.cancellation.check().ok()?;
         let solver = &solvers[sector];
         let search = |solver: &SectorSolver<'_, N>| parametric::Bank::search_generic(solver, depth);
         Some(if helper {
@@ -738,9 +789,9 @@ fn solve<const N: usize>(
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
     substitution: ExactSubstitution,
     epsilon: Option<&Rational>,
-    mut raw: Option<&mut RawSearch>,
+    mut raw: Option<(&mut RawSearch, &mut Option<RawGraph>)>,
 ) -> Result<Reduction> {
-    let fiber = raw.as_ref().map(|raw| raw.frontier.clone());
+    let fiber = raw.as_ref().map(|(raw, _)| raw.frontier.clone());
     let mut pending = targets
         .iter()
         .map(|t| {
@@ -946,13 +997,27 @@ fn solve<const N: usize>(
     let mut support_budget = (restart.is_none() && substitution == ExactSubstitution::Adaptive)
         .then(ProbeBudget::default);
     // An in-memory raw restart continues an exact symbolic graph. Its targets
-    // are searched unless an earlier search already visited them.
-    if let Some((rules, done)) = raw.as_mut().and_then(|raw| raw.restart.take()) {
+    // are searched unless an earlier search already visited them. Its rules
+    // stay in their index.
+    let mut restart_index = None;
+    if let Some(earlier) = raw.as_mut().and_then(|(raw, _)| raw.restart.take()) {
+        let RawRestart {
+            index,
+            residuals,
+            guards,
+            visited: done,
+        } = earlier;
         let remaining = targets
             .iter()
             .map(|t| Integral(t.clone()))
             .filter(|i| !done.contains(i))
             .collect::<Vec<_>>();
+        restart_index = Some(index);
+        let rules = Reduction {
+            rules: BTreeMap::new(),
+            residuals,
+            nonzero_conditions: guards,
+        };
         restart = Some((rules, done.into_iter().collect(), remaining));
     }
     if let Some((mut restored, done, remaining)) = restart {
@@ -1102,11 +1167,13 @@ fn solve<const N: usize>(
     let mut last_saved = std::time::Instant::now();
     let mut completed_expansions = None;
     let mut frontier_cache = FrontierCache {
-        // A raw build walks its whole graph twice per search round; the
-        // index keeps those walks off the rule map.
-        index: fiber
-            .is_some()
-            .then(|| rule_index::RuleIndex::new(&result.rules)),
+        // A raw build holds its rules only in this index (see `RawSearch`);
+        // `result.rules` stays empty.
+        index: fiber.is_some().then(|| {
+            restart_index
+                .take()
+                .unwrap_or_else(|| rule_index::RuleIndex::new(&result.rules))
+        }),
         ..Default::default()
     };
     let mut raw_images = raw_support::Images::default();
@@ -1731,14 +1798,6 @@ fn solve<const N: usize>(
             // integrals; searching those cancelled terms is unnecessary.
             // Validate the full original graph before any zero pruning, so a
             // cancelled or scaleless branch cannot conceal a cycle.
-            // Unit tests check every pass that the index holds the rules; the
-            // offline build bench, also a test, runs graphs too large for it.
-            #[cfg(test)]
-            if let Some(index) = &frontier_cache.index
-                && result.rules.len() <= 20_000
-            {
-                assert!(index.matches(&result.rules), "the rule index left its rules");
-            }
             let mut structural = match frontier_cache.index.as_mut() {
                 Some(index) => index.structural_frontier(targets, &context.cancellation)?,
                 None => structural_frontier(&result, targets, context)?,
@@ -1753,7 +1812,10 @@ fn solve<const N: usize>(
                 context,
             )?;
             context.emit(Progress::Substitution {
-                rules: result.rules.len(),
+                rules: frontier_cache
+                    .index
+                    .as_ref()
+                    .map_or(result.rules.len(), rule_index::RuleIndex::rule_count),
             })?;
             let unsearched = |i: &Integral| {
                 <[i16; N]>::try_from(i.0.as_slice()).is_ok_and(|v| !visited.contains(&v))
@@ -1879,7 +1941,8 @@ fn solve<const N: usize>(
                             None => {
                                 let roots =
                                     targets.iter().cloned().map(Integral).collect::<Vec<_>>();
-                                Expander::on_fiber(&result, context, Some(fiber))?
+                                let rules = frontier_cache.materialized(&result);
+                                Expander::on_fiber(rules.as_ref().unwrap_or(&result), context, Some(fiber))?
                                     .with_substitution(substitution)
                                     .expand_frontier(&roots, 0, None, false, |_| false)?
                                     .0
@@ -1895,8 +1958,12 @@ fn solve<const N: usize>(
                     save_stage(options, &stage_key, &mut result, &visited, &pending)?;
                     last_saved = std::time::Instant::now();
                 }
-                let mut expander = Expander::on_fiber(&result, context, fiber.as_ref())?
-                    .with_substitution(substitution);
+                // A raw build expands exactly only where its finite-field
+                // images are unavailable; it holds its rules as maps meanwhile.
+                let rules = frontier_cache.materialized(&result);
+                let mut expander =
+                    Expander::on_fiber(rules.as_ref().unwrap_or(&result), context, fiber.as_ref())?
+                        .with_substitution(substitution);
                 let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
                 let has_lower = structural.iter().any(|i| line_count(i) < active_lines);
                 let continue_proof = std::mem::take(&mut frontier_cache.continue_proof);
@@ -1987,15 +2054,28 @@ fn solve<const N: usize>(
     }
     result.residuals.sort();
     result.residuals.dedup();
-    result.residuals.retain(|i| !result.rules.contains_key(i));
+    match &frontier_cache.index {
+        Some(index) => result.residuals.retain(|i| !index.has_rule(i)),
+        None => result.residuals.retain(|i| !result.rules.contains_key(i)),
+    }
     result.nonzero_conditions.sort();
     result.nonzero_conditions.dedup();
-    if let Some(raw) = raw {
-        // The raw graph is returned unflattened. Replays on each fiber check
-        // that every surviving leaf is a searched integral.
+    if let Some((_, graph)) = raw {
+        // The raw graph is returned unflattened, assembled from the index.
+        // Replays on each fiber check that every surviving leaf is a
+        // searched integral.
         drop(completed_expansions);
-        raw.visited = visited.into_iter().map(|v| Integral(v.to_vec())).collect();
-        return Ok(result);
+        let index = frontier_cache
+            .index
+            .take()
+            .ok_or_else(|| Error::Reduction("a raw build indexes its rules".into()))?;
+        *graph = Some(RawGraph::from_index(
+            index,
+            std::mem::take(&mut result.residuals),
+            std::mem::take(&mut result.nonzero_conditions),
+            visited.into_iter().map(|v| Integral(v.to_vec())).collect(),
+        )?);
+        return Ok(Reduction::default());
     }
     let mut flattened = BTreeMap::new();
     let mut residuals = BTreeSet::new();
@@ -2398,8 +2478,8 @@ struct FrontierCache {
     // A support-only proof leaves no weighted rows for the next exact round.
     continue_proof: bool,
     targets: Option<BTreeMap<Integral, Terms>>,
-    /// A raw build's rules by integer ids, updated with every rule inserted
-    /// or replaced here.
+    /// A raw build's rules by integer ids, the only place it holds them;
+    /// updated with every rule inserted or replaced here.
     index: Option<rule_index::RuleIndex>,
 }
 impl FrontierCache {
@@ -2415,25 +2495,50 @@ impl FrontierCache {
             self.minimum_lines = minimum_lines;
         }
     }
+    /// A raw build's rules as ordered maps, with `result`'s residuals and
+    /// guards; `None` for a build that holds its rules in `result`.
+    fn materialized(&self, result: &Reduction) -> Option<Reduction> {
+        let index = self.index.as_ref()?;
+        Some(Reduction {
+            rules: index.to_rules(),
+            residuals: result.residuals.clone(),
+            nonzero_conditions: result.nonzero_conditions.clone(),
+        })
+    }
+
+    /// Add `rules`, replacing an earlier rule of the same integral only if it
+    /// differs, which invalidates the cached weighted frontier. A raw build
+    /// (with an index) keeps them in the index alone.
     fn insert_rules(
         &mut self,
         reduction: &mut Reduction,
         rules: impl IntoIterator<Item = (Integral, LinearCombination)>,
     ) {
+        if let Some(index) = &mut self.index {
+            let mut replaced = false;
+            for (integral, terms) in rules {
+                match index.rule_equals(&integral, &terms) {
+                    Some(true) => {}
+                    Some(false) => {
+                        replaced = true;
+                        index.insert(&integral, &terms);
+                    }
+                    None => index.insert(&integral, &terms),
+                }
+            }
+            if replaced {
+                self.targets = None;
+            }
+            return;
+        }
         for (integral, terms) in rules {
             match reduction.rules.entry(integral) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    if let Some(index) = &mut self.index {
-                        index.insert(entry.key(), &terms);
-                    }
                     entry.insert(terms);
                 }
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     if entry.get() != &terms {
                         self.targets = None;
-                        if let Some(index) = &mut self.index {
-                            index.insert(entry.key(), &terms);
-                        }
                         entry.insert(terms);
                     }
                 }
@@ -3511,6 +3616,69 @@ mod session_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A raw build's frontier cache keeps its rules in the index alone, and
+    /// holds there what a cache without index holds in the rule map: the same
+    /// rules after inserts, identical repeats and replacements, with the
+    /// weighted frontier dropped exactly when a rule is replaced by a
+    /// different one.
+    #[test]
+    fn an_indexed_cache_holds_the_rules_a_map_holds() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let pool = ["1", "-3", "native_cache_x", "1/(native_cache_x - 2)"]
+            .map(|text| Atom::parse(text, "native_cache", Default::default()).unwrap());
+        let nodes = (0..12)
+            .map(|k| Integral(vec![k / 4, k % 4, 1]))
+            .collect::<Vec<_>>();
+        let (mut dropped, mut kept) = (0, 0);
+        for _ in 0..100 {
+            let mut maps = (FrontierCache::default(), Reduction::default());
+            let mut indexed = (
+                FrontierCache {
+                    index: Some(rule_index::RuleIndex::new(&BTreeMap::new())),
+                    ..Default::default()
+                },
+                Reduction::default(),
+            );
+            for _ in 0..20 {
+                let batch = (0..1 + next(3))
+                    .map(|_| {
+                        let terms = (0..next(3))
+                            .map(|_| (nodes[next(12)].clone(), pool[next(4)].clone()))
+                            .collect::<LinearCombination>();
+                        (nodes[next(6)].clone(), terms)
+                    })
+                    .collect::<Vec<_>>();
+                for (cache, reduction) in [&mut maps, &mut indexed] {
+                    cache.targets = Some(BTreeMap::new());
+                    cache.insert_rules(reduction, batch.clone());
+                }
+                assert_eq!(maps.0.targets.is_some(), indexed.0.targets.is_some());
+                if maps.0.targets.is_some() {
+                    kept += 1;
+                } else {
+                    dropped += 1;
+                }
+                let index = indexed.0.index.as_ref().unwrap();
+                assert!(indexed.1.rules.is_empty());
+                assert_eq!(index.to_rules(), maps.1.rules);
+                assert_eq!(index.rule_count(), maps.1.rules.len());
+                for node in &nodes {
+                    assert_eq!(index.has_rule(node), maps.1.rules.contains_key(node));
+                }
+                let materialized = indexed.0.materialized(&indexed.1).unwrap();
+                assert_eq!(materialized.rules, maps.1.rules);
+                assert!(maps.0.materialized(&maps.1).is_none());
+            }
+        }
+        assert!(dropped > 100 && kept > 100, "{dropped} {kept}");
+    }
 
     #[test]
     fn certified_frontier_recovers_unwitnessed_rows_and_lower_sectors() {

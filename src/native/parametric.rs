@@ -1,12 +1,17 @@
 //! Exact specialization of bounded index-domain and denominator-ray searches.
 pub(super) mod memo;
+mod packed;
 
+pub(super) use packed::RuleSet;
+
+use packed::RuleRef;
 use rustred::algebra::CoefficientPolynomial;
 use rustred::solver::{
     CoordinateCase, Integral, IntegralOrder, RuleCandidate, RuleDispatchPolicy, SearchOptions,
     SectorEvent, SectorRule, SectorSolveError, SectorSolveOptions, SectorSolver, SolverError,
     SourceSystem, SourceVisitOrder, Term,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use symbolica::domains::rational_polynomial::FromNumeratorAndDenominator;
 use symbolica::prelude::*;
@@ -89,11 +94,11 @@ fn generic_outcome<const N: usize>(
 }
 
 fn specialize<const N: usize>(
-    p: &CoefficientPolynomial,
+    p: Cow<'_, CoefficientPolynomial>,
     indices: &[usize; N],
     values: &[i16; N],
 ) -> CoefficientPolynomial {
-    let mut p = p.clone();
+    let mut p = p.into_owned();
     // Last-variable evaluation is a cheaper polynomial path in Symbolica.
     let mut replacements = indices
         .iter()
@@ -109,15 +114,20 @@ fn specialize<const N: usize>(
     p
 }
 
-fn apply<const N: usize>(
-    rule: &SectorRule<N>,
+/// The specialization of `rule` (plain or packed) at `target`, or `None`
+/// where it does not apply. A packed rule's polynomials are decoded where a
+/// plain rule's are cloned, in the same order and with equal values.
+fn apply<'a, const N: usize>(
+    rule: impl Into<RuleRef<'a, N>>,
     target: [i16; N],
     sources: &SourceSystem<N>,
     solver: &SectorSolver<'_, N>,
 ) -> Result<Option<Applied<N>>, SolverError> {
-    if rule.dispatch_policy != RuleDispatchPolicy::Partition
-        || rule.candidate.target != rule.candidate.case.integral()
-        || !rule.candidate.case.is_in_sector(solver.ordering().sector())
+    let rule = rule.into();
+    let rule_target = rule.target();
+    if rule.dispatch_policy() != RuleDispatchPolicy::Partition
+        || rule_target != rule.case().integral()
+        || !rule.case().is_in_sector(solver.ordering().sector())
     {
         return Err(SolverError::InvalidInput(
             "incompatible parametric rule".into(),
@@ -128,8 +138,7 @@ fn apply<const N: usize>(
         .zip(solver.ordering().sector())
         .any(|(&n, &active)| (n > 0) != active)
         || rule
-            .candidate
-            .case
+            .case()
             .fixed()
             .iter()
             .zip(target)
@@ -138,36 +147,37 @@ fn apply<const N: usize>(
         return Ok(None);
     }
     let indices = sources.index_variables();
-    let mut polynomials = sources.conditions().iter().collect::<Vec<_>>();
-    if let Some(affine) = rule.candidate.case.affine() {
-        polynomials.extend(affine.equations());
-    }
-    polynomials.extend(rule.exceptions.branches.iter().flatten());
-    for term in &rule.candidate.rhs {
-        polynomials.extend([&term.coefficient.numerator, &term.coefficient.denominator]);
-    }
-    if polynomials
+    let variables = sources.coefficient_variables();
+    let affine = rule.case().affine();
+    if sources
+        .conditions()
         .iter()
-        .any(|p| p.variables().as_slice() != sources.coefficient_variables())
+        .chain(affine.into_iter().flat_map(|affine| affine.equations()))
+        .any(|p| p.variables().as_slice() != variables)
+        || rule.mismatches(variables)
     {
         return Err(SolverError::InvalidInput(
             "parametric polynomial variable map mismatch".into(),
         ));
     }
-    let at = |p: &CoefficientPolynomial| specialize(p, indices, &target);
-    if let Some(affine) = rule.candidate.case.affine() {
+    let at = |p: Cow<'_, CoefficientPolynomial>| specialize(p, indices, &target);
+    if let Some(affine) = affine {
         if affine.index_variables() != indices {
             return Err(SolverError::InvalidInput(
                 "parametric affine index map mismatch".into(),
             ));
         }
-        if affine.equations().iter().any(|p| !at(p).is_zero()) {
+        if affine
+            .equations()
+            .iter()
+            .any(|p| !at(Cow::Borrowed(p)).is_zero())
+        {
             return Ok(None);
         }
     }
     let mut conditions = Vec::new();
     for p in sources.conditions() {
-        let p = at(p);
+        let p = at(Cow::Borrowed(p));
         if p.is_zero() {
             return Ok(None);
         }
@@ -178,8 +188,8 @@ fn apply<const N: usize>(
     // Each branch is an AND of zero equalities. Preserve a nonzero witness
     // for every excluded branch; splitting an AND into individual vetoes
     // would change the rule's domain.
-    for branch in &rule.exceptions.branches {
-        let Some(witness) = branch.iter().map(at).find(|p| !p.is_zero()) else {
+    for b in 0..rule.branch_count() {
+        let Some(witness) = rule.branch(b).map(at).find(|p| !p.is_zero()) else {
             return Ok(None);
         };
         if !witness.is_constant() {
@@ -188,19 +198,19 @@ fn apply<const N: usize>(
     }
     // Check the original denominators before cancellation or zero terms.
     let mut denominators = Vec::new();
-    for term in &rule.candidate.rhs {
-        if term
-            .integral
+    for j in 0..rule.rhs_len() {
+        if rule
+            .rhs_integral(j)
             .powers()
             .iter()
-            .zip(rule.candidate.target.powers())
+            .zip(rule_target.powers())
             .any(|(a, b)| a.is_symbolic() != b.is_symbolic())
         {
             return Err(SolverError::InvalidInput(
                 "parametric RHS coordinate layout mismatch".into(),
             ));
         }
-        let denominator = at(&term.coefficient.denominator);
+        let denominator = at(rule.denominator(j));
         if denominator.is_zero() {
             return Ok(None);
         }
@@ -211,14 +221,15 @@ fn apply<const N: usize>(
     }
     let lhs = Integral::numeric(target)?;
     let mut terms = Vec::new();
-    for (term, denominator) in rule.candidate.rhs.iter().zip(denominators) {
-        let numerator = at(&term.coefficient.numerator);
+    for (j, denominator) in denominators.into_iter().enumerate() {
+        let numerator = at(rule.numerator(j));
         if numerator.is_zero() {
             continue;
         }
+        let integral = rule.rhs_integral(j);
         let mut child = [0; N];
         for axis in 0..N {
-            let shift = term.integral[axis].value() - rule.candidate.target[axis].value();
+            let shift = integral[axis].value() - rule_target[axis].value();
             child[axis] = target[axis]
                 .checked_add(shift)
                 .ok_or_else(|| SolverError::InvalidInput("parametric index overflow".into()))?;
@@ -236,6 +247,22 @@ fn apply<const N: usize>(
         });
     }
     Ok(Some(Applied { terms, conditions }))
+}
+
+/// The first of `rules` that applies to `target`, as a serial scan with
+/// [`apply`] finds it (an error at a rule before any applies is returned).
+fn apply_first<const N: usize>(
+    rules: &RuleSet<N>,
+    target: [i16; N],
+    sources: &SourceSystem<N>,
+    solver: &SectorSolver<'_, N>,
+) -> Result<Option<Applied<N>>, SolverError> {
+    for rule in rules.iter() {
+        if let Some(result) = apply(rule, target, sources, solver)? {
+            return Ok(Some(result));
+        }
+    }
+    Ok(None)
 }
 
 impl<'a, const N: usize> Bank<'a, N> {
@@ -319,8 +346,9 @@ impl<'a, const N: usize> Bank<'a, N> {
     /// run concurrently, with solvers equal to the bank's.
     pub fn search_generic(solver: &SectorSolver<'_, N>, depth: u32) -> GenericSearch<N> {
         let started = std::time::Instant::now();
-        let searched = memo::solve_generic_checked(solver, depth, 32);
-        (searched, started.elapsed())
+        let ((rules, deterministic), permit) = memo::solve_generic_checked(solver, depth, 32);
+        let elapsed = started.elapsed();
+        (((RuleSet::pack(rules), deterministic), permit), elapsed)
     }
 
     /// Install the outcome of a fresh generic search. The session shares
@@ -385,9 +413,7 @@ impl<'a, const N: usize> Bank<'a, N> {
         self.generated += 1;
         // Failed and empty searches stay local to the original solve.
         // Finite search residuals never enter either rule table.
-        let (rules, effort) = result
-            .map(|result| (result.rules, result.stats.elapsed))
-            .unwrap_or_default();
+        let (rules, effort) = result;
         self.rays.insert(
             ray,
             match (memo, permit) {
@@ -441,19 +467,10 @@ impl<'a, const N: usize> Bank<'a, N> {
         let mut seen = std::collections::BTreeSet::new();
         for &target in targets {
             if let Some(rules) = &self.generic {
-                let mut covered = false;
-                for rule in rules.as_slice() {
-                    match apply(rule, target, sources, solver) {
-                        Ok(Some(_)) => {
-                            covered = true;
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(_) => return Ok(missing),
-                    }
-                }
-                if covered {
-                    continue;
+                match apply_first(rules.set(), target, sources, solver) {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {}
+                    Err(_) => return Ok(missing),
                 }
             }
             let ray = Self::ray_of(solver, target);
@@ -533,19 +550,15 @@ impl<'a, const N: usize> Bank<'a, N> {
             return Ok(Lookup::Unprepared);
         }
         if let Some(rules) = &self.generic {
-            for rule in rules.as_slice() {
-                if let Some(result) = apply(rule, target, sources, solver)? {
-                    return Ok(Lookup::Applied(result, true));
-                }
+            if let Some(result) = apply_first(rules.set(), target, sources, solver)? {
+                return Ok(Lookup::Applied(result, true));
             }
         }
         let Some(rules) = self.rays.get(&Self::ray_of(solver, target)) else {
             return Ok(Lookup::Unprepared);
         };
-        for rule in rules.as_slice() {
-            if let Some(result) = apply(rule, target, sources, solver)? {
-                return Ok(Lookup::Applied(result, false));
-            }
+        if let Some(result) = apply_first(rules.set(), target, sources, solver)? {
+            return Ok(Lookup::Applied(result, false));
         }
         Ok(Lookup::Missed)
     }
@@ -572,12 +585,10 @@ impl<'a, const N: usize> Bank<'a, N> {
         self.check_binding(sources, solver)?;
         self.ensure_generic(sources, solver, depth);
         if let Some(rules) = &self.generic {
-            for rule in rules.as_slice() {
-                if let Some(result) = apply(rule, target, sources, solver)? {
-                    self.domain_hits += 1;
-                    self.hits += 1;
-                    return Ok(Some(result));
-                }
+            if let Some(result) = apply_first(rules.set(), target, sources, solver)? {
+                self.domain_hits += 1;
+                self.hits += 1;
+                return Ok(Some(result));
             }
         }
         let ray = Self::ray_of(solver, target);
@@ -585,11 +596,9 @@ impl<'a, const N: usize> Bank<'a, N> {
             let searched = search_ray(solver, CoordinateCase::new(ray)?.into(), depth);
             self.install(ray, searched, sources, solver, depth);
         }
-        for rule in self.rays[&ray].as_slice() {
-            if let Some(result) = apply(rule, target, sources, solver)? {
-                self.hits += 1;
-                return Ok(Some(result));
-            }
+        if let Some(result) = apply_first(self.rays[&ray].set(), target, sources, solver)? {
+            self.hits += 1;
+            return Ok(Some(result));
         }
         self.missed += 1;
         Ok(None)
@@ -606,27 +615,28 @@ pub(super) enum Lookup<const N: usize> {
     Unprepared,
 }
 
-/// The outcome of one fresh generic numerator-domain search (its rules and
-/// whether they are deterministic), its probe provenance and its duration.
+/// The outcome of one fresh generic numerator-domain search (its packed
+/// rules and whether they are deterministic), its probe provenance and its
+/// duration.
 pub(super) type GenericSearch<const N: usize> = (
-    ((Vec<SectorRule<N>>, bool), Option<memo::ProbePermit>),
+    ((RuleSet<N>, bool), Option<memo::ProbePermit>),
     std::time::Duration,
 );
 
-/// The outcome of one fresh ray search and its probe provenance.
-pub(super) type RaySearch<const N: usize> = (
-    Result<rustred::solver::SectorDomainSolution<N>, rustred::solver::SectorSolveError<N>>,
-    Option<memo::ProbePermit>,
-);
+/// The outcome of one fresh ray search (its packed rules and the search's
+/// duration; none for a failed search) and its probe provenance.
+pub(super) type RaySearch<const N: usize> =
+    ((RuleSet<N>, std::time::Duration), Option<memo::ProbePermit>);
 
-/// One fresh, closed RustRed search of a denominator ray. Independent of
-/// every bank, so searches of distinct rays may run concurrently.
+/// One fresh, closed RustRed search of a denominator ray, its rules packed
+/// before it returns. Independent of every bank, so searches of distinct
+/// rays may run concurrently.
 fn search_ray<const N: usize>(
     solver: &SectorSolver<'_, N>,
     case: rustred::solver::Case<N>,
     depth: u32,
 ) -> RaySearch<N> {
-    memo::solve_domains_checked(
+    let (result, permit) = memo::solve_domains_checked(
         solver,
         vec![case],
         SectorSolveOptions {
@@ -638,7 +648,11 @@ fn search_ray<const N: usize>(
             max_symbolic_cases: Some(32),
             ..Default::default()
         },
-    )
+    );
+    let rules = result
+        .map(|result| (RuleSet::pack(result.rules), result.stats.elapsed))
+        .unwrap_or_default();
+    (rules, permit)
 }
 #[cfg(test)]
 #[path = "parametric_tests.rs"]

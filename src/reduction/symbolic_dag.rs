@@ -33,8 +33,8 @@
 //! pool, so waiting cannot deadlock.
 use super::*;
 use crate::native::{
-    EpsilonFiber, ExactSubstitution, FamilyCost, PreparedReplay, RawGraph, RawReplay, RawSearch,
-    ReplayBudget, ReplayCost, ReplayMode, ReplayReport,
+    EpsilonFiber, ExactSubstitution, FamilyCost, PreparedReplay, RawGraph, RawReplay, RawRestart,
+    RawSearch, ReplayBudget, ReplayCost, ReplayMode, ReplayReport,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -204,12 +204,18 @@ const MAX_PREFETCH_BYTES: usize = 32 << 20;
 /// not kept and its request replays alone.
 const MAX_TABLE_PREFETCH_BYTES: usize = 64 << 20;
 /// Charged bytes the search memos of families not being searched may keep
-/// together, least recently searched dropped first: two full session
-/// budgets, about 0.25 GB resident (the charge is conservative). Without
-/// it, D187's 177 families kept 0.9 GB charged and its first grid peaked
-/// 0.4 GB higher; a family searched again after its memo was dropped only
-/// repeats its searches.
-const MAX_IDLE_MEMO_BYTES: usize = 2 * crate::native::MAX_SESSION_BYTES;
+/// together, least recently searched dropped first. Without a bound,
+/// D187's 177 families kept 0.9 GB charged and its first grid peaked 0.4 GB
+/// higher; a family searched again after its memo was dropped only repeats
+/// its searches. Since banks and memos keep their rules packed, a charge is
+/// close to the memo's real bytes and the former bound of two session
+/// budgets (512 MiB) no longer bound: about 110 MB of idle memos stayed
+/// live to the end of D186's fit. At 32 MiB they hold about 40 MB on D186
+/// and D187, the build side's peak (allocation-tagged 16-worker fits)
+/// was 233 MB on D186 and 226 MB on D187 (306 and 206 MB with the former
+/// bound, peaks set by the searches in flight), and the fits used no more
+/// CPU (1594 and 1558 CPU seconds, against 1633 and 1568).
+const MAX_IDLE_MEMO_BYTES: usize = 32 << 20;
 
 /// Approximate heap and inline bytes of a predicted request.
 fn targets_bytes(targets: &[Integral]) -> usize {
@@ -771,8 +777,8 @@ impl SymbolicDags {
             }
             if let Ok(_building) = entry.build.try_lock() {
                 entry.forget_memo()?;
-                memo_total -= bytes;
-                total -= bytes;
+                memo_total = memo_total.saturating_sub(bytes);
+                total = total.saturating_sub(bytes);
             }
         }
         let mut held = Vec::new();
@@ -797,7 +803,7 @@ impl SymbolicDags {
                 let had = entry.snapshot.lock().map_err(poisoned)?.take().is_some();
                 entry.forget_predictions()?;
                 entry.forget_memo()?;
-                total -= bytes;
+                total = total.saturating_sub(bytes);
                 evicted += usize::from(had);
             }
         }
@@ -1071,21 +1077,17 @@ impl<'a> DagBackend<'a> {
         let key = request_key(targets);
         let permit = self.dags.acquire(context)?;
         context.cancellation.check()?;
-        // Take the snapshot out and expand it to ordered maps for the search;
-        // an unshared compact graph is released before the search runs.
+        // Take the snapshot out and index its rules for the search, without
+        // expanding them to ordered maps; an unshared compact graph is
+        // released before the search runs.
         let mut requests = BTreeSet::new();
         drop(previous);
         let restart = entry.snapshot.lock().map_err(poisoned)?.take().map(|dag| {
             requests = dag.requests.clone();
-            let (reduction, mut visited) = dag.graph.to_parts();
-            drop(dag);
-            for target in &missing {
-                visited.remove(&Integral(target.clone()));
-            }
-            (reduction, visited)
+            RawRestart::new(&dag.graph, &missing)
         });
         requests.insert(key);
-        let before = restart.as_ref().map_or(0, |(r, _)| r.rules.len());
+        let before = restart.as_ref().map_or(0, RawRestart::rules);
         let extending = restart.is_some();
         let started = std::time::Instant::now();
         let backend = self.profile.backend;
@@ -1102,17 +1104,14 @@ impl<'a> DagBackend<'a> {
             let mut raw = RawSearch {
                 frontier: fiber.clone(),
                 restart,
-                visited: BTreeSet::new(),
             };
-            let reduction =
-                backend.search_raw(family, &missing, &search_context, substitution, &mut raw)?;
-            Ok((reduction, raw.visited))
+            backend.search_raw(family, &missing, &search_context, substitution, &mut raw)
         });
         drop(permit);
-        let (reduction, visited) = searched.map_err(|e| self.fail(e))?;
-        let added = reduction.rules.len().saturating_sub(before);
+        let graph = searched.map_err(|e| self.fail(e))?;
+        let added = graph.rules().saturating_sub(before);
         let searched_seconds = started.elapsed().as_secs_f64();
-        let dag = Arc::new(RawDag::new(RawGraph::new(reduction, visited)?, requests));
+        let dag = Arc::new(RawDag::new(graph, requests));
         // A search that observed the probe-point override is used once and
         // never published; the next lookup searches again.
         let unshared = crate::native::probe_override_active()
