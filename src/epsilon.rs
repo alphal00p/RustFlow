@@ -58,6 +58,9 @@ pub struct EpsilonFitRecord {
     pub requested_window: Option<(i32, i32)>,
     /// Every grid batch and refit of the fit, in order.
     pub attempts: Vec<FitAttempt>,
+    /// The memory budget its heavy phases shared and where it came from;
+    /// `None` for a fit without sampled reduction, which has no governor.
+    pub memory_budget: Option<crate::MemoryBudget>,
 }
 
 /// One grid batch of a fit, or a refit of a batch already evaluated.
@@ -176,6 +179,9 @@ impl EpsilonFitRecord {
             "requested_window": self.requested_window.map(|(a, b)| [a, b]),
             "accepted_by": self.accepted_by(),
             "attempts": attempts,
+            "memory_budget": self.memory_budget.map(|budget| json!({
+                "bytes": budget.bytes, "source": budget.source.as_str(),
+            })),
         })
     }
 }

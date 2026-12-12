@@ -139,8 +139,9 @@ pub use local_coordinates::LocalCoordinate;
 pub use numeric::{ComplexFloat, Precision};
 pub use ode::{BoundaryData, DifferentialSystem, FlowDiagnostics, FlowResult};
 pub use options::{
-    BoundaryErrorStrategy, CancellationToken, EpsilonFitDesign, FlowOptions, MassMode, PadeOptions,
-    Prescription, Progress, RecursionMode, ResidualArithmetic, RunContext, StepSizeStrategy,
+    BoundaryErrorStrategy, CancellationToken, EpsilonFitDesign, FlowOptions, MassMode, MemoryBudget,
+    MemoryBudgetSource, PadeOptions, Prescription, Progress, RecursionMode, ResidualArithmetic,
+    RunContext, StepSizeStrategy, parse_memory_budget,
 };
 #[cfg(feature = "automatic")]
 pub use physical_family::PreparedPhysicalFamily;

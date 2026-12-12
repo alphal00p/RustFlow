@@ -300,17 +300,25 @@ estimate, so a phase larger than the whole budget runs alone. Admission only
 decides when a phase runs: every phase computes the same values whenever it
 runs, and a fit's results do not depend on the budget.
 
-The budget is `RUSTFLOW_MEMORY_BUDGET`, read when a fit starts: bytes, or a
-whole number with a `K`, `M` or `G` suffix (binary units; `KB` and `KiB` mean
-the same); `0` or `off` admits every phase at once. Without it, or if it is
-empty, the budget is 512 MiB. A value that is set but is not such a size
-(`1.5G`, `unlimited`) fails the fit when it starts with an error that names
-the variable. Each fit has its own budget: two fits that run at once in one
-process each get the whole of it. It is a process setting, not
-a `FlowOptions` field, because it never changes values and the options' debug
-form identifies archived fits. A fit's progress log ends with a line
-`memory governor (budget ...)` that counts its admissions, those that waited
-and for how long, and the most bytes reserved at once.
+The budget is read when a fit starts. A request sets it with
+`FlowOptions::memory_budget` (bytes; the CLI's `options.memory_budget` also
+takes a string such as `"512M"` or `"off"`, Python's `memory_budget` keyword
+takes bytes); `0` admits every phase at once. Without it the budget is
+`RUSTFLOW_MEMORY_BUDGET`: bytes, or a whole number with a `K`, `M` or `G`
+suffix (binary units; `KB` and `KiB` mean the same); `0` or `off` admits every
+phase at once. Without either, or if the variable is empty, the budget is
+512 MiB. The request wins when both are set; the variable is still checked,
+and a value that is set but is not such a size (`1.5G`, `unlimited`) fails the
+fit when it starts with an error that names the variable, as an option that
+is not a size fails the request. Each fit has its own budget: two fits that
+run at once in one process each get the whole of it. The budget never changes
+values, so it is left out of the options' debug form, which identifies
+archived samples: samples stored under one budget are found under any other.
+A fit's record names the budget it used and where it came from
+(`EpsilonFitRecord::memory_budget`, `epsilon_fit.memory_budget` in a CLI
+result: `request`, `environment` or `default`), and its progress log ends with
+a line `memory governor (budget ...)` that counts its admissions, those that
+waited and for how long, and the most bytes reserved at once.
 
 The budget bounds the working sets of these phases, and what a flow keeps
 of them across waits: the retained stream of an infinity basis stays charged

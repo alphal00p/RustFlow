@@ -19,6 +19,22 @@ use symbolica_amflow::{
 
 type CliResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// `options.memory_budget`: bytes, or a size such as `"512M"` or `"off"`
+/// (the grammar of `RUSTFLOW_MEMORY_BUDGET`).
+fn memory_size(value: &Value) -> CliResult<usize> {
+    let bytes = match value {
+        Value::Number(number) => number.as_u64().and_then(|n| usize::try_from(n).ok()),
+        Value::String(text) => parse_memory_budget(text),
+        _ => None,
+    };
+    bytes.ok_or_else(|| {
+        format!(
+            "options.memory_budget must be bytes, or a whole number with a K, M or G suffix (binary units), or \"off\"; received {value}"
+        )
+        .into()
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
@@ -48,6 +64,7 @@ struct Settings {
     symbolic_cache: Option<PathBuf>,
     recursive_cache_directory: Option<PathBuf>,
     progress: bool,
+    memory_budget: Option<Value>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -79,6 +96,7 @@ impl Default for Settings {
             symbolic_cache: None,
             recursive_cache_directory: None,
             progress: false,
+            memory_budget: None,
         }
     }
 }
@@ -137,6 +155,7 @@ impl Settings {
                 .recursive_cache_directory
                 .as_ref()
                 .map(|p| directory.join(p)),
+            memory_budget: self.memory_budget.as_ref().map(memory_size).transpose()?,
             ..Default::default()
         };
         options.validate()?;

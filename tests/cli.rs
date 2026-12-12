@@ -26,13 +26,21 @@ impl Temporary {
         result
     }
     fn execute(&self, command: &str, card: &Value) -> std::process::Output {
+        self.execute_in(command, card, |_| {})
+    }
+    /// [`Self::execute`] with the process set up by `environment`.
+    fn execute_in(
+        &self,
+        command: &str,
+        card: &Value,
+        environment: impl FnOnce(&mut Command),
+    ) -> std::process::Output {
         let path = self.0.join("input.json");
         fs::write(&path, serde_json::to_vec(card).unwrap()).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_rustflow"))
-            .arg(command)
-            .arg(path)
-            .output()
-            .unwrap()
+        let mut process = Command::new(env!("CARGO_BIN_EXE_rustflow"));
+        process.arg(command).arg(path);
+        environment(&mut process);
+        process.output().unwrap()
     }
     fn run(&self, command: &str, card: &Value) -> Value {
         let result = self.execute(command, card);
@@ -92,9 +100,9 @@ fn native_dot_graph_cli_matches_the_massless_bubble() {
     assert!(p.close(&number(&result["coefficients"]["0"], p), &finite, 20));
 }
 
-#[test]
-fn graph_results_record_the_requested_epsilon_fit_and_what_it_did() {
-    let tmp = Temporary::new();
+/// The graph card of `examples/cli/massless-bubble.json` with its fixture
+/// paths resolved.
+fn massless_bubble() -> Value {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut card: Value =
         serde_json::from_str(include_str!("../examples/cli/massless-bubble.json")).unwrap();
@@ -108,6 +116,78 @@ fn graph_results_record_the_requested_epsilon_fit_and_what_it_did() {
         .display()
         .to_string()
         .into();
+    card
+}
+
+/// A card's `options.memory_budget` sets the budget of a sampled fit's heavy
+/// phases and wins over `RUSTFLOW_MEMORY_BUDGET`, which still has to be a
+/// size. The record names the budget and where it came from; no value
+/// depends on it.
+#[test]
+fn a_card_sets_the_memory_budget_and_wins_over_the_variable() {
+    const VARIABLE: &str = "RUSTFLOW_MEMORY_BUDGET";
+    let tmp = Temporary::new();
+    let mut card = massless_bubble();
+    let execute = |card: &Value, variable: Option<&str>| {
+        tmp.execute_in("graph", card, |process| {
+            match variable {
+                Some(value) => process.env(VARIABLE, value),
+                None => process.env_remove(VARIABLE),
+            };
+        })
+    };
+    let run = |card: &Value, variable: Option<&str>| -> Value {
+        let output = execute(card, variable);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let reference = run(&card, None);
+    assert_eq!(
+        reference["epsilon_fit"]["memory_budget"],
+        json!({"bytes": 512u64 << 20, "source": "default"})
+    );
+    for (option, variable, bytes, source) in [
+        (None, Some("off"), 0u64, "environment"),
+        (None, Some("256M"), 256 << 20, "environment"),
+        (Some(json!("64M")), None, 64 << 20, "request"),
+        (Some(json!(1_048_576)), None, 1 << 20, "request"),
+        (Some(json!(0)), Some("2G"), 0, "request"),
+        (Some(json!("off")), Some("1K"), 0, "request"),
+    ] {
+        let options = card["options"].as_object_mut().unwrap();
+        match &option {
+            Some(value) => options.insert("memory_budget".into(), value.clone()),
+            None => options.remove("memory_budget"),
+        };
+        let result = run(&card, variable);
+        assert_eq!(
+            result["epsilon_fit"]["memory_budget"],
+            json!({"bytes": bytes, "source": source}),
+            "{option:?} {variable:?}"
+        );
+        assert_eq!(result["coefficients"], reference["coefficients"]);
+    }
+    // A budget that is not a size is refused, in the card and in the
+    // variable alike, also when the card sets one.
+    for (option, variable, message) in [
+        (json!("lots"), None, "options.memory_budget must be"),
+        (json!("1.5G"), None, "options.memory_budget must be"),
+        (json!(-1), None, "options.memory_budget must be"),
+        (json!(true), None, "options.memory_budget must be"),
+        (json!("64M"), Some("lots"), VARIABLE),
+    ] {
+        card["options"]["memory_budget"] = option.clone();
+        let output = execute(&card, variable);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{option} {variable:?}");
+        assert!(stderr.contains(message), "{option} {variable:?}: {stderr}");
+    }
+}
+
+#[test]
+fn graph_results_record_the_requested_epsilon_fit_and_what_it_did() {
+    let tmp = Temporary::new();
+    let mut card = massless_bubble();
     // The default design names itself, the one-loop bound epsilon^-2 and
     // its single accepted pair.
     let result = tmp.run("graph", &card);

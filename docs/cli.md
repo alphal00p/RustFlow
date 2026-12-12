@@ -132,6 +132,17 @@ graph result writes `fit_window` (the accepted narrow window) and
 its window or attempt, `nodes`, `radii`, `digits` and `outcome`). See
 [`epsilon-reconstruction.md`](epsilon-reconstruction.md).
 
+`options.memory_budget` (also a Python `EvaluationOptions` keyword, in bytes)
+sets the memory budget the sample workers of a sampled fit share for their
+heavy phases: bytes, or a string such as `"512M"`, `"2G"` or `"off"` (the
+grammar of `RUSTFLOW_MEMORY_BUDGET`; `0` and `"off"` admit every phase at
+once). It wins over the environment variable, which must still be a size if
+it is set. Without either the budget is 512 MiB. It decides only when a phase
+runs, never a value, and it is not part of the identity of archived samples.
+The record writes the budget used as `epsilon_fit.memory_budget`
+(`{"bytes": ..., "source": "request" | "environment" | "default"}`); see
+[`usage.md`](usage.md#memory-budget-of-multi-worker-fits).
+
 The wide design's grids:
 Automatic Laurent fits of at most 40 digits and 12 powers `w` use compact
 grids: `max(2w - 2, 16)` balanced nodes for the first two attempts, at a radius

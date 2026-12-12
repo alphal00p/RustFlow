@@ -213,6 +213,7 @@ pub(crate) fn fit_sample_grids(
         pole_bound: leading,
         requested_window,
         attempts: log,
+        memory_budget: governed.as_ref().map(crate::governor::Ledger::budget),
     };
     let fitted = fitted.map(|mut fits| {
         for fit in &mut fits {
