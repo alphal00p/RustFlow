@@ -20,6 +20,7 @@ mod room_tests;
 pub(crate) mod sampled_recovery;
 use sampled_recovery::{RecoveryGrid, SampleRetry};
 mod fit_design;
+pub use fit_design::first_fit_batch;
 pub(crate) use fit_design::{FitGrid, GridSlot, fit_sample_grids};
 mod supplied;
 mod transport_profile;

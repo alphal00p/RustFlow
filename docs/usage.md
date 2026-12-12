@@ -242,6 +242,12 @@ The default reduction budget is intended for smaller families. The
 records the exact executable, input, precision changes, and timings. Keep the
 same reduction settings and omit `--sample 1/2700` to run the complete Laurent
 acceptance calculation. `--workers N` bounds simultaneous epsilon evaluations.
+A fit evaluates the samples of one grid batch at once, so more workers than
+the batch has samples stay idle, and fewer leave a second round: a five-loop
+fit at 20 digits has 20 samples per batch, where 16 workers on the same 16
+CPUs took 4 to 8 percent longer than 20 (D2947 and D2948, three runs each).
+`rustflow fit-plan` and `first_fit_batch` give a batch's sample count before
+the fit runs ([`cli.md`](cli.md)).
 The [complete acceptance report](../reports/validation/2026-10-04-paper-two-loop-acceptance.json)
 records the successful 27- and 31-point fits at 60 and 80 working digits, with
 outer orders 80 and 96. All four Laurent expansions pass 20-digit stability and

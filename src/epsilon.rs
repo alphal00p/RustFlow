@@ -86,6 +86,42 @@ pub enum FitStage {
     Wide { attempt: usize },
 }
 
+/// The grids of one batch of an epsilon fit before it is evaluated: the
+/// first batch is what `first_fit_batch` plans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitBatch {
+    pub stage: FitStage,
+    /// Each grid: node count, radius and working decimal digits.
+    pub grids: Vec<(usize, Rational, u32)>,
+}
+
+impl FitBatch {
+    /// The samples the batch evaluates at once, and so the sample workers
+    /// it can keep busy.
+    pub fn samples(&self) -> usize {
+        self.grids.iter().map(|grid| grid.0).sum()
+    }
+
+    /// The batch as an attempt of the record's JSON without its outcome.
+    pub fn to_json(&self) -> serde_json::Value {
+        batch_json(&self.stage, &self.grids)
+    }
+}
+
+fn batch_json(stage: &FitStage, grids: &[(usize, Rational, u32)]) -> serde_json::Value {
+    use serde_json::json;
+    let mut entry = match *stage {
+        FitStage::Narrow { rung, window } => json!({
+            "design": "narrow", "rung": rung, "window": [window.0, window.1],
+        }),
+        FitStage::Wide { attempt } => json!({"design": "wide", "attempt": attempt}),
+    };
+    entry["nodes"] = json!(grids.iter().map(|g| g.0).collect::<Vec<_>>());
+    entry["radii"] = json!(grids.iter().map(|g| g.1.to_string()).collect::<Vec<_>>());
+    entry["digits"] = json!(grids.iter().map(|g| g.2).collect::<Vec<_>>());
+    entry
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FitOutcome {
     /// The fit was accepted and is reported.
@@ -129,21 +165,7 @@ impl EpsilonFitRecord {
             .attempts
             .iter()
             .map(|attempt| {
-                let mut entry = match attempt.stage {
-                    FitStage::Narrow { rung, window } => json!({
-                        "design": "narrow", "rung": rung, "window": [window.0, window.1],
-                    }),
-                    FitStage::Wide { attempt } => json!({"design": "wide", "attempt": attempt}),
-                };
-                entry["nodes"] = json!(attempt.grids.iter().map(|g| g.0).collect::<Vec<_>>());
-                entry["radii"] = json!(
-                    attempt
-                        .grids
-                        .iter()
-                        .map(|g| g.1.to_string())
-                        .collect::<Vec<_>>()
-                );
-                entry["digits"] = json!(attempt.grids.iter().map(|g| g.2).collect::<Vec<_>>());
+                let mut entry = batch_json(&attempt.stage, &attempt.grids);
                 match &attempt.outcome {
                     FitOutcome::Accepted => entry["outcome"] = json!("accepted"),
                     FitOutcome::Rejected {

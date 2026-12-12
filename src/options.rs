@@ -190,8 +190,9 @@ pub enum EpsilonFitDesign {
     /// or otherwise shrinks the radius and raises the precision once; a
     /// second failure falls back to [`Self::Wide`].
     Narrow { pole_depth: u32 },
-    /// Fit every power from the proven bound on 16-node grids of sequential
-    /// attempts (the design before the narrow window).
+    /// Fit every power from the proven bound on one grid per sequential
+    /// attempt (16 nodes at four loops, 20 at five; the design before the
+    /// narrow window).
     Wide,
 }
 impl Default for EpsilonFitDesign {

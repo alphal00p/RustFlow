@@ -132,6 +132,21 @@ graph result writes `fit_window` (the accepted narrow window) and
 its window or attempt, `nodes`, `radii`, `digits` and `outcome`). See
 [`epsilon-reconstruction.md`](epsilon-reconstruction.md).
 
+`rustflow fit-plan INPUT.json` prints the first grid batch a graph fit would
+evaluate, without evaluating it: the input names `loops`, optionally
+`weight_pole_depth` (the deepest epsilon pole of the projection weights, 0 by
+default) and `last_epsilon_power`, and the graph's `options`. The output
+gives the `pole_bound` (`-2` per loop minus that depth), the batch as
+`first_batch` (an entry of `epsilon_fit.attempts` without its outcome) and
+its `samples`: the samples the fit evaluates at once, so the `workers` it can
+keep busy. At 20 digits the default design evaluates 16 samples at four loops
+and 20 at five; `narrow:4` evaluates 24 at five loops. A fit whose first
+batch is refused evaluates more batches, which can be larger:
+
+```json
+{"schema_version": 1, "loops": 5, "options": {"digits": 20}}
+```
+
 `options.memory_budget` (also a Python `EvaluationOptions` keyword, in bytes)
 sets the memory budget the sample workers of a sampled fit share for their
 heavy phases: bytes, or a string such as `"512M"`, `"2G"` or `"off"` (the

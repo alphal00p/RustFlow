@@ -124,12 +124,13 @@ pub use cut_flow::PreparedCutFlow;
 pub use cut_projection::PreparedCutProjections;
 #[cfg(feature = "automatic")]
 pub use engine::{
-    PreparedFlow, SpectralExpansion, SpectralSample, evaluate_samples, solve_integral_combinations,
+    PreparedFlow, SpectralExpansion, SpectralSample, evaluate_samples, first_fit_batch,
+    solve_integral_combinations,
     solve_integral_projections, solve_integral_projections_normalized, solve_integrals,
     solve_prepared,
 };
 pub use epsilon::{
-    EpsilonFitRecord, FitAttempt, FitOutcome, FitStage, LaurentExpansion, fit_epsilon,
+    EpsilonFitRecord, FitAttempt, FitBatch, FitOutcome, FitStage, LaurentExpansion, fit_epsilon,
 };
 pub use epsilon_flow::EpsilonShearedFlow;
 pub use epsilon_shearing::EpsilonShearing;

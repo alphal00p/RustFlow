@@ -1,6 +1,7 @@
 //! Laurent fits from batches of independent regulator grids.
 //!
-//! [`EpsilonFitDesign::Wide`] evaluates one 16-node grid per attempt and
+//! [`EpsilonFitDesign::Wide`] evaluates one grid per attempt (16 nodes at
+//! four loops, 20 at five, more for deeper bounds; [`first_fit_batch`]) and
 //! accepts two consecutive attempts that agree on every power from the
 //! proven pole bound. [`EpsilonFitDesign::Narrow`] fits a window of powers
 //! on two small grids evaluated in one batch, accepts only if
@@ -24,8 +25,8 @@
 //! that costs more gives way to the smaller radius with more digits.
 use super::{FIT_ORDER_INCREMENT, SampleWorkers, fit_attempt_digits, next_fit_digits};
 use crate::epsilon::{
-    self, EpsilonFitProfile, EpsilonFitRecord, FitAttempt, FitOutcome, FitStage, NarrowPair,
-    NarrowSpec, fit_epsilon,
+    self, EpsilonFitProfile, EpsilonFitRecord, FitAttempt, FitBatch, FitOutcome, FitStage,
+    NarrowPair, NarrowSpec, fit_epsilon,
 };
 use crate::{
     ComplexFloat, EpsilonFitDesign, Error, FlowOptions, LaurentExpansion, Precision, Progress,
@@ -241,7 +242,8 @@ pub(crate) fn fit_sample_grids(
     fitted
 }
 
-/// Sequential wide attempts: 16-node grids on shrinking radii, accepted when
+/// Sequential wide attempts: one grid each (16 nodes at four loops, 20 at
+/// five) on shrinking radii, accepted when
 /// two consecutive attempts agree on every power. `floor_digits` raises the
 /// first attempt after a failed narrow pair.
 #[allow(clippy::too_many_arguments)]
@@ -263,31 +265,13 @@ fn wide_fit(
     let mut previous_digits = None;
     let mut retry = floor_digits;
     for attempt in 0..=options.max_precision_attempts {
-        let profile = epsilon::EpsilonFitProfile::with_interpolation_margin(
-            options.digits,
-            options.guard_digits,
-            leading,
-            last,
-            attempt,
-            options.interpolation_margin_digits,
-        )?;
-        let current_digits =
-            fit_attempt_digits(profile.working_digits, previous_digits)?.max(retry);
+        let (grid, sized) = wide_grid(options, leading, last, attempt, previous_digits, retry)?;
+        let current_digits = sized.2;
         let mut entry = FitAttempt {
             stage: FitStage::Wide { attempt },
-            grids: vec![(
-                profile.samples.len(),
-                profile.radius.clone(),
-                current_digits,
-            )],
+            grids: vec![sized],
             outcome: FitOutcome::Unconfirmed,
         };
-        let grid = FitGrid::new(
-            profile.samples,
-            options,
-            current_digits,
-            GridSlot::Wide(attempt),
-        )?;
         let p = grid.precision()?;
         previous_digits = Some(current_digits);
         retry = 0;
@@ -614,30 +598,13 @@ fn narrow_fit(
     for rung in 0..NARROW_RUNGS {
         let mut chosen = None;
         for plan in &candidates {
-            let pair = NarrowPair::new(
-                &NarrowSpec {
-                    digits: strict,
-                    guard_digits: options.guard_digits,
-                    loss_digits: options.interpolation_margin_digits,
-                    bound: leading,
-                    window_start: plan.start,
-                    last,
-                    shrink_decades: plan.shrink_decades,
-                    raise_digits: plan.raise_digits,
-                },
-                &earlier,
-            );
+            let pair = NarrowPair::new(&narrow_spec(options, strict, leading, last, plan), &earlier);
             // A pair that cannot be built leaves the fit to the wide design.
             let pair = match pair {
                 Err(Error::Limit(_) | Error::Numerical(_)) => continue,
                 pair => pair?,
             };
-            let first_digits = pair.grids[0].working_digits.max(floor_digits);
-            let second_digits = pair.grids[1].working_digits.max(
-                first_digits
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Limit("epsilon fit precision overflow".into()))?,
-            );
+            let (first_digits, second_digits) = pair_digits(&pair, floor_digits)?;
             if rung > 0 {
                 let budget = WIDE_SHARE * wide_cost(leading, last, options, floor_digits)?;
                 let cost = grid_cost(pair.grids[0].samples.len(), first_digits)
@@ -671,20 +638,7 @@ fn narrow_fit(
             });
             break;
         };
-        let grids = [
-            FitGrid::new(
-                pair.grids[0].samples.clone(),
-                options,
-                first_digits,
-                GridSlot::Narrow(2 * rung),
-            )?,
-            FitGrid::new(
-                pair.grids[1].samples.clone(),
-                options,
-                second_digits,
-                GridSlot::Narrow(2 * rung + 1),
-            )?,
-        ];
+        let grids = pair_grids(&pair, options, first_digits, second_digits, rung)?;
         earlier.extend(grids.iter().flat_map(|grid| grid.samples.iter().cloned()));
         context.emit(Progress::Stage {
             name: format!(
@@ -703,14 +657,7 @@ fn narrow_fit(
                 rung,
                 window: pair.window,
             },
-            grids: grids
-                .iter()
-                .zip(&pair.grids)
-                .map(|(grid, sized)| {
-                    let digits = grid.options.digits + grid.options.guard_digits;
-                    (grid.samples.len(), sized.radius.clone(), digits)
-                })
-                .collect(),
+            grids: pair_record(&pair, &grids),
             outcome: FitOutcome::Unconfirmed,
         };
         let outcome = evaluate_batch(targets, &grids, workers, evaluate)
@@ -790,6 +737,144 @@ fn narrow_fit(
         floor_digits,
         log,
     )
+}
+
+/// The grid of wide attempt `attempt` with its record entry (nodes, radius
+/// and working digits): the digits of its profile, above `previous_digits`
+/// and at least `retry`.
+fn wide_grid(
+    options: &FlowOptions,
+    leading: i32,
+    last: i32,
+    attempt: usize,
+    previous_digits: Option<u32>,
+    retry: u32,
+) -> Result<(FitGrid, (usize, Rational, u32))> {
+    let profile = epsilon::EpsilonFitProfile::with_interpolation_margin(
+        options.digits,
+        options.guard_digits,
+        leading,
+        last,
+        attempt,
+        options.interpolation_margin_digits,
+    )?;
+    let digits = fit_attempt_digits(profile.working_digits, previous_digits)?.max(retry);
+    let sized = (profile.samples.len(), profile.radius.clone(), digits);
+    let grid = FitGrid::new(profile.samples, options, digits, GridSlot::Wide(attempt))?;
+    Ok((grid, sized))
+}
+
+/// The pair `plan` asks for, sized for the `strict` digits it is compared at.
+fn narrow_spec(options: &FlowOptions, strict: u32, leading: i32, last: i32, plan: &Plan) -> NarrowSpec {
+    NarrowSpec {
+        digits: strict,
+        guard_digits: options.guard_digits,
+        loss_digits: options.interpolation_margin_digits,
+        bound: leading,
+        window_start: plan.start,
+        last,
+        shrink_decades: plan.shrink_decades,
+        raise_digits: plan.raise_digits,
+    }
+}
+
+/// Working digits of the two grids of `pair`: never below `floor_digits`,
+/// the second always above the first.
+fn pair_digits(pair: &NarrowPair, floor_digits: u32) -> Result<(u32, u32)> {
+    let first = pair.grids[0].working_digits.max(floor_digits);
+    let second = pair.grids[1].working_digits.max(
+        first
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("epsilon fit precision overflow".into()))?,
+    );
+    Ok((first, second))
+}
+
+/// The two grids of narrow pair `rung`.
+fn pair_grids(
+    pair: &NarrowPair,
+    options: &FlowOptions,
+    first_digits: u32,
+    second_digits: u32,
+    rung: usize,
+) -> Result<[FitGrid; 2]> {
+    Ok([
+        FitGrid::new(
+            pair.grids[0].samples.clone(),
+            options,
+            first_digits,
+            GridSlot::Narrow(2 * rung),
+        )?,
+        FitGrid::new(
+            pair.grids[1].samples.clone(),
+            options,
+            second_digits,
+            GridSlot::Narrow(2 * rung + 1),
+        )?,
+    ])
+}
+
+/// Nodes, radius and working digits of each grid of a narrow pair.
+fn pair_record(pair: &NarrowPair, grids: &[FitGrid; 2]) -> Vec<(usize, Rational, u32)> {
+    grids
+        .iter()
+        .zip(&pair.grids)
+        .map(|(grid, sized)| {
+            let digits = grid.options.digits + grid.options.guard_digits;
+            (grid.samples.len(), sized.radius.clone(), digits)
+        })
+        .collect()
+}
+
+/// The first batch of grids that an epsilon fit from the proven pole bound
+/// `pole_bound` to `last` evaluates, by the design, digits and margins of
+/// `options`: the first narrow pair, or the first wide grid when the design
+/// is wide or no first pair can be built. The fit builds its first batch
+/// with the same code, so this is what its record will list first.
+///
+/// The samples of a batch are evaluated at once, so
+/// [`FitBatch::samples`] is the number of sample workers the fit can keep
+/// busy: 16 for a four-loop `narrow:2` fit to `epsilon^0` at 20 digits, 20
+/// at five loops. A fit whose first batch is refused evaluates later
+/// batches, which can be larger. The bound of a graph is `-2` per loop,
+/// deepened by epsilon poles of its projection weights.
+pub fn first_fit_batch(pole_bound: i32, last: i32, options: &FlowOptions) -> Result<FitBatch> {
+    options.validate()?;
+    if last < pole_bound {
+        return Err(Error::InvalidInput(
+            "last epsilon power precedes leading pole bound".into(),
+        ));
+    }
+    if let EpsilonFitDesign::Narrow { pole_depth } = options.epsilon_fit {
+        let strict = acceptance_digits(options.digits)?;
+        let plan = Plan {
+            start: first_window_start(pole_bound, last, pole_depth)?,
+            shrink_decades: 0,
+            raise_digits: 0,
+        };
+        let spec = narrow_spec(options, strict, pole_bound, last, &plan);
+        match NarrowPair::new(&spec, &HashSet::new()) {
+            // The fit then skips to the wide design.
+            Err(Error::Limit(_) | Error::Numerical(_)) => {}
+            pair => {
+                let pair = pair?;
+                let (first_digits, second_digits) = pair_digits(&pair, 0)?;
+                let grids = pair_grids(&pair, options, first_digits, second_digits, 0)?;
+                return Ok(FitBatch {
+                    stage: FitStage::Narrow {
+                        rung: 0,
+                        window: pair.window,
+                    },
+                    grids: pair_record(&pair, &grids),
+                });
+            }
+        }
+    }
+    let (_, sized) = wide_grid(options, pole_bound, last, 0, None, 0)?;
+    Ok(FitBatch {
+        stage: FitStage::Wide { attempt: 0 },
+        grids: vec![sized],
+    })
 }
 
 /// The first window of `narrow:pole_depth`: `epsilon^-pole_depth..epsilon^last`,
@@ -1384,6 +1469,58 @@ mod tests {
         });
         assert!(matches!(outcome, Err(Error::Unsupported(_))));
         assert_eq!(slots(&seen), [GridSlot::Narrow(0), GridSlot::Narrow(1)]);
+        Ok(())
+    }
+
+    /// The planned first batch is the batch every fit evaluates first and
+    /// records first, for each design from four to seven loops; its sample
+    /// count is what a driver gives the fit as sample workers.
+    #[test]
+    fn the_planned_first_batch_is_the_one_the_fit_evaluates() -> Result<()> {
+        let designs = [
+            EpsilonFitDesign::Narrow { pole_depth: 1 },
+            EpsilonFitDesign::Narrow { pole_depth: 2 },
+            EpsilonFitDesign::Narrow { pole_depth: 4 },
+            EpsilonFitDesign::Wide,
+        ];
+        for loops in 4..=7 {
+            for design in designs {
+                let options = FlowOptions {
+                    epsilon_fit: design,
+                    ..options(20)
+                };
+                let leading = -2 * loops;
+                let planned = first_fit_batch(leading, 0, &options)?;
+                let (outcome, seen) = fit(&options, leading, |p, epsilon, _| {
+                    Ok(production_like(p, epsilon))
+                });
+                let record = outcome?[0].epsilon_fit.clone().unwrap();
+                let first = &record.attempts[0];
+                assert_eq!(
+                    (&first.stage, &first.grids),
+                    (&planned.stage, &planned.grids),
+                    "{loops} loops, {}",
+                    design.as_str()
+                );
+                let evaluated = seen[..planned.grids.len()].iter().map(|grid| grid.1);
+                assert_eq!(planned.samples(), evaluated.sum::<usize>());
+                assert_eq!(planned.to_json()["nodes"], record.to_json()["attempts"][0]["nodes"]);
+            }
+        }
+        // The batches a driver sizes its sample workers for at 20 digits:
+        // 8+8 nodes at four loops, 10+10 at five, 12+12 for narrow:4.
+        let at = |leading, design| {
+            let options = FlowOptions {
+                epsilon_fit: design,
+                ..FlowOptions::default()
+            };
+            first_fit_batch(leading, 0, &options).map(|batch| batch.samples())
+        };
+        assert_eq!(at(-8, EpsilonFitDesign::default())?, 16);
+        assert_eq!(at(-10, EpsilonFitDesign::default())?, 20);
+        assert_eq!(at(-10, EpsilonFitDesign::Narrow { pole_depth: 4 })?, 24);
+        assert_eq!(at(-10, EpsilonFitDesign::Wide)?, 20);
+        assert!(first_fit_batch(0, -1, &options(20)).is_err());
         Ok(())
     }
 

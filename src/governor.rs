@@ -1,7 +1,9 @@
 //! One memory budget for the heavy phases of a fit ("the governor").
 //!
-//! The sixteen samples of a fit run their pipelines concurrently, so the
-//! peak is an overlap: replays of one sample next to Frobenius bases and
+//! The samples of a fit's grid batch run their pipelines concurrently, up
+//! to one per sample worker: a batch has 16 samples at four loops and 20 at
+//! five for the default design at 20 digits (`crate::first_fit_batch`). The
+//! peak is therefore an overlap: replays of one sample next to Frobenius bases and
 //! equation compiles of others. Separate per-phase budgets do not bound the
 //! sum, so every heavy phase draws on one fit-wide budget instead
 //! ([`Governor`], held by the fit's [`crate::reduction::SymbolicDags`]).
@@ -56,7 +58,8 @@ use std::time::{Duration, Instant};
 
 /// The budget of a fit whose request and environment set none: at 16 workers the D186 and D187
 /// fits wait for it only rarely (their peaks are set by memory outside the
-/// governed phases, see `docs/usage.md`), while it still bounds how many
+/// governed phases, see `docs/usage.md`), and so does the five-loop D2948 at 20
+/// workers (4 to 8 of about 2,250 admissions waited, 2.3 to 2.8 s in all), while it still bounds how many
 /// heavy working sets overlap. See [`configured_budget`].
 pub(crate) const DEFAULT_BUDGET: usize = 512 << 20;
 

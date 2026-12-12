@@ -184,6 +184,60 @@ fn a_card_sets_the_memory_budget_and_wins_over_the_variable() {
     }
 }
 
+/// `fit-plan` prints the first grid batch a graph fit evaluates, the batch
+/// its record lists first, so that a driver can give the fit as many sample
+/// workers as it evaluates samples at once.
+#[test]
+fn fit_plan_prints_the_first_batch_a_graph_fit_evaluates() {
+    let tmp = Temporary::new();
+    let card = massless_bubble();
+    let plan_card = |loops: u32, options: &Value| {
+        json!({"schema_version": 1, "loops": loops, "options": options})
+    };
+    for design in ["narrow:2", "narrow:1", "wide"] {
+        let mut card = card.clone();
+        card["options"]["epsilon_fit"] = json!(design);
+        let record = tmp.run("graph", &card)["epsilon_fit"].clone();
+        let plan = tmp.run("fit-plan", &plan_card(1, &card["options"]));
+        let mut first = record["attempts"][0].clone();
+        first.as_object_mut().unwrap().remove("outcome");
+        assert_eq!(plan["operation"], "fit-plan");
+        assert_eq!(plan["epsilon_fit"], design);
+        assert_eq!(plan["pole_bound"], record["pole_bound"]);
+        assert_eq!(plan["first_batch"], first, "{design}");
+        let nodes = first["nodes"].as_array().unwrap();
+        assert_eq!(plan["samples"], nodes.iter().map(|n| n.as_u64().unwrap()).sum::<u64>());
+    }
+    // The batches of four and five loops at 20 digits: a five-loop fit, or
+    // a four-loop one whose weights carry an epsilon^-2 pole, evaluates 20
+    // samples at once, not 16.
+    for (loops, depth, design, samples, nodes) in [
+        (4, 0, "narrow:2", 16, json!([8, 8])),
+        (5, 0, "narrow:2", 20, json!([10, 10])),
+        (4, 2, "narrow:2", 20, json!([10, 10])),
+        (5, 0, "narrow:4", 24, json!([12, 12])),
+        (5, 0, "wide", 20, json!([20])),
+    ] {
+        let mut request = plan_card(loops, &json!({"digits": 20, "epsilon_fit": design}));
+        request["weight_pole_depth"] = json!(depth);
+        let plan = tmp.run("fit-plan", &request);
+        assert_eq!(plan["pole_bound"], -2 * loops as i64 - depth, "{request}");
+        assert_eq!(plan["samples"], samples, "{request}");
+        assert_eq!(plan["first_batch"]["nodes"], nodes, "{request}");
+    }
+    for (request, message) in [
+        (json!({"schema_version": 1, "loops": 5, "orders": 3}), "unknown field"),
+        (json!({"schema_version": 2, "loops": 5}), "unsupported steering schema"),
+        (json!({"schema_version": 1, "loops": 2_000_000_000u32}), "out of range"),
+        (json!({"schema_version": 1, "loops": 1, "last_epsilon_power": -3}), "precedes"),
+    ] {
+        let output = tmp.execute("fit-plan", &request);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{request}");
+        assert!(stderr.contains(message), "{request}: {stderr}");
+    }
+}
+
 #[test]
 fn graph_results_record_the_requested_epsilon_fit_and_what_it_did() {
     let tmp = Temporary::new();
