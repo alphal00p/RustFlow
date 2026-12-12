@@ -540,7 +540,7 @@ Full sample values and the cross-basis comparison remain in the
 | Massless bubble subloops | `bubble`, native adapter | Tensor rank at most eight, sum of bubble powers at most 32; transfer square must be external or an active denominator |
 | Partial fractions/ISP completion | `integrand` | Affine scalar-product denominators, bounded term budget |
 | Automatic boundary recursion | `recursive` | Depth 32; adaptive boundary order at most 16 in inverse mass; half-power numerator series |
-| Feynman trick | `ft` | Recursive parameter DEs, regular rational reference points, Gaussian tensor terminals; Euclidean sectors only |
+| Feynman trick | `ft` | Recursive parameter DEs, regular rational reference points, Gaussian tensor terminals; endpoint series matched where their omitted orders reach the working precision; Euclidean sectors only |
 | Epsilon reconstruction | `epsilon`, `engine` | Conservative -2L pole bound; independent sample/precision refinement |
 | Cache restart | `cache` | Reduction, native RHS-search checkpoints, and prepared AMF/FT systems; numerical memo is in-memory |
 

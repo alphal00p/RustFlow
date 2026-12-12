@@ -2,6 +2,33 @@
 use crate::*;
 use symbolica::prelude::*;
 
+/// Where an endpoint's Frobenius series of `order` terms is matched to the
+/// transported solution: at `eighth`, an eighth of its convergence radius
+/// (at most 1/8), unless its omitted terms there, about `8^-order` of the
+/// solution, would not reach the working precision of `digits` digits with
+/// eight to spare. Then at the fraction `10^(-(digits + 8) / order)` of the
+/// radius, where they are about `10^-(digits + 8)`.
+///
+/// The matched constants are only as accurate as the omitted terms. Taken
+/// at an eighth of the radius they limit the value to about `0.9 order`
+/// digits whatever the precision, and a divergent endpoint bucket that is
+/// analytically zero stays at that size, ever further above the constants'
+/// own uncertainty as the precision rises (D2877 of L5_g8_lambda0: 1 to 35
+/// digits above it from 101 to 231 working digits at orders 96 to 128, so
+/// no precision could accept it). Matched nearer, it stays within two
+/// digits of that uncertainty at every precision. The check is unchanged;
+/// only the matching point moves, and only for an order too low for the
+/// precision.
+fn match_radius(eighth: Float, order: usize, digits: u32) -> Float {
+    let fraction = 10_f64.powf(-(f64::from(digits) + 8.0) / order.max(1) as f64);
+    if fraction >= 0.125 {
+        eighth
+    } else {
+        let factor = Float::with_val(eighth.prec(), 8.0 * fraction);
+        eighth * &factor
+    }
+}
+
 /// x D_left + (1-x) D_right, kept exact including its quadratic form.
 pub fn combine(left: &Propagator, right: &Propagator, x: Symbol) -> Result<Propagator> {
     if left.scalar_products.len() != right.scalar_products.len() {
@@ -116,7 +143,14 @@ pub fn evaluate_bubble(
     let mut endpoints = Vec::new();
     for right in [false, true] {
         let anchor = p.i(i64::from(right));
-        let distance = ComplexFloat::new(compiled.endpoint_radius(&anchor), p.real(0));
+        let distance = ComplexFloat::new(
+            match_radius(
+                compiled.endpoint_radius(&anchor),
+                options.series_order,
+                options.digits + options.guard_digits,
+            ),
+            p.real(0),
+        );
         let point = if right {
             p.sub(&anchor, &distance)
         } else {
@@ -422,7 +456,14 @@ impl<'a> FtEvaluator<'a> {
             let mut ends = Vec::new();
             for right in [false, true] {
                 let anchor = p.i(i64::from(right));
-                let distance = ComplexFloat::new(compiled.endpoint_radius(&anchor), p.real(0));
+                let distance = ComplexFloat::new(
+                    match_radius(
+                        compiled.endpoint_radius(&anchor),
+                        options.series_order,
+                        options.digits + options.guard_digits,
+                    ),
+                    p.real(0),
+                );
                 let point = if right {
                     p.sub(&anchor, &distance)
                 } else {

@@ -301,3 +301,49 @@ fn ft_symbolic_system_restarts_without_reducer_and_separates_options() {
     assert!(backend.calls.load(Ordering::Relaxed) > calls);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// A series order too low for the working precision: at an eighth of the
+/// endpoint radius the omitted orders beyond 40 leave about 8^-40 = 7e-37
+/// of the solution in the matched constants, so the value had about 36
+/// correct digits although 40 were requested at 60 working digits. Matched
+/// nearer the endpoint (at 0.02 of the radius), it has the requested digits.
+#[test]
+fn a_low_series_order_moves_the_endpoint_match_to_reach_the_working_precision() {
+    let family = IntegralFamily {
+        name: "ft_sunset_low_order".into(),
+        loops: vec!["l1".into(), "l2".into()],
+        external: vec![],
+        external_gram: vec![],
+        propagators: vec![
+            Propagator::quadratic(&[1, 0], &[], Atom::num(1), &[]).unwrap(),
+            Propagator::quadratic(&[0, 1], &[], Atom::num(1), &[]).unwrap(),
+            Propagator::quadratic(&[1, 1], &[], Atom::new(), &[]).unwrap(),
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("eps"),
+        dimension: 4,
+    };
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let options = FlowOptions {
+        digits: 40,
+        guard_digits: 20,
+        series_order: 40,
+        max_steps: 8192,
+        ..FlowOptions::default()
+    };
+    let eps = Rational::from((3, 4));
+    let p = Precision::decimal(80).unwrap();
+    let answer = ft::FtEvaluator::new(&backend, &context)
+        .evaluate(&family, &Integral(vec![1, 1, 1]), &eps, &options)
+        .unwrap();
+    let gamma = |n, d| {
+        p.gamma_real(&p.rational(&Rational::from((n, d))).re)
+            .unwrap()
+    };
+    let expected = p.neg(&p.div(
+        &p.mul(&gamma(1, 2), &p.powi(&gamma(3, 4), 2)),
+        &p.scale(&gamma(3, 2), 1, 4),
+    ));
+    assert!(p.close(&answer, &expected, 40), "{answer} != {expected}");
+}
