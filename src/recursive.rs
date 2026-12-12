@@ -26,10 +26,16 @@ pub trait TerminalProvider: Send + Sync {
     ) -> Result<Option<ComplexFloat>>;
 }
 
+/// A coordinate's memo: its sampled flows while their values are computed,
+/// and the values.
 #[derive(Default)]
 struct Memo {
     flows: BTreeMap<String, Arc<PreparedFlow>>,
     values: BTreeMap<String, ComplexFloat>,
+    /// The sampled flows released once their values were stored, kept for
+    /// tests to inspect.
+    #[cfg(test)]
+    released: Vec<Arc<PreparedFlow>>,
 }
 
 /// Automatic boundary provider. All recursive children share symbolic and
@@ -50,6 +56,11 @@ pub struct RecursiveBoundary<'a> {
     coordinate: Option<(usize, usize)>,
     /// The Frobenius order boundary plans start from, if not the full one.
     planning_order: Option<usize>,
+    /// Whether a sampled flow leaves the memo once its values are stored:
+    /// on a fit grid's coordinates, each of which holds a memo of its own
+    /// while it runs. A standalone provider keeps its sampled flows for a
+    /// refinement at another precision.
+    releases_sampled_flows: bool,
 }
 impl<'a> RecursiveBoundary<'a> {
     pub fn new(
@@ -69,6 +80,7 @@ impl<'a> RecursiveBoundary<'a> {
             vacuum_ft: Arc::new(crate::ft::FtEvaluator::new(backend, context)),
             coordinate: None,
             planning_order: Some(PLANNING_ORDER),
+            releases_sampled_flows: false,
         }
     }
     pub fn with_terminal(mut self, terminal: &'a dyn TerminalProvider) -> Self {
@@ -97,7 +109,8 @@ impl<'a> RecursiveBoundary<'a> {
         self.regions.stats()
     }
     /// Start a coordinate with its own epsilon-specific AMF flows and values.
-    /// The exact unsampled flows, region algebra and FT evaluator remain shared.
+    /// The exact unsampled flows, region algebra and FT evaluator remain shared;
+    /// a sampled flow leaves its memo once its values are stored.
     #[cfg(test)]
     pub(crate) fn sampled_coordinate(&self) -> Self {
         Self {
@@ -112,6 +125,7 @@ impl<'a> RecursiveBoundary<'a> {
     pub(crate) fn sampled_coordinate_at(&self, index: usize, total: usize) -> Self {
         Self {
             coordinate: Some((index, total.max(1))),
+            releases_sampled_flows: true,
             backend: self.backend,
             options: self.options,
             context: self.context,
@@ -151,6 +165,7 @@ impl<'a> RecursiveBoundary<'a> {
             vacuum_ft: self.vacuum_ft.clone(),
             coordinate: self.coordinate,
             planning_order: self.planning_order,
+            releases_sampled_flows: self.releases_sampled_flows,
         }
     }
     pub fn evaluate(
@@ -300,16 +315,16 @@ impl<'a> RecursiveBoundary<'a> {
                 .iter()
                 .map(|(target, _, _)| target.clone())
                 .collect::<Vec<_>>();
+            // PreparedFlow stores a reduction for each target. A family-only
+            // cache key would accidentally reuse another target's projection.
+            let mut key = format!(
+                "{family_key}:{placement:?}:{targets:?}:{}:{}",
+                options.skip_reduction, options.refine_basis
+            );
+            if sampled {
+                key.push_str(&format!(":epsilon={epsilon}"));
+            }
             let compute = || {
-                // PreparedFlow stores a reduction for each target. A family-only
-                // cache key would accidentally reuse another target's projection.
-                let mut key = format!(
-                    "{family_key}:{placement:?}:{targets:?}:{}:{}",
-                    options.skip_reduction, options.refine_basis
-                );
-                if sampled {
-                    key.push_str(&format!(":epsilon={epsilon}"));
-                }
                 let cached = if sampled {
                     self.memo
                         .lock()
@@ -352,12 +367,12 @@ impl<'a> RecursiveBoundary<'a> {
                             .lock()
                             .map_err(memo_error)?
                             .flows
-                            .insert(key, v.clone());
+                            .insert(key.clone(), v.clone());
                     } else {
                         self.unsampled_flows
                             .lock()
                             .map_err(memo_error)?
-                            .insert(key, v.clone());
+                            .insert(key.clone(), v.clone());
                     }
                     v
                 };
@@ -394,10 +409,31 @@ impl<'a> RecursiveBoundary<'a> {
             if values.len() != requests.len() {
                 return Err(Error::Numerical("boundary batch result dimension".into()));
             }
-            let mut memo = self.memo.lock().map_err(memo_error)?;
-            for ((_, _, key), value) in requests.into_iter().zip(values) {
-                memo.values.insert(key, value);
+            let released = {
+                let mut memo = self.memo.lock().map_err(memo_error)?;
+                for ((_, _, key), value) in requests.into_iter().zip(values) {
+                    memo.values.insert(key, value);
+                }
+                // A sampled flow is asked for again only while its values
+                // are missing (another walk of this coordinate evaluates it,
+                // or its evaluation failed), or at another precision. On a
+                // fit's coordinate its values are stored now: release it,
+                // rather than hold every flow of the coordinate until the
+                // sample ends, while every other coordinate holds its own;
+                // another precision prepares it again, exactly as it was.
+                if sampled && self.releases_sampled_flows {
+                    memo.flows.remove(&key)
+                } else {
+                    None
+                }
+            };
+            #[cfg(test)]
+            if let Some(flow) = released {
+                self.memo.lock().map_err(memo_error)?.released.push(flow);
             }
+            // Dropped outside the memo's lock.
+            #[cfg(not(test))]
+            drop(released);
         }
         let memo = self.memo.lock().map_err(memo_error)?;
         output_keys
@@ -1584,8 +1620,18 @@ fn sampled_coordinate_releases_its_memo_and_shares_exact_flows() -> Result<()> {
     let epsilon = Rational::from((1, 100));
     let resonant = Rational::from((3, 4));
 
+    // A standalone provider keeps its sampled flow for a refinement at
+    // another precision; a coordinate releases it.
+    let standalone = boundary.evaluate(&family, &target, &epsilon, p)?;
+    {
+        let memo = boundary.memo.lock().unwrap();
+        assert_eq!(memo.flows.len(), 1);
+        assert!(memo.released.is_empty());
+    }
+
     let first = boundary.sampled_coordinate();
     let value = first.evaluate(&family, &target, &epsilon, p)?;
+    assert_eq!(value, standalone);
     let child = first.child(BTreeSet::new());
     assert_eq!(child.evaluate(&family, &target, &epsilon, p)?, value);
     let high = Precision::decimal(80)?;
@@ -1598,8 +1644,11 @@ fn sampled_coordinate_releases_its_memo_and_shares_exact_flows() -> Result<()> {
     let memo = Arc::downgrade(&first.memo);
     let sampled_flow = {
         let memo = first.memo.lock().unwrap();
-        assert_eq!(memo.flows.len(), 1);
-        Arc::downgrade(memo.flows.values().next().unwrap())
+        // Released once its values were stored, and prepared again for
+        // `high`.
+        assert!(memo.flows.is_empty());
+        assert_eq!(memo.released.len(), 2);
+        Arc::downgrade(&memo.released[0])
     };
     let exact_value = first.evaluate(&family, &target, &resonant, p)?;
     let exact_flow = {
@@ -1632,10 +1681,11 @@ fn sampled_coordinate_releases_its_memo_and_shares_exact_flows() -> Result<()> {
     Ok(())
 }
 
-/// A sampled child flow, which the coordinate's memo keeps until the sample
-/// ends, returns the exact preparations of its bases once evaluated; a flow
-/// shared by several samples keeps them. Evaluated again at another
-/// precision, the sampled flow prepares them again and gives exactly the
+/// A sampled child flow returns the exact preparations of its bases once
+/// evaluated, and the coordinate releases it once its values are stored; a
+/// flow shared by several samples keeps them. Asked for at another
+/// precision, the coordinate prepares the flow again; the released flow
+/// evaluated again prepares its preparations again. Both give exactly the
 /// values of a fresh flow.
 #[cfg(all(test, feature = "automatic"))]
 #[test]
@@ -1667,7 +1717,11 @@ fn sampled_flows_return_their_preparations_and_prepare_them_again_identically() 
 
     let first = boundary.sampled_coordinate();
     first.evaluate(&family, &target, &epsilon, p)?;
-    let sampled = first.memo.lock().unwrap().flows.values().next().unwrap().clone();
+    let sampled = {
+        let memo = first.memo.lock().unwrap();
+        assert!(memo.flows.is_empty());
+        memo.released[0].clone()
+    };
     assert_eq!(sampled.holds_preparations(), (false, false));
     // The exact flow of a resonant epsilon is shared: it keeps its endpoint
     // preparation (so the sampled flow had one to return).
@@ -1676,8 +1730,23 @@ fn sampled_flows_return_their_preparations_and_prepare_them_again_identically() 
     assert!(exact.holds_preparations().0);
 
     let again = first.evaluate(&family, &target, &epsilon, high)?;
-    assert_eq!(first.memo.lock().unwrap().flows.len(), 1);
+    {
+        let memo = first.memo.lock().unwrap();
+        assert!(memo.flows.is_empty());
+        assert_eq!(memo.released.len(), 2);
+        assert!(!Arc::ptr_eq(&memo.released[0], &memo.released[1]));
+    }
+    // The options and provider the coordinate evaluates the flow with: its
+    // one massive line is the first.
+    let mut options = first.numerical_options(high);
+    options.mass_mode = MassMode::Propagators(vec![0]);
+    let provider = RecursiveBoundary {
+        options: &options,
+        ..first.child(BTreeSet::new())
+    };
+    let reused = sampled.evaluate(&epsilon, &options, &provider, &context)?;
     assert_eq!(sampled.holds_preparations(), (false, false));
+    assert_eq!(reused, vec![again.clone()]);
     let fresh = boundary
         .sampled_coordinate()
         .evaluate(&family, &target, &epsilon, high)?;
