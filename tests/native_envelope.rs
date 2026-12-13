@@ -503,3 +503,161 @@ fn envelope_checkpoints_and_identities_are_isolated_from_closure_and_bounds() {
     assert_ne!(leaves(&first), leaves(&fresh));
     assert!(files_after_closure.len() > files_after_envelope.len());
 }
+
+/// The massive sunrise with its third mass `mass`: a family no other test
+/// uses when `mass` is not 3, so boxes kept between calls are this test's.
+fn sunrise_with(mass: i64) -> IntegralFamily {
+    let mut family = sunrise();
+    let gram = vec![vec![Atom::num(7)]];
+    family.propagators[2] = Propagator::quadratic(&[1, 1], &[-1], Atom::num(mass), &gram).unwrap();
+    family.name = format!("native_envelope_sunrise_{mass}");
+    family
+}
+
+/// The masters each target reduces onto, with their exact coefficients.
+fn reductions(
+    family: &IntegralFamily,
+    targets: &[Integral],
+    envelope: EnvelopeOptions,
+) -> (Vec<std::collections::BTreeMap<Integral, Atom>>, Vec<String>) {
+    let (context, stages) = staged();
+    let actual = RustRedBackend {
+        envelope: Some(envelope),
+        ..Default::default()
+    }
+    .reduce_at_epsilon(family, targets, &Rational::from((1, 10)), &context)
+    .unwrap();
+    let out = targets.iter().map(|t| actual.expand(t).unwrap().into_iter().collect()).collect();
+    (out, stages.lock().unwrap().clone())
+}
+
+#[test]
+fn per_sector_boxes_reduce_like_the_closure() {
+    let targets = [
+        Integral(vec![2, 2, 1, 0, 0]),
+        Integral(vec![1, 1, 1, -2, 0]),
+        Integral(vec![2, 1, 1, -1, -1]),
+    ];
+    for masters in [false, true] {
+        let options = EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings: 4,
+            masters,
+            per_sector: true,
+            ..Default::default()
+        };
+        let (stages, _) = reduce_both(&sunrise(), &targets, options);
+        assert!(!stages.iter().any(|s| s.contains("declined")), "{stages:?}");
+        assert!(stages.iter().any(|s| s.starts_with("envelope dots") && s.contains("per sector")), "{stages:?}");
+    }
+    // As in the five-loop banana test: the numerator target puts rank 1 in
+    // the box, without which the dotted target is irreducible there.
+    let mut raised = vec![1i16; 6];
+    raised.extend([0; 9]);
+    raised[0] = 2;
+    raised[1] = 2;
+    let mut numerator = vec![1i16; 6];
+    numerator.extend([0; 9]);
+    numerator[6] = -1;
+    let options = EnvelopeOptions {
+        per_sector: true,
+        masters: true,
+        ..Default::default()
+    };
+    let (stages, reduced) = reduce_both(&banana(), &[Integral(raised), Integral(numerator)], options);
+    assert_eq!(solved(&stages), 1, "{stages:?}");
+    assert!(reduced >= 1);
+}
+
+#[test]
+fn a_per_sector_box_widens_only_the_sectors_of_its_leaves() {
+    let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
+    let options = EnvelopeOptions {
+        dots: 0,
+        rank: 0,
+        widenings: 4,
+        per_sector: true,
+        ..Default::default()
+    };
+    let (stages, _) = reduce_both(&sunrise_with(5), &targets, options);
+    let widened: Vec<&String> = stages.iter().filter(|s| s.starts_with("envelope widened")).collect();
+    assert!(!widened.is_empty(), "{stages:?}");
+    // Every widening grows some sectors only, and each later box adds only
+    // its new seeds' rows.
+    assert!(widened.iter().all(|s| s.contains("sectors grow)")), "{stages:?}");
+    let last = stages.iter().rfind(|s| s.starts_with("envelope dots")).unwrap();
+    assert!(last.contains(" 0 outside the box, 0 on its face"), "{last}");
+}
+
+/// The per-sector `masters` check (one more dot only below the leaves'
+/// sectors) keeps the masters of the global check, with the same exact
+/// reductions, on families with masters in several sectors.
+#[test]
+fn per_sector_master_checks_keep_the_global_checks_masters() {
+    let sunrise_targets = vec![
+        Integral(vec![2, 2, 1, 0, 0]),
+        Integral(vec![1, 2, 1, -1, 0]),
+        Integral(vec![0, 2, 1, 0, 0]),
+        Integral(vec![2, 0, 1, -1, 0]),
+    ];
+    let mut raised = vec![1i16; 6];
+    raised.extend([0; 9]);
+    raised[0] = 2;
+    raised[1] = 2;
+    let mut subsector = raised.clone();
+    subsector[5] = 0;
+    let banana_targets = vec![Integral(raised), Integral(subsector)];
+    for (family, targets) in [(sunrise_with(11), sunrise_targets), (banana(), banana_targets)] {
+        let global = EnvelopeOptions {
+            masters: true,
+            ..Default::default()
+        };
+        let per_sector = EnvelopeOptions {
+            per_sector: true,
+            ..global.clone()
+        };
+        let (a, a_stages) = reductions(&family, &targets, global);
+        let (b, b_stages) = reductions(&family, &targets, per_sector);
+        assert!(a_stages.iter().any(|s| s.contains("kept as masters")), "{a_stages:?}");
+        assert!(b_stages.iter().any(|s| s.contains("kept as masters")), "{b_stages:?}");
+        for ((target, a), b) in targets.iter().zip(&a).zip(&b) {
+            assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
+            for (master, c) in a {
+                assert!((c - &b[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+            }
+        }
+    }
+}
+
+/// A derivative round (the same family, targets with one more dot) extends
+/// the box an earlier call kept, eliminating only the new seeds' rows, and
+/// reduces exactly as the closure does; a smaller round starts afresh; the
+/// same box again is reused.
+#[test]
+fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
+    let family = sunrise_with(13);
+    let first = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![2, 1, 1, 0, 0])];
+    let second = [Integral(vec![3, 1, 1, 0, 0]), Integral(vec![2, 2, 1, -1, 0])];
+    let options = EnvelopeOptions {
+        rank: 1,
+        per_sector: true,
+        ..Default::default()
+    };
+    let (stages, _) = reduce_both(&family, &first, options.clone());
+    assert!(!stages.iter().any(|s| s.starts_with("envelope: extending")), "{stages:?}");
+    let (stages, _) = reduce_both(&family, &second, options.clone());
+    assert!(stages.iter().any(|s| s.starts_with("envelope: extending a box kept")), "{stages:?}");
+    assert!(!stages.iter().any(|s| s.contains("declined")), "{stages:?}");
+    // A box larger than a call's own is not extended: with its bounds (and a
+    // `masters` check on top) kept boxes would grow with every call.
+    let (stages, _) = reduce_both(&family, &first, options);
+    assert!(!stages.iter().any(|s| s.starts_with("envelope: extending")), "{stages:?}");
+    // Without `per_sector`, only the very same box is reused, as it is.
+    let family = sunrise_with(17);
+    let options = EnvelopeOptions::default();
+    let (one, _) = reductions(&family, &first, options.clone());
+    let (two, stages) = reductions(&family, &first, options);
+    assert!(stages.iter().any(|s| s.starts_with("envelope: reusing the box")), "{stages:?}");
+    assert_eq!(one, two);
+}

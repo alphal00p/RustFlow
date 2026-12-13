@@ -165,19 +165,39 @@ difference, a vanishing exact row, a term without a modular image, a row
 leaving the targets' subsectors, or a box with more than `max_equations`
 equations (8,000,000) declines the envelope, and the closure runs as before.
 
-Boxes of 50,000 rows or more are eliminated in parallel with the same pivots,
-pivot rows and formation as one row after the other. Rows come easiest lead
-first, and reducing a row only moves its lead to easier integrals; so the first
-row with a given lead always becomes that pivot unchanged, and only later rows
-can reach it. In windows of 8,192 rows these first rows are pivots in advance.
-The other rows are reduced in parallel as far as the pivots so far allow and
-then finalized in order; a pass that has finalized 32 rows hands the rest of
-the window back to a parallel round at the next row that a pivot formed in the
-window still reduces. A row is only ever reduced by pivots that exist when its
-turn comes. The threads are the native pool, or within a fit one process-wide
-pool of the fit's size: the other samples wait for the build without running
-offered work. The stage line gives the pivot pass's time, its row operations
-and the share of them done in parallel rounds.
+The elimination keeps every pivot once, in an arena of 12 bytes per entry
+(column and value, no allocation per pivot), and reduces a row in a sparse
+accumulator: dense values over all columns with a three-level bitset of the
+columns the row touched. Subtracting a pivot then costs the pivot's own length,
+not the row's, and the row is written back sorted once. Rows are first
+described by (lead, length, seed, source row) only, sorted easiest lead first
+and shorter rows first, and instantiated one window of 32,768 rows at a time.
+The pivots, their rows and the row each came from are bit-identical to the
+elimination one row after the other with the earlier merge-copy reduction
+(checked on random systems for windows from one row to all, and on D2302's
+327,625-row and D1992's 993,775-row boxes).
+
+Boxes of 50,000 rows or more are eliminated in parallel rounds. Rows come
+easiest lead first, and reducing a row only moves its lead to easier
+integrals. Each round walks the window's pending rows in order: while every
+earlier row is final, up to 32 rows are reduced on the spot and become pivots,
+as one row after the other would; after that, a row whose lead has no pivot
+becomes that pivot if its lead is below the current lead of every earlier
+pending row (none of those can end there); every other row whose lead has a
+pivot is then reduced in parallel as far as the table allows. Every pivot a row
+meets was formed by an earlier row, so it meets exactly the pivots it meets one
+row after the other. The threads are the native pool, or within a fit one
+process-wide pool of the fit's size. The stage line gives the pivot pass's
+time, its row operations, the share done in parallel rounds, the rounds, the
+pivot entries and the bytes the elimination holds.
+
+The formation of a pivot (the pivots its row was reduced by) is not stored.
+The exact replay recomputes it for the pivots it needs only, by reducing each
+one's row again against the final table up to its own lead: pivots are written
+once, so the row meets the same pivots in the same order. The replay then runs
+by formation depth, one depth in parallel, follows each row's modular formation
+(a different exact path declines the envelope), and frees every exact helper
+row after its last use.
 
 The exact pivots become ordinary rules. Their leaves with a nonzero
 coefficient are searched by the level loop like any other integral, so a box
@@ -204,22 +224,87 @@ left before the run's limit.
 Each call prints one line, for example
 
 ```text
-envelope dots <= 1, rank <= 1: 6 targets, 2926 seeds over 41 sectors, 73150
-equations (735601 entries), 60359 unknowns, 50719 pivots; 5484 rules (73974
-terms) from 19158 exact rows; 31 leaves with a nonzero coefficient, 0 outside
-the box, 4 on its face in the targets' sectors; elimination 5.3 s (pivots 4.9 s,
-9851341 row operations, 72% in parallel), exact rows 4.7 s; 31 integrals enter
-the level loop, 10.9 s in all
+envelope dots <= 2, rank <= 1: 6 targets, 13105 seeds over 41 sectors, 327625
+equations (3450749 entries), 209116 unknowns, 187793 pivots; 9697 rules (136565
+terms) from 41891 exact rows; 31 leaves with a nonzero coefficient, 0 outside
+the box, 0 on its face in the targets' sectors; elimination 4.8 s (pivots 3.9 s,
+90974709 row operations, 95% in parallel), exact rows 22.4 s (252 rounds,
+2177891 pivot entries, 58 MB held; 40 exact depths); 31 integrals enter the
+level loop, 31.3 s in all
 ```
+
+(D2302's `masters` check box; the parenthesis counts the elimination's
+parallel rounds, the pivot entries and bytes it held, and the formation depths
+of the exact replay)
 
 or `envelope declined, the closure reduces the targets: <reason>`, plus
 `envelope widened from ...`, `envelope not widened from ...` and
 `envelope: N leaves inside its box kept as masters without a sector search`
 where they apply. The reduction identity and native checkpoint stage keys carry
-`envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters]`.
+`envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters][,per-sector]`.
+
+Eliminated boxes are kept between the calls of one process, up to 1 GiB of
+them (least recently used out first; a 2,057,880-row box of D2302 holds about
+0.3 GB). A later call on the same family (the same source rows and zero
+sectors) that needs the very same box, over the same sectors and bounds, reuses
+it as it is (`envelope: reusing the box ...`): that is the elimination it would
+do itself, so rules and leaves are unchanged. D2302's boundary family solves
+its 1,228,920-row box twice, for two target sets.
+
+With `per_sector`, every sector has its own bounds on dots and rank:
+* a box is widened only in the sectors of the leaves outside it or on a
+  nonzero face of it, in any sector, and in their subsectors, each as far as
+  its leaves need (the leaf one dot or one rank inside). A sector's rows reach
+  its subsectors with its own dots and rank: with the subsectors left behind,
+  D2302's widened check box (344,850 equations, dots <= 3 in 26 sectors) ran
+  out of a 3,600 s limit in its exact replay, while the global box of
+  1,094,500 equations with dots <= 3 everywhere replays its 38,931 exact rows
+  in 1.9 s. With the subsectors, the widened check box has 668,950 equations
+  (pivots 10.2 s, 54,093 exact rows in 62.7 s);
+* the `masters` check adds its dot only in the leaves' sectors and their
+  subsectors, the only seeds whose rows can reach them;
+* every later box eliminates only its new seeds' rows on top of the pivots of
+  the box before, and a later call starts from a kept box inside its own box
+  (over a subset of its sectors, within its bounds: `envelope: extending a box
+  kept from an earlier call ...`), e.g. the derivative round of a family. A
+  larger kept box would raise the call's bounds to its own, and the `masters`
+  check another dot on top: on D2302, when larger boxes were taken, the
+  boundary family's boxes grew by a dot with every call, from 1,228,920 to
+  7,467,460 equations (217 s each).
+
+In any echelon form with distinct leads, the leads are the leading columns of
+the row space in the fixed column order, which are unique. So the leaves and
+the fully back-substituted target reductions are those of one elimination of
+the final box; only intermediate pivot rows, and so the rules, can differ. New
+integrals take their place in the solvers' order and the columns are
+renumbered, which keeps every pivot sorted. A kept leaf that a larger box would
+reduce stays a master, exactly as with the global check: the reductions and the
+flow stay exact.
 
 Measured (16 workers, unlocked unless stated):
 
+* The elimination itself, on boxes dumped from production runs (16 threads):
+  D2302's 327,625-row check box 46.7 s before the pivot arena and sparse
+  accumulator, 4.5 s after; D1992's 993,775-row main box 225 s to 11.6 s;
+  D2302's 2,057,880-row box 479 s to 18.4 s, its pivot table 86 MB. Pivots and
+  pivot rows are bit-identical to the merge-copy elimination one row after the
+  other (150.7 s and 553.9 s for the first two boxes).
+* In whole five-loop runs at a machine load of 400 to 590 (D1992 900 s, D2302
+  with `masters` 3,600 s, both timed out with either build): D1992's main box
+  232.2 s to 20.2 s (exact rows 12.7 s to 4.4 s), 2,094 to 3,212 sector
+  reductions in the same 900 s, peak 4.02 to 3.72 GB. D2302 spends 1,722 s
+  in envelope eliminations before (its 2,057,880-row box twice, 753 s and
+  762 s, side by side) and 147 s after (296 of 397 calls reuse a kept box),
+  peak 7.27 to 7.07 GB, 27,963 to 23,048 CPU s; its wall time is bound by the
+  level loop of boundary family `#46f0cc8ba394` (19,216 rules from 19,260
+  searched integrals, 2,472 s and 2,616 s), which the envelope does not change.
+* D2302 with `masters` and `per_sector` (3,600 s, same load): boxes of at most
+  690,480 equations instead of 1,228,920 and 2,057,880 (the check box 226,150
+  instead of 327,625), 50 s of eliminations and 28 s of exact rows in 391
+  calls, 146 of them extending a kept box; the boundary family's graph takes
+  2,307 s (19,216 rules, 847,019 terms against 846,456), the last line comes
+  at 2,428 s instead of 2,715 s (before) and 2,779 s (global); peak 8.32 GB
+  against 7.27 GB and 7.07 GB, 29,671 CPU s.
 * D2302's main graph closes at 5,497 rules (73,987 terms) and the same 18
   masters instead of 158,097 rules, in 224 to 239 s instead of 710 s. With
   `masters`, its one-dot check box has 327,625 equations and the build takes
