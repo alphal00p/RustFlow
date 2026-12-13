@@ -182,6 +182,20 @@ impl<'a> CoefficientDomain for Watched<'a> {
     fn solve_singular(&self, matrix: Vec<Vec<C>>, rhs: Vec<C>, context: &RunContext) -> Result<Vec<C>> {
         self.inner.solve_singular(matrix, rhs, context)
     }
+    fn exact_structures(&self) -> bool {
+        self.inner.exact_structures()
+    }
+    fn solve_resonant(
+        &self,
+        structure: Option<&super::resonant::ResonantStructure>,
+        shift: &C,
+        matrix: Vec<Vec<C>>,
+        rhs: Vec<C>,
+        context: &RunContext,
+    ) -> Result<Vec<C>> {
+        self.inner
+            .solve_resonant(structure, shift, matrix, rhs, context)
+    }
     fn polynomial_rows(
         &self,
         system: &DifferentialSystem,

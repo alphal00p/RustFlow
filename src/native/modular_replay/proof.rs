@@ -963,9 +963,20 @@ fn invert_all(field: &Zp64, values: &mut [E], prefix: &mut Vec<E>) -> bool {
     }
     true
 }
+/// Helpers that may check proof primes at the same time.
+#[derive(Clone, Copy)]
+pub(in crate::native) struct ProofHelpers<'a> {
+    pub(in crate::native) workers: crate::native::parallel::Workers<'a>,
+    pub(in crate::native) cancellation: &'a crate::CancellationToken,
+}
+
+/// Primes checked at once at most: bounds the transient memory of the
+/// checks (each holds one prime's coefficient images and pass values).
+const MAX_PARALLEL_PRIMES: usize = 16;
 
 /// Prove every row of `rows` equal to the graph's exact rows, bounded by
 /// `bounds` ([`row_bounds`]) within `max_work` units, or decline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn prove(
     program: &Program,
     bounds: &[RowBound],
@@ -974,10 +985,200 @@ pub(super) fn prove(
     max_work: u128,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<(), Decline>> {
+    prove_with(program, bounds, rows, telemetry, max_work, check, None)
+}
+
+/// [`prove`], checking several primes at once on `helpers`. The outcome is
+/// that of checking them one by one: the results are read in prime order
+/// and the first that decides (a decline, or the last prime a row needs)
+/// ends the round, as it ends the serial loop; checks of later primes that
+/// the serial loop would not have reached are discarded.
+pub(super) fn prove_with(
+    program: &Program,
+    bounds: &[RowBound],
+    rows: &Rows,
+    telemetry: &mut ProofTelemetry,
+    max_work: u128,
+    check: &dyn Fn() -> Result<()>,
+    helpers: Option<ProofHelpers<'_>>,
+) -> Result<std::result::Result<(), Decline>> {
     let started = std::time::Instant::now();
-    let outcome = prove_rows(program, bounds, rows, telemetry, max_work, check);
+    let outcome = prove_rows(program, bounds, rows, telemetry, max_work, check, helpers);
     telemetry.check_seconds += started.elapsed().as_secs_f64();
     outcome
+}
+
+/// What checking one prime found.
+enum PrimeCheck {
+    /// A coefficient or candidate entry has no image modulo the prime.
+    Unusable,
+    /// Every active row agreed at enough distinct points.
+    Proven { points: usize, passes: usize },
+    /// The rows cannot be proven ([`Decline::Points`] or
+    /// [`Decline::Verification`]).
+    Declined { decline: Decline, passes: usize },
+    /// Stopped early because an earlier prime of the same batch already
+    /// decided the round ([`check_batch`]). Never read: the round ends at
+    /// that earlier prime.
+    Abandoned,
+}
+
+/// `check(index, stop)` for every prime index of `indices`, on `workers`,
+/// results in index order. Once the check of an index declines or fails,
+/// the checks of later indices see `stop()` and may return early: the
+/// serial loop reads the outcomes in index order and ends the round at that
+/// index, so no later outcome is read. Earlier indices run to their end,
+/// since one of them may still decide first. A check stopped this way, or
+/// finishing after the decision, reports [`PrimeCheck::Abandoned`].
+fn check_batch(
+    workers: crate::native::parallel::Workers<'_>,
+    indices: &[usize],
+    check: impl Fn(usize, &dyn Fn() -> bool) -> Result<PrimeCheck> + Sync,
+) -> Vec<Result<PrimeCheck>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // The least index whose check declined or failed, `usize::MAX` before.
+    let decided = AtomicUsize::new(usize::MAX);
+    workers.map(indices, |&i| {
+        let stop = || decided.load(Ordering::Relaxed) < i;
+        if stop() {
+            return Ok(PrimeCheck::Abandoned);
+        }
+        let outcome = check(i, &stop);
+        if matches!(outcome, Err(_) | Ok(PrimeCheck::Declined { .. })) {
+            decided.fetch_min(i, Ordering::Relaxed);
+        } else if stop() {
+            return Ok(PrimeCheck::Abandoned);
+        }
+        outcome
+    })
+}
+
+/// Check the candidate rows `roots` of `rows` against the subprogram `sub`
+/// (whose leaf `k` is `leaf_map[k]` of the program) modulo `prime`, at the
+/// points their `requirements` need.
+#[allow(clippy::too_many_arguments)]
+fn check_prime(
+    sub: &Program,
+    leaf_map: &[u32],
+    pass: &Pass,
+    leaves: usize,
+    roots: &[usize],
+    rows: &Rows,
+    requirements: &[(usize, f64)],
+    prime: u64,
+    check: &dyn Fn() -> Result<()>,
+    stop: &dyn Fn() -> bool,
+) -> Result<PrimeCheck> {
+    if stop() {
+        return Ok(PrimeCheck::Abandoned);
+    }
+    let Some(images) = sub.images(prime) else {
+        return Ok(PrimeCheck::Unusable);
+    };
+    let field = &images.field;
+    // Images of each active row's candidate entries, by local leaf.
+    let mut local = vec![u32::MAX; leaves];
+    for (k, &l) in leaf_map.iter().enumerate() {
+        local[l as usize] = k as u32;
+    }
+    let mut entries: Vec<Vec<(usize, Vec<E>, Vec<E>)>> = Vec::with_capacity(roots.len());
+    for &r in roots {
+        let mut row = Vec::with_capacity(rows[r].len());
+        for (leaf, f) in &rows[r] {
+            let image = |c: &[Rational]| -> Option<Vec<E>> {
+                c.iter().map(|c| rational_image(field, c)).collect()
+            };
+            let slot = local[*leaf as usize];
+            match (image(&f.numerator), image(&f.denominator)) {
+                // A zero entry keeps the expected value zero.
+                _ if f.numerator.iter().all(|c| c.is_zero()) => {
+                    row.push((ZERO_ENTRY, Vec::new(), Vec::new()))
+                }
+                // A candidate entry on a leaf the row cannot reach is
+                // checked against zero like any other.
+                (Some(n), Some(d)) => row.push((slot as usize, n, d)),
+                _ => return Ok(PrimeCheck::Unusable),
+            }
+        }
+        entries.push(row);
+    }
+    let points = roots
+        .iter()
+        .map(|&r| requirements[r].0 + 1)
+        .max()
+        .unwrap_or(1);
+    let width = sub.leaves;
+    let mut seen = ahash::HashSet::<E>::default();
+    let mut next = 0u64;
+    let mut passes = 0;
+    let mut expected = vec![field.zero(); roots.len() * width];
+    let mut stray = Vec::new();
+    let (mut denominators, mut prefix) = (Vec::new(), Vec::new());
+    while seen.len() < points {
+        if stop() {
+            return Ok(PrimeCheck::Abandoned);
+        }
+        if next as usize > 4 * points + 64 {
+            return Ok(PrimeCheck::Declined {
+                decline: Decline::Points,
+                passes,
+            });
+        }
+        let mut xs = [field.zero(); LANES];
+        for (lane, x) in xs.iter_mut().enumerate() {
+            *x = point(field, !prime, next + lane as u64);
+        }
+        next += LANES as u64;
+        let (matrix, regular) = sub.evaluate(&images, &xs, pass, check)?;
+        passes += 1;
+        'lanes: for lane in 0..LANES {
+            if !regular[lane] || seen.contains(&xs[lane]) {
+                continue;
+            }
+            expected.iter_mut().for_each(|e| *e = field.zero());
+            stray.clear();
+            // Denominators first, inverted together.
+            denominators.clear();
+            for (slot, _, d) in entries.iter().flatten() {
+                if *slot != ZERO_ENTRY {
+                    denominators.push(evaluate_poly(field, d, xs[lane]));
+                }
+            }
+            if !invert_all(field, &mut denominators, &mut prefix) {
+                continue 'lanes;
+            }
+            let mut inverse = denominators.iter();
+            for (row, entries) in entries.iter().enumerate() {
+                for (slot, n, _) in entries {
+                    if *slot == ZERO_ENTRY {
+                        continue;
+                    }
+                    let value = field.mul(
+                        evaluate_poly(field, n, xs[lane]),
+                        *inverse.next().expect("one inverse per entry"),
+                    );
+                    if *slot == u32::MAX as usize {
+                        stray.push(value);
+                    } else {
+                        expected[row * width + slot] = value;
+                    }
+                }
+            }
+            if stray.iter().any(|v| !field.is_zero(v))
+                || matrix.iter().zip(&expected).any(|(v, e)| v[lane] != *e)
+            {
+                return Ok(PrimeCheck::Declined {
+                    decline: Decline::Verification,
+                    passes,
+                });
+            }
+            seen.insert(xs[lane]);
+        }
+    }
+    Ok(PrimeCheck::Proven {
+        points: seen.len(),
+        passes,
+    })
 }
 
 fn prove_rows(
@@ -987,6 +1188,7 @@ fn prove_rows(
     telemetry: &mut ProofTelemetry,
     max_work: u128,
     check: &dyn Fn() -> Result<()>,
+    helpers: Option<ProofHelpers<'_>>,
 ) -> Result<std::result::Result<(), Decline>> {
     let Some(requirements) = bounds
         .iter()
@@ -1008,6 +1210,8 @@ fn prove_rows(
     let mut current: Option<(Program, Vec<u32>, Pass)> = None;
     let full_pass = Pass::new(program, check)?;
     let identity = (0..program.leaves as u32).collect::<Vec<_>>();
+    // Unusable primes are skipped; give up after an absurd number.
+    let last = 2 * MAX_PROOF_PRIMES + 64;
     let mut index = 0usize;
     loop {
         let active = roots
@@ -1024,120 +1228,370 @@ fn prove_rows(
             current = Some((sub, map, pass));
             roots = active;
         }
-        let prime = proof_prime(index);
-        index += 1;
-        // Unusable primes are skipped; give up after an absurd number.
-        if index > 2 * MAX_PROOF_PRIMES + 64 {
-            return Ok(Err(Decline::Primes));
-        }
         let (sub, leaf_map, pass) = match &current {
             Some((s, m, p)) => (s, m.as_slice(), p),
             None => (program, identity.as_slice(), &full_pass),
         };
-        let Some(images) = sub.images(prime) else {
-            continue;
-        };
-        let field = &images.field;
-        // Images of each active row's candidate entries, by local leaf.
-        let mut local = vec![u32::MAX; program.leaves];
-        for (k, &l) in leaf_map.iter().enumerate() {
-            local[l as usize] = k as u32;
-        }
-        let mut entries: Vec<Vec<(usize, Vec<E>, Vec<E>)>> = Vec::with_capacity(roots.len());
-        let mut usable = true;
-        'rows: for &r in &roots {
-            let mut row = Vec::with_capacity(rows[r].len());
-            for (leaf, f) in &rows[r] {
-                let image = |c: &[Rational]| -> Option<Vec<E>> {
-                    c.iter().map(|c| rational_image(field, c)).collect()
-                };
-                let slot = local[*leaf as usize];
-                match (image(&f.numerator), image(&f.denominator)) {
-                    // A zero entry keeps the expected value zero.
-                    _ if f.numerator.iter().all(|c| c.is_zero()) => {
-                        row.push((ZERO_ENTRY, Vec::new(), Vec::new()))
-                    }
-                    // A candidate entry on a leaf the row cannot reach is
-                    // checked against zero like any other.
-                    (Some(n), Some(d)) => row.push((slot as usize, n, d)),
-                    _ => {
-                        usable = false;
-                        break 'rows;
-                    }
-                }
-            }
-            entries.push(row);
-        }
-        if !usable {
-            continue;
-        }
-        let points = roots
+        // The usable primes this set of rows needs before one of them is
+        // proven and the set shrinks.
+        let wanted = roots
             .iter()
-            .map(|&r| requirements[r].0 + 1)
-            .max()
-            .unwrap_or(1);
-        let width = sub.leaves;
-        let mut seen = ahash::HashSet::<E>::default();
-        let mut next = 0u64;
-        let mut expected = vec![field.zero(); roots.len() * width];
-        let mut stray = Vec::new();
-        let (mut denominators, mut prefix) = (Vec::new(), Vec::new());
-        while seen.len() < points {
-            if next as usize > 4 * points + 64 {
-                return Ok(Err(Decline::Points));
+            .map(|&r| needed[r] - proven[r])
+            .min()
+            .expect("an active row");
+        let batch = match helpers {
+            Some(helpers) if helpers.workers.parallel() => wanted.min(MAX_PARALLEL_PRIMES),
+            _ => 1,
+        };
+        let indices = (index..index + batch)
+            .filter(|&i| i < last)
+            .collect::<Vec<_>>();
+        let outcomes = match helpers {
+            Some(helpers) if indices.len() > 1 => {
+                let token = helpers.cancellation;
+                let check = || token.check();
+                check_batch(helpers.workers, &indices, |i, stop| {
+                    check_prime(
+                        sub,
+                        leaf_map,
+                        pass,
+                        program.leaves,
+                        &roots,
+                        rows,
+                        &requirements,
+                        proof_prime(i),
+                        &check,
+                        stop,
+                    )
+                })
             }
-            let mut xs = [field.zero(); LANES];
-            for (lane, x) in xs.iter_mut().enumerate() {
-                *x = point(field, !prime, next + lane as u64);
-            }
-            next += LANES as u64;
-            let (matrix, regular) = sub.evaluate(&images, &xs, pass, check)?;
-            telemetry.passes += 1;
-            'lanes: for lane in 0..LANES {
-                if !regular[lane] || seen.contains(&xs[lane]) {
-                    continue;
+            _ => indices
+                .iter()
+                .map(|&i| {
+                    check_prime(
+                        sub,
+                        leaf_map,
+                        pass,
+                        program.leaves,
+                        &roots,
+                        rows,
+                        &requirements,
+                        proof_prime(i),
+                        check,
+                        &|| false,
+                    )
+                })
+                .collect(),
+        };
+        let mut counted = 0;
+        for outcome in outcomes {
+            index += 1;
+            match outcome? {
+                PrimeCheck::Unusable => {}
+                // Only primes after the one that decided are abandoned, and
+                // the round ends at that one.
+                PrimeCheck::Abandoned => {
+                    return Err(crate::Error::Numerical(
+                        "an abandoned proof prime was read before the prime that decided".into(),
+                    ));
                 }
-                expected.iter_mut().for_each(|e| *e = field.zero());
-                stray.clear();
-                // Denominators first, inverted together.
-                denominators.clear();
-                for (slot, _, d) in entries.iter().flatten() {
-                    if *slot != ZERO_ENTRY {
-                        denominators.push(evaluate_poly(field, d, xs[lane]));
+                PrimeCheck::Declined { decline, passes } => {
+                    telemetry.passes += passes;
+                    return Ok(Err(decline));
+                }
+                PrimeCheck::Proven { points, passes } => {
+                    telemetry.passes += passes;
+                    telemetry.points += points;
+                    telemetry.primes += 1;
+                    for &r in &roots {
+                        proven[r] += 1;
+                    }
+                    counted += 1;
+                    if counted == wanted {
+                        break;
                     }
                 }
-                if !invert_all(field, &mut denominators, &mut prefix) {
-                    continue 'lanes;
+            }
+        }
+        if counted < wanted && index >= last {
+            return Ok(Err(Decline::Primes));
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Helpers over a fresh four-thread pool.
+    fn with_workers<R>(f: impl FnOnce(crate::native::parallel::Workers<'_>) -> R) -> R {
+        let board = Arc::new(crate::native::parallel::Board::default());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        );
+        board.attach_pool(&pool);
+        f(crate::native::parallel::Workers::new(Some(&board), 3))
+    }
+
+    fn kind(outcome: &Result<PrimeCheck>) -> &'static str {
+        match outcome {
+            Ok(PrimeCheck::Unusable) => "unusable",
+            Ok(PrimeCheck::Proven { .. }) => "proven",
+            Ok(PrimeCheck::Declined { .. }) => "declined",
+            Ok(PrimeCheck::Abandoned) => "abandoned",
+            Err(_) => "error",
+        }
+    }
+
+    /// A decline stops the later checks of its batch early; the checks
+    /// before it run to their end, so the first deciding outcome in index
+    /// order is the serial loop's.
+    #[test]
+    fn a_decline_stops_later_primes_but_not_earlier_ones() {
+        with_workers(|workers| {
+            let indices = (10..16).collect::<Vec<_>>();
+            let steps = (0..16).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+            let started = std::time::Instant::now();
+            let outcomes = check_batch(workers, &indices, |i, stop| {
+                if i == 12 {
+                    return Ok(PrimeCheck::Declined {
+                        decline: Decline::Verification,
+                        passes: 1,
+                    });
                 }
-                let mut inverse = denominators.iter();
-                for (row, entries) in entries.iter().enumerate() {
-                    for (slot, n, _) in entries {
-                        if *slot == ZERO_ENTRY {
-                            continue;
+                // Long checks: indices after the decline must see `stop`;
+                // the ones before it never do and finish.
+                for _ in 0..400 {
+                    if stop() {
+                        return Ok(PrimeCheck::Abandoned);
+                    }
+                    steps[i].fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(PrimeCheck::Proven {
+                    points: 1,
+                    passes: 1,
+                })
+            });
+            let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+            assert_eq!(&kinds[..3], ["proven", "proven", "declined"]);
+            assert!(kinds[3..].iter().all(|k| *k == "abandoned"), "{kinds:?}");
+            for i in [10, 11] {
+                assert_eq!(steps[i].load(Ordering::Relaxed), 400);
+            }
+            for i in 13..16 {
+                assert!(steps[i].load(Ordering::Relaxed) < 400);
+            }
+            // Two full checks run in about 2 s on the helpers; six would
+            // take longer whichever way they were scheduled.
+            assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        });
+    }
+
+    /// An error decides like a decline; an earlier decline still comes
+    /// first in index order, and nothing before either is abandoned.
+    #[test]
+    fn an_error_stops_later_primes_and_an_earlier_decline_still_decides() {
+        with_workers(|workers| {
+            let indices = (0..8).collect::<Vec<_>>();
+            let outcomes = check_batch(workers, &indices, |i, stop| match i {
+                3 => {
+                    // Decline late, after the error at 5 has been seen.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    Ok(PrimeCheck::Declined {
+                        decline: Decline::Points,
+                        passes: 2,
+                    })
+                }
+                5 => Err(crate::Error::Cancelled),
+                _ => {
+                    for _ in 0..100 {
+                        if stop() {
+                            return Ok(PrimeCheck::Abandoned);
                         }
-                        let value = field.mul(
-                            evaluate_poly(field, n, xs[lane]),
-                            *inverse.next().expect("one inverse per entry"),
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(PrimeCheck::Unusable)
+                }
+            });
+            let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+            assert_eq!(
+                &kinds[..4],
+                ["unusable", "unusable", "unusable", "declined"],
+                "{kinds:?}"
+            );
+            // Index 5 errs unless index 3 had already decided when it started.
+            assert!(["error", "abandoned"].contains(&kinds[5]), "{kinds:?}");
+            // The serial reading ends at index 3: its decline decides.
+            let first = outcomes
+                .iter()
+                .position(|o| !matches!(o, Ok(PrimeCheck::Unusable)))
+                .unwrap();
+            assert_eq!(first, 3);
+        });
+    }
+
+    /// Without helpers every check runs on this thread, in order, and the
+    /// checks after a decline are not run at all.
+    #[test]
+    fn serial_batches_skip_the_checks_after_a_decline() {
+        let outcomes = check_batch(Default::default(), &[0, 1, 2], |i, stop| {
+            assert!(!stop());
+            Ok(if i == 0 {
+                PrimeCheck::Declined {
+                    decline: Decline::Points,
+                    passes: 0,
+                }
+            } else {
+                PrimeCheck::Unusable
+            })
+        });
+        assert_eq!(
+            outcomes.iter().map(kind).collect::<Vec<_>>(),
+            ["declined", "abandoned", "abandoned"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_x_batch_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn with_workers<R>(
+        threads: usize,
+        f: impl FnOnce(crate::native::parallel::Workers<'_>) -> R,
+    ) -> R {
+        let board = Arc::new(crate::native::parallel::Board::default());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap(),
+        );
+        board.attach_pool(&pool);
+        f(crate::native::parallel::Workers::new(
+            Some(&board),
+            threads - 1,
+        ))
+    }
+
+    fn kind(outcome: &Result<PrimeCheck>) -> &'static str {
+        match outcome {
+            Ok(PrimeCheck::Unusable) => "unusable",
+            Ok(PrimeCheck::Proven { .. }) => "proven",
+            Ok(PrimeCheck::Declined { .. }) => "declined",
+            Ok(PrimeCheck::Abandoned) => "abandoned",
+            Err(_) => "error",
+        }
+    }
+
+    /// A slow earlier prime that ends in an error after a later prime has
+    /// already declined is never abandoned: its error is read first.
+    #[test]
+    fn a_slow_earlier_error_after_a_later_decline_still_decides() {
+        with_workers(4, |workers| {
+            let outcomes = check_batch(workers, &[0, 1, 2, 3, 4], |i, stop| match i {
+                0 => {
+                    for _ in 0..60 {
+                        assert!(!stop(), "index 0 must never see stop");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(crate::Error::Numerical("late".into()))
+                }
+                1 => {
+                    for _ in 0..40 {
+                        assert!(!stop(), "index 1 must never see stop");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(PrimeCheck::Proven {
+                        points: 1,
+                        passes: 1,
+                    })
+                }
+                2 => Ok(PrimeCheck::Declined {
+                    decline: Decline::Points,
+                    passes: 0,
+                }),
+                _ => {
+                    for _ in 0..200 {
+                        if stop() {
+                            return Ok(PrimeCheck::Abandoned);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(PrimeCheck::Unusable)
+                }
+            });
+            let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+            assert_eq!(&kinds[..3], ["error", "proven", "declined"], "{kinds:?}");
+        });
+    }
+
+    /// Randomized: whatever the timing, every index before the first
+    /// deciding index reports its own outcome, the deciding index reports
+    /// its own, and only later indices may be abandoned.
+    #[test]
+    fn randomized_batches_keep_the_serial_prefix() {
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        with_workers(6, |workers| {
+            for trial in 0..150 {
+                let len = 2 + (next() % 9) as usize;
+                let plan = (0..len)
+                    .map(|_| ((next() % 10) as u8, (next() % 4) as u64))
+                    .collect::<Vec<_>>();
+                let expected = |i: usize| match plan[i].0 {
+                    0 => "declined",
+                    1 => "error",
+                    2..=5 => "unusable",
+                    _ => "proven",
+                };
+                let indices = (0..len).collect::<Vec<_>>();
+                let outcomes = check_batch(workers, &indices, |i, stop| {
+                    for _ in 0..plan[i].1 {
+                        if stop() {
+                            return Ok(PrimeCheck::Abandoned);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(match expected(i) {
+                        "declined" => PrimeCheck::Declined {
+                            decline: Decline::Verification,
+                            passes: 0,
+                        },
+                        "error" => return Err(crate::Error::Cancelled),
+                        "unusable" => PrimeCheck::Unusable,
+                        _ => PrimeCheck::Proven {
+                            points: 1,
+                            passes: 1,
+                        },
+                    })
+                });
+                let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+                let m = (0..len)
+                    .find(|&i| matches!(expected(i), "declined" | "error"))
+                    .unwrap_or(len);
+                for i in 0..len {
+                    if i <= m {
+                        assert_eq!(kinds[i], expected(i), "trial {trial}: {kinds:?} m {m}");
+                    } else {
+                        assert!(
+                            kinds[i] == expected(i) || kinds[i] == "abandoned",
+                            "trial {trial}: {kinds:?}"
                         );
-                        if *slot == u32::MAX as usize {
-                            stray.push(value);
-                        } else {
-                            expected[row * width + slot] = value;
-                        }
                     }
                 }
-                if stray.iter().any(|v| !field.is_zero(v))
-                    || matrix.iter().zip(&expected).any(|(v, e)| v[lane] != *e)
-                {
-                    return Ok(Err(Decline::Verification));
-                }
-                seen.insert(xs[lane]);
             }
-        }
-        telemetry.points += seen.len();
-        telemetry.primes += 1;
-        for &r in &roots {
-            proven[r] += 1;
-        }
+        });
     }
 }

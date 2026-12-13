@@ -700,3 +700,104 @@ fn sparse_inverts_dense_term_for_term() {
         assert_eq!(p.coefficients, q.coefficients);
     }
 }
+
+/// Prove `rows` serially and with helpers checking primes at once; both
+/// must reach the same outcome after the same primes, points and passes.
+fn proves_alike(program: &Program, rows: &Rows) -> bool {
+    let bounds = bounds(program);
+    let mut serial = proof::ProofTelemetry::default();
+    let alone = proof::prove(program, &bounds, rows, &mut serial, proof::MAX_PROOF_WORK, &ok)
+        .unwrap();
+    let board = Arc::new(crate::native::parallel::Board::default());
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
+    board.attach_pool(&pool);
+    let cancellation = crate::CancellationToken::default();
+    let helpers = proof::ProofHelpers {
+        workers: crate::native::parallel::Workers::new(Some(&board), 3),
+        cancellation: &cancellation,
+    };
+    let mut shared = proof::ProofTelemetry::default();
+    let together = proof::prove_with(
+        program,
+        &bounds,
+        rows,
+        &mut shared,
+        proof::MAX_PROOF_WORK,
+        &ok,
+        Some(helpers),
+    )
+    .unwrap();
+    assert_eq!(format!("{alone:?}"), format!("{together:?}"));
+    assert_eq!(
+        (serial.primes, serial.points, serial.passes),
+        (shared.primes, shared.points, shared.passes)
+    );
+    alone.is_ok()
+}
+
+#[test]
+fn primes_checked_at_once_prove_exactly_what_serial_checks_prove() {
+    let case = program(
+        &[
+            Node::Leaf(0),
+            Node::Leaf(1),
+            Node::Leaf(2),
+            Node::Rule(&[(0, 0), (1, 1)]),
+            Node::Rule(&[(3, 2), (1, 3), (2, 6)]),
+            Node::Rule(&[(4, 5), (1, 4), (3, 7)]),
+            Node::Rule(&[(5, 6), (2, 0)]),
+        ],
+        &[
+            "(3^100*x^3 - 5)/(x*(x-1)*(x-2))",
+            "-(7^60*x^2 + 2^130)/((x+3)^2*(2*x-1))",
+            "(x^20 - 11^40*x + 1)/(x^7 + 13)",
+            "-x/(x-1)",
+            "x/(x-1) + 1/17^30",
+            "(x+1)^9/(x-2)^4",
+            "5/(x^2+1)",
+            "1",
+        ],
+        &[5, 6, 3, 4],
+        3,
+    );
+    let mut telemetry = Telemetry::default();
+    let rows = reconstruct(&case.program, &mut telemetry, &ok)
+        .unwrap()
+        .unwrap();
+    case.assert_rows(&rows);
+    // Several primes per row: the helpers check a batch at once.
+    assert!(proves_alike(&case.program, &rows));
+    // Corruptions decline alike, whichever prime finds them.
+    let mut corrupted = rows.clone();
+    let c = &mut corrupted[1][0].1.numerator[0];
+    *c = &*c + &Rational::from((1, 1_000_003));
+    assert!(!proves_alike(&case.program, &corrupted));
+    let mut dropped = rows.clone();
+    dropped[2].pop();
+    assert!(!proves_alike(&case.program, &dropped));
+    // The whole replay agrees too.
+    let board = Arc::new(crate::native::parallel::Board::default());
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
+    board.attach_pool(&pool);
+    let cancellation = crate::CancellationToken::default();
+    let helpers = proof::ProofHelpers {
+        workers: crate::native::parallel::Workers::new(Some(&board), 3),
+        cancellation: &cancellation,
+    };
+    let mut alone = Telemetry::default();
+    let serial = replay(&case.program, &mut alone, proof::MAX_PROOF_WORK, &ok)
+        .unwrap()
+        .unwrap();
+    let mut shared = Telemetry::default();
+    let together = replay_with(
+        &case.program,
+        &mut shared,
+        proof::MAX_PROOF_WORK,
+        &ok,
+        Some(helpers),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(serial, together);
+    case.assert_rows(&together);
+}

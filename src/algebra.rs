@@ -4,6 +4,7 @@ use crate::{Error, Result};
 use symbolica::prelude::*;
 
 mod fractions;
+pub(crate) mod rational_eigen;
 pub(crate) use fractions::{Fraction, Fractions};
 
 fn exact_atom_field() -> symbolica::domains::atom::AtomField {
@@ -235,8 +236,11 @@ pub(crate) fn inverse(a: &[Vec<Atom>]) -> Result<Vec<Vec<Atom>>> {
     Ok(inverse.into_vec().chunks(n).map(|r| r.to_vec()).collect())
 }
 
-/// Rational eigenvalues with algebraic multiplicities, computed exactly.
-pub(crate) fn eigenvalues(residue: &[Vec<Atom>]) -> Result<Vec<(Atom, usize)>> {
+/// Rational eigenvalues with algebraic multiplicities, computed exactly
+/// from the factored determinant of `λI - A` on atoms. A residue of
+/// rational numbers takes [`rational_eigen::eigenvalues`] instead: the same
+/// roots, multiplicities and errors.
+pub(crate) fn eigenvalues_on_atoms(residue: &[Vec<Atom>]) -> Result<Vec<(Atom, usize)>> {
     let lambda = symbol!("symbolica_amflow::indicial_lambda");
     let x = Atom::var(lambda);
     let mut matrix = residue

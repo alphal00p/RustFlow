@@ -439,7 +439,6 @@ fn the_resonant_elimination_decides_as_the_mpfr_solver() -> Result<()> {
     const A: usize = 7;
     let p = Precision { bits: 300 };
     let context = RunContext::default();
-    let tolerance = real_of_mpfr::<L>(p.tolerance(p.bits / 4).as_raw()).unwrap();
     let mut seed = 17u64;
     let (mut solved, mut inconsistent, mut deficient) = (0, 0, 0);
     for trial in 0..400 {
@@ -480,9 +479,10 @@ fn the_resonant_elimination_decides_as_the_mpfr_solver() -> Result<()> {
         };
         let mut a = matrix.iter().flatten().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
         let mut b = rhs.iter().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
-        let fixed = eliminate::<L, A>(&mut a, &mut b, size, p.bits, &tolerance, &context)
+        let fixed = eliminate::<L, A>(&mut a, &mut b, size, p.bits, &p.real(0), &context)
             .map_err(|_| Error::Numerical("range".into()))?;
-        let mpfr = super::super::super::solve_any(p, matrix.clone(), rhs.clone(), &context, false);
+        let mpfr =
+            super::super::super::solve_any(p, matrix.clone(), rhs.clone(), &p.real(0), &context);
         match (fixed, mpfr) {
             (None, Err(Error::Numerical(_))) => inconsistent += 1,
             (Some(x), Ok(y)) => {

@@ -1,6 +1,6 @@
 //! Fuzz: the register resonant solve against the allocating one on
 //! rank-deficient systems with entries at the rank tolerance, negative
-//! zeros, wide entries (which must fall back) and both strictness modes.
+//! zeros and wide entries (which must fall back).
 use super::*;
 
 struct Stream(u64);
@@ -79,20 +79,18 @@ fn register_resonant_solves_on_hard_systems() {
                 b[n - 1] = wide.scale(&wide.complex(1, s.int(9)), 1, 3);
                 wide_cases += 1;
             }
-            for strict in [false, true] {
-                let expected = solve_any_allocating(p, a.clone(), b.clone(), &context, strict);
-                let actual = solve_any(p, a.clone(), b.clone(), &context, strict);
-                match (&expected, &actual) {
-                    (Ok(x), Ok(y)) => {
-                        assert!(identical(x, y), "{bits} bits, seed {seed}, strict {strict}\n{x:?}\n{y:?}");
-                        solved += 1;
-                    }
-                    (Err(x), Err(y)) => {
-                        assert_eq!(format!("{x:?}"), format!("{y:?}"));
-                        failed += 1;
-                    }
-                    _ => panic!("{bits} bits, seed {seed}, strict {strict}: {expected:?} vs {actual:?}"),
+            let expected = solve_any_allocating(p, a.clone(), b.clone(), &p.real(0), &context);
+            let actual = solve_any(p, a.clone(), b.clone(), &p.real(0), &context);
+            match (&expected, &actual) {
+                (Ok(x), Ok(y)) => {
+                    assert!(identical(x, y), "{bits} bits, seed {seed}\n{x:?}\n{y:?}");
+                    solved += 1;
                 }
+                (Err(x), Err(y)) => {
+                    assert_eq!(format!("{x:?}"), format!("{y:?}"));
+                    failed += 1;
+                }
+                _ => panic!("{bits} bits, seed {seed}: {expected:?} vs {actual:?}"),
             }
         }
     }
