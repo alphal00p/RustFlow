@@ -91,6 +91,9 @@ pub(crate) struct FamilyCache {
     envelope: Mutex<Option<Opaque>>,
     /// The phase times of the latest search of this family.
     last: Mutex<Option<PhaseTimes>>,
+    /// The most elimination rows a numeric search of each sector (bit mask)
+    /// needed so far, which sizes the governor's estimate of a later wave.
+    rows: Mutex<std::collections::BTreeMap<u64, usize>>,
 }
 
 impl FamilyCache {
@@ -148,6 +151,19 @@ impl FamilyCache {
     /// The phase times of the latest search, taken.
     pub(crate) fn take_times(&self) -> Option<PhaseTimes> {
         self.last.lock().ok()?.take()
+    }
+
+    /// Record that a numeric search of `sector` (bit mask) used `rows` rows.
+    pub(crate) fn record_rows(&self, sector: u64, rows: usize) {
+        if let Ok(mut known) = self.rows.lock() {
+            let entry = known.entry(sector).or_default();
+            *entry = (*entry).max(rows);
+        }
+    }
+
+    /// The most rows a numeric search of `sector` used so far.
+    pub(crate) fn rows_of(&self, sector: u64) -> Option<usize> {
+        self.rows.lock().ok()?.get(&sector).copied()
     }
 
     /// Drop every cached value and the envelope state.

@@ -476,6 +476,14 @@ where
     Ok(deferred)
 }
 
+/// A sector as a bit mask, slot 0 least significant.
+fn sector_bits<const N: usize>(sector: &[bool; N]) -> u64 {
+    sector
+        .iter()
+        .enumerate()
+        .fold(0u64, |bits, (slot, &active)| bits | (u64::from(active) << slot))
+}
+
 fn native_error(error: impl std::fmt::Display) -> Error {
     Error::Reduction(error.to_string())
 }
@@ -2121,6 +2129,9 @@ fn solve<const N: usize>(
                 1
             };
             let waves_started = std::time::Instant::now();
+            // The most rows one search of this level used so far: the estimate
+            // of a sector this family has not searched before.
+            let mut level_rows = 0usize;
             for wave in jobs.chunks(wave_size) {
                 // Deliver every start event, and observe any cancellation it
                 // requests, before this wave searches: no progress callback
@@ -2211,6 +2222,23 @@ fn solve<const N: usize>(
                             .map(|(key, permit)| (key, raw, elapsed, permit));
                         Ok((batch, completed, fresh))
                     };
+                // A4: a wave whose searches are expected to hold a large
+                // elimination is admitted by the fit's memory governor (this
+                // thread offers the wave and waits only for its helpers).
+                // The estimate is the rows earlier searches of each sector
+                // (or of this level) needed; unknown sectors count nothing.
+                let estimate = wave
+                    .iter()
+                    .map(|(sector, _)| {
+                        family_cache
+                            .as_ref()
+                            .and_then(|cache| cache.rows_of(sector_bits(sector)))
+                            .unwrap_or(level_rows)
+                    })
+                    .fold(0usize, usize::saturating_add)
+                    .saturating_mul(crate::governor::BUILD_BYTES_PER_ROW);
+                let reservation = crate::governor::admit_build(context, || estimate)?;
+                times.governed_waves += usize::from(reservation.is_some());
                 let solutions = if let Some(pool) = &pool {
                     pool.install(|| {
                         wave.par_iter()
@@ -2220,6 +2248,7 @@ fn solve<const N: usize>(
                 } else {
                     shared.map_on(wave, solve)
                 };
+                drop(reservation);
                 for ((sector, cases), solved) in wave.iter().zip(solutions) {
                     let (batch, completed, fresh) = solved?;
                     // Admit only complete fresh searches, in stable merge order.
@@ -2247,6 +2276,13 @@ fn solve<const N: usize>(
                         let powers = std::array::from_fn(|i| case.integral().powers()[i].value());
                         pending.remove(&powers);
                         visited.insert(powers);
+                    }
+                    if let Progress::SectorReduced { rows, .. } = &completed {
+                        level_rows = level_rows.max(*rows);
+                        times.max_rows = times.max_rows.max(*rows);
+                        if let Some(cache) = &family_cache {
+                            cache.record_rows(sector_bits(sector), *rows);
+                        }
                     }
                     context.emit(completed)?;
                     save_if_due(

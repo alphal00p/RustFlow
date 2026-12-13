@@ -2464,3 +2464,18 @@ fn evicting_a_graph_clears_its_family_cache() {
     assert!(first.family.envelope_state().lock().unwrap().is_none());
 }
 
+/// A budget set below 4 GiB scales the retained-graph budget and the
+/// concurrent searches; the default and an unbounded budget keep 4 GiB and
+/// four searches.
+#[test]
+fn table_limits_follow_a_set_memory_budget() {
+    use crate::{MemoryBudget, MemoryBudgetSource as Source};
+    let budget = |bytes, source| MemoryBudget { bytes, source };
+    assert_eq!(table_limits(16, budget(512 << 20, Source::Default)), (4, 4 << 30));
+    assert_eq!(table_limits(16, budget(0, Source::Request)), (4, 4 << 30));
+    assert_eq!(table_limits(16, budget(8 << 30, Source::Environment)), (4, 4 << 30));
+    assert_eq!(table_limits(16, budget(2 << 30, Source::Request)), (4, 2 << 30));
+    assert_eq!(table_limits(16, budget(1 << 30, Source::Request)), (2, 1 << 30));
+    assert_eq!(table_limits(16, budget(100 << 20, Source::Environment)), (1, 256 << 20));
+    assert_eq!(table_limits(1, budget(2 << 30, Source::Request)), (1, 2 << 30));
+}

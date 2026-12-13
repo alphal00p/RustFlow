@@ -88,6 +88,9 @@ pub(crate) fn with_busy_deferral<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
 const MAX_EXTENSIONS: usize = 4;
 /// Trim the allocator after a build adding at least this many rules.
 const TRIM_RULES: usize = 10_000;
+/// ... or after a build one of whose numeric sector searches eliminated at
+/// least this many rows (about 100 MB at `BUILD_BYTES_PER_ROW`).
+const TRIM_ROWS: usize = 20_000;
 /// Replays of fewer retained nodes run at once: their working sets are a
 /// few megabytes. Larger ones are admitted by the fit's memory governor
 /// ([`crate::governor`]) with their estimated working sets
@@ -596,7 +599,8 @@ impl SymbolicDags {
     /// phases of the fit share the memory budget `memory` (see
     /// [`crate::governor::budget_for`]; `0` bytes admit them at once).
     pub(crate) fn for_workers(workers: usize, memory: crate::MemoryBudget) -> Arc<Self> {
-        let mut dags = Self::with_helpers(workers.clamp(1, 4), 4 << 30, workers.saturating_sub(1));
+        let (builds, table) = table_limits(workers, memory);
+        let mut dags = Self::with_helpers(builds, table, workers.saturating_sub(1));
         dags.governor = Arc::new(crate::governor::Governor::of(memory, Some(dags.board.clone())));
         #[cfg(test)]
         crate::governor::CREATED.with(|created| created.borrow_mut().push(dags.governor.clone()));
@@ -918,6 +922,31 @@ impl Drop for Permit<'_> {
     }
 }
 
+/// The concurrent raw searches and the retained-graph budget of a fit with
+/// `workers` sample workers and the heavy-phase budget `memory`.
+///
+/// By default (and with admission control off) a fit allows four searches
+/// and 4 GiB of retained graphs, as measured on D186 and D187. A budget the
+/// request or the environment sets below 4 GiB scales both: the graphs may
+/// hold at most the budget (but at least 256 MiB, so that a fit's own graph
+/// is not evicted between its extensions), and one search is allowed per
+/// 512 MiB of it (at least one): a raw search's transient sector solvers are
+/// the dominant memory outside the governed phases. Only scheduling and
+/// eviction change; every graph computes the same values.
+pub(crate) fn table_limits(workers: usize, memory: crate::MemoryBudget) -> (usize, usize) {
+    const TABLE: usize = 4 << 30;
+    const MIN_TABLE: usize = 256 << 20;
+    const PER_SEARCH: usize = 512 << 20;
+    let builds = workers.clamp(1, 4);
+    if memory.source == crate::MemoryBudgetSource::Default || memory.bytes == 0 || memory.bytes >= TABLE {
+        return (builds, TABLE);
+    }
+    (
+        builds.min((memory.bytes / PER_SEARCH).max(1)),
+        memory.bytes.clamp(MIN_TABLE, TABLE),
+    )
+}
+
 /// Run a raw search off the sample workers' pool. A Rayon worker blocked in a
 /// nested pool can execute unrelated queued samples, which could then wait for
 /// the lock this search holds. A scoped OS thread joined by a plain blocking
@@ -1217,7 +1246,9 @@ impl<'a> DagBackend<'a> {
         let times = entry.family.take_times();
         let phases = times.map_or_else(|| "unrecorded".to_owned(), |times| times.summary());
         let (graphs, total) = self.dags.evict(entry)?;
-        if added >= TRIM_RULES {
+        // Also after a build whose sector searches held a large elimination,
+        // even when it kept few rules: those pages are free now.
+        if added >= TRIM_RULES || times.is_some_and(|times| times.max_rows >= TRIM_ROWS) {
             trim_allocator();
         }
         context.emit(Progress::Stage {
