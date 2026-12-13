@@ -681,6 +681,7 @@ fn replay_rows(
                     context,
                     max_work,
                     &mut report,
+                    workers,
                 )?;
                 report.modular_seconds = started.elapsed().as_secs_f64();
                 let specialized = match rows {
@@ -1149,6 +1150,7 @@ fn modular_rows(
     context: &RunContext,
     max_work: u128,
     report: &mut ReplayReport,
+    workers: parallel::Workers<'_>,
 ) -> Result<std::result::Result<ExactRows, (String, compact::Specialized)>> {
     let mut active = BTreeSet::new();
     for (numerator, denominator) in specialized.iter().flatten() {
@@ -1233,7 +1235,12 @@ fn modular_rows(
     let mut telemetry = modular::Telemetry::default();
     let check = || context.cancellation.check();
     let started = std::time::Instant::now();
-    let replayed = modular::replay(&program, &mut telemetry, max_work, &check)?;
+    let helpers = modular::proof::ProofHelpers {
+        workers,
+        cancellation: &context.cancellation,
+    };
+    let replayed =
+        modular::replay_with(&program, &mut telemetry, max_work, &check, Some(helpers))?;
     let total = started.elapsed().as_secs_f64();
     report.points = telemetry.points;
     report.primes = telemetry.primes;

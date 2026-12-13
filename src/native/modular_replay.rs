@@ -1191,11 +1191,23 @@ pub(super) fn reconstruct(
 /// Reconstruct and prove, planning at most `max_work` proof work units
 /// ([`proof::MAX_PROOF_WORK`] when the exact replay's cost is unknown);
 /// `Err(Decline)` asks for exact replay.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn replay(
     program: &Program,
     telemetry: &mut Telemetry,
     max_work: u128,
     check: &dyn Fn() -> Result<()>,
+) -> Result<std::result::Result<Rows, Decline>> {
+    replay_with(program, telemetry, max_work, check, None)
+}
+
+/// [`replay`], checking the proof's primes on `helpers` ([`proof::prove_with`]).
+pub(in crate::native) fn replay_with(
+    program: &Program,
+    telemetry: &mut Telemetry,
+    max_work: u128,
+    check: &dyn Fn() -> Result<()>,
+    helpers: Option<proof::ProofHelpers<'_>>,
 ) -> Result<std::result::Result<Rows, Decline>> {
     // Per-entry tables are allocated before the first point is sampled;
     // price them like the first points' values.
@@ -1221,13 +1233,14 @@ pub(super) fn replay(
         Ok(rows) => rows,
         Err(decline) => return Ok(Err(decline)),
     };
-    if let Err(decline) = proof::prove(
+    if let Err(decline) = proof::prove_with(
         program,
         &bounds,
         &rows,
         &mut telemetry.proof,
         max_work,
         check,
+        helpers,
     )? {
         return Ok(Err(decline));
     }

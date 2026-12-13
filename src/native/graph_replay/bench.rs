@@ -377,7 +377,26 @@ fn bench_dumped_replays() {
     // them across fibers, unless RUSTFLOW_REPLAY_BENCH_UNCACHED=1.
     let uncached = std::env::var("RUSTFLOW_REPLAY_BENCH_UNCACHED").is_ok_and(|v| v == "1");
     let cache = super::ReplayCache::default();
-    let context = RunContext::default();
+    // With RUSTFLOW_REPLAY_BENCH_HELPERS=N, N idle pool threads may help the
+    // replay (its leaf work and its proof primes), as idle fit workers do.
+    let helpers = std::env::var("RUSTFLOW_REPLAY_BENCH_HELPERS")
+        .map_or(0, |n| n.parse::<usize>().unwrap());
+    let pool = (helpers > 0).then(|| {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(helpers)
+                .build()
+                .unwrap(),
+        )
+    });
+    let dags = pool.as_ref().map(|pool| {
+        let dags = Arc::new(crate::reduction::SymbolicDags::with_helpers(1, 4 << 30, helpers));
+        dags.attach_pool(pool);
+        dags
+    });
+    let context = dags.as_ref().map_or_else(RunContext::default, |dags| {
+        RunContext::default().with_symbolic_dags(dags)
+    });
     for k in selected {
         let request = &requests[k];
         let groups = request.groups.iter().map(Vec::as_slice).collect::<Vec<_>>();

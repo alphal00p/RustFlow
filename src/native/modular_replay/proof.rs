@@ -963,9 +963,20 @@ fn invert_all(field: &Zp64, values: &mut [E], prefix: &mut Vec<E>) -> bool {
     }
     true
 }
+/// Helpers that may check proof primes at the same time.
+#[derive(Clone, Copy)]
+pub(in crate::native) struct ProofHelpers<'a> {
+    pub(in crate::native) workers: crate::native::parallel::Workers<'a>,
+    pub(in crate::native) cancellation: &'a crate::CancellationToken,
+}
+
+/// Primes checked at once at most: bounds the transient memory of the
+/// checks (each holds one prime's coefficient images and pass values).
+const MAX_PARALLEL_PRIMES: usize = 16;
 
 /// Prove every row of `rows` equal to the graph's exact rows, bounded by
 /// `bounds` ([`row_bounds`]) within `max_work` units, or decline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn prove(
     program: &Program,
     bounds: &[RowBound],
@@ -974,10 +985,159 @@ pub(super) fn prove(
     max_work: u128,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<(), Decline>> {
+    prove_with(program, bounds, rows, telemetry, max_work, check, None)
+}
+
+/// [`prove`], checking several primes at once on `helpers`. The outcome is
+/// that of checking them one by one: the results are read in prime order
+/// and the first that decides (a decline, or the last prime a row needs)
+/// ends the round, as it ends the serial loop; checks of later primes that
+/// the serial loop would not have reached are discarded.
+pub(super) fn prove_with(
+    program: &Program,
+    bounds: &[RowBound],
+    rows: &Rows,
+    telemetry: &mut ProofTelemetry,
+    max_work: u128,
+    check: &dyn Fn() -> Result<()>,
+    helpers: Option<ProofHelpers<'_>>,
+) -> Result<std::result::Result<(), Decline>> {
     let started = std::time::Instant::now();
-    let outcome = prove_rows(program, bounds, rows, telemetry, max_work, check);
+    let outcome = prove_rows(program, bounds, rows, telemetry, max_work, check, helpers);
     telemetry.check_seconds += started.elapsed().as_secs_f64();
     outcome
+}
+
+/// What checking one prime found.
+enum PrimeCheck {
+    /// A coefficient or candidate entry has no image modulo the prime.
+    Unusable,
+    /// Every active row agreed at enough distinct points.
+    Proven { points: usize, passes: usize },
+    /// The rows cannot be proven ([`Decline::Points`] or
+    /// [`Decline::Verification`]).
+    Declined { decline: Decline, passes: usize },
+}
+
+/// Check the candidate rows `roots` of `rows` against the subprogram `sub`
+/// (whose leaf `k` is `leaf_map[k]` of the program) modulo `prime`, at the
+/// points their `requirements` need.
+#[allow(clippy::too_many_arguments)]
+fn check_prime(
+    sub: &Program,
+    leaf_map: &[u32],
+    pass: &Pass,
+    leaves: usize,
+    roots: &[usize],
+    rows: &Rows,
+    requirements: &[(usize, f64)],
+    prime: u64,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<PrimeCheck> {
+    let Some(images) = sub.images(prime) else {
+        return Ok(PrimeCheck::Unusable);
+    };
+    let field = &images.field;
+    // Images of each active row's candidate entries, by local leaf.
+    let mut local = vec![u32::MAX; leaves];
+    for (k, &l) in leaf_map.iter().enumerate() {
+        local[l as usize] = k as u32;
+    }
+    let mut entries: Vec<Vec<(usize, Vec<E>, Vec<E>)>> = Vec::with_capacity(roots.len());
+    for &r in roots {
+        let mut row = Vec::with_capacity(rows[r].len());
+        for (leaf, f) in &rows[r] {
+            let image = |c: &[Rational]| -> Option<Vec<E>> {
+                c.iter().map(|c| rational_image(field, c)).collect()
+            };
+            let slot = local[*leaf as usize];
+            match (image(&f.numerator), image(&f.denominator)) {
+                // A zero entry keeps the expected value zero.
+                _ if f.numerator.iter().all(|c| c.is_zero()) => {
+                    row.push((ZERO_ENTRY, Vec::new(), Vec::new()))
+                }
+                // A candidate entry on a leaf the row cannot reach is
+                // checked against zero like any other.
+                (Some(n), Some(d)) => row.push((slot as usize, n, d)),
+                _ => return Ok(PrimeCheck::Unusable),
+            }
+        }
+        entries.push(row);
+    }
+    let points = roots
+        .iter()
+        .map(|&r| requirements[r].0 + 1)
+        .max()
+        .unwrap_or(1);
+    let width = sub.leaves;
+    let mut seen = ahash::HashSet::<E>::default();
+    let mut next = 0u64;
+    let mut passes = 0;
+    let mut expected = vec![field.zero(); roots.len() * width];
+    let mut stray = Vec::new();
+    let (mut denominators, mut prefix) = (Vec::new(), Vec::new());
+    while seen.len() < points {
+        if next as usize > 4 * points + 64 {
+            return Ok(PrimeCheck::Declined {
+                decline: Decline::Points,
+                passes,
+            });
+        }
+        let mut xs = [field.zero(); LANES];
+        for (lane, x) in xs.iter_mut().enumerate() {
+            *x = point(field, !prime, next + lane as u64);
+        }
+        next += LANES as u64;
+        let (matrix, regular) = sub.evaluate(&images, &xs, pass, check)?;
+        passes += 1;
+        'lanes: for lane in 0..LANES {
+            if !regular[lane] || seen.contains(&xs[lane]) {
+                continue;
+            }
+            expected.iter_mut().for_each(|e| *e = field.zero());
+            stray.clear();
+            // Denominators first, inverted together.
+            denominators.clear();
+            for (slot, _, d) in entries.iter().flatten() {
+                if *slot != ZERO_ENTRY {
+                    denominators.push(evaluate_poly(field, d, xs[lane]));
+                }
+            }
+            if !invert_all(field, &mut denominators, &mut prefix) {
+                continue 'lanes;
+            }
+            let mut inverse = denominators.iter();
+            for (row, entries) in entries.iter().enumerate() {
+                for (slot, n, _) in entries {
+                    if *slot == ZERO_ENTRY {
+                        continue;
+                    }
+                    let value = field.mul(
+                        evaluate_poly(field, n, xs[lane]),
+                        *inverse.next().expect("one inverse per entry"),
+                    );
+                    if *slot == u32::MAX as usize {
+                        stray.push(value);
+                    } else {
+                        expected[row * width + slot] = value;
+                    }
+                }
+            }
+            if stray.iter().any(|v| !field.is_zero(v))
+                || matrix.iter().zip(&expected).any(|(v, e)| v[lane] != *e)
+            {
+                return Ok(PrimeCheck::Declined {
+                    decline: Decline::Verification,
+                    passes,
+                });
+            }
+            seen.insert(xs[lane]);
+        }
+    }
+    Ok(PrimeCheck::Proven {
+        points: seen.len(),
+        passes,
+    })
 }
 
 fn prove_rows(
@@ -987,6 +1147,7 @@ fn prove_rows(
     telemetry: &mut ProofTelemetry,
     max_work: u128,
     check: &dyn Fn() -> Result<()>,
+    helpers: Option<ProofHelpers<'_>>,
 ) -> Result<std::result::Result<(), Decline>> {
     let Some(requirements) = bounds
         .iter()
@@ -1008,6 +1169,8 @@ fn prove_rows(
     let mut current: Option<(Program, Vec<u32>, Pass)> = None;
     let full_pass = Pass::new(program, check)?;
     let identity = (0..program.leaves as u32).collect::<Vec<_>>();
+    // Unusable primes are skipped; give up after an absurd number.
+    let last = 2 * MAX_PROOF_PRIMES + 64;
     let mut index = 0usize;
     loop {
         let active = roots
@@ -1024,120 +1187,84 @@ fn prove_rows(
             current = Some((sub, map, pass));
             roots = active;
         }
-        let prime = proof_prime(index);
-        index += 1;
-        // Unusable primes are skipped; give up after an absurd number.
-        if index > 2 * MAX_PROOF_PRIMES + 64 {
-            return Ok(Err(Decline::Primes));
-        }
         let (sub, leaf_map, pass) = match &current {
             Some((s, m, p)) => (s, m.as_slice(), p),
             None => (program, identity.as_slice(), &full_pass),
         };
-        let Some(images) = sub.images(prime) else {
-            continue;
-        };
-        let field = &images.field;
-        // Images of each active row's candidate entries, by local leaf.
-        let mut local = vec![u32::MAX; program.leaves];
-        for (k, &l) in leaf_map.iter().enumerate() {
-            local[l as usize] = k as u32;
-        }
-        let mut entries: Vec<Vec<(usize, Vec<E>, Vec<E>)>> = Vec::with_capacity(roots.len());
-        let mut usable = true;
-        'rows: for &r in &roots {
-            let mut row = Vec::with_capacity(rows[r].len());
-            for (leaf, f) in &rows[r] {
-                let image = |c: &[Rational]| -> Option<Vec<E>> {
-                    c.iter().map(|c| rational_image(field, c)).collect()
-                };
-                let slot = local[*leaf as usize];
-                match (image(&f.numerator), image(&f.denominator)) {
-                    // A zero entry keeps the expected value zero.
-                    _ if f.numerator.iter().all(|c| c.is_zero()) => {
-                        row.push((ZERO_ENTRY, Vec::new(), Vec::new()))
-                    }
-                    // A candidate entry on a leaf the row cannot reach is
-                    // checked against zero like any other.
-                    (Some(n), Some(d)) => row.push((slot as usize, n, d)),
-                    _ => {
-                        usable = false;
-                        break 'rows;
-                    }
-                }
-            }
-            entries.push(row);
-        }
-        if !usable {
-            continue;
-        }
-        let points = roots
+        // The usable primes this set of rows needs before one of them is
+        // proven and the set shrinks.
+        let wanted = roots
             .iter()
-            .map(|&r| requirements[r].0 + 1)
-            .max()
-            .unwrap_or(1);
-        let width = sub.leaves;
-        let mut seen = ahash::HashSet::<E>::default();
-        let mut next = 0u64;
-        let mut expected = vec![field.zero(); roots.len() * width];
-        let mut stray = Vec::new();
-        let (mut denominators, mut prefix) = (Vec::new(), Vec::new());
-        while seen.len() < points {
-            if next as usize > 4 * points + 64 {
-                return Ok(Err(Decline::Points));
+            .map(|&r| needed[r] - proven[r])
+            .min()
+            .expect("an active row");
+        let batch = match helpers {
+            Some(helpers) if helpers.workers.parallel() => wanted.min(MAX_PARALLEL_PRIMES),
+            _ => 1,
+        };
+        let indices = (index..index + batch)
+            .filter(|&i| i < last)
+            .collect::<Vec<_>>();
+        let outcomes = match helpers {
+            Some(helpers) if indices.len() > 1 => {
+                let token = helpers.cancellation;
+                let check = || token.check();
+                helpers.workers.map(&indices, |&i| {
+                    check_prime(
+                        sub,
+                        leaf_map,
+                        pass,
+                        program.leaves,
+                        &roots,
+                        rows,
+                        &requirements,
+                        proof_prime(i),
+                        &check,
+                    )
+                })
             }
-            let mut xs = [field.zero(); LANES];
-            for (lane, x) in xs.iter_mut().enumerate() {
-                *x = point(field, !prime, next + lane as u64);
-            }
-            next += LANES as u64;
-            let (matrix, regular) = sub.evaluate(&images, &xs, pass, check)?;
-            telemetry.passes += 1;
-            'lanes: for lane in 0..LANES {
-                if !regular[lane] || seen.contains(&xs[lane]) {
-                    continue;
+            _ => indices
+                .iter()
+                .map(|&i| {
+                    check_prime(
+                        sub,
+                        leaf_map,
+                        pass,
+                        program.leaves,
+                        &roots,
+                        rows,
+                        &requirements,
+                        proof_prime(i),
+                        check,
+                    )
+                })
+                .collect(),
+        };
+        let mut counted = 0;
+        for outcome in outcomes {
+            index += 1;
+            match outcome? {
+                PrimeCheck::Unusable => {}
+                PrimeCheck::Declined { decline, passes } => {
+                    telemetry.passes += passes;
+                    return Ok(Err(decline));
                 }
-                expected.iter_mut().for_each(|e| *e = field.zero());
-                stray.clear();
-                // Denominators first, inverted together.
-                denominators.clear();
-                for (slot, _, d) in entries.iter().flatten() {
-                    if *slot != ZERO_ENTRY {
-                        denominators.push(evaluate_poly(field, d, xs[lane]));
+                PrimeCheck::Proven { points, passes } => {
+                    telemetry.passes += passes;
+                    telemetry.points += points;
+                    telemetry.primes += 1;
+                    for &r in &roots {
+                        proven[r] += 1;
+                    }
+                    counted += 1;
+                    if counted == wanted {
+                        break;
                     }
                 }
-                if !invert_all(field, &mut denominators, &mut prefix) {
-                    continue 'lanes;
-                }
-                let mut inverse = denominators.iter();
-                for (row, entries) in entries.iter().enumerate() {
-                    for (slot, n, _) in entries {
-                        if *slot == ZERO_ENTRY {
-                            continue;
-                        }
-                        let value = field.mul(
-                            evaluate_poly(field, n, xs[lane]),
-                            *inverse.next().expect("one inverse per entry"),
-                        );
-                        if *slot == u32::MAX as usize {
-                            stray.push(value);
-                        } else {
-                            expected[row * width + slot] = value;
-                        }
-                    }
-                }
-                if stray.iter().any(|v| !field.is_zero(v))
-                    || matrix.iter().zip(&expected).any(|(v, e)| v[lane] != *e)
-                {
-                    return Ok(Err(Decline::Verification));
-                }
-                seen.insert(xs[lane]);
             }
         }
-        telemetry.points += seen.len();
-        telemetry.primes += 1;
-        for &r in &roots {
-            proven[r] += 1;
+        if counted < wanted && index >= last {
+            return Ok(Err(Decline::Primes));
         }
     }
 }
