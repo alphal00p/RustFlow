@@ -32,11 +32,11 @@ use symbolica::prelude::*;
 
 const MAJORANT_BITS: u32 = 96;
 pub(super) const MAX_BITS: u32 = 4096;
-const MAX_ORDER: usize = 256;
-pub(super) const MAX_SOURCE_LEN: usize = 25;
+const MAX_ORDER: usize = 512;
+pub(super) const MAX_SOURCE_LEN: usize = 128;
 const MAX_OPERAND_EXP: i32 = 1_000_000;
 const MAX_COORDINATE_EXP: i32 = 32_768;
-const REQUIRED_EXP_RANGE: i32 = 32_000_000;
+const REQUIRED_EXP_RANGE: i32 = 1 << 27;
 const MAX_WORD_WORK: usize = 4_000_000;
 pub(super) const MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -293,25 +293,46 @@ fn ball_is_finite(value: &ComplexBall) -> bool {
 }
 
 fn exponent_range_is_safe() -> bool {
+    // Write D = MAX_SOURCE_LEN - 1 = 127 for the largest source degree,
+    // N <= MAX_ORDER = 512 for the order, and recall that admitted operands
+    // have |e| <= 1,000,000 and the center and step |e| <= 32,768, so the
+    // center and the one-norm radius r lie in (2^-32,769, 2^32,769).
+    //
     // A scalar recurrence operand (including a mixed-precision seed) is
     // < 2^1,000,000 in magnitude and a multiple of 2^(-1,000,000 - 4096).
     // Products and all sums of rounded products preserve the product lattice.
     // Their magnitudes grow by at most twice the term count, including the
-    // internal complex addition. The exact integer divisor is at most 256.
+    // internal complex addition. The exact integer divisor is at most 512.
     // The fixed-width generator (`numeric::fixed`) declines operands with
     // exponents beyond 2^26 and returns only values MPFR holds exactly, or
     // leaves the chart to this arithmetic.
     //
-    // Translation needs a wider range. A source rational starts within 4096
-    // magnitude bits in either direction. At most 24 translation products
-    // use a center with exponent bounded by 32768. Allow two full mantissas
-    // per level for directed endpoint arithmetic and ball packing. The tail
-    // adds at most one solution operand and small integer derivative weight.
-    // For disk evaluation, at most N + 24 powers use the same coordinate
-    // limit. The most extreme factor product is a product of translated
-    // factors whose degrees sum to at most 24, with a total multiplicity
-    // bounded below. The remaining range covers Horner rounding and the
-    // final division by a positive lower bound.
+    // Translation needs a wider range. A source rational lies within
+    // 2^±4096. A translated coefficient Σ_j binom(j, k) a_j c^(j-k) has at
+    // most D + 1 terms, binomials below 2^D and at most D center factors, so
+    // its modulus stays below 2^(4096 + 2·127 + 7 + 32,768·127) < 2^4,166,000.
+    // Allowing two full mantissas (2·4096 bits) per translation level for
+    // directed endpoint arithmetic and ball packing keeps every nonzero
+    // translated endpoint above 2^-(4096 + 32,769·127 + 8192·127)
+    // > 2^-5,207,000. The tail multiplies one translated coefficient by one
+    // solution operand and an integer weight at most 512, and sums fewer than
+    // 2^17 such products (the storage limit of `admitted` bounds the source
+    // coefficients), staying within 2^±6,300,000.
+    //
+    // For disk evaluation, at most N + 1 <= 513 powers of r below 2^32,769
+    // multiply a coefficient below 2^6,300,000: the polynomial norms stay
+    // below 2^(6,300,000 + 32,769·513 + 10) < 2^23,120,000, and a product of
+    // two of them (an entry norm with a solution norm, or the tail with
+    // r^N) below 2^(5,207,000 + 4,162,000 + 1,000,000 + 16,811,000 + 20)
+    // < 2^27,200,000; at the other end r^513 stays above 2^-16,811,000. A
+    // denominator enclosure multiplies at most 128 factor bounds (degrees
+    // summing to at most 127) and the final division takes one positive
+    // lower bound. Every such step is directed: an upper bound that left the
+    // range would be infinite and is refused by the finiteness checks, and a
+    // lower bound that underflowed would be zero and is refused as not
+    // positive, so the range only decides how often the certificate applies,
+    // never what it proves. Requiring 2^27 (far inside MPFR's default range
+    // of about 2^30) leaves the bounds above a margin of over 100,000,000.
     rug::float::exp_min() <= -REQUIRED_EXP_RANGE && rug::float::exp_max() >= REQUIRED_EXP_RANGE
 }
 
@@ -319,12 +340,14 @@ fn exponent_range_is_safe() -> bool {
 /// diagnostic row cannot fail for this step and these stored coefficients.
 ///
 /// Each stored coefficient is below 2^1,000,000 in modulus, so `k P_k` for
-/// k <= 256 has binary exponent at most 1,000,009 and is exact in the native
-/// convolution. With the one-norm radius below 2^32,769 and at most 257
+/// k <= 512 has binary exponent at most 1,000,010 and is exact in the native
+/// convolution. With the one-norm radius below 2^32,769 and at most 513
 /// powers, the upward Horner disk bound, its unit-denominator quotient and
-/// the final radius product stay below 2^9,500,000, inside the required
-/// 2^32,000,000 range. The residual, its packing and its bound are therefore
-/// finite, and the unit denominator bound is one.
+/// the final radius product stay below 2^(1,000,010 + 32,769·514 + 10)
+/// < 2^17,850,000, and with the radius above 2^-32,769 every nonzero term
+/// stays above 2^-(1,004,096 + 32,769·513) > 2^-17,815,000, inside the
+/// required 2^134,217,728 range. The residual, its packing and its bound are
+/// therefore finite, and the unit denominator bound is one.
 pub(super) fn placeholder_rows_succeed(step: &C, coefficients: &[Vec<C>]) -> bool {
     exponent_range_is_safe()
         && bounded(step, MAX_COORDINATE_EXP)
@@ -335,17 +358,249 @@ pub(super) fn placeholder_rows_succeed(step: &C, coefficients: &[Vec<C>]) -> boo
             .all(|a| bounded(a, MAX_OPERAND_EXP))
 }
 
+/// Significant bits of the numerators and denominators of the parts of
+/// `a`, or `None` when one exceeds [`MAX_BITS`].
+fn rational_bits(a: &Gaussian) -> Option<u64> {
+    let mut total = 0;
+    for part in [&a.re, &a.im] {
+        for bits in [
+            part.numerator_ref().significant_bits(),
+            part.denominator_ref().significant_bits(),
+        ] {
+            if bits > u64::from(MAX_BITS) {
+                return None;
+            }
+            total += bits;
+        }
+    }
+    Some(total)
+}
+
 fn source_length(a: &[Gaussian]) -> Option<usize> {
     if a.is_empty() || a.len() > MAX_SOURCE_LEN {
         return None;
     }
-    a.iter()
-        .flat_map(|value| [&value.re, &value.im])
-        .all(|value| {
-            value.numerator_ref().significant_bits() <= u64::from(MAX_BITS)
-                && value.denominator_ref().significant_bits() <= u64::from(MAX_BITS)
+    a.iter().all(|value| rational_bits(value).is_some()).then_some(a.len())
+}
+
+/// What a certificate of these rows costs: its storage while it is built,
+/// its ball operations, and the ball products of the complete residual
+/// convolution that it replaces.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Pricing {
+    /// Masters, order, nonzero entries and exact source coefficients.
+    masters: usize,
+    order: usize,
+    entries: usize,
+    coefficients: usize,
+    /// Rounded normalized coefficients of the recurrence rows.
+    rounded: usize,
+    /// The most exact source coefficients of one row.
+    max_row_coefficients: usize,
+    /// The longest denominator or entry polynomial, the widest numerator or
+    /// denominator of a source rational, and the largest factor degree and
+    /// total multiplicity of one row.
+    max_source_len: usize,
+    max_rational_bits: u64,
+    max_factor_degree: usize,
+    max_multiplicities: usize,
+    /// Ball operations of the certificate: coefficient scans and retained
+    /// magnitudes, the triangular Taylor shifts and the tail convolutions.
+    work: usize,
+    /// Ball products of the complete residual `D P' - Σ A_j P_j`, which the
+    /// chart builds instead when the certificate is refused: every source
+    /// coefficient times every Taylor coefficient of its column, after the
+    /// same shifts and scans.
+    fallback: usize,
+    /// Upper bound on the bytes the construction holds at once.
+    bytes: usize,
+}
+
+impl Pricing {
+    /// Price rows with the shapes that [`admitted`] requires (non-empty
+    /// source polynomials). Saturating: a huge system prices above every
+    /// limit instead of wrapping.
+    fn new(p: Precision, exact: &[ExactPolynomialRow], generated: &TaylorRecurrence) -> Self {
+        let n = exact.len();
+        let order = generated.derivative.len();
+        let mut price = Self {
+            masters: n,
+            order,
+            work: n.saturating_mul(2 * order + 1),
+            fallback: n.saturating_mul(2 * order + 1),
+            ..Self::default()
+        };
+        let mut rational_bytes = 0usize;
+        let mut gaussians = |a: &[Gaussian], price: &mut Self| {
+            for value in a {
+                let bits = rational_bits(value).unwrap_or(u64::MAX);
+                price.max_rational_bits = price.max_rational_bits.max(bits);
+                rational_bytes = rational_bytes.saturating_add(
+                    usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX),
+                );
+            }
+            price.coefficients = price.coefficients.saturating_add(a.len());
+        };
+        for (row, rounded) in exact.iter().zip(&generated.rows) {
+            price.entries += row.entries.len();
+            let before = price.coefficients;
+            let (mut degree, mut multiplicities) = (0usize, 0usize);
+            for (factor, multiplicity) in &row.denominator_factors {
+                gaussians(factor, &mut price);
+                let length = factor.len();
+                degree = degree.saturating_add(length.saturating_sub(1).saturating_mul(*multiplicity));
+                multiplicities = multiplicities.saturating_add(*multiplicity);
+                price.work = price
+                    .work
+                    .saturating_add(length.saturating_mul(length).saturating_add(*multiplicity));
+                price.fallback = price.fallback.saturating_add(length.saturating_mul(length));
+            }
+            price.max_factor_degree = price.max_factor_degree.max(degree);
+            price.max_multiplicities = price.max_multiplicities.max(multiplicities);
+            let polynomials = &rounded.polynomials;
+            price.rounded = price.rounded.saturating_add(
+                polynomials.denominator.len()
+                    + polynomials.entries.iter().map(|(_, a)| a.len()).sum::<usize>(),
+            );
+            for a in std::iter::once(&row.denominator).chain(row.entries.iter().map(|(_, a)| a)) {
+                gaussians(a, &mut price);
+                let length = a.len();
+                price.max_source_len = price.max_source_len.max(length);
+                // The shift and the tail convolution; the discrepancies
+                // are charged with the rounded coefficients below.
+                price.work = price.work.saturating_add(
+                    length
+                        .saturating_mul(length)
+                        .saturating_add(length.saturating_mul(length.min(order + 1))),
+                );
+                // The shift and the residual convolution.
+                price.fallback = price.fallback.saturating_add(
+                    length
+                        .saturating_mul(length)
+                        .saturating_add(length.saturating_mul(order + 1)),
+                );
+            }
+            price.max_row_coefficients =
+                price.max_row_coefficients.max(price.coefficients - before);
+        }
+        price.work = price.work.saturating_add(price.rounded);
+        // One full working-precision ball: four MPFR numbers, each a header
+        // and its limbs plus allocator slack, and the complex wrapper (640
+        // bytes at 890 bits are charged 768).
+        let ball_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
+        // One magnitude at `MAJORANT_BITS`, likewise.
+        let majorant_bytes = MAJORANT_BITS.div_ceil(64) as usize * 8 + 64;
+        // A retained exact Gaussian rational: four integers with headers,
+        // plus the limbs counted in `rational_bytes`.
+        let gaussian_bytes = 4 * 64;
+        let s = price.coefficients;
+        let m = price.max_source_len;
+        let nm = n.saturating_mul(m);
+        // Balls alive at once: the cached exact conversions (kept on the
+        // thread for the next chart) and their translations (the fixed path
+        // translates every row before the rows are read; the enclosures
+        // keep the denominators), one row's shifts in flight (fixed-width or
+        // MPFR), the stored suffix of P and its derivative weights for every
+        // master, and one row's tail and derivative suffix.
+        let balls = s
+            .saturating_mul(2)
+            .saturating_add(price.max_row_coefficients)
+            .saturating_add(nm.saturating_add(m).saturating_mul(2));
+        // Magnitudes: the solution and derivative norms, the normalized
+        // (rounded) and discrepancy (at most the longer of the exact and
+        // rounded polynomial) norms of every term, and two tail bounds per
+        // power of every row.
+        let majorants = n
+            .saturating_mul(2 * order + 1)
+            .saturating_add(price.rounded.saturating_mul(2))
+            .saturating_add(s)
+            .saturating_add(nm.saturating_mul(2));
+        price.bytes = balls
+            .saturating_mul(ball_bytes)
+            .saturating_add(majorants.saturating_mul(majorant_bytes))
+            .saturating_add(s.saturating_mul(gaussian_bytes))
+            .saturating_add(rational_bytes);
+        price
+    }
+
+    /// Whether the certificate fits [`MAX_ESTIMATED_BYTES`] while it is
+    /// built, and costs no more word operations than the larger of
+    /// [`MAX_WORD_WORK`] and the residual convolution it replaces.
+    ///
+    /// The second test keeps the certificate from costing more than its
+    /// fallback. A source polynomial of length `L <= N + 1` costs the
+    /// certificate `L^2 + L min(L, N + 1)` operations and the residual
+    /// `L^2 + L (N + 1)`, so the test only refuses systems whose sources are
+    /// longer than their order (and above the fixed floor). The earlier
+    /// limit charged these operations against the storage cap instead
+    /// (`min(4,000,000 / limbs, 64 MiB / ball bytes)`, 87,381 at 890 bits)
+    /// and refused the two four-loop boundary systems that dominate the
+    /// five-loop D1725 fit. Measured on their captured transports (order
+    /// 240, `certificate_against_residual_on_captured_transports`):
+    ///
+    /// | masters | work    | convolution | priced  | peak RSS | certificate | residual chart |
+    /// |---------|---------|-------------|---------|----------|-------------|----------------|
+    /// | 34      | 106,948 | 1,095,501   | 12.1 MB | 7.5 MB   | 0.06 s      | 0.76 s         |
+    /// | 62      | 788,496 | 5,727,766   | 52.5 MB | 31.4 MB  | 0.37 s      | 9.6 s          |
+    ///
+    /// (peak RSS of a cold construction, exact-ball cache included).
+    fn within_limits(&self, p: Precision) -> std::result::Result<(), &'static str> {
+        let limbs = p.bits.div_ceil(64) as usize;
+        #[cfg(test)]
+        if force_admission::FORCE.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        if self.bytes > MAX_ESTIMATED_BYTES {
+            return Err("storage");
+        }
+        let words = self.work.saturating_mul(limbs);
+        if words > MAX_WORD_WORK.max(self.fallback.saturating_mul(limbs)) {
+            return Err("work");
+        }
+        Ok(())
+    }
+
+    fn trace(&self, p: Precision, reason: &str) -> serde_json::Value {
+        serde_json::json!({
+            "reason": reason,
+            "bits": p.bits,
+            "masters": self.masters,
+            "order": self.order,
+            "nnz": self.entries,
+            "coefficients": self.coefficients,
+            "rounded": self.rounded,
+            "max_row_coefficients": self.max_row_coefficients,
+            "max_source_len": self.max_source_len,
+            "max_rational_bits": self.max_rational_bits,
+            "max_factor_degree": self.max_factor_degree,
+            "max_multiplicities": self.max_multiplicities,
+            "work": self.work,
+            "fallback": self.fallback,
+            "bytes": self.bytes,
         })
-        .then_some(a.len())
+    }
+}
+
+/// Benchmarks build certificates above the limits to measure them.
+#[cfg(test)]
+pub(super) mod force_admission {
+    thread_local! {
+        pub(crate) static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub(crate) fn with<T>(f: impl FnOnce() -> T) -> T {
+        FORCE.with(|force| force.set(true));
+        let value = f();
+        FORCE.with(|force| force.set(false));
+        value
+    }
+}
+
+/// What [`admitted`] learned about the rows that the construction needs.
+struct Admission {
+    /// The longest source denominator or entry polynomial: only the last
+    /// `max_source_len` stored powers of P reach the tail at powers `N` and
+    /// above.
+    max_source_len: usize,
 }
 
 fn admitted(
@@ -354,7 +609,7 @@ fn admitted(
     center: &C,
     generated: &TaylorRecurrence,
     cancellation: &CancellationToken,
-) -> Result<std::result::Result<(), &'static str>> {
+) -> Result<std::result::Result<Admission, &'static str>> {
     let n = exact.len();
     let order = generated.derivative.len();
     if !(32..=MAX_BITS).contains(&p.bits)
@@ -368,31 +623,25 @@ fn admitted(
         return Ok(Err("shape"));
     }
 
-    // Price scans, retained magnitudes, translations and suffix convolutions
-    // by the actual topology and working limb width. Test the budget before
-    // scanning the arrays of Taylor coefficients or allocating proof storage.
-    // Charge each unit for a full ball plus overhead as a conservative
-    // storage bound. Suffixes and source rows coexist with the recurrence
-    // only while constructing the proof. The proof is released before fallback.
-    let unit_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
-    let work_limit =
-        (MAX_WORD_WORK / p.bits.div_ceil(64) as usize).min(MAX_ESTIMATED_BYTES / unit_bytes);
-    let mut work = n.saturating_mul(2 * order + 1);
+    // Check the shapes of the source rows, which bound every translation and
+    // tail, then price the storage and work by the actual topology and limb
+    // width before scanning the Taylor coefficients or allocating proof
+    // storage (see [`Pricing`]). Suffixes and source rows coexist with the
+    // recurrence only while constructing the proof; the proof is released
+    // before fallback.
     for (exact, rounded) in exact.iter().zip(&generated.rows) {
         cancellation.check()?;
         let rounded_polynomials = &rounded.polynomials;
-        if work > work_limit
-            || !bounded(&rounded.divisor, MAX_OPERAND_EXP)
+        if !bounded(&rounded.divisor, MAX_OPERAND_EXP)
             || rounded_polynomials.entries.len() != exact.entries.len()
-            || exact.entries.len() > work_limit - work
             || exact.denominator_factors.len() > MAX_SOURCE_LEN
             || exact
                 .entries
                 .iter()
                 .zip(&rounded_polynomials.entries)
-                .any(|((j, _), (k, _))| j != k)
+                .any(|((j, _), (k, _))| j != k || *j >= n)
         {
-            return Ok(Err("row_shape_or_work"));
+            return Ok(Err("row_shape"));
         }
         let mut factor_degree = 0usize;
         let mut multiplicities = 0usize;
@@ -405,7 +654,6 @@ fn admitted(
             }
             factor_degree += (length - 1) * multiplicity;
             multiplicities += multiplicity;
-            work = work.saturating_add(length * length + multiplicity);
         }
         if factor_degree >= MAX_SOURCE_LEN || multiplicities > MAX_SOURCE_LEN {
             return Ok(Err("factor_degree_or_multiplicities"));
@@ -420,21 +668,20 @@ fn admitted(
                     .map(|((_, a), (_, b))| (a, b)),
             )
         {
-            let Some(length) = source_length(exact) else {
+            if source_length(exact).is_none() {
                 return Ok(Err("source_length"));
-            };
+            }
             if rounded.is_empty()
                 || rounded.len() > MAX_SOURCE_LEN
                 || !rounded.iter().all(|a| bounded(a, MAX_OPERAND_EXP))
             {
                 return Ok(Err("rounded_shape"));
             }
-            work = work
-                .saturating_add(length * length + length * length.min(order + 1) + rounded.len());
-            if work > work_limit {
-                return Ok(Err("work_limit"));
-            }
         }
+    }
+    let price = Pricing::new(p, exact, generated);
+    if let Err(reason) = price.within_limits(p) {
+        return Ok(Err(reason));
     }
     if source::validate_inputs(p, exact, center, &generated.coefficients, 1).is_err() {
         return Ok(Err("validate_inputs"));
@@ -445,69 +692,20 @@ fn admitted(
             return Ok(Err("power_bounds"));
         }
     }
-    Ok(Ok(()))
+    Ok(Ok(Admission {
+        max_source_len: price.max_source_len,
+    }))
 }
 
-/// Sizes that [`admitted`] checks, for the transport trace of a rejection.
+/// The sizes that [`admitted`] prices, for the transport trace of a
+/// rejection.
 fn admission_profile(
     p: Precision,
     exact: &[ExactPolynomialRow],
     generated: &TaylorRecurrence,
     reason: &str,
 ) -> serde_json::Value {
-    let order = generated.derivative.len();
-    let unit_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
-    let work_limit =
-        (MAX_WORD_WORK / p.bits.div_ceil(64) as usize).min(MAX_ESTIMATED_BYTES / unit_bytes);
-    let bits = |a: &[Gaussian]| {
-        a.iter()
-            .flat_map(|value| [&value.re, &value.im])
-            .map(|value| {
-                value
-                    .numerator_ref()
-                    .significant_bits()
-                    .max(value.denominator_ref().significant_bits())
-            })
-            .max()
-            .unwrap_or(0)
-    };
-    let mut work = exact.len().saturating_mul(2 * order + 1);
-    let (mut nnz, mut max_len, mut max_bits) = (0usize, 0usize, 0u64);
-    let (mut max_factors, mut max_factor_degree, mut max_multiplicities) = (0usize, 0usize, 0usize);
-    for row in exact {
-        nnz += row.entries.len();
-        max_factors = max_factors.max(row.denominator_factors.len());
-        let (mut degree, mut multiplicities) = (0usize, 0usize);
-        for (factor, multiplicity) in &row.denominator_factors {
-            max_len = max_len.max(factor.len());
-            max_bits = max_bits.max(bits(factor));
-            degree += factor.len().saturating_sub(1) * multiplicity;
-            multiplicities += multiplicity;
-            work = work.saturating_add(factor.len() * factor.len() + multiplicity);
-        }
-        max_factor_degree = max_factor_degree.max(degree);
-        max_multiplicities = max_multiplicities.max(multiplicities);
-        for a in std::iter::once(&row.denominator).chain(row.entries.iter().map(|(_, a)| a)) {
-            let length = a.len();
-            max_len = max_len.max(length);
-            max_bits = max_bits.max(bits(a));
-            work = work.saturating_add(length * length + length * length.min(order + 1) + length);
-        }
-    }
-    serde_json::json!({
-        "reason": reason,
-        "bits": p.bits,
-        "masters": exact.len(),
-        "order": order,
-        "nnz": nnz,
-        "max_source_len": max_len,
-        "max_rational_bits": max_bits,
-        "max_factors": max_factors,
-        "max_factor_degree": max_factor_degree,
-        "max_multiplicities": max_multiplicities,
-        "work": work,
-        "work_limit": work_limit,
-    })
+    Pricing::new(p, exact, generated).trace(p, reason)
 }
 
 struct Term {
@@ -584,6 +782,8 @@ pub(super) enum GuardDecision {
 
 pub(super) struct Certificate {
     order: usize,
+    /// The longest source denominator or entry polynomial of the rows.
+    max_source_len: usize,
     guard_ranged: bool,
     division_roundoff: Float,
     rows: Vec<Row>,
@@ -685,6 +885,10 @@ thread_local! {
 #[path = "recurrence_fixed.rs"]
 mod fixed;
 
+#[cfg(test)]
+#[path = "recurrence_admission_tests.rs"]
+mod admission_tests;
+
 /// The rows of the certificate from [`fixed::rows`], or `None` where the
 /// fixed form does not apply.
 fn fixed_rows(
@@ -693,6 +897,7 @@ fn fixed_rows(
     balls: &[BallRow],
     center: &C,
     generated: &TaylorRecurrence,
+    max_source_len: usize,
     lower: bool,
     cancellation: &CancellationToken,
 ) -> Result<Option<Vec<fixed::FixedRow>>> {
@@ -701,7 +906,17 @@ fn fixed_rows(
         return Ok(None);
     }
     let order = generated.derivative.len();
-    fixed::rows(p, exact, balls, center, &generated.coefficients, order, lower, cancellation)
+    fixed::rows(
+        p,
+        exact,
+        balls,
+        center,
+        &generated.coefficients,
+        order,
+        max_source_len,
+        lower,
+        cancellation,
+    )
 }
 
 /// The Taylor shift of `a` about the stored point `center` in fixed-width
@@ -815,12 +1030,16 @@ impl Certificate {
         generated: &TaylorRecurrence,
         cancellation: &CancellationToken,
     ) -> Result<Option<Self>> {
-        if let Err(reason) = admitted(p, exact, center, generated, cancellation)? {
-            super::transport_trace::record("certificate_rejected", || {
-                admission_profile(p, exact, generated, reason)
-            });
-            return Ok(None);
-        }
+        let admission = match admitted(p, exact, center, generated, cancellation)? {
+            Ok(admission) => admission,
+            Err(reason) => {
+                super::transport_trace::record("certificate_rejected", || {
+                    admission_profile(p, exact, generated, reason)
+                });
+                return Ok(None);
+            }
+        };
+        let max_source_len = admission.max_source_len;
         let order = generated.derivative.len();
         let n = exact.len();
         let u = Float::from_raw(rug::Float::with_val(MAJORANT_BITS, 1) >> p.bits);
@@ -866,11 +1085,22 @@ impl Certificate {
                 .then_some(shifted)
         };
 
-        let y_start = order.saturating_sub(MAX_SOURCE_LEN - 1);
+        // A source coefficient of power `i < max_source_len` meets the
+        // stored powers `j >= N - i` in the tail.
+        let y_start = order.saturating_sub(max_source_len - 1);
         let q_start = y_start;
         // The translated rows and their tails in fixed-width arithmetic,
         // where it applies; otherwise MPFR balls below.
-        let mut fixed = fixed_rows(p, exact, &balls.rows, point, generated, complex_lane, cancellation)?;
+        let mut fixed = fixed_rows(
+            p,
+            exact,
+            &balls.rows,
+            point,
+            generated,
+            max_source_len,
+            complex_lane,
+            cancellation,
+        )?;
         super::transport_trace::note("fixed_rows", || f64::from(u8::from(fixed.is_some())));
         let suffix = |i| {
             generated.coefficients[y_start..]
@@ -921,7 +1151,7 @@ impl Certificate {
             };
             let mut tail = Vec::new();
             if fixed_row.is_none() {
-                tail = vec![zero.clone(); MAX_SOURCE_LEN];
+                tail = vec![zero.clone(); expanded.coefficients().len()];
                 let derivative_suffix = suffixes[i]
                     .iter()
                     .skip(1)
@@ -970,6 +1200,9 @@ impl Certificate {
                 tail_len = tail_len.max(source_len);
                 convolution_depth += 2 * source_len + 1;
                 if fixed_row.is_none() {
+                    if tail.len() < source_len {
+                        tail.resize(source_len, zero.clone());
+                    }
                     accumulate_tail(
                         &mut tail,
                         order,
@@ -1035,6 +1268,7 @@ impl Certificate {
         };
         Ok(Some(Self {
             order,
+            max_source_len,
             guard_ranged,
             division_roundoff,
             rows,
@@ -1132,7 +1366,7 @@ impl Certificate {
         let tail_scale_down = (0..self.order).fold(constant(1), |a, _| {
             a.mul_round(&radius, MAJORANT_BITS, Down)
         });
-        let l = self.order + MAX_SOURCE_LEN;
+        let l = self.order + self.max_source_len;
         // Two upward Horner operations per retained power, plus endpoint
         // reconstruction, complex width summation and the final scaling.
         let inflation = mul(&constant(2 * (2 * l + 8) as i64), &self.division_roundoff);
@@ -1701,7 +1935,8 @@ mod tests {
             let (generated, certificate) = proof(&system, &center, &initial, order)?;
             let balls = exact_balls(p, &system.exact_source_rows);
             assert!(
-                fixed_rows(p, &system.exact_source_rows, &balls.rows, &center, &generated, true,
+                fixed_rows(p, &system.exact_source_rows, &balls.rows, &center, &generated,
+                    MAX_SOURCE_LEN, true,
                     &CancellationToken::default())?.is_some()
             );
             let start = order.saturating_sub(MAX_SOURCE_LEN - 1);

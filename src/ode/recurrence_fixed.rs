@@ -9,7 +9,14 @@
 //! the one-norm bounds `|T_s|₁ <= upper` and `>= lower` instead of balls.
 //! The stored solution coefficients `P_j` are exact; the derivative weights
 //! `(j + 1) P_{j+1}` are balls of one rounded product.
-use super::{BallRow, MAJORANT_BITS, MAX_SOURCE_LEN};
+//!
+//! A tail sum receives at most one product per source coefficient of its
+//! row, and the storage limit of the admission (at least 1,008 bytes per
+//! source coefficient against 64 MiB) keeps the coefficients of a system
+//! below 2^17. With at most 17 limbs, `(L + 1) · 2 · products` stays below
+//! 2^23, far inside both the exact `Mag::integer` range (2^53) and the
+//! accumulator's [`MAX_SUM_WORK`](crate::numeric::fixed::MAX_SUM_WORK).
+use super::{BallRow, MAJORANT_BITS};
 use crate::numeric::fixed::Complex;
 use crate::numeric::fixed_ball::{self, Ball, BallSum, Mag};
 use crate::ode::source::ExactPolynomialRow;
@@ -43,6 +50,7 @@ pub(super) fn rows(
     center: &C,
     coefficients: &[Vec<C>],
     order: usize,
+    max_source_len: usize,
     lower: bool,
     cancellation: &CancellationToken,
 ) -> Result<Option<Vec<FixedRow>>> {
@@ -50,7 +58,8 @@ pub(super) fn rows(
         ($($l:literal => $a:literal),*) => {
             match (p.bits as usize).div_ceil(64) {
                 $($l => rows_width::<$l, $a>(
-                    p, exact, balls, center, coefficients, order, lower, cancellation,
+                    p, exact, balls, center, coefficients, order, max_source_len, lower,
+                    cancellation,
                 ),)*
                 _ => Ok(None),
             }
@@ -68,6 +77,7 @@ fn rows_width<const L: usize, const A: usize>(
     center: &C,
     coefficients: &[Vec<C>],
     order: usize,
+    max_source_len: usize,
     lower: bool,
     cancellation: &CancellationToken,
 ) -> Result<Option<Vec<FixedRow>>> {
@@ -84,8 +94,9 @@ fn rows_width<const L: usize, const A: usize>(
         b.guarded().then_some(b)
     };
     // The suffix of P from power `start`, exact, and the derivative weights
-    // `(j + 1) P_{j+1}` from the same power, as balls.
-    let start = order.saturating_sub(MAX_SOURCE_LEN - 1);
+    // `(j + 1) P_{j+1}` from the same power, as balls: a source coefficient
+    // of power `i < max_source_len` meets the powers `j >= N - i`.
+    let start = order.saturating_sub(max_source_len.max(1) - 1);
     let mut solution = Vec::with_capacity((order + 1 - start) * n);
     for power in &coefficients[start..=order] {
         for z in power {
@@ -142,7 +153,9 @@ fn rows_width<const L: usize, const A: usize>(
             .iter()
             .map(Vec::len)
             .fold(expanded.len(), usize::max);
-        let mut tail = [BallSum::<A>::default(); MAX_SOURCE_LEN];
+        // One sum per power below the longest translated polynomial of the
+        // row: a term `i + j - N` has `i` below that length and `j <= N`.
+        let mut tail = vec![BallSum::<A>::default(); length];
         // `+ D_i (j + 1) P_{j+1}` for derivative powers `j` up to `N - 1`.
         for (i, a) in expanded.iter().enumerate() {
             let norms = a.norms();
@@ -163,7 +176,7 @@ fn rows_width<const L: usize, const A: usize>(
         }
         let mut tail_upper = Vec::with_capacity(length);
         let mut tail_lower = Vec::with_capacity(if lower { length } else { 0 });
-        for sum in &tail[..length] {
+        for sum in &tail {
             let Some(upper) = sum.upper::<L>().to_mpfr(bits) else {
                 return Ok(None);
             };

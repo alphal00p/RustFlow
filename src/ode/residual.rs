@@ -43,8 +43,20 @@ fn mask_workspace_bytes(
     chart: &RecurrenceResidual,
     wanted: &[usize],
 ) -> u128 {
-    use super::recurrence::{MAX_BITS, MAX_ESTIMATED_BYTES, MAX_SOURCE_LEN};
+    use super::recurrence::{MAX_BITS, MAX_ESTIMATED_BYTES};
     let components = system.exact_source_rows.len() as u128;
+    // The longest source polynomial of the system (at most the admitted
+    // `MAX_SOURCE_LEN`, since the chart holds an admitted certificate).
+    let source_len = system
+        .exact_source_rows
+        .iter()
+        .flat_map(|row| {
+            std::iter::once(row.denominator.len())
+                .chain(row.entries.iter().map(|(_, a)| a.len()))
+                .chain(row.denominator_factors.iter().map(|(a, _)| a.len()))
+        })
+        .max()
+        .unwrap_or(1) as u128;
     let order = chart.coefficients.len() as u128;
     let widest = crate::series_limits::complex_bytes(Precision { bits: MAX_BITS });
     let working = crate::series_limits::complex_bytes(system.p);
@@ -52,7 +64,7 @@ fn mask_workspace_bytes(
     // still generate a derivative in every occupied column. Charge the full
     // coefficient scan and chart arrays along with row and factor copies.
     let coefficient_scan = order.saturating_mul(components).saturating_mul(widest);
-    let chart_slots = (order + MAX_SOURCE_LEN as u128 + 2).saturating_mul(components);
+    let chart_slots = (order + source_len + 2).saturating_mul(components);
     let chart_workspace = chart_slots.saturating_mul(12).saturating_mul(working);
     let placeholder_rows = components.saturating_mul(4).saturating_mul(widest);
     let copied_slots = wanted.iter().map(|&i| {
@@ -64,7 +76,7 @@ fn mask_workspace_bytes(
     let copied_sources = copied_slots.saturating_mul(8).saturating_mul(widest);
     // The recurrence admission already prices the original proof. Add the
     // guard's retained lower-tail coefficients and scalar metadata explicitly.
-    let guard_values = components.saturating_mul(MAX_SOURCE_LEN as u128 + 4).saturating_mul(widest);
+    let guard_values = components.saturating_mul(source_len + 4).saturating_mul(widest);
     (MAX_ESTIMATED_BYTES as u128)
         .saturating_add(guard_values)
         .saturating_add(coefficient_scan)

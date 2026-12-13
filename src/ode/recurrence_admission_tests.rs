@@ -1,0 +1,584 @@
+//! The recurrence certificate on long sources, high orders, many entries and
+//! wide limbs: the shapes of five-loop boundary systems that the earlier
+//! fixed limits (25 source coefficients, order 256 and a work limit that
+//! charged ball operations against a storage cap) refused.
+//!
+//! Every certificate here is checked against the exact defect over Gaussian
+//! rationals on a grid of the step disk, with the fixed-width shifts and
+//! tails and with the MPFR balls, and against the complete residual the
+//! chart builds when the certificate is refused.
+use super::*;
+use crate::ode::{CompiledSystem, DifferentialSystem};
+
+fn compile(p: Precision, x: Symbol, matrix: Vec<Vec<Atom>>) -> Result<CompiledSystem> {
+    DifferentialSystem {
+        variable: x,
+        matrix,
+    }
+    .compile(p, &Default::default())
+}
+
+fn certificate(
+    system: &CompiledSystem,
+    center: &C,
+    values: &[C],
+    order: usize,
+) -> Result<(TaylorRecurrence, Option<Certificate>)> {
+    let generated = system.taylor_recurrence(center, values, order, 1)?;
+    let certificate = Certificate::new(
+        system.p,
+        &system.exact_source_rows,
+        center,
+        &generated,
+        &CancellationToken::default(),
+    )?;
+    Ok((generated, certificate))
+}
+
+/// The same certificate in the MPFR balls.
+fn ball_certificate(
+    system: &CompiledSystem,
+    center: &C,
+    generated: &TaylorRecurrence,
+) -> Result<Option<Certificate>> {
+    FORCE_BALL_CERTIFICATE.with(|force| force.set(true));
+    let certificate = Certificate::new(
+        system.p,
+        &system.exact_source_rows,
+        center,
+        generated,
+        &CancellationToken::default(),
+    );
+    FORCE_BALL_CERTIFICATE.with(|force| force.set(false));
+    certificate
+}
+
+/// A complex two-by-two system whose source numerators have `degree + 2`
+/// coefficients over a factored denominator of degree two.
+fn long_fixture(p: Precision, degree: i64) -> Result<CompiledSystem> {
+    let x = symbol!("recurrence_admission_long::x");
+    let z = Atom::var(x);
+    let i = Atom::var(crate::family::imaginary_parameter());
+    let one = Atom::num(1);
+    compile(
+        p,
+        x,
+        vec![
+            vec![
+                (one.clone() + &i * &z + z.pow(degree) / Atom::num(3))
+                    / (one.clone() - Atom::num(2) * &z),
+                z.pow(degree - 3) * (z.clone() - &i) / Atom::num(5) + one.clone() / Atom::num(7),
+            ],
+            vec![
+                (Atom::num(2) * &z - &i) / Atom::num(7) + z.pow(degree) / Atom::num(11),
+                one / (Atom::num(2) - z),
+            ],
+        ],
+    )
+}
+
+/// A dense `n` by `n` system with one simple pole per row and numerators of
+/// `degree + 1` coefficients: `n²` entries, far above the old work limit.
+fn dense_fixture(p: Precision, n: i64, degree: i64) -> Result<CompiledSystem> {
+    let x = symbol!("recurrence_admission_dense::x");
+    let z = Atom::var(x);
+    let i = Atom::var(crate::family::imaginary_parameter());
+    let matrix = (0..n)
+        .map(|r| {
+            (0..n)
+                .map(|c| {
+                    let numerator = (0..=degree).fold(Atom::num(0), |sum, k| {
+                        let q = Atom::num(Rational::from((1 + r + 2 * c + k, 7 + k)));
+                        let q = if (r + c + k) % 3 == 0 { q * &i } else { q };
+                        sum + q * z.pow(k)
+                    });
+                    numerator / (Atom::num(r + 3) - &z)
+                })
+                .collect()
+        })
+        .collect();
+    compile(p, x, matrix)
+}
+
+/// `bounds[i] >= |defect_i(c + h)| r` for every grid point `h` with
+/// `|h| <= r`, the one-norm radius of `step`, where the defect is that of
+/// the stored Taylor polynomial in the exact rational source.
+fn assert_bounds_exact_defect(
+    system: &CompiledSystem,
+    center: &C,
+    generated: &TaylorRecurrence,
+    step: &C,
+    bounds: &[Float],
+    points: i32,
+) {
+    let n = system.exact_source_rows.len();
+    let dyadic = |a: &C| Gaussian::new(a.re.to_rational(), a.im.to_rational());
+    let zero = Gaussian::new(Rational::zero(), Rational::zero());
+    let ring = FloatField::from_rep(zero);
+    let variable = Arc::new(PolyVariable::Temporary(0));
+    let polynomial = |a| UnivariatePolynomial::from_coefficients(&ring, a, variable.clone());
+    let solutions = (0..n)
+        .map(|j| polynomial(generated.coefficients.iter().map(|v| dyadic(&v[j])).collect()))
+        .collect::<Vec<_>>();
+    let derivatives = solutions.iter().map(|s| s.derivative()).collect::<Vec<_>>();
+    let modulus_squared = |a: &Gaussian| &a.re * &a.re + &a.im * &a.im;
+    let radius = step.re.to_rational().abs() + step.im.to_rational().abs();
+    let radius_squared = &radius * &radius;
+    let c = dyadic(center);
+    for a in -points..=points {
+        for b in -points..=points {
+            if a * a + b * b > points * points {
+                continue;
+            }
+            let h = Gaussian::new(
+                &radius * &Rational::from((a as i64, points as i64)),
+                &radius * &Rational::from((b as i64, points as i64)),
+            );
+            let x = c.clone() + &h;
+            let values = solutions.iter().map(|s| s.evaluate(&h)).collect::<Vec<_>>();
+            for (index, row) in system.exact_source_rows.iter().enumerate() {
+                let denominator = polynomial(row.denominator.clone()).evaluate(&x);
+                let mut defect = derivatives[index].evaluate(&h);
+                for (j, a) in &row.entries {
+                    let numerator = polynomial(a.clone()).evaluate(&x);
+                    defect -= numerator / &denominator * &values[*j];
+                }
+                let upper = bounds[index].to_rational();
+                assert!(
+                    &upper * &upper >= modulus_squared(&defect) * &radius_squared,
+                    "row {index} at ({a}, {b})/{points}: bound below the exact defect"
+                );
+            }
+        }
+    }
+}
+
+/// The complete residual chart's bounds at `step`.
+fn residual_bounds(
+    system: &CompiledSystem,
+    center: &C,
+    generated: &TaylorRecurrence,
+    step: &C,
+) -> Result<Vec<Float>> {
+    source::ExactSourceResidual::new(
+        system.p,
+        &system.exact_source_rows,
+        center,
+        &generated.coefficients,
+        1,
+    )?
+    .defect_bounds(system.p, step, None)
+}
+
+/// The work of the earlier admission, which charged ball operations
+/// against `min(4,000,000 / limbs, 64 MiB / ball bytes)`.
+fn old_work_limit(p: Precision) -> usize {
+    let unit_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
+    (MAX_WORD_WORK / p.bits.div_ceil(64) as usize).min(MAX_ESTIMATED_BYTES / unit_bytes)
+}
+
+/// Longer sources than the old 25 coefficients at an order above the old
+/// 256, at the production limb widths and with both shift arithmetics: the
+/// certificate is admitted, bounds the exact defect, stays within a few
+/// bits of the complete residual chart, and both arithmetics agree.
+#[test]
+fn long_sources_above_the_old_order_bound_the_exact_defect() -> Result<()> {
+    for bits in [890, 933, 1024] {
+        let p = Precision { bits };
+        let system = long_fixture(p, 33)?;
+        let longest = system
+            .exact_source_rows
+            .iter()
+            .flat_map(|row| {
+                std::iter::once(row.denominator.len())
+                    .chain(row.entries.iter().map(|(_, a)| a.len()))
+            })
+            .max()
+            .unwrap();
+        assert!(longest > 25 && longest <= MAX_SOURCE_LEN, "{longest}");
+        let center = p.scale(&p.complex(1, -1), 1, 31);
+        let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+        let order = 300;
+        let (generated, fixed) = certificate(&system, &center, &initial, order)?;
+        let fixed = fixed.expect("a long source must be admitted");
+        assert_eq!(fixed.max_source_len, longest);
+        assert_eq!(fixed.order, order);
+        let balls = ball_certificate(&system, &center, &generated)?
+            .expect("the ball certificate must be admitted");
+        let step = p.scale(&p.complex(1, -1), 1, 16);
+        let fixed_bounds = fixed.bounds(p, &step).unwrap();
+        let ball_bounds = balls.bounds(p, &step).unwrap();
+        assert_bounds_exact_defect(&system, &center, &generated, &step, &fixed_bounds, 3);
+        assert_bounds_exact_defect(&system, &center, &generated, &step, &ball_bounds, 3);
+        let residual = residual_bounds(&system, &center, &generated, &step)?;
+        for ((fixed, balls), residual) in fixed_bounds.iter().zip(&ball_bounds).zip(&residual) {
+            let ratio = (fixed.clone() / balls.clone()).to_f64();
+            assert!((0.5..=1.01).contains(&ratio), "{bits} bits: fixed / ball {ratio}");
+            // Both bound the same defect; the certificate's whole-disk
+            // majorant is looser than the complete residual by a bounded
+            // factor, not by orders of magnitude.
+            let looser = (fixed.clone() / residual.clone()).to_f64().log2();
+            println!("{bits} bits: certificate / residual 2^{looser:.2}");
+            assert!(looser.abs() < 24.0, "{bits} bits: certificate / residual 2^{looser}");
+        }
+    }
+    Ok(())
+}
+
+/// A dense system whose work exceeds the old limit many times: admitted,
+/// sound, and cheaper than the convolution it replaces.
+#[test]
+fn dense_systems_above_the_old_work_limit_bound_the_exact_defect() -> Result<()> {
+    for bits in [890, 1024] {
+        let p = Precision { bits };
+        let system = dense_fixture(p, 12, 22)?;
+        let center = p.scale(&p.complex(1, -2), 1, 29);
+        let initial = (0..12)
+            .map(|k| p.scale(&p.complex(k + 1, 2 - k), 1, 5))
+            .collect::<Vec<_>>();
+        let order = 40;
+        let (generated, fixed) = certificate(&system, &center, &initial, order)?;
+        let price = Pricing::new(p, &system.exact_source_rows, &generated);
+        assert!(price.entries >= 144, "{price:?}");
+        assert!(price.work > old_work_limit(p), "{price:?}");
+        assert!(price.work < price.fallback, "{price:?}");
+        assert!(price.bytes <= MAX_ESTIMATED_BYTES, "{price:?}");
+        let fixed = fixed.expect("a dense system must be admitted");
+        let balls = ball_certificate(&system, &center, &generated)?
+            .expect("the ball certificate must be admitted");
+        let step = p.scale(&p.complex(1, 1), 1, 32);
+        let fixed_bounds = fixed.bounds(p, &step).unwrap();
+        let ball_bounds = balls.bounds(p, &step).unwrap();
+        assert_bounds_exact_defect(&system, &center, &generated, &step, &fixed_bounds, 2);
+        assert_bounds_exact_defect(&system, &center, &generated, &step, &ball_bounds, 2);
+        let residual = residual_bounds(&system, &center, &generated, &step)?;
+        for ((fixed, balls), residual) in fixed_bounds.iter().zip(&ball_bounds).zip(&residual) {
+            let ratio = (fixed.clone() / balls.clone()).to_f64();
+            assert!((0.5..=1.01).contains(&ratio), "{bits} bits: fixed / ball {ratio}");
+            let looser = (fixed.clone() / residual.clone()).to_f64().log2();
+            assert!(looser.abs() < 24.0, "{bits} bits: certificate / residual 2^{looser}");
+        }
+    }
+    Ok(())
+}
+
+/// The prediction is where a long-source, high-order certificate stops
+/// certifying: the predicted step passes, four times it fails at the aimed
+/// budget.
+#[test]
+fn predicted_radius_holds_for_long_sources() -> Result<()> {
+    let p = Precision { bits: 890 };
+    let system = long_fixture(p, 33)?;
+    let center = p.scale(&p.complex(1, -1), 1, 31);
+    let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+    let power = |k: u32| (0..k).fold(p.real(1), |x, _| x / p.real(2));
+    let tolerance = power(300);
+    let aimed = tolerance.clone() * power((-PREDICTION_MARGIN_LOG2) as u32);
+    for order in [40, 300] {
+        let (generated, certificate) = certificate(&system, &center, &initial, order)?;
+        let certificate = certificate.expect("admitted");
+        assert!(certificate.max_source_len > 25);
+        for (re, im) in [(1, 0), (0, -1), (-3, 1)] {
+            let unit = p.scale(&p.complex(re, im), 1, re.abs() + im.abs());
+            let along = |r: &Float| p.mul(&unit, &C::new(r.clone(), p.real(0)));
+            let cap = p.real(1) / p.real(4);
+            let radius = certificate
+                .predicted_radius(p, &generated.coefficients, &along(&cap), &tolerance)
+                .expect("a radius must be predicted");
+            assert!(radius < cap);
+            let at = |scale: i64, tolerance: &Float| {
+                let step = along(&(radius.clone() * p.real(scale)));
+                let values = crate::ode::evaluate_taylor(p, &generated.coefficients, &step).0;
+                certificate.certify(p, &step, &values, tolerance)
+            };
+            let case = format!("order {order}, direction ({re}, {im})");
+            assert!(at(1, &tolerance).is_some(), "{case}");
+            assert!(at(1, &aimed).is_some(), "{case}");
+            assert!(at(4, &aimed).is_none(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The width guard of a long-source certificate (its Horner allowance now
+/// counts the actual source length) agrees with the integer residual it
+/// stands in for: an acceptance fits the controller budget there, and a
+/// rejection's witness does not.
+#[test]
+fn legacy_guard_agrees_with_the_integer_residual_for_long_sources() -> Result<()> {
+    let p = Precision { bits: 890 };
+    let system = long_fixture(p, 33)?;
+    let center = p.scale(&p.complex(1, -1), 1, 31);
+    let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+    let order = 120;
+    let (generated, certificate) = certificate(&system, &center, &initial, order)?;
+    let certificate = certificate.expect("admitted");
+    assert!(certificate.guard_ranged && certificate.max_source_len > 25);
+    let integer = crate::ode::integer_residual::AdaptiveResidual::new(
+        p,
+        &system.exact_source_rows,
+        &center,
+        &generated.coefficients,
+        1,
+        &CancellationToken::default(),
+    )?;
+    let tolerance = Float::from_raw(rug::Float::with_val(p.bits, 1) >> 400i32);
+    let (mut accepted, mut rejected) = (0, 0);
+    for k in 2..=40 {
+        // Steps from 2^-2 down to 2^-40 of a unit direction.
+        let step = p.scale(&p.complex(1, -1), 1, 1_i64 << k);
+        let values = crate::ode::evaluate_taylor(p, &generated.coefficients, &step).0;
+        let decision = certificate.guard_legacy_arithmetic(
+            p,
+            &step,
+            &values,
+            &tolerance,
+            &CancellationToken::default(),
+        );
+        // A disk that reaches the pole leaves the integer residual
+        // inconclusive: it does not fit.
+        let bounds = integer
+            .defect_bounds(p, &step, Some((values.as_slice(), &tolerance)))
+            .ok();
+        let fits = bounds
+            .as_ref()
+            .is_some_and(|bounds| source::bounds_fit_budget(p, bounds, &values, &tolerance));
+        match decision {
+            GuardDecision::Accept(recurrence) => {
+                accepted += 1;
+                assert!(fits, "step 2^-{k}: accepted but the integer residual does not fit");
+                assert_eq!(recurrence.len(), 2);
+            }
+            GuardDecision::Reject { witness, budgets, .. } => {
+                rejected += 1;
+                assert!(!fits, "step 2^-{k}: rejected but the integer residual fits");
+                if let Some(bounds) = &bounds {
+                    assert!(bounds[witness] > budgets[witness], "step 2^-{k}");
+                }
+            }
+            GuardDecision::Inconclusive => {}
+        }
+        println!("step 2^-{k}: integer residual fits {fits}");
+    }
+    println!("{accepted} accepted, {rejected} rejected");
+    assert!(accepted > 0 && rejected > 0, "{accepted} accepted, {rejected} rejected");
+    Ok(())
+}
+
+/// The limits: a source of `MAX_SOURCE_LEN + 1` coefficients, an order
+/// above `MAX_ORDER` and a system above the storage limit are refused; the
+/// largest admitted source and order are not.
+#[test]
+fn admission_refuses_beyond_the_lifted_limits() -> Result<()> {
+    let p = Precision { bits: 128 };
+    let center = p.scale(&p.complex(1, -1), 1, 31);
+    let initial = [p.scale(&p.complex(2, 1), 1, 7), p.complex(-3, 2)];
+    let reason = |system: &CompiledSystem, order: usize| -> Result<Option<&'static str>> {
+        let generated = system.taylor_recurrence(&center, &initial, order, 1)?;
+        Ok(admitted(
+            p,
+            &system.exact_source_rows,
+            &center,
+            &generated,
+            &CancellationToken::default(),
+        )?
+        .err())
+    };
+    // The numerator of row one has degree + 2 coefficients.
+    let longest = long_fixture(p, MAX_SOURCE_LEN as i64 - 2)?;
+    assert_eq!(reason(&longest, 8)?, None);
+    assert_eq!(reason(&longest, MAX_ORDER)?, None);
+    assert_eq!(reason(&longest, MAX_ORDER + 1)?, Some("shape"));
+    let longer = long_fixture(p, MAX_SOURCE_LEN as i64 - 1)?;
+    assert_eq!(reason(&longer, 8)?, Some("source_length"));
+
+    // Storage: the same rows priced with ever more masters.
+    let system = dense_fixture(p, 4, 6)?;
+    let generated = system.taylor_recurrence(
+        &center,
+        &(0..4).map(|k| p.i(k + 1)).collect::<Vec<_>>(),
+        16,
+        1,
+    )?;
+    let price = Pricing::new(p, &system.exact_source_rows, &generated);
+    assert_eq!(price.within_limits(p), Ok(()));
+    let huge = Pricing {
+        bytes: MAX_ESTIMATED_BYTES + 1,
+        ..price.clone()
+    };
+    assert_eq!(huge.within_limits(p), Err("storage"));
+    let costly = Pricing {
+        work: price.fallback.max(MAX_WORD_WORK) + 1,
+        ..price
+    };
+    assert_eq!(costly.within_limits(p), Err("work"));
+    Ok(())
+}
+
+/// The pricing of a hand-sized row: every count by its definition.
+#[test]
+fn pricing_counts_the_rows() -> Result<()> {
+    let p = Precision { bits: 890 };
+    let system = long_fixture(p, 30)?;
+    let center = p.zero();
+    let order = 50;
+    let generated =
+        system.taylor_recurrence(&center, &[p.i(1), p.complex(0, 1)], order, 1)?;
+    let price = Pricing::new(p, &system.exact_source_rows, &generated);
+    let rows = &system.exact_source_rows;
+    let polynomials = rows
+        .iter()
+        .flat_map(|row| std::iter::once(&row.denominator).chain(row.entries.iter().map(|(_, a)| a)))
+        .collect::<Vec<_>>();
+    let factors = rows
+        .iter()
+        .flat_map(|row| row.denominator_factors.iter())
+        .collect::<Vec<_>>();
+    let rounded = generated
+        .rows
+        .iter()
+        .map(|row| {
+            row.polynomials.denominator.len()
+                + row.polynomials.entries.iter().map(|(_, a)| a.len()).sum::<usize>()
+        })
+        .sum::<usize>();
+    let base = 2 * (2 * order + 1);
+    let work = base
+        + factors.iter().map(|(a, k)| a.len() * a.len() + k).sum::<usize>()
+        + polynomials
+            .iter()
+            .map(|a| a.len() * a.len() + a.len() * a.len().min(order + 1))
+            .sum::<usize>()
+        + rounded;
+    let fallback = base
+        + factors.iter().map(|(a, _)| a.len() * a.len()).sum::<usize>()
+        + polynomials
+            .iter()
+            .map(|a| a.len() * a.len() + a.len() * (order + 1))
+            .sum::<usize>();
+    assert_eq!(price.masters, 2);
+    assert_eq!(price.rounded, rounded);
+    assert_eq!(price.work, work);
+    assert_eq!(price.fallback, fallback);
+    assert_eq!(
+        price.coefficients,
+        polynomials.iter().map(|a| a.len()).sum::<usize>()
+            + factors.iter().map(|(a, _)| a.len()).sum::<usize>()
+    );
+    assert_eq!(price.max_source_len, polynomials.iter().map(|a| a.len()).max().unwrap());
+    // The storage covers two balls per coefficient at the least.
+    let ball_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
+    assert!(price.bytes >= 2 * price.coefficients * ball_bytes);
+    Ok(())
+}
+
+/// Benchmark (never part of the default run): for every snapshot in
+/// `RUSTFLOW_CHART_CAPTURES` ([`crate::ode::transport_capture`]), the
+/// certificate's pricing at the boundary point and the snapshot's order, and
+/// the wall time of the certificate against the complete residual chart it
+/// replaces.
+#[test]
+#[ignore = "benchmark: set RUSTFLOW_CHART_CAPTURES to a directory of transport snapshots"]
+fn certificate_against_residual_on_captured_transports() -> Result<()> {
+    let Ok(directory) = std::env::var("RUSTFLOW_CHART_CAPTURES") else {
+        return Ok(());
+    };
+    let mut paths = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        let captured = crate::ode::transport_capture::read(&path)?;
+        let system = &captured.system;
+        let p = system.p;
+        let center = &captured.boundary.point;
+        let order = captured.options.series_order;
+        let generated = system.taylor_recurrence(center, &captured.boundary.values, order, 1)?;
+        let price = Pricing::new(p, &system.exact_source_rows, &generated);
+        // Peak resident bytes above the baseline while `f` runs (Linux:
+        // the high-water mark is reset through `clear_refs`).
+        fn peak<T>(f: impl FnOnce() -> T) -> (T, i64, i64) {
+            let status = |key: &str| -> i64 {
+                std::fs::read_to_string("/proc/self/status")
+                    .unwrap()
+                    .lines()
+                    .find(|l| l.starts_with(key))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                    .unwrap_or(0)
+                    * 1024
+            };
+            // SAFETY: returns unused heap memory to the system.
+            unsafe { libc::malloc_trim(0) };
+            let _ = std::fs::write("/proc/self/clear_refs", "5");
+            let base = status("VmRSS:");
+            let value = f();
+            (value, status("VmHWM:") - base, status("VmRSS:") - base)
+        }
+        let (bench_price, bench_peak, bench_held) = if std::env::var_os("RUSTFLOW_ADMISSION_FORCE").is_some() {
+            // Measure the construction regardless of the storage limit.
+            let (built, peak, held) = peak(|| {
+                force_admission::with(|| {
+                    Certificate::new(
+                        p,
+                        &system.exact_source_rows,
+                        center,
+                        &generated,
+                        &CancellationToken::default(),
+                    )
+                })
+            });
+            (built?.is_some(), peak, held)
+        } else {
+            (false, 0, 0)
+        };
+        let (_, residual_peak, _) = peak(|| {
+            crate::ode::integer_residual::AdaptiveResidual::new(
+                p,
+                &system.exact_source_rows,
+                center,
+                &generated.coefficients,
+                1,
+                &CancellationToken::default(),
+            )
+        });
+        println!(
+            "{}: forced certificate built={bench_price} peak {:.1} MB (held {:.1} MB) against priced {:.1} MB; residual chart peak {:.1} MB",
+            path.file_name().unwrap().to_string_lossy(),
+            bench_peak as f64 / 1e6,
+            bench_held as f64 / 1e6,
+            price.bytes as f64 / 1e6,
+            residual_peak as f64 / 1e6,
+        );
+        let start = std::time::Instant::now();
+        let certificate = Certificate::new(
+            p,
+            &system.exact_source_rows,
+            center,
+            &generated,
+            &CancellationToken::default(),
+        )?;
+        let certificate_s = start.elapsed().as_secs_f64();
+        let start = std::time::Instant::now();
+        let residual = crate::ode::integer_residual::AdaptiveResidual::new(
+            p,
+            &system.exact_source_rows,
+            center,
+            &generated.coefficients,
+            1,
+            &CancellationToken::default(),
+        )?;
+        let residual_s = start.elapsed().as_secs_f64();
+        drop(residual);
+        println!(
+            "{}: {} admitted={} certificate {certificate_s:.3} s, residual chart {residual_s:.3} s ({:.1}x); limits {:?}",
+            path.file_name().unwrap().to_string_lossy(),
+            price.trace(p, "measured"),
+            certificate.is_some(),
+            residual_s / certificate_s,
+            price.within_limits(p),
+        );
+    }
+    Ok(())
+}
