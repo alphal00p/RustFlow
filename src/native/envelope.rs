@@ -1585,19 +1585,32 @@ mod kept {
         })
     }
 
-    /// The largest box over a subset of `sectors`, taken out to be extended,
-    /// with its sectors and bounds; none if another call still holds it.
+    /// The largest box inside the box of `sectors` and `budgets` (over a
+    /// subset of the sectors, within their bounds), taken out to be extended,
+    /// with its sectors and bounds; none that another call still holds. A
+    /// larger box would raise this call's bounds to its own, and a `masters`
+    /// check on top would raise them again: kept boxes would grow by a dot
+    /// with every call.
     pub(super) fn take<const N: usize>(
         family: &[u8; 32],
         sectors: &[[bool; N]],
+        budgets: &Budgets,
     ) -> Option<(IncrementalEnvelope<N>, Vec<[bool; N]>, Budgets)> {
         with(|_, entries| {
+            let inside = |kept: &Kept<N>| {
+                kept.sectors.iter().zip(&kept.budgets).all(|(sector, bound)| {
+                    sectors
+                        .iter()
+                        .position(|s| s == sector)
+                        .is_some_and(|index| bound.0 <= budgets[index].0 && bound.1 <= budgets[index].1)
+                })
+            };
             let best = entries
                 .iter()
                 .enumerate()
                 .filter_map(|(index, entry)| {
                     let kept = entry.kept.downcast_ref::<Kept<N>>()?;
-                    (&kept.family == family && kept.sectors.iter().all(|s| sectors.contains(s)))
+                    (&kept.family == family && Arc::strong_count(&kept.state) == 1 && inside(kept))
                         .then_some((kept.state.rows, index))
                 })
                 .max()?
@@ -1717,7 +1730,7 @@ pub(super) fn reduce<const N: usize>(
     // earlier call over a subset of the sectors. Otherwise each box's own.
     let mut owned: Option<IncrementalEnvelope<N>> = None;
     let mut shared: Option<Arc<IncrementalEnvelope<N>>> = None;
-    if per_sector && let Some((state, old_sectors, old_budgets)) = kept::take::<N>(&family, sectors) {
+    if per_sector && let Some((state, old_sectors, old_budgets)) = kept::take::<N>(&family, sectors, &budgets) {
         let mut held = vec![None; sectors.len()];
         for (sector, budget) in old_sectors.iter().zip(&old_budgets) {
             let index = index_of[sector];

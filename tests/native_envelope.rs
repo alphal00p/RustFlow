@@ -632,7 +632,8 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
 
 /// A derivative round (the same family, targets with one more dot) extends
 /// the box an earlier call kept, eliminating only the new seeds' rows, and
-/// reduces exactly as the closure does; the same box again is reused.
+/// reduces exactly as the closure does; a smaller round starts afresh; the
+/// same box again is reused.
 #[test]
 fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
     let family = sunrise_with(13);
@@ -645,9 +646,13 @@ fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
     };
     let (stages, _) = reduce_both(&family, &first, options.clone());
     assert!(!stages.iter().any(|s| s.starts_with("envelope: extending")), "{stages:?}");
-    let (stages, _) = reduce_both(&family, &second, options);
+    let (stages, _) = reduce_both(&family, &second, options.clone());
     assert!(stages.iter().any(|s| s.starts_with("envelope: extending a box kept")), "{stages:?}");
     assert!(!stages.iter().any(|s| s.contains("declined")), "{stages:?}");
+    // A box larger than a call's own is not extended: with its bounds (and a
+    // `masters` check on top) kept boxes would grow with every call.
+    let (stages, _) = reduce_both(&family, &first, options);
+    assert!(!stages.iter().any(|s| s.starts_with("envelope: extending")), "{stages:?}");
     // Without `per_sector`, only the very same box is reused, as it is.
     let family = sunrise_with(17);
     let options = EnvelopeOptions::default();

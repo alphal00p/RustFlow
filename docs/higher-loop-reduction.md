@@ -259,9 +259,13 @@ With `per_sector`, every sector has its own bounds on dots and rank:
 * the `masters` check adds its dot only in the leaves' sectors and their
   subsectors, the only seeds whose rows can reach them;
 * every later box eliminates only its new seeds' rows on top of the pivots of
-  the box before, and a later call starts from a kept box over a subset of its
-  sectors (`envelope: extending a box kept from an earlier call ...`), e.g. the
-  derivative round of a family.
+  the box before, and a later call starts from a kept box inside its own box
+  (over a subset of its sectors, within its bounds: `envelope: extending a box
+  kept from an earlier call ...`), e.g. the derivative round of a family. A
+  larger kept box would raise the call's bounds to its own, and the `masters`
+  check another dot on top: on D2302, when larger boxes were taken, the
+  boundary family's boxes grew by a dot with every call, from 1,228,920 to
+  7,467,460 equations (217 s each).
 
 In any echelon form with distinct leads, the leads are the leading columns of
 the row space in the fixed column order, which are unique. So the leaves and
