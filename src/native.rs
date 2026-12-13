@@ -686,9 +686,10 @@ fn save_if_due<const N: usize>(
 fn convert_batch<const N: usize>(
     solved: rustred::solver::NumericResult<N>,
     family: &ConvertedFamily,
+    zero: &ahash::HashSet<[bool; N]>,
 ) -> Result<(Reduction, Progress)> {
     let (raw, completed) = raw_batch(solved)?;
-    Ok((convert_raw(&raw, family), completed))
+    Ok((convert_raw(&raw, family, zero), completed))
 }
 /// Keep a concrete native outcome in RustRed coordinates. Session tables
 /// store this form, so every hit is converted with the caller's own typed
@@ -738,9 +739,14 @@ fn raw_batch<const N: usize>(
     }
     Ok((parametric::memo::RawBatch { rules, residuals }, completed))
 }
+/// Convert a raw native batch to solver coordinates, omitting RHS terms whose
+/// sectors are already certified zero in `zero`. Any nonconstant coefficient
+/// denominator on an omitted term still enters `nonzero_conditions` so the
+/// reduction's domain guards stay exact.
 fn convert_raw<const N: usize>(
     raw: &parametric::memo::RawBatch<N>,
     family: &ConvertedFamily,
+    zero: &ahash::HashSet<[bool; N]>,
 ) -> Reduction {
     let mut result = Reduction::default();
     result
@@ -750,6 +756,15 @@ fn convert_raw<const N: usize>(
         let target = Integral(rule.target.to_vec());
         let mut combination = LinearCombination::new();
         for (powers, coefficient) in &rule.rhs {
+            if !coefficient.denominator.is_constant() {
+                result.nonzero_conditions.push(substitute(
+                    &coefficient.denominator.to_expression(),
+                    &family.reverse,
+                ));
+            }
+            if zero.contains(&powers.map(|n| n > 0)) {
+                continue;
+            }
             let integral = Integral(powers.to_vec());
             let converted = substitute(&coefficient.to_expression(), &family.reverse);
             // Native coefficients are already reduced rational
@@ -759,12 +774,6 @@ fn convert_raw<const N: usize>(
                 *previous = (&*previous + converted).together().cancel();
             } else {
                 combination.insert(integral, converted);
-            }
-            if !coefficient.denominator.is_constant() {
-                result.nonzero_conditions.push(substitute(
-                    &coefficient.denominator.to_expression(),
-                    &family.reverse,
-                ));
             }
         }
         combination.retain(|_, c| !c.is_zero());
@@ -886,6 +895,7 @@ fn solve<const N: usize>(
         }
     }
     let zero: Arc<[[bool; N]]> = zero.into();
+    let zero_set: ahash::HashSet<[bool; N]> = zero.iter().copied().collect();
     let mut result = Reduction::default();
     result.nonzero_conditions.extend(
         sources
@@ -1255,7 +1265,7 @@ fn solve<const N: usize>(
         while !pending.is_empty() {
             for target in pending.iter().copied().collect::<Vec<_>>() {
                 context.cancellation.check()?;
-                if zero.contains(&target.map(|n| n > 0)) {
+                if zero_set.contains(&target.map(|n| n > 0)) {
                     continue;
                 }
                 // Existing proof providers may close newly discovered internal leaves.
@@ -1339,7 +1349,7 @@ fn solve<const N: usize>(
             for target in selected {
                 context.cancellation.check()?;
                 let sector = target.map(|n| n > 0);
-                if zero.contains(&sector) {
+                if zero_set.contains(&sector) {
                     frontier_cache
                         .insert_rules(&mut result, [(Integral(target.to_vec()), BTreeMap::new())]);
                     pending.remove(&target);
@@ -1387,12 +1397,10 @@ fn solve<const N: usize>(
                             order.compare(&lhs, &rhs) == std::cmp::Ordering::Less
                         });
                         if decreasing {
-                            for (i, c) in &terms {
+                            let mut live_terms = LinearCombination::new();
+                            for (i, c) in terms {
                                 let powers: [i16; N] =
                                     i.0.as_slice().try_into().expect("bubble target arity");
-                                if !visited.contains(&powers) {
-                                    pending.insert(powers);
-                                }
                                 let rational: RationalPolynomial<IntegerRing, u16> = c
                                     .try_to_rational_polynomial(&Q, &Z, None)
                                     .map_err(native_error)?;
@@ -1401,9 +1409,16 @@ fn solve<const N: usize>(
                                         .nonzero_conditions
                                         .push(rational.denominator.to_expression());
                                 }
+                                if zero_set.contains(&powers.map(|n| n > 0)) {
+                                    continue;
+                                }
+                                if !visited.contains(&powers) {
+                                    pending.insert(powers);
+                                }
+                                live_terms.insert(i, c);
                             }
                             frontier_cache
-                                .insert_rules(&mut result, [(Integral(target.to_vec()), terms)]);
+                                .insert_rules(&mut result, [(Integral(target.to_vec()), live_terms)]);
                             pending.remove(&target);
                             visited.insert(target);
                             save_if_due(
@@ -1465,6 +1480,7 @@ fn solve<const N: usize>(
                                 stats: Default::default(),
                             },
                             family,
+                            &zero_set,
                         )?;
                         for terms in batch.rules.values() {
                             for integral in terms.keys() {
@@ -1555,6 +1571,7 @@ fn solve<const N: usize>(
                                 stats: Default::default(),
                             },
                             family,
+                            &zero_set,
                         )?;
                         let conditions = applied
                             .conditions
@@ -1738,7 +1755,9 @@ fn solve<const N: usize>(
                             && let Some(hit) = memo.batch_lookup(solver.ordering(), key)
                         {
                             let batch = match hit {
-                                parametric::memo::BatchHit::Exact(raw) => convert_raw(&raw, family),
+                                parametric::memo::BatchHit::Exact(raw) => {
+                                    convert_raw(&raw, family, &zero_set)
+                                }
                                 // RustRed lists unsolved cases in descending order.
                                 parametric::memo::BatchHit::NoRule => Reduction {
                                     residuals: key
@@ -1790,7 +1809,7 @@ fn solve<const N: usize>(
                         let solved = solved.map_err(native_error)?;
                         let elapsed = solved.stats.elapsed;
                         let (raw, completed) = raw_batch(solved)?;
-                        let batch = convert_raw(&raw, family);
+                        let batch = convert_raw(&raw, family, &zero_set);
                         let fresh = key
                             .zip(permit)
                             .map(|(key, permit)| (key, raw, elapsed, permit));
@@ -2512,6 +2531,7 @@ fn prune_zero_leaves<const N: usize>(
     pending: &mut BTreeSet<[i16; N]>,
     context: &RunContext,
 ) -> Result<()> {
+    let zero: ahash::HashSet<[bool; N]> = zero.iter().copied().collect();
     let mut certified = Vec::new();
     for integral in frontier.iter() {
         context.cancellation.check()?;
@@ -4258,6 +4278,63 @@ mod tests {
             structural_frontier(&reduction, &powers, &context),
             Err(Error::IncompleteReduction(_))
         ));
+    }
+
+    #[test]
+    fn convert_raw_omits_certified_zero_terms_and_keeps_their_guards() {
+        let s = parse!("convert_raw_zero::s");
+        let gram = vec![vec![s.clone()]];
+        let family = IntegralFamily {
+            name: "convert_raw_zero_bubble".into(),
+            loops: vec!["l".into()],
+            external: vec!["p".into()],
+            external_gram: gram.clone(),
+            propagators: vec![
+                crate::Propagator::quadratic(&[1], &[0], Atom::new(), &gram).unwrap(),
+                crate::Propagator::quadratic(&[1], &[1], Atom::new(), &gram).unwrap(),
+            ],
+            physical_propagators: 2,
+            epsilon: symbol!("convert_raw_zero::eps"),
+            dimension: 4,
+        };
+        let converted = family.convert().unwrap();
+        let ctx = converted.family.coefficient_context();
+        let s_coeff = converted.family.external_gram()[0][0].clone();
+        let live_coeff = &ctx.one() / &(&s_coeff + &ctx.integer(1));
+        let zero_coeff = &(&s_coeff + &ctx.integer(2)) / &(&s_coeff + &ctx.integer(3));
+        let raw = parametric::memo::RawBatch {
+            rules: vec![
+                parametric::memo::RawRule {
+                    target: [2, 1],
+                    rhs: vec![([1, 1], live_coeff), ([2, 0], zero_coeff.clone())],
+                },
+                parametric::memo::RawRule {
+                    target: [1, 2],
+                    rhs: vec![([0, 2], zero_coeff)],
+                },
+            ],
+            residuals: Vec::new(),
+        };
+        let zero = ahash::HashSet::from_iter([[true, false], [false, true]]);
+        let converted_batch = convert_raw(&raw, &converted, &zero);
+        assert_eq!(
+            converted_batch.rules[&Integral(vec![2, 1])]
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&Integral(vec![1, 1])]
+        );
+        assert!(converted_batch.rules[&Integral(vec![1, 2])].is_empty());
+        let has_guard = |expected: Atom| {
+            converted_batch
+                .nonzero_conditions
+                .iter()
+                .any(|c| (c - &expected).together().cancel().is_zero())
+        };
+        assert!(has_guard(&s + Atom::num(1)), "missing live denominator guard");
+        assert!(
+            has_guard(&s + Atom::num(3)),
+            "missing denominator guard from omitted zero-sector term"
+        );
     }
 
     #[test]
