@@ -222,8 +222,28 @@ fn assert_same_normalization(system: &DifferentialSystem, label: &str) -> bool {
     assert_same_normalization_within(system, label, 32)
 }
 
+/// The whole-matrix normalization (the reference switch
+/// [`super::WHOLE_MATRIX`]) against the original one; a system of several
+/// strongly connected components also takes the block normalization, which
+/// must be the source's change of basis to a Fuchsian system (counted in
+/// [`ON_FRACTIONS`] once, with the whole-matrix one).
 fn assert_same_normalization_within(system: &DifferentialSystem, label: &str, budget: usize) -> bool {
-    match (system.fuchsian_form(budget), original_fuchsian_form(system, budget)) {
+    if let Some(read) = fractions(system)
+        && components(&read).len() > 1
+        && let Ok((normal, t)) = {
+            let blocks = system.fuchsian_form(budget);
+            ON_FRACTIONS.with(|count| count.set(count.get() - 1));
+            blocks
+        }
+    {
+        assert_eq!(system.change_basis(&t).unwrap().matrix, normal.matrix, "{label}: blocks");
+        let normal = fractions(&normal).unwrap();
+        assert!(normal.iter().flatten().all(|f| order_of(f) >= -1), "{label}: blocks");
+    }
+    let whole = super::WHOLE_MATRIX.with(|flag| flag.replace(true));
+    let normalized = system.fuchsian_form(budget);
+    super::WHOLE_MATRIX.with(|flag| flag.set(whole));
+    match (normalized, original_fuchsian_form(system, budget)) {
         (Ok((normal, t)), Ok((expected, expected_t))) => {
             assert_eq!(normal.variable, expected.variable, "{label}");
             assert_identical(&normal.matrix, &expected.matrix, label);

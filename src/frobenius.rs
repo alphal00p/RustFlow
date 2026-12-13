@@ -28,6 +28,8 @@ mod reuse_adversarial_tests;
 mod projection_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod block_preparation_tests;
 mod recurrence;
 pub(crate) mod stream;
 mod streaming;

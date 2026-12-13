@@ -12,7 +12,10 @@
 //! first) at the ends named in `RUSTFLOW_FROBENIUS_BENCH_ENDS` (default
 //! `zero,infinity`), printing the time of every stage, the resident-set
 //! growth and a digest of the prepared object: a digest equal across
-//! revisions means identical preparations.
+//! revisions means identical preparations. `RUSTFLOW_FROBENIUS_BENCH_POLICY`
+//! selects the normalization: `shear` (the default: blocks, a diagonal
+//! shearing of the off-diagonal poles), `sylvester` (blocks, unipotent
+//! off-diagonal gauges) or `whole` (whole-matrix balances).
 use super::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -133,6 +136,12 @@ fn bench_cached_frobenius_preparations() {
     if std::env::var_os("RUSTFLOW_FROBENIUS_BENCH_ATOMS").is_some() {
         super::ATOM_EIGENSPACES.with(|flag| flag.set(true));
     }
+    match std::env::var("RUSTFLOW_FROBENIUS_BENCH_POLICY").as_deref() {
+        Ok("whole") => crate::normalize::WHOLE_MATRIX.with(|flag| flag.set(true)),
+        Ok("sylvester") => crate::normalize::OFF_DIAGONAL
+            .with(|flag| flag.set(crate::normalize::OffDiagonal::Sylvester)),
+        _ => {}
+    }
     let ends = std::env::var("RUSTFLOW_FROBENIUS_BENCH_ENDS")
         .unwrap_or_else(|_| "zero,infinity".into());
     let mut done = 0;
@@ -155,9 +164,10 @@ fn bench_cached_frobenius_preparations() {
             let hwm = status_kib("VmHWM:").unwrap_or(0);
             let digest = match &prepared {
                 Ok(prepared) => format!(
-                    "{} bytes(source,normal,transformation,chains)={:?}",
+                    "{} bytes(source,normal,transformation,chains)={:?} {}",
                     preparation_digest(prepared),
-                    preparation_bytes(prepared)
+                    preparation_bytes(prepared),
+                    preparation_shape(prepared)
                 ),
                 Err(error) => format!("error: {error}"),
             };
@@ -172,6 +182,38 @@ fn bench_cached_frobenius_preparations() {
             }
         }
     }
+}
+
+/// The blocks of the normal system (count and largest), the source's
+/// blocks, the transformation's lowest and highest Laurent orders at zero
+/// (a shearing's powers are its highest), and the exponents' span.
+pub(crate) fn preparation_shape(prepared: &PreparedFrobenius) -> String {
+    let largest = |blocks: &[Vec<usize>]| blocks.iter().map(Vec::len).max().unwrap_or(0);
+    let source = prepared.source.blocks().unwrap_or_default();
+    let orders = crate::normalize::fractions(&DifferentialSystem {
+        variable: prepared.source.variable,
+        matrix: prepared.transformation.clone(),
+    })
+    .map(|t| {
+        let orders = t.iter().flatten().filter(|f| !f.is_zero()).map(crate::normalize::order_of);
+        let (low, high) = orders.fold((i64::MAX, i64::MIN), |(l, h), o| (l.min(o), h.max(o)));
+        format!("{low}..{high}")
+    })
+    .unwrap_or_else(|| "atoms".into());
+    let exponents = prepared
+        .eigenspaces
+        .iter()
+        .filter_map(|space| Rational::try_from(space.exponent.as_view()).ok())
+        .map(|q| q.to_f64())
+        .collect::<Vec<_>>();
+    let span = exponents.iter().cloned().fold(f64::MIN, f64::max) - exponents.iter().cloned().fold(f64::MAX, f64::min);
+    format!(
+        "blocks(normal)={}x<={} blocks(source)={}x<={} transformation_orders={orders} exponent_span={span:.2}",
+        prepared.blocks.len(),
+        largest(&prepared.blocks),
+        source.len(),
+        largest(&source),
+    )
 }
 
 fn atom_bytes(a: &Atom) -> usize {

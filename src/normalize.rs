@@ -21,6 +21,10 @@ mod nilpotent_candidate_tests;
 #[path = "normalize_fraction_tests.rs"]
 mod fraction_tests;
 
+#[cfg(test)]
+#[path = "normalize_block_tests.rs"]
+pub(crate) mod block_tests;
+
 #[path = "normalize_typed.rs"]
 mod typed;
 
@@ -526,8 +530,49 @@ fn diagonal_on_fractions(
         return None;
     }
     let diagonal = domain.read_matrix(&diagonal_of(&shifts, x))?;
-    let normal = change_on_fractions(domain, a, &diagonal)?;
+    let normal = shear_on_fractions(domain, a, &shifts, x)?;
     Some((normal, diagonal))
+}
+
+/// The connection of `a` in the basis `diag(x^shifts)`, which
+/// [`change_on_fractions`] gives: `a[i][j] x^(s_j - s_i)`, less `s_i / x`
+/// on the diagonal. The same values, without the inverse and the products.
+fn shear_on_fractions(
+    domain: &Fractions,
+    a: &[Vec<Fraction>],
+    shifts: &[i64],
+    x: &Atom,
+) -> Option<Vec<Vec<Fraction>>> {
+    if shifts.iter().all(|&s| s == 0) {
+        return Some(a.to_vec());
+    }
+    let mut powers = std::collections::BTreeMap::new();
+    let mut power = |e: i64| -> Option<Fraction> {
+        if let Some(f) = powers.get(&e) {
+            return Some(Fraction::clone(f));
+        }
+        let f = domain.read(&x.clone().pow(e))?;
+        powers.insert(e, f.clone());
+        Some(f)
+    };
+    let mut normal = Vec::with_capacity(a.len());
+    for (i, row) in a.iter().enumerate() {
+        let mut out = Vec::with_capacity(row.len());
+        for (j, f) in row.iter().enumerate() {
+            let mut value = if f.is_zero() || shifts[i] == shifts[j] {
+                f.clone()
+            } else {
+                domain.mul(f, &power(shifts[j] - shifts[i])?)
+            };
+            if i == j && shifts[i] != 0 {
+                let pole = domain.read(&(Atom::num(shifts[i]) / x))?;
+                value = domain.sub(&value, &pole);
+            }
+            out.push(value);
+        }
+        normal.push(out);
+    }
+    Some(normal)
 }
 
 /// A projector `P = U V` of rational numbers with `V U = I` (so `P² = P`),
@@ -745,9 +790,10 @@ thread_local! {
     pub(crate) static DENSE_BALANCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// [`DifferentialSystem::fuchsian_form`] of a system whose entries are the
-/// fractions `a` of `variable`, kept as fractions from one balance to the
-/// next: atoms are written once, for the result. The atom loop already
+/// The whole-matrix Moser normalization of the system whose entries are
+/// the fractions `a`, kept as fractions from one balance to the next: the
+/// normal system and its transformation, as fractions (atoms are written
+/// once, for the result of [`fuchsian_on_fractions`]). The atom loop already
 /// changed basis on these fractions and wrote each intermediate system and
 /// transformation as the normalized atoms of their values, which depend
 /// only on the values; every order, rank, chain, projector and balance is
@@ -755,13 +801,16 @@ thread_local! {
 /// transformation are the same. `None` if a balance leaves the fractions or
 /// a change of basis is singular (neither happens: balances are rational
 /// numbers and their quotients by the variable, and invertible); the atom
-/// loop then normalizes from the start.
-fn fuchsian_on_fractions(
-    variable: Symbol,
+/// loop then normalizes from the start. `diagonal_tried`: the caller found
+/// no diagonal shearing of `a`, so the first iteration does not look again.
+fn moser_on_fractions(
+    domain: &Fractions,
+    x: &Atom,
     mut a: Vec<Vec<Fraction>>,
     max_balances: usize,
+    diagonal_tried: bool,
     check: &dyn Fn() -> Result<()>,
-) -> Option<Result<(DifferentialSystem, Vec<Vec<Atom>>)>> {
+) -> Option<Result<(Vec<Vec<Fraction>>, Vec<Vec<Fraction>>)>> {
     macro_rules! attempt {
         ($result:expr) => {
             match $result {
@@ -770,23 +819,17 @@ fn fuchsian_on_fractions(
             }
         };
     }
-    let domain = Fractions::of_symbol(&[], variable)?;
+    let domain = domain;
     let n = a.len();
-    let x = Atom::var(variable);
     let mut transformation = domain.read_matrix(&identity(n))?;
-    let constants = BalanceConstants::new(&domain, &x)?;
+    let constants = BalanceConstants::new(domain, x)?;
     for iteration in 0..=max_balances {
         attempt!(check());
         let t = now();
-        if let Some((normal, diagonal)) = diagonal_on_fractions(&domain, &a, &x) {
-            let transformation = domain.matmul(&transformation, &diagonal);
-            return Some(Ok((
-                DifferentialSystem {
-                    variable,
-                    matrix: Fractions::write_matrix(&normal),
-                },
-                Fractions::write_matrix(&transformation),
-            )));
+        if (iteration > 0 || !diagonal_tried)
+            && let Some((normal, diagonal)) = diagonal_on_fractions(domain, &a, x)
+        {
+            return Some(Ok((normal, domain.matmul(&transformation, &diagonal))));
         }
         trace(|| format!("iteration {iteration}: diagonal attempt failed"), t);
         if iteration == max_balances {
@@ -796,6 +839,16 @@ fn fuchsian_on_fractions(
         trace(|| format!("iteration {iteration}: leading order {order}, {}", typed::sizes(&a, &coefficient)), t);
         let rank = typed::rank(&coefficient);
         trace(|| format!("iteration {iteration}: rank {rank}"), t);
+        if kernel_balances()
+            && let Some((next, balance, new_rank)) =
+                kernel_balance(domain, &constants, &a, &coefficient, order, rank)
+        {
+            attempt!(check());
+            transformation = transform(domain, &constants, &transformation, &balance);
+            a = next;
+            trace(|| format!("iteration {iteration}: kernel balance, rank {rank} -> {new_rank}"), t);
+            continue;
+        }
         let chains = attempt!(typed::nilpotent_chains(&coefficient));
         trace(|| format!("iteration {iteration}: chains, {} digits", typed::bits(chains.iter().flatten().flatten())), t);
         let (jordan, starts) = typed::jordan_of(&chains, n);
@@ -805,7 +858,7 @@ fn fuchsian_on_fractions(
         for mask in 1..chain_subsets(&chains) {
             attempt!(check());
             let projector = typed::chain_projector(&jordan, &inverse, &starts, mask);
-            let (candidate, balance) = balanced(&domain, &constants, &a, &projector, &x)?;
+            let (candidate, balance) = balanced(domain, &constants, &a, &projector, x)?;
             let (new_order, new_leading) = typed::leading(&candidate);
             let new_rank = if new_order >= -1 {
                 0
@@ -821,7 +874,7 @@ fn fuchsian_on_fractions(
         if best.is_none() {
             let subleading = typed::coefficients(&a, order + 1);
             let projector = attempt!(typed::refined_projector(&chains, &subleading));
-            let (candidate, balance) = balanced(&domain, &constants, &a, &projector, &x)?;
+            let (candidate, balance) = balanced(domain, &constants, &a, &projector, x)?;
             let (new_order, new_leading) = typed::leading(&candidate);
             let new_rank = if new_order >= -1 {
                 0
@@ -837,13 +890,570 @@ fn fuchsian_on_fractions(
                 "Moser projector did not reduce the singular rank".into(),
             )));
         };
-        transformation = transform(&domain, &constants, &transformation, &balance);
+        transformation = transform(domain, &constants, &transformation, &balance);
         a = next;
         trace(|| format!("iteration {iteration}: balanced"), t);
     }
     Some(Err(Error::Limit(
         "Fuchsian normalization balance budget exhausted".into(),
     )))
+}
+
+/// [`DifferentialSystem::fuchsian_form`] of a system whose entries are the
+/// fractions `a` of `variable`, within `max_balances` balances (per diagonal
+/// block), or within [`balance_budget`] of each system it normalizes when
+/// `None`. A system a diagonal shearing makes Fuchsian takes that shearing.
+/// Otherwise, when the graph of `a` (an edge `i -> j` for every nonzero
+/// `a[i][j]`, `i != j`) has several strongly connected components, the
+/// system is normalized block by block ([`fuchsian_by_blocks`]): a
+/// Feynman-integral system is block triangular by sector, and Moser
+/// balances of the whole matrix would mix its blocks. A system of one
+/// component takes the whole-matrix balances ([`moser_on_fractions`]),
+/// unchanged. `None` where [`moser_on_fractions`] returns `None`.
+fn fuchsian_on_fractions(
+    variable: Symbol,
+    a: Vec<Vec<Fraction>>,
+    max_balances: Option<usize>,
+    check: &dyn Fn() -> Result<()>,
+) -> Option<Result<(DifferentialSystem, Vec<Vec<Atom>>)>> {
+    let domain = Fractions::of_symbol(&[], variable)?;
+    let x = Atom::var(variable);
+    let t = now();
+    let normalized = if let Some(found) = diagonal_on_fractions(&domain, &a, &x) {
+        Ok(found)
+    } else {
+        let blocks = components(&a);
+        trace(|| format!("{} blocks, largest {}", blocks.len(), blocks.iter().map(Vec::len).max().unwrap_or(0)), t);
+        if blocks.len() > 1 && !whole_matrix() {
+            fuchsian_by_blocks(&domain, &x, &a, &blocks, max_balances, check)?
+        } else {
+            let budget = max_balances.unwrap_or_else(|| balance_budget(&a, MINIMUM_BALANCES));
+            moser_on_fractions(&domain, &x, a, budget, true, check)?
+        }
+    };
+    Some(normalized.map(|(normal, transformation)| {
+        (
+            DifferentialSystem {
+                variable,
+                matrix: Fractions::write_matrix(&normal),
+            },
+            Fractions::write_matrix(&transformation),
+        )
+    }))
+}
+
+/// The strongly connected components of the graph of `a` (an edge `i -> j`
+/// for every nonzero `a[i][j]`, `i != j`), each in increasing order, in
+/// reverse topological order (Tarjan's): a nonzero `a[i][j]` has the
+/// component of `j` no later than that of `i`, so `a` is block lower
+/// triangular in this order.
+pub(crate) fn components(a: &[Vec<Fraction>]) -> Vec<Vec<usize>> {
+    let n = a.len();
+    let successors = a
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .filter(|&(j, f)| j != i && !f.is_zero())
+                .map(|(j, _)| j)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let unvisited = usize::MAX;
+    let (mut index, mut low) = (vec![unvisited; n], vec![0usize; n]);
+    let mut on_stack = vec![false; n];
+    let (mut stack, mut components) = (Vec::new(), Vec::new());
+    let mut next = 0;
+    for root in 0..n {
+        if index[root] != unvisited {
+            continue;
+        }
+        // Iterative depth-first search: (node, next successor position).
+        let mut frames = vec![(root, 0usize)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&mut (v, ref mut position)) = frames.last_mut() {
+            if let Some(&w) = successors[v].get(*position) {
+                *position += 1;
+                if index[w] == unvisited {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    frames.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut component = Vec::new();
+                loop {
+                    let w = stack.pop().expect("v is on the stack");
+                    on_stack[w] = false;
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                component.sort_unstable();
+                components.push(component);
+            }
+        }
+    }
+    components
+}
+
+/// How [`fuchsian_by_blocks`] removes the poles of order two and more left
+/// in its off-diagonal blocks once its diagonal blocks are Fuchsian, a
+/// choice of the tests and the preparation bench. Production takes the
+/// shearing: on D2302's 62-master system (`e0b892c371bd`) it prepares the
+/// end at zero in 2.2 s instead of 4.2 s, with a normal form of 1.13 MB
+/// instead of 1.46 MB, and its basis evaluates as fast and as accurately
+/// (`frobenius::block_preparation_tests`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OffDiagonal {
+    /// Unipotent block gauges `I + B / x^k` ([`sylvester_on_fractions`]),
+    /// then a diagonal shearing of what resonances leave.
+    Sylvester,
+    /// A diagonal shearing of every remaining pole (the default).
+    Shear,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The off-diagonal policy of block normalizations on this thread: the
+    /// tests and the preparation bench compare them.
+    pub(crate) static OFF_DIAGONAL: std::cell::Cell<OffDiagonal> =
+        const { std::cell::Cell::new(OffDiagonal::Shear) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether normalizations on this thread take the original whole-matrix
+    /// balances: no blocks and no kernel balances ([`kernel_balance`]),
+    /// even for a system of several blocks. The reference of the tests and
+    /// the preparation bench.
+    pub(crate) static WHOLE_MATRIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn kernel_balances() -> bool {
+    !whole_matrix()
+}
+
+/// A Moser balance by a projector onto part of the kernel of the leading
+/// coefficient `A0` (order `order <= -2`, rank `rank`) along a coordinate
+/// complement, if one lowers the rank: the system after it and the balance.
+///
+/// With the reduced kernel basis `u_1..u_d` of `A0` (`u_k` is one at its
+/// free index `f_k` and zero at the others), `P = sum_k u_k e_(f_k)^T` over
+/// any subset of the `k` is a projector (`e_(f_j)^T u_k = delta_jk`) whose
+/// image `A0` annihilates. The balance `I - P + P/x` then keeps the order
+/// (the coefficient of `x^(order-1)`, `(I - P) A0 P`, vanishes) and its new
+/// leading coefficient is `(I - P)(A0 + A1 P)`, with `A1` the coefficient
+/// of `x^(order+1)`: every candidate is screened on rational numbers before
+/// a balance is applied. The candidates are the whole kernel and each
+/// `u_k` alone; the one of least new rank wins, if it is below `rank`.
+///
+/// Its entries are those of the kernel basis, where the chain projectors
+/// `J E J^-1` of [`typed::chain_projector`] and [`typed::refined_projector`]
+/// carry the inverse of the whole Jordan basis: on a 28-master block of
+/// D2302 their coefficients grew by thousands of digits per balance. The
+/// balance is applied and checked as any other: the result is the system's
+/// change of basis by it whatever the choice, and only a lower (order,
+/// rank) is accepted, so Moser's bound still holds.
+fn kernel_balance(
+    domain: &Fractions,
+    constants: &BalanceConstants,
+    a: &[Vec<Fraction>],
+    leading: &[Vec<Rational>],
+    order: i64,
+    rank: usize,
+) -> Option<(Vec<Vec<Fraction>>, Balance, usize)> {
+    use algebra::rational_eigen as q;
+    let n = a.len();
+    let kernel = q::nullspace(leading.to_vec());
+    if kernel.is_empty() || order >= -1 {
+        return None;
+    }
+    // An index where `u_k` is one and every other vector zero, so
+    // `e_(f_j)^T u_k = delta_jk`: its free index at least (no balance
+    // otherwise).
+    let free = (0..kernel.len())
+        .map(|k| {
+            (0..n).find(|&i| {
+                kernel[k][i].is_one() && kernel.iter().enumerate().all(|(l, u)| l == k || u[i].is_zero())
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let subleading = typed::coefficients(a, order + 1);
+    // A1 u_k for every k, once.
+    let images = kernel.iter().map(|u| q::apply(&subleading, u)).collect::<Vec<_>>();
+    let new_rank = |subset: &[usize]| -> usize {
+        // (I - P)(A0 + A1 P): P M = sum_k u_k M[f_k, :].
+        let mut m = leading.to_vec();
+        for &k in subset {
+            for i in 0..n {
+                if !images[k][i].is_zero() {
+                    m[i][free[k]] = &m[i][free[k]] + &images[k][i];
+                }
+            }
+        }
+        let rows = subset.iter().map(|&k| m[free[k]].clone()).collect::<Vec<_>>();
+        for (&k, row) in subset.iter().zip(&rows) {
+            for i in 0..n {
+                if kernel[k][i].is_zero() {
+                    continue;
+                }
+                for j in 0..n {
+                    if !row[j].is_zero() {
+                        m[i][j] = &m[i][j] - &(&kernel[k][i] * &row[j]);
+                    }
+                }
+            }
+        }
+        typed::rank(&m)
+    };
+    let all = (0..kernel.len()).collect::<Vec<_>>();
+    let mut best: Option<(usize, Vec<usize>)> = None;
+    for subset in std::iter::once(all.clone()).chain(all.iter().map(|&k| vec![k])) {
+        let r = new_rank(&subset);
+        if r < rank && best.as_ref().is_none_or(|(old, _)| r < *old) {
+            best = Some((r, subset));
+            if r == 0 {
+                break;
+            }
+        }
+    }
+    let (r, subset) = best?;
+    let u = (0..n)
+        .map(|i| subset.iter().map(|&k| kernel[k][i].clone()).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let v = subset
+        .iter()
+        .map(|&k| (0..n).map(|j| Rational::from(i64::from(j == free[k]))).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let p = LowRank {
+        u: domain.read_matrix(&q::write(&u))?,
+        v: domain.read_matrix(&q::write(&v))?,
+    };
+    let candidate = balance_on_fractions(domain, constants, a, &p);
+    // Accept only what the screening promised: the same order and a lower
+    // rank, or a higher order.
+    let (new_order, new_leading) = typed::leading(&candidate);
+    let checked = if new_order >= -1 { 0 } else { typed::rank(&new_leading) };
+    ((-new_order, checked) < (-order, rank)).then_some((candidate, Balance::Projector(p), r))
+}
+
+fn whole_matrix() -> bool {
+    #[cfg(test)]
+    return WHOLE_MATRIX.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(test)]
+fn off_diagonal() -> OffDiagonal {
+    OFF_DIAGONAL.with(std::cell::Cell::get)
+}
+
+/// The rows `rows` and columns `columns` of `a`.
+fn sub_matrix(a: &[Vec<Fraction>], rows: &[usize], columns: &[usize]) -> Vec<Vec<Fraction>> {
+    rows.iter()
+        .map(|&i| columns.iter().map(|&j| a[i][j].clone()).collect())
+        .collect()
+}
+
+/// The normalization of a system whose graph has the strongly connected
+/// components `blocks` ([`components`], so `a` is block lower triangular in
+/// their order), with `T = T_D G S` for
+/// * `T_D = diag(T_1, ..., T_K)`: each diagonal block `A_pp` whose pole has
+///   order two or more is normalized alone by Moser's balances
+///   ([`moser_on_fractions`], within `max_balances` or its own
+///   [`balance_budget`]); a block `p` becomes Fuchsian, `T_p^-1 (A_pp T_p -
+///   T_p')`, and an off-diagonal block `(p, q)` becomes `T_p^-1 A_pq T_q`.
+///   A zero block stays zero, so the system stays block lower triangular
+///   with the same blocks.
+/// * `G`, only under the tests' [`OffDiagonal::Sylvester`]: unipotent
+///   gauges `I + B x^-k` in off-diagonal blocks, which remove their poles
+///   of order two and more without moving any exponent
+///   ([`sylvester_on_fractions`]).
+/// * `S = diag(x^s)`: a diagonal shearing of the off-diagonal poles of
+///   order two and more (of those left by resonances under the gauges).
+///   With Fuchsian diagonal blocks and an acyclic block graph it always
+///   exists.
+///
+/// An error of a diagonal block (an irreducibly irregular block, an
+/// exhausted budget) is the result.
+fn fuchsian_by_blocks(
+    domain: &Fractions,
+    x: &Atom,
+    a: &[Vec<Fraction>],
+    blocks: &[Vec<usize>],
+    max_balances: Option<usize>,
+    check: &dyn Fn() -> Result<()>,
+) -> Option<Result<(Vec<Vec<Fraction>>, Vec<Vec<Fraction>>)>> {
+    macro_rules! attempt {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            }
+        };
+    }
+    let n = a.len();
+    let t = now();
+    // Step A: the diagonal blocks, each with its transformation and inverse
+    // (none when the block is Fuchsian already).
+    let mut forms = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        attempt!(check());
+        let sub = sub_matrix(a, block, block);
+        if sub.iter().flatten().all(|f| order_of(f) >= -1) {
+            forms.push((sub, None));
+            continue;
+        }
+        let budget = max_balances.unwrap_or_else(|| balance_budget(&sub, MINIMUM_BALANCES));
+        let (normal, transformation) = attempt!(moser_on_fractions(domain, x, sub, budget, false, check)?);
+        let inverse = domain.inverse(transformation.clone())?;
+        forms.push((normal, Some((transformation, inverse))));
+    }
+    trace(
+        || {
+            format!(
+                "normalized {} of {} diagonal blocks",
+                forms.iter().filter(|(_, t)| t.is_some()).count(),
+                blocks.len()
+            )
+        },
+        t,
+    );
+    // Step B: the block-diagonal change of basis.
+    let mut b = vec![vec![domain.zero(); n]; n];
+    let mut transformation = vec![vec![domain.zero(); n]; n];
+    for (p, rows) in blocks.iter().enumerate() {
+        attempt!(check());
+        let (normal, form) = &forms[p];
+        for (k, &i) in rows.iter().enumerate() {
+            for (l, &j) in rows.iter().enumerate() {
+                b[i][j] = normal[k][l].clone();
+                transformation[i][j] = match form {
+                    Some((t, _)) => t[k][l].clone(),
+                    None if i == j => domain.one(),
+                    None => domain.zero(),
+                };
+            }
+        }
+        for (q, columns) in blocks.iter().enumerate() {
+            if p == q || rows.iter().all(|&i| columns.iter().all(|&j| a[i][j].is_zero())) {
+                continue;
+            }
+            let mut block = sub_matrix(a, rows, columns);
+            if let Some((_, inverse)) = form {
+                block = domain.matmul(inverse, &block);
+            }
+            if let Some((t, _)) = &forms[q].1 {
+                block = domain.matmul(&block, t);
+            }
+            for (k, &i) in rows.iter().enumerate() {
+                for (l, &j) in columns.iter().enumerate() {
+                    b[i][j] = std::mem::replace(&mut block[k][l], domain.zero());
+                }
+            }
+        }
+    }
+    trace(|| "changed basis by the diagonal blocks".into(), t);
+    // Step C: the off-diagonal poles.
+    #[cfg(test)]
+    if off_diagonal() == OffDiagonal::Sylvester {
+        attempt!(sylvester_on_fractions(domain, x, &mut b, &mut transformation, blocks, check)?);
+        trace(|| "removed the off-diagonal poles by unipotent gauges".into(), t);
+    }
+    attempt!(check());
+    let (normal, diagonal) = diagonal_on_fractions(domain, &b, x)?;
+    trace(
+        || {
+            let orders = diagonal.iter().enumerate().map(|(i, row)| order_of(&row[i])).collect::<Vec<_>>();
+            format!(
+                "sheared the remaining poles, span {}",
+                orders.iter().max().unwrap_or(&0) - orders.iter().min().unwrap_or(&0)
+            )
+        },
+        t,
+    );
+    let transformation = if diagonal.iter().enumerate().all(|(i, row)| row[i] == domain.one()) {
+        transformation
+    } else {
+        domain.matmul(&transformation, &diagonal)
+    };
+    Some(Ok((normal, transformation)))
+}
+
+/// Remove the poles of order two and more of the off-diagonal blocks of the
+/// block lower triangular `b` (blocks `blocks`, Fuchsian diagonal blocks)
+/// by unipotent gauges, as far as no resonance stops them, updating `b` and
+/// the transformation `t` (`T <- T G`).
+///
+/// A gauge `G = I + N`, `N = B x^-k` in block `(p, q)`, `p > q`, has
+/// `G^-1 = I - N` and `N A N = 0` (`A_qp = 0`), so `G^-1 (A G - G')` is
+/// `A + A N - N A + k B x^(-k-1)`: block `(p, q)` becomes
+/// `A_pq + A_pp N - N A_qq + k B x^(-k-1)`, the blocks `(r, q)`, `r > p`,
+/// take `A_rp N` and the blocks `(p, s)`, `s < q`, take `-N A_qs`. With
+/// `A_pp = R_p / x + O(1)`, `A_qq = R_q / x + O(1)` and `C` the coefficient of
+/// `x^(-k-1)` of `A_pq`, the coefficient of `x^(-k-1)` vanishes when
+/// `(R_p + k) B - B R_q = -C`, a Sylvester equation with a unique rational
+/// solution unless an eigenvalue of `R_q` less one of `R_p` is `k`. Each
+/// gauge raises the order of `A_pq` by one; the other blocks it changes
+/// are farther from the diagonal (`r - q`, `p - s > p - q`), so the blocks
+/// are taken by increasing distance `p - q`. A resonant block keeps its
+/// remaining poles for the diagonal shearing. No exponent moves.
+#[cfg(test)]
+fn sylvester_on_fractions(
+    domain: &Fractions,
+    x: &Atom,
+    b: &mut [Vec<Fraction>],
+    t: &mut [Vec<Fraction>],
+    blocks: &[Vec<usize>],
+    check: &dyn Fn() -> Result<()>,
+) -> Option<Result<()>> {
+    use algebra::rational_eigen as q;
+    let residues = blocks
+        .iter()
+        .map(|block| typed::coefficients(&sub_matrix(b, block, block), -1))
+        .collect::<Vec<_>>();
+    let constant = |c: &Rational| domain.read(&Atom::num(c.clone()));
+    for distance in 1..blocks.len() {
+        for p in distance..blocks.len() {
+            let qb = p - distance;
+            let (rows, columns) = (&blocks[p], &blocks[qb]);
+            loop {
+                if let Err(error) = check() {
+                    return Some(Err(error));
+                }
+                let order = rows
+                    .iter()
+                    .flat_map(|&i| columns.iter().map(move |&j| (i, j)))
+                    .map(|(i, j)| order_of(&b[i][j]))
+                    .min()
+                    .unwrap_or(0);
+                if order >= -1 {
+                    break;
+                }
+                let k = -order - 1;
+                let (mp, mq) = (rows.len(), columns.len());
+                // (R_p + k) B - B R_q = -C, unknowns B[i][l] at i mq + l.
+                let unknowns = mp * mq;
+                let mut system = vec![vec![Rational::zero(); unknowns + 1]; unknowns];
+                for i in 0..mp {
+                    for l in 0..mq {
+                        let row = &mut system[i * mq + l];
+                        for j in 0..mp {
+                            row[j * mq + l] = &row[j * mq + l] + &residues[p][i][j];
+                        }
+                        row[i * mq + l] = &row[i * mq + l] + &Rational::from(k);
+                        for j in 0..mq {
+                            row[i * mq + j] = &row[i * mq + j] - &residues[qb][j][l];
+                        }
+                        row[unknowns] = -typed::laurent(&b[rows[i]][columns[l]], order);
+                    }
+                }
+                let (reduced, pivots) = q::rref(system);
+                if pivots.len() != unknowns || pivots.iter().enumerate().any(|(i, &c)| c != i) {
+                    // Resonant: the diagonal shearing takes the rest.
+                    break;
+                }
+                let solution = (0..mp)
+                    .map(|i| (0..mq).map(|l| reduced[i * mq + l][unknowns].clone()).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                let power = domain.read(&x.clone().pow(-k))?;
+                // N = B x^-k as fractions, and the update -N' = k B x^(-k-1).
+                let mut gauge = Vec::with_capacity(mp);
+                for row in &solution {
+                    let mut out = Vec::with_capacity(mq);
+                    for c in row {
+                        out.push(if c.is_zero() { domain.zero() } else { domain.mul(&constant(c)?, &power) });
+                    }
+                    gauge.push(out);
+                }
+                let derivative = domain.read(&(Atom::num(k) / x.clone().pow(k + 1)))?;
+                // Blocks (r, q), r >= p: A_rp N, from the unchanged column block p.
+                for rb in p..blocks.len() {
+                    for &i in &blocks[rb] {
+                        if rows.iter().all(|&j| b[i][j].is_zero()) {
+                            continue;
+                        }
+                        for (l, &c) in columns.iter().enumerate() {
+                            let mut sum = domain.zero();
+                            for (j, &r) in rows.iter().enumerate() {
+                                if !b[i][r].is_zero() && !gauge[j][l].is_zero() {
+                                    domain.add_mul_assign(&mut sum, &b[i][r], &gauge[j][l]);
+                                }
+                            }
+                            if !sum.is_zero() {
+                                b[i][c] = domain.add(&b[i][c], &sum);
+                            }
+                        }
+                    }
+                }
+                // Blocks (p, s), s <= q: -N A_qs, from the row block q (its
+                // block (q, q) is unchanged above, as A_qp = 0).
+                for sb in 0..=qb {
+                    for &c in &blocks[sb] {
+                        if columns.iter().all(|&j| b[j][c].is_zero()) {
+                            continue;
+                        }
+                        for (i, &r) in rows.iter().enumerate() {
+                            let mut sum = domain.zero();
+                            for (j, &m) in columns.iter().enumerate() {
+                                if !gauge[i][j].is_zero() && !b[m][c].is_zero() {
+                                    domain.add_mul_assign(&mut sum, &gauge[i][j], &b[m][c]);
+                                }
+                            }
+                            if !sum.is_zero() {
+                                b[r][c] = domain.sub(&b[r][c], &sum);
+                            }
+                        }
+                    }
+                }
+                for (i, &r) in rows.iter().enumerate() {
+                    for (l, &c) in columns.iter().enumerate() {
+                        if !solution[i][l].is_zero() {
+                            let term = domain.mul(&constant(&solution[i][l])?, &derivative);
+                            b[r][c] = domain.add(&b[r][c], &term);
+                        }
+                    }
+                }
+                // T <- T G: column block q takes T[:, p] N.
+                for row in t.iter_mut() {
+                    if rows.iter().all(|&j| row[j].is_zero()) {
+                        continue;
+                    }
+                    for (l, &c) in columns.iter().enumerate() {
+                        let mut sum = domain.zero();
+                        for (j, &r) in rows.iter().enumerate() {
+                            if !row[r].is_zero() && !gauge[j][l].is_zero() {
+                                domain.add_mul_assign(&mut sum, &row[r], &gauge[j][l]);
+                            }
+                        }
+                        if !sum.is_zero() {
+                            row[c] = domain.add(&row[c], &sum);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(Ok(()))
 }
 
 impl DifferentialSystem {
@@ -868,7 +1478,7 @@ impl DifferentialSystem {
         let t = now();
         let read = fractions(self);
         trace(|| format!("read fractions: {}", read.is_some()), t);
-        let max_balances = max_balances.unwrap_or_else(|| {
+        let budget = max_balances.unwrap_or_else(|| {
             read.as_deref()
                 .map_or(MINIMUM_BALANCES, |read| balance_budget(read, MINIMUM_BALANCES))
         });
@@ -885,6 +1495,7 @@ impl DifferentialSystem {
         let x = Atom::var(self.variable);
         let mut system = self.clone();
         let mut transformation = identity(n);
+        let max_balances = budget;
         for iteration in 0..=max_balances {
             check()?;
             if let Ok((normal, shifts)) = system.diagonal_fuchsian_form() {
