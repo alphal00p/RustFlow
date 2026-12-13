@@ -58,9 +58,10 @@
 //! pivots its row was reduced by) is not stored: the exact replay recomputes
 //! it for the pivots it needs by reducing the row again against the final
 //! table up to its own lead, which meets the same pivots in the same order
-//! because pivots are written once. The replay then runs by formation depth,
-//! one depth in parallel, and frees every exact helper row after its last
-//! use.
+//! because pivots are written once. The replay then forms each exact pivot
+//! as soon as the pivots its formation uses are formed ([`replay`]: no depth
+//! barrier; the longest remaining chain of work first), and frees every exact
+//! helper row after its last use.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1837,6 +1838,57 @@ fn subtract_exact(row: Vec<(u32, Coefficient)>, pivot: &[(u32, Coefficient)]) ->
     merged
 }
 
+/// The exact pivot of `lead` from its exact source `row`: the row reduced by
+/// the exact pivots `used` of its modular formation, in order, and made
+/// monic. `Err` when it leaves the formation or differs from the modular
+/// pivot (`columns`, `values`) at the modular point (`value_of`); `name`
+/// names a column. Checks for cancellation every 64 subtractions.
+fn form_exact(
+    mut row: Vec<(u32, Coefficient)>,
+    used: &[&Vec<(u32, Coefficient)>],
+    lead: u32,
+    (columns, values): (&[u32], &[u64]),
+    value_of: &dyn Fn(&Coefficient) -> Option<u64>,
+    check: &(dyn Fn() -> Result<()> + Sync),
+    name: &dyn Fn(u32) -> String,
+) -> Result<std::result::Result<Vec<(u32, Coefficient)>, String>> {
+    for (step, pivot) in used.iter().enumerate() {
+        if step % 64 == 63 {
+            check()?;
+        }
+        match row.first() {
+            Some(&(head, _)) if head == pivot[0].0 => {}
+            _ => {
+                return Ok(Err(format!(
+                    "the exact row for modular lead {} leaves its modular formation",
+                    name(lead)
+                )));
+            }
+        }
+        row = subtract_exact(row, pivot);
+    }
+    let Some(&(head, _)) = row.first() else {
+        return Ok(Err(format!("the exact row for modular lead {} vanishes", name(lead))));
+    };
+    if head != lead {
+        return Ok(Err(format!("the exact row for modular lead {} leads with {}", name(lead), name(head))));
+    }
+    let scale = row[0].1.clone();
+    for entry in row.iter_mut() {
+        entry.1 = &entry.1 / &scale;
+    }
+    let same = columns.len() == row.len()
+        && columns
+            .iter()
+            .zip(values)
+            .zip(&row)
+            .all(|((&c, &v), b)| c == b.0 && value_of(&b.1) == Some(v));
+    if !same {
+        return Ok(Err(format!("the exact pivot of {} differs from its modular image", name(lead))));
+    }
+    Ok(Ok(row))
+}
+
 /// The exact pivots of the structural columns, and how many rows were
 /// replayed at how many formation depths.
 struct Replayed {
@@ -1845,12 +1897,228 @@ struct Replayed {
     depths: usize,
 }
 
+/// The order in which the exact replay forms its pivots: every pivot after
+/// the pivots its modular formation used.
+struct Schedule {
+    /// The replayed leads by modular row.
+    leads: Vec<u32>,
+    /// By position in `leads`: the positions of the pivots its formation
+    /// uses, in formation order.
+    uses: Vec<Vec<u32>>,
+    /// By position: the positions whose formation uses it.
+    users: Vec<Vec<u32>>,
+    /// By position: its place in the depth-by-depth order (one more than the
+    /// deepest pivot its formation uses), which decides the first error.
+    rank: Vec<u32>,
+    /// By position: the estimated work of the longest chain of formations
+    /// from it to a last pivot, its own included (pivot entries met).
+    height: Vec<u64>,
+    depths: usize,
+}
+
+impl Schedule {
+    /// The schedule of `formation`; `leads` by modular row; `work` the
+    /// estimated work of one formation.
+    fn new(leads: Vec<u32>, formation: &BTreeMap<u32, Vec<u32>>, work: impl Fn(u32) -> u64) -> Self {
+        let position: HashMap<u32, u32> = leads.iter().enumerate().map(|(k, &lead)| (lead, k as u32)).collect();
+        let uses: Vec<Vec<u32>> = leads
+            .iter()
+            .map(|lead| formation[lead].iter().map(|used| position[used]).collect())
+            .collect();
+        let mut users = vec![Vec::new(); leads.len()];
+        let mut depth = vec![0usize; leads.len()];
+        for (k, used) in uses.iter().enumerate() {
+            for &u in used {
+                // A formation only meets pivots of earlier rows.
+                assert!((u as usize) < k, "a formation uses the pivot of a later row");
+                users[u as usize].push(k as u32);
+                depth[k] = depth[k].max(depth[u as usize] + 1);
+            }
+        }
+        let depths = depth.iter().max().map_or(0, |d| d + 1);
+        let mut by_depth: Vec<u32> = (0..leads.len() as u32).collect();
+        by_depth.sort_by_key(|&k| depth[k as usize]);
+        let mut rank = vec![0u32; leads.len()];
+        for (r, &k) in by_depth.iter().enumerate() {
+            rank[k as usize] = r as u32;
+        }
+        let mut height = vec![0u64; leads.len()];
+        for k in (0..leads.len()).rev() {
+            let below = users[k].iter().map(|&u| height[u as usize]).max().unwrap_or(0);
+            height[k] = work(leads[k]).saturating_add(below);
+        }
+        Self {
+            leads,
+            uses,
+            users,
+            rank,
+            height,
+            depths,
+        }
+    }
+}
+
+/// What a replay worker records while it holds the schedule's lock.
+struct ReplayBoard {
+    /// Formable positions, longest remaining chain first, then by rank.
+    ready: std::collections::BinaryHeap<(u64, std::cmp::Reverse<u32>, u32)>,
+    running: usize,
+    formed: usize,
+    /// The rank and reason of the first disagreement so far: no position
+    /// of this rank or later starts any more.
+    error: Option<(u32, String)>,
+    failed: Option<crate::Error>,
+    panicked: bool,
+}
+
+/// Form every position of `schedule` with `form` (given the values of the
+/// positions its formation uses, in formation order) on up to `workers` threads
+/// of `parallel`, each position as soon as the positions it uses are formed,
+/// the longest remaining chain of work first. A value is dropped after its
+/// last use unless `keep` holds for it. Returns the kept values by position,
+/// or the disagreement of least rank: the one a replay depth by depth meets
+/// first, since every position of a lesser rank is still formed after a
+/// disagreement. The values do not depend on the order of formation.
+fn replay<T: Send + Sync>(
+    schedule: &Schedule,
+    keep: &[bool],
+    parallel: Parallel<'_>,
+    workers: usize,
+    form: &(dyn Fn(usize, &[&T]) -> Result<std::result::Result<T, String>> + Sync),
+) -> Result<std::result::Result<Vec<Option<T>>, String>> {
+    use std::cmp::Reverse;
+    let n = schedule.leads.len();
+    let values: Vec<Mutex<Option<Arc<T>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let waiting: Vec<AtomicUsize> = schedule.uses.iter().map(|u| AtomicUsize::new(u.len())).collect();
+    let left: Vec<AtomicUsize> = schedule.users.iter().map(|u| AtomicUsize::new(u.len())).collect();
+    let lock = |m: &Mutex<Option<Arc<T>>>| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let entry = |k: usize| (schedule.height[k], Reverse(schedule.rank[k]), k as u32);
+    let board = Mutex::new(ReplayBoard {
+        ready: (0..n).filter(|&k| schedule.uses[k].is_empty()).map(entry).collect(),
+        running: 0,
+        formed: 0,
+        error: None,
+        failed: None,
+        panicked: false,
+    });
+    let changed = std::sync::Condvar::new();
+    let board_lock = || board.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Marks the board when a formation unwinds, so that no worker waits
+    // for it; the panic resumes on the caller once every worker is done.
+    struct Unwind<'a>(&'a Mutex<ReplayBoard>, &'a std::sync::Condvar);
+    impl Drop for Unwind<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let mut board = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                board.panicked = true;
+                board.running -= 1;
+                self.1.notify_all();
+            }
+        }
+    }
+    let work = |_: usize| {
+        let mut b = board_lock();
+        loop {
+            if b.failed.is_some() || b.panicked {
+                break;
+            }
+            let stop = b.error.as_ref().map_or(u32::MAX, |e| e.0);
+            let next = loop {
+                match b.ready.pop() {
+                    Some((_, Reverse(rank), _)) if rank >= stop => continue,
+                    next => break next.map(|(_, _, k)| k as usize),
+                }
+            };
+            let Some(k) = next else {
+                if b.running == 0 {
+                    break;
+                }
+                b = changed.wait(b).unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            };
+            b.running += 1;
+            drop(b);
+            let outcome = {
+                let unwind = Unwind(&board, &changed);
+                let used: Vec<Arc<T>> = schedule.uses[k]
+                    .iter()
+                    .map(|&u| lock(&values[u as usize]).expect("a used value is kept until its last use"))
+                    .collect();
+                let refs: Vec<&T> = used.iter().map(|v| &**v).collect();
+                let outcome = form(k, &refs);
+                drop(refs);
+                drop(used);
+                std::mem::forget(unwind);
+                outcome
+            };
+            let mut ready = Vec::new();
+            let outcome = match outcome {
+                Ok(Ok(value)) => {
+                    *values[k].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(value));
+                    for &u in &schedule.uses[k] {
+                        if left[u as usize].fetch_sub(1, Atomic::AcqRel) == 1 && !keep[u as usize] {
+                            values[u as usize].lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+                        }
+                    }
+                    for &u in &schedule.users[k] {
+                        if waiting[u as usize].fetch_sub(1, Atomic::AcqRel) == 1 {
+                            ready.push(entry(u as usize));
+                        }
+                    }
+                    Ok(Ok(()))
+                }
+                Ok(Err(reason)) => Ok(Err(reason)),
+                Err(error) => Err(error),
+            };
+            b = board_lock();
+            b.running -= 1;
+            match outcome {
+                Ok(Ok(())) => {
+                    b.formed += 1;
+                    b.ready.extend(ready);
+                }
+                Ok(Err(reason)) => {
+                    let rank = schedule.rank[k];
+                    if b.error.as_ref().is_none_or(|e| rank < e.0) {
+                        b.error = Some((rank, reason));
+                    }
+                }
+                Err(error) => {
+                    b.failed.get_or_insert(error);
+                }
+            }
+            changed.notify_all();
+        }
+        drop(b);
+        changed.notify_all();
+    };
+    parallel(workers.clamp(1, n.max(1)), &work);
+    let b = board.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(!b.panicked, "an exact formation panicked without unwinding to its caller");
+    if let Some(error) = b.failed {
+        return Err(error);
+    }
+    if let Some((_, reason)) = b.error {
+        return Ok(Err(reason));
+    }
+    assert_eq!(b.formed, n, "every exact formation ran");
+    Ok(Ok(values
+        .into_iter()
+        .enumerate()
+        .map(|(k, value)| {
+            let value = value.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+            keep[k].then(|| Arc::into_inner(value.expect("a kept value")).expect("no use of a kept value is left"))
+        })
+        .collect()))
+}
+
 /// The exact pivots of the `structural` columns and every pivot forming them
 /// needs, eliminated over rational functions of the parameters along their
-/// modular formation, one formation depth at a time in parallel. A helper
-/// pivot is freed after its last use. `Err` names the first disagreement
-/// with the modular rows. Returns the structural exact pivots and how many
-/// rows were replayed, at how many depths.
+/// modular formation ([`replay`]: each pivot as soon as the pivots its
+/// formation uses are formed, in parallel). A helper pivot is freed after its
+/// last use. `Err` names the first disagreement with the modular rows, the
+/// one a replay depth by depth meets first. Returns the structural exact
+/// pivots and how many rows were replayed, at how many formation depths.
 fn exact_pivots<const N: usize>(
     cx: &Context<'_, N>,
     state: &IncrementalEnvelope<N>,
@@ -1859,126 +2127,50 @@ fn exact_pivots<const N: usize>(
 ) -> Result<std::result::Result<Replayed, String>> {
     let exact = ExactRows::new(cx.sources, &state.parameters);
     let zero = &cx.rows.zero;
-    // Depth: one more than the deepest pivot its formation used.
-    let mut order: Vec<u32> = formation.keys().copied().collect();
-    order.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
-    let mut depth: HashMap<u32, usize> = HashMap::with_capacity(order.len());
-    let mut levels: Vec<Vec<u32>> = Vec::new();
-    let mut uses: HashMap<u32, usize> = HashMap::new();
-    for &lead in &order {
-        let used = &formation[&lead];
-        let d = used.iter().map(|u| depth[u] + 1).max().unwrap_or(0);
-        depth.insert(lead, d);
-        if levels.len() <= d {
-            levels.resize_with(d + 1, Vec::new);
-        }
-        levels[d].push(lead);
-        for u in used {
-            *uses.entry(*u).or_default() += 1;
-        }
-    }
-    let depths = levels.len();
-    let mut pivots: HashMap<u32, Vec<(u32, Coefficient)>> = HashMap::with_capacity(order.len());
-    for level in levels {
-        (cx.check)()?;
-        // Each row checks for cancellation as it starts and every 64
-        // subtractions: one depth can hold thousands of rows, and a long
-        // exact formation can run for minutes (D2302).
-        type Exact = std::result::Result<Vec<(u32, Coefficient)>, String>;
-        // Only these parts of the context are shared with the workers.
-        let (check, routes) = (cx.check, cx.routes);
-        let replay = |lead: u32| -> Result<Exact> {
-            check()?;
-            let (seed, template) = state.origin[lead as usize];
-            let row = if template == ROUTE {
-                let routes = routes.expect("route rows come from routes");
-                // The route's own integral: its row may have been reduced
-                // past it before it became a pivot.
-                exact.route_row(&state.ids, zero, routes, &state.orders, &state.routes[seed as usize].key())
-            } else {
-                exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template))
-            };
-            let mut row = match row {
-                Ok(row) => row,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            for (step, &used) in formation[&lead].iter().enumerate() {
-                if step % 64 == 63 {
-                    check()?;
-                }
-                match row.first() {
-                    Some(&(head, _)) if head == used => {}
-                    _ => {
-                        return Ok(Err(format!(
-                            "the exact row for modular lead {:?} leaves its modular formation",
-                            state.keys[lead as usize]
-                        )));
-                    }
-                }
-                row = subtract_exact(row, &pivots[&used]);
-            }
-            let Some(&(head, _)) = row.first() else {
-                return Ok(Err(format!("the exact row for modular lead {:?} vanishes", state.keys[lead as usize])));
-            };
-            if head != lead {
-                return Ok(Err(format!(
-                    "the exact row for modular lead {:?} leads with {:?}",
-                    state.keys[lead as usize], state.keys[head as usize]
-                )));
-            }
-            let scale = row[0].1.clone();
-            for entry in row.iter_mut() {
-                entry.1 = &entry.1 / &scale;
-            }
-            let (columns, values) = state.table.get(lead).expect("modular pivot");
-            let same = columns.len() == row.len()
-                && columns
-                    .iter()
-                    .zip(values)
-                    .zip(&row)
-                    .all(|((&c, &v), b)| c == b.0 && exact.value_of(&b.1) == Some(v));
-            if !same {
-                return Ok(Err(format!(
-                    "the exact pivot of {:?} differs from its modular image",
-                    state.keys[lead as usize]
-                )));
-            }
-            Ok(Ok(row))
-        };
-        let results: Vec<Result<Exact>> = if level.len() < 4 {
-            level.iter().map(|&lead| replay(lead)).collect()
+    let mut leads: Vec<u32> = formation.keys().copied().collect();
+    leads.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
+    // A formation's work: the entries of the pivots it meets and of its own.
+    let entries = |lead: u32| state.table.get(lead).map_or(1, |(columns, _)| columns.len() as u64);
+    let schedule = Schedule::new(leads, formation, |lead| {
+        formation[&lead].iter().map(|&used| entries(used)).sum::<u64>() + entries(lead)
+    });
+    let keep: Vec<bool> = schedule.leads.iter().map(|&lead| structural[lead as usize]).collect();
+    // Only these parts of the context are shared with the workers.
+    let (check, routes) = (cx.check, cx.routes);
+    // Each row checks for cancellation as it starts and every 64
+    // subtractions: a long exact formation can run for minutes (D2302).
+    let form = |k: usize, used: &[&Vec<(u32, Coefficient)>]| -> Result<std::result::Result<Vec<(u32, Coefficient)>, String>> {
+        check()?;
+        let lead = schedule.leads[k];
+        let (seed, template) = state.origin[lead as usize];
+        let row = if template == ROUTE {
+            let routes = routes.expect("route rows come from routes");
+            // The route's own integral: its row may have been reduced
+            // past it before it became a pivot.
+            exact.route_row(&state.ids, zero, routes, &state.orders, &state.routes[seed as usize].key())
         } else {
-            chunked(cx.parallel, level.len(), 1, &|range| range.map(|k| replay(level[k])).collect::<Vec<_>>())
-                .into_iter()
-                .flatten()
-                .collect()
+            exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template))
         };
-        for (&lead, result) in level.iter().zip(results) {
-            match result? {
-                Ok(row) => {
-                    pivots.insert(lead, row);
-                }
-                Err(reason) => return Ok(Err(reason)),
-            }
+        match row {
+            Ok(row) => form_exact(row, used, lead, state.table.get(lead).expect("modular pivot"), &|c| exact.value_of(c), check, &|id| {
+                format!("{:?}", state.keys[id as usize])
+            }),
+            Err(reason) => Ok(Err(reason)),
         }
-        // Free every helper pivot whose last use this depth was.
-        for &lead in &level {
-            for used in &formation[&lead] {
-                let left = uses.get_mut(used).expect("use");
-                *left -= 1;
-                if *left == 0 && !structural[*used as usize] {
-                    pivots.remove(used);
-                }
-            }
-        }
-    }
+    };
+    let formed = match replay(&schedule, &keep, cx.parallel, cx.workers, &form)? {
+        Ok(formed) => formed,
+        Err(reason) => return Ok(Err(reason)),
+    };
     Ok(Ok(Replayed {
-        pivots: pivots
-            .into_iter()
-            .filter(|(lead, _)| structural[*lead as usize])
+        pivots: schedule
+            .leads
+            .iter()
+            .zip(formed)
+            .filter_map(|(&lead, row)| row.map(|row| (lead, row)))
             .collect(),
-        rows: order.len(),
-        depths,
+        rows: schedule.leads.len(),
+        depths: schedule.depths,
     }))
 }
 
@@ -4293,5 +4485,406 @@ mod tests {
         assert!(enabled.contains(":parallel-sectors-v1=16384"), "{enabled}");
         assert_ne!(disabled, enabled);
         assert_eq!(enabled_frontier, format!("{enabled}:backward-frontier-v1=64"));
+    }
+
+    // -----------------------------------------------------------------------
+    // The exact replay's schedule.
+
+    /// A random modular system on `unknowns` columns: its rows, and the
+    /// formation, pivots and rows of pivots of one elimination in row order.
+    #[allow(clippy::type_complexity)]
+    fn formed_system(
+        next: &mut dyn FnMut() -> u64,
+        unknowns: usize,
+        rows: usize,
+        width: u64,
+    ) -> (Vec<Vec<(u32, u64)>>, BTreeMap<u32, Vec<u32>>, Vec<Option<Vec<(u32, u64)>>>, Vec<u32>) {
+        let mut all = Vec::new();
+        for _ in 0..rows {
+            let lead = next() % unknowns as u64;
+            let mut cols: Vec<u32> = std::iter::once(lead)
+                .chain((0..next() % width).map(|_| lead + next() % (unknowns as u64 - lead)))
+                .map(|c| c as u32)
+                .collect();
+            cols.sort_unstable();
+            cols.dedup();
+            all.push(cols.into_iter().map(|c| (c, 1 + next() % (P - 1))).collect::<Vec<_>>());
+        }
+        let (pivots, formation, row_of) = sequential_from(vec![None; unknowns], &all);
+        let formation: BTreeMap<u32, Vec<u32>> = (0..unknowns as u32)
+            .filter(|&c| pivots[c as usize].is_some())
+            .map(|c| (c, formation[c as usize].clone()))
+            .collect();
+        let row_of = row_of.iter().map(|&r| if r == usize::MAX { u32::MAX } else { r as u32 }).collect();
+        (all, formation, pivots, row_of)
+    }
+
+    /// The modular pivot of `row` along `used`, monic.
+    fn modular_form(mut row: Vec<(u32, u64)>, used: &[&Vec<(u32, u64)>]) -> Vec<(u32, u64)> {
+        for p in used {
+            assert_eq!(row[0].0, p[0].0);
+            let c = row[0].1;
+            let mut m: BTreeMap<u32, u64> = row[1..].iter().copied().collect();
+            for &(k, v) in &p[1..] {
+                let e = m.entry(k).or_insert(0);
+                *e = sub(*e, mul(c, v));
+            }
+            row = m.into_iter().filter(|e| e.1 != 0).collect();
+        }
+        let s = inv(row[0].1);
+        row.iter_mut().for_each(|e| e.1 = mul(e.1, s));
+        row
+    }
+
+    /// Counts the values alive: a helper is dropped after its last use.
+    struct Counted(Vec<(u32, u64)>, Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.1.fetch_sub(1, Atomic::SeqCst);
+        }
+    }
+
+    fn threads(pool: &rayon::ThreadPool) -> impl Fn(usize, &(dyn Fn(usize) + Sync)) + '_ {
+        move |n: usize, f: &(dyn Fn(usize) + Sync)| {
+            use rayon::prelude::*;
+            pool.install(|| (0..n).into_par_iter().for_each(f));
+        }
+    }
+
+    /// Every schedule forms every pivot of a random elimination, on one
+    /// thread and on four with any number of workers, each after the pivots
+    /// it uses, keeps exactly the kept ones and frees every helper after its
+    /// last use; its depths are those of a replay depth by depth.
+    #[test]
+    fn a_scheduled_replay_forms_every_pivot_after_its_uses_and_frees_its_helpers() {
+        let pool = pool4();
+        let one = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
+        let four = threads(&pool);
+        let mut next = random(0x5eed_da9_0001);
+        for (unknowns, rows, width) in [(1usize, 1usize, 1u64), (40, 60, 4), (400, 700, 6), (3000, 4000, 5)] {
+            let (all, formation, pivots, row_of) = formed_system(&mut next, unknowns, rows, width);
+            let mut leads: Vec<u32> = formation.keys().copied().collect();
+            leads.sort_unstable_by_key(|&lead| row_of[lead as usize]);
+            let schedule = Schedule::new(leads, &formation, |lead| 1 + formation[&lead].len() as u64);
+            // Depths as `exact_pivots` counted them before the schedule.
+            let mut depth: HashMap<u32, usize> = HashMap::new();
+            for &lead in &schedule.leads {
+                let d = formation[&lead].iter().map(|u| depth[u] + 1).max().unwrap_or(0);
+                depth.insert(lead, d);
+            }
+            assert_eq!(schedule.depths, depth.values().max().map_or(0, |d| d + 1));
+            let keep: Vec<bool> = schedule.leads.iter().map(|&lead| lead % 7 == 0).collect();
+            for (parallel, workers) in [(&one as Parallel<'_>, 1usize), (&one, 3), (&four, 1), (&four, 4), (&four, 9)] {
+                let alive = Arc::new(AtomicUsize::new(0));
+                let peak = AtomicUsize::new(0);
+                let formed: Vec<AtomicUsize> = (0..schedule.leads.len()).map(|_| AtomicUsize::new(0)).collect();
+                let form = |k: usize, used: &[&Counted]| -> Result<std::result::Result<Counted, String>> {
+                    for &u in &schedule.uses[k] {
+                        assert_eq!(formed[u as usize].load(Atomic::SeqCst), 1, "a use formed first");
+                    }
+                    let lead = schedule.leads[k];
+                    let used: Vec<&Vec<(u32, u64)>> = used.iter().map(|c| &c.0).collect();
+                    let row = modular_form(all[row_of[lead as usize] as usize].clone(), &used);
+                    assert_eq!(Some(&row), pivots[lead as usize].as_ref());
+                    formed[k].fetch_add(1, Atomic::SeqCst);
+                    peak.fetch_max(alive.fetch_add(1, Atomic::SeqCst) + 1, Atomic::SeqCst);
+                    Ok(Ok(Counted(row, alive.clone())))
+                };
+                let kept = replay(&schedule, &keep, parallel, workers, &form).unwrap().unwrap();
+                assert!(formed.iter().all(|f| f.load(Atomic::SeqCst) == 1));
+                assert_eq!(alive.load(Atomic::SeqCst), keep.iter().filter(|&&k| k).count(), "helpers freed");
+                for (k, value) in kept.iter().enumerate() {
+                    assert_eq!(value.is_some(), keep[k]);
+                    if let Some(value) = value {
+                        assert_eq!(Some(&value.0), pivots[schedule.leads[k] as usize].as_ref());
+                    }
+                }
+                if unknowns >= 3000 {
+                    assert!(peak.load(Atomic::SeqCst) < schedule.leads.len(), "a helper outlives its uses");
+                }
+            }
+        }
+    }
+
+    /// A disagreement stops the replay with the disagreement a replay depth
+    /// by depth meets first, whatever the workers and their timing; a failed
+    /// check (cancellation) ends it with that error, and a panic in a
+    /// formation resumes on the caller without leaving a worker waiting.
+    #[test]
+    fn a_scheduled_replay_reports_the_first_disagreement_by_depth_and_stops_on_errors() {
+        let pool = pool4();
+        let four = threads(&pool);
+        let mut next = random(0x5eed_da9_0002);
+        let (all, formation, _, row_of) = formed_system(&mut next, 600, 900, 5);
+        let mut leads: Vec<u32> = formation.keys().copied().collect();
+        leads.sort_unstable_by_key(|&lead| row_of[lead as usize]);
+        let schedule = Schedule::new(leads, &formation, |lead| 1 + formation[&lead].len() as u64);
+        let keep = vec![true; schedule.leads.len()];
+        let n = schedule.leads.len();
+        for trial in 0..12 {
+            let failing: Vec<bool> = (0..n).map(|_| next() % 40 == 0).collect();
+            let expected = (0..n).filter(|&k| failing[k]).min_by_key(|&k| schedule.rank[k]);
+            for workers in [1, 4, 16] {
+                let form = |k: usize, used: &[&Vec<(u32, u64)>]| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
+                    if (k + trial) % 3 == 0 {
+                        std::thread::yield_now();
+                    }
+                    if failing[k] {
+                        return Ok(Err(format!("row {k}")));
+                    }
+                    let lead = schedule.leads[k];
+                    Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
+                };
+                let outcome = replay(&schedule, &keep, &four, workers, &form).unwrap();
+                match expected {
+                    Some(k) => assert_eq!(outcome.err(), Some(format!("row {k}"))),
+                    None => assert!(outcome.is_ok()),
+                }
+            }
+        }
+        // A failed check (cancellation): every later formation's check
+        // fails too, and the replay ends with the error.
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let form = |k: usize, used: &[&Vec<(u32, u64)>]| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
+            if k == n / 3 {
+                cancelled.store(true, Atomic::SeqCst);
+            }
+            if cancelled.load(Atomic::SeqCst) {
+                return Err(crate::Error::Cancelled);
+            }
+            let lead = schedule.leads[k];
+            Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
+        };
+        for workers in [1, 4, 16] {
+            cancelled.store(false, Atomic::SeqCst);
+            assert!(matches!(replay(&schedule, &keep, &four, workers, &form), Err(crate::Error::Cancelled)));
+        }
+        // A panic.
+        let form = |k: usize, used: &[&Vec<(u32, u64)>]| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
+            assert!(k != n / 2, "formation panics");
+            let lead = schedule.leads[k];
+            Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form)));
+        assert!(outcome.is_err());
+    }
+
+    /// Two parameters, `x` and `y`, of exact test rows.
+    fn exact_parameters() -> CoefficientPolynomial {
+        let variables = ["envelope_test::x", "envelope_test::y"]
+            .iter()
+            .map(|name| {
+                symbolica::poly::PolyVariable::Symbol(
+                    Atom::parse(name, "envelope_test", Default::default()).unwrap().get_symbol().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        CoefficientPolynomial::new(&Z, None, Arc::new(variables))
+    }
+
+    /// `c` at `point` modulo the prime, if its denominator does not vanish.
+    fn value_at(c: &Coefficient, point: &[u64]) -> Option<u64> {
+        let evaluate = |poly: &CoefficientPolynomial| {
+            let mut total = 0u64;
+            for monomial in poly {
+                let mut product = integer_mod(monomial.coefficient);
+                for (variable, &e) in monomial.exponents.iter().enumerate() {
+                    product = mul(product, pow(point[variable], u64::from(e)));
+                }
+                total = add(total, product);
+            }
+            total
+        };
+        let denominator = evaluate(&c.denominator);
+        (denominator != 0).then(|| mul(evaluate(&c.numerator), inv(denominator)))
+    }
+
+    /// A random sparse system over Q(x, y): entries are polynomials of
+    /// degree at most one (source rows) or rational constants (as route rows
+    /// have).
+    fn exact_system(next: &mut dyn FnMut() -> u64, unknowns: usize, rows: usize) -> Vec<Vec<(u32, Coefficient)>> {
+        let zero = exact_parameters();
+        let small = |next: &mut dyn FnMut() -> u64| Integer::from((next() % 7) as i64 - 3);
+        let mut out = Vec::new();
+        while out.len() < rows {
+            let lead = next() % unknowns as u64;
+            let mut cols: Vec<u32> = std::iter::once(lead)
+                .chain((0..next() % 4).map(|_| lead + next() % (unknowns as u64 - lead)))
+                .map(|c| c as u32)
+                .collect();
+            cols.sort_unstable();
+            cols.dedup();
+            let mut row = Vec::new();
+            for c in cols {
+                let (numerator, denominator) = if next() % 4 == 0 {
+                    (zero.constant(small(next)), zero.constant(Integer::from(1 + (next() % 5) as i64)))
+                } else {
+                    let mut p = zero.clone();
+                    p.append_monomial(small(next), &[0, 0]);
+                    p.append_monomial(small(next), &[1, 0]);
+                    p.append_monomial(small(next), &[0, 1]);
+                    (p, zero.one())
+                };
+                let value = <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
+                    numerator,
+                    denominator,
+                    &Z,
+                    true,
+                );
+                if !value.is_zero() {
+                    row.push((c, value));
+                }
+            }
+            if !row.is_empty() {
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    /// The exact pivots of a sequential replay along `formation`, by lead.
+    fn sequential_exact(
+        rows: &[Vec<(u32, Coefficient)>],
+        formation: &BTreeMap<u32, Vec<u32>>,
+        row_of: &[u32],
+    ) -> BTreeMap<u32, Vec<(u32, Coefficient)>> {
+        let mut leads: Vec<u32> = formation.keys().copied().collect();
+        leads.sort_unstable_by_key(|&lead| row_of[lead as usize]);
+        let mut pivots: BTreeMap<u32, Vec<(u32, Coefficient)>> = BTreeMap::new();
+        for lead in leads {
+            let mut row = rows[row_of[lead as usize] as usize].clone();
+            for used in &formation[&lead] {
+                assert_eq!(row[0].0, *used);
+                let factor = row[0].1.clone();
+                let mut m: BTreeMap<u32, Coefficient> = row.into_iter().skip(1).collect();
+                for (c, p) in &pivots[used][1..] {
+                    let product = &factor * p;
+                    let value = match m.remove(c) {
+                        Some(v) => &v - &product,
+                        None => -product,
+                    };
+                    m.insert(*c, value);
+                }
+                row = m.into_iter().filter(|e| !e.1.is_zero()).collect();
+            }
+            assert_eq!(row[0].0, lead);
+            let scale = row[0].1.clone();
+            pivots.insert(lead, row.into_iter().map(|(c, v)| (c, &v / &scale)).collect());
+        }
+        pivots
+    }
+
+    /// The scheduled exact replay over Q(x, y) forms the pivots of a
+    /// sequential exact replay, identical as canonical rational functions,
+    /// and checks each against its modular pivot; a wrong modular value or
+    /// a row that leaves its formation is named, and a failed check stops a
+    /// long formation within 64 subtractions.
+    #[test]
+    fn the_exact_replay_forms_the_sequential_exact_pivots_and_checks_their_modular_images() {
+        let pool = pool4();
+        let four = threads(&pool);
+        let mut next = random(0x5eed_da9_0003);
+        let point = [12_345_678_901u64, 987_654_321_123];
+        let never = || Ok(());
+        for (unknowns, rows) in [(12usize, 16usize), (40, 60), (90, 130)] {
+            let exact = exact_system(&mut next, unknowns, rows);
+            let modular: Vec<Vec<(u32, u64)>> = exact
+                .iter()
+                .map(|row| row.iter().map(|(c, v)| (*c, value_at(v, &point).unwrap())).filter(|e| e.1 != 0).collect())
+                .collect();
+            let (pivots, formation, row_of) = sequential_from(vec![None; unknowns], &modular);
+            let formation: BTreeMap<u32, Vec<u32>> = (0..unknowns as u32)
+                .filter(|&c| pivots[c as usize].is_some())
+                .map(|c| (c, formation[c as usize].clone()))
+                .collect();
+            let row_of: Vec<u32> = row_of.iter().map(|&r| if r == usize::MAX { u32::MAX } else { r as u32 }).collect();
+            let reference = sequential_exact(&exact, &formation, &row_of);
+            let mut leads: Vec<u32> = formation.keys().copied().collect();
+            leads.sort_unstable_by_key(|&lead| row_of[lead as usize]);
+            let schedule = Schedule::new(leads, &formation, |lead| 1 + formation[&lead].len() as u64);
+            let keep: Vec<bool> = schedule.leads.iter().map(|&lead| lead % 3 != 1).collect();
+            let table = |lead: u32| {
+                let p = pivots[lead as usize].as_ref().unwrap();
+                (p.iter().map(|e| e.0).collect::<Vec<_>>(), p.iter().map(|e| e.1).collect::<Vec<_>>())
+            };
+            for workers in [1, 4] {
+                for wrong in [None, schedule.leads.last().copied()] {
+                    let form = |k: usize, used: &[&Vec<(u32, Coefficient)>]| {
+                        let lead = schedule.leads[k];
+                        let (columns, mut values) = table(lead);
+                        if wrong == Some(lead) {
+                            *values.last_mut().unwrap() = add(*values.last().unwrap(), 1);
+                        }
+                        form_exact(
+                            exact[row_of[lead as usize] as usize].clone(),
+                            used,
+                            lead,
+                            (&columns, &values),
+                            &|c| value_at(c, &point),
+                            &never,
+                            &|id| format!("#{id}"),
+                        )
+                    };
+                    let outcome = replay(&schedule, &keep, &four, workers, &form).unwrap();
+                    match wrong {
+                        Some(lead) => assert_eq!(
+                            outcome.err(),
+                            Some(format!("the exact pivot of #{lead} differs from its modular image"))
+                        ),
+                        None => {
+                            let formed = outcome.unwrap();
+                            for (k, value) in formed.into_iter().enumerate() {
+                                let lead = schedule.leads[k];
+                                assert_eq!(value.is_some(), keep[k]);
+                                if let Some(value) = value {
+                                    assert_eq!(value, reference[&lead], "pivot {lead}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // A row reduced by a pivot it does not lead with leaves its formation.
+            if let Some((&lead, used)) = formation.iter().find(|(_, used)| !used.is_empty()) {
+                let wrong_first = &reference[&lead];
+                let (columns, values) = table(lead);
+                let outcome = form_exact(
+                    exact[row_of[used[0] as usize] as usize].clone(),
+                    &[wrong_first],
+                    lead,
+                    (&columns, &values),
+                    &|c| value_at(c, &point),
+                    &never,
+                    &|id| format!("#{id}"),
+                )
+                .unwrap();
+                assert!(outcome.is_err());
+            }
+        }
+        // A long formation stops within 64 subtractions of a failed check.
+        let zero = exact_parameters();
+        let one = <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
+            zero.one(),
+            zero.one(),
+            &Z,
+            false,
+        );
+        let pivots: Vec<Vec<(u32, Coefficient)>> = (0..300u32).map(|c| vec![(c, one.clone()), (c + 1, one.clone())]).collect();
+        let used: Vec<&Vec<(u32, Coefficient)>> = pivots.iter().collect();
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            if checks.fetch_add(1, Atomic::SeqCst) == 2 { Err(crate::Error::Cancelled) } else { Ok(()) }
+        };
+        let outcome = form_exact(vec![(0, one.clone())], &used, 300, (&[300], &[1]), &|c| value_at(c, &point), &check, &|id| {
+            format!("#{id}")
+        });
+        assert!(matches!(outcome, Err(crate::Error::Cancelled)));
+        assert_eq!(checks.load(Atomic::SeqCst), 3);
+        let outcome = form_exact(vec![(0, one.clone())], &used, 300, (&[300], &[1]), &|c| value_at(c, &point), &never, &|id| {
+            format!("#{id}")
+        });
+        // 1 - 1 + 1 - ...: (-1)^300 at column 300, monic.
+        assert_eq!(outcome.unwrap().unwrap(), vec![(300, one)]);
     }
 }
