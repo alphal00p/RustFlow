@@ -2394,3 +2394,73 @@ fn a_bounded_closure_builds_a_raw_graph_with_the_closures_prepared_system() {
         assert_eq!(dags.stats().fallbacks, 0, "{}", family.name);
     }
 }
+
+/// Derivative extensions of a family reuse its front end (sources and zero
+/// census) from the family's entry, and
+/// build exactly the graph a build that computes them afresh on every call
+/// builds.
+#[test]
+fn extensions_reuse_the_family_front_end_and_build_the_same_graph() {
+    let build = |fresh: bool| {
+        crate::native::NO_FRONT_CACHE.set(fresh);
+        let dags = Arc::new(SymbolicDags::new(1, usize::MAX));
+        let (context, stages) = staged(RunContext::default());
+        let context = context.with_symbolic_dags(&dags);
+        let flow = prepare(&sunrise(), &sunrise_targets(), &Rational::from((1, 10)), &context);
+        crate::native::NO_FRONT_CACHE.set(false);
+        let entry = only_entry(&dags);
+        let dag = entry.current().unwrap().unwrap();
+        let stages = stages.lock().unwrap().clone();
+        (flow, dag.graph.to_parts(), stages, entry.family.len(), dags.stats())
+    };
+    let (cached_flow, (cached, cached_visited), stages, entries, stats) = build(false);
+    let (fresh_flow, (fresh, fresh_visited), fresh_stages, fresh_entries, _) = build(true);
+    assert!(stats.extensions > 0, "{stats:?}");
+    assert_eq!(cached.rules, fresh.rules);
+    assert_eq!(cached.residuals, fresh.residuals);
+    assert_eq!(cached.nonzero_conditions, fresh.nonzero_conditions);
+    assert_eq!(cached_visited, fresh_visited);
+    assert_eq!(cached_flow.reduced.basis, fresh_flow.reduced.basis);
+    assert_eq!(cached_flow.reduced.matrix, fresh_flow.reduced.matrix);
+    assert_eq!(cached_flow.reduced.targets, fresh_flow.reduced.targets);
+    // Sources and zero census are kept; every extension finds them.
+    assert_eq!(entries, 2);
+    assert_eq!(fresh_entries, 0);
+    let cached_front = |stages: &[String]| {
+        stages
+            .iter()
+            .filter(|s| s.starts_with("native front end") && s.contains("(cached)"))
+            .count()
+    };
+    assert_eq!(cached_front(&stages), stats.extensions, "{stages:#?}");
+    assert_eq!(cached_front(&fresh_stages), 0);
+    // A0: every built or extended line carries its phase times.
+    let summaries = stages
+        .iter()
+        .filter(|s| {
+            s.starts_with("built the shared symbolic reduction graph")
+                || s.starts_with("extended the shared symbolic reduction graph")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(summaries.len(), stats.builds + stats.extensions);
+    for line in summaries {
+        assert!(line.contains("phases sources_ms=") && line.contains("census_ms="), "{line}");
+    }
+    assert!(stages.iter().any(|s| s.contains("(front end cached)")));
+}
+
+/// Evicting a family's graph drops its front-end cache and envelope state.
+#[test]
+fn evicting_a_graph_clears_its_family_cache() {
+    let dags = Arc::new(SymbolicDags::new(1, 1));
+    let context = RunContext::default().with_symbolic_dags(&dags);
+    prepare(&sunset(), &[Integral(vec![2, 1, 1])], &Rational::from((1, 10)), &context);
+    let first = only_entry(&dags);
+    assert!(first.family.len() > 0);
+    *first.family.envelope_state().lock().unwrap() = Some(Arc::new(1u8));
+    prepare(&sunrise(), &sunrise_targets(), &Rational::from((1, 10)), &context);
+    assert!(first.current().unwrap().is_none(), "the first graph is evicted");
+    assert_eq!(first.family.len(), 0);
+    assert!(first.family.envelope_state().lock().unwrap().is_none());
+}
+

@@ -71,6 +71,11 @@ pub(crate) struct Memo {
     /// Serializes first-time publication only; bound lookups never take it.
     init: Mutex<()>,
     budget: Budget,
+    /// The front-end state of the family this memo's searches belong to
+    /// (sources, zero census, symmetry bank; see
+    /// [`crate::native::FamilyCache`]). A shared graph's entry attaches its
+    /// own, which outlives the memo; otherwise one is made on first use.
+    family: OnceLock<Arc<crate::native::FamilyCache>>,
     /// Test-only hook run after the source is charged, before publication.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -82,6 +87,7 @@ impl Default for Memo {
             cache: OnceLock::new(),
             init: Mutex::new(()),
             budget: Budget::new(MAX_SESSION_BYTES),
+            family: OnceLock::new(),
             #[cfg(test)]
             before_publish: Mutex::new(None),
         }
@@ -461,6 +467,18 @@ thread_local! {
 }
 
 impl Memo {
+    /// A memo whose searches use the front-end cache `family`.
+    pub(crate) fn with_family(family: Arc<crate::native::FamilyCache>) -> Self {
+        let memo = Self::default();
+        let _ = memo.family.set(family);
+        memo
+    }
+
+    /// The front-end cache of this memo's family.
+    pub(crate) fn family_cache(&self) -> Arc<crate::native::FamilyCache> {
+        self.family.get_or_init(Default::default).clone()
+    }
+
     /// Bytes currently charged to the tables, including the bound source.
     pub(crate) fn charged(&self) -> usize {
         self.budget.charged.load(Ordering::Relaxed)

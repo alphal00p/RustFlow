@@ -165,6 +165,12 @@ struct DagEntry {
     // Whether a memo of this family was dropped: a raw search that then
     // starts with a new one repeats searches the dropped one had kept.
     memo_dropped: AtomicBool,
+    // The family's front-end state (sources, zero census, symmetry bank and
+    // census shards) and an opaque slot for an incremental envelope, reused
+    // by every raw search of this family and attached to each new search
+    // memo. Cleared with the family's graph when that is evicted, and when
+    // the table releases its idle search memos.
+    family: Arc<crate::native::FamilyCache>,
     // A fresh search of this family whose RHS closure outgrew `max_targets`.
     closure_limit: Mutex<Option<ClosureLimit>>,
 }
@@ -384,7 +390,13 @@ impl DagEntry {
     fn search_memo(&self) -> Result<(Arc<crate::native::RayMemo>, bool)> {
         let mut memo = self.memo.lock().map_err(poisoned)?;
         let again = memo.is_none() && self.memo_dropped.load(Ordering::Relaxed);
-        Ok((memo.get_or_insert_with(Default::default).clone(), again))
+        Ok((
+            memo.get_or_insert_with(|| {
+                Arc::new(crate::native::RayMemo::with_family(self.family.clone()))
+            })
+            .clone(),
+            again,
+        ))
     }
 
     /// Bytes charged to the family's search memo.
@@ -775,6 +787,7 @@ impl SymbolicDags {
         for (_, _, entry) in entries.values().flatten() {
             if let Ok(_building) = entry.build.try_lock() {
                 entry.forget_memo()?;
+                entry.family.clear();
             }
         }
         Ok(())
@@ -848,6 +861,7 @@ impl SymbolicDags {
                 let had = entry.snapshot.lock().map_err(poisoned)?.take().is_some();
                 entry.forget_predictions()?;
                 entry.forget_memo()?;
+                entry.family.clear();
                 total = total.saturating_sub(bytes);
                 evicted += usize::from(had);
             }
@@ -1200,13 +1214,15 @@ impl<'a> DagBackend<'a> {
             }
             stats.memo_restarts += usize::from(memo_again);
         });
+        let times = entry.family.take_times();
+        let phases = times.map_or_else(|| "unrecorded".to_owned(), |times| times.summary());
         let (graphs, total) = self.dags.evict(entry)?;
         if added >= TRIM_RULES {
             trim_allocator();
         }
         context.emit(Progress::Stage {
             name: format!(
-                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}{}",
+                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}{}; phases {}",
                 if extending { "extended" } else { "built" },
                 entry.label,
                 fiber.value,
@@ -1224,6 +1240,7 @@ impl<'a> DagBackend<'a> {
                 } else {
                     ""
                 },
+                phases,
             ),
         })?;
         Ok(dag)
