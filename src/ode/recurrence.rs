@@ -354,7 +354,7 @@ fn admitted(
     center: &C,
     generated: &TaylorRecurrence,
     cancellation: &CancellationToken,
-) -> Result<bool> {
+) -> Result<std::result::Result<(), &'static str>> {
     let n = exact.len();
     let order = generated.derivative.len();
     if !(32..=MAX_BITS).contains(&p.bits)
@@ -365,7 +365,7 @@ fn admitted(
         || generated.rows.len() != n
         || n == 0
     {
-        return Ok(false);
+        return Ok(Err("shape"));
     }
 
     // Price scans, retained magnitudes, translations and suffix convolutions
@@ -392,23 +392,23 @@ fn admitted(
                 .zip(&rounded_polynomials.entries)
                 .any(|((j, _), (k, _))| j != k)
         {
-            return Ok(false);
+            return Ok(Err("row_shape_or_work"));
         }
         let mut factor_degree = 0usize;
         let mut multiplicities = 0usize;
         for (factor, multiplicity) in &exact.denominator_factors {
             let Some(length) = source_length(factor) else {
-                return Ok(false);
+                return Ok(Err("factor_source_length"));
             };
             if !(1..=MAX_SOURCE_LEN).contains(multiplicity) {
-                return Ok(false);
+                return Ok(Err("factor_multiplicity"));
             }
             factor_degree += (length - 1) * multiplicity;
             multiplicities += multiplicity;
             work = work.saturating_add(length * length + multiplicity);
         }
         if factor_degree >= MAX_SOURCE_LEN || multiplicities > MAX_SOURCE_LEN {
-            return Ok(false);
+            return Ok(Err("factor_degree_or_multiplicities"));
         }
 
         for (exact, rounded) in
@@ -421,31 +421,93 @@ fn admitted(
             )
         {
             let Some(length) = source_length(exact) else {
-                return Ok(false);
+                return Ok(Err("source_length"));
             };
             if rounded.is_empty()
                 || rounded.len() > MAX_SOURCE_LEN
                 || !rounded.iter().all(|a| bounded(a, MAX_OPERAND_EXP))
             {
-                return Ok(false);
+                return Ok(Err("rounded_shape"));
             }
             work = work
                 .saturating_add(length * length + length * length.min(order + 1) + rounded.len());
             if work > work_limit {
-                return Ok(false);
+                return Ok(Err("work_limit"));
             }
         }
     }
     if source::validate_inputs(p, exact, center, &generated.coefficients, 1).is_err() {
-        return Ok(false);
+        return Ok(Err("validate_inputs"));
     }
     for power in generated.coefficients.iter().chain(&generated.derivative) {
         cancellation.check()?;
         if power.len() != n || !power.iter().all(|a| bounded(a, MAX_OPERAND_EXP)) {
-            return Ok(false);
+            return Ok(Err("power_bounds"));
         }
     }
-    Ok(true)
+    Ok(Ok(()))
+}
+
+/// Sizes that [`admitted`] checks, for the transport trace of a rejection.
+fn admission_profile(
+    p: Precision,
+    exact: &[ExactPolynomialRow],
+    generated: &TaylorRecurrence,
+    reason: &str,
+) -> serde_json::Value {
+    let order = generated.derivative.len();
+    let unit_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
+    let work_limit =
+        (MAX_WORD_WORK / p.bits.div_ceil(64) as usize).min(MAX_ESTIMATED_BYTES / unit_bytes);
+    let bits = |a: &[Gaussian]| {
+        a.iter()
+            .flat_map(|value| [&value.re, &value.im])
+            .map(|value| {
+                value
+                    .numerator_ref()
+                    .significant_bits()
+                    .max(value.denominator_ref().significant_bits())
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let mut work = exact.len().saturating_mul(2 * order + 1);
+    let (mut nnz, mut max_len, mut max_bits) = (0usize, 0usize, 0u64);
+    let (mut max_factors, mut max_factor_degree, mut max_multiplicities) = (0usize, 0usize, 0usize);
+    for row in exact {
+        nnz += row.entries.len();
+        max_factors = max_factors.max(row.denominator_factors.len());
+        let (mut degree, mut multiplicities) = (0usize, 0usize);
+        for (factor, multiplicity) in &row.denominator_factors {
+            max_len = max_len.max(factor.len());
+            max_bits = max_bits.max(bits(factor));
+            degree += factor.len().saturating_sub(1) * multiplicity;
+            multiplicities += multiplicity;
+            work = work.saturating_add(factor.len() * factor.len() + multiplicity);
+        }
+        max_factor_degree = max_factor_degree.max(degree);
+        max_multiplicities = max_multiplicities.max(multiplicities);
+        for a in std::iter::once(&row.denominator).chain(row.entries.iter().map(|(_, a)| a)) {
+            let length = a.len();
+            max_len = max_len.max(length);
+            max_bits = max_bits.max(bits(a));
+            work = work.saturating_add(length * length + length * length.min(order + 1) + length);
+        }
+    }
+    serde_json::json!({
+        "reason": reason,
+        "bits": p.bits,
+        "masters": exact.len(),
+        "order": order,
+        "nnz": nnz,
+        "max_source_len": max_len,
+        "max_rational_bits": max_bits,
+        "max_factors": max_factors,
+        "max_factor_degree": max_factor_degree,
+        "max_multiplicities": max_multiplicities,
+        "work": work,
+        "work_limit": work_limit,
+    })
 }
 
 struct Term {
@@ -736,6 +798,13 @@ fn exact_balls(p: Precision, exact: &[ExactPolynomialRow]) -> std::rc::Rc<BallCa
     cache
 }
 
+/// `None`, recording in the transport trace why an admitted certificate was
+/// not built.
+fn declined<T>(reason: &'static str) -> Option<T> {
+    super::transport_trace::record("certificate_declined", || serde_json::json!({ "reason": reason }));
+    None
+}
+
 impl Certificate {
     /// This constructor accepts only the private result of the Taylor solve.
     /// The rounded derivative is the witness for P, including canceled terms.
@@ -746,7 +815,10 @@ impl Certificate {
         generated: &TaylorRecurrence,
         cancellation: &CancellationToken,
     ) -> Result<Option<Self>> {
-        if !admitted(p, exact, center, generated, cancellation)? {
+        if let Err(reason) = admitted(p, exact, center, generated, cancellation)? {
+            super::transport_trace::record("certificate_rejected", || {
+                admission_profile(p, exact, generated, reason)
+            });
             return Ok(None);
         }
         let order = generated.derivative.len();
@@ -799,6 +871,7 @@ impl Certificate {
         // The translated rows and their tails in fixed-width arithmetic,
         // where it applies; otherwise MPFR balls below.
         let mut fixed = fixed_rows(p, exact, &balls.rows, point, generated, complex_lane, cancellation)?;
+        super::transport_trace::note("fixed_rows", || f64::from(u8::from(fixed.is_some())));
         let suffix = |i| {
             generated.coefficients[y_start..]
                 .iter()
@@ -823,7 +896,7 @@ impl Certificate {
                 &source.denominator,
                 fixed_row.as_mut().map(|row| std::mem::take(&mut row.expanded)),
             ) else {
-                return Ok(None);
+                return Ok(declined("denominator_shift"));
             };
             let mut fixed_factors = fixed_row.as_mut().map(|row| std::mem::take(&mut row.factors).into_iter());
             let Some(factors) = exact
@@ -835,7 +908,7 @@ impl Certificate {
                 })
                 .collect::<Option<Vec<_>>>()
             else {
-                return Ok(None);
+                return Ok(declined("factor_shift"));
             };
             let rounded_row = &rounded.polynomials;
             let divisor = dyadic_ball(p, &rounded.divisor);
@@ -844,7 +917,7 @@ impl Certificate {
             let Some(denominator) =
                 Term::new(p, &expanded, &normalized_denominator, &divisor, &mut kernel)
             else {
-                return Ok(None);
+                return Ok(declined("denominator_term"));
             };
             let mut tail = Vec::new();
             if fixed_row.is_none() {
@@ -887,10 +960,10 @@ impl Certificate {
                 let Some(polynomial) =
                     shift(polynomial, fixed_entries.as_mut().and_then(Iterator::next))
                 else {
-                    return Ok(None);
+                    return Ok(declined("entry_shift"));
                 };
                 let Some(term) = Term::new(p, &polynomial, numeric, &divisor, &mut kernel) else {
-                    return Ok(None);
+                    return Ok(declined("entry_term"));
                 };
                 operations += numeric.len();
                 let source_len = polynomial.coefficients().len();
@@ -911,7 +984,7 @@ impl Certificate {
             }
             let gamma = mul(&constant(2 * (operations as i64 + 2)), &u);
             if gamma > constant(1) || !tail.iter().all(ball_is_finite) {
-                return Ok(None);
+                return Ok(declined("gamma_or_tail"));
             }
             // One-norm bounds on the tail coefficients: from the fixed sums,
             // whose powers cover every translated polynomial, or from the
