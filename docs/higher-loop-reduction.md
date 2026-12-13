@@ -165,19 +165,39 @@ difference, a vanishing exact row, a term without a modular image, a row
 leaving the targets' subsectors, or a box with more than `max_equations`
 equations (8,000,000) declines the envelope, and the closure runs as before.
 
-Boxes of 50,000 rows or more are eliminated in parallel with the same pivots,
-pivot rows and formation as one row after the other. Rows come easiest lead
-first, and reducing a row only moves its lead to easier integrals; so the first
-row with a given lead always becomes that pivot unchanged, and only later rows
-can reach it. In windows of 8,192 rows these first rows are pivots in advance.
-The other rows are reduced in parallel as far as the pivots so far allow and
-then finalized in order; a pass that has finalized 32 rows hands the rest of
-the window back to a parallel round at the next row that a pivot formed in the
-window still reduces. A row is only ever reduced by pivots that exist when its
-turn comes. The threads are the native pool, or within a fit one process-wide
-pool of the fit's size: the other samples wait for the build without running
-offered work. The stage line gives the pivot pass's time, its row operations
-and the share of them done in parallel rounds.
+The elimination keeps every pivot once, in an arena of 12 bytes per entry
+(column and value, no allocation per pivot), and reduces a row in a sparse
+accumulator: dense values over all columns with a three-level bitset of the
+columns the row touched. Subtracting a pivot then costs the pivot's own length,
+not the row's, and the row is written back sorted once. Rows are first
+described by (lead, length, seed, source row) only, sorted easiest lead first
+and shorter rows first, and instantiated one window of 32,768 rows at a time.
+The pivots, their rows and the row each came from are bit-identical to the
+elimination one row after the other with the earlier merge-copy reduction
+(checked on random systems for windows from one row to all, and on D2302's
+327,625-row and D1992's 993,775-row boxes).
+
+Boxes of 50,000 rows or more are eliminated in parallel rounds. Rows come
+easiest lead first, and reducing a row only moves its lead to easier
+integrals. Each round walks the window's pending rows in order: while every
+earlier row is final, up to 32 rows are reduced on the spot and become pivots,
+as one row after the other would; after that, a row whose lead has no pivot
+becomes that pivot if its lead is below the current lead of every earlier
+pending row (none of those can end there); every other row whose lead has a
+pivot is then reduced in parallel as far as the table allows. Every pivot a row
+meets was formed by an earlier row, so it meets exactly the pivots it meets one
+row after the other. The threads are the native pool, or within a fit one
+process-wide pool of the fit's size. The stage line gives the pivot pass's
+time, its row operations, the share done in parallel rounds, the rounds, the
+pivot entries and the bytes the elimination holds.
+
+The formation of a pivot (the pivots its row was reduced by) is not stored.
+The exact replay recomputes it for the pivots it needs only, by reducing each
+one's row again against the final table up to its own lead: pivots are written
+once, so the row meets the same pivots in the same order. The replay then runs
+by formation depth, one depth in parallel, follows each row's modular formation
+(a different exact path declines the envelope), and frees every exact helper
+row after its last use.
 
 The exact pivots become ordinary rules. Their leaves with a nonzero
 coefficient are searched by the level loop like any other integral, so a box

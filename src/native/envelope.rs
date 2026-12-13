@@ -39,11 +39,28 @@
 //! a leaf inside that box that was a leaf of the smaller box as well is kept
 //! as a master without the level loop's sector search; the rules come from
 //! the larger box.
+//!
+//! # Elimination
+//!
+//! Pivots live in one arena ([`PivotTable`], 12 bytes per entry). A row is
+//! reduced in a sparse accumulator ([`Accumulator`]): dense values with a
+//! three-level bitset of the touched columns, so that subtracting a pivot
+//! costs its own length, and the row is written back sorted once. Rows are
+//! described first by (lead, length, seed, template), sorted, and only one
+//! window of them is instantiated at a time. The formation of a pivot (the
+//! pivots its row was reduced by) is not stored: the exact replay recomputes
+//! it for the pivots it needs by reducing the row again against the final
+//! table up to its own lead, which meets the same pivots in the same order
+//! because pivots are written once. The replay then runs by formation depth,
+//! one depth in parallel, and frees every exact helper row after its last
+//! use.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustred::algebra::{Coefficient, CoefficientPolynomial};
 use rustred::solver::{Integral as NativeIntegral, IntegralOrder, SourceSystem};
@@ -205,9 +222,17 @@ pub(super) fn sectors<const N: usize>(targets: &[[i16; N]], zero: &[[bool; N]]) 
     out
 }
 
-/// Seeds of one box: every sector, at most `dots` dots on its lines and at
-/// most `rank` numerator powers on the other slots.
-fn seeds<const N: usize>(sectors: &[[bool; N]], dots: usize, rank: usize) -> Vec<[i16; N]> {
+/// The bounds of one box: at most `.0` dots on the lines of each sector and
+/// at most `.1` numerator powers on its other slots, by sector.
+type Budgets = Vec<(usize, usize)>;
+
+/// Seeds of one box, sector by sector; with `previous` (a box inside this
+/// one) only the seeds it does not hold.
+fn seeds<const N: usize>(
+    sectors: &[[bool; N]],
+    budgets: &[(usize, usize)],
+    previous: Option<&[Option<(usize, usize)>]>,
+) -> Vec<[i16; N]> {
     fn compositions(slots: usize, total: usize, out: &mut Vec<Vec<u8>>) {
         fn go(slot: usize, left: usize, current: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
             if slot == current.len() {
@@ -224,14 +249,22 @@ fn seeds<const N: usize>(sectors: &[[bool; N]], dots: usize, rank: usize) -> Vec
         go(0, total, &mut current, out);
     }
     let mut seeds = Vec::new();
-    for sector in sectors {
+    for (index, sector) in sectors.iter().enumerate() {
+        let (dots, rank) = budgets[index];
         let on: Vec<usize> = (0..N).filter(|&a| sector[a]).collect();
         let off: Vec<usize> = (0..N).filter(|&a| !sector[a]).collect();
         let (mut d, mut r) = (Vec::new(), Vec::new());
         compositions(on.len(), dots, &mut d);
         compositions(off.len(), rank, &mut r);
         for d in &d {
+            let total_dots: usize = d.iter().map(|&k| usize::from(k)).sum();
             for r in &r {
+                if let Some(Some((old_dots, old_rank))) = previous.map(|p| p[index]) {
+                    let total_rank: usize = r.iter().map(|&k| usize::from(k)).sum();
+                    if total_dots <= old_dots && total_rank <= old_rank {
+                        continue;
+                    }
+                }
                 let mut powers = [0i16; N];
                 for (i, &a) in on.iter().enumerate() {
                     powers[a] = 1 + i16::from(d[i]);
@@ -246,10 +279,11 @@ fn seeds<const N: usize>(sectors: &[[bool; N]], dots: usize, rank: usize) -> Vec
     seeds
 }
 
-fn seed_count<const N: usize>(sectors: &[[bool; N]], dots: usize, rank: usize) -> u128 {
+fn seed_count<const N: usize>(sectors: &[[bool; N]], budgets: &[(usize, usize)]) -> u128 {
     sectors
         .iter()
-        .map(|s| {
+        .zip(budgets)
+        .map(|(s, &(dots, rank))| {
             let lines = s.iter().filter(|&&a| a).count();
             binomial(lines + dots, dots) * binomial(N - lines + rank, rank)
         })
@@ -271,379 +305,995 @@ pub(super) enum Outcome<const N: usize> {
     Declined(String),
 }
 
-/// One modular elimination of a box.
-struct Modular<const N: usize> {
-    seeds: Vec<[i16; N]>,
-    /// Integrals by rank: 0 is the hardest.
-    keys: Vec<[i16; N]>,
-    ids: HashMap<[i16; N], u32>,
-    /// (seed, template) of each row, in elimination order.
-    origins: Vec<(u32, u16)>,
-    /// Monic pivot rows by lead, entries in increasing rank.
-    pivots: Vec<Option<Vec<(u32, u64)>>>,
-    /// The elimination-order row index of each pivot.
-    row_of_pivot: Vec<u32>,
-    /// The pivots each pivot row was reduced by before it became one.
-    formation: Vec<Vec<u32>>,
-    rows: usize,
-    entries: usize,
-    pivot_entries: usize,
-    /// The pivot pass alone, and its row operations in parallel and in order.
-    pivoting: std::time::Duration,
-    operations: [usize; 2],
-}
-
 /// Boxes with at least this many rows are eliminated in parallel windows.
 const PARALLEL_ROWS: usize = 50_000;
-const PARALLEL_WINDOW: usize = 8_192;
+/// Rows instantiated and eliminated together. On D2302's 2,057,880-row box,
+/// 32,768 rows take 18.4 s on 16 threads against 26.6 s with 8,192, at 10 MB
+/// more peak memory.
+const PARALLEL_WINDOW: usize = 32_768;
+/// Rows a round's ordered pass may reduce itself before the rest go to a
+/// parallel round.
 const PARALLEL_PASS: usize = 32;
-const PARALLEL_CHUNK: usize = 256;
+/// Fewer rows than this are reduced on the calling thread.
+const PARALLEL_MIN: usize = 16;
+/// Rows per parallel work item at most.
+const PARALLEL_CHUNK: usize = 32;
 
 /// Run `f(0..n)`, in parallel where the caller has workers.
 pub(super) type Parallel<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
 
-/// Reduce `row` by the monic `pivots` at its leading integral until it has
-/// none there; `used` records the leads. Returns whether a row is left.
-fn reduce_row(
-    pivots: &[Option<Vec<(u32, u64)>>],
-    row: &mut Vec<(u32, u64)>,
-    used: &mut Vec<u32>,
-    scratch: &mut Vec<(u32, u64)>,
-) -> bool {
-    loop {
-        let Some(&(lead, coefficient)) = row.first() else { return false };
-        let Some(pivot) = &pivots[lead as usize] else { return true };
-        // row -= coefficient * pivot (the pivot is monic).
-        used.push(lead);
-        scratch.clear();
-        let (mut i, mut j) = (1, 1);
-        while i < row.len() || j < pivot.len() {
-            if j >= pivot.len() || (i < row.len() && row[i].0 < pivot[j].0) {
-                scratch.push(row[i]);
-                i += 1;
-            } else if i >= row.len() || pivot[j].0 < row[i].0 {
-                scratch.push((pivot[j].0, sub(0, mul(coefficient, pivot[j].1))));
-                j += 1;
-            } else {
-                let v = sub(row[i].1, mul(coefficient, pivot[j].1));
-                if v != 0 {
-                    scratch.push((row[i].0, v));
-                }
-                i += 1;
-                j += 1;
+/// `f` over `0..n` in ranges of `chunk`, in parallel where `parallel` has
+/// workers; the outputs in order.
+fn chunked<T: Send>(
+    parallel: Parallel<'_>,
+    n: usize,
+    chunk: usize,
+    f: &(dyn Fn(std::ops::Range<usize>) -> T + Sync),
+) -> Vec<T> {
+    let chunk = chunk.max(1);
+    let items = n.div_ceil(chunk);
+    let slots: Vec<Mutex<Option<T>>> = (0..items).map(|_| Mutex::new(None)).collect();
+    parallel(items, &|item| {
+        let out = f(item * chunk..((item + 1) * chunk).min(n));
+        *slots[item].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(out);
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .expect("every chunk ran")
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The pivot table.
+
+/// Where one pivot's entries lie in the arena; `len == 0`: no pivot.
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    chunk: u32,
+    offset: u32,
+    len: u32,
+}
+const EMPTY: Slot = Slot {
+    chunk: u32::MAX,
+    offset: 0,
+    len: 0,
+};
+/// Entries per arena chunk at most (a longer row gets a chunk of its own).
+const CHUNK_ENTRIES: usize = 1 << 20;
+
+/// Monic pivot rows by lead, entries in increasing column, stored once in
+/// chunked arenas of columns and values: 12 bytes per entry, no allocation
+/// per pivot, and no chunk is ever reallocated.
+#[derive(Default)]
+pub(super) struct PivotTable {
+    slots: Vec<Slot>,
+    columns: Vec<Vec<u32>>,
+    values: Vec<Vec<u64>>,
+    entries: usize,
+    count: usize,
+}
+
+impl PivotTable {
+    fn new(unknowns: usize) -> Self {
+        Self {
+            slots: vec![EMPTY; unknowns],
+            ..Default::default()
+        }
+    }
+    #[inline]
+    fn has(&self, lead: u32) -> bool {
+        self.slots[lead as usize].len != 0
+    }
+    #[inline]
+    fn get(&self, lead: u32) -> Option<(&[u32], &[u64])> {
+        let slot = self.slots[lead as usize];
+        if slot.len == 0 {
+            return None;
+        }
+        let (chunk, start) = (slot.chunk as usize, slot.offset as usize);
+        let end = start + slot.len as usize;
+        Some((&self.columns[chunk][start..end], &self.values[chunk][start..end]))
+    }
+    /// Store `row` (sorted, nonzero) at its lead, made monic.
+    fn insert_monic(&mut self, row: &[(u32, u64)]) -> u32 {
+        let lead = row[0].0;
+        debug_assert!(!self.has(lead), "pivots are written once");
+        let scale = inv(row[0].1);
+        let len = row.len();
+        if self.columns.last().is_none_or(|c| c.capacity() - c.len() < len) {
+            let capacity = CHUNK_ENTRIES.min(self.entries.max(4096)).max(len);
+            self.columns.push(Vec::with_capacity(capacity));
+            self.values.push(Vec::with_capacity(capacity));
+        }
+        let chunk = self.columns.len() - 1;
+        let offset = self.columns[chunk].len();
+        let (columns, values) = (&mut self.columns[chunk], &mut self.values[chunk]);
+        for &(c, v) in row {
+            columns.push(c);
+            values.push(mul(v, scale));
+        }
+        self.slots[lead as usize] = Slot {
+            chunk: chunk as u32,
+            offset: offset as u32,
+            len: len as u32,
+        };
+        self.entries += len;
+        self.count += 1;
+        lead
+    }
+    /// Renumber monotonically: column `c` becomes `map[c]`, of `unknowns`.
+    fn renumber(&mut self, map: &[u32], unknowns: usize) {
+        for chunk in &mut self.columns {
+            for c in chunk.iter_mut() {
+                *c = map[*c as usize];
             }
         }
-        std::mem::swap(row, scratch);
+        let mut slots = vec![EMPTY; unknowns];
+        for (old, slot) in self.slots.iter().enumerate() {
+            slots[map[old] as usize] = *slot;
+        }
+        self.slots = slots;
+    }
+    /// Bytes held (arena capacity and slots).
+    fn bytes(&self) -> usize {
+        self.columns.iter().map(|c| c.capacity() * 4).sum::<usize>()
+            + self.values.iter().map(|v| v.capacity() * 8).sum::<usize>()
+            + self.slots.len() * std::mem::size_of::<Slot>()
+    }
+    #[cfg(test)]
+    fn rows(&self) -> Vec<Option<Vec<(u32, u64)>>> {
+        (0..self.slots.len() as u32)
+            .map(|lead| {
+                self.get(lead)
+                    .map(|(c, v)| c.iter().copied().zip(v.iter().copied()).collect())
+            })
+            .collect()
     }
 }
 
-/// The pivots of a semi-echelon elimination of `rows` (each sorted by
-/// increasing rank, the rows easiest lead first).
-struct Echelon {
-    pivots: Vec<Option<Vec<(u32, u64)>>>,
-    row_of_pivot: Vec<u32>,
-    formation: Vec<Vec<u32>>,
-    pivot_entries: usize,
-    /// Pivot subtractions in parallel rounds and in order.
-    operations: [usize; 2],
+// ---------------------------------------------------------------------------
+// The sparse accumulator.
+
+/// A row being reduced: dense values over every column (zero where the row
+/// has none) and a three-level bitset of the columns it touched, which
+/// finds the next column in a few word operations.
+struct Accumulator {
+    values: Vec<u64>,
+    bits: Vec<u64>,
+    summary: Vec<u64>,
+    top: Vec<u64>,
 }
 
-/// Eliminate `rows` one after the other: each is reduced at its leading
-/// integral until no pivot is there and then becomes that pivot (monic).
-/// With `window < rows.len()`, in parallel windows with the same result.
+impl Accumulator {
+    fn new(unknowns: usize) -> Self {
+        let bits = unknowns.div_ceil(64).max(1);
+        let summary = bits.div_ceil(64);
+        Self {
+            values: vec![0; unknowns],
+            bits: vec![0; bits],
+            summary: vec![0; summary],
+            top: vec![0; summary.div_ceil(64)],
+        }
+    }
+    #[inline]
+    fn mark(&mut self, c: usize) {
+        let w = c >> 6;
+        let old = self.bits[w];
+        let bit = 1u64 << (c & 63);
+        if old & bit != 0 {
+            return;
+        }
+        self.bits[w] = old | bit;
+        if old == 0 {
+            let s = w >> 6;
+            let old = self.summary[s];
+            self.summary[s] = old | (1u64 << (w & 63));
+            if old == 0 {
+                self.top[s >> 6] |= 1u64 << (s & 63);
+            }
+        }
+    }
+    #[inline]
+    fn unmark(&mut self, c: usize) {
+        let w = c >> 6;
+        self.bits[w] &= !(1u64 << (c & 63));
+        if self.bits[w] == 0 {
+            let s = w >> 6;
+            self.summary[s] &= !(1u64 << (w & 63));
+            if self.summary[s] == 0 {
+                self.top[s >> 6] &= !(1u64 << (s & 63));
+            }
+        }
+    }
+    /// The first touched column at or after `from`.
+    #[inline]
+    fn next(&self, from: usize) -> Option<usize> {
+        let w = from >> 6;
+        if w >= self.bits.len() {
+            return None;
+        }
+        let m = self.bits[w] & (!0u64 << (from & 63));
+        if m != 0 {
+            return Some((w << 6) | m.trailing_zeros() as usize);
+        }
+        let w = self.next_word(w + 1)?;
+        Some((w << 6) | self.bits[w].trailing_zeros() as usize)
+    }
+    fn next_word(&self, from: usize) -> Option<usize> {
+        let s = from >> 6;
+        if s >= self.summary.len() {
+            return None;
+        }
+        let m = self.summary[s] & (!0u64 << (from & 63));
+        if m != 0 {
+            return Some((s << 6) | m.trailing_zeros() as usize);
+        }
+        let mut t = (s + 1) >> 6;
+        if t >= self.top.len() {
+            return None;
+        }
+        let mut m = self.top[t] & (!0u64 << ((s + 1) & 63));
+        loop {
+            if m != 0 {
+                let s = (t << 6) | m.trailing_zeros() as usize;
+                return Some((s << 6) | self.summary[s].trailing_zeros() as usize);
+            }
+            t += 1;
+            if t >= self.top.len() {
+                return None;
+            }
+            m = self.top[t];
+        }
+    }
+}
+
+/// Accumulators for the threads of one elimination; dropped with it.
+struct Accumulators {
+    unknowns: usize,
+    free: Mutex<Vec<Accumulator>>,
+}
+
+impl Accumulators {
+    fn new(unknowns: usize) -> Self {
+        Self {
+            unknowns,
+            free: Mutex::new(Vec::new()),
+        }
+    }
+    fn take(&self) -> Accumulator {
+        self.free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop()
+            .unwrap_or_else(|| Accumulator::new(self.unknowns))
+    }
+    fn put(&self, accumulator: Accumulator) {
+        self.free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(accumulator);
+    }
+}
+
+/// Reduce `row` (sorted, nonzero) by the monic pivots at its leading column
+/// until none is there, or until its lead is `stop`; `used` records the
+/// leads. The row is left sorted and nonzero (empty if it vanished). Returns
+/// the number of pivot subtractions, each of which costs the pivot's length.
+fn reduce_row(
+    pivots: &PivotTable,
+    acc: &mut Accumulator,
+    row: &mut Vec<(u32, u64)>,
+    mut used: Option<&mut Vec<u32>>,
+    stop: Option<u32>,
+) -> usize {
+    let Some(&(first, _)) = row.first() else { return 0 };
+    if !pivots.has(first) || stop == Some(first) {
+        return 0;
+    }
+    for &(c, v) in row.iter() {
+        acc.values[c as usize] = v;
+        acc.mark(c as usize);
+    }
+    let mut operations = 0;
+    let mut lead = first as usize;
+    loop {
+        let v = acc.values[lead];
+        if v != 0 {
+            if stop == Some(lead as u32) {
+                break;
+            }
+            let Some((columns, values)) = pivots.get(lead as u32) else { break };
+            // row -= v * pivot (the pivot is monic).
+            if let Some(used) = used.as_deref_mut() {
+                used.push(lead as u32);
+            }
+            operations += 1;
+            acc.values[lead] = 0;
+            for (&c, &p) in columns[1..].iter().zip(&values[1..]) {
+                let slot = &mut acc.values[c as usize];
+                *slot = sub(*slot, mul(v, p));
+                acc.mark(c as usize);
+            }
+        }
+        acc.unmark(lead);
+        match acc.next(lead + 1) {
+            Some(next) => lead = next,
+            None => {
+                row.clear();
+                return operations;
+            }
+        }
+    }
+    row.clear();
+    let mut column = Some(lead);
+    while let Some(c) = column {
+        let v = acc.values[c];
+        if v != 0 {
+            row.push((c as u32, v));
+            acc.values[c] = 0;
+        }
+        acc.unmark(c);
+        column = acc.next(c + 1);
+    }
+    operations
+}
+
+/// Counters of one elimination.
+#[derive(Clone, Copy, Debug, Default)]
+struct Statistics {
+    /// Pivot subtractions in parallel rounds and on the calling thread.
+    operations: [usize; 2],
+    rounds: usize,
+}
+
+/// Eliminate one window of rows in their order (the first is row `base` of
+/// the elimination) into `table`: each row is reduced at its leading column
+/// until no pivot is there and then becomes that pivot (monic). `on_pivot`
+/// receives each new pivot's lead and row index. With `parallel`, in rounds
+/// with exactly the result of one row after the other.
+fn eliminate_window(
+    table: &mut PivotTable,
+    rows: Vec<Vec<(u32, u64)>>,
+    base: usize,
+    on_pivot: &mut dyn FnMut(u32, usize),
+    accumulators: &Accumulators,
+    parallel: Option<Parallel<'_>>,
+    statistics: &mut Statistics,
+) {
+    let mut acc = accumulators.take();
+    let Some(parallel) = parallel else {
+        for (k, mut row) in rows.into_iter().enumerate() {
+            statistics.operations[1] += reduce_row(table, &mut acc, &mut row, None, None);
+            if !row.is_empty() {
+                let lead = table.insert_monic(&row);
+                on_pivot(lead, base + k);
+            }
+        }
+        accumulators.put(acc);
+        return;
+    };
+    // Rows come easiest lead first, and reducing a row only moves its lead
+    // to easier columns. Each round walks the pending rows in order:
+    // * While every earlier row is final, a row is reduced here (at most
+    //   `PARALLEL_PASS` of them per round) and becomes a pivot or vanishes,
+    //   as one row after the other would.
+    // * After that, a row whose lead has no pivot becomes that pivot if its
+    //   lead is below the current lead of every earlier pending row: those
+    //   rows' leads only grow, so none of them can become a pivot there, and
+    //   one row after the other would make it a pivot unchanged. (In the
+    //   first round this makes the first row of each lead a pivot.)
+    // * Every other pending row whose lead has a pivot is then reduced in
+    //   parallel as far as the table allows. Each pivot it meets was formed
+    //   by an earlier row: a later row only becomes a pivot below the lead of
+    //   every earlier pending row.
+    // So every row meets exactly the pivots it meets one row after the
+    // other, in the same order, and the pivots and their rows are those of
+    // the sequential elimination.
+    let mut pending: Vec<(u32, Vec<(u32, u64)>)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(k, row)| ((base + k) as u32, row))
+        .collect();
+    let mut kept = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        statistics.rounds += 1;
+        let mut floor = u32::MAX;
+        let mut prefix = true;
+        let mut serial = 0usize;
+        let mut blocked: Vec<usize> = Vec::new();
+        for (index, mut row) in pending.drain(..) {
+            if prefix && serial < PARALLEL_PASS && row.first().is_some_and(|&(lead, _)| table.has(lead)) {
+                statistics.operations[1] += reduce_row(table, &mut acc, &mut row, None, None);
+                serial += 1;
+            }
+            let Some(&(lead, _)) = row.first() else { continue };
+            if !table.has(lead) && lead < floor {
+                table.insert_monic(&row);
+                on_pivot(lead, index as usize);
+                continue;
+            }
+            prefix = false;
+            floor = floor.min(lead);
+            if table.has(lead) {
+                blocked.push(kept.len());
+            }
+            kept.push((index, row));
+        }
+        std::mem::swap(&mut pending, &mut kept);
+        if blocked.is_empty() {
+            continue;
+        }
+        if blocked.len() < PARALLEL_MIN {
+            for &i in &blocked {
+                statistics.operations[1] += reduce_row(table, &mut acc, &mut pending[i].1, None, None);
+            }
+            continue;
+        }
+        let mut work: Vec<Vec<(u32, u64)>> = blocked.iter().map(|&i| std::mem::take(&mut pending[i].1)).collect();
+        let size = work.len().div_ceil(256).clamp(1, PARALLEL_CHUNK);
+        let operations = AtomicUsize::new(0);
+        {
+            let frozen: &PivotTable = table;
+            let chunks: Vec<Mutex<&mut [Vec<(u32, u64)>]>> = work.chunks_mut(size).map(Mutex::new).collect();
+            parallel(chunks.len(), &|item| {
+                let mut chunk = chunks[item].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut acc = accumulators.take();
+                let mut count = 0;
+                for row in chunk.iter_mut() {
+                    count += reduce_row(frozen, &mut acc, row, None, None);
+                }
+                accumulators.put(acc);
+                operations.fetch_add(count, Atomic::Relaxed);
+            });
+        }
+        statistics.operations[0] += operations.into_inner();
+        for (&i, row) in blocked.iter().zip(work) {
+            pending[i].1 = row;
+        }
+    }
+    accumulators.put(acc);
+}
+
+/// Eliminate `rows` (sorted, easiest lead first) over `unknowns` columns in
+/// windows of `window` rows: pivots and the row index of each.
+#[cfg(test)]
 fn echelon(
     rows: Vec<Vec<(u32, u64)>>,
     unknowns: usize,
     window: usize,
-    check: &dyn Fn() -> Result<()>,
-    parallel: Parallel<'_>,
-) -> Result<Echelon> {
-    let row_count = rows.len();
-    let mut pivots: Vec<Option<Vec<(u32, u64)>>> = vec![None; unknowns];
+    parallel: Option<Parallel<'_>>,
+) -> (PivotTable, Vec<u32>, Statistics) {
+    let mut table = PivotTable::new(unknowns);
     let mut row_of_pivot = vec![u32::MAX; unknowns];
-    let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
-    let mut pivot_entries = 0usize;
-    // Row operations (pivot subtractions) in parallel and in order.
-    let mut operations = [0usize; 2];
-    // Rows come easiest lead first, and reducing a row only moves its lead to
-    // easier integrals. So no pivot exists at a row's initial lead before the
-    // first row with that lead, which becomes its pivot unchanged; and only
-    // rows after it in this order can reach it. A window's first rows of each
-    // lead are therefore pivots in advance, and every other row of the window
-    // is reduced in parallel against them and the earlier pivots. In order,
-    // each then continues against the pivots that earlier rows of the window
-    // formed, exactly as one row after the other would: the pivots, their
-    // rows and their formation are those of the sequential elimination. A
-    // row is only ever reduced by pivots that exist when its turn comes.
-    let leads: Vec<u32> = rows.iter().map(|row| row[0].0).collect();
-    let mut rows = rows.into_iter().map(|row| (row, Vec::new())).collect::<Vec<_>>();
-    let mut start = 0usize;
-    while start < row_count {
-        check()?;
-        let end = (start + window).min(row_count);
-        let mut first = vec![false; end - start];
-        for index in start..end {
-            let lead = leads[index];
-            if (index == 0 || leads[index - 1] != lead) && pivots[lead as usize].is_none() {
-                first[index - start] = true;
-                let (mut row, _) = std::mem::take(&mut rows[index]);
-                let scale = inv(row[0].1);
-                for entry in row.iter_mut() {
-                    entry.1 = mul(entry.1, scale);
-                }
-                pivot_entries += row.len();
-                row_of_pivot[lead as usize] = index as u32;
-                pivots[lead as usize] = Some(row);
-            }
+    let mut statistics = Statistics::default();
+    let accumulators = Accumulators::new(unknowns);
+    let mut rows = rows.into_iter();
+    let mut base = 0;
+    loop {
+        let window_rows: Vec<_> = rows.by_ref().take(window.max(1)).collect();
+        if window_rows.is_empty() {
+            break;
         }
-        // Rounds: the window's remaining rows are reduced in parallel as far
-        // as the pivots so far allow, then finalized in order; once a pass
-        // has finalized `PARALLEL_PASS` rows it stops at the next row that a
-        // pivot formed in this window still reduces, and the rest go back to
-        // a parallel round.
-        let pending = (start..end).filter(|&i| !first[i - start]).collect::<Vec<_>>();
-        let mut next = 0usize;
-        let mut scratch = Vec::new();
-        while next < pending.len() {
-            if window < row_count {
-                let blocked = pending[next..]
-                    .iter()
-                    .copied()
-                    .filter(|&i| rows[i].0.first().is_some_and(|&(lead, _)| pivots[lead as usize].is_some()))
-                    .collect::<Vec<_>>();
-                let slots = blocked
-                    .iter()
-                    .map(|&i| std::sync::Mutex::new(std::mem::take(&mut rows[i])))
-                    .collect::<Vec<_>>();
-                let frozen = &pivots;
-                // At least 64 items where there are rows for them.
-                let size = slots.len().div_ceil(64).clamp(1, PARALLEL_CHUNK);
-                parallel(slots.len().div_ceil(size), &|item| {
-                    let mut scratch = Vec::new();
-                    for slot in &slots[item * size..((item + 1) * size).min(slots.len())] {
-                        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let (row, used) = &mut *slot;
-                        reduce_row(frozen, row, used, &mut scratch);
-                    }
-                });
-                for (&i, slot) in blocked.iter().zip(slots) {
-                    let before = rows[i].1.len();
-                    rows[i] = slot.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    operations[0] += rows[i].1.len() - before;
-                }
-            }
-            let mut finalized = 0usize;
-            while next < pending.len() {
-                let index = pending[next];
-                let blocked = rows[index].0.first().is_some_and(|&(lead, _)| pivots[lead as usize].is_some());
-                if blocked && window < row_count && finalized >= PARALLEL_PASS {
-                    break;
-                }
-                let (mut row, mut used) = std::mem::take(&mut rows[index]);
-                let before = used.len();
-                let left = reduce_row(&pivots, &mut row, &mut used, &mut scratch);
-                operations[1] += used.len() - before;
-                if left {
-                    let lead = row[0].0;
-                    let scale = inv(row[0].1);
-                    for entry in row.iter_mut() {
-                        entry.1 = mul(entry.1, scale);
-                    }
-                    pivot_entries += row.len();
-                    formation[lead as usize] = used;
-                    row_of_pivot[lead as usize] = index as u32;
-                    pivots[lead as usize] = Some(row);
-                }
-                next += 1;
-                finalized += 1;
-            }
-        }
-        start = end;
+        let count = window_rows.len();
+        eliminate_window(
+            &mut table,
+            window_rows,
+            base,
+            &mut |lead, index| row_of_pivot[lead as usize] = index as u32,
+            &accumulators,
+            parallel,
+            &mut statistics,
+        );
+        base += count;
     }
-    Ok(Echelon {
-        pivots,
-        row_of_pivot,
-        formation,
-        pivot_entries,
-        operations,
-    })
+    (table, row_of_pivot, statistics)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eliminate<const N: usize>(
-    templates: &[Vec<Template<N>>],
-    indices: &[usize; N],
-    parameters: &[u64],
-    sectors: &HashSet<[bool; N]>,
-    zero: &HashSet<[bool; N]>,
-    orders: &HashMap<[bool; N], IntegralOrder<N>>,
-    seeds: Vec<[i16; N]>,
-    check: &dyn Fn() -> Result<()>,
-    parallel: Parallel<'_>,
-) -> Result<std::result::Result<Modular<N>, String>> {
-    let mut ids: HashMap<[i16; N], u32> = HashMap::new();
-    let mut keys: Vec<[i16; N]> = Vec::new();
-    let mut rows: Vec<Vec<(u32, u64)>> = Vec::new();
-    let mut origins: Vec<(u32, u16)> = Vec::new();
-    let mut entries = 0usize;
-    let mut values = parameters.to_vec();
-    let mut row: HashMap<u32, u64> = HashMap::new();
-    for (seed_index, seed) in seeds.iter().enumerate() {
-        if seed_index % 4096 == 0 {
-            check()?;
+/// The expansion of the integral in column `first` onto the leaves (columns
+/// without a pivot) at the modular point, by one sweep in increasing column:
+/// every pivot tail holds only easier integrals.
+fn expand(table: &PivotTable, acc: &mut Accumulator, first: u32) -> Vec<(u32, u64)> {
+    let mut out = Vec::new();
+    acc.values[first as usize] = 1;
+    acc.mark(first as usize);
+    let mut current = Some(first as usize);
+    while let Some(c) = current {
+        let value = std::mem::take(&mut acc.values[c]);
+        acc.unmark(c);
+        if value != 0 {
+            match table.get(c as u32) {
+                Some((columns, values)) => {
+                    for (&child, &p) in columns[1..].iter().zip(&values[1..]) {
+                        let slot = &mut acc.values[child as usize];
+                        *slot = sub(*slot, mul(value, p));
+                        acc.mark(child as usize);
+                    }
+                }
+                None => out.push((c as u32, value)),
+            }
         }
-        for (axis, &variable) in indices.iter().enumerate() {
+        current = acc.next(c + 1);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Rows of a box.
+
+/// What every elimination of one family shares: its source rows, the sector
+/// solvers' orders and the box's sectors.
+struct Context<'a, const N: usize> {
+    sources: &'a SourceSystem<N>,
+    rows: Rows<N>,
+    orders: &'a HashMap<[bool; N], IntegralOrder<N>>,
+    check: &'a dyn Fn() -> Result<()>,
+    parallel: Parallel<'a>,
+}
+
+/// The modular source rows of a family, instantiated at seeds.
+struct Rows<const N: usize> {
+    templates: Vec<Vec<Template<N>>>,
+    indices: [usize; N],
+    sectors: ahash::HashSet<[bool; N]>,
+    zero: ahash::HashSet<[bool; N]>,
+}
+
+impl<const N: usize> Rows<N> {
+    fn set_seed(&self, values: &mut [u64], seed: &[i16; N]) {
+        for (axis, &variable) in self.indices.iter().enumerate() {
             values[variable] = signed(i64::from(seed[axis]));
         }
-        for (template_index, template) in templates.iter().enumerate() {
-            row.clear();
-            for term in template {
-                let mut powers = [0i16; N];
-                for axis in 0..N {
-                    powers[axis] = term.fixed[axis].unwrap_or(seed[axis] + term.offsets[axis]);
-                }
-                let sector = powers.map(|n| n > 0);
-                if zero.contains(&sector) {
-                    continue;
-                }
-                let mut value = 0u64;
-                for monomial in &term.monomials {
-                    let mut product = monomial.coefficient;
-                    for &(variable, exponent) in &monomial.exponents {
-                        product = mul(product, pow(values[variable], u64::from(exponent)));
-                    }
-                    value = add(value, product);
-                }
-                if value == 0 {
-                    continue;
-                }
-                if !sectors.contains(&sector) {
-                    return Ok(Err(format!(
-                        "a row of seed {seed:?} reaches {powers:?}, outside the targets' nonzero subsectors"
-                    )));
-                }
-                let id = *ids.entry(powers).or_insert_with(|| {
-                    keys.push(powers);
-                    (keys.len() - 1) as u32
-                });
-                let slot = row.entry(id).or_insert(0);
-                *slot = add(*slot, value);
+    }
+    /// The terms of source row `template` at `seed` (whose index values are
+    /// in `values`) with a nonzero value, outside the zero sectors.
+    fn terms(&self, template: usize, seed: &[i16; N], values: &[u64], out: &mut Vec<([i16; N], u64)>) {
+        out.clear();
+        for term in &self.templates[template] {
+            let mut powers = [0i16; N];
+            for axis in 0..N {
+                powers[axis] = term.fixed[axis].unwrap_or(seed[axis] + term.offsets[axis]);
             }
-            let kept: Vec<(u32, u64)> = row.iter().filter(|(_, v)| **v != 0).map(|(k, v)| (*k, *v)).collect();
-            if !kept.is_empty() {
-                entries += kept.len();
-                rows.push(kept);
-                origins.push((seed_index as u32, template_index as u16));
+            if self.zero.contains(&powers.map(|n| n > 0)) {
+                continue;
+            }
+            let mut value = 0u64;
+            for monomial in &term.monomials {
+                let mut product = monomial.coefficient;
+                for &(variable, exponent) in &monomial.exponents {
+                    product = mul(product, pow(values[variable], u64::from(exponent)));
+                }
+                value = add(value, product);
+            }
+            if value != 0 {
+                out.push((powers, value));
             }
         }
     }
-    check()?;
-    // Renumber by the solvers' order: 0 is the hardest integral. Integrals in
-    // different sectors compare by sector-independent aggregates, so each
-    // integral's own sector order gives one consistent total order.
-    let integrals = keys
-        .iter()
-        .map(|p| NativeIntegral::numeric(*p))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(super::native_error)?;
-    let mut sorted: Vec<u32> = (0..keys.len() as u32).collect();
-    sorted.sort_by(|&a, &b| {
-        let sector = keys[a as usize].map(|n| n > 0);
-        orders[&sector].compare(&integrals[a as usize], &integrals[b as usize])
-    });
-    drop(integrals);
-    let mut rank_of = vec![0u32; keys.len()];
-    for (rank, &id) in sorted.iter().enumerate() {
-        rank_of[id as usize] = rank as u32;
-    }
-    for row in &mut rows {
-        for entry in row.iter_mut() {
-            entry.0 = rank_of[entry.0 as usize];
+    /// The modular row of source row `template` at `seed`, by column of
+    /// `ids`: sorted, equal columns summed, zeros dropped.
+    fn row(
+        &self,
+        ids: &ahash::HashMap<[i16; N], u32>,
+        template: usize,
+        seed: &[i16; N],
+        values: &[u64],
+        terms: &mut Vec<([i16; N], u64)>,
+        out: &mut Vec<(u32, u64)>,
+    ) {
+        self.terms(template, seed, values, terms);
+        out.clear();
+        out.extend(terms.iter().map(|(powers, value)| (ids[powers], *value)));
+        out.sort_unstable_by_key(|e| e.0);
+        let mut w = 0usize;
+        for r in 0..out.len() {
+            if w > 0 && out[w - 1].0 == out[r].0 {
+                out[w - 1].1 = add(out[w - 1].1, out[r].1);
+            } else {
+                out[w] = out[r];
+                w += 1;
+            }
         }
-        row.sort_unstable_by_key(|e| e.0);
+        out.truncate(w);
+        out.retain(|e| e.1 != 0);
     }
-    let keys: Vec<[i16; N]> = sorted.iter().map(|&id| keys[id as usize]).collect();
-    let ids: HashMap<[i16; N], u32> = keys.iter().enumerate().map(|(r, p)| (*p, r as u32)).collect();
-    // Easiest leading integral first, shorter rows first among equal leads.
-    let mut permutation: Vec<usize> = (0..rows.len()).collect();
-    permutation.sort_by(|&a, &b| rows[b][0].0.cmp(&rows[a][0].0).then(rows[a].len().cmp(&rows[b].len())));
-    let origins: Vec<(u32, u16)> = permutation.iter().map(|&i| origins[i]).collect();
-    let mut taken: Vec<Option<Vec<(u32, u64)>>> = rows.into_iter().map(Some).collect();
-    let rows: Vec<Vec<(u32, u64)>> = permutation.iter().map(|&i| taken[i].take().expect("row")).collect();
-    drop(taken);
-    let unknowns = keys.len();
-    let row_count = rows.len();
-    let window = if row_count >= PARALLEL_ROWS { PARALLEL_WINDOW } else { row_count.max(1) };
-    let pivoting = Instant::now();
-    let Echelon {
-        pivots,
-        row_of_pivot,
-        formation,
-        pivot_entries,
-        operations,
-    } = echelon(rows, unknowns, window, check, parallel)?;
-    let pivoting = pivoting.elapsed();
-    Ok(Ok(Modular {
-        seeds,
-        keys,
-        ids,
-        origins,
-        pivots,
-        row_of_pivot,
-        formation,
-        rows: row_count,
-        entries,
-        pivot_entries,
-        pivoting,
-        operations,
-    }))
 }
 
-/// The exact pivot rows of `needed` (elimination row index, modular lead),
-/// eliminated in their modular order over rational functions of the
-/// parameters; `Err` names the first disagreement with the modular rows.
-#[allow(clippy::too_many_arguments)]
-fn exact_pivots<const N: usize>(
-    sources: &SourceSystem<N>,
-    modular: &Modular<N>,
-    needed: &[(u32, u32)],
-    zero: &HashSet<[bool; N]>,
-    parameters: &[u64],
-    check: &dyn Fn() -> Result<()>,
-) -> Result<std::result::Result<HashMap<u32, Vec<(u32, Coefficient)>>, String>> {
-    let variables = sources.coefficient_variables();
-    let indices = *sources.index_variables();
-    let positions: Vec<usize> = (0..variables.len()).filter(|v| !indices.contains(v)).collect();
-    let parameter_variables = Arc::new(positions.iter().map(|&v| variables[v].clone()).collect::<Vec<_>>());
-    let zero_poly = CoefficientPolynomial::new(&Z, None, parameter_variables);
-    let one = zero_poly.one();
-    let point: Vec<u64> = positions.iter().map(|&v| parameters[v]).collect();
-    let evaluate = |poly: &CoefficientPolynomial| {
+/// Integrals in the solvers' order: `Less` is harder. Integrals of
+/// different sectors compare by sector-independent aggregates, so each
+/// integral's own sector order gives one consistent total order.
+fn compare<const N: usize>(
+    orders: &HashMap<[bool; N], IntegralOrder<N>>,
+    a: &([i16; N], NativeIntegral<N>),
+    b: &([i16; N], NativeIntegral<N>),
+) -> Ordering {
+    orders[&a.0.map(|n| n > 0)].compare(&a.1, &b.1).then_with(|| a.0.cmp(&b.0))
+}
+
+/// One row of the elimination before it is instantiated.
+#[derive(Clone, Copy)]
+struct Meta {
+    lead: u32,
+    len: u32,
+    seed: u32,
+    template: u16,
+}
+
+/// A modular echelon form that grows by seeds ([`IncrementalEnvelope::extend`]):
+/// the monic pivot of every lead the rows so far have, with the seed and
+/// source row each came from. A later box adds only its new seeds' rows. In
+/// any echelon form with distinct leads, the leads are the leading columns
+/// of the row space in the fixed column order, which are unique; so the
+/// leaves and the fully back-substituted target reductions are those of one
+/// elimination of every row, and only the intermediate pivot rows can
+/// differ. New integrals take their place in the order and every column is
+/// renumbered, which keeps every pivot sorted.
+///
+/// The state is self-contained (its parameter point and the orders of every
+/// sector it has seen), so a family can keep it between derivative rounds:
+/// a later call with the same sources may extend it by its new seeds only.
+/// The coordinator's hook is one opaque slot per family (`DagEntry`), e.g.
+/// `Option<Box<dyn Any + Send>>` holding an `IncrementalEnvelope<N>`, charged
+/// at [`IncrementalEnvelope::bytes`].
+pub(super) struct IncrementalEnvelope<const N: usize> {
+    parameters: Vec<u64>,
+    /// Integrals by column: 0 is the hardest.
+    keys: Vec<[i16; N]>,
+    ids: ahash::HashMap<[i16; N], u32>,
+    seeds: Vec<[i16; N]>,
+    table: PivotTable,
+    /// (seed, source row) of each pivot's row, by lead.
+    origin: Vec<(u32, u16)>,
+    /// The elimination-order row index of each pivot, by lead.
+    row_of_pivot: Vec<u32>,
+    orders: HashMap<[bool; N], IntegralOrder<N>>,
+    rows: usize,
+    entries: usize,
+    pivoting: Duration,
+    statistics: Statistics,
+    /// Force the parallel rounds below `PARALLEL_ROWS` (tests).
+    #[cfg(test)]
+    force_window: Option<usize>,
+}
+
+impl<const N: usize> IncrementalEnvelope<N> {
+    fn new(parameters: Vec<u64>) -> Self {
+        Self {
+            parameters,
+            keys: Vec::new(),
+            ids: ahash::HashMap::default(),
+            seeds: Vec::new(),
+            table: PivotTable::default(),
+            origin: Vec::new(),
+            row_of_pivot: Vec::new(),
+            orders: HashMap::new(),
+            rows: 0,
+            entries: 0,
+            pivoting: Duration::ZERO,
+            statistics: Statistics::default(),
+            #[cfg(test)]
+            force_window: None,
+        }
+    }
+
+    fn unknowns(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Bytes held by the state.
+    pub(super) fn bytes(&self) -> usize {
+        self.table.bytes()
+            + self.keys.capacity() * std::mem::size_of::<[i16; N]>()
+            + self.ids.capacity() * (std::mem::size_of::<[i16; N]>() + 8)
+            + self.seeds.capacity() * std::mem::size_of::<[i16; N]>()
+            + self.origin.capacity() * 8
+            + self.row_of_pivot.capacity() * 4
+    }
+
+    /// Eliminate the rows of `seeds` on top of the pivots so far. `Err`
+    /// names a row that leaves the box's sectors (the state is then unusable).
+    fn extend(&mut self, cx: &Context<'_, N>, seeds: Vec<[i16; N]>) -> Result<std::result::Result<(), String>> {
+        for (sector, order) in cx.orders {
+            self.orders.entry(*sector).or_insert_with(|| order.clone());
+        }
+        let rows = &cx.rows;
+        let first_seed = self.seeds.len();
+        let count = seeds.len();
+        // 1. Every integral the new rows reach.
+        let found = chunked(cx.parallel, count, 64, &|range| {
+            let mut values = self.parameters.clone();
+            let mut terms = Vec::new();
+            let mut keys = ahash::HashSet::default();
+            for s in range {
+                let seed = &seeds[s];
+                rows.set_seed(&mut values, seed);
+                for template in 0..rows.templates.len() {
+                    rows.terms(template, seed, &values, &mut terms);
+                    for (powers, _) in &terms {
+                        if !rows.sectors.contains(&powers.map(|n| n > 0)) {
+                            return Err(format!(
+                                "a row of seed {seed:?} reaches {powers:?}, outside the targets' nonzero subsectors"
+                            ));
+                        }
+                        if !self.ids.contains_key(powers) {
+                            keys.insert(*powers);
+                        }
+                    }
+                }
+            }
+            Ok(keys)
+        });
+        (cx.check)()?;
+        let mut new = ahash::HashSet::default();
+        for keys in found {
+            match keys {
+                Ok(keys) => new.extend(keys),
+                Err(reason) => return Ok(Err(reason)),
+            }
+        }
+        self.seeds.extend(seeds);
+        // 2. Their columns in the solvers' order; renumber the old ones.
+        if !new.is_empty() {
+            let numeric = |p: [i16; N]| NativeIntegral::numeric(p).map(|i| (p, i)).map_err(super::native_error);
+            let mut new = new.into_iter().map(numeric).collect::<Result<Vec<_>>>()?;
+            new.sort_unstable_by(|a, b| compare(&self.orders, a, b));
+            let old = std::mem::take(&mut self.keys);
+            let mut keys = Vec::with_capacity(old.len() + new.len());
+            let mut map = vec![0u32; old.len()];
+            let mut new = new.into_iter().peekable();
+            for (index, key) in old.iter().enumerate() {
+                let key = numeric(*key)?;
+                while let Some(next) = new.next_if(|n| compare(&self.orders, n, &key) == Ordering::Less) {
+                    keys.push(next.0);
+                }
+                map[index] = keys.len() as u32;
+                keys.push(key.0);
+            }
+            keys.extend(new.map(|n| n.0));
+            let unknowns = keys.len();
+            if !old.is_empty() {
+                self.table.renumber(&map, unknowns);
+                let mut origin = vec![(u32::MAX, 0u16); unknowns];
+                let mut row_of_pivot = vec![u32::MAX; unknowns];
+                for (index, &to) in map.iter().enumerate() {
+                    origin[to as usize] = self.origin[index];
+                    row_of_pivot[to as usize] = self.row_of_pivot[index];
+                }
+                self.origin = origin;
+                self.row_of_pivot = row_of_pivot;
+            } else {
+                self.table = PivotTable::new(unknowns);
+                self.origin = vec![(u32::MAX, 0u16); unknowns];
+                self.row_of_pivot = vec![u32::MAX; unknowns];
+            }
+            self.ids = keys.iter().enumerate().map(|(r, p)| (*p, r as u32)).collect();
+            self.keys = keys;
+        }
+        (cx.check)()?;
+        // 3. Each new row's lead and length; sorted easiest lead first,
+        // shorter rows first among equal leads, otherwise in seed order.
+        let metas = chunked(cx.parallel, count, 64, &|range| {
+            let mut values = self.parameters.clone();
+            let (mut terms, mut row) = (Vec::new(), Vec::new());
+            let mut out = Vec::new();
+            for s in range {
+                let seed = &self.seeds[first_seed + s];
+                rows.set_seed(&mut values, seed);
+                for template in 0..rows.templates.len() {
+                    rows.row(&self.ids, template, seed, &values, &mut terms, &mut row);
+                    if let Some(&(lead, _)) = row.first() {
+                        out.push(Meta {
+                            lead,
+                            len: row.len() as u32,
+                            seed: (first_seed + s) as u32,
+                            template: template as u16,
+                        });
+                    }
+                }
+            }
+            out
+        });
+        let mut metas: Vec<Meta> = metas.into_iter().flatten().collect();
+        metas.sort_by(|a, b| b.lead.cmp(&a.lead).then(a.len.cmp(&b.len)));
+        self.entries += metas.iter().map(|m| m.len as usize).sum::<usize>();
+        (cx.check)()?;
+        // 4. Instantiate and eliminate the rows one window at a time.
+        let row_count = metas.len();
+        #[cfg(test)]
+        let forced = self.force_window;
+        #[cfg(not(test))]
+        let forced: Option<usize> = None;
+        let parallel = forced.is_some() || row_count >= PARALLEL_ROWS;
+        let window = forced.unwrap_or(if parallel { PARALLEL_WINDOW } else { row_count.max(1) });
+        let accumulators = Accumulators::new(self.unknowns());
+        let started = Instant::now();
+        let base = self.rows;
+        let mut start = 0usize;
+        while start < row_count {
+            (cx.check)()?;
+            let end = (start + window).min(row_count);
+            let window_rows: Vec<Vec<(u32, u64)>> = chunked(cx.parallel, end - start, 128, &|range| {
+                let mut values = self.parameters.clone();
+                let mut terms = Vec::new();
+                range
+                    .map(|k| {
+                        let meta = metas[start + k];
+                        let seed = &self.seeds[meta.seed as usize];
+                        rows.set_seed(&mut values, seed);
+                        let mut row = Vec::with_capacity(meta.len as usize);
+                        rows.row(&self.ids, usize::from(meta.template), seed, &values, &mut terms, &mut row);
+                        debug_assert_eq!(row.len(), meta.len as usize);
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+            let (origin, row_of_pivot) = (&mut self.origin, &mut self.row_of_pivot);
+            eliminate_window(
+                &mut self.table,
+                window_rows,
+                base + start,
+                &mut |lead, index| {
+                    let meta = metas[index - base];
+                    origin[lead as usize] = (meta.seed, meta.template);
+                    row_of_pivot[lead as usize] = index as u32;
+                },
+                &accumulators,
+                parallel.then_some(cx.parallel),
+                &mut self.statistics,
+            );
+            start = end;
+        }
+        self.pivoting += started.elapsed();
+        self.rows += row_count;
+        Ok(Ok(()))
+    }
+
+    /// The modular row of pivot `lead` as it was instantiated.
+    fn origin_row(&self, rows: &Rows<N>, lead: u32, values: &mut [u64], terms: &mut Vec<([i16; N], u64)>) -> Vec<(u32, u64)> {
+        let (seed, template) = self.origin[lead as usize];
+        let seed = &self.seeds[seed as usize];
+        rows.set_seed(values, seed);
+        let mut row = Vec::new();
+        rows.row(&self.ids, usize::from(template), seed, values, terms, &mut row);
+        row
+    }
+
+    fn expand(&self, acc: &mut Accumulator, first: u32) -> Vec<(u32, u64)> {
+        expand(&self.table, acc, first)
+    }
+
+    /// Every pivot in the targets' pivot tails, whatever the values.
+    fn structural(&self, targets: &[[i16; N]]) -> Vec<bool> {
+        let mut structural = vec![false; self.unknowns()];
+        let mut stack: Vec<u32> = targets.iter().filter_map(|t| self.ids.get(t).copied()).collect();
+        while let Some(node) = stack.pop() {
+            if std::mem::replace(&mut structural[node as usize], true) {
+                continue;
+            }
+            if let Some((columns, _)) = self.table.get(node) {
+                stack.extend(columns[1..].iter().copied().filter(|&c| !structural[c as usize]));
+            }
+        }
+        structural
+    }
+
+    /// The formation of every pivot that forming the `structural` pivots
+    /// needs (recursively), by reducing each one's row again against the
+    /// final table up to its own lead: pivots are written once, so it meets
+    /// the pivots it met in the elimination, in the same order.
+    fn formation(
+        &self,
+        cx: &Context<'_, N>,
+        structural: &[bool],
+    ) -> Result<std::result::Result<BTreeMap<u32, Vec<u32>>, String>> {
+        let accumulators = Accumulators::new(self.unknowns());
+        let rows = &cx.rows;
+        let mut formation: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut frontier: Vec<u32> = (0..self.unknowns() as u32)
+            .filter(|&i| structural[i as usize] && self.table.has(i))
+            .collect();
+        while !frontier.is_empty() {
+            (cx.check)()?;
+            let formed = chunked(cx.parallel, frontier.len(), 16, &|range| {
+                let mut acc = accumulators.take();
+                let mut values = self.parameters.clone();
+                let mut terms = Vec::new();
+                let out = range
+                    .map(|k| {
+                        let lead = frontier[k];
+                        let mut row = self.origin_row(rows, lead, &mut values, &mut terms);
+                        let mut used = Vec::new();
+                        reduce_row(&self.table, &mut acc, &mut row, Some(&mut used), Some(lead));
+                        (row.first().map(|e| e.0) == Some(lead)).then_some(used)
+                    })
+                    .collect::<Vec<_>>();
+                accumulators.put(acc);
+                out
+            });
+            let mut next = BTreeSet::new();
+            for (&lead, used) in frontier.iter().zip(formed.into_iter().flatten()) {
+                let Some(used) = used else {
+                    return Ok(Err(format!(
+                        "the row of the pivot of {:?} does not reduce to it again",
+                        self.keys[lead as usize]
+                    )));
+                };
+                next.extend(used.iter().copied().filter(|u| !formation.contains_key(u)));
+                formation.insert(lead, used);
+            }
+            frontier = next.into_iter().filter(|u| !formation.contains_key(u)).collect();
+        }
+        Ok(Ok(formation))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The exact replay.
+
+/// The exact source rows of a family at the seeds of an envelope.
+struct ExactRows<'a, const N: usize> {
+    sources: &'a SourceSystem<N>,
+    indices: [usize; N],
+    positions: Vec<usize>,
+    zero_poly: CoefficientPolynomial,
+    one: CoefficientPolynomial,
+    point: Vec<u64>,
+}
+
+impl<'a, const N: usize> ExactRows<'a, N> {
+    fn new(sources: &'a SourceSystem<N>, parameters: &[u64]) -> Self {
+        let variables = sources.coefficient_variables();
+        let indices = *sources.index_variables();
+        let positions: Vec<usize> = (0..variables.len()).filter(|v| !indices.contains(v)).collect();
+        let parameter_variables = Arc::new(positions.iter().map(|&v| variables[v].clone()).collect::<Vec<_>>());
+        let zero_poly = CoefficientPolynomial::new(&Z, None, parameter_variables);
+        let one = zero_poly.one();
+        let point: Vec<u64> = positions.iter().map(|&v| parameters[v]).collect();
+        Self {
+            sources,
+            indices,
+            positions,
+            zero_poly,
+            one,
+            point,
+        }
+    }
+
+    fn evaluate(&self, poly: &CoefficientPolynomial) -> u64 {
         let mut total = 0u64;
         for monomial in poly {
             let mut product = integer_mod(monomial.coefficient);
             for (variable, &e) in monomial.exponents.iter().enumerate() {
                 if e > 0 {
-                    product = mul(product, pow(point[variable], u64::from(e)));
+                    product = mul(product, pow(self.point[variable], u64::from(e)));
                 }
             }
             total = add(total, product);
         }
         total
-    };
-    let value_of = |c: &Coefficient| -> Option<u64> {
-        let denominator = evaluate(&c.denominator);
-        (denominator != 0).then(|| mul(evaluate(&c.numerator), inv(denominator)))
-    };
-    let mut pivots: HashMap<u32, Vec<(u32, Coefficient)>> = HashMap::with_capacity(needed.len());
-    for (count, &(row_index, lead)) in needed.iter().enumerate() {
-        if count % 1024 == 0 {
-            check()?;
-        }
-        let (seed_index, template_index) = modular.origins[row_index as usize];
-        let seed = modular.seeds[seed_index as usize];
+    }
+
+    fn value_of(&self, c: &Coefficient) -> Option<u64> {
+        let denominator = self.evaluate(&c.denominator);
+        (denominator != 0).then(|| mul(self.evaluate(&c.numerator), inv(denominator)))
+    }
+
+    /// The exact row of source row `template` at `seed`, by column of `ids`.
+    fn row(
+        &self,
+        ids: &ahash::HashMap<[i16; N], u32>,
+        zero: &ahash::HashSet<[bool; N]>,
+        seed: &[i16; N],
+        template: usize,
+    ) -> std::result::Result<Vec<(u32, Coefficient)>, String> {
         let mut row: BTreeMap<u32, CoefficientPolynomial> = BTreeMap::new();
-        for term in &sources.rows()[template_index as usize] {
+        for term in &self.sources.rows()[template] {
             let mut powers = [0i16; N];
             for axis in 0..N {
                 let power = term.integral.powers()[axis];
@@ -656,21 +1306,21 @@ fn exact_pivots<const N: usize>(
             if zero.contains(&powers.map(|n| n > 0)) {
                 continue;
             }
-            let mut poly = zero_poly.clone();
+            let mut poly = self.zero_poly.clone();
             for monomial in &term.coefficient {
                 let mut c = monomial.coefficient.clone();
-                let mut exponents = vec![0u16; positions.len()];
+                let mut exponents = vec![0u16; self.positions.len()];
                 for (variable, &e) in monomial.exponents.iter().enumerate() {
                     if e == 0 {
                         continue;
                     }
-                    if let Some(axis) = indices.iter().position(|&i| i == variable) {
+                    if let Some(axis) = self.indices.iter().position(|&i| i == variable) {
                         let base = Integer::from(i64::from(seed[axis]));
                         for _ in 0..e {
                             c = &c * &base;
                         }
                     } else {
-                        let k = positions.iter().position(|&p| p == variable).expect("parameter");
+                        let k = self.positions.iter().position(|&p| p == variable).expect("parameter");
                         exponents[k] = e;
                     }
                 }
@@ -681,15 +1331,15 @@ fn exact_pivots<const N: usize>(
             if poly.is_zero() {
                 continue;
             }
-            let Some(&id) = modular.ids.get(&powers) else {
-                return Ok(Err(format!(
+            let Some(&id) = ids.get(&powers) else {
+                return Err(format!(
                     "exact row term {powers:?} has no modular image (a coefficient vanishes at the modular point)"
-                )));
+                ));
             };
-            let slot = row.entry(id).or_insert_with(|| zero_poly.clone());
+            let slot = row.entry(id).or_insert_with(|| self.zero_poly.clone());
             *slot = &*slot + &poly;
         }
-        let mut row: Vec<(u32, Coefficient)> = row
+        Ok(row
             .into_iter()
             .filter(|(_, p)| !p.is_zero())
             .map(|(id, p)| {
@@ -697,74 +1347,178 @@ fn exact_pivots<const N: usize>(
                     id,
                     <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
                         p,
-                        one.clone(),
+                        self.one.clone(),
                         &Z,
                         false,
                     ),
                 )
             })
-            .collect();
-        loop {
-            let Some(&(head, _)) = row.first() else {
-                return Ok(Err(format!(
-                    "the exact row for modular lead {:?} vanishes",
-                    modular.keys[lead as usize]
-                )));
-            };
-            match pivots.get(&head) {
-                None => {
-                    if head != lead {
-                        return Ok(Err(format!(
-                            "the exact row for modular lead {:?} leads with {:?}",
-                            modular.keys[lead as usize], modular.keys[head as usize]
-                        )));
-                    }
-                    let scale = row[0].1.clone();
-                    for entry in row.iter_mut() {
-                        entry.1 = &entry.1 / &scale;
-                    }
-                    let image = modular.pivots[lead as usize].as_ref().expect("modular pivot");
-                    let same = image.len() == row.len()
-                        && image
-                            .iter()
-                            .zip(&row)
-                            .all(|(a, b)| a.0 == b.0 && value_of(&b.1) == Some(a.1));
-                    if !same {
-                        return Ok(Err(format!(
-                            "the exact pivot of {:?} differs from its modular image",
-                            modular.keys[lead as usize]
-                        )));
-                    }
-                    pivots.insert(head, row);
-                    break;
+            .collect())
+    }
+}
+
+/// `row - factor * pivot` past both leads (the pivot is monic, `factor` is
+/// the row's leading coefficient); the row's own entries are moved.
+fn subtract_exact(row: Vec<(u32, Coefficient)>, pivot: &[(u32, Coefficient)]) -> Vec<(u32, Coefficient)> {
+    let mut row = row.into_iter();
+    let Some((_, factor)) = row.next() else { return Vec::new() };
+    let mut merged: Vec<(u32, Coefficient)> = Vec::with_capacity(row.len() + pivot.len());
+    let mut row = row.peekable();
+    let mut pivot = pivot[1..].iter().peekable();
+    loop {
+        match (row.peek(), pivot.peek()) {
+            (None, None) => break,
+            (Some(_), None) => merged.push(row.next().expect("entry")),
+            (None, Some(_)) => {
+                let (c, p) = pivot.next().expect("entry");
+                merged.push((*c, -(&factor * p)));
+            }
+            (Some(r), Some(p)) => match r.0.cmp(&p.0) {
+                Ordering::Less => merged.push(row.next().expect("entry")),
+                Ordering::Greater => {
+                    let (c, p) = pivot.next().expect("entry");
+                    merged.push((*c, -(&factor * p)));
                 }
-                Some(pivot) => {
-                    let factor = row[0].1.clone();
-                    let mut merged: Vec<(u32, Coefficient)> = Vec::with_capacity(row.len() + pivot.len());
-                    let (mut i, mut j) = (1, 1);
-                    while i < row.len() || j < pivot.len() {
-                        if j >= pivot.len() || (i < row.len() && row[i].0 < pivot[j].0) {
-                            merged.push(row[i].clone());
-                            i += 1;
-                        } else if i >= row.len() || pivot[j].0 < row[i].0 {
-                            merged.push((pivot[j].0, -(&factor * &pivot[j].1)));
-                            j += 1;
-                        } else {
-                            let v = &row[i].1 - &(&factor * &pivot[j].1);
-                            if !v.is_zero() {
-                                merged.push((row[i].0, v));
-                            }
-                            i += 1;
-                            j += 1;
-                        }
+                Ordering::Equal => {
+                    let (c, v) = row.next().expect("entry");
+                    let (_, p) = pivot.next().expect("entry");
+                    let v = &v - &(&factor * p);
+                    if !v.is_zero() {
+                        merged.push((c, v));
                     }
-                    row = merged;
+                }
+            },
+        }
+    }
+    merged
+}
+
+/// The exact pivots of the structural columns, and how many rows were
+/// replayed at how many formation depths.
+struct Replayed {
+    pivots: BTreeMap<u32, Vec<(u32, Coefficient)>>,
+    rows: usize,
+    depths: usize,
+}
+
+/// The exact pivots of the `structural` columns and every pivot forming them
+/// needs, eliminated over rational functions of the parameters along their
+/// modular formation, one formation depth at a time in parallel. A helper
+/// pivot is freed after its last use. `Err` names the first disagreement
+/// with the modular rows. Returns the structural exact pivots and how many
+/// rows were replayed, at how many depths.
+fn exact_pivots<const N: usize>(
+    cx: &Context<'_, N>,
+    state: &IncrementalEnvelope<N>,
+    formation: &BTreeMap<u32, Vec<u32>>,
+    structural: &[bool],
+) -> Result<std::result::Result<Replayed, String>> {
+    let exact = ExactRows::new(cx.sources, &state.parameters);
+    let zero = &cx.rows.zero;
+    // Depth: one more than the deepest pivot its formation used.
+    let mut order: Vec<u32> = formation.keys().copied().collect();
+    order.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
+    let mut depth: HashMap<u32, usize> = HashMap::with_capacity(order.len());
+    let mut levels: Vec<Vec<u32>> = Vec::new();
+    let mut uses: HashMap<u32, usize> = HashMap::new();
+    for &lead in &order {
+        let used = &formation[&lead];
+        let d = used.iter().map(|u| depth[u] + 1).max().unwrap_or(0);
+        depth.insert(lead, d);
+        if levels.len() <= d {
+            levels.resize_with(d + 1, Vec::new);
+        }
+        levels[d].push(lead);
+        for u in used {
+            *uses.entry(*u).or_default() += 1;
+        }
+    }
+    let depths = levels.len();
+    let mut pivots: HashMap<u32, Vec<(u32, Coefficient)>> = HashMap::with_capacity(order.len());
+    for level in levels {
+        (cx.check)()?;
+        let replay = |lead: u32| -> std::result::Result<Vec<(u32, Coefficient)>, String> {
+            let (seed, template) = state.origin[lead as usize];
+            let mut row = exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template))?;
+            for &used in &formation[&lead] {
+                match row.first() {
+                    Some(&(head, _)) if head == used => {}
+                    _ => {
+                        return Err(format!(
+                            "the exact row for modular lead {:?} leaves its modular formation",
+                            state.keys[lead as usize]
+                        ));
+                    }
+                }
+                row = subtract_exact(row, &pivots[&used]);
+            }
+            let Some(&(head, _)) = row.first() else {
+                return Err(format!("the exact row for modular lead {:?} vanishes", state.keys[lead as usize]));
+            };
+            if head != lead {
+                return Err(format!(
+                    "the exact row for modular lead {:?} leads with {:?}",
+                    state.keys[lead as usize], state.keys[head as usize]
+                ));
+            }
+            let scale = row[0].1.clone();
+            for entry in row.iter_mut() {
+                entry.1 = &entry.1 / &scale;
+            }
+            let (columns, values) = state.table.get(lead).expect("modular pivot");
+            let same = columns.len() == row.len()
+                && columns
+                    .iter()
+                    .zip(values)
+                    .zip(&row)
+                    .all(|((&c, &v), b)| c == b.0 && exact.value_of(&b.1) == Some(v));
+            if !same {
+                return Err(format!(
+                    "the exact pivot of {:?} differs from its modular image",
+                    state.keys[lead as usize]
+                ));
+            }
+            Ok(row)
+        };
+        let results: Vec<std::result::Result<Vec<(u32, Coefficient)>, String>> = if level.len() < 4 {
+            level.iter().map(|&lead| replay(lead)).collect()
+        } else {
+            chunked(cx.parallel, level.len(), 1, &|range| range.map(|k| replay(level[k])).collect::<Vec<_>>())
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        for (&lead, result) in level.iter().zip(results) {
+            match result {
+                Ok(row) => {
+                    pivots.insert(lead, row);
+                }
+                Err(reason) => return Ok(Err(reason)),
+            }
+        }
+        // Free every helper pivot whose last use this depth was.
+        for &lead in &level {
+            for used in &formation[&lead] {
+                let left = uses.get_mut(used).expect("use");
+                *left -= 1;
+                if *left == 0 && !structural[*used as usize] {
+                    pivots.remove(used);
                 }
             }
         }
     }
-    Ok(Ok(pivots))
+    Ok(Ok(Replayed {
+        pivots: pivots
+            .into_iter()
+            .filter(|(lead, _)| structural[*lead as usize])
+            .collect(),
+        rows: order.len(),
+        depths,
+    }))
 }
+
+// ---------------------------------------------------------------------------
+// The bounded closure.
 
 /// Reduce `targets` (concrete, in nonzero sectors) over the seed envelope of
 /// `options`. `orders` holds the order of every sector in `sectors`.
@@ -784,7 +1538,6 @@ pub(super) fn reduce<const N: usize>(
         return Ok(Outcome::Declined("no targets in nonzero sectors".into()));
     }
     let variables = sources.coefficient_variables();
-    let indices = *sources.index_variables();
     // A fixed pseudo-random point of every parameter; the index variables
     // take each seed's values.
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -796,22 +1549,41 @@ pub(super) fn reduce<const N: usize>(
             state % P
         })
         .collect();
-    let templates = templates(sources);
+    let cx = Context {
+        sources,
+        rows: Rows {
+            templates: templates(sources),
+            indices: *sources.index_variables(),
+            sectors: sectors.iter().copied().collect(),
+            zero: zero.iter().copied().collect(),
+        },
+        orders,
+        check,
+        parallel,
+    };
+    let templates = cx.rows.templates.len() as u128;
     let tops: HashSet<[bool; N]> = targets.iter().map(|t| t.map(|n| n > 0)).collect();
     let (max_dots, max_rank) = targets.iter().fold((0, 0), |(d, r), t| {
         let (_, dots, rank) = weight(t);
         (d.max(dots), r.max(rank))
     });
-    let sector_set: HashSet<[bool; N]> = sectors.iter().copied().collect();
-    let zero_set: HashSet<[bool; N]> = zero.iter().copied().collect();
-    let (mut extra_dots, mut extra_rank) = (usize::from(options.dots), usize::from(options.rank));
+    let index_of: HashMap<[bool; N], usize> = sectors.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+    let mut budgets: Budgets = vec![
+        (max_dots + usize::from(options.dots), max_rank + usize::from(options.rank));
+        sectors.len()
+    ];
     let mut widenings = 0u8;
     // With `masters`: the leaves of the last box before its one-dot check.
     let mut checked: Option<HashSet<[i16; N]>> = None;
+    let bounds = |budgets: &Budgets| {
+        let dots = budgets.iter().map(|b| b.0).max().unwrap_or(0);
+        let rank = budgets.iter().map(|b| b.1).max().unwrap_or(0);
+        (dots, rank)
+    };
     loop {
         let started = Instant::now();
-        let (seed_dots, seed_rank) = (max_dots + extra_dots, max_rank + extra_rank);
-        let equations = seed_count(sectors, seed_dots, seed_rank) * templates.len() as u128;
+        let (seed_dots, seed_rank) = bounds(&budgets);
+        let equations = seed_count(sectors, &budgets) * templates;
         if equations > options.max_equations as u128 {
             return Ok(Outcome::Declined(format!(
                 "the seed box with dots <= {seed_dots} and rank <= {seed_rank} over {} sectors has {equations} equations, above max_equations = {}",
@@ -819,8 +1591,8 @@ pub(super) fn reduce<const N: usize>(
                 options.max_equations
             )));
         }
-        let seeds = seeds(sectors, seed_dots, seed_rank);
-        // A large box can take minutes on one core; say what is being solved.
+        let seeds = seeds(sectors, &budgets, None);
+        // A large box can take minutes; say what is being solved.
         if equations >= 100_000 {
             emit(format!(
                 "envelope: eliminating {} targets over dots <= {seed_dots}, rank <= {seed_rank}: {} seeds over {} sectors, {equations} equations",
@@ -829,102 +1601,79 @@ pub(super) fn reduce<const N: usize>(
                 sectors.len()
             ))?;
         }
-        let modular = match eliminate(
-            &templates,
-            &indices,
-            &parameters,
-            &sector_set,
-            &zero_set,
-            orders,
-            seeds,
-            check,
-            parallel,
-        )? {
-            Ok(modular) => modular,
-            Err(reason) => return Ok(Outcome::Declined(reason)),
-        };
+        let mut modular = IncrementalEnvelope::new(parameters.clone());
+        if let Err(reason) = modular.extend(&cx, seeds)? {
+            return Ok(Outcome::Declined(reason));
+        }
+        let modular = &modular;
         let eliminated = started.elapsed();
-        let unknowns = modular.keys.len();
-        // The targets' expansions at the modular point, by one sweep each in
-        // increasing rank: every pivot tail holds only easier integrals.
-        let mut leaves: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut accumulator = vec![0u64; unknowns];
-        for target in targets {
-            let Some(&first) = modular.ids.get(target) else {
+        let unknowns = modular.unknowns();
+        // The targets' expansions at the modular point.
+        let mut leaves: BTreeSet<u32> = BTreeSet::new();
+        {
+            let mut acc = Accumulator::new(unknowns);
+            for target in targets {
                 // A target in no row is its own leaf.
-                continue;
-            };
-            accumulator[first as usize] = 1;
-            for current in first as usize..unknowns {
-                let value = accumulator[current];
-                if value == 0 {
-                    continue;
-                }
-                accumulator[current] = 0;
-                match &modular.pivots[current] {
-                    Some(pivot) => {
-                        for &(child, c) in &pivot[1..] {
-                            let slot = &mut accumulator[child as usize];
-                            *slot = sub(*slot, mul(value, c));
-                        }
-                    }
-                    None => *leaves.entry(current as u32).or_default() += 1,
+                if let Some(&first) = modular.ids.get(target) {
+                    leaves.extend(modular.expand(&mut acc, first).into_iter().map(|e| e.0));
                 }
             }
         }
-        let mut leaf_powers: Vec<[i16; N]> = leaves.keys().map(|&l| modular.keys[l as usize]).collect();
+        let mut leaf_powers: Vec<[i16; N]> = leaves.iter().map(|&l| modular.keys[l as usize]).collect();
         for target in targets {
             if !modular.ids.contains_key(target) {
                 leaf_powers.push(*target);
             }
         }
+        let budget_of = |p: &[i16; N]| budgets[index_of[&p.map(|n| n > 0)]];
         // Leaves that are no seed (a row reached them from inside the box),
         // in any sector, and leaves of a target's own sector on a nonzero
         // face of the box, whose own rows reach outside it.
-        let (dots_face, rank_face) = (seed_dots > 0, seed_rank > 0);
         let outside: Vec<[i16; N]> = leaf_powers
             .iter()
             .filter(|p| {
                 let (_, dots, rank) = weight(*p);
-                dots > seed_dots || rank > seed_rank
+                let (d, r) = budget_of(p);
+                dots > d || rank > r
             })
             .copied()
             .collect();
+        let on_face = |p: &[i16; N]| {
+            let (_, dots, rank) = weight(p);
+            let (d, r) = budget_of(p);
+            (d > 0 && dots == d) || (r > 0 && rank == r)
+        };
         let boundary: Vec<[i16; N]> = leaf_powers
             .iter()
             .filter(|p| tops.contains(&p.map(|n| n > 0)))
-            .filter(|p| {
-                let (_, dots, rank) = weight(*p);
-                (dots_face && dots == seed_dots) || (rank_face && rank == seed_rank)
-            })
+            .filter(|p| on_face(p))
             .copied()
             .collect();
-        if checked.is_none()
-            && !(outside.is_empty() && boundary.is_empty())
-            && widenings < options.widenings
-        {
+        if checked.is_none() && !(outside.is_empty() && boundary.is_empty()) && widenings < options.widenings {
+            let mut next = budgets.clone();
+            let dots_face = seed_dots > 0;
+            let rank_face = seed_rank > 0;
             let more_dots = outside.iter().any(|p| weight(p).1 > seed_dots)
                 || (dots_face && boundary.iter().any(|p| weight(p).1 == seed_dots));
             let more_rank = outside.iter().any(|p| weight(p).2 > seed_rank)
                 || (rank_face && boundary.iter().any(|p| weight(p).2 == seed_rank));
-            let (next_dots, next_rank) = (
-                extra_dots + usize::from(more_dots),
-                extra_rank + usize::from(more_rank),
-            );
-            let next = seed_count(sectors, max_dots + next_dots, max_rank + next_rank) * templates.len() as u128;
+            for b in &mut next {
+                *b = (b.0 + usize::from(more_dots), b.1 + usize::from(more_rank));
+            }
+            let equations = seed_count(sectors, &next) * templates;
             let example = outside.first().or(boundary.first()).expect("a leaf");
-            if next <= options.max_equations as u128 {
+            if equations <= options.max_equations as u128 {
                 emit(format!(
-                    "envelope widened from dots <= {seed_dots}, rank <= {seed_rank}: {} leaves lie outside the box and {} on its face in the targets' sectors, e.g. {example:?}; the next box has {next} equations",
+                    "envelope widened from dots <= {seed_dots}, rank <= {seed_rank}: {} leaves lie outside the box and {} on its face in the targets' sectors, e.g. {example:?}; the next box has {equations} equations",
                     outside.len(),
                     boundary.len(),
                 ))?;
                 widenings += 1;
-                (extra_dots, extra_rank) = (next_dots, next_rank);
+                budgets = next;
                 continue;
             }
             emit(format!(
-                "envelope not widened from dots <= {seed_dots}, rank <= {seed_rank}: the next box has {next} equations, above max_equations = {}; {} leaves outside the box and {} on its face go to the level loop",
+                "envelope not widened from dots <= {seed_dots}, rank <= {seed_rank}: the next box has {equations} equations, above max_equations = {}; {} leaves outside the box and {} on its face go to the level loop",
                 options.max_equations,
                 outside.len(),
                 boundary.len(),
@@ -934,68 +1683,52 @@ pub(super) fn reduce<const N: usize>(
         // either: derivatives add dots, and a leaf a larger box reduces would
         // otherwise bring its derivatives into the basis too.
         if options.masters && checked.is_none() {
-            let next = seed_count(sectors, seed_dots + 1, seed_rank) * templates.len() as u128;
+            let mut next = budgets.clone();
+            for b in &mut next {
+                b.0 += 1;
+            }
+            let equations = seed_count(sectors, &next) * templates;
             checked = Some(HashSet::new());
-            if next <= options.max_equations as u128 {
+            let (check_dots, _) = bounds(&next);
+            if equations <= options.max_equations as u128 {
                 emit(format!(
-                    "envelope: checking its {} leaves against dots <= {}, rank <= {seed_rank} ({next} equations) before keeping any as masters",
+                    "envelope: checking its {} leaves against dots <= {check_dots}, rank <= {seed_rank} ({equations} equations) before keeping any as masters",
                     leaf_powers.len(),
-                    seed_dots + 1
                 ))?;
                 checked = Some(leaf_powers.iter().copied().collect());
-                extra_dots += 1;
+                budgets = next;
                 continue;
             }
             emit(format!(
-                "envelope keeps no masters: its check box (dots <= {}, rank <= {seed_rank}) has {next} equations, above max_equations = {}",
-                seed_dots + 1,
+                "envelope keeps no masters: its check box (dots <= {check_dots}, rank <= {seed_rank}) has {equations} equations, above max_equations = {}",
                 options.max_equations
             ))?;
         }
-        // Structural reach: every pivot in the targets' pivot tails, whatever
-        // the values; then every pivot their formation used.
-        let mut structural = vec![false; unknowns];
-        let mut stack: Vec<u32> = targets.iter().filter_map(|t| modular.ids.get(t).copied()).collect();
-        while let Some(node) = stack.pop() {
-            if std::mem::replace(&mut structural[node as usize], true) {
-                continue;
-            }
-            if let Some(pivot) = &modular.pivots[node as usize] {
-                stack.extend(pivot[1..].iter().map(|e| e.0).filter(|&c| !structural[c as usize]));
-            }
-        }
-        let mut needed = vec![false; unknowns];
-        let mut stack: Vec<u32> = (0..unknowns as u32)
-            .filter(|&i| structural[i as usize] && modular.pivots[i as usize].is_some())
-            .collect();
-        while let Some(node) = stack.pop() {
-            if std::mem::replace(&mut needed[node as usize], true) {
-                continue;
-            }
-            stack.extend(modular.formation[node as usize].iter().copied().filter(|&c| !needed[c as usize]));
-        }
-        let mut needed_rows: Vec<(u32, u32)> = (0..unknowns)
-            .filter(|&i| needed[i])
-            .map(|i| (modular.row_of_pivot[i], i as u32))
-            .collect();
-        needed_rows.sort_unstable();
-        let exact = match exact_pivots(sources, &modular, &needed_rows, &zero_set, &parameters, check)? {
+        let structural = modular.structural(targets);
+        let formation = match modular.formation(&cx, &structural)? {
+            Ok(formation) => formation,
+            Err(reason) => return Ok(Outcome::Declined(reason)),
+        };
+        let Replayed {
+            pivots: exact,
+            rows: replayed_rows,
+            depths,
+        } = match exact_pivots(&cx, modular, &formation, &structural)? {
             Ok(exact) => exact,
             Err(reason) => return Ok(Outcome::Declined(reason)),
         };
+        drop(formation);
         let replayed = started.elapsed();
         let mut rules = Vec::new();
         let mut rule_entries = 0usize;
-        for (lead, row) in &exact {
-            if !structural[*lead as usize] {
-                continue;
-            }
+        for (lead, row) in exact {
             rule_entries += row.len() - 1;
             rules.push(RawRule {
-                target: modular.keys[*lead as usize],
-                rhs: row[1..]
-                    .iter()
-                    .map(|(id, c)| (modular.keys[*id as usize], -c.clone()))
+                target: modular.keys[lead as usize],
+                rhs: row
+                    .into_iter()
+                    .skip(1)
+                    .map(|(id, c)| (modular.keys[id as usize], -c))
                     .collect(),
             });
         }
@@ -1006,14 +1739,17 @@ pub(super) fn reduce<const N: usize>(
             .iter()
             .filter(|p| {
                 let (_, dots, rank) = weight(*p);
-                dots <= seed_dots
-                    && rank <= seed_rank
-                    && !(dots_face && dots == seed_dots)
-                    && !(rank_face && rank == seed_rank)
+                let (d, r) = budget_of(p);
+                dots <= d
+                    && rank <= r
+                    && !(d > 0 && dots == d)
+                    && !(r > 0 && rank == r)
                     && checked.as_ref().is_none_or(|leaves| leaves.contains(*p))
             })
             .copied()
             .collect();
+        let statistics = modular.statistics;
+        let operations = statistics.operations[0] + statistics.operations[1];
         let mut summary = String::new();
         let _ = write!(
             summary,
@@ -1024,20 +1760,27 @@ pub(super) fn reduce<const N: usize>(
             modular.rows,
             modular.entries,
             unknowns,
-            modular.pivots.iter().filter(|p| p.is_some()).count(),
+            modular.table.count,
             rules.len(),
             rule_entries,
-            needed_rows.len(),
+            replayed_rows,
             leaf_powers.len(),
             outside.len(),
             boundary.len(),
             eliminated.as_secs_f64(),
             modular.pivoting.as_secs_f64(),
-            modular.operations[0] + modular.operations[1],
-            (100 * modular.operations[0]).checked_div(modular.operations[0] + modular.operations[1]).unwrap_or(0),
+            operations,
+            (100 * statistics.operations[0]).checked_div(operations).unwrap_or(0),
             (replayed - eliminated).as_secs_f64(),
         );
-        let _ = modular.pivot_entries;
+        let _ = write!(
+            summary,
+            " ({} rounds, {} pivot entries, {:.0} MB held; {} exact depths)",
+            statistics.rounds,
+            modular.table.entries,
+            modular.bytes() as f64 / 1e6,
+            depths
+        );
         return Ok(Outcome::Reduced {
             batch: RawBatch {
                 rules,
@@ -1054,6 +1797,104 @@ pub(super) fn reduce<const N: usize>(
 mod tests {
     use super::*;
 
+    /// One row after the other with the original merge-copy reduction: the
+    /// reference for every elimination here.
+    fn sequential(
+        rows: &[Vec<(u32, u64)>],
+        unknowns: usize,
+    ) -> (Vec<Option<Vec<(u32, u64)>>>, Vec<u32>, Vec<Vec<u32>>) {
+        fn reduce_row(
+            pivots: &[Option<Vec<(u32, u64)>>],
+            row: &mut Vec<(u32, u64)>,
+            used: &mut Vec<u32>,
+            scratch: &mut Vec<(u32, u64)>,
+        ) -> bool {
+            loop {
+                let Some(&(lead, coefficient)) = row.first() else { return false };
+                let Some(pivot) = &pivots[lead as usize] else { return true };
+                used.push(lead);
+                scratch.clear();
+                let (mut i, mut j) = (1, 1);
+                while i < row.len() || j < pivot.len() {
+                    if j >= pivot.len() || (i < row.len() && row[i].0 < pivot[j].0) {
+                        scratch.push(row[i]);
+                        i += 1;
+                    } else if i >= row.len() || pivot[j].0 < row[i].0 {
+                        scratch.push((pivot[j].0, sub(0, mul(coefficient, pivot[j].1))));
+                        j += 1;
+                    } else {
+                        let v = sub(row[i].1, mul(coefficient, pivot[j].1));
+                        if v != 0 {
+                            scratch.push((row[i].0, v));
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                }
+                std::mem::swap(row, scratch);
+            }
+        }
+        let mut pivots: Vec<Option<Vec<(u32, u64)>>> = vec![None; unknowns];
+        let mut row_of_pivot = vec![u32::MAX; unknowns];
+        let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
+        let mut scratch = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let (mut row, mut used) = (row.clone(), Vec::new());
+            if reduce_row(&pivots, &mut row, &mut used, &mut scratch) {
+                let (lead, scale) = (row[0].0, inv(row[0].1));
+                row.iter_mut().for_each(|e| e.1 = mul(e.1, scale));
+                formation[lead as usize] = used;
+                row_of_pivot[lead as usize] = index as u32;
+                pivots[lead as usize] = Some(row);
+            }
+        }
+        (pivots, row_of_pivot, formation)
+    }
+
+    fn random(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    fn sort_rows(rows: &mut [Vec<(u32, u64)>]) {
+        rows.sort_by(|a, b| b[0].0.cmp(&a[0].0).then(a.len().cmp(&b.len())));
+    }
+
+    /// Windows from one row to all, in order and in parallel rounds on
+    /// `threads`: pivots and their row indices bit-identical to the
+    /// sequential merge-copy elimination, and each pivot's formation
+    /// recomputed against the final table equal to the one it had.
+    fn check_windows(rows: &[Vec<(u32, u64)>], unknowns: usize, windows: &[usize], threads: Parallel<'_>) {
+        let (pivots, row_of_pivot, formation) = sequential(rows, unknowns);
+        let (table, rop, _) = echelon(rows.to_vec(), unknowns, rows.len().max(1), None);
+        assert_eq!(table.rows(), pivots, "in order");
+        assert_eq!(rop, row_of_pivot, "in order");
+        for &window in windows {
+            let window = window.clamp(1, rows.len().max(1));
+            let (table, rop, statistics) = echelon(rows.to_vec(), unknowns, window, Some(threads));
+            assert_eq!(table.rows(), pivots, "window {window}");
+            assert_eq!(rop, row_of_pivot, "window {window}");
+            assert!(statistics.rounds >= rows.len().div_ceil(window), "window {window}");
+        }
+        // Formation, recomputed: reduce each pivot's row again up to its lead.
+        let mut acc = Accumulator::new(unknowns);
+        for (lead, &index) in row_of_pivot.iter().enumerate() {
+            if index == u32::MAX {
+                continue;
+            }
+            let mut row = rows[index as usize].clone();
+            let mut used = Vec::new();
+            reduce_row(&table, &mut acc, &mut row, Some(&mut used), Some(lead as u32));
+            assert_eq!(row[0].0, lead as u32);
+            assert_eq!(used, formation[lead], "formation of {lead}");
+        }
+    }
+
     #[test]
     fn the_sectors_are_the_nonzero_subsectors_of_the_maximal_target_sectors() {
         let zero = [[false, false, false], [true, false, false]];
@@ -1066,22 +1907,54 @@ mod tests {
     fn the_seed_count_matches_the_enumerated_seeds() {
         let sectors = [[true, true, false, false], [false, true, false, false]];
         for (dots, rank) in [(0, 0), (1, 0), (1, 1), (2, 1)] {
+            let budgets = vec![(dots, rank); 2];
             assert_eq!(
-                seeds(&sectors, dots, rank).len() as u128,
-                seed_count(&sectors, dots, rank)
+                seeds(&sectors, &budgets, None).len() as u128,
+                seed_count(&sectors, &budgets)
             );
         }
+        // Per sector, and the seeds a smaller box lacks.
+        let small = vec![Some((1, 0)), Some((0, 1))];
+        let large = vec![(2, 1), (1, 1)];
+        let all = seeds(&sectors, &large, None);
+        let new = seeds(&sectors, &large, Some(&small));
+        let old = seeds(&sectors, &[(1, 0), (0, 1)], None);
+        assert_eq!(all.len() as u128, seed_count(&sectors, &large));
+        assert_eq!(new.len() + old.len(), all.len());
+        let mut both: Vec<_> = new.iter().chain(&old).copied().collect();
+        let mut all = all;
+        both.sort_unstable();
+        all.sort_unstable();
+        assert_eq!(both, all);
+    }
+
+    #[test]
+    fn the_accumulator_finds_columns_in_order_across_its_levels() {
+        let unknowns = 300_000;
+        let mut acc = Accumulator::new(unknowns);
+        let mut next = random(0x1234_5678_9abc_def1);
+        let mut columns: Vec<usize> = (0..2000).map(|_| (next() % unknowns as u64) as usize).collect();
+        columns.extend([0, 63, 64, 4095, 4096, 262_143, 262_144, unknowns - 1]);
+        for &c in &columns {
+            acc.mark(c);
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        let mut found = Vec::new();
+        let mut at = acc.next(0);
+        while let Some(c) = at {
+            found.push(c);
+            acc.unmark(c);
+            at = acc.next(c + 1);
+        }
+        assert_eq!(found, columns);
+        assert!(acc.next(0).is_none());
+        assert!(acc.bits.iter().chain(&acc.summary).chain(&acc.top).all(|&w| w == 0));
     }
 
     #[test]
     fn parallel_windows_eliminate_like_one_row_after_the_other() {
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = random(0x2545_f491_4f6c_dd1d);
         let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| {
             std::thread::scope(|scope| {
                 for t in 0..4 {
@@ -1095,7 +1968,7 @@ mod tests {
                 }
             });
         };
-        for (unknowns, count) in [(40usize, 300usize), (120, 900), (25, 1000)] {
+        for (unknowns, count) in [(40usize, 300usize), (120, 900), (25, 1000), (5000, 3000)] {
             let mut rows: Vec<Vec<(u32, u64)>> = (0..count)
                 .map(|_| {
                     let mut columns = (0..1 + next() % 6)
@@ -1106,28 +1979,74 @@ mod tests {
                     columns.into_iter().map(|c| (c, 1 + next() % (P - 1))).collect()
                 })
                 .collect();
-            rows.sort_by(|a, b| b[0].0.cmp(&a[0].0).then(a.len().cmp(&b.len())));
-            // One row after the other, as before the windows.
-            let mut pivots: Vec<Option<Vec<(u32, u64)>>> = vec![None; unknowns];
-            let mut row_of_pivot = vec![u32::MAX; unknowns];
-            let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
-            let mut scratch = Vec::new();
-            for (index, row) in rows.iter().enumerate() {
-                let (mut row, mut used) = (row.clone(), Vec::new());
-                if reduce_row(&pivots, &mut row, &mut used, &mut scratch) {
-                    let (lead, scale) = (row[0].0, inv(row[0].1));
-                    row.iter_mut().for_each(|e| e.1 = mul(e.1, scale));
-                    formation[lead as usize] = used;
-                    row_of_pivot[lead as usize] = index as u32;
-                    pivots[lead as usize] = Some(row);
-                }
+            sort_rows(&mut rows);
+            check_windows(&rows, unknowns, &[1, 2, 3, 7, 16, 17, 64, 257, count / 2, count], &threads);
+        }
+    }
+
+    /// A box dumped as sorted modular rows (`unknowns`, `rows`, then each row
+    /// as a length and (column, value) pairs, little-endian), eliminated in
+    /// parallel windows on `RUSTFLOW_ENVELOPE_BENCH_THREADS` threads and, with
+    /// `RUSTFLOW_ENVELOPE_BENCH_REFERENCE`, one row after the other with the
+    /// merge-copy reduction too, which it must equal bit for bit.
+    #[test]
+    #[ignore = "benchmark on a dumped box: RUSTFLOW_ENVELOPE_BENCH=<file>"]
+    fn a_dumped_box_eliminates_like_one_row_after_the_other() {
+        use rayon::prelude::*;
+        let Ok(path) = std::env::var("RUSTFLOW_ENVELOPE_BENCH") else { return };
+        let data = std::fs::read(&path).unwrap();
+        let word = |at: &mut usize, n: usize| {
+            let mut out = 0u64;
+            for k in 0..n {
+                out |= u64::from(data[*at + k]) << (8 * k);
             }
-            for window in [1, 3, 7, 64, count] {
-                let windowed = echelon(rows.clone(), unknowns, window, &|| Ok(()), &threads).unwrap();
-                assert_eq!(windowed.pivots, pivots, "window {window}");
-                assert_eq!(windowed.row_of_pivot, row_of_pivot, "window {window}");
-                assert_eq!(windowed.formation, formation, "window {window}");
-            }
+            *at += n;
+            out
+        };
+        let mut at = 0;
+        let unknowns = word(&mut at, 8) as usize;
+        let count = word(&mut at, 8) as usize;
+        let rows: Vec<Vec<(u32, u64)>> = (0..count)
+            .map(|_| {
+                let len = word(&mut at, 4) as usize;
+                (0..len).map(|_| (word(&mut at, 4) as u32, word(&mut at, 8))).collect()
+            })
+            .collect();
+        drop(data);
+        let entries: usize = rows.iter().map(Vec::len).sum();
+        eprintln!("{path}: {count} rows, {unknowns} unknowns, {entries} entries");
+        let threads: usize = std::env::var("RUSTFLOW_ENVELOPE_BENCH_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or(16);
+        let window: usize = std::env::var("RUSTFLOW_ENVELOPE_BENCH_WINDOW").ok().and_then(|t| t.parse().ok()).unwrap_or(PARALLEL_WINDOW);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let parallel = |n: usize, f: &(dyn Fn(usize) + Sync)| pool.install(|| (0..n).into_par_iter().for_each(f));
+        let started = Instant::now();
+        let (table, row_of_pivot, statistics) = echelon(rows.clone(), unknowns, window, Some(&parallel));
+        eprintln!(
+            "parallel windows of {window} on {threads} threads: {:.2} s, {} pivots, {} pivot entries ({:.0} MB), {} row operations ({}% in parallel), {} rounds",
+            started.elapsed().as_secs_f64(),
+            table.count,
+            table.entries,
+            table.bytes() as f64 / 1e6,
+            statistics.operations[0] + statistics.operations[1],
+            100 * statistics.operations[0] / (statistics.operations[0] + statistics.operations[1]).max(1),
+            statistics.rounds
+        );
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        eprintln!("{}", status.lines().filter(|l| l.starts_with("VmHWM") || l.starts_with("VmRSS")).collect::<Vec<_>>().join(", "));
+        if std::env::var("RUSTFLOW_ENVELOPE_BENCH_SEQUENTIAL").is_ok() {
+            let started = Instant::now();
+            let (ordered, ordered_rows, _) = echelon(rows.clone(), unknowns, count, None);
+            eprintln!("in order (sparse accumulator): {:.2} s", started.elapsed().as_secs_f64());
+            assert_eq!(ordered_rows, row_of_pivot);
+            assert!((0..unknowns as u32).all(|c| ordered.get(c) == table.get(c)));
+        }
+        if std::env::var("RUSTFLOW_ENVELOPE_BENCH_REFERENCE").is_ok() {
+            let started = Instant::now();
+            let (pivots, reference_rows, _) = sequential(&rows, unknowns);
+            eprintln!("in order (merge-copy reference): {:.2} s", started.elapsed().as_secs_f64());
+            assert_eq!(reference_rows, row_of_pivot);
+            assert_eq!(table.rows(), pivots);
+            eprintln!("bit-identical to the reference");
         }
     }
 
@@ -1145,42 +2064,14 @@ mod tests {
         let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| {
             pool.install(|| (0..n).into_par_iter().for_each(f));
         };
-        let mut seed = 0xdead_beef_cafe_f00du64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let check = |mut rows: Vec<Vec<(u32, u64)>>, unknowns: usize, windows: &[usize]| {
-            rows.sort_by(|a, b| b[0].0.cmp(&a[0].0).then(a.len().cmp(&b.len())));
-            let mut pivots: Vec<Option<Vec<(u32, u64)>>> = vec![None; unknowns];
-            let mut row_of_pivot = vec![u32::MAX; unknowns];
-            let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
-            let mut scratch = Vec::new();
-            for (index, row) in rows.iter().enumerate() {
-                let (mut row, mut used) = (row.clone(), Vec::new());
-                if reduce_row(&pivots, &mut row, &mut used, &mut scratch) {
-                    let (lead, scale) = (row[0].0, inv(row[0].1));
-                    row.iter_mut().for_each(|e| e.1 = mul(e.1, scale));
-                    formation[lead as usize] = used;
-                    row_of_pivot[lead as usize] = index as u32;
-                    pivots[lead as usize] = Some(row);
-                }
-            }
-            for &w in windows {
-                let w = w.min(rows.len()).max(1);
-                let e = echelon(rows.clone(), unknowns, w, &|| Ok(()), &threads).unwrap();
-                assert_eq!(e.pivots, pivots, "window {w}");
-                assert_eq!(e.row_of_pivot, row_of_pivot, "window {w}");
-                assert_eq!(e.formation, formation, "window {w}");
-            }
-        };
+        let mut next = random(0xdead_beef_cafe_f00d);
+        let windows = [1, 2, 15, 16, 31, 32, 33, 64, 257, 1000, 8192];
         // 1. All rows multiples of one lead (heavy duplicate leads + exact cancellations).
-        let multiples: Vec<Vec<(u32, u64)>> = (0..1000u64)
+        let mut multiples: Vec<Vec<(u32, u64)>> = (0..1000u64)
             .map(|i| vec![(0, 1 + i % 7), (1, 2 * (1 + i % 7)), (2, 3 * (1 + i % 7))])
             .collect();
-        check(multiples, 3, &[1, 31, 32, 33, 257, 1000]);
+        sort_rows(&mut multiples);
+        check_windows(&multiples, 3, &windows, &threads);
         // 2. Banded random rows plus exact linear combinations that cancel mid-window.
         let unknowns = 120usize;
         let base: Vec<Vec<(u32, u64)>> = (0..600)
@@ -1213,6 +2104,85 @@ mod tests {
                 combined.push(r);
             }
         }
-        check(combined, unknowns, &[1, 31, 32, 33, 64, 257, 8192]);
+        sort_rows(&mut combined);
+        check_windows(&combined, unknowns, &windows, &threads);
+        // 3. Long chains with fill-in: each row reaches far down the order.
+        let unknowns = 2000usize;
+        let mut chains: Vec<Vec<(u32, u64)>> = (0..6000)
+            .map(|_| {
+                let lead = next() % unknowns as u64;
+                let mut cols: Vec<u32> = std::iter::once(lead)
+                    .chain((0..next() % 12).map(|_| lead + next() % (unknowns as u64 - lead)))
+                    .map(|c| c as u32)
+                    .collect();
+                cols.sort_unstable();
+                cols.dedup();
+                cols.into_iter().map(|k| (k, 1 + next() % (P - 1))).collect()
+            })
+            .collect();
+        sort_rows(&mut chains);
+        check_windows(&chains, unknowns, &windows, &threads);
+    }
+
+    /// Two batches of rows, the second over new columns interleaved with the
+    /// first's: adding the second batch to the first's echelon form, after
+    /// renumbering, has the leads, the leaves and the expansion of every
+    /// column onto the leaves of one elimination of all rows.
+    #[test]
+    fn an_incremental_echelon_has_the_leaves_and_expansions_of_one_elimination() {
+        let mut next = random(0x0bad_cafe_1234_5678);
+        let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
+        for (unknowns, first, second) in [(60usize, 50usize, 40usize), (400, 500, 300), (3000, 4000, 4000)] {
+            // Columns in the final order; the first batch knows only the even ones.
+            let row = |next: &mut dyn FnMut() -> u64, even: bool| -> Vec<(u32, u64)> {
+                let lead = next() % unknowns as u64;
+                let mut cols: Vec<u32> = std::iter::once(lead)
+                    .chain((0..next() % 6).map(|_| lead + next() % (unknowns as u64 - lead)))
+                    .map(|c| if even { (c & !1) as u32 } else { c as u32 })
+                    .collect();
+                cols.sort_unstable();
+                cols.dedup();
+                cols.into_iter().map(|k| (k, 1 + next() % (P - 1))).collect()
+            };
+            let a: Vec<_> = (0..first).map(|_| row(&mut next, true)).collect();
+            let b: Vec<_> = (0..second).map(|_| row(&mut next, false)).collect();
+            // From scratch over all columns.
+            let mut all: Vec<_> = a.iter().chain(&b).cloned().collect();
+            sort_rows(&mut all);
+            let (scratch, _, _) = echelon(all, unknowns, 64, Some(&threads));
+            // The first batch over the even columns (renumbered c / 2), then
+            // renumbered into all columns and the second batch added.
+            let half = unknowns.div_ceil(2);
+            let mut a_half: Vec<_> = a.iter().map(|r| r.iter().map(|&(c, v)| (c / 2, v)).collect()).collect();
+            sort_rows(&mut a_half);
+            let (mut table, _, _) = echelon(a_half, half, 64, Some(&threads));
+            let map: Vec<u32> = (0..half as u32).map(|c| 2 * c).collect();
+            table.renumber(&map, unknowns);
+            let mut b = b;
+            sort_rows(&mut b);
+            let accumulators = Accumulators::new(unknowns);
+            let mut statistics = Statistics::default();
+            for (k, window) in b.chunks(37).enumerate() {
+                eliminate_window(
+                    &mut table,
+                    window.to_vec(),
+                    k * 37,
+                    &mut |_, _| {},
+                    &accumulators,
+                    Some(&threads),
+                    &mut statistics,
+                );
+            }
+            let leads = |t: &PivotTable| (0..unknowns as u32).filter(|&c| t.has(c)).collect::<Vec<_>>();
+            assert_eq!(leads(&table), leads(&scratch));
+            let mut acc = Accumulator::new(unknowns);
+            for column in 0..unknowns as u32 {
+                assert_eq!(
+                    expand(&table, &mut acc, column),
+                    expand(&scratch, &mut acc, column),
+                    "column {column}"
+                );
+            }
+        }
     }
 }
