@@ -136,6 +136,11 @@ impl Fractions {
         self.field.sub(a, b)
     }
 
+    /// `sum += a * b`.
+    pub(crate) fn add_mul_assign(&self, sum: &mut Fraction, a: &Fraction, b: &Fraction) {
+        self.field.add_mul_assign(sum, a, b);
+    }
+
     /// The exact derivative in the domain's symbol; zero without one.
     pub(crate) fn derivative(&self, a: &Fraction) -> Fraction {
         if self.variables.is_empty() {
