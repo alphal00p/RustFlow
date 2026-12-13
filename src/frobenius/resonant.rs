@@ -32,9 +32,10 @@
 //!   entry the sum of the magnitudes it was formed from, and compares each
 //!   pivot and remainder with its own majorant rather than with a constant.
 //!
-//! A magnitude is zero at most `2^(-bits/2)` times its scale, a value above
-//! `2^(-bits/4)` times it, and undecided in between
-//! ([`Bounds::decide`]): an undecided test returns
+//! A magnitude is zero at most `2^(-bits/2)` times its tight scale, a value
+//! above both `2^(-bits/4)` times its tight scale and `2^(-3*bits/4)` times
+//! its forward-error majorant, and undecided in between
+//! ([`Bounds::decide_remainder`]): an undecided test returns
 //! [`Error::InsufficientPrecision`], never a basis. A retry at more
 //! precision moves the zero bound below the rounding and the value bound
 //! below any fixed value, so it decides. Endpoint (`strict`) evaluations
@@ -59,11 +60,13 @@ pub(crate) enum Decision {
 }
 
 /// The relative bounds of the zero tests at `p`: at most `zero` times its
-/// scale a magnitude is zero, above `value` times it a value.
+/// tight scale a magnitude is zero, above `value` times its tight scale and
+/// `forward` times its forward-error majorant it is a value.
 pub(crate) struct Bounds {
     bits: u32,
     zero: Float,
     value: Float,
+    forward: Float,
 }
 
 impl Bounds {
@@ -73,15 +76,48 @@ impl Bounds {
             bits: p.bits,
             zero: low(&p.powi(&two, -i64::from(p.bits / 2)).re),
             value: low(&p.powi(&two, -i64::from(p.bits / 4)).re),
+            forward: low(&p.powi(&two, -i64::from(3 * p.bits / 4)).re),
         }
     }
 
-    /// `magnitude` against `scale`, a majorant of the terms it was formed
-    /// from.
-    pub(crate) fn decide(&self, magnitude: &Float, scale: &Float) -> Decision {
-        if magnitude.is_zero() || *magnitude <= scale.clone() * &self.zero {
+    /// The tight per-row right-hand-side scale of a row whose value has
+    /// magnitude `norm` and whose assembly terms sum in magnitude to `scale`.
+    /// When the row already cancelled to rounding noise of its own assembly
+    /// (`norm <= 2^(-3*bits/4) * scale`), its own assembly scale `scale` is
+    /// the tight zero scale; otherwise `norm` is kept so that cancellation
+    /// upstream cannot mask a later inconsistency.
+    pub(crate) fn row_tight(&self, norm: &Float, scale: &Float) -> Float {
+        if *norm <= scale.clone() * &self.forward {
+            scale.clone()
+        } else {
+            norm.clone()
+        }
+    }
+
+    /// Whether `magnitude` is certified zero against its tight scale.
+    pub(crate) fn is_zero(&self, magnitude: &Float, tight_scale: &Float) -> bool {
+        magnitude.is_zero() || *magnitude <= tight_scale.clone() * &self.zero
+    }
+
+    /// `magnitude` against a tight lower scale `tight_scale` (for the zero
+    /// test) and a conservative upper forward-error scale `upper_scale` (for
+    /// the value test). Decides `Zero` only when `magnitude` is at most
+    /// `2^(-bits/2)` times `tight_scale`, and `Value` only when it exceeds
+    /// both `2^(-bits/4)` times `tight_scale` and `2^(-3*bits/4)` times
+    /// `upper_scale` (still `2^(bits/4)` above the `upper_scale * 2^-bits`
+    /// rounding floor); everything in between is `Undecided` and asks for
+    /// more precision.
+    pub(crate) fn decide_remainder(
+        &self,
+        magnitude: &Float,
+        tight_scale: &Float,
+        upper_scale: &Float,
+    ) -> Decision {
+        if self.is_zero(magnitude, tight_scale) {
             Decision::Zero
-        } else if *magnitude > scale.clone() * &self.value {
+        } else if *magnitude > tight_scale.clone() * &self.value
+            && *magnitude > upper_scale.clone() * &self.forward
+        {
             Decision::Value
         } else {
             Decision::Undecided
@@ -114,30 +150,54 @@ struct Reduced {
 }
 
 /// The initial majorants of an elimination, and whether its matrix is
-/// exactly nonsingular.
+/// exactly full column rank (`nonsingular`).
+///
+/// Every entry carries two nonnegative scales `tight <= forward`:
+/// - `m_tight` / `mb_tight` track the tight per-row backward magnitude
+///   (initial `|a_ij| (+ |shift|)` and `|b_i|`, or `rhs_scales[i]` when a row
+///   already cancelled to rounding noise of its own assembly, updated by
+///   dividing by `|v|` and adding `|f|` times the pivot row). A number is
+///   decided `Zero` only against this tight scale, so neither a large
+///   neighbour row (`||b||_inf`), nor uncancelled upstream terms, nor
+///   forward-error amplification can ever swallow a genuine nonzero entry as
+///   zero.
+/// - `m_forward` / `mb_forward` track first-order forward error (including
+///   pivot-error propagation and multiplier error `m_f |y| + |f| m_y`, plus
+///   RHS assembly scales or `||b||_inf`). A number is decided `Value` only
+///   when it clears both `2^(-bits/4) * tight` and `2^(-3*bits/4) * forward`,
+///   so amplified rounding noise is never accepted as a pivot or
+///   inconsistency.
+///
+/// Anything in between is `Undecided` and triggers a precision retry.
 #[derive(Clone)]
 pub(crate) struct Start {
-    m: Vec<Vec<Float>>,
-    mb: Vec<Float>,
+    m_tight: Vec<Vec<Float>>,
+    m_forward: Vec<Vec<Float>>,
+    mb_tight: Vec<Float>,
+    mb_forward: Vec<Float>,
     nonsingular: bool,
 }
 
 /// Initial majorants of `a x = b` with `a` entries of `S(M, count)`, `M =
 /// shift I - R`: each entry's magnitude, plus `|shift|` where
 /// `diagonal(i, j)` (an entry `shift - R_ii`, which cancels to a residue of
-/// the rounding at a resonance and is not its own scale); for the
-/// right-hand side the largest magnitude of any of its entries, so that an
-/// entry formed by cancellation is not its own scale either.
+/// the rounding at a resonance and is not its own scale). For the
+/// right-hand side, `mb_forward[i]` starts at `max(|b_i|, rhs_scales[i])`
+/// when per-row assembly majorants are supplied (with `mb_tight[i]` kept at
+/// `|b_i|` unless the row already cancelled to rounding noise of its own
+/// assembly), or at `||b||_inf` (with `mb_tight[i] = |b_i|`) when `solve_any`
+/// is called directly.
 fn majorants(
     p: Precision,
     a: &[Vec<C>],
     b: &[C],
     shift: &Float,
+    rhs_scales: Option<&[Float]>,
     diagonal: impl Fn(usize, usize) -> bool,
     nonsingular: bool,
 ) -> Start {
     let shift = low(shift);
-    let m = a
+    let m_tight: Vec<Vec<Float>> = a
         .iter()
         .enumerate()
         .map(|(i, row)| {
@@ -154,36 +214,63 @@ fn majorants(
                 .collect()
         })
         .collect();
-    let scale = b
+    let m_forward = m_tight.clone();
+    let per_row: Vec<Float> = b.iter().map(|v| low(&p.norm(v))).collect();
+    let b_inf = per_row
         .iter()
-        .map(|v| low(&p.norm(v)))
-        .fold(low(&p.real(0)), |m, v| if v > m { v } else { m });
+        .fold(low(&p.real(0)), |m, v| if *v > m { v.clone() } else { m });
+    let bounds = Bounds::new(p);
+    let (mb_tight, mb_forward) = match rhs_scales {
+        Some(scales) if scales.len() == b.len() => {
+            let forward: Vec<Float> = per_row
+                .iter()
+                .zip(scales)
+                .map(|(norm, s)| if *s > *norm { s.clone() } else { norm.clone() })
+                .collect();
+            let tight: Vec<Float> = per_row
+                .iter()
+                .zip(&forward)
+                .map(|(norm, f)| bounds.row_tight(norm, f))
+                .collect();
+            (tight, forward)
+        }
+        _ => (per_row, vec![b_inf; b.len()]),
+    };
     Start {
-        m,
-        mb: vec![scale; b.len()],
+        m_tight,
+        m_forward,
+        mb_tight,
+        mb_forward,
         nonsingular,
     }
 }
 
-/// The pivot of column `col` among `row..`: the last of the largest
-/// magnitudes decided to be values, and whether a candidate was undecided.
-/// In an exactly nonsingular matrix every column has a nonzero, and a
-/// magnitude above the zero bound is no residue of the rounding: without a
-/// value, the last of the largest undecided magnitudes is the pivot.
+/// The pivot of column `col` among `row..`: the largest magnitude decided to
+/// be a value, and whether a candidate was undecided. In an exactly
+/// full-column-rank matrix (`nonsingular`), ties prefer the earlier row (the
+/// exact pivot rows are placed first) and without a `Value` candidate the
+/// largest `Undecided` magnitude above the zero bound is taken; otherwise ties
+/// prefer the last maximal entry as before.
 fn choose(
     bounds: &Bounds,
     norms: &[Float],
-    majorants: &[&Float],
+    tight: &[&Float],
+    forward: &[&Float],
     nonsingular: bool,
 ) -> (Option<usize>, bool) {
     let (mut best, mut fallback) = (None::<usize>, None::<usize>);
-    for (i, (norm, majorant)) in norms.iter().zip(majorants).enumerate() {
-        let slot = match bounds.decide(norm, majorant) {
+    for (i, ((norm, t), f)) in norms.iter().zip(tight).zip(forward).enumerate() {
+        let slot = match bounds.decide_remainder(norm, t, f) {
             Decision::Zero => continue,
             Decision::Undecided => &mut fallback,
             Decision::Value => &mut best,
         };
-        if slot.is_none_or(|b| *norm >= norms[b]) {
+        let better = match *slot {
+            None => true,
+            Some(b) if nonsingular => *norm > norms[b],
+            Some(b) => *norm >= norms[b],
+        };
+        if better {
             *slot = Some(i);
         }
     }
@@ -202,9 +289,10 @@ pub(crate) fn worst(a: Decision, b: Decision) -> Decision {
     }
 }
 
-/// Gauss-Jordan elimination of `a x = b` with majorants: each column's
-/// pivot is the largest remaining entry decided a value against its
-/// majorant; a column whose remaining entries are all zero has none.
+/// Gauss-Jordan elimination of `a x = b` (`rows >= cols`) with forward-error
+/// majorants: each column's pivot is the largest remaining entry decided a
+/// value against its majorant; a column whose remaining entries are all zero
+/// has none.
 fn reduce_allocating(
     p: Precision,
     mut a: Vec<Vec<C>>,
@@ -212,24 +300,28 @@ fn reduce_allocating(
     start: Start,
     context: &RunContext,
 ) -> Result<Reduced> {
-    let n = b.len();
+    let rows = b.len();
+    let cols = a.first().map_or(0, Vec::len);
     let bounds = Bounds::new(p);
     let Start {
-        mut m,
-        mut mb,
+        mut m_tight,
+        mut m_forward,
+        mut mb_tight,
+        mut mb_forward,
         nonsingular,
     } = start;
     let mut row = 0;
     let mut pivots = Vec::new();
     let mut undecided_column = false;
-    for col in 0..n {
-        if row == n {
+    for col in 0..cols {
+        if row == rows {
             break;
         }
         context.cancellation.check()?;
         let norms = a[row..].iter().map(|r| p.norm(&r[col])).collect::<Vec<_>>();
-        let scales = m[row..].iter().map(|r| &r[col]).collect::<Vec<_>>();
-        let (best, undecided) = choose(&bounds, &norms, &scales, nonsingular);
+        let tight = m_tight[row..].iter().map(|r| &r[col]).collect::<Vec<_>>();
+        let forward = m_forward[row..].iter().map(|r| &r[col]).collect::<Vec<_>>();
+        let (best, undecided) = choose(&bounds, &norms, &tight, &forward, nonsingular);
         let Some(offset) = best else {
             undecided_column |= undecided;
             continue;
@@ -237,34 +329,62 @@ fn reduce_allocating(
         let pivot = row + offset;
         a.swap(row, pivot);
         b.swap(row, pivot);
-        m.swap(row, pivot);
-        mb.swap(row, pivot);
+        m_tight.swap(row, pivot);
+        m_forward.swap(row, pivot);
+        mb_tight.swap(row, pivot);
+        mb_forward.swap(row, pivot);
         let v = a[row][col].clone();
         let size = low(&p.norm(&v));
-        for j in col..n {
+        let pivot_mf_v = m_forward[row][col].clone();
+        let mut pivot_abs = Vec::with_capacity(cols - col);
+        for j in col..cols {
             a[row][j] = p.div(&a[row][j], &v);
-            m[row][j] = m[row][j].clone() / &size;
+            let abs_q = low(&p.norm(&a[row][j]));
+            m_tight[row][j] = m_tight[row][j].clone() / &size;
+            m_forward[row][j] =
+                (m_forward[row][j].clone() + &(pivot_mf_v.clone() * &abs_q)) / &size;
+            pivot_abs.push(abs_q);
         }
         b[row] = p.div(&b[row], &v);
-        mb[row] = mb[row].clone() / &size;
-        for i in 0..n {
+        let pivot_abs_b = low(&p.norm(&b[row]));
+        mb_tight[row] = mb_tight[row].clone() / &size;
+        mb_forward[row] = (mb_forward[row].clone() + &(pivot_mf_v * &pivot_abs_b)) / &size;
+        for i in 0..rows {
             if i != row && a[i][col] != p.zero() {
                 let f = a[i][col].clone();
-                let weight = low(&p.norm(&f));
-                for j in col..n {
+                let norm_f = p.norm(&f);
+                if bounds.is_zero(&norm_f, &m_tight[i][col]) {
+                    a[i][col] = p.zero();
+                    continue;
+                }
+                let abs_f = low(&norm_f);
+                let mf_f = m_forward[i][col].clone();
+                for j in col..cols {
                     a[i][j] = p.sub(&a[i][j], &p.mul(&f, &a[row][j]));
-                    m[i][j] = m[i][j].clone() + &(weight.clone() * &m[row][j]);
+                    m_tight[i][j] = m_tight[i][j].clone() + &(abs_f.clone() * &m_tight[row][j]);
+                    let df_y = mf_f.clone() * &pivot_abs[j - col];
+                    let f_dy = abs_f.clone() * &m_forward[row][j];
+                    m_forward[i][j] = m_forward[i][j].clone() + &df_y + &f_dy;
                 }
                 b[i] = p.sub(&b[i], &p.mul(&f, &b[row]));
-                mb[i] = mb[i].clone() + &(weight * &mb[row]);
+                mb_tight[i] = mb_tight[i].clone() + &(abs_f.clone() * &mb_tight[row]);
+                let df_b = mf_f * &pivot_abs_b;
+                mb_forward[i] = mb_forward[i].clone() + &df_b + &(abs_f * &mb_forward[row]);
             }
         }
         pivots.push(col);
         row += 1;
     }
-    let remainder = (row..n).fold(Decision::Zero, |w, i| {
-        worst(w, bounds.decide(&p.norm(&b[i]), &mb[i]))
-    });
+    let remainder = if nonsingular {
+        Decision::Zero
+    } else {
+        (row..rows).fold(Decision::Zero, |w, i| {
+            worst(
+                w,
+                bounds.decide_remainder(&p.norm(&b[i]), &mb_tight[i], &mb_forward[i]),
+            )
+        })
+    };
     Ok(Reduced {
         pivots,
         b,
@@ -296,14 +416,17 @@ fn reduce_registers(
         .map(|row| row.iter().map(load).collect::<Option<Vec<_>>>())
         .collect::<Option<Vec<_>>>()?;
     let mut b = rhs.iter().map(load).collect::<Option<Vec<_>>>()?;
-    let n = b.len();
-    if a.len() != n || a.iter().any(|row| row.len() != n) {
+    let rows = b.len();
+    let cols = a.first().map_or(0, Vec::len);
+    if a.len() != rows || a.iter().any(|row| row.len() != cols) {
         return None;
     }
     let bounds = Bounds::new(p);
     let Start {
-        mut m,
-        mut mb,
+        mut m_tight,
+        mut m_forward,
+        mut mb_tight,
+        mut mb_forward,
         nonsingular,
     } = start;
     let mut kernel = Kernel::new(p);
@@ -311,8 +434,8 @@ fn reduce_registers(
     let mut row = 0;
     let mut pivots = Vec::new();
     let mut undecided_column = false;
-    for col in 0..n {
-        if row == n {
+    for col in 0..cols {
+        if row == rows {
             break;
         }
         if let Err(error) = context.cancellation.check() {
@@ -322,8 +445,9 @@ fn reduce_registers(
             .iter()
             .map(|r: &Vec<Raw>| p.norm(&r[col].to_complex()))
             .collect::<Vec<_>>();
-        let scales = m[row..].iter().map(|r| &r[col]).collect::<Vec<_>>();
-        let (best, undecided) = choose(&bounds, &norms, &scales, nonsingular);
+        let tight = m_tight[row..].iter().map(|r| &r[col]).collect::<Vec<_>>();
+        let forward = m_forward[row..].iter().map(|r| &r[col]).collect::<Vec<_>>();
+        let (best, undecided) = choose(&bounds, &norms, &tight, &forward, nonsingular);
         let Some(offset) = best else {
             undecided_column |= undecided;
             continue;
@@ -331,39 +455,71 @@ fn reduce_registers(
         let pivot = row + offset;
         a.swap(row, pivot);
         b.swap(row, pivot);
-        m.swap(row, pivot);
-        mb.swap(row, pivot);
+        m_tight.swap(row, pivot);
+        m_forward.swap(row, pivot);
+        mb_tight.swap(row, pivot);
+        mb_forward.swap(row, pivot);
         // Each entry of the pivot row is divided by the pivot's value before
         // the division: the pivot itself last.
         let v = a[row][col].to_complex();
         let size = low(&p.norm(&v));
-        for j in col..n {
+        let pivot_mf_v = m_forward[row][col].clone();
+        let mut pivot_abs = Vec::with_capacity(cols - col);
+        for j in col..cols {
             kernel.div(&mut quotient, &a[row][j], &v);
             std::mem::swap(&mut a[row][j], &mut quotient);
-            m[row][j] = m[row][j].clone() / &size;
+            let abs_q = low(&p.norm(&a[row][j].to_complex()));
+            m_tight[row][j] = m_tight[row][j].clone() / &size;
+            m_forward[row][j] =
+                (m_forward[row][j].clone() + &(pivot_mf_v.clone() * &abs_q)) / &size;
+            pivot_abs.push(abs_q);
         }
         kernel.div(&mut quotient, &b[row], &v);
         std::mem::swap(&mut b[row], &mut quotient);
-        mb[row] = mb[row].clone() / &size;
+        let pivot_abs_b = low(&p.norm(&b[row].to_complex()));
+        mb_tight[row] = mb_tight[row].clone() / &size;
+        mb_forward[row] = (mb_forward[row].clone() + &(pivot_mf_v * &pivot_abs_b)) / &size;
         let pivot_row = std::mem::take(&mut a[row]);
-        let pivot_m = std::mem::take(&mut m[row]);
-        let pivot_mb = mb[row].clone();
+        let pivot_mt = std::mem::take(&mut m_tight[row]);
+        let pivot_mf = std::mem::take(&mut m_forward[row]);
+        let pivot_mb_tight = mb_tight[row].clone();
+        let pivot_mb_forward = mb_forward[row].clone();
         let (pivot_b, b_rest) = {
             let (head, tail) = b.split_at_mut(row);
             let (pivot_b, tail) = tail.split_first_mut().expect("pivot row");
             (pivot_b as &Raw, (head, tail))
         };
-        for (i, (current, majorant)) in a.iter_mut().zip(m.iter_mut()).enumerate() {
+        for (i, ((current, tight_row), fwd_row)) in a
+            .iter_mut()
+            .zip(m_tight.iter_mut())
+            .zip(m_forward.iter_mut())
+            .enumerate()
+        {
             if i == row || current[col].is_zero() {
                 continue;
             }
             let f = current[col].to_complex();
-            let weight = low(&p.norm(&f));
+            let norm_f = p.norm(&f);
+            if bounds.is_zero(&norm_f, &tight_row[col]) {
+                current[col] = Raw::zero(p);
+                continue;
+            }
+            let abs_f = low(&norm_f);
+            let mf_f = fwd_row[col].clone();
             for (entry, upper) in current[col..].iter_mut().zip(&pivot_row[col..]) {
                 kernel.mul_sub(entry, &f, upper);
             }
-            for (entry, upper) in majorant[col..].iter_mut().zip(&pivot_m[col..]) {
-                *entry = entry.clone() + &(weight.clone() * upper);
+            for (entry, upper) in tight_row[col..].iter_mut().zip(&pivot_mt[col..]) {
+                *entry = entry.clone() + &(abs_f.clone() * upper);
+            }
+            for ((entry, upper), abs_y) in fwd_row[col..]
+                .iter_mut()
+                .zip(&pivot_mf[col..])
+                .zip(&pivot_abs)
+            {
+                let df_y = mf_f.clone() * abs_y;
+                let f_dy = abs_f.clone() * upper;
+                *entry = entry.clone() + &df_y + &f_dy;
             }
             let target = if i < row {
                 &mut b_rest.0[i]
@@ -371,16 +527,26 @@ fn reduce_registers(
                 &mut b_rest.1[i - row - 1]
             };
             kernel.mul_sub(target, &f, pivot_b);
-            mb[i] = mb[i].clone() + &(weight * &pivot_mb);
+            mb_tight[i] = mb_tight[i].clone() + &(abs_f.clone() * &pivot_mb_tight);
+            let df_b = mf_f * &pivot_abs_b;
+            mb_forward[i] = mb_forward[i].clone() + &df_b + &(abs_f * &pivot_mb_forward);
         }
         a[row] = pivot_row;
-        m[row] = pivot_m;
+        m_tight[row] = pivot_mt;
+        m_forward[row] = pivot_mf;
         pivots.push(col);
         row += 1;
     }
-    let remainder = (row..n).fold(Decision::Zero, |w, i| {
-        worst(w, bounds.decide(&p.norm(&b[i].to_complex()), &mb[i]))
-    });
+    let remainder = if nonsingular {
+        Decision::Zero
+    } else {
+        (row..rows).fold(Decision::Zero, |w, i| {
+            worst(
+                w,
+                bounds.decide_remainder(&p.norm(&b[i].to_complex()), &mb_tight[i], &mb_forward[i]),
+            )
+        })
+    };
     Some(Ok(Reduced {
         pivots,
         b: b.into_iter().map(Raw::into_complex).collect(),
@@ -441,8 +607,20 @@ pub(crate) fn solve_any(
     shift: &Float,
     context: &RunContext,
 ) -> Result<Vec<C>> {
+    solve_any_with_scales(p, a, b, shift, None, context)
+}
+
+/// [`solve_any`] with optional per-row right-hand-side assembly majorants.
+pub(crate) fn solve_any_with_scales(
+    p: Precision,
+    a: Vec<Vec<C>>,
+    b: Vec<C>,
+    shift: &Float,
+    rhs_scales: Option<&[Float]>,
+    context: &RunContext,
+) -> Result<Vec<C>> {
     let n = b.len();
-    let start = majorants(p, &a, &b, shift, |i, j| i == j, false);
+    let start = majorants(p, &a, &b, shift, rhs_scales, |i, j| i == j, false);
     solution(p, reduce(p, a, b, start, context)?, n)
 }
 
@@ -456,7 +634,7 @@ pub(crate) fn solve_any_allocating(
     context: &RunContext,
 ) -> Result<Vec<C>> {
     let n = b.len();
-    let start = majorants(p, &a, &b, shift, |i, j| i == j, false);
+    let start = majorants(p, &a, &b, shift, None, |i, j| i == j, false);
     solution(p, reduce_allocating(p, a, b, start, context)?, n)
 }
 
@@ -595,18 +773,32 @@ impl ResonantStructure {
 
     /// The solution of `S x = b`, `system` the rounded `S`. `b` is
     /// consistent when every left null vector `w` annihilates it, `|w b|`
-    /// decided against `sum_j |w_j b_j|`; then the unknowns at the columns
-    /// without a pivot are zero and the square system of the pivots is
-    /// solved by [`reduce`]. `Error::Numerical` when `b` is inconsistent;
-    /// `InsufficientPrecision` when a consistency test is undecided, or no
-    /// pivot candidate of the nonsingular square system is above the zero
-    /// bound.
+    /// decided against `sum_j |w_j| max(|b_j|, rhs_scales[j])`; then the
+    /// unknowns at the columns without a pivot are zero and the tall
+    /// full-column-rank system `S[:, pivots] x_pivots = b` is solved by
+    /// partial pivoting over all rows ([`reduce`]). `Error::Numerical` when
+    /// `b` is inconsistent; `InsufficientPrecision` when a consistency test
+    /// is undecided, or no pivot candidate of the full-column-rank system is
+    /// above the zero bound.
+    #[cfg(test)]
     pub(crate) fn solve(
         &self,
         p: Precision,
         system: &[Vec<C>],
         rhs: &[C],
         shift: &Float,
+        context: &RunContext,
+    ) -> Result<Vec<C>> {
+        self.solve_with_scales(p, system, rhs, shift, None, context)
+    }
+
+    pub(crate) fn solve_with_scales(
+        &self,
+        p: Precision,
+        system: &[Vec<C>],
+        rhs: &[C],
+        shift: &Float,
+        rhs_scales: Option<&[Float]>,
         context: &RunContext,
     ) -> Result<Vec<C>> {
         if system.len() != self.size || rhs.len() != self.size {
@@ -616,13 +808,27 @@ impl ResonantStructure {
         let mut consistency = Decision::Zero;
         for w in &self.null {
             context.cancellation.check()?;
-            let (mut sum, mut scale) = (p.zero(), low(&p.real(0)));
+            let (mut sum, mut scale_tight, mut scale_forward) =
+                (p.zero(), low(&p.real(0)), low(&p.real(0)));
             for (j, q) in w {
-                let product = p.mul(&p.rational(q), &rhs[*j]);
-                scale = scale + &low(&p.norm(&product));
+                let wq = p.rational(q);
+                let w_abs = low(&p.norm(&wq));
+                let product = p.mul(&wq, &rhs[*j]);
+                let norm = low(&p.norm(&rhs[*j]));
+                let bound = match rhs_scales {
+                    Some(scales) if *j < scales.len() && scales[*j] > norm => &scales[*j],
+                    _ => &norm,
+                };
+                let tight = w_abs.clone() * &bounds.row_tight(&norm, bound);
+                let forward = w_abs * bound;
+                scale_tight = scale_tight + &tight;
+                scale_forward = scale_forward + &forward;
                 sum = p.add(&sum, &product);
             }
-            consistency = worst(consistency, bounds.decide(&p.norm(&sum), &scale));
+            consistency = worst(
+                consistency,
+                bounds.decide_remainder(&p.norm(&sum), &scale_tight, &scale_forward),
+            );
         }
         match consistency {
             Decision::Value => {
@@ -633,27 +839,43 @@ impl ResonantStructure {
             Decision::Undecided => return Err(bounds.undecided("consistency test")),
             Decision::Zero => {}
         }
-        let a = self
-            .pivots
+        // Place the exact pivot rows first, followed by the remaining rows:
+        // partial pivoting chooses across all rows of the full-column-rank
+        // system `S[:, pivots]` while ties stay on the exact pivot rows.
+        let mut is_pivot_row = vec![false; self.size];
+        let mut row_order = Vec::with_capacity(self.size);
+        for &(_, r) in &self.pivots {
+            is_pivot_row[r] = true;
+            row_order.push(r);
+        }
+        for r in 0..self.size {
+            if !is_pivot_row[r] {
+                row_order.push(r);
+            }
+        }
+        let a = row_order
             .iter()
-            .map(|&(_, row)| {
+            .map(|&row| {
                 self.pivots
                     .iter()
                     .map(|&(column, _)| system[row][column].clone())
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        let b = self
-            .pivots
-            .iter()
-            .map(|&(_, row)| rhs[row].clone())
-            .collect::<Vec<_>>();
+        let b = row_order.iter().map(|&row| rhs[row].clone()).collect::<Vec<_>>();
+        let reordered_scales = rhs_scales.map(|scales| {
+            row_order
+                .iter()
+                .map(|&row| scales[row].clone())
+                .collect::<Vec<_>>()
+        });
         let start = majorants(
             p,
             &a,
             &b,
             shift,
-            |r, c| self.pivots[r].1 == self.pivots[c].0,
+            reordered_scales.as_deref(),
+            |r, c| row_order[r] == self.pivots[c].0,
             true,
         );
         let reduced = reduce(p, a, b, start, context)?;

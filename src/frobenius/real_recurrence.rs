@@ -52,7 +52,8 @@
 //! MPFR solve of that structure from the rounded right-hand side, and one
 //! without by the same zero tests against majorants ([`eliminate`]); the
 //! factorization pivots on MPFR values; a trailing logarithm row is dropped
-//! when every entry is below the domain's tolerance, compared exactly.
+//! when every entry is zero against the order's largest magnitude (the same
+//! relative test as [`super::recurrence`]).
 //!
 //! The recurrence applies when every input is real and converts exactly at
 //! `L = ceil(p / 64)` limbs (2 to 16) with exponents inside
@@ -114,22 +115,6 @@ fn product<const L: usize, const A: usize>(x: &Real<L>, y: &Real<L>, bits: u32) 
     sum.round(bits)
 }
 
-/// `|x| < t` for a positive `t`, compared exactly.
-fn below<const L: usize>(x: &Real<L>, t: &Real<L>) -> bool {
-    if x.is_zero() {
-        return true;
-    }
-    if x.e != t.e {
-        return x.e < t.e;
-    }
-    for i in (0..L).rev() {
-        if x.m[i] != t.m[i] {
-            return x.m[i] < t.m[i];
-        }
-    }
-    false
-}
-
 /// `|x|` against `|y|`, exactly.
 fn magnitude_cmp<const L: usize>(x: &Real<L>, y: &Real<L>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
@@ -180,6 +165,7 @@ fn resonant<const L: usize, const A: usize>(
     m: &[Vec<Real<L>>],
     shift: &Float,
     rhs: &[Vec<Real<L>>],
+    rhs_scales: &[Vec<Float>],
     logs: usize,
     n: usize,
     bits: u32,
@@ -206,7 +192,11 @@ fn resonant<const L: usize, const A: usize>(
         for (l, row) in rhs.iter().enumerate() {
             b[l * n..(l + 1) * n].copy_from_slice(row);
         }
-        if let Some(flat) = eliminate::<L, A>(&mut a, &mut b, size, bits, shift, context)? {
+        let mut scales = vec![Float::with_val(53, 0); size];
+        for (l, row) in rhs_scales.iter().enumerate() {
+            scales[l * n..(l + 1) * n].clone_from_slice(row);
+        }
+        if let Some(flat) = eliminate::<L, A>(&mut a, &mut b, Some(&scales), size, bits, shift, context)? {
             return Ok(flat.chunks(n).map(<[Real<L>]>::to_vec).collect());
         }
     }
@@ -227,6 +217,7 @@ fn magnitude<const L: usize>(x: &Real<L>, bits: u32) -> Float {
 fn eliminate<const L: usize, const A: usize>(
     a: &mut [Real<L>],
     b: &mut [Real<L>],
+    rhs_scales: Option<&[Float]>,
     size: usize,
     bits: u32,
     shift: &Float,
@@ -236,7 +227,7 @@ fn eliminate<const L: usize, const A: usize>(
     let bounds = Bounds::new(Precision { bits });
     // The diagonal of `S(M, count)` holds `shift - R_ii` (see [`super::super::resonant`]).
     let shift = low(shift);
-    let mut m = a
+    let mut m_tight = a
         .iter()
         .enumerate()
         .map(|(index, v)| {
@@ -248,11 +239,27 @@ fn eliminate<const L: usize, const A: usize>(
             }
         })
         .collect::<Vec<_>>();
-    let scale = b
+    let mut m_forward = m_tight.clone();
+    let per_row: Vec<Float> = b.iter().map(|v| low(&magnitude(v, bits))).collect();
+    let b_inf = per_row
         .iter()
-        .map(|v| low(&magnitude(v, bits)))
-        .fold(Float::with_val(53, 0), |m, v| if v > m { v } else { m });
-    let mut mb = vec![scale; size];
+        .fold(Float::with_val(53, 0), |m, v| if *v > m { v.clone() } else { m });
+    let (mut mb_tight, mut mb_forward) = match rhs_scales {
+        Some(scales) if scales.len() == size => {
+            let forward: Vec<Float> = per_row
+                .iter()
+                .zip(scales)
+                .map(|(norm, s)| if *s > *norm { s.clone() } else { norm.clone() })
+                .collect();
+            let tight: Vec<Float> = per_row
+                .iter()
+                .zip(&forward)
+                .map(|(norm, f)| bounds.row_tight(norm, f))
+                .collect();
+            (tight, forward)
+        }
+        _ => (per_row, vec![b_inf; size]),
+    };
     let mut row = 0;
     let mut pivots = Vec::new();
     let mut undecided_column = false;
@@ -267,7 +274,11 @@ fn eliminate<const L: usize, const A: usize>(
         let mut undecided = false;
         for r in row..size {
             let x = &a[r * size + col];
-            match bounds.decide(&magnitude(x, bits), &m[r * size + col]) {
+            match bounds.decide_remainder(
+                &magnitude(x, bits),
+                &m_tight[r * size + col],
+                &m_forward[r * size + col],
+            ) {
                 Decision::Zero => {}
                 Decision::Undecided => undecided = true,
                 Decision::Value => {
@@ -284,47 +295,71 @@ fn eliminate<const L: usize, const A: usize>(
         if pivot != row {
             for j in 0..size {
                 a.swap(row * size + j, pivot * size + j);
-                m.swap(row * size + j, pivot * size + j);
+                m_tight.swap(row * size + j, pivot * size + j);
+                m_forward.swap(row * size + j, pivot * size + j);
             }
             b.swap(row, pivot);
-            mb.swap(row, pivot);
+            mb_tight.swap(row, pivot);
+            mb_forward.swap(row, pivot);
         }
         let v = a[row * size + col];
         let size_v = low(&magnitude(&v, bits));
+        let pivot_mf_v = m_forward[row * size + col].clone();
         let mut inverse = Mpfr::with_val(bits, 1);
         inverse /= &v.to_mpfr(bits);
         let reciprocal = real_of_mpfr::<L>(&inverse).ok_or(Stop::Range)?;
+        let mut pivot_abs = Vec::with_capacity(size - col);
+        a[row * size + col] = integer::<L>(1);
+        let one_low = Float::with_val(53, 1);
+        m_tight[row * size + col] = m_tight[row * size + col].clone() / &size_v;
+        m_forward[row * size + col] = (m_forward[row * size + col].clone() + &pivot_mf_v) / &size_v;
+        pivot_abs.push(one_low);
         for j in col + 1..size {
             let x = a[row * size + j];
             if !x.is_zero() {
                 a[row * size + j] = checked(product::<L, A>(&x, &reciprocal, bits))?;
             }
+            let abs_q = low(&magnitude(&a[row * size + j], bits));
+            m_tight[row * size + j] = m_tight[row * size + j].clone() / &size_v;
+            m_forward[row * size + j] =
+                (m_forward[row * size + j].clone() + &(pivot_mf_v.clone() * &abs_q)) / &size_v;
+            pivot_abs.push(abs_q);
         }
-        for j in col..size {
-            m[row * size + j] = m[row * size + j].clone() / &size_v;
-        }
-        a[row * size + col] = integer::<L>(1);
         if !b[row].is_zero() {
             b[row] = checked(product::<L, A>(&b[row], &reciprocal, bits))?;
         }
-        mb[row] = mb[row].clone() / &size_v;
+        let pivot_abs_b = low(&magnitude(&b[row], bits));
+        mb_tight[row] = mb_tight[row].clone() / &size_v;
+        mb_forward[row] = (mb_forward[row].clone() + &(pivot_mf_v * &pivot_abs_b)) / &size_v;
         for i in 0..size {
             let f = a[i * size + col];
             if i == row || f.is_zero() {
                 continue;
             }
-            let weight = low(&magnitude(&f, bits));
+            let norm_f = magnitude(&f, bits);
+            if bounds.is_zero(&norm_f, &m_tight[i * size + col]) {
+                a[i * size + col] = Real::ZERO;
+                continue;
+            }
+            let abs_f = low(&norm_f);
+            let mf_f = m_forward[i * size + col].clone();
             for j in col + 1..size {
                 let y = a[row * size + j];
                 if !y.is_zero() {
                     a[i * size + j] = checked(eliminated::<L, A>(&a[i * size + j], &f, &y, bits))?;
                 }
-                m[i * size + j] = m[i * size + j].clone() + &(weight.clone() * &m[row * size + j]);
+                m_tight[i * size + j] =
+                    m_tight[i * size + j].clone() + &(abs_f.clone() * &m_tight[row * size + j]);
+                let df_y = mf_f.clone() * &pivot_abs[j - col];
+                let f_dy = abs_f.clone() * &m_forward[row * size + j];
+                m_forward[i * size + j] = m_forward[i * size + j].clone() + &df_y + &f_dy;
             }
             if !b[row].is_zero() {
                 b[i] = checked(eliminated::<L, A>(&b[i], &f, &b[row], bits))?;
             }
-            mb[i] = mb[i].clone() + &(weight * &mb[row]);
+            mb_tight[i] = mb_tight[i].clone() + &(abs_f.clone() * &mb_tight[row]);
+            let df_b = mf_f * &pivot_abs_b;
+            mb_forward[i] = mb_forward[i].clone() + &df_b + &(abs_f * &mb_forward[row]);
             a[i * size + col] = Real::ZERO;
         }
         pivots.push(col);
@@ -334,7 +369,10 @@ fn eliminate<const L: usize, const A: usize>(
         return Err(Stop::Failed(bounds.undecided("pivot")));
     }
     let remainder = (row..size).fold(Decision::Zero, |w, i| {
-        worst(w, bounds.decide(&magnitude(&b[i], bits), &mb[i]))
+        worst(
+            w,
+            bounds.decide_remainder(&magnitude(&b[i], bits), &mb_tight[i], &mb_forward[i]),
+        )
     });
     match remainder {
         Decision::Value => return Ok(None),
@@ -534,7 +572,6 @@ struct Setup<const L: usize> {
     /// The distinct shifts of the terms, as offsets from `low`.
     shifts: Vec<usize>,
     span: usize,
-    tolerance: Real<L>,
     /// Per eigenspace: its exponent and its columns' leading rows.
     spaces: Vec<(C, Vec<Vec<Vec<Real<L>>>>)>,
 }
@@ -661,12 +698,6 @@ fn setup<const L: usize>(
         }
         fixed_terms.push((*i, *j, *shift, value));
     }
-    let Some(tolerance) = Real::<L>::from_mpfr(domain.tolerance.as_raw()).filter(in_range) else {
-        return Ok(None);
-    };
-    if tolerance.is_zero() || tolerance.neg != 0 {
-        return Ok(None);
-    }
     let mut spaces = Vec::with_capacity(prepared.eigenspaces.len());
     for space in &prepared.eigenspaces {
         let Ok(exponent) = domain.evaluate(&space.exponent) else {
@@ -712,12 +743,12 @@ fn setup<const L: usize>(
         low: terms.low,
         shifts,
         span: terms.span(),
-        tolerance,
         spaces,
     }))
 }
 
 /// Why a column stopped early.
+#[cfg_attr(test, derive(Debug))]
 enum Stop {
     Failed(Error),
     /// A value left the fixed-width range.
@@ -949,8 +980,19 @@ fn recurrence<const L: usize, const A: usize>(
                             let structure =
                                 |count| prepared.resonant_structure(index, k, count, context);
                             let shift = p.add(exponent, &p.i(k as i64));
+                            let rhs_scales = right_hand_side_scales::<L>(
+                                setup, &state.window, k, logs, &mut weight,
+                            )?;
                             let solved = resonant_next(
-                                domain, m, &shift, &rounded, logs, n, &structure, context,
+                                domain,
+                                m,
+                                &shift,
+                                &rounded,
+                                Some(&rhs_scales),
+                                logs,
+                                n,
+                                &structure,
+                                context,
                             )?;
                             next = Vec::with_capacity(solved.len());
                             for row in &solved {
@@ -989,8 +1031,19 @@ fn recurrence<const L: usize, const A: usize>(
                                 rounded.push(values);
                             }
                             let shift = p.norm(&p.add(exponent, &p.i(k as i64)));
+                            let rhs_scales = right_hand_side_scales::<L>(
+                                setup, &state.window, k, logs, &mut weight,
+                            )?;
                             next = resonant::<L, A>(
-                                domain, m, &shift, &rounded, logs, n, bits, context,
+                                domain,
+                                m,
+                                &shift,
+                                &rounded,
+                                &rhs_scales,
+                                logs,
+                                n,
+                                bits,
+                                context,
                             )?;
                             hooks::resonant();
                         } else {
@@ -1015,10 +1068,29 @@ fn recurrence<const L: usize, const A: usize>(
                                 next[l] = solved;
                             }
                         }
-                        while next.len() > 1
-                            && next.last().unwrap().iter().all(|v| below(v, &setup.tolerance))
-                        {
-                            next.pop();
+                        let bounds = Bounds::new(Precision { bits });
+                        while next.len() > 1 {
+                            let mut order_scale = Float::with_val(bits, 0);
+                            for row in &next {
+                                for v in row {
+                                    let norm = magnitude(v, bits);
+                                    if norm > order_scale {
+                                        order_scale = norm;
+                                    }
+                                }
+                            }
+                            let mut row_max = Float::with_val(bits, 0);
+                            for v in next.last().unwrap() {
+                                let norm = magnitude(v, bits);
+                                if norm > row_max {
+                                    row_max = norm;
+                                }
+                            }
+                            if bounds.is_zero(&row_max, &low(&order_scale)) {
+                                next.pop();
+                            } else {
+                                break;
+                            }
                         }
                         state.logs = state.logs.max(next.len());
                         domain.preflight_column(n, order, state.logs)?;
@@ -1126,6 +1198,65 @@ fn right_hand_side<const L: usize, const A: usize>(
         }
     }
     Ok(sums)
+}
+
+/// Per-row assembly majorants of [`right_hand_side`] for resonant orders.
+fn right_hand_side_scales<const L: usize>(
+    setup: &Setup<L>,
+    window: &VecDeque<Vec<Vec<Real<L>>>>,
+    k: usize,
+    logs: usize,
+    weight: &mut dyn FnMut(usize) -> std::result::Result<Real<L>, Stop>,
+) -> std::result::Result<Vec<Vec<Float>>, Stop> {
+    let n = setup.n;
+    let bits = setup.bits;
+    let mut scales = vec![vec![Float::with_val(53, 0); n]; logs];
+    let available = window.len();
+    let at = |j: usize| -> Option<&Vec<Vec<Real<L>>>> {
+        (j >= 1 && j <= available).then(|| &window[available - j])
+    };
+    for (i, row) in setup.rows.iter().enumerate() {
+        for (column, terms) in &row.entries {
+            for (j, value) in terms {
+                if *j > k {
+                    break;
+                }
+                let Some(previous) = at(*j) else {
+                    continue;
+                };
+                let mv = low(&magnitude(value, bits));
+                for (l, previous) in previous.iter().enumerate() {
+                    let c = &previous[*column];
+                    if !c.is_zero() {
+                        let term = mv.clone() * &low(&magnitude(c, bits));
+                        scales[l][i] = scales[l][i].clone() + &term;
+                    }
+                }
+            }
+        }
+        for (j, value) in &row.denominator {
+            if *j > k {
+                break;
+            }
+            let Some(previous) = at(*j) else {
+                continue;
+            };
+            let mv = low(&magnitude(value, bits));
+            let w = weight(k - j)?;
+            let mw = low(&magnitude(&w, bits));
+            for l in 0..previous.len() {
+                let mut d_scale = mw.clone() * &low(&magnitude(&previous[l][i], bits));
+                if let Some(next) = previous.get(l + 1) {
+                    let log_term =
+                        Float::with_val(53, (l + 1) as u64) * &low(&magnitude(&next[i], bits));
+                    d_scale = d_scale + &log_term;
+                }
+                let term = mv.clone() * &d_scale;
+                scales[l][i] = scales[l][i].clone() + &term;
+            }
+        }
+    }
+    Ok(scales)
 }
 
 /// Solve `M x = rhs - (l + 1) next` blockwise, with `next` the solution of

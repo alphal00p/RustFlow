@@ -64,6 +64,19 @@ pub(super) trait CoefficientDomain {
         false
     }
     fn insignificant(&self, value: &Self::Scalar) -> bool;
+    /// Whether the highest logarithm row of `next` is zero relative to the
+    /// order's coefficient scale, returning `InsufficientPrecision` when
+    /// undecided on rounded domains.
+    fn trailing_log_zero(&self, next: &[Vec<Self::Scalar>]) -> Result<bool> {
+        Ok(next
+            .last()
+            .is_none_or(|row| row.iter().all(|v| self.insignificant(v))))
+    }
+    /// 53-bit magnitude of a scalar on rounded domains, for per-row
+    /// right-hand-side majorants at resonant orders.
+    fn scalar_magnitude(&self, _value: &Self::Scalar) -> Option<Float> {
+        None
+    }
     fn solver(
         &self,
         matrix: Vec<Vec<Self::Scalar>>,
@@ -118,12 +131,15 @@ pub(super) trait CoefficientDomain {
     }
     /// A resonant system: by its exact `structure` if there is one
     /// ([`super::resonant`]), otherwise as [`Self::solve_singular`].
+    /// `rhs_scales`, when given, carries the per-row assembly majorants of
+    /// `rhs`.
     fn solve_resonant(
         &self,
         _structure: Option<&super::resonant::ResonantStructure>,
         _shift: &Self::Scalar,
         matrix: Vec<Vec<Self::Scalar>>,
         rhs: Vec<Self::Scalar>,
+        _rhs_scales: Option<&[Float]>,
         context: &RunContext,
     ) -> Result<Vec<Self::Scalar>> {
         self.solve_singular(matrix, rhs, context)
@@ -260,6 +276,32 @@ impl CoefficientDomain for NumericalDomain<'_> {
             self.p.norm(value) < self.tolerance
         }
     }
+    fn trailing_log_zero(&self, next: &[Vec<C>]) -> Result<bool> {
+        let Some(last) = next.last() else {
+            return Ok(true);
+        };
+        let bounds = super::resonant::Bounds::new(self.p);
+        let mut order_scale = self.p.real(0);
+        for row in next {
+            for v in row {
+                let norm = self.p.norm(v);
+                if norm > order_scale {
+                    order_scale = norm;
+                }
+            }
+        }
+        let mut row_max = self.p.real(0);
+        for v in last {
+            let norm = self.p.norm(v);
+            if norm > row_max {
+                row_max = norm;
+            }
+        }
+        Ok(bounds.is_zero(&row_max, &super::resonant::low(&order_scale)))
+    }
+    fn scalar_magnitude(&self, value: &C) -> Option<Float> {
+        Some(super::resonant::low(&self.p.norm(value)))
+    }
     fn solver(
         &self,
         matrix: Vec<Vec<C>>,
@@ -374,12 +416,17 @@ impl CoefficientDomain for NumericalDomain<'_> {
         shift: &C,
         matrix: Vec<Vec<C>>,
         rhs: Vec<C>,
+        rhs_scales: Option<&[Float]>,
         context: &RunContext,
     ) -> Result<Vec<C>> {
         let shift = self.p.norm(shift);
         match structure {
-            Some(structure) => structure.solve(self.p, &matrix, &rhs, &shift, context),
-            None => solve_any(self.p, matrix, rhs, &shift, context),
+            Some(structure) => {
+                structure.solve_with_scales(self.p, &matrix, &rhs, &shift, rhs_scales, context)
+            }
+            None => super::resonant::solve_any_with_scales(
+                self.p, matrix, rhs, &shift, rhs_scales, context,
+            ),
         }
     }
     fn polynomial_rows(
@@ -1057,8 +1104,40 @@ impl PreparedFrobenius {
                                 let structure =
                                     |count| self.resonant_structure(index, k, count, context);
                                 let shift = domain.add(&exponent, &domain.integer(k as i64));
+                                let rhs_scales = if domain.scalar_magnitude(&zero).is_some() {
+                                    Some(if let Some(rows) = &polynomial_rows {
+                                        polynomial_rhs_scales(
+                                            domain,
+                                            rows,
+                                            coefficients,
+                                            k,
+                                            &exponent,
+                                            n,
+                                            *logs,
+                                        )
+                                    } else {
+                                        sparse_rhs_scales(
+                                            domain,
+                                            &sparse,
+                                            coefficients,
+                                            k,
+                                            n,
+                                            *logs,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
                                 next = resonant_next(
-                                    domain, m, &shift, &rhs, *logs, n, &structure, context,
+                                    domain,
+                                    m,
+                                    &shift,
+                                    &rhs,
+                                    rhs_scales.as_deref(),
+                                    *logs,
+                                    n,
+                                    &structure,
+                                    context,
                                 )?;
                             } else {
                                 if solver.is_none() {
@@ -1085,15 +1164,15 @@ impl PreparedFrobenius {
                                     next[l] = domain.solve(solver, &rhs[l])?;
                                 }
                             }
-                            while next.len() > 1
-                                && next.last().unwrap().iter().all(|v| {
-                                    if contracted {
-                                        v == &zero
-                                    } else {
-                                        domain.insignificant(v)
-                                    }
-                                })
-                            {
+                            while next.len() > 1 {
+                                let trim = if contracted {
+                                    next.last().unwrap().iter().all(|v| v == &zero)
+                                } else {
+                                    domain.trailing_log_zero(&next)?
+                                };
+                                if !trim {
+                                    break;
+                                }
                                 next.pop();
                             }
                             domain.check_rows(&next)?;
@@ -1176,11 +1255,13 @@ impl PreparedFrobenius {
 /// The solution of a resonant order: the system of `m = (lambda + k) I - R`
 /// coupled through the logarithms, with `extra` more logarithms than `rhs`
 /// until it closes.
+#[allow(clippy::too_many_arguments)]
 fn resonant_next<D: CoefficientDomain>(
     domain: &D,
     m: &[Vec<D::Scalar>],
     shift: &D::Scalar,
     rhs: &[Vec<D::Scalar>],
+    rhs_scales: Option<&[Vec<Float>]>,
     logs: usize,
     n: usize,
     structure: &dyn Fn(usize) -> Result<Option<std::sync::Arc<super::resonant::ResonantStructure>>>,
@@ -1206,6 +1287,11 @@ fn resonant_next<D: CoefficientDomain>(
         }
         let mut extended = rhs.to_vec();
         extended.resize(count, vec![domain.zero(); n]);
+        let flat_scales = rhs_scales.map(|scales| {
+            let mut ext = scales.to_vec();
+            ext.resize(count, vec![Float::with_val(53, 0); n]);
+            ext.into_iter().flatten().collect::<Vec<_>>()
+        });
         let exact = if domain.exact_structures() {
             structure(count)?
         } else {
@@ -1216,6 +1302,7 @@ fn resonant_next<D: CoefficientDomain>(
             shift,
             system,
             extended.into_iter().flatten().collect(),
+            flat_scales.as_deref(),
             context,
         ) {
             Ok(flat) => return Ok(flat.chunks(n).map(|r| r.to_vec()).collect()),
@@ -1226,6 +1313,82 @@ fn resonant_next<D: CoefficientDomain>(
     Err(Error::Numerical(
         "resonant recurrence did not close with sufficient logarithms".into(),
     ))
+}
+
+/// Per-row assembly majorants of [`polynomial_rhs`] for resonant orders.
+fn polynomial_rhs_scales<D: CoefficientDomain>(
+    domain: &D,
+    rows: &[RecurrenceRow<D::Scalar>],
+    coefficients: &[Vec<Vec<D::Scalar>>],
+    k: usize,
+    exponent: &D::Scalar,
+    n: usize,
+    logs: usize,
+) -> Vec<Vec<Float>> {
+    let zero = domain.zero();
+    let mag = |v: &D::Scalar| domain.scalar_magnitude(v).unwrap_or_else(|| Float::with_val(53, 0));
+    let mut scales = vec![vec![Float::with_val(53, 0); n]; logs];
+    for (i, row) in rows.iter().enumerate() {
+        for (column, polynomial) in &row.entries {
+            for (j, value) in polynomial.iter().enumerate().skip(1).take(k) {
+                if value == &zero {
+                    continue;
+                }
+                let mv = mag(value);
+                for (l, previous) in coefficients[k - j].iter().enumerate() {
+                    if previous[*column] != zero {
+                        let term = mv.clone() * &mag(&previous[*column]);
+                        scales[l][i] = scales[l][i].clone() + &term;
+                    }
+                }
+            }
+        }
+        for (j, value) in row.denominator.iter().enumerate().skip(1).take(k) {
+            if value == &zero {
+                continue;
+            }
+            let mv = mag(value);
+            let previous = &coefficients[k - j];
+            let weight = domain.add(exponent, &domain.integer((k - j) as i64));
+            let mw = mag(&weight);
+            for (l, previous_row) in previous.iter().enumerate() {
+                let mut d_scale = mw.clone() * &mag(&previous_row[i]);
+                if let Some(next_log) = previous.get(l + 1) {
+                    let log_term = Float::with_val(53, (l + 1) as u64) * &mag(&next_log[i]);
+                    d_scale = d_scale + &log_term;
+                }
+                let term = mv.clone() * &d_scale;
+                scales[l][i] = scales[l][i].clone() + &term;
+            }
+        }
+    }
+    scales
+}
+
+/// Per-row assembly majorants of the sparse series right-hand side for
+/// resonant orders.
+fn sparse_rhs_scales<D: CoefficientDomain>(
+    domain: &D,
+    sparse: &[Vec<(usize, usize, &D::Scalar)>],
+    coefficients: &[Vec<Vec<D::Scalar>>],
+    k: usize,
+    n: usize,
+    logs: usize,
+) -> Vec<Vec<Float>> {
+    let zero = domain.zero();
+    let mag = |v: &D::Scalar| domain.scalar_magnitude(v).unwrap_or_else(|| Float::with_val(53, 0));
+    let mut scales = vec![vec![Float::with_val(53, 0); n]; logs];
+    for j in 1..=k {
+        for (l, previous) in coefficients[k - j].iter().enumerate() {
+            for &(i, column, value) in &sparse[j] {
+                if previous[column] != zero {
+                    let term = mag(value) * &mag(&previous[column]);
+                    scales[l][i] = scales[l][i].clone() + &term;
+                }
+            }
+        }
+    }
+    scales
 }
 
 /// An exponent that is a complex rational number.

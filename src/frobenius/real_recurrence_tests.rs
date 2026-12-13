@@ -362,7 +362,6 @@ fn the_block_solve_matches_the_mpfr_block_solve() -> Result<()> {
         low: 0,
         shifts: Vec::new(),
         span: 0,
-        tolerance: integer::<L>(1),
         spaces: Vec::new(),
     };
     for k in 1..12 {
@@ -407,11 +406,8 @@ fn magnitudes_compare_exactly_and_integers_convert_exactly() {
     for a in values {
         for b in values {
             let (x, t) = (p.parse(a, "0").unwrap(), p.parse(b, "0").unwrap());
-            if t.re <= p.real(0) {
-                continue;
-            }
             let (fx, ft) = (real_of::<L>(&x).unwrap(), real_of::<L>(&t).unwrap());
-            assert_eq!(below(&fx, &ft), p.norm(&x) < t.re, "|{a}| < {b}");
+            assert_eq!(magnitude_cmp(&fx, &ft), p.norm(&x).partial_cmp(&p.norm(&t)).unwrap(), "|{a}| cmp |{b}|");
         }
     }
 }
@@ -479,7 +475,7 @@ fn the_resonant_elimination_decides_as_the_mpfr_solver() -> Result<()> {
         };
         let mut a = matrix.iter().flatten().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
         let mut b = rhs.iter().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
-        let fixed = eliminate::<L, A>(&mut a, &mut b, size, p.bits, &p.real(0), &context)
+        let fixed = eliminate::<L, A>(&mut a, &mut b, None, size, p.bits, &p.real(0), &context)
             .map_err(|_| Error::Numerical("range".into()))?;
         let mpfr =
             super::super::super::solve_any(p, matrix.clone(), rhs.clone(), &p.real(0), &context);
@@ -504,4 +500,35 @@ fn the_resonant_elimination_decides_as_the_mpfr_solver() -> Result<()> {
     }
     assert!(solved > 100 && inconsistent > 20 && deficient > 20, "{solved} {inconsistent} {deficient}");
     Ok(())
+}
+
+/// Review Y H1 on the fixed-width real resonant solver: a large entry in one
+/// row of `b` must not mask an O(1) inconsistency in a decoupled zero row.
+#[test]
+fn real_resonant_elimination_rejects_decoupled_inconsistency_under_large_rhs_row() {
+    const L: usize = 5;
+    const A: usize = 7;
+    let p = Precision { bits: 300 };
+    let context = RunContext::default();
+    let big = p.parse("1e100", "0").unwrap();
+    let one = p.i(1);
+    let zero = p.zero();
+    let mut a = vec![
+        real_of::<L>(&one).unwrap(),
+        real_of::<L>(&zero).unwrap(),
+        real_of::<L>(&zero).unwrap(),
+        real_of::<L>(&zero).unwrap(),
+    ];
+    let mut b = vec![real_of::<L>(&big).unwrap(), real_of::<L>(&one).unwrap()];
+    let scales = vec![low(&big.re), low(&one.re)];
+    // With per-row assembly scales, the O(1) remainder in row 1 is inconsistent.
+    let res = eliminate::<L, A>(&mut a.clone(), &mut b.clone(), Some(&scales), 2, p.bits, &p.real(0), &context);
+    assert!(matches!(res, Ok(None)), "expected inconsistent with per-row scales, got {res:?}");
+    // Without per-row scales, the global fallback flags InsufficientPrecision
+    // instead of silently treating 1 as zero.
+    let res_no_scales = eliminate::<L, A>(&mut a, &mut b, None, 2, p.bits, &p.real(0), &context);
+    assert!(
+        matches!(res_no_scales, Err(Stop::Failed(Error::InsufficientPrecision { .. }))),
+        "expected InsufficientPrecision without per-row scales, got {res_no_scales:?}"
+    );
 }

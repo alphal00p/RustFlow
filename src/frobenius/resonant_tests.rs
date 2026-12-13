@@ -5,7 +5,7 @@
 //! tests that ask for more precision, and a multi-logarithm resonant system
 //! whose bases keep their digits at every precision, normal and strict.
 use super::block_preparation_tests::residual_digits;
-use super::resonant::{EXACT_RESONANCES, ResonantStructure};
+use super::resonant::{EXACT_RESONANCES, ResonantStructure, low, solve_any_with_scales};
 use super::*;
 use crate::algebra::rational_eigen as q;
 
@@ -484,8 +484,8 @@ fn a_large_multi_logarithm_resonant_system_keeps_its_digits_at_every_precision()
                 EXACT_RESONANCES.with(|flag| flag.set(previous));
                 let basis = match basis {
                     Ok(basis) => basis,
-                    Err(Error::InsufficientPrecision { minimum_bits, .. }) => {
-                        eprintln!("{label}: asks for {minimum_bits} bits");
+                    Err(Error::InsufficientPrecision { minimum_bits, context }) => {
+                        eprintln!("{label}: asks for {minimum_bits} bits ({context})");
                         // The exact structures decide from 70 digits on, the majorants
                         // (conservative on this condition near `10^32`) from 120.
                         assert!(
@@ -517,5 +517,238 @@ fn a_large_multi_logarithm_resonant_system_keeps_its_digits_at_every_precision()
     }
     assert!(logs >= 3, "the resonant solves add logarithms: {logs}");
     eprintln!("declined without exact structures: {declined}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Review Y adversarial tests.
+// ---------------------------------------------------------------------------
+
+/// Review Y: the majorant solve gives every right-hand-side row the scale
+/// `||b||_inf`. A row whose own entries are exact and of unit size, but whose
+/// neighbour is `2^(bits/2 + 1)` times larger, has its genuine (exactly
+/// representable, error-free) inconsistency taken for a rounding residue:
+/// `M = diag(1, 0)`, `b = (K, 1)` needs a logarithm, and `solve_any` returns
+/// a basis without it. The exact structure rejects the same system.
+#[test]
+fn review_y_scalar_rhs_majorant_masks_a_genuine_inconsistency() {
+    let context = RunContext::default();
+    for bits in [128u32, 216, 333] {
+        let p = Precision { bits };
+        let k = p.powi(&p.i(2), i64::from(bits / 2 + 1));
+        let a = vec![vec![p.i(1), p.zero()], vec![p.zero(), p.zero()]];
+        let b = vec![k.clone(), p.i(1)];
+        let shift = p.real(1);
+        let majorant = solve_any(p, a.clone(), b.clone(), &shift, &context);
+        let m = vec![vec![int(1), int(0)], vec![int(0), int(0)]];
+        let structure = ResonantStructure::new(&m, 1, &context).unwrap();
+        let exact = structure.solve(p, &a, &b, &shift, &context);
+        eprintln!(
+            "{bits} bits: majorant solve {:?}; exact structure {:?}",
+            majorant.as_ref().map(|_| "Ok"),
+            exact.as_ref().map(|_| "Ok")
+        );
+        assert!(matches!(exact, Err(Error::Numerical(_))), "{bits}: exact");
+        assert!(
+            matches!(
+                majorant,
+                Err(Error::Numerical(_)) | Err(Error::InsufficientPrecision { .. })
+            ),
+            "{bits} bits: the majorant solve dropped a genuine logarithm: {majorant:?}"
+        );
+        // With per-row assembly scales, both solvers immediately reject the
+        // decoupled inconsistency, while accepting a row that cancelled to
+        // rounding noise of its own assembly (single-term left null vector).
+        let scales = vec![low(&p.norm(&k)), low(&p.real(1))];
+        let scaled_majorant =
+            solve_any_with_scales(p, a.clone(), b.clone(), &shift, Some(&scales), &context);
+        let scaled_exact =
+            structure.solve_with_scales(p, &a, &b, &shift, Some(&scales), &context);
+        assert!(matches!(scaled_majorant, Err(Error::Numerical(_))), "{bits}: scaled majorant");
+        assert!(matches!(scaled_exact, Err(Error::Numerical(_))), "{bits}: scaled exact");
+
+        let noise = p.powi(&p.i(2), -(i64::from(bits) - 2));
+        let b_cancelled = vec![p.i(1), noise];
+        let scales_cancelled = vec![low(&p.real(1)), low(&p.real(2))];
+        let ok_majorant = solve_any_with_scales(
+            p,
+            a.clone(),
+            b_cancelled.clone(),
+            &shift,
+            Some(&scales_cancelled),
+            &context,
+        )
+        .expect("cancelled row should be consistent in majorant solve");
+        let ok_exact = structure
+            .solve_with_scales(p, &a, &b_cancelled, &shift, Some(&scales_cancelled), &context)
+            .expect("cancelled row should be consistent in exact structure solve");
+        assert_eq!(ok_majorant, vec![p.i(1), p.zero()]);
+        assert_eq!(ok_exact, vec![p.i(1), p.zero()]);
+    }
+}
+
+/// Review Y M3: a genuine trailing logarithm whose absolute magnitude sits
+/// below the former `10^-(bits/4)` tolerance is kept by the relative scale test.
+#[test]
+fn review_y_m3_trailing_logarithm_uses_relative_order_scale() -> Result<()> {
+    let x = symbol!("frobenius_review_y_m3::x");
+    let xa = Atom::var(x);
+    // `y' = (diag(0, 1)/x + [[0, 0], [10^-60, 0]]) y`: resonance at k = 1 adds
+    // a genuine log term of magnitude `10^-60`, well below `10^-(bits/4)` at
+    // 60 digits (`bits = 216`, `10^-54`).
+    let tiny = Atom::num((0..60).fold(int(1), |k, _| &k * &Rational::from((1, 10))));
+    let system = DifferentialSystem {
+        variable: x,
+        matrix: vec![
+            vec![Atom::new(), Atom::new()],
+            vec![tiny.clone(), Atom::num(1) / &xa],
+        ],
+    };
+    let context = RunContext::default();
+    let prepared = system.prepare_frobenius(&context)?;
+    let p = Precision::decimal(60)?;
+    let basis = prepared.evaluate(p, &ahash::HashMap::default(), 4, &context)?;
+    let max_logs = basis
+        .columns
+        .iter()
+        .flat_map(|c| &c.coefficients)
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_logs, 2, "tiny genuine trailing logarithm must not be trimmed");
+    Ok(())
+}
+
+/// Review Y: end-to-end against the exact rational recurrence. For sheared
+/// residues (`10^digits` shears, entries up to about `10^(2 digits)`) at low
+/// working precision, every numerical evaluation, exact structures on and
+/// off, normal and strict, must either ask for more precision or agree with
+/// `exact_coefficients` in its logarithm counts and to a sane number of digits.
+#[test]
+fn review_y_resonant_bases_against_the_exact_recurrence() -> Result<()> {
+    let x = symbol!("frobenius_review_y::x");
+    let xa = Atom::var(x);
+    let order = 4;
+    let mut silent = Vec::new();
+    let (mut ok, mut declined) = (0, 0);
+    for (seed, shear) in [(29u64, 8u32), (31, 11), (37, 14), (41, 17), (43, 20)] {
+        let mut s = Stream(seed);
+        let t = conjugation(&mut s, 6, shear);
+        let r = residue_of(&t);
+        let c0 = (0..6)
+            .map(|_| (0..6).map(|_| int(s.int(3))).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let c = q::matmul(&q::matmul(&t.0, &c0), &t.1);
+        let system = DifferentialSystem {
+            variable: x,
+            matrix: (0..6)
+                .map(|i| {
+                    (0..6)
+                        .map(|j| {
+                            (Atom::num(r[i][j].clone()) / &xa
+                                + Atom::num(c[i][j].clone()) / (Atom::num(1) - &xa))
+                                .together()
+                                .cancel()
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        let context = RunContext::default();
+        let prepared = system.prepare_frobenius(&context)?;
+        let limits = ExactFrobeniusLimits {
+            max_coefficient_bits: 1_048_576,
+            max_scalar_cells: 32_000_000,
+            ..Default::default()
+        };
+        let exact = match prepared.exact_coefficients_with_elimination(
+            order,
+            &limits,
+            ExactEliminationMode::ObservedSparse,
+            &context,
+        ) {
+            Ok(exact) => exact,
+            Err(e) => {
+                eprintln!("shear {shear}: no exact reference: {e}");
+                continue;
+            }
+        };
+        let values = ahash::HashMap::default();
+        for digits in [30u32, 40, 50, 60, 80, 100, 120, 160] {
+            let p = Precision::decimal(digits)?;
+            let reference = exact.numerical(Precision { bits: p.bits + 2000 });
+            for flag in [true, false] {
+                for strict in [false, true] {
+                    let label =
+                        format!("shear {shear}, {digits} digits, exact {flag}, strict {strict}");
+                    let previous = EXACT_RESONANCES.with(|f| f.replace(flag));
+                    let basis = if strict {
+                        prepared.evaluate_endpoint(p, &values, order, &context)
+                    } else {
+                        prepared.evaluate(p, &values, order, &context)
+                    };
+                    EXACT_RESONANCES.with(|f| f.set(previous));
+                    let basis = match basis {
+                        Ok(b) => b,
+                        Err(Error::InsufficientPrecision { .. }) => {
+                            declined += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            silent.push(format!("{label}: error {e}"));
+                            continue;
+                        }
+                    };
+                    ok += 1;
+                    let q = Precision { bits: p.bits + 2000 };
+                    let mut worst = f64::INFINITY;
+                    let mut log_mismatch = Vec::new();
+                    for (ci, (col, rcol)) in basis.columns.iter().zip(&reference.columns).enumerate() {
+                        for (k, (logs, rlogs)) in col.coefficients.iter().zip(&rcol.coefficients).enumerate() {
+                            let nonzero = |rows: &Vec<Vec<C>>| {
+                                rows.iter().rposition(|row| row.iter().any(|v| !v.is_zero())).map_or(0, |i| i + 1)
+                            };
+                            if nonzero(logs) != nonzero(rlogs) {
+                                log_mismatch.push((ci, k, nonzero(logs), nonzero(rlogs)));
+                            }
+                            let len = logs.len().max(rlogs.len());
+                            let get = |rows: &Vec<Vec<C>>, l: usize, i: usize| {
+                                rows.get(l).map(|row| q.round(&row[i])).unwrap_or_else(|| q.zero())
+                            };
+                            let (mut scale, mut error) = (q.real(0), q.real(0));
+                            for l in 0..len {
+                                for i in 0..6 {
+                                    let u = get(logs, l, i);
+                                    let v = get(rlogs, l, i);
+                                    let nv = q.norm(&v);
+                                    if nv > scale {
+                                        scale = nv;
+                                    }
+                                    let e = q.norm(&q.sub(&u, &v));
+                                    if e > error {
+                                        error = e;
+                                    }
+                                }
+                            }
+                            if scale > q.real(0) {
+                                let d = if error == q.real(0) {
+                                    f64::from(digits)
+                                } else {
+                                    -(error / scale).to_f64().log10()
+                                };
+                                worst = worst.min(d);
+                            }
+                        }
+                    }
+                    eprintln!("{label}: worst coefficient agreement {worst:.1} digits; log mismatches {log_mismatch:?}");
+                    if !log_mismatch.is_empty() || worst < 3.0 {
+                        silent.push(format!("{label}: {worst:.1} digits, logs {log_mismatch:?}"));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{ok} evaluated, {declined} asked for more precision; silent failures: {silent:#?}");
+    assert!(silent.is_empty(), "{silent:#?}");
     Ok(())
 }

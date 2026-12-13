@@ -142,6 +142,12 @@ impl<'a> CoefficientDomain for Watched<'a> {
     fn insignificant(&self, value: &C) -> bool {
         self.inner.insignificant(value)
     }
+    fn trailing_log_zero(&self, next: &[Vec<C>]) -> Result<bool> {
+        self.inner.trailing_log_zero(next)
+    }
+    fn scalar_magnitude(&self, value: &C) -> Option<Float> {
+        self.inner.scalar_magnitude(value)
+    }
     fn solver(
         &self,
         matrix: Vec<Vec<C>>,
@@ -191,10 +197,11 @@ impl<'a> CoefficientDomain for Watched<'a> {
         shift: &C,
         matrix: Vec<Vec<C>>,
         rhs: Vec<C>,
+        rhs_scales: Option<&[Float]>,
         context: &RunContext,
     ) -> Result<Vec<C>> {
         self.inner
-            .solve_resonant(structure, shift, matrix, rhs, context)
+            .solve_resonant(structure, shift, matrix, rhs, rhs_scales, context)
     }
     fn polynomial_rows(
         &self,
