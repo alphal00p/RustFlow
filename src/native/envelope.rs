@@ -1525,6 +1525,136 @@ fn exact_pivots<const N: usize>(
 }
 
 // ---------------------------------------------------------------------------
+// Boxes kept between calls.
+
+/// Eliminated boxes kept between the calls of one process, so that a later
+/// call on the same family (another target set, or a derivative round)
+/// reuses them: one with the same sectors and bounds as it is, which is the
+/// elimination it would do itself; with `per_sector` one over a subset of
+/// its sectors as the start of its incremental elimination. A box's pivot
+/// table is small (D2302's 2,057,880-row box: 5.8 million entries), so up to
+/// `KEPT_BYTES` of them are kept, least recently used first out.
+mod kept {
+    use super::{Budgets, IncrementalEnvelope};
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
+
+    const KEPT_BYTES: usize = 1 << 30;
+    const KEPT_ENTRIES: usize = 16;
+
+    struct Kept<const N: usize> {
+        family: [u8; 32],
+        sectors: Vec<[bool; N]>,
+        budgets: Budgets,
+        /// Eliminated by more than one extension (`per_sector`): its pivots
+        /// need not be those of one elimination of the box.
+        incremental: bool,
+        state: Arc<IncrementalEnvelope<N>>,
+    }
+
+    struct Entry {
+        used: u64,
+        bytes: usize,
+        kept: Box<dyn Any + Send + Sync>,
+    }
+
+    static KEPT: Mutex<(u64, Vec<Entry>)> = Mutex::new((0, Vec::new()));
+
+    fn with<R>(f: impl FnOnce(&mut u64, &mut Vec<Entry>) -> R) -> R {
+        let mut guard = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (clock, entries) = &mut *guard;
+        *clock += 1;
+        f(clock, entries)
+    }
+
+    /// The box of exactly these sectors and bounds, eliminated at once.
+    pub(super) fn find<const N: usize>(
+        family: &[u8; 32],
+        sectors: &[[bool; N]],
+        budgets: &Budgets,
+    ) -> Option<Arc<IncrementalEnvelope<N>>> {
+        with(|clock, entries| {
+            entries.iter_mut().find_map(|entry| {
+                let kept = entry.kept.downcast_ref::<Kept<N>>()?;
+                (!kept.incremental && &kept.family == family && kept.sectors == sectors && &kept.budgets == budgets)
+                    .then(|| {
+                        entry.used = *clock;
+                        Arc::clone(&kept.state)
+                    })
+            })
+        })
+    }
+
+    /// The largest box over a subset of `sectors`, taken out to be extended,
+    /// with its sectors and bounds; none if another call still holds it.
+    pub(super) fn take<const N: usize>(
+        family: &[u8; 32],
+        sectors: &[[bool; N]],
+    ) -> Option<(IncrementalEnvelope<N>, Vec<[bool; N]>, Budgets)> {
+        with(|_, entries| {
+            let best = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    let kept = entry.kept.downcast_ref::<Kept<N>>()?;
+                    (&kept.family == family && kept.sectors.iter().all(|s| sectors.contains(s)))
+                        .then_some((kept.state.rows, index))
+                })
+                .max()?
+                .1;
+            let entry = entries.swap_remove(best);
+            let kept = entry.kept.downcast::<Kept<N>>().ok()?;
+            let Kept {
+                state,
+                sectors,
+                budgets,
+                ..
+            } = *kept;
+            Arc::try_unwrap(state).ok().map(|state| (state, sectors, budgets))
+        })
+    }
+
+    /// Keep a box; the least recently used go first past the bounds.
+    pub(super) fn store<const N: usize>(
+        family: [u8; 32],
+        sectors: Vec<[bool; N]>,
+        budgets: Budgets,
+        incremental: bool,
+        state: Arc<IncrementalEnvelope<N>>,
+    ) {
+        let bytes = state.bytes();
+        if bytes > KEPT_BYTES {
+            return;
+        }
+        with(|clock, entries| {
+            entries.push(Entry {
+                used: *clock,
+                bytes,
+                kept: Box::new(Kept {
+                    family,
+                    sectors,
+                    budgets,
+                    incremental,
+                    state,
+                }),
+            });
+            while entries.len() > KEPT_ENTRIES || entries.iter().map(|e| e.bytes).sum::<usize>() > KEPT_BYTES {
+                let oldest = (0..entries.len()).min_by_key(|&i| entries[i].used).expect("an entry");
+                entries.swap_remove(oldest);
+            }
+        });
+    }
+}
+
+/// One family's identity for kept boxes: its source rows (with their
+/// coefficients at this call's parameters) and zero sectors.
+fn fingerprint<const N: usize>(sources: &SourceSystem<N>, zero: &[[bool; N]]) -> [u8; 32] {
+    let mut zero = zero.to_vec();
+    zero.sort_unstable();
+    *blake3::hash(format!("envelope-box-v1:{sources:?}:{zero:?}").as_bytes()).as_bytes()
+}
+
+// ---------------------------------------------------------------------------
 // The bounded closure.
 
 /// Reduce `targets` (concrete, in nonzero sectors) over the seed envelope of
@@ -1580,10 +1710,30 @@ pub(super) fn reduce<const N: usize>(
         (max_dots + usize::from(options.dots), max_rank + usize::from(options.rank));
         sectors.len()
     ];
+    let family = fingerprint(sources, zero);
     // The bounds the incremental state holds by sector (`per_sector`).
     let mut solved: Option<Vec<Option<(usize, usize)>>> = None;
-    // `per_sector`: the state every box extends. Otherwise each box's own.
-    let mut envelope: Option<IncrementalEnvelope<N>> = None;
+    // `per_sector`: the state every box extends, perhaps one kept from an
+    // earlier call over a subset of the sectors. Otherwise each box's own.
+    let mut owned: Option<IncrementalEnvelope<N>> = None;
+    let mut shared: Option<Arc<IncrementalEnvelope<N>>> = None;
+    if per_sector && let Some((state, old_sectors, old_budgets)) = kept::take::<N>(&family, sectors) {
+        let mut held = vec![None; sectors.len()];
+        for (sector, budget) in old_sectors.iter().zip(&old_budgets) {
+            let index = index_of[sector];
+            held[index] = Some(*budget);
+            budgets[index] = (budgets[index].0.max(budget.0), budgets[index].1.max(budget.1));
+        }
+        emit(format!(
+            "envelope: extending a box kept from an earlier call ({} of {} sectors, {} rows, {} pivots)",
+            old_sectors.len(),
+            sectors.len(),
+            state.rows,
+            state.table.count
+        ))?;
+        solved = Some(held);
+        owned = Some(state);
+    }
     let mut widenings = 0u8;
     // With `masters`: the leaves of the last box before its one-dot check.
     let mut checked: Option<HashSet<[i16; N]>> = None;
@@ -1606,8 +1756,15 @@ pub(super) fn reduce<const N: usize>(
             )));
         }
         let previous = if per_sector { solved.as_deref() } else { None };
-        let seeds = seeds(sectors, &budgets, previous);
+        let reuse = if per_sector { None } else { kept::find::<N>(&family, sectors, &budgets) };
+        let seeds = if reuse.is_some() { Vec::new() } else { seeds(sectors, &budgets, previous) };
         let new_equations = seeds.len() as u128 * templates;
+        if reuse.is_some() {
+            emit(format!(
+                "envelope: reusing the box with dots <= {seed_dots}, rank <= {seed_rank} over {} sectors ({equations} equations) eliminated by an earlier call",
+                sectors.len()
+            ))?;
+        }
         // A large box can take minutes; say what is being solved.
         if new_equations >= 100_000 {
             if previous.is_some() {
@@ -1626,17 +1783,28 @@ pub(super) fn reduce<const N: usize>(
                 ))?;
             }
         }
-        if !per_sector {
-            envelope = None;
-        }
-        let modular = envelope.get_or_insert_with(|| IncrementalEnvelope::new(parameters.clone()));
-        if let Err(reason) = modular.extend(&cx, seeds)? {
-            return Ok(Outcome::Declined(reason));
-        }
         if per_sector {
+            let state = owned.get_or_insert_with(|| IncrementalEnvelope::new(parameters.clone()));
+            if let Err(reason) = state.extend(&cx, seeds)? {
+                return Ok(Outcome::Declined(reason));
+            }
             solved = Some(budgets.iter().map(|b| Some(*b)).collect());
+        } else if let Some(reuse) = reuse {
+            shared = Some(reuse);
+        } else {
+            let mut state = IncrementalEnvelope::new(parameters.clone());
+            if let Err(reason) = state.extend(&cx, seeds)? {
+                return Ok(Outcome::Declined(reason));
+            }
+            let state = Arc::new(state);
+            kept::store(family, sectors.to_vec(), budgets.clone(), false, Arc::clone(&state));
+            shared = Some(state);
         }
-        let modular = &*modular;
+        let modular: &IncrementalEnvelope<N> = match (&owned, &shared) {
+            (Some(state), _) if per_sector => state,
+            (_, Some(state)) => state,
+            _ => unreachable!("a box was eliminated"),
+        };
         let eliminated = started.elapsed();
         let unknowns = modular.unknowns();
         // The targets' expansions at the modular point.
@@ -1842,6 +2010,9 @@ pub(super) fn reduce<const N: usize>(
             modular.bytes() as f64 / 1e6,
             depths
         );
+        if per_sector && let Some(state) = owned.take() {
+            kept::store(family, sectors.to_vec(), budgets.clone(), true, Arc::new(state));
+        }
         return Ok(Outcome::Reduced {
             batch: RawBatch {
                 rules,

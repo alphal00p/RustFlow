@@ -238,6 +238,14 @@ or `envelope declined, the closure reduces the targets: <reason>`, plus
 where they apply. The reduction identity and native checkpoint stage keys carry
 `envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters][,per-sector]`.
 
+Eliminated boxes are kept between the calls of one process, up to 1 GiB of
+them (least recently used out first; a 2,057,880-row box of D2302 holds about
+0.3 GB). A later call on the same family (the same source rows and zero
+sectors) that needs the very same box, over the same sectors and bounds, reuses
+it as it is (`envelope: reusing the box ...`): that is the elimination it would
+do itself, so rules and leaves are unchanged. D2302's boundary family solves
+its 1,228,920-row box twice, for two target sets.
+
 With `per_sector`, every sector has its own bounds on dots and rank:
 * a box is widened only in the sectors of the leaves outside it or on a
   nonzero face of it, in any sector, each as far as its leaves need (the leaf
@@ -245,7 +253,9 @@ With `per_sector`, every sector has its own bounds on dots and rank:
 * the `masters` check adds its dot only in the leaves' sectors and their
   subsectors, the only seeds whose rows can reach them;
 * every later box eliminates only its new seeds' rows on top of the pivots of
-  the box before.
+  the box before, and a later call starts from a kept box over a subset of its
+  sectors (`envelope: extending a box kept from an earlier call ...`), e.g. the
+  derivative round of a family.
 
 In any echelon form with distinct leads, the leads are the leading columns of
 the row space in the fixed column order, which are unique. So the leaves and

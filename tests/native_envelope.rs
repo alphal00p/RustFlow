@@ -629,3 +629,30 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
         }
     }
 }
+
+/// A derivative round (the same family, targets with one more dot) extends
+/// the box an earlier call kept, eliminating only the new seeds' rows, and
+/// reduces exactly as the closure does; the same box again is reused.
+#[test]
+fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
+    let family = sunrise_with(13);
+    let first = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![2, 1, 1, 0, 0])];
+    let second = [Integral(vec![3, 1, 1, 0, 0]), Integral(vec![2, 2, 1, -1, 0])];
+    let options = EnvelopeOptions {
+        rank: 1,
+        per_sector: true,
+        ..Default::default()
+    };
+    let (stages, _) = reduce_both(&family, &first, options.clone());
+    assert!(!stages.iter().any(|s| s.starts_with("envelope: extending")), "{stages:?}");
+    let (stages, _) = reduce_both(&family, &second, options);
+    assert!(stages.iter().any(|s| s.starts_with("envelope: extending a box kept")), "{stages:?}");
+    assert!(!stages.iter().any(|s| s.contains("declined")), "{stages:?}");
+    // Without `per_sector`, only the very same box is reused, as it is.
+    let family = sunrise_with(17);
+    let options = EnvelopeOptions::default();
+    let (one, _) = reductions(&family, &first, options.clone());
+    let (two, stages) = reductions(&family, &first, options);
+    assert!(stages.iter().any(|s| s.starts_with("envelope: reusing the box")), "{stages:?}");
+    assert_eq!(one, two);
+}
