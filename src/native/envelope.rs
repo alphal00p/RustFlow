@@ -288,6 +288,185 @@ struct Modular<const N: usize> {
     rows: usize,
     entries: usize,
     pivot_entries: usize,
+    /// The pivot pass alone, and its row operations in parallel and in order.
+    pivoting: std::time::Duration,
+    operations: [usize; 2],
+}
+
+/// Boxes with at least this many rows are eliminated in parallel windows.
+const PARALLEL_ROWS: usize = 50_000;
+const PARALLEL_WINDOW: usize = 8_192;
+const PARALLEL_PASS: usize = 32;
+const PARALLEL_CHUNK: usize = 256;
+
+/// Run `f(0..n)`, in parallel where the caller has workers.
+pub(super) type Parallel<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// Reduce `row` by the monic `pivots` at its leading integral until it has
+/// none there; `used` records the leads. Returns whether a row is left.
+fn reduce_row(
+    pivots: &[Option<Vec<(u32, u64)>>],
+    row: &mut Vec<(u32, u64)>,
+    used: &mut Vec<u32>,
+    scratch: &mut Vec<(u32, u64)>,
+) -> bool {
+    loop {
+        let Some(&(lead, coefficient)) = row.first() else { return false };
+        let Some(pivot) = &pivots[lead as usize] else { return true };
+        // row -= coefficient * pivot (the pivot is monic).
+        used.push(lead);
+        scratch.clear();
+        let (mut i, mut j) = (1, 1);
+        while i < row.len() || j < pivot.len() {
+            if j >= pivot.len() || (i < row.len() && row[i].0 < pivot[j].0) {
+                scratch.push(row[i]);
+                i += 1;
+            } else if i >= row.len() || pivot[j].0 < row[i].0 {
+                scratch.push((pivot[j].0, sub(0, mul(coefficient, pivot[j].1))));
+                j += 1;
+            } else {
+                let v = sub(row[i].1, mul(coefficient, pivot[j].1));
+                if v != 0 {
+                    scratch.push((row[i].0, v));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+        std::mem::swap(row, scratch);
+    }
+}
+
+/// The pivots of a semi-echelon elimination of `rows` (each sorted by
+/// increasing rank, the rows easiest lead first).
+struct Echelon {
+    pivots: Vec<Option<Vec<(u32, u64)>>>,
+    row_of_pivot: Vec<u32>,
+    formation: Vec<Vec<u32>>,
+    pivot_entries: usize,
+    /// Pivot subtractions in parallel rounds and in order.
+    operations: [usize; 2],
+}
+
+/// Eliminate `rows` one after the other: each is reduced at its leading
+/// integral until no pivot is there and then becomes that pivot (monic).
+/// With `window < rows.len()`, in parallel windows with the same result.
+fn echelon(
+    rows: Vec<Vec<(u32, u64)>>,
+    unknowns: usize,
+    window: usize,
+    check: &dyn Fn() -> Result<()>,
+    parallel: Parallel<'_>,
+) -> Result<Echelon> {
+    let row_count = rows.len();
+    let mut pivots: Vec<Option<Vec<(u32, u64)>>> = vec![None; unknowns];
+    let mut row_of_pivot = vec![u32::MAX; unknowns];
+    let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
+    let mut pivot_entries = 0usize;
+    // Row operations (pivot subtractions) in parallel and in order.
+    let mut operations = [0usize; 2];
+    // Rows come easiest lead first, and reducing a row only moves its lead to
+    // easier integrals. So no pivot exists at a row's initial lead before the
+    // first row with that lead, which becomes its pivot unchanged; and only
+    // rows after it in this order can reach it. A window's first rows of each
+    // lead are therefore pivots in advance, and every other row of the window
+    // is reduced in parallel against them and the earlier pivots. In order,
+    // each then continues against the pivots that earlier rows of the window
+    // formed, exactly as one row after the other would: the pivots, their
+    // rows and their formation are those of the sequential elimination. A
+    // row is only ever reduced by pivots that exist when its turn comes.
+    let leads: Vec<u32> = rows.iter().map(|row| row[0].0).collect();
+    let mut rows = rows.into_iter().map(|row| (row, Vec::new())).collect::<Vec<_>>();
+    let mut start = 0usize;
+    while start < row_count {
+        check()?;
+        let end = (start + window).min(row_count);
+        let mut first = vec![false; end - start];
+        for index in start..end {
+            let lead = leads[index];
+            if (index == 0 || leads[index - 1] != lead) && pivots[lead as usize].is_none() {
+                first[index - start] = true;
+                let (mut row, _) = std::mem::take(&mut rows[index]);
+                let scale = inv(row[0].1);
+                for entry in row.iter_mut() {
+                    entry.1 = mul(entry.1, scale);
+                }
+                pivot_entries += row.len();
+                row_of_pivot[lead as usize] = index as u32;
+                pivots[lead as usize] = Some(row);
+            }
+        }
+        // Rounds: the window's remaining rows are reduced in parallel as far
+        // as the pivots so far allow, then finalized in order; once a pass
+        // has finalized `PARALLEL_PASS` rows it stops at the next row that a
+        // pivot formed in this window still reduces, and the rest go back to
+        // a parallel round.
+        let pending = (start..end).filter(|&i| !first[i - start]).collect::<Vec<_>>();
+        let mut next = 0usize;
+        let mut scratch = Vec::new();
+        while next < pending.len() {
+            if window < row_count {
+                let blocked = pending[next..]
+                    .iter()
+                    .copied()
+                    .filter(|&i| rows[i].0.first().is_some_and(|&(lead, _)| pivots[lead as usize].is_some()))
+                    .collect::<Vec<_>>();
+                let slots = blocked
+                    .iter()
+                    .map(|&i| std::sync::Mutex::new(std::mem::take(&mut rows[i])))
+                    .collect::<Vec<_>>();
+                let frozen = &pivots;
+                // At least 64 items where there are rows for them.
+                let size = slots.len().div_ceil(64).clamp(1, PARALLEL_CHUNK);
+                parallel(slots.len().div_ceil(size), &|item| {
+                    let mut scratch = Vec::new();
+                    for slot in &slots[item * size..((item + 1) * size).min(slots.len())] {
+                        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let (row, used) = &mut *slot;
+                        reduce_row(frozen, row, used, &mut scratch);
+                    }
+                });
+                for (&i, slot) in blocked.iter().zip(slots) {
+                    let before = rows[i].1.len();
+                    rows[i] = slot.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    operations[0] += rows[i].1.len() - before;
+                }
+            }
+            let mut finalized = 0usize;
+            while next < pending.len() {
+                let index = pending[next];
+                let blocked = rows[index].0.first().is_some_and(|&(lead, _)| pivots[lead as usize].is_some());
+                if blocked && window < row_count && finalized >= PARALLEL_PASS {
+                    break;
+                }
+                let (mut row, mut used) = std::mem::take(&mut rows[index]);
+                let before = used.len();
+                let left = reduce_row(&pivots, &mut row, &mut used, &mut scratch);
+                operations[1] += used.len() - before;
+                if left {
+                    let lead = row[0].0;
+                    let scale = inv(row[0].1);
+                    for entry in row.iter_mut() {
+                        entry.1 = mul(entry.1, scale);
+                    }
+                    pivot_entries += row.len();
+                    formation[lead as usize] = used;
+                    row_of_pivot[lead as usize] = index as u32;
+                    pivots[lead as usize] = Some(row);
+                }
+                next += 1;
+                finalized += 1;
+            }
+        }
+        start = end;
+    }
+    Ok(Echelon {
+        pivots,
+        row_of_pivot,
+        formation,
+        pivot_entries,
+        operations,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,6 +479,7 @@ fn eliminate<const N: usize>(
     orders: &HashMap<[bool; N], IntegralOrder<N>>,
     seeds: Vec<[i16; N]>,
     check: &dyn Fn() -> Result<()>,
+    parallel: Parallel<'_>,
 ) -> Result<std::result::Result<Modular<N>, String>> {
     let mut ids: HashMap<[i16; N], u32> = HashMap::new();
     let mut keys: Vec<[i16; N]> = Vec::new();
@@ -393,56 +573,16 @@ fn eliminate<const N: usize>(
     drop(taken);
     let unknowns = keys.len();
     let row_count = rows.len();
-    let mut pivots: Vec<Option<Vec<(u32, u64)>>> = vec![None; unknowns];
-    let mut row_of_pivot = vec![u32::MAX; unknowns];
-    let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
-    let mut pivot_entries = 0usize;
-    let mut scratch: Vec<(u32, u64)> = Vec::new();
-    for (row_index, mut row) in rows.into_iter().enumerate() {
-        if row_index % 8192 == 0 {
-            check()?;
-        }
-        let mut used: Vec<u32> = Vec::new();
-        loop {
-            let Some(&(lead, coefficient)) = row.first() else { break };
-            match &pivots[lead as usize] {
-                None => {
-                    let scale = inv(coefficient);
-                    for entry in row.iter_mut() {
-                        entry.1 = mul(entry.1, scale);
-                    }
-                    pivot_entries += row.len();
-                    formation[lead as usize] = used;
-                    row_of_pivot[lead as usize] = row_index as u32;
-                    pivots[lead as usize] = Some(row);
-                    break;
-                }
-                Some(pivot) => {
-                    // row -= coefficient * pivot (the pivot is monic).
-                    used.push(lead);
-                    scratch.clear();
-                    let (mut i, mut j) = (1, 1);
-                    while i < row.len() || j < pivot.len() {
-                        if j >= pivot.len() || (i < row.len() && row[i].0 < pivot[j].0) {
-                            scratch.push(row[i]);
-                            i += 1;
-                        } else if i >= row.len() || pivot[j].0 < row[i].0 {
-                            scratch.push((pivot[j].0, sub(0, mul(coefficient, pivot[j].1))));
-                            j += 1;
-                        } else {
-                            let v = sub(row[i].1, mul(coefficient, pivot[j].1));
-                            if v != 0 {
-                                scratch.push((row[i].0, v));
-                            }
-                            i += 1;
-                            j += 1;
-                        }
-                    }
-                    std::mem::swap(&mut row, &mut scratch);
-                }
-            }
-        }
-    }
+    let window = if row_count >= PARALLEL_ROWS { PARALLEL_WINDOW } else { row_count.max(1) };
+    let pivoting = Instant::now();
+    let Echelon {
+        pivots,
+        row_of_pivot,
+        formation,
+        pivot_entries,
+        operations,
+    } = echelon(rows, unknowns, window, check, parallel)?;
+    let pivoting = pivoting.elapsed();
     Ok(Ok(Modular {
         seeds,
         keys,
@@ -454,6 +594,8 @@ fn eliminate<const N: usize>(
         rows: row_count,
         entries,
         pivot_entries,
+        pivoting,
+        operations,
     }))
 }
 
@@ -635,6 +777,7 @@ pub(super) fn reduce<const N: usize>(
     zero: &[[bool; N]],
     options: &EnvelopeOptions,
     check: &dyn Fn() -> Result<()>,
+    parallel: Parallel<'_>,
     emit: &mut dyn FnMut(String) -> Result<()>,
 ) -> Result<Outcome<N>> {
     if targets.is_empty() {
@@ -695,6 +838,7 @@ pub(super) fn reduce<const N: usize>(
             orders,
             seeds,
             check,
+            parallel,
         )? {
             Ok(modular) => modular,
             Err(reason) => return Ok(Outcome::Declined(reason)),
@@ -873,7 +1017,7 @@ pub(super) fn reduce<const N: usize>(
         let mut summary = String::new();
         let _ = write!(
             summary,
-            "envelope dots <= {seed_dots}, rank <= {seed_rank}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) from {} exact rows; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s, exact rows {:.1} s",
+            "envelope dots <= {seed_dots}, rank <= {seed_rank}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) from {} exact rows; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s (pivots {:.1} s, {} row operations, {}% in parallel), exact rows {:.1} s",
             targets.len(),
             modular.seeds.len(),
             sectors.len(),
@@ -888,6 +1032,9 @@ pub(super) fn reduce<const N: usize>(
             outside.len(),
             boundary.len(),
             eliminated.as_secs_f64(),
+            modular.pivoting.as_secs_f64(),
+            modular.operations[0] + modular.operations[1],
+            (100 * modular.operations[0]).checked_div(modular.operations[0] + modular.operations[1]).unwrap_or(0),
             (replayed - eliminated).as_secs_f64(),
         );
         let _ = modular.pivot_entries;
@@ -923,6 +1070,64 @@ mod tests {
                 seeds(&sectors, dots, rank).len() as u128,
                 seed_count(&sectors, dots, rank)
             );
+        }
+    }
+
+    #[test]
+    fn parallel_windows_eliminate_like_one_row_after_the_other() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+            std::thread::scope(|scope| {
+                for t in 0..4 {
+                    scope.spawn(move || {
+                        let mut i = t;
+                        while i < n {
+                            f(i);
+                            i += 4;
+                        }
+                    });
+                }
+            });
+        };
+        for (unknowns, count) in [(40usize, 300usize), (120, 900), (25, 1000)] {
+            let mut rows: Vec<Vec<(u32, u64)>> = (0..count)
+                .map(|_| {
+                    let mut columns = (0..1 + next() % 6)
+                        .map(|_| (next() % unknowns as u64) as u32)
+                        .collect::<Vec<_>>();
+                    columns.sort_unstable();
+                    columns.dedup();
+                    columns.into_iter().map(|c| (c, 1 + next() % (P - 1))).collect()
+                })
+                .collect();
+            rows.sort_by(|a, b| b[0].0.cmp(&a[0].0).then(a.len().cmp(&b.len())));
+            // One row after the other, as before the windows.
+            let mut pivots: Vec<Option<Vec<(u32, u64)>>> = vec![None; unknowns];
+            let mut row_of_pivot = vec![u32::MAX; unknowns];
+            let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
+            let mut scratch = Vec::new();
+            for (index, row) in rows.iter().enumerate() {
+                let (mut row, mut used) = (row.clone(), Vec::new());
+                if reduce_row(&pivots, &mut row, &mut used, &mut scratch) {
+                    let (lead, scale) = (row[0].0, inv(row[0].1));
+                    row.iter_mut().for_each(|e| e.1 = mul(e.1, scale));
+                    formation[lead as usize] = used;
+                    row_of_pivot[lead as usize] = index as u32;
+                    pivots[lead as usize] = Some(row);
+                }
+            }
+            for window in [1, 3, 7, 64, count] {
+                let windowed = echelon(rows.clone(), unknowns, window, &|| Ok(()), &threads).unwrap();
+                assert_eq!(windowed.pivots, pivots, "window {window}");
+                assert_eq!(windowed.row_of_pivot, row_of_pivot, "window {window}");
+                assert_eq!(windowed.formation, formation, "window {window}");
+            }
         }
     }
 

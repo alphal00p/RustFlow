@@ -594,6 +594,23 @@ fn admit_identity_seed<const N: usize>(
 /// for integrals without one. Both descend in the sector solvers' order, so
 /// together they cannot form a cycle.
 #[allow(clippy::too_many_arguments)]
+/// The pool for large envelope eliminations within a fit: `helpers + 1`
+/// threads, built once per process; `None` without helpers.
+fn envelope_pool(helpers: usize) -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    if helpers == 0 {
+        return None;
+    }
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(helpers + 1)
+            .thread_name(|i| format!("envelope-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 fn bounded_closure<const N: usize>(
     envelope_options: &crate::reduction::EnvelopeOptions,
     sources: &SourceSystem<N>,
@@ -608,6 +625,7 @@ fn bounded_closure<const N: usize>(
     visited: &mut BTreeSet<[i16; N]>,
     pending: &mut BTreeSet<[i16; N]>,
     presumed: &mut BTreeSet<[i16; N]>,
+    parallel: envelope::Parallel<'_>,
     context: &RunContext,
 ) -> Result<()> {
     let started = std::time::Instant::now();
@@ -651,6 +669,7 @@ fn bounded_closure<const N: usize>(
         zero,
         envelope_options,
         &|| context.cancellation.check(),
+        parallel,
         &mut |name| context.emit(Progress::Stage { name }),
     )?;
     match outcome {
@@ -1388,6 +1407,15 @@ fn solve<const N: usize>(
             &mut visited,
             &mut pending,
             &mut presumed,
+            // The native pool where there is one. Within a fit the other
+            // samples wait for this build without running offered work, so a
+            // large box gets one process-wide pool of the fit's size instead.
+            &|n, f| match (&pool, envelope_pool(dags.as_ref().map_or(0, |d| d.helpers()))) {
+                (Some(pool), _) | (None, Some(pool)) => {
+                    pool.install(|| (0..n).into_par_iter().for_each(f));
+                }
+                (None, None) => (0..n).for_each(f),
+            },
             context,
         )?;
     }

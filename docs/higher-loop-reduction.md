@@ -162,6 +162,21 @@ exact pivot must have the modular lead and evaluate to the modular row. Any
 difference, a vanishing exact row, a term without a modular image, a row
 leaving the targets' subsectors, or a box with more than `max_equations`
 equations (8,000,000) declines the envelope, and the closure runs as before.
+
+Boxes of 50,000 rows or more are eliminated in parallel with the same pivots,
+pivot rows and formation as one row after the other. Rows come easiest lead
+first, and reducing a row only moves its lead to easier integrals; so the first
+row with a given lead always becomes that pivot unchanged, and only later rows
+can reach it. In windows of 8,192 rows these first rows are pivots in advance.
+The other rows are reduced in parallel as far as the pivots so far allow and
+then finalized in order; a pass that has finalized 32 rows hands the rest of
+the window back to a parallel round at the next row that a pivot formed in the
+window still reduces. A row is only ever reduced by pivots that exist when its
+turn comes. The threads are the native pool, or within a fit one process-wide
+pool of the fit's size: the other samples wait for the build without running
+offered work. The stage line gives the pivot pass's time, its row operations
+and the share of them done in parallel rounds.
+
 The exact pivots become ordinary rules. Their leaves with a nonzero
 coefficient are searched by the level loop like any other integral, so a box
 that is too small costs time, never correctness, and the final replays still
@@ -182,7 +197,8 @@ than it need be. The check matters because derivatives add dots, and a
 reducible leaf kept as a master brings its derivatives into the basis: without
 it, D2302's boundary family `amflow_boundary_single_mass_child#6e83bd45e436`
 reached a differential-equation basis of 62 masters instead of 45, and the
-exact Frobenius normalization of that system did not end within 35 minutes.
+exact Frobenius normalization of that system did not end in the 28 minutes
+left before the run's limit.
 Each call prints one line, for example
 
 ```text
