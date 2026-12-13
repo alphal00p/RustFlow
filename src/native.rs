@@ -1073,6 +1073,35 @@ type FreshBatch<const N: usize> = (
     std::time::Duration,
     parametric::memo::ProbePermit,
 );
+/// The concrete indices of a native batch's cases in the order RustRed's
+/// shared search sorts them (decreasing fixed values), without repeats: the
+/// order of its residuals.
+fn rustred_cases<const N: usize>(cases: &[CoordinateCase<N>]) -> Vec<[i16; N]> {
+    let mut powers = batch_key(cases);
+    powers.reverse();
+    powers
+}
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the parallel sector search threshold of solves on this
+    /// thread (`0`: never), instead of [`parallel_sector_rows`]'s.
+    pub(crate) static SECTOR_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+/// Rows (seeds times source rows) from which a single-sector search of the
+/// level loop runs as [`envelope::reduce_sector`] rather than as RustRed's
+/// sequential search: [`envelope::SECTOR_ROWS`], or
+/// `RUSTFLOW_PARALLEL_SECTOR_ROWS` (`0` or `off`: never).
+fn parallel_sector_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = SECTOR_ROWS.with(std::cell::Cell::get) {
+        return rows;
+    }
+    match std::env::var("RUSTFLOW_PARALLEL_SECTOR_ROWS") {
+        Ok(value) if value.trim() == "off" => 0,
+        Ok(value) => value.trim().parse().unwrap_or(envelope::SECTOR_ROWS),
+        Err(_) => envelope::SECTOR_ROWS,
+    }
+}
 /// Sorted, deduplicated fixed indices of one native batch: the session key.
 fn batch_key<const N: usize>(cases: &[CoordinateCase<N>]) -> Vec<[i16; N]> {
     let mut key = cases
@@ -2255,6 +2284,29 @@ fn solve<const N: usize>(
             // The most rows one search of this level used so far: the estimate
             // of a sector this family has not searched before.
             let mut level_rows = 0usize;
+            // Large single-sector searches go to the parallel sector search
+            // (`envelope::reduce_sector`), one at a time on every worker,
+            // after the wave's other searches. Cut families and two-sided
+            // axes keep RustRed's search.
+            let sector_rows = parallel_sector_rows();
+            let threads = match (&pool, dags.as_ref().map_or(0, |d| d.helpers())) {
+                (Some(pool), _) => pool.current_num_threads(),
+                (None, helpers) if envelope_pool(helpers).is_some() => helpers + 1,
+                _ => 1,
+            };
+            let screen = |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>)| -> Option<Vec<[i16; N]>> {
+                let rows_per_seed = sources.rows().len();
+                if sector_rows == 0 || rows_per_seed == 0 || deltas.iter().any(|&d| d) {
+                    return None;
+                }
+                let solver = solvers.get(sector)?;
+                if solver.ordering().two_sided_axes().iter().any(|&a| a) {
+                    return None;
+                }
+                let frozen: [bool; N] = std::array::from_fn(|axis| axis >= sources.active_arity());
+                let seeds = envelope::sector_seeds(&rustred_cases(cases), options.max_depth, frozen);
+                (seeds.len().saturating_mul(rows_per_seed) >= sector_rows).then_some(seeds)
+            };
             for wave in jobs.chunks(wave_size) {
                 // Deliver every start event, and observe any cancellation it
                 // requests, before this wave searches: no progress callback
@@ -2271,8 +2323,9 @@ fn solve<const N: usize>(
                 }
                 let solve =
                     |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>),
-                     helper: bool|
-                     -> Result<(Reduction, Progress, Option<FreshBatch<N>>)> {
+                     helper: bool,
+                     seeds: Option<Vec<[i16; N]>>|
+                     -> Result<(Reduction, Progress, Option<FreshBatch<N>>, Option<String>)> {
                         context.cancellation.check()?;
                         let solver = &solvers[sector];
                         // Session replay is exact only for this constructor and
@@ -2309,7 +2362,64 @@ fn solve<const N: usize>(
                                 elapsed_ms: 0,
                                 exact_ms: 0,
                             };
-                            return Ok((batch, completed, None));
+                            return Ok((batch, completed, None, None));
+                        }
+                        let mut declined = None;
+                        if let Some(seeds) = seeds {
+                            // A large search: the parallel sector search, run
+                            // on this thread with every worker. Its outcome is
+                            // admitted like RustRed's when no probe override or
+                            // cooperative limit was seen around it.
+                            let options_checked = SearchOptions {
+                                max_depth: Some(options.max_depth),
+                                ..Default::default()
+                            };
+                            let (_, before) =
+                                parametric::memo::solve_numeric_cases_checked(solver, Vec::new(), options_checked);
+                            let govern = |bytes: usize| crate::governor::admit_build(context, || bytes);
+                            let runtime = envelope::Runtime {
+                                check: &|| context.cancellation.check(),
+                                parallel: &run_parallel,
+                                workers: threads,
+                                govern: &govern,
+                                kept_bytes: 0,
+                            };
+                            let powers = rustred_cases(cases);
+                            match envelope::reduce_sector(
+                                &sources,
+                                solver.ordering(),
+                                &powers,
+                                seeds,
+                                &zero,
+                                &runtime,
+                            )? {
+                                Ok(found) => {
+                                    let (_, after) = parametric::memo::solve_numeric_cases_checked(
+                                        solver,
+                                        Vec::new(),
+                                        options_checked,
+                                    );
+                                    let completed = Progress::SectorReduced {
+                                        integrals: powers.len(),
+                                        seeds: found.seeds,
+                                        rows: found.rows,
+                                        exact_trace_rows: found.exact_trace_rows,
+                                        elapsed_ms: found.elapsed.as_millis(),
+                                        exact_ms: found.exact.as_millis(),
+                                    };
+                                    let batch = convert_raw(&found.batch, family, &zero_set);
+                                    let fresh = key.zip(before.and(after)).map(|(key, permit)| {
+                                        (key, found.batch, found.elapsed, permit)
+                                    });
+                                    return Ok((batch, completed, fresh, Some(found.summary)));
+                                }
+                                Err(reason) => {
+                                    declined = Some(format!(
+                                        "parallel sector search declined, RustRed searches the {} cases: {reason}",
+                                        powers.len()
+                                    ));
+                                }
+                            }
                         }
                         // Only a closed, callback-free RustRed search bracketed by
                         // clean probe checks may be admitted.
@@ -2343,14 +2453,22 @@ fn solve<const N: usize>(
                         let fresh = key
                             .zip(permit)
                             .map(|(key, permit)| (key, raw, elapsed, permit));
-                        Ok((batch, completed, fresh))
+                        Ok((batch, completed, fresh, declined))
                     };
+                let mut screened: Vec<Option<Vec<[i16; N]>>> = wave.iter().map(screen).collect();
+                let small: Vec<([bool; N], Vec<CoordinateCase<N>>)> = wave
+                    .iter()
+                    .zip(&screened)
+                    .filter(|(_, seeds)| seeds.is_none())
+                    .map(|(job, _)| job.clone())
+                    .collect();
                 // A4: a wave whose searches are expected to hold a large
                 // elimination is admitted by the fit's memory governor (this
                 // thread offers the wave and waits only for its helpers).
                 // The estimate is the rows earlier searches of each sector
                 // (or of this level) needed; unknown sectors count nothing.
-                let estimate = wave
+                // Large searches are admitted by their own eliminations.
+                let estimate = small
                     .iter()
                     .map(|(sector, _)| {
                         family_cache
@@ -2362,18 +2480,46 @@ fn solve<const N: usize>(
                     .saturating_mul(crate::governor::BUILD_BYTES_PER_ROW);
                 let reservation = crate::governor::admit_build(context, || estimate)?;
                 times.governed_waves += usize::from(reservation.is_some());
-                let solutions = if let Some(pool) = &pool {
+                let small_solutions = if let Some(pool) = &pool {
                     pool.install(|| {
-                        wave.par_iter()
-                            .map(|job| solve(job, false))
+                        small
+                            .par_iter()
+                            .map(|job| solve(job, false, None))
                             .collect::<Vec<_>>()
                     })
                 } else {
-                    shared.map_on(wave, solve)
+                    shared.map_on(&small, |job, helper| solve(job, helper, None))
                 };
                 drop(reservation);
+                let mut small_solutions = small_solutions.into_iter();
+                let mut solutions = Vec::with_capacity(wave.len());
+                for (job, seeds) in wave.iter().zip(&mut screened) {
+                    match seeds.take() {
+                        None => solutions.push(small_solutions.next().expect("one solution per search")),
+                        Some(seeds) => {
+                            let solved = if pool.is_some() {
+                                solve(job, false, Some(seeds))
+                            } else {
+                                let mut seeds = Some(seeds);
+                                let seeds = std::sync::Mutex::new(&mut seeds);
+                                shared
+                                    .map_on(std::slice::from_ref(job), |job, helper| {
+                                        let taken = seeds.lock().unwrap_or_else(|p| p.into_inner()).take();
+                                        solve(job, helper, taken)
+                                    })
+                                    .pop()
+                                    .expect("one search")
+                            };
+                            times.parallel_sectors += 1;
+                            solutions.push(solved);
+                        }
+                    }
+                }
                 for ((sector, cases), solved) in wave.iter().zip(solutions) {
-                    let (batch, completed, fresh) = solved?;
+                    let (batch, completed, fresh, message) = solved?;
+                    if let Some(name) = message {
+                        context.emit(Progress::Stage { name })?;
+                    }
                     // Admit only complete fresh searches, in stable merge order.
                     if let (Some(memo), Some((key, raw, elapsed, permit))) = (&memo, fresh) {
                         memo.batch_admit(solvers[sector].ordering(), key, raw, elapsed, permit);

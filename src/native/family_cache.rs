@@ -57,6 +57,8 @@ pub(crate) struct PhaseTimes {
     /// elimination rows one search used.
     pub governed_waves: usize,
     pub max_rows: usize,
+    /// Searches run as the parallel sector search (`envelope::reduce_sector`).
+    pub parallel_sectors: usize,
     /// Whether the front end (sources, zero census, bank) came from the cache.
     pub cached: bool,
 }
@@ -65,7 +67,7 @@ impl PhaseTimes {
     /// `key=value` pairs for the progress log.
     pub(crate) fn summary(&self) -> String {
         format!(
-            "sources_ms={} zero_ms={} census_ms={} envelope_ms={} symmetry_ms={} rays_ms={} sectors_ms={} frontier_ms={} deferred_rays={} governed_waves={} max_rows={}{}",
+            "sources_ms={} zero_ms={} census_ms={} envelope_ms={} symmetry_ms={} rays_ms={} sectors_ms={} frontier_ms={} deferred_rays={} governed_waves={} max_rows={} parallel_sectors={}{}",
             self.sources_ms,
             self.zero_ms,
             self.census_ms,
@@ -77,6 +79,7 @@ impl PhaseTimes {
             self.deferred_rays,
             self.governed_waves,
             self.max_rows,
+            self.parallel_sectors,
             if self.cached { " (front end cached)" } else { "" }
         )
     }

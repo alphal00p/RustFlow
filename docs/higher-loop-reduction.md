@@ -419,3 +419,64 @@ Measured (16 workers, unlocked unless stated):
   off (the default), D186's and D187's coefficients are bit-identical to the
   build without it, at the same wall time, CPU time and peak memory (D186
   68.2 s, 297 CPU s, 0.63 GB against 68.1 s, 290 CPU s, 0.65 GB).
+
+## Parallel sector searches
+
+Each level of the closure searches its uncovered integrals sector by sector
+with RustRed's `solve_numeric_cases`: around each case it visits every seed
+within signed-L1 distance `max_depth` (numeric indices keep their side of
+zero), instantiates the sector solver's rows at each seed, and eliminates them
+modulo a prime one row after the other, stopping when every case is the lead
+of a pivot. A case it does not reach is a residual. On five-loop boundary
+sectors one such search instantiates 42,000 to 62,000 rows on one core for
+1 to 5 minutes, and most of them reach no case at all (D1725, D1688, D1898
+and D1631 spent 320 to 530 s per run in them, 60 to 88 % of their level-loop
+time).
+
+A search whose seeds times source rows reach `envelope::SECTOR_ROWS` (16,384)
+runs as `envelope::reduce_sector` instead, one at a time on every worker
+after the wave's smaller searches (which keep RustRed's search). It takes the
+same seeds (`envelope::sector_seeds`: the union of the cases' balls; seeds
+only in the sector, so its subsectors' integrals stay unknowns), instantiates
+every source row at them outside the zero sectors, drops the rows whose lead
+is easier than the easiest case (RustRed's cutoff), and eliminates the rest
+with the envelope's parallel elimination (pivot arena, sparse accumulator,
+parallel rounds from 4,096 rows) modulo `2^61 - 1` at a fixed point, every
+column in the sector solver's order (bubble permutations included).
+
+* A case is reached when it leads a pivot. Leads of an echelon form are the
+  leading columns of its row space in the fixed column order, so they only
+  grow with the rows. This row space holds that of every seed RustRed visits
+  (its preconditioned basis rows are combinations of the source rows at the
+  same seed), so a case this search does not reach is not reached by
+  RustRed's either. With no case reached the outcome is RustRed's exactly:
+  every case a residual, in RustRed's order, no exact work, and the session
+  memo admits it as it would RustRed's batch.
+* The pivots of reached cases, and the pivots their formation used, are
+  eliminated again exactly over rational functions of the parameters along
+  their modular formation, depth by depth in parallel (the envelope's replay);
+  each must match its modular image. The rule of a case is its exact monic
+  pivot row, which descends in the sector's order. These rules are exact
+  identities of the family, but they may reach a case RustRed's search leaves
+  as a residual (more rows), and their right-hand sides need not be RustRed's.
+* Anything else declines: a row that leaves the sector's nonzero subsectors,
+  an exact row that leaves its modular formation, or a disagreement with the
+  modular image. RustRed's own search then runs, and the stage line says why
+  (`parallel sector search declined, RustRed searches the N cases: …`). Cut
+  families and sectors with two-sided axes always keep RustRed's search.
+
+Every such search reports `parallel sector search: C cases, S seeds, R rows
+(E eliminated, U unknowns, P pivots, O row operations, X% in parallel), H cases
+reached; elimination T s[, exact rows T s (n rows, d depths)]`, its
+`SectorReduced` event carries the same seeds, rows, exact rows and times, and
+the phase line counts `parallel_sectors=`. `RUSTFLOW_PARALLEL_SECTOR_ROWS`
+sets the threshold (`0` or `off`: never).
+
+The four-loop graphs never reach the threshold (D186's and D187's largest
+searches have 12,656 and 15,456 rows), so their level loops are RustRed's.
+
+Measured on D1725 (per_sector + `masters`, 600 s, 16 workers): its 48,000-,
+52,200- and 24,800-row boundary searches reach no case and take 2.98 to 8.59 s,
+3.18 s and 0.75 s (95 to 98 % of the row operations in parallel rounds), where
+RustRed's searches of the same seeds took 115 to 245 s. Summed over threads,
+the level loop's `sectors_ms` drops from 245 s to 20 s.

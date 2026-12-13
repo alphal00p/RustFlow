@@ -970,6 +970,13 @@ struct Context<'a, const N: usize> {
     /// rows a box may hold.
     routes: Option<&'a Routes<'a, N>>,
     max_routes: usize,
+    /// A single-sector search ([`reduce_sector`]): rows whose lead is easier
+    /// than this integral are not eliminated. Reducing a row only moves its
+    /// lead to easier columns, so no such row can form or reduce the pivot
+    /// of an integral at least as hard (RustRed's own cutoff).
+    cutoff: Option<[i16; N]>,
+    /// Rows from which an elimination runs in parallel rounds.
+    parallel_rows: usize,
 }
 
 /// Admit a heavy phase of the envelope (an elimination or a formation pass)
@@ -1306,6 +1313,22 @@ impl<const N: usize> IncrementalEnvelope<N> {
                 });
             }
         }
+        if let Some(cutoff) = cx.cutoff {
+            let numeric = |p: [i16; N]| NativeIntegral::numeric(p).map(|i| (p, i)).map_err(super::native_error);
+            let cutoff = numeric(cutoff)?;
+            let mut failed = None;
+            let threshold = self.keys.partition_point(|key| match numeric(*key) {
+                Ok(key) => compare(&self.orders, &key, &cutoff) != Ordering::Greater,
+                Err(error) => {
+                    failed.get_or_insert(error);
+                    false
+                }
+            });
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            metas.retain(|m| (m.lead as usize) < threshold);
+        }
         metas.sort_by(|a, b| b.lead.cmp(&a.lead).then(a.len.cmp(&b.len)));
         self.entries += metas.iter().map(|m| m.len as usize).sum::<usize>();
         (cx.check)()?;
@@ -1315,7 +1338,7 @@ impl<const N: usize> IncrementalEnvelope<N> {
         let forced = self.force_window;
         #[cfg(not(test))]
         let forced: Option<usize> = None;
-        let parallel = forced.is_some() || row_count >= PARALLEL_ROWS;
+        let parallel = forced.is_some() || row_count >= cx.parallel_rows;
         let window = forced.unwrap_or(if parallel { PARALLEL_WINDOW } else { row_count.max(1) });
         let accumulators = Accumulators::new(self.unknowns());
         let new_entries: usize = metas.iter().map(|m| m.len as usize).sum();
@@ -2172,6 +2195,20 @@ fn fingerprint<const N: usize>(sources: &SourceSystem<N>, zero: &[[bool; N]]) ->
 // ---------------------------------------------------------------------------
 // The bounded closure.
 
+/// A fixed pseudo-random point of every parameter; the index variables take
+/// each seed's values.
+fn point<const N: usize>(sources: &SourceSystem<N>) -> Vec<u64> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    (0..sources.coefficient_variables().len())
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % P
+        })
+        .collect()
+}
+
 /// What an envelope runs with: cancellation, its workers, the fit's memory
 /// governor and the byte bound of the boxes kept between calls.
 pub(super) struct Runtime<'a> {
@@ -2204,18 +2241,7 @@ pub(super) fn reduce<const N: usize>(
     if targets.is_empty() {
         return Ok(Outcome::Declined("no targets in nonzero sectors".into()));
     }
-    let variables = sources.coefficient_variables();
-    // A fixed pseudo-random point of every parameter; the index variables
-    // take each seed's values.
-    let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let parameters: Vec<u64> = (0..variables.len())
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % P
-        })
-        .collect();
+    let parameters = point(sources);
     let cx = Context {
         sources,
         rows: Rows {
@@ -2231,6 +2257,8 @@ pub(super) fn reduce<const N: usize>(
         govern: runtime.govern,
         routes,
         max_routes: options.max_equations,
+        cutoff: None,
+        parallel_rows: PARALLEL_ROWS,
     };
     let templates = cx.rows.templates.len() as u128;
     // Sectors with rows of their own: all but the routed ones.
@@ -2624,6 +2652,223 @@ pub(super) fn reduce<const N: usize>(
             summary,
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// One sector search of the level loop.
+
+/// Seeds of one single-sector search: the union, over the cases, of every
+/// integral within signed-L1 distance `max_depth` of the case, whose numeric
+/// indices keep their side of zero (`n >= 1` or `n <= 0`), with the `frozen`
+/// axes left alone. This is the seed set RustRed's `solve_numeric_cases`
+/// visits when no case is solved early (`Seeds`, without two-sided axes),
+/// in first-met order over the cases as given.
+pub(super) fn sector_seeds<const N: usize>(cases: &[[i16; N]], max_depth: u32, frozen: [bool; N]) -> Vec<[i16; N]> {
+    fn go<const N: usize>(
+        axis: usize,
+        left: i32,
+        current: &mut [i16; N],
+        frozen: &[bool; N],
+        seen: &mut HashSet<[i16; N]>,
+        out: &mut Vec<[i16; N]>,
+    ) {
+        if axis == N {
+            if seen.insert(*current) {
+                out.push(*current);
+            }
+            return;
+        }
+        if frozen[axis] {
+            go(axis + 1, left, current, frozen, seen, out);
+            return;
+        }
+        let initial = current[axis];
+        for delta in -left..=left {
+            let value = i32::from(initial) + delta;
+            if (value > 0) != (initial > 0) || i16::try_from(value).is_err() {
+                continue;
+            }
+            current[axis] = value as i16;
+            go(axis + 1, left - delta.abs(), current, frozen, seen, out);
+        }
+        current[axis] = initial;
+    }
+    let depth = i32::try_from(max_depth).unwrap_or(i32::MAX);
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    for case in cases {
+        let mut current = *case;
+        go(0, depth, &mut current, &frozen, &mut seen, &mut out);
+    }
+    out
+}
+
+/// Single-sector searches with at least this many rows (seeds times source
+/// rows) are solved by [`reduce_sector`] instead of RustRed's sequential
+/// search. The level loop of the four-loop graphs D186 and D187 searches at
+/// most 15,456 rows at a time; five-loop boundary sectors search 42,000 to
+/// 62,000 rows for minutes each.
+pub(super) const SECTOR_ROWS: usize = 16_384;
+/// A single-sector search eliminates in parallel rounds from this many rows.
+const SECTOR_PARALLEL_ROWS: usize = 4_096;
+
+/// What [`reduce_sector`] found: the rules of the cases it reached and the
+/// others as residuals (in the order of the cases), and the statistics of a
+/// `SectorReduced` event.
+pub(super) struct SectorSearch<const N: usize> {
+    pub batch: RawBatch<N>,
+    pub seeds: usize,
+    pub rows: usize,
+    pub exact_trace_rows: usize,
+    pub elapsed: Duration,
+    pub exact: Duration,
+    pub summary: String,
+}
+
+/// One search of the level loop over a single sector, in parallel: the rows
+/// of every source row at every seed of [`sector_seeds`] (seeds only in
+/// `sector`, so its subsectors' integrals stay unknowns of lower order) are
+/// eliminated modulo a prime at a fixed point, harder integrals first in the
+/// sector solver's `order`, which orders every column. A case is reached
+/// when it is the lead of a pivot. In the fixed column order the leads of an
+/// echelon form are the leading columns of the row space, so they grow with
+/// the rows: this row space holds that of every seed RustRed's search visits
+/// (its preconditioned basis rows are combinations of the source rows at the
+/// same seed), and a case not reached here is not reached by that search
+/// either. When no case is reached the outcome is therefore RustRed's: every
+/// case a residual, with no exact work at all.
+///
+/// The pivots of the reached cases, and every pivot their formation used,
+/// are then eliminated exactly along their modular formation (as an
+/// envelope's), and each must match its modular image; the rule of a case
+/// is its exact monic pivot row, which descends in `order`. `Err` declines
+/// (a row leaves `sector`'s nonzero subsectors, or the exact replay
+/// disagrees): the caller then runs RustRed's own search.
+///
+/// `cases` must be in RustRed's order (decreasing indices, no repeats) and
+/// in `sector`; `seeds` are their [`sector_seeds`].
+pub(super) fn reduce_sector<const N: usize>(
+    sources: &SourceSystem<N>,
+    order: &IntegralOrder<N>,
+    cases: &[[i16; N]],
+    seeds: Vec<[i16; N]>,
+    zero: &[[bool; N]],
+    runtime: &Runtime<'_>,
+) -> Result<std::result::Result<SectorSearch<N>, String>> {
+    let started = Instant::now();
+    let Some(easiest) = cases
+        .iter()
+        .map(|c| NativeIntegral::numeric(*c).map(|i| (*c, i)))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(super::native_error)?
+        .into_iter()
+        .max_by(|a, b| order.compare(&a.1, &b.1))
+        .map(|(c, _)| c)
+    else {
+        return Ok(Err("no cases".into()));
+    };
+    let sectors = sectors(cases, zero);
+    // One order for every column: that of the sector's solver.
+    let orders: HashMap<[bool; N], IntegralOrder<N>> = sectors.iter().map(|s| (*s, order.clone())).collect();
+    let cx = Context {
+        sources,
+        rows: Rows {
+            templates: templates(sources),
+            indices: *sources.index_variables(),
+            sectors: sectors.iter().copied().collect(),
+            zero: zero.iter().copied().collect(),
+        },
+        orders: &orders,
+        check: runtime.check,
+        parallel: runtime.parallel,
+        workers: runtime.workers,
+        govern: runtime.govern,
+        routes: None,
+        max_routes: 0,
+        cutoff: Some(easiest),
+        parallel_rows: SECTOR_PARALLEL_ROWS,
+    };
+    let seed_count = seeds.len();
+    let rows = seed_count * cx.rows.templates.len();
+    let mut state = IncrementalEnvelope::new(point(sources));
+    if let Err(reason) = state.extend(&cx, seeds, &[])? {
+        return Ok(Err(reason));
+    }
+    let eliminated = started.elapsed();
+    let reached: Vec<bool> = cases
+        .iter()
+        .map(|c| state.ids.get(c).is_some_and(|&lead| state.table.has(lead)))
+        .collect();
+    let residuals: Vec<[i16; N]> = cases.iter().zip(&reached).filter(|(_, r)| !**r).map(|(c, _)| *c).collect();
+    let hits = cases.len() - residuals.len();
+    let statistics = state.statistics;
+    let operations = statistics.operations[0] + statistics.operations[1];
+    let mut summary = format!(
+        "parallel sector search: {} cases, {} seeds, {} rows ({} eliminated, {} unknowns, {} pivots, {} row operations, {}% in parallel), {} cases reached; elimination {:.2} s",
+        cases.len(),
+        seed_count,
+        rows,
+        state.rows,
+        state.unknowns(),
+        state.table.count,
+        operations,
+        (100 * statistics.operations[0]).checked_div(operations).unwrap_or(0),
+        hits,
+        eliminated.as_secs_f64(),
+    );
+    if hits == 0 {
+        return Ok(Ok(SectorSearch {
+            batch: RawBatch {
+                rules: Vec::new(),
+                residuals,
+            },
+            seeds: seed_count,
+            rows,
+            exact_trace_rows: 0,
+            elapsed: started.elapsed(),
+            exact: Duration::ZERO,
+            summary,
+        }));
+    }
+    let mut structural = vec![false; state.unknowns()];
+    for (case, reached) in cases.iter().zip(&reached) {
+        if *reached {
+            structural[state.ids[case] as usize] = true;
+        }
+    }
+    let exact_started = Instant::now();
+    let formation = match state.formation(&cx, &structural)? {
+        Ok(formation) => formation,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let Replayed { pivots, rows: replayed, depths } = match exact_pivots(&cx, &state, &formation, &structural)? {
+        Ok(replayed) => replayed,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let exact = exact_started.elapsed();
+    let mut rules: Vec<RawRule<N>> = pivots
+        .into_iter()
+        .map(|(lead, row)| RawRule {
+            target: state.keys[lead as usize],
+            rhs: row
+                .into_iter()
+                .skip(1)
+                .map(|(id, c)| (state.keys[id as usize], -c))
+                .collect(),
+        })
+        .collect();
+    // In the order of the cases.
+    let position: HashMap<[i16; N], usize> = cases.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+    rules.sort_unstable_by_key(|r| position[&r.target]);
+    let _ = write!(summary, ", exact rows {:.2} s ({replayed} rows, {depths} depths)", exact.as_secs_f64());
+    Ok(Ok(SectorSearch {
+        batch: RawBatch { rules, residuals },
+        seeds: seed_count,
+        rows,
+        exact_trace_rows: replayed,
+        elapsed: started.elapsed(),
+        exact,
+        summary,
+    }))
 }
 
 #[cfg(test)]
@@ -3501,5 +3746,315 @@ mod tests {
         }}
         eprintln!("REVIEWW paper bubble: permutation {:?}; {differ} of {} ordered pairs differ; e.g. {example:?}", pattern.permutation(), ints.len() * ints.len());
         assert!(differ > 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // The parallel sector search against RustRed's own.
+
+    fn no_govern(_: usize) -> Result<Option<crate::governor::Reservation>> {
+        Ok(None)
+    }
+
+    /// `reduce_sector` against `SectorSolver::solve_numeric_cases` on the
+    /// same cases, depth, order and zero sectors: every case RustRed solves
+    /// is reached, every rule descends in the order and lies in the sector's
+    /// subsectors outside the zero sectors, and with no rule from RustRed the
+    /// outcome is RustRed's (the same residuals in the same order, the same
+    /// seeds). Returns (RustRed's rules, ours).
+    fn sector_against_rustred<const N: usize>(
+        sources: &SourceSystem<N>,
+        sector: [bool; N],
+        permutation: Option<[usize; N]>,
+        cases: &[[i16; N]],
+        depth: u32,
+        zero: &[[bool; N]],
+    ) -> (usize, usize) {
+        use rustred::solver::{CoordinateCase, SearchOptions, SectorConfig, SectorSolver};
+        let config = SectorConfig {
+            zero_sectors: Arc::from(zero.to_vec()),
+            permutation,
+            ..Default::default()
+        };
+        let solver = SectorSolver::new(sources, sector, config).unwrap();
+        let coordinates: Vec<CoordinateCase<N>> =
+            cases.iter().map(|c| CoordinateCase::new(c.map(Some)).unwrap()).collect();
+        let reference = solver
+            .solve_numeric_cases(coordinates, SearchOptions { max_depth: Some(depth), ..Default::default() })
+            .unwrap();
+        let powers = |i: &NativeIntegral<N>| -> [i16; N] { std::array::from_fn(|a| i.powers()[a].value()) };
+        let mut ordered = cases.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        ordered.reverse();
+        let frozen: [bool; N] = std::array::from_fn(|a| a >= sources.active_arity());
+        let seeds = sector_seeds(&ordered, depth, frozen);
+        let pool = pool4();
+        let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+            use rayon::prelude::*;
+            pool.install(|| (0..n).into_par_iter().for_each(f));
+        };
+        let runtime = Runtime {
+            check: &|| Ok(()),
+            parallel: &threads,
+            workers: 4,
+            govern: &no_govern,
+            kept_bytes: 0,
+        };
+        let found = reduce_sector(sources, solver.ordering(), &ordered, seeds, zero, &runtime)
+            .unwrap()
+            .unwrap_or_else(|reason| panic!("declined: {reason}"));
+        let solved: BTreeSet<[i16; N]> = reference.rules.iter().map(|r| powers(&r.target)).collect();
+        let reached: BTreeSet<[i16; N]> = found.batch.rules.iter().map(|r| r.target).collect();
+        assert!(solved.is_subset(&reached), "RustRed solved {solved:?}, reached {reached:?}");
+        let residuals: Vec<[i16; N]> = reference.residuals.iter().map(|c| powers(&c.integral())).collect();
+        for case in &found.batch.residuals {
+            assert!(residuals.contains(case), "{case:?} is no RustRed residual");
+        }
+        assert_eq!(found.batch.residuals.len() + found.batch.rules.len(), ordered.len());
+        if reference.rules.is_empty() {
+            assert_eq!(found.batch.residuals, residuals);
+            assert_eq!(found.seeds, reference.stats.seeds);
+            assert_eq!(found.exact_trace_rows, 0);
+        }
+        let zero: HashSet<[bool; N]> = zero.iter().copied().collect();
+        for rule in &found.batch.rules {
+            let target = NativeIntegral::numeric(rule.target).unwrap();
+            for (term, coefficient) in &rule.rhs {
+                assert!(!coefficient.is_zero());
+                let s = term.map(|n| n > 0);
+                assert!((0..N).all(|a| !s[a] || sector[a]) && !zero.contains(&s), "{term:?}");
+                let term = NativeIntegral::numeric(*term).unwrap();
+                assert_eq!(solver.ordering().compare(&target, &term), Ordering::Less);
+            }
+        }
+        (solved.len(), reached.len())
+    }
+
+    fn level_sunrise() -> crate::IntegralFamily {
+        let gram = vec![vec![Atom::num(7)]];
+        let line = |loops: &[i64], external: &[i64], mass: i64| {
+            crate::Propagator::quadratic(loops, external, Atom::num(mass), &gram).unwrap()
+        };
+        crate::IntegralFamily {
+            name: "envelope_sector_sunrise".into(),
+            loops: vec!["k1".into(), "k2".into()],
+            external: vec!["p".into()],
+            external_gram: gram.clone(),
+            propagators: vec![
+                line(&[1, 0], &[0], 1),
+                line(&[0, 1], &[0], 2),
+                line(&[1, 1], &[-1], 3),
+                line(&[1, 0], &[1], 0),
+                line(&[0, 1], &[1], 0),
+            ],
+            physical_propagators: 3,
+            epsilon: symbol!("envelope_sector::eps"),
+            dimension: 4,
+        }
+    }
+
+    /// The equal-mass five-loop vacuum banana (as `tests/native_envelope.rs`).
+    fn level_banana() -> crate::IntegralFamily {
+        let mut propagators = Vec::new();
+        for i in 0..5 {
+            let mut loops = [0i64; 5];
+            loops[i] = 1;
+            propagators.push(crate::Propagator::quadratic(&loops, &[], Atom::num(-1), &[]).unwrap());
+        }
+        propagators.push(crate::Propagator::quadratic(&[1, 1, 1, 1, 1], &[], Atom::num(-1), &[]).unwrap());
+        for (i, j) in (0..5).flat_map(|i| (i + 1..5).map(move |j| (i, j))) {
+            if (i, j) == (3, 4) {
+                continue;
+            }
+            let mut loops = [0i64; 5];
+            loops[i] = 1;
+            loops[j] = 1;
+            propagators.push(crate::Propagator::quadratic(&loops, &[], Atom::new(), &[]).unwrap());
+        }
+        crate::IntegralFamily {
+            name: "envelope_sector_banana".into(),
+            loops: (1..=5).map(|i| format!("k{i}")).collect(),
+            external: vec![],
+            external_gram: vec![],
+            propagators,
+            physical_propagators: 6,
+            epsilon: symbol!("envelope_sector::banana_eps"),
+            dimension: 2,
+        }
+    }
+
+    #[test]
+    fn a_parallel_sector_search_reaches_what_rustred_solves_and_is_rustred_without_rules() {
+        let epsilon = Rational::from((1, 2700));
+        let (mut with_rules, mut without) = (0, 0);
+        let mut tally = |(solved, reached): (usize, usize)| {
+            if solved == 0 && reached == 0 {
+                without += 1;
+            } else {
+                with_rules += 1;
+            }
+        };
+        // Two loops, three masses: the top sector and a two-line sector, with
+        // and without the zero (lineless) sector, at depths 1 to 3.
+        let family = level_sunrise().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<5>::from_family_with_lorentz(&family, false).unwrap();
+        let top = [true, true, true, false, false];
+        let two = [true, false, true, false, false];
+        for depth in 1..=3 {
+            for zero in [vec![], vec![[false; 5]]] {
+                tally(sector_against_rustred(&sources, top, None, &[[1, 1, 1, 0, 0]], depth, &zero));
+                tally(sector_against_rustred(
+                    &sources,
+                    top,
+                    None,
+                    &[[2, 2, 1, 0, 0], [1, 1, 1, -2, 0], [2, 1, 1, -1, -1], [1, 1, 1, 0, 0], [3, 1, 1, 0, 0]],
+                    depth,
+                    &zero,
+                ));
+                tally(sector_against_rustred(&sources, two, None, &[[2, 0, 1, 0, 0], [1, 0, 1, -1, 0]], depth, &zero));
+            }
+        }
+        // The paper two-loop family with an auxiliary mass, whose bubble
+        // sector has a tie permutation: plain and permuted orders, and zero
+        // subsectors (every sector of at most one line, a quotient both
+        // searches take alike).
+        let (paper, _) = crate::benchmarks::paper_two_loop().unwrap();
+        let (paper, _) = paper.deform(symbol!("envelope_sector::eta"), &crate::MassMode::Propagators(vec![4])).unwrap();
+        let sector = [false, false, true, true, true, true, true, false, false];
+        let pattern = crate::bubble::Bubble::find(&paper, &sector, Atom::num(4) - Atom::num(2) * Atom::var(paper.epsilon))
+            .unwrap();
+        let converted = paper.convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<9>::from_family_with_lorentz(&converted, false).unwrap();
+        let mut small = Vec::new();
+        for bits in 0u32..(1 << 9) {
+            if bits.count_ones() <= 1 {
+                small.push(std::array::from_fn(|a| bits & (1 << a) != 0));
+            }
+        }
+        let permutation: Option<[usize; 9]> = pattern.as_ref().map(|p| p.permutation().try_into().unwrap());
+        let corner = sector.map(i16::from);
+        let dotted = [0, 0, 2, 1, 1, 1, 1, 0, 0];
+        let numerator = [0, 0, 1, 1, 1, 1, 1, -1, 0];
+        for permutation in [None, permutation] {
+            for zero in [vec![], small.clone()] {
+                for depth in 1..=2 {
+                    tally(sector_against_rustred(&sources, sector, permutation, &[corner, dotted, numerator], depth, &zero));
+                }
+            }
+        }
+        // Five loops: the banana's top sector and a five-line subsector.
+        let family = level_banana().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<15>::from_family_with_lorentz(&family, false).unwrap();
+        let mut top = [false; 15];
+        top[..6].iter_mut().for_each(|a| *a = true);
+        let mut five = top;
+        five[5] = false;
+        let mut dotted = top.map(i16::from);
+        dotted[0] = 2;
+        let mut numerator = top.map(i16::from);
+        numerator[6] = -1;
+        for depth in 1..=2 {
+            tally(sector_against_rustred(&sources, top, None, &[top.map(i16::from), dotted, numerator], depth, &[]));
+            tally(sector_against_rustred(&sources, five, None, &[five.map(i16::from)], depth, &[[false; 15]]));
+        }
+        eprintln!("parallel sector search: {with_rules} searches with rules, {without} without");
+        assert!(with_rules > 0 && without > 0);
+    }
+
+    #[test]
+    fn the_sector_seeds_are_rustreds_balls() {
+        // One case at the corner of a two-line sector in three slots: depth 1
+        // moves one dot up or the numerator down.
+        let seeds = sector_seeds(&[[1, 1, 0]], 1, [false; 3]);
+        assert_eq!(seeds, vec![[1, 1, -1], [1, 1, 0], [1, 2, 0], [2, 1, 0]]);
+        // A frozen axis never moves; a second case adds only new seeds.
+        let seeds = sector_seeds(&[[1, 1, 0], [2, 1, 0]], 1, [false, false, true]);
+        assert_eq!(seeds, vec![[1, 1, 0], [1, 2, 0], [2, 1, 0], [2, 2, 0], [3, 1, 0]]);
+        // The ball's size at depth d with every axis one-sided: C(n + d, d).
+        assert_eq!(sector_seeds(&[[1, 1, 1, 0, 0]], 3, [false; 5]).len(), 56);
+    }
+
+    /// Reduce `targets` with every level-loop search run as the parallel
+    /// sector search and with none: the reference's leaves, reduced by the
+    /// parallel run and composed with the reference's own expansions, give the
+    /// parallel run's expansions exactly (the parallel search reaches every
+    /// case RustRed solves, and perhaps more, so the parallel run is asked
+    /// for the reference's leaves as well). Returns the parallel searches.
+    fn parallel_sectors_compose(
+        family: &crate::IntegralFamily,
+        targets: &[crate::Integral],
+        backend: crate::RustRedBackend,
+    ) -> usize {
+        use crate::reduction::ReductionBackend as _;
+        let epsilon = Rational::from((1, 10));
+        let run = |rows: usize, targets: &[crate::Integral]| {
+            let searches = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&searches);
+            let context = crate::RunContext {
+                progress: Some(Arc::new(move |event| {
+                    if let crate::Progress::Stage { name } = event {
+                        assert!(!name.contains("parallel sector search declined"), "{name}");
+                        if name.starts_with("parallel sector search") {
+                            counted.fetch_add(1, Atomic::Relaxed);
+                        }
+                    }
+                })),
+                ..Default::default()
+            };
+            super::super::SECTOR_ROWS.with(|r| r.set(Some(rows)));
+            let reduction = backend.reduce_at_epsilon(family, targets, &epsilon, &context);
+            super::super::SECTOR_ROWS.with(|r| r.set(None));
+            (reduction.unwrap(), searches.load(Atomic::Relaxed))
+        };
+        let (reference, none) = run(0, targets);
+        assert_eq!(none, 0);
+        // The parallel run reduces the reference's leaves too: it may reduce
+        // a leaf RustRed's search keeps.
+        let mut requested = targets.to_vec();
+        for target in targets {
+            for leaf in reference.expand(target).unwrap().into_keys() {
+                if !requested.contains(&leaf) {
+                    requested.push(leaf);
+                }
+            }
+        }
+        let (parallel, searches) = run(1, &requested);
+        for target in targets {
+            let direct = parallel.expand(target).unwrap();
+            let mut composed = BTreeMap::<crate::Integral, Atom>::new();
+            for (leaf, coefficient) in reference.expand(target).unwrap() {
+                for (master, c) in parallel.expand(&leaf).unwrap() {
+                    let slot = composed.entry(master).or_insert_with(Atom::new);
+                    *slot = (&*slot + &coefficient * c).together().cancel();
+                }
+            }
+            composed.retain(|_, c| !c.is_zero());
+            assert_eq!(direct.keys().collect::<Vec<_>>(), composed.keys().collect::<Vec<_>>(), "{target:?}");
+            for (master, coefficient) in &direct {
+                assert!((coefficient - &composed[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+            }
+        }
+        searches
+    }
+
+    #[test]
+    fn level_loops_with_parallel_sector_searches_reduce_like_rustreds() {
+        use crate::Integral;
+        let sunrise = [Integral(vec![2, 2, 1, 0, 0]), Integral(vec![1, 1, 1, -2, 0]), Integral(vec![2, 1, 1, -1, -1])];
+        for workers in [1, 4] {
+            for bubble_subloops in [false, true] {
+                let backend = crate::RustRedBackend { native_workers: workers, bubble_subloops, ..Default::default() };
+                assert!(parallel_sectors_compose(&level_sunrise(), &sunrise, backend) > 0);
+            }
+        }
+        let mut corner = vec![1i16; 6];
+        corner.extend([0; 9]);
+        let mut dotted = corner.clone();
+        dotted[2] = 2;
+        let banana = [Integral(corner), Integral(dotted)];
+        for bubble_subloops in [false, true] {
+            let backend = crate::RustRedBackend { native_workers: 4, bubble_subloops, ..Default::default() };
+            assert!(parallel_sectors_compose(&level_banana(), &banana, backend) > 0);
+        }
     }
 }
