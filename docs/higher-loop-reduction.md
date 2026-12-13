@@ -224,13 +224,18 @@ left before the run's limit.
 Each call prints one line, for example
 
 ```text
-envelope dots <= 1, rank <= 1: 6 targets, 2926 seeds over 41 sectors, 73150
-equations (735601 entries), 60359 unknowns, 50719 pivots; 5484 rules (73974
-terms) from 19158 exact rows; 31 leaves with a nonzero coefficient, 0 outside
-the box, 4 on its face in the targets' sectors; elimination 5.3 s (pivots 4.9 s,
-9851341 row operations, 72% in parallel), exact rows 4.7 s; 31 integrals enter
-the level loop, 10.9 s in all
+envelope dots <= 2, rank <= 1: 6 targets, 13105 seeds over 41 sectors, 327625
+equations (3450749 entries), 209116 unknowns, 187793 pivots; 9697 rules (136565
+terms) from 41891 exact rows; 31 leaves with a nonzero coefficient, 0 outside
+the box, 0 on its face in the targets' sectors; elimination 4.8 s (pivots 3.9 s,
+90974709 row operations, 95% in parallel), exact rows 22.4 s (252 rounds,
+2177891 pivot entries, 58 MB held; 40 exact depths); 31 integrals enter the
+level loop, 31.3 s in all
 ```
+
+(D2302's `masters` check box; the parenthesis counts the elimination's
+parallel rounds, the pivot entries and bytes it held, and the formation depths
+of the exact replay)
 
 or `envelope declined, the closure reduces the targets: <reason>`, plus
 `envelope widened from ...`, `envelope not widened from ...` and
@@ -278,6 +283,28 @@ flow stay exact.
 
 Measured (16 workers, unlocked unless stated):
 
+* The elimination itself, on boxes dumped from production runs (16 threads):
+  D2302's 327,625-row check box 46.7 s before the pivot arena and sparse
+  accumulator, 4.5 s after; D1992's 993,775-row main box 225 s to 11.6 s;
+  D2302's 2,057,880-row box 479 s to 18.4 s, its pivot table 86 MB. Pivots and
+  pivot rows are bit-identical to the merge-copy elimination one row after the
+  other (150.7 s and 553.9 s for the first two boxes).
+* In whole five-loop runs at a machine load of 400 to 590 (D1992 900 s, D2302
+  with `masters` 3,600 s, both timed out with either build): D1992's main box
+  232.2 s to 20.2 s (exact rows 12.7 s to 4.4 s), 2,094 to 3,212 sector
+  reductions in the same 900 s, peak 4.02 to 3.72 GB. D2302 spends 1,722 s
+  in envelope eliminations before (its 2,057,880-row box twice, 753 s and
+  762 s, side by side) and 147 s after (296 of 397 calls reuse a kept box),
+  peak 7.27 to 7.07 GB, 27,963 to 23,048 CPU s; its wall time is bound by the
+  level loop of boundary family `#46f0cc8ba394` (19,216 rules from 19,260
+  searched integrals, 2,472 s and 2,616 s), which the envelope does not change.
+* D2302 with `masters` and `per_sector` (3,600 s, same load): boxes of at most
+  690,480 equations instead of 1,228,920 and 2,057,880 (the check box 226,150
+  instead of 327,625), 50 s of eliminations and 28 s of exact rows in 391
+  calls, 146 of them extending a kept box; the boundary family's graph takes
+  2,307 s (19,216 rules, 847,019 terms against 846,456), the last line comes
+  at 2,428 s instead of 2,715 s (before) and 2,779 s (global); peak 8.32 GB
+  against 7.27 GB and 7.07 GB, 29,671 CPU s.
 * D2302's main graph closes at 5,497 rules (73,987 terms) and the same 18
   masters instead of 158,097 rules, in 224 to 239 s instead of 710 s. With
   `masters`, its one-dot check box has 327,625 equations and the build takes
