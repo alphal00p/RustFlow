@@ -19,6 +19,10 @@ mod solve_any_adversarial_tests;
 #[cfg(test)]
 mod exact_zero_tests;
 #[cfg(test)]
+mod prep_bench;
+#[cfg(test)]
+mod typed_preparation_tests;
+#[cfg(test)]
 mod reuse_adversarial_tests;
 #[cfg(test)]
 mod projection_tests;
@@ -96,6 +100,45 @@ struct PreparedEigenspace {
     exponent: Atom,
     /// columns[generalized eigenvector][log power][component]
     leading: Vec<Vec<Vec<Atom>>>,
+}
+
+/// A start time for the `elapsed_ms` of the preparation's progress
+/// messages. The browser build has no monotonic clock and reports zero.
+#[derive(Clone, Copy)]
+pub(crate) struct Clock(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+
+impl Clock {
+    pub(crate) fn start() -> Self {
+        Self(
+            #[cfg(not(target_arch = "wasm32"))]
+            std::time::Instant::now(),
+        )
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u128 {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.0.elapsed().as_millis();
+        #[cfg(target_arch = "wasm32")]
+        0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether preparations on this thread take the atom path for the
+    /// residue's eigenvalues and eigenspaces even on rational numbers: the
+    /// reference of the tests and benchmarks that compare the two.
+    pub(crate) static ATOM_EIGENSPACES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a preparation may build eigenvalues and eigenspaces of a
+/// rational residue on rational numbers.
+fn typed_eigenspaces() -> bool {
+    #[cfg(test)]
+    if ATOM_EIGENSPACES.with(|flag| flag.get()) {
+        return false;
+    }
+    true
 }
 
 fn phase(context: &RunContext, name: impl Into<String>) -> Result<()> {
@@ -280,6 +323,121 @@ pub(crate) fn series_valuation(a: &Atom, x: Symbol) -> Result<i64> {
         .map_err(|_| Error::Unsupported("noninteger matrix valuation".into()))
 }
 
+/// The leading Jordan chains of the generalized eigenspace of `lambda` of
+/// a residue of rational numbers, as [`atom_leading`] writes them: kernels
+/// from unique reduced echelon forms and exact products, so the same values.
+fn rational_leading(
+    residue: &[Vec<Rational>],
+    lambda: &Rational,
+    multiplicity: usize,
+    context: &RunContext,
+) -> Result<Vec<Vec<Vec<Atom>>>> {
+    use algebra::rational_eigen as q;
+    let mut nilpotent = residue.to_vec();
+    for (i, row) in nilpotent.iter_mut().enumerate() {
+        row[i] = &row[i] - lambda;
+    }
+    let mut power = nilpotent.clone();
+    let mut generalized = Vec::new();
+    for depth in 1..=multiplicity {
+        context.cancellation.check()?;
+        generalized = q::nullspace(power.clone());
+        if generalized.len() == multiplicity {
+            break;
+        }
+        if depth < multiplicity {
+            power = q::matmul(&power, &nilpotent);
+        }
+    }
+    if generalized.len() != multiplicity {
+        return Err(Error::Numerical(
+            "generalized eigenspace dimension mismatch".into(),
+        ));
+    }
+    let mut leading = Vec::new();
+    for vector in generalized {
+        let mut column = Vec::new();
+        let mut v = vector;
+        for k in 0..multiplicity {
+            context.cancellation.check()?;
+            column.push(q::write_vector(&v));
+            let scale = Rational::from((1, (k + 1) as i64));
+            v = q::apply(&nilpotent, &v)
+                .into_iter()
+                .map(|value| &value * &scale)
+                .collect();
+            if v.iter().all(Rational::is_zero) {
+                break;
+            }
+        }
+        leading.push(column);
+    }
+    Ok(leading)
+}
+
+/// The leading Jordan chains of the generalized eigenspace of `lambda`,
+/// on atoms.
+fn atom_leading(
+    residue: &[Vec<Atom>],
+    lambda: &Atom,
+    multiplicity: usize,
+    context: &RunContext,
+) -> Result<Vec<Vec<Vec<Atom>>>> {
+    let n = residue.len();
+    let mut nilpotent = residue.to_vec();
+    for (i, row) in nilpotent.iter_mut().enumerate() {
+        context.cancellation.check()?;
+        row[i] = (&row[i] - lambda).together().cancel();
+    }
+    let mut power = nilpotent.clone();
+    let mut generalized = Vec::new();
+    // Once the kernel reaches the algebraic multiplicity it is the full
+    // generalized eigenspace. Large repeated eigenvalues need not have
+    // equally long Jordan chains.
+    for depth in 1..=multiplicity {
+        context.cancellation.check()?;
+        generalized = algebra::nullspace(power.clone());
+        if generalized.len() == multiplicity {
+            break;
+        }
+        if depth < multiplicity {
+            context.cancellation.check()?;
+            power = algebra::matmul(&power, &nilpotent);
+        }
+    }
+    if generalized.len() != multiplicity {
+        return Err(Error::Numerical(
+            "generalized eigenspace dimension mismatch".into(),
+        ));
+    }
+    let mut leading = Vec::new();
+    for vector in generalized {
+        let mut column = Vec::new();
+        let mut v = vector;
+        for k in 0..multiplicity {
+            context.cancellation.check()?;
+            column.push(v.clone());
+            v = (0..n)
+                .map(|i| {
+                    context.cancellation.check()?;
+                    Ok(
+                        ((0..n).fold(Atom::new(), |s, j| s + &nilpotent[i][j] * &v[j])
+                            / Atom::num((k + 1) as i64))
+                        .together()
+                        .cancel(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if v.iter().all(|entry| entry.is_zero()) {
+                break;
+            }
+        }
+        leading.push(column);
+    }
+    Ok(leading)
+}
+
+
 impl DifferentialSystem {
     /// Remove higher poles when a diagonal integer-power shearing suffices.
     /// Returns shifts s such that original_y[i] = x^s[i] * normalized_y[i].
@@ -409,6 +567,30 @@ impl DifferentialSystem {
 
     fn residue_with_context(&self, context: &RunContext) -> Result<Vec<Vec<Atom>>> {
         self.validate()?;
+        // Rational functions of the variable with rational coefficients: the
+        // order and the coefficient of 1/x read from their fractions, the
+        // same values (and atoms) as the series below give.
+        if typed_eigenspaces()
+            && let Some(fractions) = crate::normalize::fractions(self)
+        {
+            return fractions
+                .iter()
+                .map(|row| {
+                    context.cancellation.check()?;
+                    row.iter()
+                        .map(|f| {
+                            if crate::normalize::order_of(f) < -1 {
+                                return Err(Error::Unsupported(
+                                    "matrix needs a nontrivial Fuchsian basis transformation"
+                                        .into(),
+                                ));
+                            }
+                            Ok(crate::normalize::laurent(f, -1))
+                        })
+                        .collect()
+                })
+                .collect();
+        }
         self.matrix
             .iter()
             .map(|row| {
@@ -436,6 +618,7 @@ impl DifferentialSystem {
     /// refinements. Failed or cancelled preparations return no partial object.
     pub fn prepare_frobenius(&self, context: &RunContext) -> Result<PreparedFrobenius> {
         phase(context, "normalizing the exact Frobenius system")?;
+        let clock = Clock::start();
         self.validate()?;
         let expressions = self.matrix.iter().flatten().cloned().collect::<Vec<_>>();
         let variables = expressions
@@ -445,11 +628,36 @@ impl DifferentialSystem {
         // Collect before normalization so cancellable factors retain their domain.
         let nonzero_conditions =
             crate::physical_conditions::rational_denominator_conditions(&expressions, &variables)?;
-        let (normal, transformation) = self.fuchsian_form(32)?;
+        phase(
+            context,
+            format!(
+                "collected the exact Frobenius denominator conditions ({} conditions, elapsed_ms: {})",
+                nonzero_conditions.len(),
+                clock.elapsed_ms()
+            ),
+        )?;
+        let (normal, transformation) =
+            self.fuchsian_form(crate::normalize::balance_budget(self, 32))?;
+        phase(
+            context,
+            format!(
+                "normalized the exact Frobenius system ({} masters, elapsed_ms: {})",
+                self.matrix.len(),
+                clock.elapsed_ms()
+            ),
+        )?;
         phase(context, "extracting the exact Frobenius residue")?;
+        let clock = Clock::start();
         let residue = normal.residue_with_context(context)?;
         let n = residue.len();
         let blocks = normal.blocks()?;
+        // At a fixed regulator sample the residue is a matrix of rational
+        // numbers: its eigenvalues and eigenspaces are then built on rational
+        // numbers ([`algebra::rational_eigen`]), the same values as the atom
+        // path below writes, without its symbolic determinant.
+        let numbers = typed_eigenspaces()
+            .then(|| algebra::rational_eigen::read(&residue))
+            .flatten();
         let mut roots = BTreeMap::new();
         for (index, block) in blocks.iter().enumerate() {
             phase(
@@ -460,14 +668,35 @@ impl DifferentialSystem {
                     blocks.len()
                 ),
             )?;
+            if let Some(numbers) = &numbers {
+                let diagonal = block
+                    .iter()
+                    .map(|&i| block.iter().map(|&j| numbers[i][j].clone()).collect())
+                    .collect::<Vec<_>>();
+                for (root, multiplicity) in algebra::rational_eigen::eigenvalues(&diagonal)? {
+                    *roots.entry(Atom::num(root)).or_insert(0) += multiplicity;
+                }
+                continue;
+            }
             let diagonal = block
                 .iter()
                 .map(|&i| block.iter().map(|&j| residue[i][j].clone()).collect())
                 .collect::<Vec<_>>();
-            for (root, multiplicity) in algebra::eigenvalues(&diagonal)? {
+            for (root, multiplicity) in algebra::eigenvalues_on_atoms(&diagonal)? {
                 *roots.entry(root).or_insert(0) += multiplicity;
             }
         }
+        phase(
+            context,
+            format!(
+                "factored the exact Frobenius indicial blocks ({} blocks, {} roots, {} path, elapsed_ms: {})",
+                blocks.len(),
+                roots.len(),
+                if numbers.is_some() { "rational" } else { "atom" },
+                clock.elapsed_ms()
+            ),
+        )?;
+        let clock = Clock::start();
         let mut eigenspaces = Vec::new();
         for (index, (lambda, multiplicity)) in roots.iter().enumerate() {
             phase(
@@ -478,61 +707,26 @@ impl DifferentialSystem {
                     roots.len()
                 ),
             )?;
-            let mut nilpotent = residue.clone();
-            for (i, row) in nilpotent.iter_mut().enumerate() {
-                context.cancellation.check()?;
-                row[i] = (&row[i] - lambda).together().cancel();
-            }
-            let mut power = nilpotent.clone();
-            let mut generalized = Vec::new();
-            // Once the kernel reaches the algebraic multiplicity it is the full
-            // generalized eigenspace. Large repeated eigenvalues need not have
-            // equally long Jordan chains.
-            for depth in 1..=*multiplicity {
-                context.cancellation.check()?;
-                generalized = algebra::nullspace(power.clone());
-                if generalized.len() == *multiplicity {
-                    break;
+            let leading = match &numbers {
+                Some(numbers) => {
+                    let lambda = Rational::try_from(lambda.as_view())
+                        .map_err(|_| Error::Numerical("nonrational indicial root".into()))?;
+                    rational_leading(numbers, &lambda, *multiplicity, context)?
                 }
-                if depth < *multiplicity {
-                    context.cancellation.check()?;
-                    power = algebra::matmul(&power, &nilpotent);
-                }
-            }
-            if generalized.len() != *multiplicity {
-                return Err(Error::Numerical(
-                    "generalized eigenspace dimension mismatch".into(),
-                ));
-            }
-            let mut leading = Vec::new();
-            for vector in generalized {
-                let mut column = Vec::new();
-                let mut v = vector;
-                for k in 0..*multiplicity {
-                    context.cancellation.check()?;
-                    column.push(v.clone());
-                    v = (0..n)
-                        .map(|i| {
-                            context.cancellation.check()?;
-                            Ok(
-                                ((0..n).fold(Atom::new(), |s, j| s + &nilpotent[i][j] * &v[j])
-                                    / Atom::num((k + 1) as i64))
-                                .together()
-                                .cancel(),
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    if v.iter().all(|entry| entry.is_zero()) {
-                        break;
-                    }
-                }
-                leading.push(column);
-            }
+                None => atom_leading(&residue, lambda, *multiplicity, context)?,
+            };
             eigenspaces.push(PreparedEigenspace {
                 exponent: lambda.clone(),
                 leading,
             });
         }
+        phase(
+            context,
+            format!(
+                "constructed the exact Frobenius eigenspaces ({n} masters, elapsed_ms: {})",
+                clock.elapsed_ms()
+            ),
+        )?;
         context.cancellation.check()?;
         Ok(PreparedFrobenius {
             source: self.clone(),
@@ -779,11 +973,12 @@ impl PreparedFrobenius {
         fixed_sums: bool,
     ) -> Result<FrobeniusBasis> {
         crate::path_ledger::count(crate::path_ledger::Path::BasisFull);
+        let clock = Clock::start();
         let mut admission = FullBasisAdmission::new(self, p, order, strict);
         let (rows, source_values) =
             self.numerical_rows(p, values, order, context, strict, Some(&admission))?;
         admission.source_values = source_values;
-        self.numerical_recurrence(
+        let basis = self.numerical_recurrence(
             p,
             values,
             order,
@@ -792,7 +987,16 @@ impl PreparedFrobenius {
             fixed_sums,
             &rows.prepared,
             &admission,
-        )
+        )?;
+        phase(
+            context,
+            format!(
+                "evaluated the prepared Frobenius recurrence ({} masters, order {order}, elapsed_ms: {})",
+                self.source.matrix.len(),
+                clock.elapsed_ms()
+            ),
+        )?;
+        Ok(basis)
     }
 
     fn numerical_rows(
