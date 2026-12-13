@@ -778,8 +778,9 @@ fn idle_family_memos_above_the_memo_budget_are_dropped() {
 }
 
 /// Over the table's budget, an idle family's search memo goes before any
-/// graph: with room for both graphs and the searched family's memo but not
-/// the idle family's memo, the idle memo is dropped and both graphs stay.
+/// graph: with room for both graphs and the searched family's memo and
+/// front-end cache but not the idle family's memo, the idle memo is dropped
+/// with its family's front-end cache and both graphs stay.
 #[test]
 fn idle_memos_are_shed_before_graphs_are_evicted() {
     let inner = backend();
@@ -811,15 +812,19 @@ fn idle_memos_are_shed_before_graphs_are_evicted() {
     let graph = |entry: &Arc<DagEntry>| entry.current().unwrap().map_or(0, |dag| dag.bytes);
     let idle_memo = first.memo_bytes().unwrap();
     assert!(idle_memo > 0);
+    // Both families' front-end caches are charged (Review U).
+    assert!(first.family.bytes() > 0 && second.family.bytes() > 0);
     let room = graph(&first)
         + graph(&second)
         + first.predictor_bytes().unwrap()
         + second.predictor_bytes().unwrap()
-        + second.memo_bytes().unwrap();
-    // Room for everything but the idle family's memo.
+        + second.memo_bytes().unwrap()
+        + second.family.bytes();
+    // Room for everything but the idle family's memo and front-end cache.
     let dags = Arc::new(SymbolicDags::new(1, room));
     let (first, second) = run(&dags);
     assert!(first.memo.lock().unwrap().is_none());
+    assert_eq!(first.family.bytes(), 0, "the idle family's front end goes with its memo");
     assert!(first.current().unwrap().is_some());
     assert!(second.current().unwrap().is_some());
     assert!(second.memo.lock().unwrap().is_some());

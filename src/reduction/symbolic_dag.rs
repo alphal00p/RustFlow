@@ -811,7 +811,8 @@ impl SymbolicDags {
                 dag.is_some(),
                 dag.as_ref().map_or(0, |dag| dag.bytes)
                     + entry.predictor_bytes()?
-                    + entry.memo_bytes()?,
+                    + entry.memo_bytes()?
+                    + entry.family.bytes(),
             ))
         };
         let mut total = 0usize;
@@ -826,21 +827,26 @@ impl SymbolicDags {
             if Arc::ptr_eq(entry, keep) || entry.build.try_lock().is_err() {
                 continue;
             }
-            let bytes = entry.memo_bytes()?;
+            // The family's front-end cache is attached to its memo and goes
+            // with it.
+            let bytes = entry.memo_bytes()? + entry.family.bytes();
             if bytes > 0 {
                 memo_total += bytes;
                 memos.push((entry.memo_use.load(Ordering::Relaxed), entry.clone(), bytes));
             }
         }
         memos.sort_by_key(|(tick, _, _)| *tick);
+        let mut shed = false;
         for (_, entry, bytes) in memos {
             if memo_total <= self.memo_budget && total <= self.budget {
                 break;
             }
             if let Ok(_building) = entry.build.try_lock() {
                 entry.forget_memo()?;
+                entry.family.clear();
                 memo_total = memo_total.saturating_sub(bytes);
                 total = total.saturating_sub(bytes);
+                shed = true;
             }
         }
         let mut held = Vec::new();
@@ -868,9 +874,15 @@ impl SymbolicDags {
                 entry.family.clear();
                 total = total.saturating_sub(bytes);
                 evicted += usize::from(had);
+                shed = true;
             }
         }
         drop(entries);
+        // The envelope boxes kept between calls are process-wide and only
+        // save eliminations: they go whenever the table has to shed memory.
+        if shed {
+            crate::native::shed_kept_envelopes();
+        }
         self.record(|stats| {
             stats.bytes = total;
             stats.peak_bytes = stats.peak_bytes.max(total);

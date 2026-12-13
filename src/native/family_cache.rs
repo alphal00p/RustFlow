@@ -82,10 +82,19 @@ impl PhaseTimes {
     }
 }
 
+/// Bytes charged per recorded sector row count (a map entry).
+const ROW_ENTRY_BYTES: usize = 48;
+
 /// The reusable state of one family's native searches.
+///
+/// Its bytes ([`Self::bytes`]: the estimates its values were inserted with,
+/// plus the row counts) are charged to the fit's table of graphs with the
+/// family's search memo, and the whole cache is cleared when that memo is
+/// shed or the family's graph is evicted.
 #[derive(Default)]
 pub(crate) struct FamilyCache {
-    front: Mutex<Vec<(String, Opaque)>>,
+    /// Key, value and the bytes it was estimated to hold.
+    front: Mutex<Vec<(String, Opaque, usize)>>,
     /// An opaque slot for an incremental bounded envelope (its echelon kept
     /// across derivative rounds). Cleared with the rest of the cache.
     envelope: Mutex<Option<Opaque>>,
@@ -102,37 +111,50 @@ impl FamilyCache {
         let front = self.front.lock().ok()?;
         front
             .iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, value)| value.clone().downcast::<T>().ok())
+            .find(|(k, _, _)| k == key)
+            .and_then(|(_, value, _)| value.clone().downcast::<T>().ok())
     }
 
-    /// Cache `value` under `key` (replacing an earlier value of that key).
-    pub(crate) fn insert<T: Any + Send + Sync>(&self, key: String, value: Arc<T>) {
+    /// Cache `value` under `key` (replacing an earlier value of that key),
+    /// estimated to hold `bytes`.
+    pub(crate) fn insert<T: Any + Send + Sync>(&self, key: String, value: Arc<T>, bytes: usize) {
         let Ok(mut front) = self.front.lock() else {
             return;
         };
-        front.retain(|(k, _)| *k != key);
+        front.retain(|(k, _, _)| *k != key);
         if front.len() >= MAX_ENTRIES {
             front.remove(0);
         }
-        front.push((key, value));
+        front.push((key, value, bytes));
     }
 
-    /// The value under `key`, computed by `make` (outside the lock) and
-    /// cached if it is missing. `make` returning `None` caches nothing.
+    /// The value under `key`, computed by `make` (outside the lock) with its
+    /// estimated bytes and cached if it is missing. `make` returning `None`
+    /// caches nothing.
     pub(crate) fn get_or_try<T: Any + Send + Sync, E>(
         &self,
         key: &str,
-        make: impl FnOnce() -> Result<Option<Arc<T>>, E>,
+        make: impl FnOnce() -> Result<Option<(Arc<T>, usize)>, E>,
     ) -> Result<(Option<Arc<T>>, bool), E> {
         if let Some(value) = self.get::<T>(key) {
             return Ok((Some(value), true));
         }
         let made = make()?;
-        if let Some(value) = &made {
-            self.insert(key.to_owned(), value.clone());
+        if let Some((value, bytes)) = &made {
+            self.insert(key.to_owned(), value.clone(), *bytes);
         }
-        Ok((made, false))
+        Ok((made.map(|(value, _)| value), false))
+    }
+
+    /// The bytes the cache holds: its values' estimates and the row counts.
+    /// The envelope slot is charged by its user.
+    pub(crate) fn bytes(&self) -> usize {
+        let front = self
+            .front
+            .lock()
+            .map_or(0, |front| front.iter().map(|(k, _, bytes)| k.len() + bytes).sum());
+        let rows = self.rows.lock().map_or(0, |rows| rows.len() * ROW_ENTRY_BYTES);
+        front + rows
     }
 
     /// The slot an incremental envelope keeps its state in.
@@ -166,13 +188,20 @@ impl FamilyCache {
         self.rows.lock().ok()?.get(&sector).copied()
     }
 
-    /// Drop every cached value and the envelope state.
+    /// Drop every cached value, the envelope state, the recorded row counts
+    /// and the latest phase times.
     pub(crate) fn clear(&self) {
         if let Ok(mut front) = self.front.lock() {
             front.clear();
         }
         if let Ok(mut envelope) = self.envelope.lock() {
             *envelope = None;
+        }
+        if let Ok(mut rows) = self.rows.lock() {
+            rows.clear();
+        }
+        if let Ok(mut last) = self.last.lock() {
+            *last = None;
         }
     }
 
@@ -190,12 +219,12 @@ mod tests {
     #[test]
     fn typed_entries_hit_only_with_their_type_and_key() {
         let cache = FamilyCache::default();
-        cache.insert("a".into(), Arc::new(7usize));
+        cache.insert("a".into(), Arc::new(7usize), 100);
         assert_eq!(cache.get::<usize>("a").as_deref(), Some(&7));
         assert!(cache.get::<u32>("a").is_none());
         assert!(cache.get::<usize>("b").is_none());
         let (value, hit) = cache
-            .get_or_try::<usize, ()>("b", || Ok(Some(Arc::new(3))))
+            .get_or_try::<usize, ()>("b", || Ok(Some((Arc::new(3), 1000))))
             .unwrap();
         assert_eq!((value.as_deref(), hit), (Some(&3), false));
         let (value, hit) = cache
@@ -203,16 +232,22 @@ mod tests {
             .unwrap();
         assert_eq!((value.as_deref(), hit), (Some(&3), true));
         *cache.envelope_state().lock().unwrap() = Some(Arc::new(1u8));
+        cache.record_rows(0b101, 7);
+        cache.record(PhaseTimes::default());
+        assert_eq!(cache.bytes(), 1 + 100 + 1 + 1000 + ROW_ENTRY_BYTES);
         cache.clear();
         assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes(), 0);
         assert!(cache.envelope_state().lock().unwrap().is_none());
+        assert!(cache.rows_of(0b101).is_none());
+        assert!(cache.take_times().is_none());
     }
 
     #[test]
     fn the_oldest_entries_go_first() {
         let cache = FamilyCache::default();
         for i in 0..MAX_ENTRIES + 2 {
-            cache.insert(format!("{i}"), Arc::new(i));
+            cache.insert(format!("{i}"), Arc::new(i), 0);
         }
         assert_eq!(cache.len(), MAX_ENTRIES);
         assert!(cache.get::<usize>("0").is_none());

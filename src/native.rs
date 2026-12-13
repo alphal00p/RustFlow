@@ -598,6 +598,29 @@ fn admit_identity_seed<const N: usize>(
     pending.retain(|powers| !visited.contains(powers));
     Ok(())
 }
+/// An estimate of the bytes a family's source system holds: per term its
+/// slot shifts and per monomial its coefficient and exponents.
+fn source_bytes<const N: usize>(sources: &SourceSystem<N>) -> usize {
+    sources
+        .rows()
+        .iter()
+        .flatten()
+        .map(|term| {
+            64 + 4 * N
+                + (&term.coefficient)
+                    .into_iter()
+                    .map(|monomial| 24 + 2 * monomial.exponents.len())
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
+/// Drop the bounded envelope's boxes kept between calls: the fit's table of
+/// symbolic graphs shed memory.
+pub(crate) fn shed_kept_envelopes() {
+    envelope::kept::shed();
+}
+
 /// The pool for large envelope eliminations within a fit: `helpers + 1`
 /// threads, built once per process; `None` without helpers.
 fn envelope_pool(helpers: usize) -> Option<&'static rayon::ThreadPool> {
@@ -642,6 +665,7 @@ fn bounded_closure<const N: usize>(
     pending: &mut BTreeSet<[i16; N]>,
     presumed: &mut BTreeSet<[i16; N]>,
     parallel: envelope::Parallel<'_>,
+    workers: usize,
     context: &RunContext,
 ) -> Result<()> {
     let started = std::time::Instant::now();
@@ -677,6 +701,17 @@ fn bounded_closure<const N: usize>(
         }
         orders.insert(*sector, order);
     }
+    // Each elimination and formation pass is admitted by the fit's governor
+    // on this thread, which offers the pass's work to `parallel`'s pool and
+    // waits only for it; kept boxes are bounded by the fit's budget.
+    let govern = |bytes: usize| crate::governor::admit_build(context, || bytes);
+    let runtime = envelope::Runtime {
+        check: &|| context.cancellation.check(),
+        parallel,
+        workers,
+        govern: &govern,
+        kept_bytes: envelope::kept::cap(context.symbolic_dags().map(|d| d.governor().memory_budget())),
+    };
     let outcome = envelope::reduce(
         sources,
         &targets,
@@ -684,8 +719,7 @@ fn bounded_closure<const N: usize>(
         &orders,
         zero,
         envelope_options,
-        &|| context.cancellation.check(),
-        parallel,
+        &runtime,
         &mut |name| context.emit(Progress::Stage { name }),
     )?;
     match outcome {
@@ -1040,15 +1074,15 @@ fn solve<const N: usize>(
     };
     let mut times = PhaseTimes::default();
     let phase = std::time::Instant::now();
-    let build_sources = || -> Result<Option<Arc<SourceSystem<N>>>> {
-        Ok(Some(Arc::new(
-            SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz)
-                .map_err(native_error)?,
-        )))
+    let build_sources = || -> Result<Option<(Arc<SourceSystem<N>>, usize)>> {
+        let sources = SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz)
+            .map_err(native_error)?;
+        let bytes = source_bytes(&sources);
+        Ok(Some((Arc::new(sources), bytes)))
     };
     let (sources, sources_cached) = match &family_cache {
         Some(cache) => cache.get_or_try(&front_key("sources", ""), build_sources)?,
-        None => (build_sources()?, false),
+        None => (build_sources()?.map(|(sources, _)| sources), false),
     };
     let sources = sources.expect("built sources");
     times.sources_ms = phase.elapsed().as_millis();
@@ -1132,7 +1166,8 @@ fn solve<const N: usize>(
                 inconclusive: inconclusive.into(),
             });
             if let (Some(key), Some(cache)) = (&zero_key, &family_cache) {
-                cache.insert(key.clone(), census.clone());
+                let bytes = (census.zero.len() + census.inconclusive.len()) * N + 64;
+                cache.insert(key.clone(), census.clone(), bytes);
             }
             (census, false)
         }
@@ -1504,7 +1539,8 @@ fn solve<const N: usize>(
             // A cancelled census returned above; any other outcome is a
             // deterministic function of the key.
             if let (Some(key), Some(cache)) = (bank_key, &family_cache) {
-                cache.insert(key, Arc::new(bank.fresh()));
+                let bytes = bank.estimated_bytes();
+                cache.insert(key, Arc::new(bank.fresh()), bytes);
             }
             Some(bank)
         }
@@ -1618,6 +1654,11 @@ fn solve<const N: usize>(
                     pool.install(|| (0..n).into_par_iter().for_each(f));
                 }
                 (None, None) => (0..n).for_each(f),
+            },
+            match (&pool, dags.as_ref().map_or(0, |d| d.helpers())) {
+                (Some(pool), _) => pool.current_num_threads(),
+                (None, helpers) if envelope_pool(helpers).is_some() => helpers + 1,
+                _ => 1,
             },
             context,
         )?;

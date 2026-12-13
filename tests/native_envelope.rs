@@ -661,3 +661,228 @@ fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
     assert!(stages.iter().any(|s| s.starts_with("envelope: reusing the box")), "{stages:?}");
     assert_eq!(one, two);
 }
+
+// ---------------------------------------------------------------------------
+// Review W: kept-box key completeness.
+
+fn review_w_digest(reduction: &symbolica_amflow::reduction::Reduction) -> String {
+    let mut s = String::new();
+    for (target, rhs) in &reduction.rules {
+        s.push_str(&format!("{target:?}->{rhs:?}\n"));
+    }
+    format!("{} rules, {:x}", reduction.rules.len(), {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    })
+}
+
+fn review_w_run(family: &IntegralFamily, targets: &[Integral], bubble: bool, envelope: EnvelopeOptions) -> (String, Vec<String>, symbolica_amflow::reduction::Reduction) {
+    let (context, stages) = staged();
+    let backend = RustRedBackend {
+        envelope: Some(envelope),
+        bubble_subloops: bubble,
+        ..Default::default()
+    };
+    let actual = backend.reduce_at_epsilon(family, targets, &Rational::from((1, 10)), &context).unwrap();
+    (review_w_digest(&actual), stages.lock().unwrap().clone(), actual)
+}
+
+fn review_w_targets_sunrise() -> Vec<Integral> {
+    vec![Integral(vec![2, 2, 1, 0, 0]), Integral(vec![1, 2, 1, -1, 0]), Integral(vec![2, 1, 1, -1, -1])]
+}
+
+fn review_w_targets_banana() -> Vec<Integral> {
+    let mut raised = vec![1i16; 6];
+    raised.extend([0; 9]);
+    raised[0] = 2;
+    raised[1] = 2;
+    let mut numerator = vec![1i16; 6];
+    numerator.extend([0; 9]);
+    numerator[6] = -1;
+    vec![Integral(raised), Integral(numerator)]
+}
+
+/// Run alone in a fresh process: the bubble-off reduction from scratch.
+#[test]
+#[ignore = "review W: run alone"]
+fn review_w_fresh_bubble_off() {
+    for (name, family, targets) in [("sunrise", sunrise_with(23), review_w_targets_sunrise()), ("banana", banana(), review_w_targets_banana())] {
+        let (digest, stages, _) = review_w_run(&family, &targets, false, EnvelopeOptions::default());
+        eprintln!("REVIEWW fresh-off {name}: {digest}; reused={}", stages.iter().any(|s| s.contains("reusing the box")));
+    }
+}
+
+/// Run alone in a fresh process: bubble-on first, then bubble-off in the same
+/// process. If the kept-box key lacks the sector orders, the second call
+/// reuses the first call's box (eliminated in the bubble-permuted order).
+#[test]
+#[ignore = "review W: run alone"]
+fn review_w_bubble_on_then_off() {
+    for (name, family, targets) in [("sunrise", sunrise_with(23), review_w_targets_sunrise()), ("banana", banana(), review_w_targets_banana())] {
+        let (on, _, _) = review_w_run(&family, &targets, true, EnvelopeOptions::default());
+        let (digest, stages, _) = review_w_run(&family, &targets, false, EnvelopeOptions::default());
+        eprintln!("REVIEWW on {name}: {on}");
+        eprintln!("REVIEWW off-after-on {name}: {digest}; reused={}", stages.iter().any(|s| s.contains("reusing the box")));
+    }
+}
+
+/// Two loops with a massless one-loop bubble (k1, k1 + k2) inserted in a
+/// massive line: `Bubble::find` gives its sectors a tie permutation.
+fn review_w_bubble_family() -> IntegralFamily {
+    let gram = vec![vec![Atom::num(7)]];
+    let line = |loops: &[i64], external: &[i64], mass: i64| {
+        Propagator::quadratic(loops, external, Atom::num(mass), &gram).unwrap()
+    };
+    IntegralFamily {
+        name: "review_w_bubble".into(),
+        loops: vec!["k1".into(), "k2".into()],
+        external: vec!["p".into()],
+        external_gram: gram.clone(),
+        propagators: vec![
+            line(&[1, 0], &[0], 0),
+            line(&[1, 1], &[0], 0),
+            line(&[0, 1], &[0], 1),
+            line(&[0, 1], &[-1], 1),
+            line(&[1, 0], &[-1], 0),
+        ],
+        physical_propagators: 4,
+        epsilon: symbol!("review_w::bubble_eps"),
+        dimension: 4,
+    }
+}
+
+fn review_w_bubble_targets() -> Vec<Integral> {
+    vec![Integral(vec![2, 1, 1, 1, 0]), Integral(vec![1, 1, 2, 1, -1]), Integral(vec![1, 2, 1, 2, 0])]
+}
+
+#[test]
+#[ignore = "review W: run alone"]
+fn review_w_bubble_family_fresh() {
+    let f = review_w_bubble_family();
+    for masters in [false, true] {
+        for bubble in [false, true] {
+            let options = EnvelopeOptions { masters, ..Default::default() };
+            let (digest, stages, r) = review_w_run(&f, &review_w_bubble_targets(), bubble, options);
+            eprintln!("REVIEWW fresh bubble={bubble} masters={masters}: {digest}; reused={}", stages.iter().any(|s| s.contains("reusing the box")));
+            for (t, rhs) in &r.rules { eprintln!("REVIEWW   {t:?} -> {:?}", rhs.keys().collect::<Vec<_>>()); }
+        }
+    }
+}
+
+#[test]
+#[ignore = "review W: run alone"]
+fn review_w_bubble_family_on_then_off() {
+    let f = review_w_bubble_family();
+    for masters in [false, true] {
+        let options = EnvelopeOptions { masters, ..Default::default() };
+        let _ = review_w_run(&f, &review_w_bubble_targets(), true, options.clone());
+        let (digest, stages, r) = review_w_run(&f, &review_w_bubble_targets(), false, options);
+        eprintln!("REVIEWW off-after-on masters={masters}: {digest}; reused={}", stages.iter().any(|s| s.contains("reusing the box")));
+        for (t, rhs) in &r.rules { eprintln!("REVIEWW   {t:?} -> {:?}", rhs.keys().collect::<Vec<_>>()); }
+    }
+}
+
+/// The paper's two-loop family (`benchmarks::paper_two_loop`) at `s`
+/// instead of 30, with an auxiliary mass `eta`: the bubble permutation of its
+/// five-line sector changes that sector's order (Review W's
+/// `review_w_paper_bubble_permutation_changes_the_order`). Kept boxes are
+/// keyed by the IBP rows' structure, not by symbol names, so only another `s`
+/// gives another family's boxes.
+fn paper_bubble_family(s: i64, eta: Symbol) -> IntegralFamily {
+    let (s, t, m) = (Atom::num(s), Atom::num((-10, 3)), Atom::num(1));
+    let a = s.clone() / Atom::num(2);
+    let b = (&t - &m) / Atom::num(2);
+    let c = (-&s - &t + &m) / Atom::num(2);
+    let gram = vec![
+        vec![Atom::new(), a.clone(), b.clone()],
+        vec![a, Atom::new(), c.clone()],
+        vec![b, c, m.clone()],
+    ];
+    let routing = [
+        ([1, 0], [0, 0, 0], 0),
+        ([1, 0], [1, 0, 0], 0),
+        ([1, 0], [1, 1, 0], 0),
+        ([0, 1], [0, 0, 0], 0),
+        ([0, 1], [0, 0, 1], 1),
+        ([0, 1], [-1, -1, 0], 0),
+        ([1, 1], [0, 0, 0], 0),
+        ([1, 0], [0, 0, -1], 0),
+        ([0, 1], [1, 0, 0], 0),
+    ];
+    let family = IntegralFamily {
+        name: "native_envelope_paper_tt".into(),
+        loops: vec!["l1".into(), "l2".into()],
+        external: vec!["p1".into(), "p2".into(), "p3".into()],
+        propagators: routing
+            .iter()
+            .map(|(l, e, m)| Propagator::quadratic(l, e, Atom::num(*m), &gram).unwrap())
+            .collect(),
+        external_gram: gram,
+        physical_propagators: 7,
+        epsilon: symbol!("native_envelope::paper_eps"),
+        dimension: 4,
+    };
+    family.deform(eta, &MassMode::Auto).unwrap().0
+}
+
+/// Review W B1: a box kept from a call with `bubble_subloops` (sectors
+/// ordered by their bubble permutations) is never reused, nor extended, by a
+/// call without them, whose solvers order those sectors differently: the
+/// call without them reuses and extends boxes exactly as often as the same
+/// call on a fresh twin family (its own boxes of earlier native calls only);
+/// a call with the same orders still reuses its box. Every reduction is the
+/// closure's.
+#[test]
+fn a_box_kept_with_bubble_orders_is_not_reused_without_them() {
+    let targets = vec![
+        Integral(vec![0, 0, 2, 1, 1, 1, 1, 0, 0]),
+        Integral(vec![0, 0, 1, 1, 1, 2, 1, 0, 0]),
+        Integral(vec![0, 0, 1, 1, 1, 1, 1, -1, 0]),
+    ];
+    let epsilon = Rational::from((1, 10));
+    let eta = symbol!("native_envelope::b1_eta");
+    for (s, twin, per_sector) in [(41, 42, false), (43, 44, true)] {
+        let family = paper_bubble_family(s, eta);
+        let closure = RustRedBackend {
+            bubble_subloops: false,
+            ..Default::default()
+        }
+        .reduce_at_epsilon(&family, &targets, &epsilon, &RunContext::default())
+        .unwrap();
+        let options = EnvelopeOptions {
+            per_sector,
+            ..Default::default()
+        };
+        let reused = |stages: &[String]| {
+            stages
+                .iter()
+                .filter(|s| s.contains("reusing the box") || s.starts_with("envelope: extending a box kept"))
+                .count()
+        };
+        let (_, fresh, _) = review_w_run(&paper_bubble_family(twin, eta), &targets, false, options.clone());
+        let (_, on, _) = review_w_run(&family, &targets, true, options.clone());
+        assert!(on.iter().any(|s| s.starts_with("envelope dots")), "{on:?}");
+        let (_, off, actual) = review_w_run(&family, &targets, false, options.clone());
+        assert_eq!(
+            reused(&off),
+            reused(&fresh),
+            "per_sector={per_sector}: a bubble-ordered box was reused: {off:?} / fresh {fresh:?}"
+        );
+        assert!(!off.iter().any(|s| s.contains("declined")), "{off:?}");
+        for target in &targets {
+            let a = closure.expand(target).unwrap();
+            let b = actual.expand(target).unwrap();
+            assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
+            for (master, c) in &a {
+                assert!((c - &b[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+            }
+        }
+        // The same orders again: the default mode reuses the box as it is.
+        if !per_sector {
+            let (_, again, _) = review_w_run(&family, &targets, false, options);
+            assert!(again.iter().any(|s| s.contains("reusing the box")), "{again:?}");
+        }
+    }
+}

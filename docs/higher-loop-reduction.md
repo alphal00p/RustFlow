@@ -142,6 +142,27 @@ masters. With sector routes enabled, four-loop coefficients are bit-identical
 with and without raw frontier pruning; without sector routes, D187's nonzero
 parts agree to 62 digits (beyond the 20 verified digits).
 
+## Memory budget, shared graph table and front-end cache
+
+A fit's memory budget (the request's `memory_budget`, else
+`RUSTFLOW_MEMORY_BUDGET`, else 512 MiB) admits its heavy phases, and when the
+request or the environment sets it below 4 GiB it also sizes the fit's table
+of shared symbolic graphs (`symbolic_dag::table_limits`): one concurrent raw
+search per 512 MiB of the budget (at least one, at most four) and a
+retained-graph budget equal to the budget, clamped to 256 MiB to 4 GiB. With
+the default budget, with `off`/`0`, or with 4 GiB or more, the table keeps
+four searches and 4 GiB. Only scheduling and eviction change; every graph
+computes the same values.
+
+Each family's front-end cache (`native::FamilyCache`: source system, zero
+census, symmetry bank and census, recorded sector row counts) is charged to
+the table with the family's search memo, at the estimate it was inserted with,
+and is cleared whole (row counts and the latest phase times included) when
+that memo is shed for the memo budget, when the table releases its idle
+memos, and when the family's graph is evicted. A family searched again after
+that rebuilds its front end. Lazy fixed rays (`RUSTFLOW_LAZY_RAYS=1`) stay off
+by default: they move D187's fitted ε^-1 and ε^0 in their last digits.
+
 ## Bounded closure (`envelope`)
 
 The level loop reduces its targets by searching every integral on the
@@ -245,11 +266,31 @@ where they apply. The reduction identity and native checkpoint stage keys carry
 
 Eliminated boxes are kept between the calls of one process, up to 1 GiB of
 them (least recently used out first; a 2,057,880-row box of D2302 holds about
-0.3 GB). A later call on the same family (the same source rows and zero
-sectors) that needs the very same box, over the same sectors and bounds, reuses
-it as it is (`envelope: reusing the box ...`): that is the elimination it would
-do itself, so rules and leaves are unchanged. D2302's boundary family solves
-its 1,228,920-row box twice, for two target sets.
+0.3 GB), or half the fit's memory budget when the request or
+`RUSTFLOW_MEMORY_BUDGET` sets one below 2 GiB; every kept box is dropped when
+the fit's table of symbolic graphs sheds memory (idle search memos or graphs).
+A later call on the same family (the same source rows and zero sectors, hashed
+by streaming the rows' debug form; that form numbers the parameters instead of
+naming them, so two families that differ only in their symbols' names share
+boxes, which is sound: a box is the modular elimination of the very same rows,
+and every call replays its own exact rows) that needs the very same box, over the same
+sectors and bounds and with every sector ordered as its own solvers order it,
+reuses it as it is (`envelope: reusing the box ...`): that is the elimination
+it would do itself, so rules and leaves are unchanged. D2302's boundary family
+solves its 1,228,920-row box twice, for two target sets. A box is kept only
+once its exact replay succeeded. A box eliminated in other sector orders (with
+`bubble_subloops` on where this call has it off, or the reverse) is never
+reused or extended: its pivots descend in their own order, which need not be
+this call's, and a box being extended in another order declines the envelope
+(Review W, B1; test `a_box_kept_with_bubble_orders_is_not_reused_without_them`).
+
+Within a fit, each elimination pass and each formation pass of the exact
+replay is admitted by the fit's memory governor (`governor::admit_build`) with
+an estimate of its pivot table (12 bytes per entry of the rows), one sparse
+accumulator per worker and its column maps; it is asked on the thread that
+offers the pass's work and held only while that work runs, so it never waits
+inside another governed wait. The exact replay checks for cancellation before
+every row and every 64 subtractions of a row.
 
 With `per_sector`, every sector has its own bounds on dots and rank:
 * a box is widened only in the sectors of the leaves outside it or on a
@@ -262,7 +303,11 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   in 1.9 s. With the subsectors, the widened check box has 668,950 equations
   (pivots 10.2 s, 54,093 exact rows in 62.7 s);
 * the `masters` check adds its dot only in the leaves' sectors and their
-  subsectors, the only seeds whose rows can reach them;
+  subsectors. Rows of supersectors' seeds can reach a leaf too, so this check
+  is a weaker, conservative filter, not equivalent to the global check: a leaf
+  that the global check box would reduce through a supersector's rows may be
+  kept as a master. That only enlarges the basis; reductions and flows stay
+  exact;
 * every later box eliminates only its new seeds' rows on top of the pivots of
   the box before, and a later call starts from a kept box inside its own box
   (over a subset of its sectors, within its bounds: `envelope: extending a box
@@ -279,7 +324,10 @@ the final box; only intermediate pivot rows, and so the rules, can differ. New
 integrals take their place in the solvers' order and the columns are
 renumbered, which keeps every pivot sorted. A kept leaf that a larger box would
 reduce stays a master, exactly as with the global check: the reductions and the
-flow stay exact.
+flow stay exact. Which kept box a call extends depends on what earlier calls of
+the process left in the cache, so with `per_sector` the intermediate rules of
+one call can differ between runs (with cache state); its leaves and final
+target reductions do not.
 
 Measured (16 workers, unlocked unless stated):
 

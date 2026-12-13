@@ -431,6 +431,13 @@ impl Bank {
         Ok(count)
     }
 
+    /// A rough estimate of the bytes the maps and the census hold, for the
+    /// family cache's charge: a compiled route or automorphism per census
+    /// member and per map (a few KiB each).
+    pub fn estimated_bytes(&self) -> usize {
+        4096 * (self.maps.len() + self.statistics.census_sectors) + 1024
+    }
+
     /// This bank with its per-solve counters restarted (discovery and census
     /// statistics kept), sharing its maps and census.
     pub fn fresh(&self) -> Self {

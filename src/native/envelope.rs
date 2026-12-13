@@ -1,4 +1,4 @@
-//! A bounded closure: one Laporta system over a fixed seed envelope instead
+//! A boundd closure: one Laporta system over a fixed seed envelope instead
 //! of the RHS closure of the level loop (opt-in, [`EnvelopeOptions`]).
 //!
 //! The level loop reduces its targets by searching every integral on the
@@ -837,8 +837,32 @@ struct Context<'a, const N: usize> {
     sources: &'a SourceSystem<N>,
     rows: Rows<N>,
     orders: &'a HashMap<[bool; N], IntegralOrder<N>>,
-    check: &'a dyn Fn() -> Result<()>,
+    check: &'a (dyn Fn() -> Result<()> + Sync),
     parallel: Parallel<'a>,
+    /// Threads `parallel` runs on (for the governed estimates).
+    workers: usize,
+    govern: Govern<'a>,
+}
+
+/// Admit a heavy phase of the envelope (an elimination or a formation pass)
+/// with the working set it estimates, in bytes: within a fit the fit's
+/// [`crate::governor::admit_build`] (which admits estimates below
+/// [`crate::governor::LARGE_BUILD`] at once), `Ok(None)` outside one. It is
+/// called on the thread that offers the phase's parallel work, before that
+/// work starts, and the reservation is held only while it runs: the
+/// envelope's workers never wait for the governor, a lock or another build.
+pub(super) type Govern<'a> = &'a dyn Fn(usize) -> Result<Option<crate::governor::Reservation>>;
+
+/// The governed estimate of one elimination or formation pass: the pivot
+/// table (12 bytes per entry; `entries` is the rows' own entries, which every
+/// pivot, a reduced row, rarely exceeds), one sparse accumulator per worker
+/// (8-byte values plus bitsets per unknown) and the column maps (`keys`,
+/// `ids`, origins: about 64 bytes per unknown).
+fn elimination_bytes(entries: usize, unknowns: usize, workers: usize) -> usize {
+    entries
+        .saturating_mul(12)
+        .saturating_add(unknowns.saturating_mul(9).saturating_mul(workers.max(1) + 1))
+        .saturating_add(unknowns.saturating_mul(64))
 }
 
 /// The modular source rows of a family, instantiated at seeds.
@@ -1003,6 +1027,15 @@ impl<const N: usize> IncrementalEnvelope<N> {
     /// Eliminate the rows of `seeds` on top of the pivots so far. `Err`
     /// names a row that leaves the box's sectors (the state is then unusable).
     fn extend(&mut self, cx: &Context<'_, N>, seeds: Vec<[i16; N]>) -> Result<std::result::Result<(), String>> {
+        // Every pivot so far descends in the order it was eliminated in. A
+        // sector whose order changed (another `bubble_subloops` setting, say)
+        // would give rules that do not descend in this call's solvers' order:
+        // decline instead of keeping the old order.
+        if let Some(sector) = order_conflict(&self.orders, cx.orders) {
+            return Ok(Err(format!(
+                "the box being extended orders sector {sector:?} differently from this call's solvers"
+            )));
+        }
         for (sector, order) in cx.orders {
             self.orders.entry(*sector).or_insert_with(|| order.clone());
         }
@@ -1116,6 +1149,13 @@ impl<const N: usize> IncrementalEnvelope<N> {
         let parallel = forced.is_some() || row_count >= PARALLEL_ROWS;
         let window = forced.unwrap_or(if parallel { PARALLEL_WINDOW } else { row_count.max(1) });
         let accumulators = Accumulators::new(self.unknowns());
+        let new_entries: usize = metas.iter().map(|m| m.len as usize).sum();
+        let workers = if parallel { cx.workers } else { 1 };
+        let _admitted = (cx.govern)(elimination_bytes(
+            self.table.entries.saturating_add(new_entries),
+            self.unknowns(),
+            workers,
+        ))?;
         let started = Instant::now();
         let base = self.rows;
         let mut start = 0usize;
@@ -1200,6 +1240,8 @@ impl<const N: usize> IncrementalEnvelope<N> {
         structural: &[bool],
     ) -> Result<std::result::Result<BTreeMap<u32, Vec<u32>>, String>> {
         let accumulators = Accumulators::new(self.unknowns());
+        // A formation pass holds no pivots of its own: accumulators and maps.
+        let _admitted = (cx.govern)(elimination_bytes(0, self.unknowns(), cx.workers))?;
         let rows = &cx.rows;
         let mut formation: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         let mut frontier: Vec<u32> = (0..self.unknowns() as u32)
@@ -1238,6 +1280,17 @@ impl<const N: usize> IncrementalEnvelope<N> {
         }
         Ok(Ok(formation))
     }
+}
+
+/// A sector both maps order, ordered differently by them.
+fn order_conflict<const N: usize>(
+    own: &HashMap<[bool; N], IntegralOrder<N>>,
+    orders: &HashMap<[bool; N], IntegralOrder<N>>,
+) -> Option<[bool; N]> {
+    orders
+        .iter()
+        .find(|(sector, order)| own.get(*sector).is_some_and(|own| own != *order))
+        .map(|(sector, _)| *sector)
 }
 
 // ---------------------------------------------------------------------------
@@ -1444,29 +1497,40 @@ fn exact_pivots<const N: usize>(
     let mut pivots: HashMap<u32, Vec<(u32, Coefficient)>> = HashMap::with_capacity(order.len());
     for level in levels {
         (cx.check)()?;
-        let replay = |lead: u32| -> std::result::Result<Vec<(u32, Coefficient)>, String> {
+        // Each row checks for cancellation as it starts and every 64
+        // subtractions: one depth can hold thousands of rows, and a long
+        // exact formation can run for minutes (D2302).
+        type Exact = std::result::Result<Vec<(u32, Coefficient)>, String>;
+        let replay = |lead: u32| -> Result<Exact> {
+            (cx.check)()?;
             let (seed, template) = state.origin[lead as usize];
-            let mut row = exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template))?;
-            for &used in &formation[&lead] {
+            let mut row = match exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template)) {
+                Ok(row) => row,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            for (step, &used) in formation[&lead].iter().enumerate() {
+                if step % 64 == 63 {
+                    (cx.check)()?;
+                }
                 match row.first() {
                     Some(&(head, _)) if head == used => {}
                     _ => {
-                        return Err(format!(
+                        return Ok(Err(format!(
                             "the exact row for modular lead {:?} leaves its modular formation",
                             state.keys[lead as usize]
-                        ));
+                        )));
                     }
                 }
                 row = subtract_exact(row, &pivots[&used]);
             }
             let Some(&(head, _)) = row.first() else {
-                return Err(format!("the exact row for modular lead {:?} vanishes", state.keys[lead as usize]));
+                return Ok(Err(format!("the exact row for modular lead {:?} vanishes", state.keys[lead as usize])));
             };
             if head != lead {
-                return Err(format!(
+                return Ok(Err(format!(
                     "the exact row for modular lead {:?} leads with {:?}",
                     state.keys[lead as usize], state.keys[head as usize]
-                ));
+                )));
             }
             let scale = row[0].1.clone();
             for entry in row.iter_mut() {
@@ -1480,14 +1544,14 @@ fn exact_pivots<const N: usize>(
                     .zip(&row)
                     .all(|((&c, &v), b)| c == b.0 && exact.value_of(&b.1) == Some(v));
             if !same {
-                return Err(format!(
+                return Ok(Err(format!(
                     "the exact pivot of {:?} differs from its modular image",
                     state.keys[lead as usize]
-                ));
+                )));
             }
-            Ok(row)
+            Ok(Ok(row))
         };
-        let results: Vec<std::result::Result<Vec<(u32, Coefficient)>, String>> = if level.len() < 4 {
+        let results: Vec<Result<Exact>> = if level.len() < 4 {
             level.iter().map(|&lead| replay(lead)).collect()
         } else {
             chunked(cx.parallel, level.len(), 1, &|range| range.map(|k| replay(level[k])).collect::<Vec<_>>())
@@ -1496,7 +1560,7 @@ fn exact_pivots<const N: usize>(
                 .collect()
         };
         for (&lead, result) in level.iter().zip(results) {
-            match result {
+            match result? {
                 Ok(row) => {
                     pivots.insert(lead, row);
                 }
@@ -1533,14 +1597,43 @@ fn exact_pivots<const N: usize>(
 /// elimination it would do itself; with `per_sector` one over a subset of
 /// its sectors as the start of its incremental elimination. A box's pivot
 /// table is small (D2302's 2,057,880-row box: 5.8 million entries), so up to
-/// `KEPT_BYTES` of them are kept, least recently used first out.
-mod kept {
+/// `KEPT_BYTES` of them are kept, least recently used first out (at most
+/// half the fit's memory budget when the request or the environment sets
+/// one, [`cap`]), and all are dropped when the fit's table of symbolic
+/// graphs sheds memory ([`shed`]).
+///
+/// A box is taken only when every one of its sectors has the order this call
+/// gives it: a box eliminated in another order (another `bubble_subloops`
+/// setting) has pivots that need not descend in this call's solvers' order.
+pub(super) mod kept {
     use super::{Budgets, IncrementalEnvelope};
+    use rustred::solver::IntegralOrder;
     use std::any::Any;
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    const KEPT_BYTES: usize = 1 << 30;
+    pub(crate) const KEPT_BYTES: usize = 1 << 30;
     const KEPT_ENTRIES: usize = 16;
+
+    /// The kept boxes' byte bound for a fit with the memory budget `budget`:
+    /// [`KEPT_BYTES`], or half a budget the request or environment set if
+    /// that is less.
+    pub(crate) fn cap(budget: Option<crate::MemoryBudget>) -> usize {
+        match budget {
+            Some(budget) if budget.source != crate::MemoryBudgetSource::Default && budget.bytes > 0 => {
+                KEPT_BYTES.min(budget.bytes / 2)
+            }
+            _ => KEPT_BYTES,
+        }
+    }
+
+    /// Whether `state` orders each of its sectors as `orders` does.
+    fn same_orders<const N: usize>(
+        state: &IncrementalEnvelope<N>,
+        orders: &HashMap<[bool; N], IntegralOrder<N>>,
+    ) -> bool {
+        state.orders.iter().all(|(sector, order)| orders.get(sector) == Some(order))
+    }
 
     struct Kept<const N: usize> {
         family: [u8; 32],
@@ -1572,11 +1665,16 @@ mod kept {
         family: &[u8; 32],
         sectors: &[[bool; N]],
         budgets: &Budgets,
+        orders: &HashMap<[bool; N], IntegralOrder<N>>,
     ) -> Option<Arc<IncrementalEnvelope<N>>> {
         with(|clock, entries| {
             entries.iter_mut().find_map(|entry| {
                 let kept = entry.kept.downcast_ref::<Kept<N>>()?;
-                (!kept.incremental && &kept.family == family && kept.sectors == sectors && &kept.budgets == budgets)
+                (!kept.incremental
+                    && &kept.family == family
+                    && kept.sectors == sectors
+                    && &kept.budgets == budgets
+                    && same_orders(&kept.state, orders))
                     .then(|| {
                         entry.used = *clock;
                         Arc::clone(&kept.state)
@@ -1595,6 +1693,7 @@ mod kept {
         family: &[u8; 32],
         sectors: &[[bool; N]],
         budgets: &Budgets,
+        orders: &HashMap<[bool; N], IntegralOrder<N>>,
     ) -> Option<(IncrementalEnvelope<N>, Vec<[bool; N]>, Budgets)> {
         with(|_, entries| {
             let inside = |kept: &Kept<N>| {
@@ -1610,8 +1709,11 @@ mod kept {
                 .enumerate()
                 .filter_map(|(index, entry)| {
                     let kept = entry.kept.downcast_ref::<Kept<N>>()?;
-                    (&kept.family == family && Arc::strong_count(&kept.state) == 1 && inside(kept))
-                        .then_some((kept.state.rows, index))
+                    (&kept.family == family
+                        && Arc::strong_count(&kept.state) == 1
+                        && inside(kept)
+                        && same_orders(&kept.state, orders))
+                    .then_some((kept.state.rows, index))
                 })
                 .max()?
                 .1;
@@ -1627,16 +1729,18 @@ mod kept {
         })
     }
 
-    /// Keep a box; the least recently used go first past the bounds.
+    /// Keep a box; the least recently used go first past the bounds (at
+    /// most 16 boxes and `cap` bytes).
     pub(super) fn store<const N: usize>(
         family: [u8; 32],
         sectors: Vec<[bool; N]>,
         budgets: Budgets,
         incremental: bool,
         state: Arc<IncrementalEnvelope<N>>,
+        cap: usize,
     ) {
         let bytes = state.bytes();
-        if bytes > KEPT_BYTES {
+        if bytes > cap {
             return;
         }
         with(|clock, entries| {
@@ -1651,24 +1755,89 @@ mod kept {
                     state,
                 }),
             });
-            while entries.len() > KEPT_ENTRIES || entries.iter().map(|e| e.bytes).sum::<usize>() > KEPT_BYTES {
-                let oldest = (0..entries.len()).min_by_key(|&i| entries[i].used).expect("an entry");
-                entries.swap_remove(oldest);
-            }
+            trim(entries, cap);
         });
+    }
+
+    /// Drop the least recently used entries while there are more than
+    /// [`KEPT_ENTRIES`] or they hold more than `cap` bytes.
+    fn trim(entries: &mut Vec<Entry>, cap: usize) {
+        while entries.len() > KEPT_ENTRIES || entries.iter().map(|e| e.bytes).sum::<usize>() > cap {
+            let oldest = (0..entries.len()).min_by_key(|&i| entries[i].used).expect("an entry");
+            entries.swap_remove(oldest);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kept_boxes_are_bounded_by_count_and_bytes_least_recent_first() {
+            let entry = |used: u64, bytes: usize| Entry {
+                used,
+                bytes,
+                kept: Box::new(()),
+            };
+            let mut entries: Vec<Entry> = (0..20).map(|i| entry(i, 1)).collect();
+            trim(&mut entries, usize::MAX);
+            assert_eq!(entries.len(), KEPT_ENTRIES);
+            assert!(entries.iter().all(|e| e.used >= 4));
+            let mut entries = vec![entry(5, 400), entry(2, 300), entry(9, 500)];
+            trim(&mut entries, 900);
+            let mut left: Vec<u64> = entries.iter().map(|e| e.used).collect();
+            left.sort_unstable();
+            assert_eq!(left, vec![5, 9]);
+            trim(&mut entries, 100);
+            assert!(entries.is_empty());
+        }
+
+        #[test]
+        fn the_cap_is_half_a_set_budget_and_at_most_one_gibibyte() {
+            use crate::{MemoryBudget, MemoryBudgetSource as Source};
+            let budget = |bytes, source| Some(MemoryBudget { bytes, source });
+            assert_eq!(cap(None), KEPT_BYTES);
+            assert_eq!(cap(budget(512 << 20, Source::Default)), KEPT_BYTES);
+            assert_eq!(cap(budget(0, Source::Request)), KEPT_BYTES);
+            assert_eq!(cap(budget(5 << 30, Source::Environment)), KEPT_BYTES);
+            assert_eq!(cap(budget(1 << 30, Source::Request)), 512 << 20);
+        }
+    }
+
+    /// Drop every kept box (the fit's table of graphs shed memory). A box
+    /// another call holds lives on until that call drops it.
+    pub(crate) fn shed() {
+        with(|_, entries| entries.clear());
     }
 }
 
 /// One family's identity for kept boxes: its source rows (with their
-/// coefficients at this call's parameters) and zero sectors.
+/// coefficients at this call's parameters) and zero sectors. The rows'
+/// debug form is streamed into the hash, never built as one string.
 fn fingerprint<const N: usize>(sources: &SourceSystem<N>, zero: &[[bool; N]]) -> [u8; 32] {
+    use std::io::Write as _;
     let mut zero = zero.to_vec();
     zero.sort_unstable();
-    *blake3::hash(format!("envelope-box-v1:{sources:?}:{zero:?}").as_bytes()).as_bytes()
+    let mut hasher = blake3::Hasher::new();
+    // Writing to a hasher cannot fail.
+    let _ = write!(hasher, "envelope-box-v1:{sources:?}:{zero:?}");
+    *hasher.finalize().as_bytes()
 }
 
 // ---------------------------------------------------------------------------
 // The bounded closure.
+
+/// What an envelope runs with: cancellation, its workers, the fit's memory
+/// governor and the byte bound of the boxes kept between calls.
+pub(super) struct Runtime<'a> {
+    pub check: &'a (dyn Fn() -> Result<()> + Sync),
+    pub parallel: Parallel<'a>,
+    /// Threads `parallel` runs on.
+    pub workers: usize,
+    pub govern: Govern<'a>,
+    /// See [`kept::cap`].
+    pub kept_bytes: usize,
+}
 
 /// Reduce `targets` (concrete, in nonzero sectors) over the seed envelope of
 /// `options`. `orders` holds the order of every sector in `sectors`.
@@ -1680,8 +1849,7 @@ pub(super) fn reduce<const N: usize>(
     orders: &HashMap<[bool; N], IntegralOrder<N>>,
     zero: &[[bool; N]],
     options: &EnvelopeOptions,
-    check: &dyn Fn() -> Result<()>,
-    parallel: Parallel<'_>,
+    runtime: &Runtime<'_>,
     emit: &mut dyn FnMut(String) -> Result<()>,
 ) -> Result<Outcome<N>> {
     if targets.is_empty() {
@@ -1708,8 +1876,10 @@ pub(super) fn reduce<const N: usize>(
             zero: zero.iter().copied().collect(),
         },
         orders,
-        check,
-        parallel,
+        check: runtime.check,
+        parallel: runtime.parallel,
+        workers: runtime.workers,
+        govern: runtime.govern,
     };
     let templates = cx.rows.templates.len() as u128;
     let tops: HashSet<[bool; N]> = targets.iter().map(|t| t.map(|n| n > 0)).collect();
@@ -1730,7 +1900,7 @@ pub(super) fn reduce<const N: usize>(
     // earlier call over a subset of the sectors. Otherwise each box's own.
     let mut owned: Option<IncrementalEnvelope<N>> = None;
     let mut shared: Option<Arc<IncrementalEnvelope<N>>> = None;
-    if per_sector && let Some((state, old_sectors, old_budgets)) = kept::take::<N>(&family, sectors, &budgets) {
+    if per_sector && let Some((state, old_sectors, old_budgets)) = kept::take::<N>(&family, sectors, &budgets, orders) {
         let mut held = vec![None; sectors.len()];
         for (sector, budget) in old_sectors.iter().zip(&old_budgets) {
             let index = index_of[sector];
@@ -1747,6 +1917,8 @@ pub(super) fn reduce<const N: usize>(
         solved = Some(held);
         owned = Some(state);
     }
+    // Default mode: the boxes this call eliminated, kept after its replay.
+    let mut unkept: Vec<(Budgets, Arc<IncrementalEnvelope<N>>)> = Vec::new();
     let mut widenings = 0u8;
     // With `masters`: the leaves of the last box before its one-dot check.
     let mut checked: Option<HashSet<[i16; N]>> = None;
@@ -1769,7 +1941,7 @@ pub(super) fn reduce<const N: usize>(
             )));
         }
         let previous = if per_sector { solved.as_deref() } else { None };
-        let reuse = if per_sector { None } else { kept::find::<N>(&family, sectors, &budgets) };
+        let reuse = if per_sector { None } else { kept::find::<N>(&family, sectors, &budgets, orders) };
         let seeds = if reuse.is_some() { Vec::new() } else { seeds(sectors, &budgets, previous) };
         let new_equations = seeds.len() as u128 * templates;
         if reuse.is_some() {
@@ -1810,7 +1982,9 @@ pub(super) fn reduce<const N: usize>(
                 return Ok(Outcome::Declined(reason));
             }
             let state = Arc::new(state);
-            kept::store(family, sectors.to_vec(), budgets.clone(), false, Arc::clone(&state));
+            // Kept only once a replay succeeded (below): a box whose exact
+            // replay declines would decline again for every later call.
+            unkept.push((budgets.clone(), Arc::clone(&state)));
             shared = Some(state);
         }
         let modular: &IncrementalEnvelope<N> = match (&owned, &shared) {
@@ -1923,7 +2097,13 @@ pub(super) fn reduce<const N: usize>(
         // either: derivatives add dots, and a leaf a larger box reduces would
         // otherwise bring its derivatives into the basis too. With
         // `per_sector` the dot is added only in the leaves' sectors and their
-        // subsectors: rows of other sectors' seeds cannot reach them.
+        // subsectors. Rows of supersectors' seeds can reach a leaf as well,
+        // so this check is weaker than the global one, not equivalent to it:
+        // a leaf the global check box would reduce through a supersector's
+        // rows may pass it. That is sound, as a kept master that a larger
+        // search would reduce only enlarges the basis; and the leaves it keeps
+        // are still leaves of a box that holds every row of their own
+        // sectors one dot higher.
         if options.masters && checked.is_none() {
             let mut next = budgets.clone();
             let leaf_sectors: HashSet<[bool; N]> = leaf_powers.iter().map(|p| p.map(|n| n > 0)).collect();
@@ -2034,7 +2214,10 @@ pub(super) fn reduce<const N: usize>(
             depths
         );
         if per_sector && let Some(state) = owned.take() {
-            kept::store(family, sectors.to_vec(), budgets.clone(), true, Arc::new(state));
+            kept::store(family, sectors.to_vec(), budgets.clone(), true, Arc::new(state), runtime.kept_bytes);
+        }
+        for (budgets, state) in unkept {
+            kept::store(family, sectors.to_vec(), budgets, false, state, runtime.kept_bytes);
         }
         return Ok(Outcome::Reduced {
             batch: RawBatch {
@@ -2439,5 +2622,454 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Review W adversarial tests.
+
+    fn pool4() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap()
+    }
+
+    fn assert_clean(acc: &Accumulator) {
+        assert!(acc.values.iter().all(|&v| v == 0), "stale values");
+        assert!(acc.bits.iter().chain(&acc.summary).chain(&acc.top).all(|&w| w == 0), "stale bits");
+    }
+
+    /// Sequential merge-copy reference that starts from given pivots.
+    fn sequential_from(
+        mut pivots: Vec<Option<Vec<(u32, u64)>>>,
+        rows: &[Vec<(u32, u64)>],
+    ) -> (Vec<Option<Vec<(u32, u64)>>>, Vec<Vec<u32>>, Vec<usize>) {
+        let unknowns = pivots.len();
+        let mut formation: Vec<Vec<u32>> = vec![Vec::new(); unknowns];
+        let mut row_of: Vec<usize> = vec![usize::MAX; unknowns];
+        for (index, row) in rows.iter().enumerate() {
+            let mut row = row.clone();
+            let mut used = Vec::new();
+            loop {
+                let Some(&(lead, c)) = row.first() else { break };
+                let Some(p) = pivots[lead as usize].clone() else { break };
+                used.push(lead);
+                let mut m: BTreeMap<u32, u64> = row[1..].iter().copied().collect();
+                for &(k, v) in &p[1..] {
+                    let e = m.entry(k).or_insert(0);
+                    *e = sub(*e, mul(c, v));
+                }
+                row = m.into_iter().filter(|e| e.1 != 0).collect();
+            }
+            if let Some(&(lead, c)) = row.first() {
+                let s = inv(c);
+                row.iter_mut().for_each(|e| e.1 = mul(e.1, s));
+                pivots[lead as usize] = Some(row);
+                formation[lead as usize] = used;
+                row_of[lead as usize] = index;
+            }
+        }
+        (pivots, formation, row_of)
+    }
+
+    /// (a) Boundary columns of all three accumulator levels, heavy duplicate
+    /// leads and exact cancellations; and the accumulator is clean after
+    /// every row (including rows stopped early and rows that vanish).
+    #[test]
+    fn review_w_boundary_columns_duplicate_leads_and_clean_accumulators() {
+        let pool = pool4();
+        let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+            use rayon::prelude::*;
+            pool.install(|| (0..n).into_par_iter().for_each(f));
+        };
+        let unknowns = 262_144 + 70;
+        let hot: Vec<u32> = vec![
+            0, 1, 62, 63, 64, 65, 127, 128, 4031, 4032, 4094, 4095, 4096, 4097, 8191, 8192, 258_047, 258_048,
+            262_142, 262_143, 262_144, 262_145, (unknowns - 2) as u32, (unknowns - 1) as u32,
+        ];
+        let mut next = random(0x7e57_0000_aaaa_5555);
+        let mut base: Vec<Vec<(u32, u64)>> = (0..700)
+            .map(|_| {
+                let mut cols: Vec<u32> = (0..1 + next() % 7)
+                    .map(|_| if next() % 3 == 0 { (next() % unknowns as u64) as u32 } else { hot[(next() % hot.len() as u64) as usize] })
+                    .collect();
+                cols.sort_unstable();
+                cols.dedup();
+                cols.into_iter().map(|k| (k, 1 + next() % (P - 1))).collect()
+            })
+            .collect();
+        // Exact combinations (full cancellations) and multiples (duplicate leads).
+        for _ in 0..1400 {
+            let a = base[(next() % 700) as usize].clone();
+            let b = base[(next() % 700) as usize].clone();
+            let (x, y) = (1 + next() % (P - 1), next() % 3);
+            let mut m = BTreeMap::<u32, u64>::new();
+            for &(k, v) in &a {
+                let e = m.entry(k).or_insert(0);
+                *e = add(*e, mul(x, v));
+            }
+            for &(k, v) in &b {
+                let e = m.entry(k).or_insert(0);
+                *e = add(*e, mul(y, v));
+            }
+            let r: Vec<(u32, u64)> = m.into_iter().filter(|e| e.1 != 0).collect();
+            if !r.is_empty() {
+                base.push(r);
+            }
+        }
+        // Exact duplicates of whole rows (vanish completely).
+        for i in 0..300 {
+            let r = base[i].clone();
+            base.push(r);
+        }
+        sort_rows(&mut base);
+        check_windows(&base, unknowns, &[1, 2, 15, 16, 17, 31, 32, 33, 64, 1000, 4096], &threads);
+        // Clean accumulator after every reduction, with and without stop.
+        let (table, row_of_pivot, _) = echelon(base.clone(), unknowns, 64, Some(&threads));
+        let mut acc = Accumulator::new(unknowns);
+        for row in &base {
+            let mut r = row.clone();
+            reduce_row(&table, &mut acc, &mut r, None, None);
+            assert_clean(&acc);
+            // The row reduces fully: either vanishes or ends at a non-pivot.
+            assert!(r.first().is_none_or(|&(l, _)| !table.has(l)) || r.is_empty());
+            let mut r = row.clone();
+            let stop = row.last().unwrap().0;
+            reduce_row(&table, &mut acc, &mut r, Some(&mut Vec::new()), Some(stop));
+            assert_clean(&acc);
+        }
+        for (lead, &index) in row_of_pivot.iter().enumerate() {
+            if index != u32::MAX {
+                let _ = expand(&table, &mut acc, lead as u32);
+                assert_clean(&acc);
+            }
+        }
+    }
+
+    /// (b)+(d) Three incremental batches whose new columns fall before, between
+    /// and after the earlier leads (renumbered twice, as `extend` does). The
+    /// incremental pivots and row indices equal a sequential reference; every
+    /// pivot's formation recomputed against the FINAL table equals the
+    /// recorded one; every used pivot comes from an earlier row (so
+    /// `exact_pivots`' depth map never misses); and replaying each origin row
+    /// along its formation by depth, freeing helpers after their last use,
+    /// reproduces every pivot.
+    #[test]
+    fn review_w_incremental_formation_and_depth_replay() {
+        let pool = pool4();
+        let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+            use rayon::prelude::*;
+            pool.install(|| (0..n).into_par_iter().for_each(f));
+        };
+        let mut next = random(0x1ee7_c0de_0f0f_9999);
+        for (unknowns, sizes, window) in [
+            (64usize, [60usize, 60, 60], 1usize),
+            (300, [400, 300, 300], 7),
+            (300, [400, 300, 300], 64),
+            (4200, [3000, 3000, 3000], 33),
+            (4200, [3000, 3000, 3000], 100_000),
+        ] {
+            // Batch k knows the columns c with class(c) <= k.
+            let class = |c: u32| -> usize { match c % 4 { 0 | 3 => 0, 1 => 1, _ => 2 } };
+            let mk = |next: &mut dyn FnMut() -> u64, k: usize| -> Vec<(u32, u64)> {
+                loop {
+                    let lead = next() % unknowns as u64;
+                    let mut cols: Vec<u32> = std::iter::once(lead)
+                        .chain((0..next() % 7).map(|_| lead + next() % (unknowns as u64 - lead)))
+                        .map(|c| c as u32)
+                        .filter(|&c| class(c) <= k)
+                        .collect();
+                    // Make the new batch actually touch its own new columns.
+                    cols.sort_unstable();
+                    cols.dedup();
+                    if !cols.is_empty() {
+                        return cols.into_iter().map(|c| (c, 1 + next() % (P - 1))).collect();
+                    }
+                }
+            };
+            let batches: Vec<Vec<Vec<(u32, u64)>>> = (0..3)
+                .map(|k| {
+                    let mut b: Vec<_> = (0..sizes[k]).map(|_| mk(&mut next, k)).collect();
+                    sort_rows(&mut b);
+                    b
+                })
+                .collect();
+            // Incremental, compressed numbering per stage, renumbered as extend does.
+            let known = |k: usize| -> Vec<u32> { (0..unknowns as u32).filter(|&c| class(c) <= k).collect() };
+            let mut table = PivotTable::default();
+            let mut row_of = vec![u32::MAX; 0];
+            let mut origin_final: Vec<Vec<(u32, u64)>> = Vec::new(); // by row index, final numbering
+            let mut prev_known: Vec<u32> = Vec::new();
+            let mut base = 0usize;
+            let mut statistics = Statistics::default();
+            for k in 0..3 {
+                let cols = known(k);
+                let local: HashMap<u32, u32> = cols.iter().enumerate().map(|(i, &c)| (c, i as u32)).collect();
+                if prev_known.is_empty() {
+                    table = PivotTable::new(cols.len());
+                    row_of = vec![u32::MAX; cols.len()];
+                } else {
+                    let map: Vec<u32> = prev_known.iter().map(|c| local[c]).collect();
+                    table.renumber(&map, cols.len());
+                    let mut r = vec![u32::MAX; cols.len()];
+                    for (old, &to) in map.iter().enumerate() {
+                        r[to as usize] = row_of[old];
+                    }
+                    row_of = r;
+                }
+                let rows_local: Vec<Vec<(u32, u64)>> =
+                    batches[k].iter().map(|r| r.iter().map(|&(c, v)| (local[&c], v)).collect()).collect();
+                origin_final.extend(batches[k].iter().cloned());
+                let accumulators = Accumulators::new(cols.len());
+                let mut start = 0;
+                while start < rows_local.len() {
+                    let end = (start + window).min(rows_local.len());
+                    eliminate_window(
+                        &mut table,
+                        rows_local[start..end].to_vec(),
+                        base + start,
+                        &mut |lead, index| row_of[lead as usize] = index as u32,
+                        &accumulators,
+                        Some(&threads),
+                        &mut statistics,
+                    );
+                    start = end;
+                }
+                base += rows_local.len();
+                prev_known = cols;
+            }
+            assert_eq!(prev_known.len(), unknowns);
+            // Sequential reference over all rows in the same order, final numbering.
+            let all: Vec<_> = batches.iter().flatten().cloned().collect();
+            let (pivots, formation, ref_row_of) = sequential_from(vec![None; unknowns], &all);
+            assert_eq!(table.rows(), pivots, "pivots");
+            for c in 0..unknowns {
+                let a = row_of[c];
+                let b = ref_row_of[c];
+                assert_eq!(a == u32::MAX, b == usize::MAX);
+                if a != u32::MAX {
+                    assert_eq!(a as usize, b, "row of pivot {c}");
+                }
+            }
+            // Formation recomputed against the final table.
+            let mut acc = Accumulator::new(unknowns);
+            let mut recomputed: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            for lead in 0..unknowns as u32 {
+                let index = row_of[lead as usize];
+                if index == u32::MAX {
+                    continue;
+                }
+                let mut row = origin_final[index as usize].clone();
+                let mut used = Vec::new();
+                reduce_row(&table, &mut acc, &mut row, Some(&mut used), Some(lead));
+                assert_clean(&acc);
+                assert_eq!(row.first().map(|e| e.0), Some(lead));
+                assert_eq!(used, formation[lead as usize], "formation of {lead}");
+                for &u in &used {
+                    assert!(row_of[u as usize] < index, "pivot {lead} used later pivot {u}");
+                }
+                recomputed.insert(lead, used);
+            }
+            // Depth schedule with eviction, modular mirror of `exact_pivots`.
+            let structural: Vec<bool> = (0..unknowns).map(|c| c % 5 == 0).collect();
+            let mut order: Vec<u32> = recomputed.keys().copied().collect();
+            order.sort_unstable_by_key(|&l| row_of[l as usize]);
+            let mut depth: HashMap<u32, usize> = HashMap::new();
+            let mut levels: Vec<Vec<u32>> = Vec::new();
+            let mut uses: HashMap<u32, usize> = HashMap::new();
+            for &lead in &order {
+                let d = recomputed[&lead].iter().map(|u| depth[u] + 1).max().unwrap_or(0);
+                depth.insert(lead, d);
+                if levels.len() <= d {
+                    levels.resize_with(d + 1, Vec::new);
+                }
+                levels[d].push(lead);
+                for u in &recomputed[&lead] {
+                    *uses.entry(*u).or_default() += 1;
+                }
+            }
+            let mut live: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
+            for level in &levels {
+                for &lead in level {
+                    let mut row = origin_final[row_of[lead as usize] as usize].clone();
+                    for &u in &recomputed[&lead] {
+                        assert_eq!(row[0].0, u);
+                        let p = live.get(&u).expect("helper evicted too early");
+                        let c = row[0].1;
+                        let mut m: BTreeMap<u32, u64> = row[1..].iter().copied().collect();
+                        for &(k, v) in &p[1..] {
+                            let e = m.entry(k).or_insert(0);
+                            *e = sub(*e, mul(c, v));
+                        }
+                        row = m.into_iter().filter(|e| e.1 != 0).collect();
+                    }
+                    assert_eq!(row[0].0, lead);
+                    let s = inv(row[0].1);
+                    row.iter_mut().for_each(|e| e.1 = mul(e.1, s));
+                    assert_eq!(Some(&row), pivots[lead as usize].as_ref(), "replayed pivot {lead}");
+                    live.insert(lead, row);
+                }
+                for &lead in level {
+                    for u in &recomputed[&lead] {
+                        let left = uses.get_mut(u).unwrap();
+                        *left -= 1;
+                        if *left == 0 && !structural[*u as usize] {
+                            live.remove(u);
+                        }
+                    }
+                }
+            }
+            eprintln!("unknowns {unknowns} window {window}: {} pivots, {} depths", recomputed.len(), levels.len());
+        }
+    }
+
+    /// The kept-box cache: `find` never returns an incremental box or another
+    /// family's; `take` only a box inside the call's own (subset of sectors,
+    /// bounds within) that no one else holds, and removes it.
+    #[test]
+    fn review_w_kept_cache_isolation() {
+        let fam = |b: u8| [b; 32];
+        let s1 = [true, false, false];
+        let s2 = [true, true, false];
+        let s3 = [false, true, true];
+        // The orders of the boxes' sectors, and one sector ordered
+        // differently (as a bubble permutation would).
+        let plain = |s: [bool; 3]| IntegralOrder::new(s, [false; 3]);
+        let orders: HashMap<[bool; 3], IntegralOrder<3>> = [s1, s2, s3].map(|s| (s, plain(s))).into();
+        let mut permuted = orders.clone();
+        permuted.insert(s2, plain(s2).with_permutation([1, 0, 2]).unwrap());
+        assert_ne!(orders[&s2], permuted[&s2]);
+        let mk = |rows: usize| {
+            let mut e = IncrementalEnvelope::<3>::new(vec![1, 2, 3]);
+            e.rows = rows;
+            e.orders = [s1, s2].map(|s| (s, plain(s))).into();
+            Arc::new(e)
+        };
+        let cap = kept::KEPT_BYTES;
+        kept::store(fam(201), vec![s1, s2], vec![(1, 0), (1, 0)], false, mk(10), cap);
+        kept::store(fam(202), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(20), cap);
+        // Other family / other bounds / other sectors / incremental: no hit.
+        assert!(kept::find::<3>(&fam(203), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
+        assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(2, 0), (1, 0)], &orders).is_none());
+        assert!(kept::find::<3>(&fam(201), &[s1], &vec![(1, 0)], &orders).is_none());
+        assert!(kept::find::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
+        // Another N never matches.
+        assert!(kept::find::<4>(&fam(201), &[[true, false, false, false]], &vec![(1, 0)], &HashMap::new()).is_none());
+        // Review W B1: a sector ordered differently never matches.
+        assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted).is_none());
+        assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &permuted).is_none());
+        assert!(kept::take::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted).is_none());
+        let held = kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).expect("same box");
+        // Held elsewhere: not taken.
+        assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders).is_none());
+        drop(held);
+        // Not inside (bounds larger than the call's): not taken.
+        assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(0, 0), (2, 0), (2, 0)], &orders).is_none());
+        // Not inside (a sector the call lacks): not taken.
+        assert!(kept::take::<3>(&fam(201), &[s2, s3], &vec![(2, 0), (2, 0)], &orders).is_none());
+        let (state, sectors, budgets) = kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders).expect("inside");
+        assert_eq!(state.rows, 10);
+        assert_eq!(sectors, vec![s1, s2]);
+        assert_eq!(budgets, vec![(1, 0), (1, 0)]);
+        // Taken out: gone.
+        assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
+        // Incremental boxes may be taken (largest first).
+        let (state, ..) = kept::take::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).expect("incremental inside");
+        assert_eq!(state.rows, 20);
+    }
+
+    /// Review W B1: an extension in other orders declines (`extend` checks
+    /// this first); sectors only one side orders never conflict.
+    #[test]
+    fn an_extension_in_other_orders_conflicts() {
+        let s1 = [true, false, false];
+        let s2 = [true, true, false];
+        let plain = |s: [bool; 3]| IntegralOrder::new(s, [false; 3]);
+        let own: HashMap<[bool; 3], IntegralOrder<3>> = [s1, s2].map(|s| (s, plain(s))).into();
+        let mut call = own.clone();
+        call.insert([false, true, true], plain([false, true, true]));
+        assert_eq!(order_conflict(&own, &call), None);
+        call.insert(s2, plain(s2).with_permutation([1, 0, 2]).unwrap());
+        assert_eq!(order_conflict(&own, &call), Some(s2));
+    }
+
+    /// Whether the bubble permutation changes the sector orders the kept-box
+    /// key ignores: count integral pairs whose comparison differs.
+    #[test]
+    fn review_w_bubble_permutation_changes_the_order() {
+        use crate::{IntegralFamily, Propagator};
+        let gram = vec![vec![Atom::num(7)]];
+        let line = |loops: &[i64], external: &[i64], mass: i64| {
+            Propagator::quadratic(loops, external, Atom::num(mass), &gram).unwrap()
+        };
+        let eps = symbol!("review_w::eps");
+        let family = IntegralFamily {
+            name: "review_w_sunrise".into(),
+            loops: vec!["k1".into(), "k2".into()],
+            external: vec!["p".into()],
+            external_gram: gram.clone(),
+            propagators: vec![
+                line(&[1, 0], &[0], 0),
+                line(&[1, 1], &[0], 0),
+                line(&[0, 1], &[0], 1),
+                line(&[0, 1], &[-1], 1),
+                line(&[1, 0], &[-1], 0),
+            ],
+            physical_propagators: 4,
+            epsilon: eps,
+            dimension: 4,
+        };
+        let dimension = Atom::num(4) - Atom::num(2) * Atom::var(eps);
+        let mut differing_sectors = 0;
+        let mut differing_pairs = 0usize;
+        for bits in 1u32..16 {
+            let sector: [bool; 5] = std::array::from_fn(|a| a < 4 && bits & (1 << a) != 0);
+            let Some(pattern) = crate::bubble::Bubble::find(&family, &sector, dimension.clone()).unwrap() else { continue };
+            let plain = IntegralOrder::new(sector, [false; 5]);
+            let permuted = plain.clone().with_permutation(pattern.permutation().try_into().unwrap()).unwrap();
+            let mut ints: Vec<[i16; 5]> = Vec::new();
+            for a in 0..3i16 { for b in 0..3i16 { for c in 0..3i16 { for r in 0..3i16 {
+                let mut p = [0i16; 5];
+                let extra = [a, b, c, (a + b) % 3];
+                for k in 0..4 { p[k] = if sector[k] { 1 + extra[k] } else { -((extra[k] + r) % 2) }; }
+                p[4] = -r;
+                ints.push(p);
+            }}}}
+            ints.sort_unstable(); ints.dedup();
+            let num: Vec<_> = ints.iter().map(|p| NativeIntegral::numeric(*p).unwrap()).collect();
+            let mut d = 0;
+            for i in 0..num.len() { for j in 0..num.len() {
+                if plain.compare(&num[i], &num[j]) != permuted.compare(&num[i], &num[j]) { d += 1; }
+            }}
+            eprintln!("REVIEWW sector {sector:?}: permutation {:?}, {d} of {} pairs order differently", pattern.permutation(), num.len() * num.len());
+            if d > 0 { differing_sectors += 1; differing_pairs += d; }
+        }
+        eprintln!("REVIEWW {differing_sectors} sectors, {differing_pairs} pairs differ");
+    }
+
+    /// The paper two-loop family's bubble sector: the tie permutation that
+    /// `bubble_subloops` adds changes the order of integrals the kept-box key
+    /// treats as one family.
+    #[test]
+    fn review_w_paper_bubble_permutation_changes_the_order() {
+        let (family, _) = crate::benchmarks::paper_two_loop().unwrap();
+        let (family, _) = family.deform(symbol!("review_w_paper_eta"), &crate::MassMode::Auto).unwrap();
+        let sector = [false, false, true, true, true, true, true, false, false];
+        let pattern = crate::bubble::Bubble::find(&family, &sector, Atom::num(4) - Atom::num(2) * Atom::var(family.epsilon))
+            .unwrap()
+            .unwrap();
+        let plain = IntegralOrder::new(sector, [false; 9]);
+        let permuted = plain.clone().with_permutation(pattern.permutation().try_into().unwrap()).unwrap();
+        let mut ints = Vec::new();
+        for a in 1..=3i16 { for b in 1..=3i16 { for c in 1..=2i16 { for rank in 0..=2i16 { for r2 in 0..=1i16 {
+            ints.push(NativeIntegral::numeric([0, 0, a, c, 1, 1, b, -rank, -r2]).unwrap());
+        }}}}}
+        let mut differ = 0;
+        let mut example = None;
+        for x in &ints { for y in &ints {
+            if plain.compare(x, y) != permuted.compare(x, y) {
+                differ += 1;
+                example.get_or_insert((x.clone(), y.clone(), plain.compare(x, y), permuted.compare(x, y)));
+            }
+        }}
+        eprintln!("REVIEWW paper bubble: permutation {:?}; {differ} of {} ordered pairs differ; e.g. {example:?}", pattern.permutation(), ints.len() * ints.len());
+        assert!(differ > 0);
     }
 }
