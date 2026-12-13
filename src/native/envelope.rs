@@ -61,7 +61,9 @@
 //! because pivots are written once. The replay then forms each exact pivot
 //! as soon as the pivots its formation uses are formed ([`replay`]: no depth
 //! barrier; the longest remaining chain of work first), and frees every exact
-//! helper row after its last use.
+//! helper row after its last use. It eliminates over rational functions with
+//! factorized denominators ([`form_exact`]) and gives the structural pivots
+//! back as canonical rational functions.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -75,6 +77,7 @@ use rustred::solver::{Integral as NativeIntegral, IntegralOrder, SourceSystem};
 use symbolica::domains::rational_polynomial::FromNumeratorAndDenominator;
 use symbolica::prelude::*;
 
+use super::coefficient::{Coefficient as Exact, CoefficientField as ExactField};
 use super::parametric::memo::{RawBatch, RawRule};
 use crate::Result;
 use crate::reduction::EnvelopeOptions;
@@ -1613,6 +1616,9 @@ struct ExactRows<'a, const N: usize> {
     zero_poly: CoefficientPolynomial,
     one: CoefficientPolynomial,
     point: Vec<u64>,
+    /// Rational functions of the parameters with factorized denominators,
+    /// in which the replay eliminates.
+    field: ExactField,
 }
 
 impl<'a, const N: usize> ExactRows<'a, N> {
@@ -1621,6 +1627,7 @@ impl<'a, const N: usize> ExactRows<'a, N> {
         let indices = *sources.index_variables();
         let positions: Vec<usize> = (0..variables.len()).filter(|v| !indices.contains(v)).collect();
         let parameter_variables = Arc::new(positions.iter().map(|&v| variables[v].clone()).collect::<Vec<_>>());
+        let field = ExactField::new(parameter_variables.clone());
         let zero_poly = CoefficientPolynomial::new(&Z, None, parameter_variables);
         let one = zero_poly.one();
         let point: Vec<u64> = positions.iter().map(|&v| parameters[v]).collect();
@@ -1631,6 +1638,7 @@ impl<'a, const N: usize> ExactRows<'a, N> {
             zero_poly,
             one,
             point,
+            field,
         }
     }
 
@@ -1651,6 +1659,11 @@ impl<'a, const N: usize> ExactRows<'a, N> {
     fn value_of(&self, c: &Coefficient) -> Option<u64> {
         let denominator = self.evaluate(&c.denominator);
         (denominator != 0).then(|| mul(self.evaluate(&c.numerator), inv(denominator)))
+    }
+
+    /// `c` at the modular point, if its denominator does not vanish there.
+    fn exact_value_of(&self, c: &Exact) -> Option<u64> {
+        exact_value(c, &|poly| self.evaluate(poly))
     }
 
     /// A symmetry route's coefficient (in the family's coefficient map) in
@@ -1696,7 +1709,7 @@ impl<'a, const N: usize> ExactRows<'a, N> {
         routes: &Routes<'_, N>,
         orders: &HashMap<[bool; N], IntegralOrder<N>>,
         key: &[i16; N],
-    ) -> std::result::Result<Vec<(u32, Coefficient)>, String> {
+    ) -> std::result::Result<Vec<(u32, Exact)>, String> {
         let gone = || format!("the symmetry route of {key:?} no longer transports exactly");
         let order = orders.get(&key.map(|n| n > 0)).ok_or_else(gone)?;
         let terms = (routes.route)(key, order).ok_or_else(gone)?;
@@ -1726,7 +1739,11 @@ impl<'a, const N: usize> ExactRows<'a, N> {
                 }
             }
         }
-        Ok(row.into_iter().filter(|(_, c)| !c.is_zero()).collect())
+        Ok(row
+            .into_iter()
+            .filter(|(_, c)| !c.is_zero())
+            .map(|(id, c)| (id, Exact::from_num_den(c.numerator, c.denominator)))
+            .collect())
     }
 
     /// The exact row of source row `template` at `seed`, by column of `ids`.
@@ -1736,7 +1753,7 @@ impl<'a, const N: usize> ExactRows<'a, N> {
         zero: &ahash::HashSet<[bool; N]>,
         seed: &[i16; N],
         template: usize,
-    ) -> std::result::Result<Vec<(u32, Coefficient)>, String> {
+    ) -> std::result::Result<Vec<(u32, Exact)>, String> {
         let mut row: BTreeMap<u32, CoefficientPolynomial> = BTreeMap::new();
         for term in &self.sources.rows()[template] {
             let mut powers = [0i16; N];
@@ -1787,96 +1804,118 @@ impl<'a, const N: usize> ExactRows<'a, N> {
         Ok(row
             .into_iter()
             .filter(|(_, p)| !p.is_zero())
-            .map(|(id, p)| {
-                (
-                    id,
-                    <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
-                        p,
-                        self.one.clone(),
-                        &Z,
-                        false,
-                    ),
-                )
-            })
+            .map(|(id, p)| (id, Exact::from_num_den(p, self.one.clone())))
             .collect())
     }
 }
 
-/// `row - factor * pivot` past both leads (the pivot is monic, `factor` is
-/// the row's leading coefficient); the row's own entries are moved.
-fn subtract_exact(row: Vec<(u32, Coefficient)>, pivot: &[(u32, Coefficient)]) -> Vec<(u32, Coefficient)> {
-    let mut row = row.into_iter();
-    let Some((_, factor)) = row.next() else { return Vec::new() };
-    let mut merged: Vec<(u32, Coefficient)> = Vec::with_capacity(row.len() + pivot.len());
-    let mut row = row.peekable();
-    let mut pivot = pivot[1..].iter().peekable();
-    loop {
-        match (row.peek(), pivot.peek()) {
-            (None, None) => break,
-            (Some(_), None) => merged.push(row.next().expect("entry")),
-            (None, Some(_)) => {
-                let (c, p) = pivot.next().expect("entry");
-                merged.push((*c, -(&factor * p)));
-            }
-            (Some(r), Some(p)) => match r.0.cmp(&p.0) {
-                Ordering::Less => merged.push(row.next().expect("entry")),
-                Ordering::Greater => {
-                    let (c, p) = pivot.next().expect("entry");
-                    merged.push((*c, -(&factor * p)));
-                }
-                Ordering::Equal => {
-                    let (c, v) = row.next().expect("entry");
-                    let (_, p) = pivot.next().expect("entry");
-                    let v = &v - &(&factor * p);
-                    if !v.is_zero() {
-                        merged.push((c, v));
-                    }
-                }
-            },
-        }
+/// `c` modulo the prime with its polynomials evaluated by `evaluate`, if its
+/// denominator does not vanish there.
+fn exact_value(c: &Exact, evaluate: &dyn Fn(&CoefficientPolynomial) -> u64) -> Option<u64> {
+    let c = c.as_rational();
+    let mut denominator = integer_mod(&c.denom_coeff);
+    for (base, power) in &c.denominators {
+        denominator = mul(denominator, pow(evaluate(base), *power as u64));
     }
-    merged
+    (denominator != 0).then(|| mul(mul(integer_mod(&c.numer_coeff), evaluate(&c.numerator)), inv(denominator)))
+}
+
+/// `1 / c` for a nonzero `c`: its numerator, factorized, becomes the
+/// denominator.
+fn exact_inverse(c: &Exact) -> Exact {
+    let c = c.as_rational();
+    let mut numerator = c.numerator.constant(c.denom_coeff.clone());
+    for (base, power) in &c.denominators {
+        numerator = numerator * &base.pow(*power);
+    }
+    Exact::from_num_den(numerator, c.numerator.clone().mul_coeff(c.numer_coeff.clone()))
+}
+
+/// `c` with its denominator expanded, in lowest terms: the canonical
+/// rational function the rules carry.
+fn exact_rational(c: &Exact) -> Coefficient {
+    let c = c.as_rational();
+    let mut denominator = c.numerator.constant(c.denom_coeff.clone());
+    for (base, power) in &c.denominators {
+        denominator = denominator * &base.pow(*power);
+    }
+    <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
+        c.numerator.clone().mul_coeff(c.numer_coeff.clone()),
+        denominator,
+        &Z,
+        true,
+    )
 }
 
 /// The exact pivot of `lead` from its exact source `row`: the row reduced by
 /// the exact pivots `used` of its modular formation, in order, and made
-/// monic. `Err` when it leaves the formation or differs from the modular
-/// pivot (`columns`, `values`) at the modular point (`value_of`); `name`
-/// names a column. Checks for cancellation every 64 subtractions.
+/// monic, over rational functions with factorized denominators (`field`):
+/// a product only divides out shared denominator factors and a sum only
+/// lifts to their least common multiple, where a canonical rational function
+/// would expand its denominator and take a multivariate gcd on every
+/// operation. The row is a sparse map updated in place, so a subtraction
+/// touches only the pivot's columns. `Err` when it leaves the formation or
+/// differs from the modular pivot (`columns`, `values`) at the modular point
+/// (`value_of`); `name` names a column. Checks for cancellation every 64
+/// subtractions.
+#[allow(clippy::too_many_arguments)]
 fn form_exact(
-    mut row: Vec<(u32, Coefficient)>,
-    used: &[&Vec<(u32, Coefficient)>],
+    field: &ExactField,
+    row: Vec<(u32, Exact)>,
+    used: &[&Vec<(u32, Exact)>],
     lead: u32,
     (columns, values): (&[u32], &[u64]),
-    value_of: &dyn Fn(&Coefficient) -> Option<u64>,
+    value_of: &dyn Fn(&Exact) -> Option<u64>,
     check: &(dyn Fn() -> Result<()> + Sync),
     name: &dyn Fn(u32) -> String,
-) -> Result<std::result::Result<Vec<(u32, Coefficient)>, String>> {
+) -> Result<std::result::Result<Vec<(u32, Exact)>, String>> {
+    let mut row: BTreeMap<u32, Exact> = row.into_iter().collect();
+    let minus_one = {
+        let one = field.one();
+        let one = &one.as_rational().numerator;
+        Exact::from_num_den(one.constant(Integer::from(-1)), one.clone())
+    };
     for (step, pivot) in used.iter().enumerate() {
         if step % 64 == 63 {
             check()?;
         }
-        match row.first() {
-            Some(&(head, _)) if head == pivot[0].0 => {}
+        let factor = match row.pop_first() {
+            Some((head, factor)) if head == pivot[0].0 => field.mul(&factor, &minus_one),
             _ => {
                 return Ok(Err(format!(
                     "the exact row for modular lead {} leaves its modular formation",
                     name(lead)
                 )));
             }
+        };
+        for (column, entry) in &pivot[1..] {
+            let product = field.mul(&factor, entry);
+            match row.entry(*column) {
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(product);
+                }
+                std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                    let sum = field.add(occupied.get(), &product);
+                    if sum.is_zero() {
+                        occupied.remove();
+                    } else {
+                        *occupied.get_mut() = sum;
+                    }
+                }
+            }
         }
-        row = subtract_exact(row, pivot);
     }
-    let Some(&(head, _)) = row.first() else {
+    let Some((&head, scale)) = row.first_key_value() else {
         return Ok(Err(format!("the exact row for modular lead {} vanishes", name(lead))));
     };
     if head != lead {
         return Ok(Err(format!("the exact row for modular lead {} leads with {}", name(lead), name(head))));
     }
-    let scale = row[0].1.clone();
-    for entry in row.iter_mut() {
-        entry.1 = &entry.1 / &scale;
-    }
+    let scale = exact_inverse(scale);
+    let row: Vec<(u32, Exact)> = row
+        .into_iter()
+        .map(|(column, entry)| (column, if column == lead { field.one() } else { field.mul(&entry, &scale) }))
+        .collect();
     let same = columns.len() == row.len()
         && columns
             .iter()
@@ -1888,6 +1927,7 @@ fn form_exact(
     }
     Ok(Ok(row))
 }
+
 
 /// The exact pivots of the structural columns, and how many rows were
 /// replayed at how many formation depths.
@@ -2113,10 +2153,10 @@ fn replay<T: Send + Sync>(
 }
 
 /// The exact pivots of the `structural` columns and every pivot forming them
-/// needs, eliminated over rational functions of the parameters along their
-/// modular formation ([`replay`]: each pivot as soon as the pivots its
-/// formation uses are formed, in parallel). A helper pivot is freed after its
-/// last use. `Err` names the first disagreement with the modular rows, the
+/// needs, eliminated over rational functions of the parameters (factorized
+/// denominators, [`form_exact`]) along their modular formation ([`replay`]:
+/// each pivot as soon as the pivots its formation uses are formed, in
+/// parallel). A helper pivot is freed after its last use. `Err` names the first disagreement with the modular rows, the
 /// one a replay depth by depth meets first. Returns the structural exact
 /// pivots and how many rows were replayed, at how many formation depths.
 fn exact_pivots<const N: usize>(
@@ -2139,7 +2179,7 @@ fn exact_pivots<const N: usize>(
     let (check, routes) = (cx.check, cx.routes);
     // Each row checks for cancellation as it starts and every 64
     // subtractions: a long exact formation can run for minutes (D2302).
-    let form = |k: usize, used: &[&Vec<(u32, Coefficient)>]| -> Result<std::result::Result<Vec<(u32, Coefficient)>, String>> {
+    let form = |k: usize, used: &[&Vec<(u32, Exact)>]| -> Result<std::result::Result<Vec<(u32, Exact)>, String>> {
         check()?;
         let lead = schedule.leads[k];
         let (seed, template) = state.origin[lead as usize];
@@ -2152,9 +2192,16 @@ fn exact_pivots<const N: usize>(
             exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template))
         };
         match row {
-            Ok(row) => form_exact(row, used, lead, state.table.get(lead).expect("modular pivot"), &|c| exact.value_of(c), check, &|id| {
-                format!("{:?}", state.keys[id as usize])
-            }),
+            Ok(row) => form_exact(
+                &exact.field,
+                row,
+                used,
+                lead,
+                state.table.get(lead).expect("modular pivot"),
+                &|c| exact.exact_value_of(c),
+                check,
+                &|id| format!("{:?}", state.keys[id as usize]),
+            ),
             Err(reason) => Ok(Err(reason)),
         }
     };
@@ -2162,13 +2209,21 @@ fn exact_pivots<const N: usize>(
         Ok(formed) => formed,
         Err(reason) => return Ok(Err(reason)),
     };
-    Ok(Ok(Replayed {
-        pivots: schedule
-            .leads
+    // The structural pivots as canonical rational functions, in parallel.
+    let kept: Vec<(u32, Vec<(u32, Exact)>)> = schedule
+        .leads
+        .iter()
+        .zip(formed)
+        .filter_map(|(&lead, row)| row.map(|row| (lead, row)))
+        .collect();
+    let pivots = chunked(cx.parallel, kept.len(), 64, &|range| {
+        kept[range]
             .iter()
-            .zip(formed)
-            .filter_map(|(&lead, row)| row.map(|row| (lead, row)))
-            .collect(),
+            .map(|(lead, row)| (*lead, row.iter().map(|(column, c)| (*column, exact_rational(c))).collect()))
+            .collect::<Vec<_>>()
+    });
+    Ok(Ok(Replayed {
+        pivots: pivots.into_iter().flatten().collect(),
         rows: schedule.leads.len(),
         depths: schedule.depths,
     }))
@@ -4683,21 +4738,29 @@ mod tests {
         CoefficientPolynomial::new(&Z, None, Arc::new(variables))
     }
 
+    /// `poly` at `point` modulo the prime.
+    fn poly_at(poly: &CoefficientPolynomial, point: &[u64]) -> u64 {
+        let mut total = 0u64;
+        for monomial in poly {
+            let mut product = integer_mod(monomial.coefficient);
+            for (variable, &e) in monomial.exponents.iter().enumerate() {
+                product = mul(product, pow(point[variable], u64::from(e)));
+            }
+            total = add(total, product);
+        }
+        total
+    }
+
     /// `c` at `point` modulo the prime, if its denominator does not vanish.
     fn value_at(c: &Coefficient, point: &[u64]) -> Option<u64> {
-        let evaluate = |poly: &CoefficientPolynomial| {
-            let mut total = 0u64;
-            for monomial in poly {
-                let mut product = integer_mod(monomial.coefficient);
-                for (variable, &e) in monomial.exponents.iter().enumerate() {
-                    product = mul(product, pow(point[variable], u64::from(e)));
-                }
-                total = add(total, product);
-            }
-            total
-        };
-        let denominator = evaluate(&c.denominator);
-        (denominator != 0).then(|| mul(evaluate(&c.numerator), inv(denominator)))
+        let denominator = poly_at(&c.denominator, point);
+        (denominator != 0).then(|| mul(poly_at(&c.numerator, point), inv(denominator)))
+    }
+
+    fn to_exact(row: &[(u32, Coefficient)]) -> Vec<(u32, Exact)> {
+        row.iter()
+            .map(|(column, c)| (*column, Exact::from_num_den(c.numerator.clone(), c.denominator.clone())))
+            .collect()
     }
 
     /// A random sparse system over Q(x, y): entries are polynomials of
@@ -4787,7 +4850,9 @@ mod tests {
         let mut next = random(0x5eed_da9_0003);
         let point = [12_345_678_901u64, 987_654_321_123];
         let never = || Ok(());
-        for (unknowns, rows) in [(12usize, 16usize), (40, 60), (90, 130)] {
+        let field = ExactField::new(exact_parameters().get_vars());
+        let exact_at = |c: &Exact| exact_value(c, &|poly| poly_at(poly, &point));
+        for (unknowns, rows) in [(12usize, 16usize), (40, 60), (90, 130), (160, 230)] {
             let exact = exact_system(&mut next, unknowns, rows);
             let modular: Vec<Vec<(u32, u64)>> = exact
                 .iter()
@@ -4810,18 +4875,19 @@ mod tests {
             };
             for workers in [1, 4] {
                 for wrong in [None, schedule.leads.last().copied()] {
-                    let form = |k: usize, used: &[&Vec<(u32, Coefficient)>]| {
+                    let form = |k: usize, used: &[&Vec<(u32, Exact)>]| {
                         let lead = schedule.leads[k];
                         let (columns, mut values) = table(lead);
                         if wrong == Some(lead) {
                             *values.last_mut().unwrap() = add(*values.last().unwrap(), 1);
                         }
                         form_exact(
-                            exact[row_of[lead as usize] as usize].clone(),
+                            &field,
+                            to_exact(&exact[row_of[lead as usize] as usize]),
                             used,
                             lead,
                             (&columns, &values),
-                            &|c| value_at(c, &point),
+                            &exact_at,
                             &never,
                             &|id| format!("#{id}"),
                         )
@@ -4838,6 +4904,8 @@ mod tests {
                                 let lead = schedule.leads[k];
                                 assert_eq!(value.is_some(), keep[k]);
                                 if let Some(value) = value {
+                                    let value: Vec<(u32, Coefficient)> =
+                                        value.iter().map(|(column, c)| (*column, exact_rational(c))).collect();
                                     assert_eq!(value, reference[&lead], "pivot {lead}");
                                 }
                             }
@@ -4847,14 +4915,15 @@ mod tests {
             }
             // A row reduced by a pivot it does not lead with leaves its formation.
             if let Some((&lead, used)) = formation.iter().find(|(_, used)| !used.is_empty()) {
-                let wrong_first = &reference[&lead];
+                let wrong_first = to_exact(&reference[&lead]);
                 let (columns, values) = table(lead);
                 let outcome = form_exact(
-                    exact[row_of[used[0] as usize] as usize].clone(),
-                    &[wrong_first],
+                    &field,
+                    to_exact(&exact[row_of[used[0] as usize] as usize]),
+                    &[&wrong_first],
                     lead,
                     (&columns, &values),
-                    &|c| value_at(c, &point),
+                    &exact_at,
                     &never,
                     &|id| format!("#{id}"),
                 )
@@ -4863,25 +4932,19 @@ mod tests {
             }
         }
         // A long formation stops within 64 subtractions of a failed check.
-        let zero = exact_parameters();
-        let one = <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
-            zero.one(),
-            zero.one(),
-            &Z,
-            false,
-        );
-        let pivots: Vec<Vec<(u32, Coefficient)>> = (0..300u32).map(|c| vec![(c, one.clone()), (c + 1, one.clone())]).collect();
-        let used: Vec<&Vec<(u32, Coefficient)>> = pivots.iter().collect();
+        let one = field.one();
+        let pivots: Vec<Vec<(u32, Exact)>> = (0..300u32).map(|c| vec![(c, one.clone()), (c + 1, one.clone())]).collect();
+        let used: Vec<&Vec<(u32, Exact)>> = pivots.iter().collect();
         let checks = AtomicUsize::new(0);
         let check = || {
             if checks.fetch_add(1, Atomic::SeqCst) == 2 { Err(crate::Error::Cancelled) } else { Ok(()) }
         };
-        let outcome = form_exact(vec![(0, one.clone())], &used, 300, (&[300], &[1]), &|c| value_at(c, &point), &check, &|id| {
+        let outcome = form_exact(&field, vec![(0, one.clone())], &used, 300, (&[300], &[1]), &exact_at, &check, &|id| {
             format!("#{id}")
         });
         assert!(matches!(outcome, Err(crate::Error::Cancelled)));
         assert_eq!(checks.load(Atomic::SeqCst), 3);
-        let outcome = form_exact(vec![(0, one.clone())], &used, 300, (&[300], &[1]), &|c| value_at(c, &point), &never, &|id| {
+        let outcome = form_exact(&field, vec![(0, one.clone())], &used, 300, (&[300], &[1]), &exact_at, &never, &|id| {
             format!("#{id}")
         });
         // 1 - 1 + 1 - ...: (-1)^300 at column 300, monic.
