@@ -1327,7 +1327,12 @@ mod batch_tests {
     /// Helpers over a fresh four-thread pool.
     fn with_workers<R>(f: impl FnOnce(crate::native::parallel::Workers<'_>) -> R) -> R {
         let board = Arc::new(crate::native::parallel::Board::default());
-        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap(),
+        );
         board.attach_pool(&pool);
         f(crate::native::parallel::Workers::new(Some(&board), 3))
     }
@@ -1353,7 +1358,10 @@ mod batch_tests {
             let started = std::time::Instant::now();
             let outcomes = check_batch(workers, &indices, |i, stop| {
                 if i == 12 {
-                    return Ok(PrimeCheck::Declined { decline: Decline::Verification, passes: 1 });
+                    return Ok(PrimeCheck::Declined {
+                        decline: Decline::Verification,
+                        passes: 1,
+                    });
                 }
                 // Long checks: indices after the decline must see `stop`;
                 // the ones before it never do and finish.
@@ -1364,7 +1372,10 @@ mod batch_tests {
                     steps[i].fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Ok(PrimeCheck::Proven { points: 1, passes: 1 })
+                Ok(PrimeCheck::Proven {
+                    points: 1,
+                    passes: 1,
+                })
             });
             let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
             assert_eq!(&kinds[..3], ["proven", "proven", "declined"]);
@@ -1391,7 +1402,10 @@ mod batch_tests {
                 3 => {
                     // Decline late, after the error at 5 has been seen.
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    Ok(PrimeCheck::Declined { decline: Decline::Points, passes: 2 })
+                    Ok(PrimeCheck::Declined {
+                        decline: Decline::Points,
+                        passes: 2,
+                    })
                 }
                 5 => Err(crate::Error::Cancelled),
                 _ => {
@@ -1405,7 +1419,11 @@ mod batch_tests {
                 }
             });
             let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
-            assert_eq!(&kinds[..4], ["unusable", "unusable", "unusable", "declined"], "{kinds:?}");
+            assert_eq!(
+                &kinds[..4],
+                ["unusable", "unusable", "unusable", "declined"],
+                "{kinds:?}"
+            );
             // Index 5 errs unless index 3 had already decided when it started.
             assert!(["error", "abandoned"].contains(&kinds[5]), "{kinds:?}");
             // The serial reading ends at index 3: its decline decides.
@@ -1424,11 +1442,156 @@ mod batch_tests {
         let outcomes = check_batch(Default::default(), &[0, 1, 2], |i, stop| {
             assert!(!stop());
             Ok(if i == 0 {
-                PrimeCheck::Declined { decline: Decline::Points, passes: 0 }
+                PrimeCheck::Declined {
+                    decline: Decline::Points,
+                    passes: 0,
+                }
             } else {
                 PrimeCheck::Unusable
             })
         });
-        assert_eq!(outcomes.iter().map(kind).collect::<Vec<_>>(), ["declined", "abandoned", "abandoned"]);
+        assert_eq!(
+            outcomes.iter().map(kind).collect::<Vec<_>>(),
+            ["declined", "abandoned", "abandoned"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_x_batch_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn with_workers<R>(
+        threads: usize,
+        f: impl FnOnce(crate::native::parallel::Workers<'_>) -> R,
+    ) -> R {
+        let board = Arc::new(crate::native::parallel::Board::default());
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap(),
+        );
+        board.attach_pool(&pool);
+        f(crate::native::parallel::Workers::new(
+            Some(&board),
+            threads - 1,
+        ))
+    }
+
+    fn kind(outcome: &Result<PrimeCheck>) -> &'static str {
+        match outcome {
+            Ok(PrimeCheck::Unusable) => "unusable",
+            Ok(PrimeCheck::Proven { .. }) => "proven",
+            Ok(PrimeCheck::Declined { .. }) => "declined",
+            Ok(PrimeCheck::Abandoned) => "abandoned",
+            Err(_) => "error",
+        }
+    }
+
+    /// A slow earlier prime that ends in an error after a later prime has
+    /// already declined is never abandoned: its error is read first.
+    #[test]
+    fn a_slow_earlier_error_after_a_later_decline_still_decides() {
+        with_workers(4, |workers| {
+            let outcomes = check_batch(workers, &[0, 1, 2, 3, 4], |i, stop| match i {
+                0 => {
+                    for _ in 0..60 {
+                        assert!(!stop(), "index 0 must never see stop");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(crate::Error::Numerical("late".into()))
+                }
+                1 => {
+                    for _ in 0..40 {
+                        assert!(!stop(), "index 1 must never see stop");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(PrimeCheck::Proven {
+                        points: 1,
+                        passes: 1,
+                    })
+                }
+                2 => Ok(PrimeCheck::Declined {
+                    decline: Decline::Points,
+                    passes: 0,
+                }),
+                _ => {
+                    for _ in 0..200 {
+                        if stop() {
+                            return Ok(PrimeCheck::Abandoned);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(PrimeCheck::Unusable)
+                }
+            });
+            let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+            assert_eq!(&kinds[..3], ["error", "proven", "declined"], "{kinds:?}");
+        });
+    }
+
+    /// Randomized: whatever the timing, every index before the first
+    /// deciding index reports its own outcome, the deciding index reports
+    /// its own, and only later indices may be abandoned.
+    #[test]
+    fn randomized_batches_keep_the_serial_prefix() {
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        with_workers(6, |workers| {
+            for trial in 0..150 {
+                let len = 2 + (next() % 9) as usize;
+                let plan = (0..len)
+                    .map(|_| ((next() % 10) as u8, (next() % 4) as u64))
+                    .collect::<Vec<_>>();
+                let expected = |i: usize| match plan[i].0 {
+                    0 => "declined",
+                    1 => "error",
+                    2..=5 => "unusable",
+                    _ => "proven",
+                };
+                let indices = (0..len).collect::<Vec<_>>();
+                let outcomes = check_batch(workers, &indices, |i, stop| {
+                    for _ in 0..plan[i].1 {
+                        if stop() {
+                            return Ok(PrimeCheck::Abandoned);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(match expected(i) {
+                        "declined" => PrimeCheck::Declined {
+                            decline: Decline::Verification,
+                            passes: 0,
+                        },
+                        "error" => return Err(crate::Error::Cancelled),
+                        "unusable" => PrimeCheck::Unusable,
+                        _ => PrimeCheck::Proven {
+                            points: 1,
+                            passes: 1,
+                        },
+                    })
+                });
+                let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+                let m = (0..len)
+                    .find(|&i| matches!(expected(i), "declined" | "error"))
+                    .unwrap_or(len);
+                for i in 0..len {
+                    if i <= m {
+                        assert_eq!(kinds[i], expected(i), "trial {trial}: {kinds:?} m {m}");
+                    } else {
+                        assert!(
+                            kinds[i] == expected(i) || kinds[i] == "abandoned",
+                            "trial {trial}: {kinds:?}"
+                        );
+                    }
+                }
+            }
+        });
     }
 }

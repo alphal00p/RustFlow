@@ -195,7 +195,11 @@ pub(crate) fn preparation_shape(prepared: &PreparedFrobenius) -> String {
         matrix: prepared.transformation.clone(),
     })
     .map(|t| {
-        let orders = t.iter().flatten().filter(|f| !f.is_zero()).map(crate::normalize::order_of);
+        let orders = t
+            .iter()
+            .flatten()
+            .filter(|f| !f.is_zero())
+            .map(crate::normalize::order_of);
         let (low, high) = orders.fold((i64::MAX, i64::MIN), |(l, h), o| (l.min(o), h.max(o)));
         format!("{low}..{high}")
     })
@@ -206,7 +210,8 @@ pub(crate) fn preparation_shape(prepared: &PreparedFrobenius) -> String {
         .filter_map(|space| Rational::try_from(space.exponent.as_view()).ok())
         .map(|q| q.to_f64())
         .collect::<Vec<_>>();
-    let span = exponents.iter().cloned().fold(f64::MIN, f64::max) - exponents.iter().cloned().fold(f64::MAX, f64::min);
+    let span = exponents.iter().cloned().fold(f64::MIN, f64::max)
+        - exponents.iter().cloned().fold(f64::MAX, f64::min);
     format!(
         "blocks(normal)={}x<={} blocks(source)={}x<={} transformation_orders={orders} exponent_span={span:.2}",
         prepared.blocks.len(),

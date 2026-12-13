@@ -121,14 +121,25 @@ fn a_cancelled_normalization_returns_cancelled() {
     };
     let token = crate::CancellationToken::default();
     token.cancel();
-    let context = RunContext { cancellation: token, ..Default::default() };
-    assert!(matches!(cubic.fuchsian_form_with_context(None, &context), Err(Error::Cancelled)));
-    assert!(matches!(cubic.fuchsian_form_with_context(Some(8), &context), Err(Error::Cancelled)));
+    let context = RunContext {
+        cancellation: token,
+        ..Default::default()
+    };
+    assert!(matches!(
+        cubic.fuchsian_form_with_context(None, &context),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        cubic.fuchsian_form_with_context(Some(8), &context),
+        Err(Error::Cancelled)
+    ));
     // Uncancelled, the budgetless form is the public one at the budget of
     // the same fractions.
     let read = crate::normalize::fractions(&cubic).unwrap();
     let budget = crate::normalize::balance_budget(&read, crate::normalize::MINIMUM_BALANCES);
-    let (normal, transformation) = cubic.fuchsian_form_with_context(None, &RunContext::default()).unwrap();
+    let (normal, transformation) = cubic
+        .fuchsian_form_with_context(None, &RunContext::default())
+        .unwrap();
     let (expected, expected_transformation) = cubic.fuchsian_form(budget).unwrap();
     assert_eq!(normal.matrix, expected.matrix);
     assert_eq!(transformation, expected_transformation);

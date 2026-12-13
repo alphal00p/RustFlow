@@ -74,10 +74,13 @@ fn gauged_block(s: &mut Stream, x: &Atom, a: &[Vec<Atom>], symbol: Symbol) -> Ve
             g[i][j] = Atom::num(s.int(-2, 2)) / x.clone().pow(s.int(1, 2));
         }
     }
-    DifferentialSystem { variable: symbol, matrix: a.to_vec() }
-        .change_basis(&g)
-        .unwrap()
-        .matrix
+    DifferentialSystem {
+        variable: symbol,
+        matrix: a.to_vec(),
+    }
+    .change_basis(&g)
+    .unwrap()
+    .matrix
 }
 
 /// An off-diagonal entry: a Laurent polynomial with poles up to `1/x^max`
@@ -160,7 +163,13 @@ pub(crate) fn block_system(
         })
         .collect::<Vec<_>>();
     blocks.sort();
-    (DifferentialSystem { variable: symbol, matrix }, blocks)
+    (
+        DifferentialSystem {
+            variable: symbol,
+            matrix,
+        },
+        blocks,
+    )
 }
 
 fn read_fractions(system: &DifferentialSystem) -> Vec<Vec<Fraction>> {
@@ -178,9 +187,15 @@ fn assert_block_normalization(
     label: &str,
 ) {
     let expected = system.change_basis(transformation).unwrap();
-    assert_eq!(normal.matrix, expected.matrix, "{label}: normal == source.change_basis(T)");
+    assert_eq!(
+        normal.matrix, expected.matrix,
+        "{label}: normal == source.change_basis(T)"
+    );
     let read = read_fractions(normal);
-    assert!(read.iter().flatten().all(|f| order_of(f) >= -1), "{label}: not Fuchsian");
+    assert!(
+        read.iter().flatten().all(|f| order_of(f) >= -1),
+        "{label}: not Fuchsian"
+    );
     let source = components(&read_fractions(system));
     let mut owner = vec![0; system.matrix.len()];
     for (b, block) in source.iter().enumerate() {
@@ -189,7 +204,10 @@ fn assert_block_normalization(
         }
     }
     for block in components(&read) {
-        assert!(block.iter().all(|&i| owner[i] == owner[block[0]]), "{label}: blocks merged");
+        assert!(
+            block.iter().all(|&i| owner[i] == owner[block[0]]),
+            "{label}: blocks merged"
+        );
     }
 }
 
@@ -211,13 +229,23 @@ fn components_are_the_strongly_connected_components_in_block_triangular_order() 
         let a = (0..n)
             .map(|_| {
                 (0..n)
-                    .map(|_| if s.int(0, 9) < density { domain.one() } else { domain.zero() })
+                    .map(|_| {
+                        if s.int(0, 9) < density {
+                            domain.one()
+                        } else {
+                            domain.zero()
+                        }
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         // Reachability by Floyd-Warshall.
         let mut reach = (0..n)
-            .map(|i| (0..n).map(|j| i == j || !a[i][j].is_zero()).collect::<Vec<_>>())
+            .map(|i| {
+                (0..n)
+                    .map(|j| i == j || !a[i][j].is_zero())
+                    .collect::<Vec<_>>()
+            })
             .collect::<Vec<_>>();
         for k in 0..n {
             for i in 0..n {
@@ -239,9 +267,16 @@ fn components_are_the_strongly_connected_components_in_block_triangular_order() 
         }
         for i in 0..n {
             for j in 0..n {
-                assert_eq!(owner[i] == owner[j], reach[i][j] && reach[j][i], "trial {trial}");
+                assert_eq!(
+                    owner[i] == owner[j],
+                    reach[i][j] && reach[j][i],
+                    "trial {trial}"
+                );
                 if !a[i][j].is_zero() {
-                    assert!(owner[j] <= owner[i], "trial {trial}: not block lower triangular");
+                    assert!(
+                        owner[j] <= owner[i],
+                        "trial {trial}: not block lower triangular"
+                    );
                 }
             }
         }
@@ -278,7 +313,10 @@ fn block_normalizations_change_basis_to_fuchsian_systems_that_keep_their_blocks(
     }
     // Most systems need balances of their blocks or gauges of their couplings.
     eprintln!("counts {counts:?}");
-    assert!(counts[0] <= 16 && counts[1] == 48 && counts[2] > 8 && counts[3] == 12, "{counts:?}");
+    assert!(
+        counts[0] <= 16 && counts[1] == 48 && counts[2] > 8 && counts[3] == 12,
+        "{counts:?}"
+    );
 }
 
 /// The unipotent gauges move no exponent: with Fuchsian diagonal blocks
@@ -301,7 +339,10 @@ fn nonresonant_gauges_remove_every_off_diagonal_pole() {
         })
         .unwrap()
         .unwrap();
-        let normal = DifferentialSystem { variable: symbol, matrix: Fractions::write_matrix(&normal) };
+        let normal = DifferentialSystem {
+            variable: symbol,
+            matrix: Fractions::write_matrix(&normal),
+        };
         let label = format!("trial {trial}");
         let written = Fractions::write_matrix(&transformation);
         assert_block_normalization(&system, &normal, &written, &label);
@@ -314,7 +355,10 @@ fn nonresonant_gauges_remove_every_off_diagonal_pole() {
             }
         }
         for entry in transformation.iter().flatten() {
-            assert!(entry.numerator.degree(0) <= entry.denominator.degree(0), "{label}");
+            assert!(
+                entry.numerator.degree(0) <= entry.denominator.degree(0),
+                "{label}"
+            );
         }
         // The shearing alone (the other policy) moves exponents instead.
         let (sheared, _) = with_policy(OffDiagonal::Shear, || {
@@ -335,7 +379,10 @@ fn an_irregular_diagonal_block_is_unsupported() {
         variable: symbol,
         matrix: vec![
             vec![Atom::num(1) / &x, Atom::new()],
-            vec![Atom::num(1) / x.clone().pow(5), Atom::num(1) / x.clone().pow(2)],
+            vec![
+                Atom::num(1) / x.clone().pow(5),
+                Atom::num(1) / x.clone().pow(2),
+            ],
         ],
     };
     assert_eq!(components(&read_fractions(&system)).len(), 2);
@@ -363,23 +410,32 @@ fn a_block_normalization_checks_its_cancellation() {
         calls.set(calls.get() + 1);
         Ok(())
     };
-    fuchsian_on_fractions(symbol, read.clone(), None, &counting).unwrap().unwrap();
+    fuchsian_on_fractions(symbol, read.clone(), None, &counting)
+        .unwrap()
+        .unwrap();
     let total = calls.get();
     assert!(total > 5, "{total}");
     for stop in 1..=total {
         let calls = std::cell::Cell::new(0usize);
         let check = || {
             calls.set(calls.get() + 1);
-            if calls.get() >= stop { Err(Error::Cancelled) } else { Ok(()) }
+            if calls.get() >= stop {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
         };
         let outcome = fuchsian_on_fractions(symbol, read.clone(), None, &check).unwrap();
         assert!(matches!(outcome, Err(Error::Cancelled)), "stop {stop}");
     }
 }
 
-/// A system of one strongly connected component normalizes as before: the
-/// whole-matrix balances, the same atoms as the atom loop
-/// ([`fraction_tests`] covers that loop against the original one).
+/// A system of one strongly connected component takes Moser's balances on
+/// the whole matrix ([`moser_on_fractions`], with the kernel balances on, as
+/// in production), not the block path: `fuchsian_form` returns exactly their
+/// normal form and transformation, a change of basis of the source. These
+/// need not be the original atom loop's: [`fraction_tests`] compares that
+/// loop with the whole-matrix reference, which turns the kernel balances off.
 #[test]
 fn one_component_takes_the_whole_matrix_balances() {
     let symbol = symbol!("normalize_block_tests::x");
@@ -387,7 +443,10 @@ fn one_component_takes_the_whole_matrix_balances() {
     let cubic = DifferentialSystem {
         variable: symbol,
         matrix: vec![
-            vec![x.clone().pow(-2), x.clone().pow(-1) - x.clone().pow(-2) - x.clone().pow(-3)],
+            vec![
+                x.clone().pow(-2),
+                x.clone().pow(-1) - x.clone().pow(-2) - x.clone().pow(-3),
+            ],
             vec![x.clone().pow(-1), -x.clone().pow(-2)],
         ],
     };
@@ -395,10 +454,19 @@ fn one_component_takes_the_whole_matrix_balances() {
     let domain = Fractions::of_symbol(&[], symbol).unwrap();
     let ok = || Ok(());
     let (normal, transformation) =
-        moser_on_fractions(&domain, &x, read_fractions(&cubic), 32, false, &ok).unwrap().unwrap();
+        moser_on_fractions(&domain, &x, read_fractions(&cubic), 32, false, &ok)
+            .unwrap()
+            .unwrap();
     let (expected, expected_transformation) = cubic.fuchsian_form(32).unwrap();
     assert_eq!(Fractions::write_matrix(&normal), expected.matrix);
-    assert_eq!(Fractions::write_matrix(&transformation), expected_transformation);
+    assert_eq!(
+        Fractions::write_matrix(&transformation),
+        expected_transformation
+    );
+    assert_eq!(
+        cubic.change_basis(&expected_transformation).unwrap().matrix,
+        expected.matrix
+    );
 }
 
 /// The direct shearing equals the general change of basis by `diag(x^s)`.
@@ -411,12 +479,20 @@ fn direct_shearing_equals_the_change_of_basis() {
     for trial in 0..40 {
         let n = s.int(1, 5) as usize;
         let a = (0..n)
-            .map(|_| (0..n).map(|_| domain.read(&coupling(&mut s, &x, 4)).unwrap()).collect::<Vec<_>>())
+            .map(|_| {
+                (0..n)
+                    .map(|_| domain.read(&coupling(&mut s, &x, 4)).unwrap())
+                    .collect::<Vec<_>>()
+            })
             .collect::<Vec<_>>();
         let shifts = (0..n).map(|_| s.int(0, 6)).collect::<Vec<_>>();
         let diagonal = domain.read_matrix(&diagonal_of(&shifts, &x)).unwrap();
         let expected = change_on_fractions(&domain, &a, &diagonal).unwrap();
         let actual = shear_on_fractions(&domain, &a, &shifts, &x).unwrap();
-        assert_eq!(Fractions::write_matrix(&actual), Fractions::write_matrix(&expected), "trial {trial}");
+        assert_eq!(
+            Fractions::write_matrix(&actual),
+            Fractions::write_matrix(&expected),
+            "trial {trial}"
+        );
     }
 }

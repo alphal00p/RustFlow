@@ -56,7 +56,10 @@ pub(crate) fn values_and_derivatives(
                 })
                 .collect(),
         };
-        for (i, value) in evaluate::column_value(p, z, &log, values, column)?.into_iter().enumerate() {
+        for (i, value) in evaluate::column_value(p, z, &log, values, column)?
+            .into_iter()
+            .enumerate()
+        {
             y[i][j] = value;
         }
         for (i, value) in evaluate::column_value(p, z, &log, values, &derivative)?
@@ -87,7 +90,17 @@ pub(crate) fn residual_digits(
     let a = system
         .matrix
         .iter()
-        .map(|row| row.iter().map(|e| if e.is_zero() { Ok(p.zero()) } else { p.eval(e, &values) }).collect())
+        .map(|row| {
+            row.iter()
+                .map(|e| {
+                    if e.is_zero() {
+                        Ok(p.zero())
+                    } else {
+                        p.eval(e, &values)
+                    }
+                })
+                .collect()
+        })
         .collect::<Result<Vec<Vec<C>>>>()?;
     let mut worst = f64::INFINITY;
     for j in 0..n {
@@ -127,7 +140,11 @@ fn digits(p: Precision, error: &Float, scale: &Float) -> Option<f64> {
         return Some(full);
     }
     let ratio = (error.clone() / scale.clone()).to_f64();
-    Some(if ratio <= 0.0 { full } else { (-ratio.log10()).min(full) })
+    Some(if ratio <= 0.0 {
+        full
+    } else {
+        (-ratio.log10()).min(full)
+    })
 }
 
 /// The smallest pivot of elimination with complete pivoting relative to
@@ -145,7 +162,11 @@ pub(crate) fn rank_gap(p: Precision, y: &[Vec<C>]) -> f64 {
                     for r in 0..n {
                         raise(&mut scale, p.norm(&y[r][j]));
                     }
-                    if scale == p.real(0) { p.zero() } else { p.div(&y[i][j], &C::new(scale, p.real(0))) }
+                    if scale == p.real(0) {
+                        p.zero()
+                    } else {
+                        p.div(&y[i][j], &C::new(scale, p.real(0)))
+                    }
                 })
                 .collect::<Vec<_>>()
         })
@@ -186,7 +207,11 @@ fn connection(p: Precision, whole: &[Vec<C>], block: &[Vec<C>]) -> Result<Vec<Ve
     let n = whole.len();
     let mut m = vec![vec![p.zero(); n]; n];
     for j in 0..n {
-        let column = solve(p, whole.to_vec(), block.iter().map(|row| row[j].clone()).collect())?;
+        let column = solve(
+            p,
+            whole.to_vec(),
+            block.iter().map(|row| row[j].clone()).collect(),
+        )?;
         for i in 0..n {
             m[i][j] = column[i].clone();
         }
@@ -198,7 +223,12 @@ fn connection(p: Precision, whole: &[Vec<C>], block: &[Vec<C>]) -> Result<Vec<Ve
 /// column: the largest error of a column relative to the largest of its
 /// terms (a column of `Y_block` is a solution; the error of `M`'s column
 /// solved at another point scales with that column).
-pub(crate) fn agreement_digits(p: Precision, whole: &[Vec<C>], m: &[Vec<C>], block: &[Vec<C>]) -> f64 {
+pub(crate) fn agreement_digits(
+    p: Precision,
+    whole: &[Vec<C>],
+    m: &[Vec<C>],
+    block: &[Vec<C>],
+) -> f64 {
     let n = whole.len();
     let mut worst = f64::INFINITY;
     for j in 0..n {
@@ -259,7 +289,10 @@ fn block_and_whole_matrix_bases_span_the_same_solutions() -> Result<()> {
     let symbol = symbol!("frobenius_block::x");
     let mut s = crate::normalize::block_tests::Stream(7);
     let p = Precision::decimal(50)?;
-    let points = [p.rational(&Rational::from((1, 10))), p.rational(&Rational::from((1, 13)))];
+    let points = [
+        p.rational(&Rational::from((1, 10))),
+        p.rational(&Rational::from((1, 13))),
+    ];
     let mut compared = 0;
     for trial in 0..6 {
         let sizes = [[1, 2], [2, 1], [2, 2], [1, 1], [1, 2], [2, 2]][trial].to_vec();
@@ -285,22 +318,50 @@ fn block_and_whole_matrix_bases_span_the_same_solutions() -> Result<()> {
                     let basis = prepared.evaluate(p, &values, 70, &context)?;
                     eprintln!(
                         "trial {trial} {policy:?} {label}: exponents {:?}, normal {:?}, transformation {:?}",
-                        basis.columns.iter().map(|c| c.exponent.to_string()).collect::<Vec<_>>(),
-                        prepared.normal.matrix.iter().map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
-                        prepared.transformation.iter().map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                        basis
+                            .columns
+                            .iter()
+                            .map(|c| c.exponent.to_string())
+                            .collect::<Vec<_>>(),
+                        prepared
+                            .normal
+                            .matrix
+                            .iter()
+                            .map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                            .collect::<Vec<_>>(),
+                        prepared
+                            .transformation
+                            .iter()
+                            .map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                            .collect::<Vec<_>>(),
                     );
                 }
-                eprintln!("source {:?}", system.matrix.iter().map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>());
+                eprintln!(
+                    "source {:?}",
+                    system
+                        .matrix
+                        .iter()
+                        .map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                );
             }
-            for (index, (rw, rb, agree)) in compare(&system, &whole, &block, p, 70, &points)?.into_iter().enumerate() {
+            for (index, (rw, rb, agree)) in compare(&system, &whole, &block, p, 70, &points)?
+                .into_iter()
+                .enumerate()
+            {
                 let label = format!("trial {trial} {policy:?} point {index}");
-                eprintln!("{label}: residual digits {rw:.1} {rb:.1}, agreement {agree:.1}, pivots {pivots:?}");
+                eprintln!(
+                    "{label}: residual digits {rw:.1} {rb:.1}, agreement {agree:.1}, pivots {pivots:?}"
+                );
                 assert!(rw > 35.0 && rb > 35.0, "{label}: residual digits {rw} {rb}");
                 assert!(pivots[1] > 1e-30, "{label}: singular block basis");
                 // M is solved from Y_whole at the first point: its
                 // condition costs digits.
                 let lost = -pivots[0].log10().min(0.0);
-                assert!(agree > 30.0 - lost, "{label}: agreement digits {agree}, lost {lost:.1}");
+                assert!(
+                    agree > 30.0 - lost,
+                    "{label}: agreement digits {agree}, lost {lost:.1}"
+                );
             }
             let (yb, _) = values_and_derivatives(
                 &block.evaluate(p, &ahash::HashMap::default(), 70, &context)?,
@@ -340,14 +401,21 @@ fn block_preparations_of_a_cached_system_are_fundamental_solutions() -> Result<(
         .to_owned();
     let system = super::prep_bench::load_cached_system(&file, &key).unwrap();
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-    let digits: u32 = env("RUSTFLOW_BLOCK_SOUNDNESS_DIGITS", "80").parse().unwrap();
-    let order: usize = env("RUSTFLOW_BLOCK_SOUNDNESS_ORDER", "120").parse().unwrap();
+    let digits: u32 = env("RUSTFLOW_BLOCK_SOUNDNESS_DIGITS", "80")
+        .parse()
+        .unwrap();
+    let order: usize = env("RUSTFLOW_BLOCK_SOUNDNESS_ORDER", "120")
+        .parse()
+        .unwrap();
     let p = Precision::decimal(digits)?;
     let points = env("RUSTFLOW_BLOCK_SOUNDNESS_POINTS", "1/100,1/137")
         .split(',')
         .map(|q| {
             let (n, d) = q.split_once('/').unwrap();
-            p.rational(&Rational::from((n.parse::<i64>().unwrap(), d.parse::<i64>().unwrap())))
+            p.rational(&Rational::from((
+                n.parse::<i64>().unwrap(),
+                d.parse::<i64>().unwrap(),
+            )))
         })
         .collect::<Vec<_>>();
     let values = ahash::HashMap::default();
@@ -408,9 +476,17 @@ fn block_preparations_of_a_cached_system_are_fundamental_solutions() -> Result<(
         }
         if end == "infinity" && std::env::var_os("RUSTFLOW_BLOCK_SOUNDNESS_WHOLE").is_some() {
             let started = std::time::Instant::now();
-            let whole = with_normalization(true, OffDiagonal::Sylvester, || source.prepare_frobenius(&context))?;
-            println!("{end}: whole-matrix preparation {:.1} s", started.elapsed().as_secs_f64());
-            for (index, (rw, rb, agree)) in compare(&source, &whole, &block, p, order, &points)?.into_iter().enumerate() {
+            let whole = with_normalization(true, OffDiagonal::Sylvester, || {
+                source.prepare_frobenius(&context)
+            })?;
+            println!(
+                "{end}: whole-matrix preparation {:.1} s",
+                started.elapsed().as_secs_f64()
+            );
+            for (index, (rw, rb, agree)) in compare(&source, &whole, &block, p, order, &points)?
+                .into_iter()
+                .enumerate()
+            {
                 println!(
                     "{end} point {index}: residual digits whole {rw:.1} block {rb:.1}, Y_whole M = Y_block to {agree:.1} digits"
                 );

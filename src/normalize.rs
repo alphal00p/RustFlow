@@ -25,6 +25,10 @@ mod fraction_tests;
 #[path = "normalize_block_tests.rs"]
 pub(crate) mod block_tests;
 
+#[cfg(test)]
+#[path = "normalize_review_x_tests.rs"]
+mod review_x_tests;
+
 #[path = "normalize_typed.rs"]
 mod typed;
 
@@ -846,7 +850,10 @@ fn moser_on_fractions(
             attempt!(check());
             transformation = transform(domain, &constants, &transformation, &balance);
             a = next;
-            trace(|| format!("iteration {iteration}: kernel balance, rank {rank} -> {new_rank}"), t);
+            trace(
+                || format!("iteration {iteration}: kernel balance, rank {rank} -> {new_rank}"),
+                t,
+            );
             continue;
         }
         let chains = attempt!(typed::nilpotent_chains(&coefficient));
@@ -900,16 +907,23 @@ fn moser_on_fractions(
 }
 
 /// [`DifferentialSystem::fuchsian_form`] of a system whose entries are the
-/// fractions `a` of `variable`, within `max_balances` balances (per diagonal
-/// block), or within [`balance_budget`] of each system it normalizes when
-/// `None`. A system a diagonal shearing makes Fuchsian takes that shearing.
-/// Otherwise, when the graph of `a` (an edge `i -> j` for every nonzero
-/// `a[i][j]`, `i != j`) has several strongly connected components, the
-/// system is normalized block by block ([`fuchsian_by_blocks`]): a
-/// Feynman-integral system is block triangular by sector, and Moser
-/// balances of the whole matrix would mix its blocks. A system of one
-/// component takes the whole-matrix balances ([`moser_on_fractions`]),
-/// unchanged. `None` where [`moser_on_fractions`] returns `None`.
+/// fractions `a` of `variable`. `max_balances` bounds the Moser balances of
+/// each system that Moser's balances normalize: the whole matrix, or each
+/// irregular diagonal block alone, so a system of `K` such blocks may take
+/// up to `K * max_balances` balances in all; `None` gives each of them its
+/// own [`balance_budget`]. A system a diagonal shearing makes Fuchsian
+/// takes that shearing. Otherwise, when the graph of `a` (an edge `i -> j`
+/// for every nonzero `a[i][j]`, `i != j`) has several strongly connected
+/// components, the system is normalized block by block
+/// ([`fuchsian_by_blocks`]): a Feynman-integral system is block triangular
+/// by sector, and Moser balances of the whole matrix would mix its blocks.
+/// A system of one component takes Moser's balances on the whole matrix
+/// ([`moser_on_fractions`]), each step first trying a kernel balance
+/// ([`kernel_balance`]): its normal form and transformation may differ from
+/// those of the original whole-matrix balances (the tests' `WHOLE_MATRIX`
+/// reference, which turns the kernel balances off), as another Fuchsian
+/// form of the same system. `None` where [`moser_on_fractions`] returns
+/// `None`.
 fn fuchsian_on_fractions(
     variable: Symbol,
     a: Vec<Vec<Fraction>>,
@@ -923,7 +937,16 @@ fn fuchsian_on_fractions(
         Ok(found)
     } else {
         let blocks = components(&a);
-        trace(|| format!("{} blocks, largest {}", blocks.len(), blocks.iter().map(Vec::len).max().unwrap_or(0)), t);
+        trace(
+            || {
+                format!(
+                    "{} blocks, largest {}",
+                    blocks.len(),
+                    blocks.iter().map(Vec::len).max().unwrap_or(0)
+                )
+            },
+            t,
+        );
         if blocks.len() > 1 && !whole_matrix() {
             fuchsian_by_blocks(&domain, &x, &a, &blocks, max_balances, check)?
         } else {
@@ -1092,13 +1115,20 @@ fn kernel_balance(
     let free = (0..kernel.len())
         .map(|k| {
             (0..n).find(|&i| {
-                kernel[k][i].is_one() && kernel.iter().enumerate().all(|(l, u)| l == k || u[i].is_zero())
+                kernel[k][i].is_one()
+                    && kernel
+                        .iter()
+                        .enumerate()
+                        .all(|(l, u)| l == k || u[i].is_zero())
             })
         })
         .collect::<Option<Vec<_>>>()?;
     let subleading = typed::coefficients(a, order + 1);
     // A1 u_k for every k, once.
-    let images = kernel.iter().map(|u| q::apply(&subleading, u)).collect::<Vec<_>>();
+    let images = kernel
+        .iter()
+        .map(|u| q::apply(&subleading, u))
+        .collect::<Vec<_>>();
     let new_rank = |subset: &[usize]| -> usize {
         // (I - P)(A0 + A1 P): P M = sum_k u_k M[f_k, :].
         let mut m = leading.to_vec();
@@ -1109,7 +1139,10 @@ fn kernel_balance(
                 }
             }
         }
-        let rows = subset.iter().map(|&k| m[free[k]].clone()).collect::<Vec<_>>();
+        let rows = subset
+            .iter()
+            .map(|&k| m[free[k]].clone())
+            .collect::<Vec<_>>();
         for (&k, row) in subset.iter().zip(&rows) {
             for i in 0..n {
                 if kernel[k][i].is_zero() {
@@ -1137,11 +1170,20 @@ fn kernel_balance(
     }
     let (r, subset) = best?;
     let u = (0..n)
-        .map(|i| subset.iter().map(|&k| kernel[k][i].clone()).collect::<Vec<_>>())
+        .map(|i| {
+            subset
+                .iter()
+                .map(|&k| kernel[k][i].clone())
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     let v = subset
         .iter()
-        .map(|&k| (0..n).map(|j| Rational::from(i64::from(j == free[k]))).collect::<Vec<_>>())
+        .map(|&k| {
+            (0..n)
+                .map(|j| Rational::from(i64::from(j == free[k])))
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     let p = LowRank {
         u: domain.read_matrix(&q::write(&u))?,
@@ -1151,7 +1193,11 @@ fn kernel_balance(
     // Accept only what the screening promised: the same order and a lower
     // rank, or a higher order.
     let (new_order, new_leading) = typed::leading(&candidate);
-    let checked = if new_order >= -1 { 0 } else { typed::rank(&new_leading) };
+    let checked = if new_order >= -1 {
+        0
+    } else {
+        typed::rank(&new_leading)
+    };
     ((-new_order, checked) < (-order, rank)).then_some((candidate, Balance::Projector(p), r))
 }
 
@@ -1224,7 +1270,8 @@ fn fuchsian_by_blocks(
             continue;
         }
         let budget = max_balances.unwrap_or_else(|| balance_budget(&sub, MINIMUM_BALANCES));
-        let (normal, transformation) = attempt!(moser_on_fractions(domain, x, sub, budget, false, check)?);
+        let (normal, transformation) =
+            attempt!(moser_on_fractions(domain, x, sub, budget, false, check)?);
         let inverse = domain.inverse(transformation.clone())?;
         forms.push((normal, Some((transformation, inverse))));
     }
@@ -1255,7 +1302,11 @@ fn fuchsian_by_blocks(
             }
         }
         for (q, columns) in blocks.iter().enumerate() {
-            if p == q || rows.iter().all(|&i| columns.iter().all(|&j| a[i][j].is_zero())) {
+            if p == q
+                || rows
+                    .iter()
+                    .all(|&i| columns.iter().all(|&j| a[i][j].is_zero()))
+            {
                 continue;
             }
             let mut block = sub_matrix(a, rows, columns);
@@ -1276,14 +1327,28 @@ fn fuchsian_by_blocks(
     // Step C: the off-diagonal poles.
     #[cfg(test)]
     if off_diagonal() == OffDiagonal::Sylvester {
-        attempt!(sylvester_on_fractions(domain, x, &mut b, &mut transformation, blocks, check)?);
-        trace(|| "removed the off-diagonal poles by unipotent gauges".into(), t);
+        attempt!(sylvester_on_fractions(
+            domain,
+            x,
+            &mut b,
+            &mut transformation,
+            blocks,
+            check
+        )?);
+        trace(
+            || "removed the off-diagonal poles by unipotent gauges".into(),
+            t,
+        );
     }
     attempt!(check());
     let (normal, diagonal) = diagonal_on_fractions(domain, &b, x)?;
     trace(
         || {
-            let orders = diagonal.iter().enumerate().map(|(i, row)| order_of(&row[i])).collect::<Vec<_>>();
+            let orders = diagonal
+                .iter()
+                .enumerate()
+                .map(|(i, row)| order_of(&row[i]))
+                .collect::<Vec<_>>();
             format!(
                 "sheared the remaining poles, span {}",
                 orders.iter().max().unwrap_or(&0) - orders.iter().min().unwrap_or(&0)
@@ -1291,7 +1356,11 @@ fn fuchsian_by_blocks(
         },
         t,
     );
-    let transformation = if diagonal.iter().enumerate().all(|(i, row)| row[i] == domain.one()) {
+    let transformation = if diagonal
+        .iter()
+        .enumerate()
+        .all(|(i, row)| row[i] == domain.one())
+    {
         transformation
     } else {
         domain.matmul(&transformation, &diagonal)
@@ -1373,7 +1442,11 @@ fn sylvester_on_fractions(
                     break;
                 }
                 let solution = (0..mp)
-                    .map(|i| (0..mq).map(|l| reduced[i * mq + l][unknowns].clone()).collect::<Vec<_>>())
+                    .map(|i| {
+                        (0..mq)
+                            .map(|l| reduced[i * mq + l][unknowns].clone())
+                            .collect::<Vec<_>>()
+                    })
                     .collect::<Vec<_>>();
                 let power = domain.read(&x.clone().pow(-k))?;
                 // N = B x^-k as fractions, and the update -N' = k B x^(-k-1).
@@ -1381,7 +1454,11 @@ fn sylvester_on_fractions(
                 for row in &solution {
                     let mut out = Vec::with_capacity(mq);
                     for c in row {
-                        out.push(if c.is_zero() { domain.zero() } else { domain.mul(&constant(c)?, &power) });
+                        out.push(if c.is_zero() {
+                            domain.zero()
+                        } else {
+                            domain.mul(&constant(c)?, &power)
+                        });
                     }
                     gauge.push(out);
                 }
@@ -1460,6 +1537,8 @@ impl DifferentialSystem {
     /// Return (Fuchsian system, T) with old_y=T*new_y. First attempt diagonal
     /// shearing, then exact nilpotent rank-reducing balances. A search that does
     /// not find a decreasing balance reports an unsupported normalization.
+    /// `max_balances` is a budget per normalized system, as in
+    /// [`Self::fuchsian_form_with_context`].
     pub fn fuchsian_form(&self, max_balances: usize) -> Result<(Self, Vec<Vec<Atom>>)> {
         self.fuchsian_form_with_context(Some(max_balances), &RunContext::default())
     }
@@ -1468,6 +1547,13 @@ impl DifferentialSystem {
     /// within [`balance_budget`] of at least [`MINIMUM_BALANCES`] when
     /// `None`, checking `context`'s cancellation between steps. The entries
     /// are read as fractions once, for the budget and the normalization.
+    ///
+    /// The budget is not a total. A system of fractions normalized block by
+    /// block ([`fuchsian_on_fractions`]) gives each irregular diagonal block
+    /// `max_balances` balances of its own, or its own [`balance_budget`] when
+    /// `None`, so `K` such blocks may take up to `K * max_balances` balances
+    /// in all; the whole-matrix paths (one component, or the atom loop) take
+    /// at most `max_balances`, or the budget of the whole system when `None`.
     pub(crate) fn fuchsian_form_with_context(
         &self,
         max_balances: Option<usize>,
@@ -1479,11 +1565,13 @@ impl DifferentialSystem {
         let read = fractions(self);
         trace(|| format!("read fractions: {}", read.is_some()), t);
         let budget = max_balances.unwrap_or_else(|| {
-            read.as_deref()
-                .map_or(MINIMUM_BALANCES, |read| balance_budget(read, MINIMUM_BALANCES))
+            read.as_deref().map_or(MINIMUM_BALANCES, |read| {
+                balance_budget(read, MINIMUM_BALANCES)
+            })
         });
         if let Some(read) = read
-            && let Some(normalized) = fuchsian_on_fractions(self.variable, read, max_balances, &check)
+            && let Some(normalized) =
+                fuchsian_on_fractions(self.variable, read, max_balances, &check)
         {
             trace(|| "normalized on fractions".into(), t);
             #[cfg(test)]
