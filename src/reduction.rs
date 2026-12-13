@@ -153,6 +153,66 @@ pub struct RustRedBackend {
     /// Save completed batches at this interval, and on cancellation or search
     /// completion. Zero saves after every analytic rule or native batch.
     pub checkpoint_interval: std::time::Duration,
+    /// Reduce each uncut native call's targets first over one bounded seed
+    /// envelope, solved modulo a prime and replayed exactly, and start the
+    /// level loop from the leaves the targets reduce onto instead of from the
+    /// targets. Off by default; see [EnvelopeOptions].
+    pub envelope: Option<EnvelopeOptions>,
+}
+
+/// A bounded closure ([RustRedBackend::envelope]). The seeds are every
+/// nonzero subsector of the targets' sectors, with up to `dots` more dots and
+/// `rank` more numerator powers than the targets have. The rules are exact:
+/// every pivot the targets reach is eliminated again over rational functions
+/// of the parameters and must agree with the modular elimination, otherwise
+/// the envelope is declined and the level loop reduces the targets as
+/// without it. Its leaves are searched by the level loop like any other
+/// integral, so a box that is too small costs time, never correctness;
+/// with `masters`, leaves inside the box are kept as masters instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvelopeOptions {
+    /// Seed dots above the targets' largest number of dots.
+    pub dots: u8,
+    /// Seed numerator rank above the targets' largest rank.
+    pub rank: u8,
+    /// How often the box may grow by one dot or one rank when a leaf lies
+    /// outside it, or on a nonzero face of it in one of the targets' own
+    /// sectors.
+    pub widenings: u8,
+    /// A box with more equations than this is declined (the closure runs).
+    pub max_equations: usize,
+    /// Solve the final box once more with one more dot, and keep the leaves
+    /// strictly inside it (on no nonzero face, in any sector) that were
+    /// leaves of the smaller box too and that symmetry does not map as
+    /// masters, without the level loop's sector search. A leaf that a larger
+    /// search would reduce then stays in the basis: the reduction and the
+    /// flow remain exact, the basis is larger than it need be. Off by
+    /// default.
+    pub masters: bool,
+}
+impl Default for EnvelopeOptions {
+    fn default() -> Self {
+        Self {
+            dots: 1,
+            rank: 0,
+            widenings: 0,
+            max_equations: 8_000_000,
+            masters: false,
+        }
+    }
+}
+impl EnvelopeOptions {
+    /// Stable cache and checkpoint identity fragment for this envelope configuration.
+    pub(crate) fn identity_tag(&self) -> String {
+        let mut tag = format!(
+            "envelope-v1={},{},{},{}",
+            self.dots, self.rank, self.widenings, self.max_equations
+        );
+        if self.masters {
+            tag.push_str(",masters");
+        }
+        tag
+    }
 }
 impl Default for RustRedBackend {
     fn default() -> Self {
@@ -170,6 +230,7 @@ impl Default for RustRedBackend {
             symmetry_rules: false,
             checkpoints: None,
             checkpoint_interval: std::time::Duration::from_secs(60),
+            envelope: None,
         }
     }
 }
@@ -231,6 +292,10 @@ impl ReductionBackend for RustRedBackend {
                 ":backward-frontier-v1={}",
                 self.max_backward_frontier
             ));
+        }
+        if let Some(envelope) = &self.envelope {
+            identity.push(':');
+            identity.push_str(&envelope.identity_tag());
         }
         identity
     }
