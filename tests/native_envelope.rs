@@ -784,6 +784,17 @@ fn review_w_bubble_family_on_then_off() {
     }
 }
 
+/// The bubble family with the mass `mass` on its massive lines: a family no
+/// other test uses when `mass` is not 1, so its kept boxes are one test's.
+fn bubble_family_with(mass: i64) -> IntegralFamily {
+    let mut family = review_w_bubble_family();
+    let gram = vec![vec![Atom::num(7)]];
+    family.propagators[2] = Propagator::quadratic(&[0, 1], &[0], Atom::num(mass), &gram).unwrap();
+    family.propagators[3] = Propagator::quadratic(&[0, 1], &[-1], Atom::num(mass), &gram).unwrap();
+    family.name = format!("native_envelope_bubble_{mass}");
+    family
+}
+
 /// The paper's two-loop family (`benchmarks::paper_two_loop`) at `s`
 /// instead of 30, with an auxiliary mass `eta`: the bubble permutation of its
 /// five-line sector changes that sector's order (Review W's
@@ -884,5 +895,251 @@ fn a_box_kept_with_bubble_orders_is_not_reused_without_them() {
             let (_, again, _) = review_w_run(&family, &targets, false, options);
             assert!(again.iter().any(|s| s.contains("reusing the box")), "{again:?}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symmetry-routed `per_sector` boxes (B6).
+
+/// The equal-mass sunrise: three lines of mass 1, so the census maps its
+/// two-line sectors onto one another.
+fn equal_sunrise(mass: i64) -> IntegralFamily {
+    let gram = vec![vec![Atom::num(7)]];
+    let line = |loops: &[i64], external: &[i64], mass: i64| {
+        Propagator::quadratic(loops, external, Atom::num(mass), &gram).unwrap()
+    };
+    IntegralFamily {
+        name: format!("native_envelope_routed_sunrise_{mass}"),
+        loops: vec!["k1".into(), "k2".into()],
+        external: vec!["p".into()],
+        external_gram: gram.clone(),
+        propagators: vec![
+            line(&[1, 0], &[0], mass),
+            line(&[0, 1], &[0], mass),
+            line(&[1, 1], &[-1], mass),
+            line(&[1, 0], &[1], 0),
+            line(&[0, 1], &[1], 0),
+        ],
+        physical_propagators: 3,
+        epsilon: symbol!("native_envelope::routed_eps"),
+        dimension: 4,
+    }
+}
+
+/// The equal-mass three-loop tetrahedron (vacuum): lines k1, k2, k3,
+/// k1 - k2, k2 - k3, k3 - k1, all of one mass; its sectors of equal line
+/// count fall into a few classes of the tetrahedral symmetry.
+fn tetrahedron(mass: i64) -> IntegralFamily {
+    let lines: [[i64; 3]; 6] = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, -1, 0], [0, 1, -1], [-1, 0, 1]];
+    IntegralFamily {
+        name: format!("native_envelope_tetrahedron_{mass}"),
+        loops: (1..=3).map(|i| format!("k{i}")).collect(),
+        external: vec![],
+        external_gram: vec![],
+        propagators: lines
+            .iter()
+            .map(|l| Propagator::quadratic(l, &[], Atom::num(-mass), &[]).unwrap())
+            .collect(),
+        physical_propagators: 6,
+        epsilon: symbol!("native_envelope::tetrahedron_eps"),
+        dimension: 4,
+    }
+}
+
+/// `backend` with `envelope` reduces `targets` exactly as `backend` without
+/// one: every target's reduction equals the closure's composed with the
+/// envelope run's reductions of the closure's leaves. Returns the stages.
+fn assert_like_the_closure(
+    family: &IntegralFamily,
+    targets: &[Integral],
+    backend: &RustRedBackend,
+    envelope: EnvelopeOptions,
+) -> Vec<String> {
+    let epsilon = Rational::from((1, 10));
+    let closure = backend
+        .reduce_at_epsilon(family, targets, &epsilon, &RunContext::default())
+        .unwrap();
+    let mut requested = targets.to_vec();
+    for t in targets {
+        for leaf in closure.expand(t).unwrap().into_keys() {
+            if !requested.contains(&leaf) {
+                requested.push(leaf);
+            }
+        }
+    }
+    let (context, stages) = staged();
+    let enveloped = RustRedBackend {
+        envelope: Some(envelope),
+        ..backend.clone()
+    };
+    let actual = enveloped
+        .reduce_at_epsilon(family, &requested, &epsilon, &context)
+        .unwrap();
+    let stages = stages.lock().unwrap().clone();
+    assert!(!stages.iter().any(|s| s.contains("declined")), "{stages:?}");
+    for target in targets {
+        let direct = actual.expand(target).unwrap();
+        let mut composed = std::collections::BTreeMap::<Integral, Atom>::new();
+        for (leaf, coefficient) in closure.expand(target).unwrap() {
+            for (master, c) in actual.expand(&leaf).unwrap() {
+                let term = &coefficient * c;
+                let slot = composed.entry(master).or_insert_with(Atom::new);
+                *slot = (&*slot + term).together().cancel();
+            }
+        }
+        composed.retain(|_, c| !c.is_zero());
+        assert_eq!(
+            direct.keys().collect::<Vec<_>>(),
+            composed.keys().collect::<Vec<_>>(),
+            "{target:?}: {stages:?}"
+        );
+        for (master, coefficient) in &direct {
+            assert!(
+                (coefficient - &composed[master]).together().cancel().is_zero(),
+                "{target:?} -> {master:?}"
+            );
+        }
+    }
+    stages
+}
+
+/// The seeds, seeded sectors and routed sectors of the last box a run's
+/// stages report (`envelope dots ...: T targets, S seeds over M sectors`).
+fn box_counts(stages: &[String]) -> (usize, usize, Option<usize>) {
+    let line = stages.iter().rfind(|s| s.starts_with("envelope dots")).expect("a box");
+    let number_before = |word: &str| -> usize {
+        let at = line.find(word).unwrap_or_else(|| panic!("{word} in {line}"));
+        line[..at].trim_end().rsplit(' ').next().unwrap().replace(',', "").parse().unwrap()
+    };
+    let seeds = number_before(" seeds over");
+    let routed = line.contains("symmetry-routed").then(|| number_before(" routed, "));
+    let sectors = if routed.is_some() { number_before(" of ") } else { number_before(" sectors,") };
+    (seeds, sectors, routed)
+}
+
+/// Symmetry-routed `per_sector` boxes reduce exactly as the closure and as
+/// the global envelope, on symmetric two-, three- and five-loop families and
+/// with bubble permutations, while seeding far fewer sectors: routed
+/// sectors seed no rows, their integrals are routed to their census
+/// representatives by verified descending identities.
+#[test]
+fn symmetry_routed_boxes_reduce_like_the_closure_and_seed_only_representatives() {
+    let mut banana_raised = vec![1i16; 6];
+    banana_raised.extend([0; 9]);
+    banana_raised[0] = 2;
+    banana_raised[1] = 2;
+    let mut banana_numerator = vec![1i16; 6];
+    banana_numerator.extend([0; 9]);
+    banana_numerator[6] = -1;
+    let cases: Vec<(&str, IntegralFamily, Vec<Integral>, bool, EnvelopeOptions)> = vec![
+        (
+            "equal-mass sunrise",
+            equal_sunrise(1),
+            vec![
+                Integral(vec![2, 2, 1, 0, 0]),
+                Integral(vec![1, 2, 2, -1, 0]),
+                Integral(vec![0, 2, 1, 0, 0]),
+                Integral(vec![1, 0, 2, 0, -1]),
+            ],
+            false,
+            EnvelopeOptions { dots: 0, rank: 0, widenings: 2, ..Default::default() },
+        ),
+        (
+            "tetrahedron",
+            tetrahedron(1),
+            vec![
+                Integral(vec![2, 1, 1, 1, 1, 1]),
+                Integral(vec![1, 1, 1, 1, 1, 0]),
+                Integral(vec![1, 1, 0, 2, 1, 1]),
+            ],
+            false,
+            EnvelopeOptions::default(),
+        ),
+        (
+            "five-loop banana",
+            banana(),
+            vec![Integral(banana_raised.clone()), Integral(banana_numerator.clone())],
+            false,
+            EnvelopeOptions::default(),
+        ),
+        (
+            "equal-mass sunrise with bubble_subloops",
+            equal_sunrise(2),
+            vec![
+                Integral(vec![2, 2, 1, 0, 0]),
+                Integral(vec![1, 2, 2, -1, 0]),
+                Integral(vec![0, 2, 1, 0, 0]),
+            ],
+            true,
+            EnvelopeOptions { dots: 0, rank: 0, widenings: 2, ..Default::default() },
+        ),
+        (
+            "five-loop banana with bubble_subloops",
+            banana(),
+            vec![Integral(banana_raised.clone()), Integral(banana_numerator.clone())],
+            true,
+            EnvelopeOptions::default(),
+        ),
+        (
+            "bubble family with bubble_subloops",
+            bubble_family_with(7),
+            review_w_bubble_targets(),
+            true,
+            EnvelopeOptions::default(),
+        ),
+    ];
+    for (name, family, targets, bubble, envelope) in cases {
+        let backend = RustRedBackend {
+            symmetry_rules: true,
+            bubble_subloops: bubble,
+            ..Default::default()
+        };
+        let routed = assert_like_the_closure(
+            &family,
+            &targets,
+            &backend,
+            EnvelopeOptions { per_sector: true, ..envelope.clone() },
+        );
+        let (routed_seeds, routed_sectors, routed_count) = box_counts(&routed);
+        assert!(routed.iter().any(|s| s.starts_with("envelope: symmetry routing")), "{name}: {routed:?}");
+        let global = assert_like_the_closure(&family, &targets, &backend, envelope.clone());
+        assert!(!global.iter().any(|s| s.contains("symmetry")), "{name}: {global:?}");
+        // The same box unrouted: per_sector without symmetry rules.
+        let plain = assert_like_the_closure(
+            &family,
+            &targets,
+            &RustRedBackend { symmetry_rules: false, ..backend.clone() },
+            EnvelopeOptions { per_sector: true, ..envelope },
+        );
+        let (plain_seeds, plain_sectors, _) = box_counts(&plain);
+        eprintln!(
+            "B6 {name}: routed {routed_seeds} seeds over {routed_sectors} sectors ({routed_count:?} routed); unrouted {plain_seeds} seeds over {plain_sectors} sectors"
+        );
+        if name != "bubble family with bubble_subloops" {
+            assert!(routed_count.unwrap() > 0, "{name}: {routed:?}");
+            assert!(routed_seeds < plain_seeds, "{name}: {routed:?} / {plain:?}");
+        }
+    }
+}
+
+/// Boxes kept by symmetry-routed calls and by unrouted calls of one family
+/// never meet: a call with symmetry rules never extends a box of a call
+/// without them, nor the reverse; a routed call extends a routed box.
+#[test]
+fn routed_and_unrouted_kept_boxes_never_meet() {
+    let options = EnvelopeOptions { rank: 1, per_sector: true, ..Default::default() };
+    let first = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![2, 1, 1, 0, 0])];
+    let second = [Integral(vec![3, 1, 1, 0, 0]), Integral(vec![2, 2, 1, -1, 0])];
+    let extended = |stages: &[String]| stages.iter().any(|s| s.starts_with("envelope: extending a box kept"));
+    let with = |symmetry_rules: bool| RustRedBackend { symmetry_rules, ..Default::default() };
+    for (mass, order) in [(3, [true, false]), (5, [false, true])] {
+        let family = equal_sunrise(mass);
+        let one = assert_like_the_closure(&family, &first, &with(order[0]), options.clone());
+        assert!(!extended(&one), "{one:?}");
+        let two = assert_like_the_closure(&family, &second, &with(order[1]), options.clone());
+        assert!(!extended(&two), "symmetry {:?}: {two:?}", order);
+        // The same setting again extends its own kind's box.
+        let three = assert_like_the_closure(&family, &second, &with(order[0]), options.clone());
+        assert!(extended(&three), "{three:?}");
     }
 }

@@ -329,6 +329,55 @@ the process left in the cache, so with `per_sector` the intermediate rules of
 one call can differ between runs (with cache state); its leaves and final
 target reductions do not.
 
+### Symmetry-routed boxes
+
+With `per_sector` and symmetry rules both on, the box seeds IBP rows only in
+the sectors that are their census class's representatives (or have no
+verified route to one). The fit's per-family symmetry bank (`symmetry::Bank`,
+the sharded `SectorSymmetryCensus` the solve already built) names, for every
+sector of the targets' downward closure, its representative. A sector is
+routed when its representative differs from it, is nonzero, and the census
+transports the sector's corner integral (its lines once, no numerators)
+exactly onto integrals that lie strictly below it in that sector's solver
+order. The box's sectors are then the targets' subsectors plus every routed
+sector's representative and all its nonzero subsectors, closed again (a
+representative's subsectors may be routed themselves).
+
+A routed sector seeds no rows. Every integral `k` of a routed sector that a
+row reaches, and every target in one, gets one route row `k - T(k)` instead,
+where `k = T(k)` is the census's exact transport: every term of `T(k)` must
+lie strictly below `k` in the order of `k`'s sector, inside the box's nonzero
+sectors, with a coefficient whose denominator is a constant (the route rows
+are evaluated at the box's modular point like any row). The new terms are
+routed in turn, which ends because the order is well founded; more than
+`max_equations` route rows decline the envelope. An integral without such a
+route keeps no row: it is a leaf the level loop searches (with its own
+symmetry rules), and it is never kept as a master by the `masters` check, nor
+counted as a leaf outside or on the face of the box. A route row's lead is `k`
+itself (its hardest term), so the elimination sees an ordinary row; the exact
+replay rebuilds it from the census's exact coefficients and checks it against
+the modular pivot like every other row.
+
+Bounds follow the routes. A route carries a routed integral's dots and rank
+(at most) into its representative's sector and into the subsectors that
+pinched lines leave, so before every box the representative and its
+subsectors are raised to the routed sector's bounds, to a fixed point; a
+widening of a routed sector so widens its representative too.
+
+A routed box is kept under a key that adds the bank's identity (the family
+fingerprint, the census's members and representatives, and the map count)
+and the routed sectors with their representatives, so routed and unrouted
+boxes, or boxes routed by different banks, never meet. Like every box, the
+leaves and the fully back-substituted target reductions are those of one
+elimination of the final box: the route rows are exact identities of the
+family, so the row space only gains relations the closure finds through its
+symmetry rules too. The stage line adds `; symmetry-routed: X of Y sectors
+seeded, Z routed, R route rows, U routed integrals without a route (L
+leaves)`, and the solve emits `envelope: symmetry routing: R of S sectors
+routed to their census representatives (B sectors before routing)`. With
+symmetry rules off, or without `per_sector`, nothing changes (the routing is
+not offered), and `envelope: None` stays bit-identical.
+
 Measured (16 workers, unlocked unless stated):
 
 * The elimination itself, on boxes dumped from production runs (16 threads):

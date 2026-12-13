@@ -450,7 +450,6 @@ impl Bank {
     }
 
     /// The census shard declaring `sector` and its member, if any.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn member(
         &self,
         sector: &Mask,
@@ -483,6 +482,66 @@ impl Bank {
         powers: [i16; N],
         order: &IntegralOrder<N>,
     ) -> Option<Vec<Term<N, Coefficient>>> {
+        let mut statistics = self.statistics;
+        let result = self.route_counted(family, powers, order, &mut statistics);
+        self.statistics = statistics;
+        result
+    }
+
+    /// [`Self::apply`] without the per-solve counters, for concurrent callers
+    /// (the symmetry-routed envelope): the same complete exact identity, every
+    /// term strictly below `powers` in `order`, or none.
+    pub fn route<const N: usize>(
+        &self,
+        family: &IntegralFamily,
+        powers: [i16; N],
+        order: &IntegralOrder<N>,
+    ) -> Option<Vec<Term<N, Coefficient>>> {
+        self.route_counted(family, powers, order, &mut Statistics::default())
+    }
+
+    /// The census representative of `sector` when the census declares it a
+    /// member of a class whose representative is another sector; `None` for a
+    /// representative, an undeclared sector or a bank without a census.
+    pub fn representative<const N: usize>(&self, sector: &[bool; N]) -> Option<[bool; N]> {
+        if self.arity != N {
+            return None;
+        }
+        let mask = Mask::try_new(sector.iter().copied()).ok()?;
+        let (_, member) = self.member(&mask)?;
+        if member.is_representative() {
+            return None;
+        }
+        let bits = member.representative().active_bits();
+        (bits.len() == N).then(|| std::array::from_fn(|i| bits[i]))
+    }
+
+    /// An identity of the bank's routes for cache keys: the family, the rule
+    /// set and every declared member with its representative.
+    pub fn identity(&self) -> [u8; 32] {
+        use std::io::Write as _;
+        let mut hasher = blake3::Hasher::new();
+        let _ = write!(hasher, "bank-v1:{}:{}:{IDENTITY}:{}", self.fingerprint, self.arity, self.maps.len());
+        for census in self.census.iter() {
+            for member in census.members() {
+                let _ = write!(
+                    hasher,
+                    ":{:?}>{:?}",
+                    member.sector().active_bits(),
+                    member.representative().active_bits()
+                );
+            }
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    fn route_counted<const N: usize>(
+        &self,
+        family: &IntegralFamily,
+        powers: [i16; N],
+        order: &IntegralOrder<N>,
+        statistics: &mut Statistics,
+    ) -> Option<Vec<Term<N, Coefficient>>> {
         if self.arity != N || self.fingerprint != family.fingerprint() {
             return None;
         }
@@ -493,7 +552,7 @@ impl Bank {
             let transported = match map.transport(&key, self.expansion) {
                 Ok(value) => value,
                 Err(_) => {
-                    self.statistics.transport_failures += 1;
+                    statistics.transport_failures += 1;
                     continue;
                 }
             };
@@ -531,12 +590,12 @@ impl Bank {
         let transported = match census.transport_to_representative(&key) {
             Ok(value) => value,
             Err(_) => {
-                self.statistics.transport_failures += 1;
+                statistics.transport_failures += 1;
                 return None;
             }
         };
         let terms = descending_terms(transported.terms(), &lhs, order)?;
-        self.statistics.routed += 1;
+        statistics.routed += 1;
         Some(terms)
     }
 }

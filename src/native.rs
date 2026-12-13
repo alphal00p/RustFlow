@@ -666,6 +666,7 @@ fn bounded_closure<const N: usize>(
     presumed: &mut BTreeSet<[i16; N]>,
     parallel: envelope::Parallel<'_>,
     workers: usize,
+    bank: Option<&symmetry::Bank>,
     context: &RunContext,
 ) -> Result<()> {
     let started = std::time::Instant::now();
@@ -674,11 +675,16 @@ fn bounded_closure<const N: usize>(
         .filter(|t| !zero_set.contains(&t.map(|n| n > 0)))
         .copied()
         .collect::<Vec<_>>();
-    let sectors = envelope::sectors(&targets, zero);
+    let base = envelope::sectors(&targets, zero);
     // The sector solvers' orders, bubble permutations included, so that the
     // envelope's rules descend in the order of every later search.
     let mut orders = std::collections::HashMap::new();
-    for sector in &sectors {
+    let mut order_of = |sector: &[bool; N],
+                        orders: &mut std::collections::HashMap<[bool; N], rustred::solver::IntegralOrder<N>>|
+     -> Result<rustred::solver::IntegralOrder<N>> {
+        if let Some(order) = orders.get(sector) {
+            return Ok(order.clone());
+        }
         let mut order = rustred::solver::IntegralOrder::new(*sector, [false; N]);
         if options.bubble_subloops {
             if let std::collections::btree_map::Entry::Vacant(entry) = patterns.entry(*sector) {
@@ -699,7 +705,81 @@ fn bounded_closure<const N: usize>(
                     .map_err(native_error)?;
             }
         }
-        orders.insert(*sector, order);
+        orders.insert(*sector, order.clone());
+        Ok(order)
+    };
+    // Symmetry routing (`per_sector` with symmetry rules): a sector the
+    // census maps onto another representative is routed when the transport
+    // of its corner integral strictly descends in its own order; the box
+    // then holds the representatives and their subsectors, and seeds no rows
+    // in routed sectors (see `envelope::Routes`).
+    let bank = bank.filter(|_| envelope_options.per_sector && options.symmetry_rules);
+    let mut representative = std::collections::HashMap::new();
+    let mut sectors = base.clone();
+    if let Some(bank) = bank {
+        let mut probed = std::collections::HashSet::new();
+        loop {
+            let mut changed = false;
+            for sector in &sectors {
+                if !probed.insert(*sector) {
+                    continue;
+                }
+                let Some(rep) = bank.representative(sector) else { continue };
+                if rep == *sector || zero_set.contains(&rep) {
+                    continue;
+                }
+                let order = order_of(sector, &mut orders)?;
+                if bank.route(&family.family, sector.map(i16::from), &order).is_some() {
+                    representative.insert(*sector, rep);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            let next = envelope::routed_sectors(&base, zero, &representative);
+            if next == sectors {
+                break;
+            }
+            sectors = next;
+        }
+    }
+    for sector in &sectors {
+        order_of(sector, &mut orders)?;
+    }
+    let route = |key: &[i16; N], order: &rustred::solver::IntegralOrder<N>| {
+        let terms = bank?.route(&family.family, *key, order)?;
+        Some(
+            terms
+                .into_iter()
+                .map(|term| (std::array::from_fn(|i| term.integral.powers()[i].value()), term.coefficient))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let routes = bank.map(|bank| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&bank.identity());
+        let mut routed: Vec<_> = representative.iter().collect();
+        routed.sort_unstable();
+        for (sector, rep) in routed {
+            hasher.update(&sector.map(u8::from));
+            hasher.update(&rep.map(u8::from));
+        }
+        envelope::Routes {
+            representative: representative.clone(),
+            route: &route,
+            identity: *hasher.finalize().as_bytes(),
+        }
+    });
+    if routes.is_some() {
+        context.emit(Progress::Stage {
+            name: format!(
+                "envelope: symmetry routing: {} of {} sectors routed to their census representatives ({} sectors before routing)",
+                representative.len(),
+                sectors.len(),
+                base.len()
+            ),
+        })?;
     }
     // Each elimination and formation pass is admitted by the fit's governor
     // on this thread, which offers the pass's work to `parallel`'s pool and
@@ -719,6 +799,7 @@ fn bounded_closure<const N: usize>(
         &orders,
         zero,
         envelope_options,
+        routes.as_ref(),
         &runtime,
         &mut |name| context.emit(Progress::Stage { name }),
     )?;
@@ -1660,6 +1741,7 @@ fn solve<const N: usize>(
                 (None, helpers) if envelope_pool(helpers).is_some() => helpers + 1,
                 _ => 1,
             },
+            symmetry_bank.as_ref(),
             context,
         )?;
     }

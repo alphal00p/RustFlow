@@ -239,6 +239,7 @@ fn seeds<const N: usize>(
     sectors: &[[bool; N]],
     budgets: &[(usize, usize)],
     previous: Option<&[Option<(usize, usize)>]>,
+    seeded: &[bool],
 ) -> Vec<[i16; N]> {
     fn compositions(slots: usize, total: usize, out: &mut Vec<Vec<u8>>) {
         fn go(slot: usize, left: usize, current: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
@@ -257,6 +258,10 @@ fn seeds<const N: usize>(
     }
     let mut seeds = Vec::new();
     for (index, sector) in sectors.iter().enumerate() {
+        // A symmetry-routed sector has no seeds of its own.
+        if !seeded[index] {
+            continue;
+        }
         let (dots, rank) = budgets[index];
         let on: Vec<usize> = (0..N).filter(|&a| sector[a]).collect();
         let off: Vec<usize> = (0..N).filter(|&a| !sector[a]).collect();
@@ -286,15 +291,134 @@ fn seeds<const N: usize>(
     seeds
 }
 
-fn seed_count<const N: usize>(sectors: &[[bool; N]], budgets: &[(usize, usize)]) -> u128 {
+fn seed_count<const N: usize>(sectors: &[[bool; N]], budgets: &[(usize, usize)], seeded: &[bool]) -> u128 {
     sectors
         .iter()
         .zip(budgets)
-        .map(|(s, &(dots, rank))| {
+        .zip(seeded)
+        .filter(|(_, seeded)| **seeded)
+        .map(|((s, &(dots, rank)), _)| {
             let lines = s.iter().filter(|&&a| a).count();
             binomial(lines + dots, dots) * binomial(N - lines + rank, rank)
         })
         .sum()
+}
+
+// ---------------------------------------------------------------------------
+// Symmetry routes.
+
+/// The `template` of a row that is a verified symmetry route rather than a
+/// source row; its `seed` indexes [`IncrementalEnvelope::routes`].
+const ROUTE: u16 = u16::MAX;
+
+/// Verified exact symmetry routes for a symmetry-routed box (`per_sector`
+/// with symmetry rules, see [`EnvelopeOptions::per_sector`]).
+///
+/// A routed sector has a census representative, another sector of its class,
+/// and seeds no IBP rows of its own. Every integral `k` of a routed sector
+/// that a row reaches (or a target) gets the row `k - T(k)` of its exact
+/// transport `k = T(k)` instead, when every term of `T(k)` lies strictly
+/// below `k` in the order of `k`'s sector, outside the zero sectors in the
+/// box's sectors, and has a coefficient with a constant denominator (no
+/// guard); its new terms are routed in turn, which ends as the order is well
+/// founded. An integral without such a route is left without a row: it is a
+/// leaf the level loop searches, and never kept as a master.
+pub(super) struct Routes<'a, const N: usize> {
+    /// Every routed sector, with its representative.
+    pub representative: HashMap<[bool; N], [bool; N]>,
+    /// The exact transport `k = sum c_j k_j` of `k` with every `k_j`
+    /// strictly below `k` in the given order (that of `k`'s sector), or none.
+    #[allow(clippy::type_complexity)]
+    pub route: &'a (dyn Fn(&[i16; N], &IntegralOrder<N>) -> Option<Vec<([i16; N], Coefficient)>> + Sync),
+    /// Names the routes (bank and routed sectors) in kept-box keys.
+    pub identity: [u8; 32],
+}
+
+/// One symmetry route row at the modular point: `(k, 1)` first, then
+/// `(k_j, -c_j)`.
+struct RouteRow<const N: usize> {
+    terms: Vec<([i16; N], u64)>,
+}
+
+impl<const N: usize> RouteRow<N> {
+    /// The routed integral `k`.
+    fn key(&self) -> [i16; N] {
+        self.terms[0].0
+    }
+}
+
+/// The sectors of a symmetry-routed box: the downward closed `sectors` with
+/// the representative of every routed sector among them and all its nonzero
+/// subsectors, closed again (a representative's subsectors may be routed).
+/// Without routes, `sectors` sorted.
+pub(super) fn routed_sectors<const N: usize>(
+    sectors: &[[bool; N]],
+    zero: &[[bool; N]],
+    representative: &HashMap<[bool; N], [bool; N]>,
+) -> Vec<[bool; N]> {
+    let zero: HashSet<&[bool; N]> = zero.iter().collect();
+    let mut out: BTreeSet<[bool; N]> = sectors.iter().copied().collect();
+    let mut stack: Vec<[bool; N]> = out.iter().copied().collect();
+    while let Some(sector) = stack.pop() {
+        let Some(rep) = representative.get(&sector) else { continue };
+        let lines: Vec<usize> = (0..N).filter(|&a| rep[a]).collect();
+        for bits in 0u64..(1 << lines.len()) {
+            let mut sub = [false; N];
+            for (i, &a) in lines.iter().enumerate() {
+                sub[a] = bits & (1 << i) != 0;
+            }
+            if !zero.contains(&sub) && out.insert(sub) {
+                stack.push(sub);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Raise the representative of every routed sector, and its subsectors, to
+/// the routed sector's bounds, to a fixed point: a route carries a routed
+/// integral's dots and rank (at most) into its representative's sector and
+/// the subsectors that pinched lines leave.
+fn propagate<const N: usize>(
+    sectors: &[[bool; N]],
+    budgets: &mut Budgets,
+    representative: &HashMap<[bool; N], [bool; N]>,
+) {
+    loop {
+        let mut changed = false;
+        for index in 0..sectors.len() {
+            let Some(rep) = representative.get(&sectors[index]) else { continue };
+            let bound = budgets[index];
+            for (other, sector) in sectors.iter().enumerate() {
+                if (0..N).all(|a| !sector[a] || rep[a]) {
+                    let grown = (budgets[other].0.max(bound.0), budgets[other].1.max(bound.1));
+                    if grown != budgets[other] {
+                        budgets[other] = grown;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// Sort `row` by column, sum equal columns and drop zeros.
+fn normalize(row: &mut Vec<(u32, u64)>) {
+    row.sort_unstable_by_key(|e| e.0);
+    let mut w = 0usize;
+    for r in 0..row.len() {
+        if w > 0 && row[w - 1].0 == row[r].0 {
+            row[w - 1].1 = add(row[w - 1].1, row[r].1);
+        } else {
+            row[w] = row[r];
+            w += 1;
+        }
+    }
+    row.truncate(w);
+    row.retain(|e| e.1 != 0);
 }
 
 /// The envelope's outcome.
@@ -842,6 +966,10 @@ struct Context<'a, const N: usize> {
     /// Threads `parallel` runs on (for the governed estimates).
     workers: usize,
     govern: Govern<'a>,
+    /// Symmetry routes (a symmetry-routed box), if any, and the most route
+    /// rows a box may hold.
+    routes: Option<&'a Routes<'a, N>>,
+    max_routes: usize,
 }
 
 /// Admit a heavy phase of the envelope (an elimination or a formation pass)
@@ -918,18 +1046,7 @@ impl<const N: usize> Rows<N> {
         self.terms(template, seed, values, terms);
         out.clear();
         out.extend(terms.iter().map(|(powers, value)| (ids[powers], *value)));
-        out.sort_unstable_by_key(|e| e.0);
-        let mut w = 0usize;
-        for r in 0..out.len() {
-            if w > 0 && out[w - 1].0 == out[r].0 {
-                out[w - 1].1 = add(out[w - 1].1, out[r].1);
-            } else {
-                out[w] = out[r];
-                w += 1;
-            }
-        }
-        out.truncate(w);
-        out.retain(|e| e.1 != 0);
+        normalize(out);
     }
 }
 
@@ -985,6 +1102,11 @@ pub(super) struct IncrementalEnvelope<const N: usize> {
     entries: usize,
     pivoting: Duration,
     statistics: Statistics,
+    /// Symmetry route rows (a symmetry-routed box), by index.
+    routes: Vec<RouteRow<N>>,
+    /// Every routed-sector integral met so far: its route row, or none
+    /// (no verified descending route; it stays a leaf).
+    route_of: ahash::HashMap<[i16; N], Option<u32>>,
     /// Force the parallel rounds below `PARALLEL_ROWS` (tests).
     #[cfg(test)]
     force_window: Option<usize>,
@@ -1005,6 +1127,8 @@ impl<const N: usize> IncrementalEnvelope<N> {
             entries: 0,
             pivoting: Duration::ZERO,
             statistics: Statistics::default(),
+            routes: Vec::new(),
+            route_of: ahash::HashMap::default(),
             #[cfg(test)]
             force_window: None,
         }
@@ -1022,11 +1146,37 @@ impl<const N: usize> IncrementalEnvelope<N> {
             + self.seeds.capacity() * std::mem::size_of::<[i16; N]>()
             + self.origin.capacity() * 8
             + self.row_of_pivot.capacity() * 4
+            + self
+                .routes
+                .iter()
+                .map(|r| 24 + r.terms.capacity() * std::mem::size_of::<([i16; N], u64)>())
+                .sum::<usize>()
+            + self.route_of.capacity() * (std::mem::size_of::<[i16; N]>() + 8)
     }
 
-    /// Eliminate the rows of `seeds` on top of the pivots so far. `Err`
-    /// names a row that leaves the box's sectors (the state is then unusable).
-    fn extend(&mut self, cx: &Context<'_, N>, seeds: Vec<[i16; N]>) -> Result<std::result::Result<(), String>> {
+    /// The integrals of routed sectors that have no route row.
+    fn unrouted(&self) -> usize {
+        self.route_of.values().filter(|r| r.is_none()).count()
+    }
+
+    /// The modular row of route `index` by column, as `Rows::row` gives a
+    /// source row.
+    fn route_row(&self, index: u32, out: &mut Vec<(u32, u64)>) {
+        out.clear();
+        out.extend(self.routes[index as usize].terms.iter().map(|(p, v)| (self.ids[p], *v)));
+        normalize(out);
+    }
+
+    /// Eliminate the rows of `seeds` on top of the pivots so far; with
+    /// symmetry routes also the route rows of every routed-sector integral
+    /// they or `wanted` (targets) reach. `Err` names a row that leaves the
+    /// box's sectors (the state is then unusable).
+    fn extend(
+        &mut self,
+        cx: &Context<'_, N>,
+        seeds: Vec<[i16; N]>,
+        wanted: &[[i16; N]],
+    ) -> Result<std::result::Result<(), String>> {
         // Every pivot so far descends in the order it was eliminated in. A
         // sector whose order changed (another `bubble_subloops` setting, say)
         // would give rules that do not descend in this call's solvers' order:
@@ -1075,6 +1225,13 @@ impl<const N: usize> IncrementalEnvelope<N> {
             }
         }
         self.seeds.extend(seeds);
+        // 1b. The symmetry routes of the routed-sector integrals reached.
+        let first_route = self.routes.len();
+        if let Some(routes) = cx.routes
+            && let Err(reason) = self.route(cx, routes, &mut new, wanted)?
+        {
+            return Ok(Err(reason));
+        }
         // 2. Their columns in the solvers' order; renumber the old ones.
         if !new.is_empty() {
             let numeric = |p: [i16; N]| NativeIntegral::numeric(p).map(|i| (p, i)).map_err(super::native_error);
@@ -1137,6 +1294,18 @@ impl<const N: usize> IncrementalEnvelope<N> {
             out
         });
         let mut metas: Vec<Meta> = metas.into_iter().flatten().collect();
+        let mut row = Vec::new();
+        for index in first_route..self.routes.len() {
+            self.route_row(index as u32, &mut row);
+            if let Some(&(lead, _)) = row.first() {
+                metas.push(Meta {
+                    lead,
+                    len: row.len() as u32,
+                    seed: index as u32,
+                    template: ROUTE,
+                });
+            }
+        }
         metas.sort_by(|a, b| b.lead.cmp(&a.lead).then(a.len.cmp(&b.len)));
         self.entries += metas.iter().map(|m| m.len as usize).sum::<usize>();
         (cx.check)()?;
@@ -1168,10 +1337,14 @@ impl<const N: usize> IncrementalEnvelope<N> {
                 range
                     .map(|k| {
                         let meta = metas[start + k];
-                        let seed = &self.seeds[meta.seed as usize];
-                        rows.set_seed(&mut values, seed);
                         let mut row = Vec::with_capacity(meta.len as usize);
-                        rows.row(&self.ids, usize::from(meta.template), seed, &values, &mut terms, &mut row);
+                        if meta.template == ROUTE {
+                            self.route_row(meta.seed, &mut row);
+                        } else {
+                            let seed = &self.seeds[meta.seed as usize];
+                            rows.set_seed(&mut values, seed);
+                            rows.row(&self.ids, usize::from(meta.template), seed, &values, &mut terms, &mut row);
+                        }
                         debug_assert_eq!(row.len(), meta.len as usize);
                         row
                     })
@@ -1204,11 +1377,97 @@ impl<const N: usize> IncrementalEnvelope<N> {
     /// The modular row of pivot `lead` as it was instantiated.
     fn origin_row(&self, rows: &Rows<N>, lead: u32, values: &mut [u64], terms: &mut Vec<([i16; N], u64)>) -> Vec<(u32, u64)> {
         let (seed, template) = self.origin[lead as usize];
+        let mut row = Vec::new();
+        if template == ROUTE {
+            self.route_row(seed, &mut row);
+            return row;
+        }
         let seed = &self.seeds[seed as usize];
         rows.set_seed(values, seed);
-        let mut row = Vec::new();
         rows.row(&self.ids, usize::from(template), seed, values, terms, &mut row);
         row
+    }
+
+    /// Route every routed-sector integral among the new columns `new` and
+    /// `wanted` that has not been met, and the routed integrals its route
+    /// reaches in turn, adding every route term to `new`. `Err` when the
+    /// routes outgrow `max_equations` rows.
+    fn route(
+        &mut self,
+        cx: &Context<'_, N>,
+        routes: &Routes<'_, N>,
+        new: &mut ahash::HashSet<[i16; N]>,
+        wanted: &[[i16; N]],
+    ) -> Result<std::result::Result<(), String>> {
+        let rows = &cx.rows;
+        let exact = ExactRows::new(cx.sources, &self.parameters);
+        let routed = |p: &[i16; N]| routes.representative.contains_key(&p.map(|n| n > 0));
+        for w in wanted {
+            if !self.ids.contains_key(w) && !rows.zero.contains(&w.map(|n| n > 0)) {
+                new.insert(*w);
+            }
+        }
+        let mut queued: ahash::HashSet<[i16; N]> = ahash::HashSet::default();
+        let mut frontier: Vec<[i16; N]> = new
+            .iter()
+            .chain(wanted)
+            .filter(|p| routed(p) && !self.route_of.contains_key(*p))
+            .copied()
+            .filter(|p| queued.insert(*p))
+            .collect();
+        frontier.sort_unstable();
+        let orders = &self.orders;
+        let one_route = |key: &[i16; N]| -> Option<Vec<([i16; N], u64)>> {
+            let order = orders.get(&key.map(|n| n > 0))?;
+            let lhs = (*key, NativeIntegral::numeric(*key).ok()?);
+            let terms = (routes.route)(key, order)?;
+            let mut row = vec![(*key, 1u64)];
+            for (powers, coefficient) in terms {
+                let sector = powers.map(|n| n > 0);
+                if rows.zero.contains(&sector) {
+                    continue;
+                }
+                let rhs = (powers, NativeIntegral::numeric(powers).ok()?);
+                if !rows.sectors.contains(&sector) || compare(orders, &lhs, &rhs) != Ordering::Less {
+                    return None;
+                }
+                let value = exact.value_of(&exact.adopt(&coefficient)?)?;
+                row.push((powers, sub(0, value)));
+            }
+            Some(row)
+        };
+        while !frontier.is_empty() {
+            (cx.check)()?;
+            let routed_rows = chunked(cx.parallel, frontier.len(), 16, &|range| {
+                range.map(|k| one_route(&frontier[k])).collect::<Vec<_>>()
+            });
+            let mut next = Vec::new();
+            for (key, row) in frontier.iter().zip(routed_rows.into_iter().flatten()) {
+                let Some(terms) = row else {
+                    self.route_of.insert(*key, None);
+                    continue;
+                };
+                for (powers, _) in &terms[1..] {
+                    if !self.ids.contains_key(powers) {
+                        new.insert(*powers);
+                    }
+                    if routed(powers) && !self.route_of.contains_key(powers) && queued.insert(*powers) {
+                        next.push(*powers);
+                    }
+                }
+                self.route_of.insert(*key, Some(self.routes.len() as u32));
+                self.routes.push(RouteRow { terms });
+            }
+            if self.routes.len() > cx.max_routes {
+                return Ok(Err(format!(
+                    "the symmetry routes of the box reach more than {} integrals",
+                    cx.max_routes
+                )));
+            }
+            next.sort_unstable();
+            frontier = next;
+        }
+        Ok(Ok(()))
     }
 
     fn expand(&self, acc: &mut Accumulator, first: u32) -> Vec<(u32, u64)> {
@@ -1342,6 +1601,82 @@ impl<'a, const N: usize> ExactRows<'a, N> {
     fn value_of(&self, c: &Coefficient) -> Option<u64> {
         let denominator = self.evaluate(&c.denominator);
         (denominator != 0).then(|| mul(self.evaluate(&c.numerator), inv(denominator)))
+    }
+
+    /// A symmetry route's coefficient (in the family's coefficient map) in
+    /// the parameter map of these rows; none when its denominator is not a
+    /// constant (a route needs no guard) or it has a variable that is no
+    /// parameter of the source rows.
+    fn adopt(&self, c: &Coefficient) -> Option<Coefficient> {
+        if !c.denominator.is_constant() || c.denominator.is_zero() {
+            return None;
+        }
+        let parameters = self.zero_poly.get_vars_ref();
+        let map: Vec<Option<usize>> = c
+            .numerator
+            .get_vars_ref()
+            .iter()
+            .map(|v| parameters.iter().position(|w| w == v))
+            .collect();
+        let mut numerator = self.zero_poly.clone();
+        for monomial in &c.numerator {
+            let mut exponents = vec![0u16; parameters.len()];
+            for (variable, &e) in monomial.exponents.iter().enumerate() {
+                if e > 0 {
+                    exponents[map[variable]?] = e;
+                }
+            }
+            numerator.append_monomial(monomial.coefficient.clone(), &exponents);
+        }
+        let denominator = self.zero_poly.constant(c.denominator.get_constant());
+        Some(<Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
+            numerator,
+            denominator,
+            &Z,
+            true,
+        ))
+    }
+
+    /// The exact route row `k - T(k)` of routed integral `key` by column of
+    /// `ids`, transported again: the same terms as its modular row.
+    fn route_row(
+        &self,
+        ids: &ahash::HashMap<[i16; N], u32>,
+        zero: &ahash::HashSet<[bool; N]>,
+        routes: &Routes<'_, N>,
+        orders: &HashMap<[bool; N], IntegralOrder<N>>,
+        key: &[i16; N],
+    ) -> std::result::Result<Vec<(u32, Coefficient)>, String> {
+        let gone = || format!("the symmetry route of {key:?} no longer transports exactly");
+        let order = orders.get(&key.map(|n| n > 0)).ok_or_else(gone)?;
+        let terms = (routes.route)(key, order).ok_or_else(gone)?;
+        let one = <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
+            self.one.clone(),
+            self.one.clone(),
+            &Z,
+            false,
+        );
+        let mut row: BTreeMap<u32, Coefficient> = BTreeMap::new();
+        row.insert(*ids.get(key).ok_or_else(gone)?, one);
+        for (powers, coefficient) in terms {
+            if zero.contains(&powers.map(|n| n > 0)) {
+                continue;
+            }
+            let coefficient = self.adopt(&coefficient).ok_or_else(gone)?;
+            let Some(&id) = ids.get(&powers) else {
+                return Err(format!("route term {powers:?} of {key:?} has no modular image"));
+            };
+            match row.entry(id) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(-coefficient);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let value = &*entry.get() - &coefficient;
+                    entry.insert(value);
+                }
+            }
+        }
+        Ok(row.into_iter().filter(|(_, c)| !c.is_zero()).collect())
     }
 
     /// The exact row of source row `template` at `seed`, by column of `ids`.
@@ -1501,16 +1836,26 @@ fn exact_pivots<const N: usize>(
         // subtractions: one depth can hold thousands of rows, and a long
         // exact formation can run for minutes (D2302).
         type Exact = std::result::Result<Vec<(u32, Coefficient)>, String>;
+        // Only these parts of the context are shared with the workers.
+        let (check, routes) = (cx.check, cx.routes);
         let replay = |lead: u32| -> Result<Exact> {
-            (cx.check)()?;
+            check()?;
             let (seed, template) = state.origin[lead as usize];
-            let mut row = match exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template)) {
+            let row = if template == ROUTE {
+                let routes = routes.expect("route rows come from routes");
+                // The route's own integral: its row may have been reduced
+                // past it before it became a pivot.
+                exact.route_row(&state.ids, zero, routes, &state.orders, &state.routes[seed as usize].key())
+            } else {
+                exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template))
+            };
+            let mut row = match row {
                 Ok(row) => row,
                 Err(reason) => return Ok(Err(reason)),
             };
             for (step, &used) in formation[&lead].iter().enumerate() {
                 if step % 64 == 63 {
-                    (cx.check)()?;
+                    check()?;
                 }
                 match row.first() {
                     Some(&(head, _)) if head == used => {}
@@ -1840,7 +2185,10 @@ pub(super) struct Runtime<'a> {
 }
 
 /// Reduce `targets` (concrete, in nonzero sectors) over the seed envelope of
-/// `options`. `orders` holds the order of every sector in `sectors`.
+/// `options`. `orders` holds the order of every sector in `sectors`. With
+/// `routes` (a symmetry-routed box), `sectors` holds the routed sectors'
+/// representatives and their subsectors too ([`routed_sectors`]), and the
+/// routed sectors seed no rows of their own.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reduce<const N: usize>(
     sources: &SourceSystem<N>,
@@ -1849,6 +2197,7 @@ pub(super) fn reduce<const N: usize>(
     orders: &HashMap<[bool; N], IntegralOrder<N>>,
     zero: &[[bool; N]],
     options: &EnvelopeOptions,
+    routes: Option<&Routes<'_, N>>,
     runtime: &Runtime<'_>,
     emit: &mut dyn FnMut(String) -> Result<()>,
 ) -> Result<Outcome<N>> {
@@ -1880,8 +2229,22 @@ pub(super) fn reduce<const N: usize>(
         parallel: runtime.parallel,
         workers: runtime.workers,
         govern: runtime.govern,
+        routes,
+        max_routes: options.max_equations,
     };
     let templates = cx.rows.templates.len() as u128;
+    // Sectors with rows of their own: all but the routed ones.
+    let seeded: Vec<bool> = sectors
+        .iter()
+        .map(|s| routes.is_none_or(|r| !r.representative.contains_key(s)))
+        .collect();
+    let routed_count = seeded.iter().filter(|s| !**s).count();
+    // Targets of routed sectors enter the box as routed columns.
+    let wanted: Vec<[i16; N]> = targets
+        .iter()
+        .filter(|t| routes.is_some_and(|r| r.representative.contains_key(&t.map(|n| n > 0))))
+        .copied()
+        .collect();
     let tops: HashSet<[bool; N]> = targets.iter().map(|t| t.map(|n| n > 0)).collect();
     let (max_dots, max_rank) = targets.iter().fold((0, 0), |(d, r), t| {
         let (_, dots, rank) = weight(t);
@@ -1893,7 +2256,18 @@ pub(super) fn reduce<const N: usize>(
         (max_dots + usize::from(options.dots), max_rank + usize::from(options.rank));
         sectors.len()
     ];
-    let family = fingerprint(sources, zero);
+    let family = match routes {
+        // A symmetry-routed box never meets an unrouted one, nor one routed
+        // by another bank.
+        Some(routes) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"envelope-box-routed-v1:");
+            hasher.update(&fingerprint(sources, zero));
+            hasher.update(&routes.identity);
+            *hasher.finalize().as_bytes()
+        }
+        None => fingerprint(sources, zero),
+    };
     // The bounds the incremental state holds by sector (`per_sector`).
     let mut solved: Option<Vec<Option<(usize, usize)>>> = None;
     // `per_sector`: the state every box extends, perhaps one kept from an
@@ -1931,8 +2305,11 @@ pub(super) fn reduce<const N: usize>(
     loop {
         let started = Instant::now();
         let started_all = *started_all.get_or_insert(started);
+        if let Some(routes) = routes {
+            propagate(sectors, &mut budgets, &routes.representative);
+        }
         let (seed_dots, seed_rank) = bounds(&budgets);
-        let equations = seed_count(sectors, &budgets) * templates;
+        let equations = seed_count(sectors, &budgets, &seeded) * templates;
         if equations > options.max_equations as u128 {
             return Ok(Outcome::Declined(format!(
                 "the seed box with dots <= {seed_dots} and rank <= {seed_rank} over {} sectors has {equations} equations, above max_equations = {}",
@@ -1942,7 +2319,7 @@ pub(super) fn reduce<const N: usize>(
         }
         let previous = if per_sector { solved.as_deref() } else { None };
         let reuse = if per_sector { None } else { kept::find::<N>(&family, sectors, &budgets, orders) };
-        let seeds = if reuse.is_some() { Vec::new() } else { seeds(sectors, &budgets, previous) };
+        let seeds = if reuse.is_some() { Vec::new() } else { seeds(sectors, &budgets, previous, &seeded) };
         let new_equations = seeds.len() as u128 * templates;
         if reuse.is_some() {
             emit(format!(
@@ -1970,7 +2347,7 @@ pub(super) fn reduce<const N: usize>(
         }
         if per_sector {
             let state = owned.get_or_insert_with(|| IncrementalEnvelope::new(parameters.clone()));
-            if let Err(reason) = state.extend(&cx, seeds)? {
+            if let Err(reason) = state.extend(&cx, seeds, &wanted)? {
                 return Ok(Outcome::Declined(reason));
             }
             solved = Some(budgets.iter().map(|b| Some(*b)).collect());
@@ -1978,7 +2355,7 @@ pub(super) fn reduce<const N: usize>(
             shared = Some(reuse);
         } else {
             let mut state = IncrementalEnvelope::new(parameters.clone());
-            if let Err(reason) = state.extend(&cx, seeds)? {
+            if let Err(reason) = state.extend(&cx, seeds, &wanted)? {
                 return Ok(Outcome::Declined(reason));
             }
             let state = Arc::new(state);
@@ -2012,12 +2389,16 @@ pub(super) fn reduce<const N: usize>(
             }
         }
         let budget_of = |p: &[i16; N]| budgets[index_of[&p.map(|n| n > 0)]];
+        // A leaf of a routed sector has no route (it is no box bound's
+        // fault): the level loop searches it, and it is never kept.
+        let routed_leaf = |p: &[i16; N]| !seeded[index_of[&p.map(|n| n > 0)]];
         // Leaves that are no seed (a row reached them from inside the box),
         // in any sector, and leaves of a target's own sector (of any sector
         // with `per_sector`) on a nonzero face of the box, whose own rows
         // reach outside it.
         let outside: Vec<[i16; N]> = leaf_powers
             .iter()
+            .filter(|p| !routed_leaf(p))
             .filter(|p| {
                 let (_, dots, rank) = weight(*p);
                 let (d, r) = budget_of(p);
@@ -2032,6 +2413,7 @@ pub(super) fn reduce<const N: usize>(
         };
         let boundary: Vec<[i16; N]> = leaf_powers
             .iter()
+            .filter(|p| !routed_leaf(p))
             .filter(|p| per_sector || tops.contains(&p.map(|n| n > 0)))
             .filter(|p| on_face(p))
             .copied()
@@ -2072,7 +2454,7 @@ pub(super) fn reduce<const N: usize>(
                     *b = (b.0 + usize::from(more_dots), b.1 + usize::from(more_rank));
                 }
             }
-            let equations = seed_count(sectors, &next) * templates;
+            let equations = seed_count(sectors, &next, &seeded) * templates;
             let example = outside.first().or(boundary.first()).expect("a leaf");
             if equations <= options.max_equations as u128 {
                 let grown = next.iter().zip(&budgets).filter(|(a, b)| a != b).count();
@@ -2113,7 +2495,7 @@ pub(super) fn reduce<const N: usize>(
                     next[index].0 += 1;
                 }
             }
-            let equations = seed_count(sectors, &next) * templates;
+            let equations = seed_count(sectors, &next, &seeded) * templates;
             checked = Some(HashSet::new());
             let (check_dots, _) = bounds(&next);
             if equations <= options.max_equations as u128 {
@@ -2121,7 +2503,7 @@ pub(super) fn reduce<const N: usize>(
                     "envelope: checking its {} leaves against dots <= {check_dots}, rank <= {seed_rank} ({equations} equations{}) before keeping any as masters",
                     leaf_powers.len(),
                     if per_sector {
-                        format!(", {} new in {} sectors", seed_count(sectors, &next) * templates - seed_count(sectors, &budgets) * templates, next.iter().zip(&budgets).filter(|(a, b)| a != b).count())
+                        format!(", {} new in {} sectors", seed_count(sectors, &next, &seeded) * templates - seed_count(sectors, &budgets, &seeded) * templates, next.iter().zip(&budgets).filter(|(a, b)| a != b).count())
                     } else {
                         String::new()
                     },
@@ -2168,6 +2550,7 @@ pub(super) fn reduce<const N: usize>(
         // check as well.
         let interior: Vec<[i16; N]> = leaf_powers
             .iter()
+            .filter(|p| !routed_leaf(p))
             .filter(|p| {
                 let (_, dots, rank) = weight(*p);
                 let (d, r) = budget_of(p);
@@ -2213,6 +2596,18 @@ pub(super) fn reduce<const N: usize>(
             modular.bytes() as f64 / 1e6,
             depths
         );
+        if routes.is_some() {
+            let _ = write!(
+                summary,
+                "; symmetry-routed: {} of {} sectors seeded, {} routed, {} route rows, {} routed integrals without a route ({} leaves)",
+                sectors.len() - routed_count,
+                sectors.len(),
+                routed_count,
+                modular.routes.len(),
+                modular.unrouted(),
+                leaf_powers.iter().filter(|p| routed_leaf(p)).count(),
+            );
+        }
         if per_sector && let Some(state) = owned.take() {
             kept::store(family, sectors.to_vec(), budgets.clone(), true, Arc::new(state), runtime.kept_bytes);
         }
@@ -2347,23 +2742,58 @@ mod tests {
         for (dots, rank) in [(0, 0), (1, 0), (1, 1), (2, 1)] {
             let budgets = vec![(dots, rank); 2];
             assert_eq!(
-                seeds(&sectors, &budgets, None).len() as u128,
-                seed_count(&sectors, &budgets)
+                seeds(&sectors, &budgets, None, &[true; 2]).len() as u128,
+                seed_count(&sectors, &budgets, &[true; 2])
             );
+            // A routed sector has no seeds.
+            let only_first = seeds(&sectors, &budgets, None, &[true, false]);
+            assert_eq!(only_first.len() as u128, seed_count(&sectors, &budgets, &[true, false]));
+            assert!(only_first.iter().all(|s| s[0] > 0));
         }
         // Per sector, and the seeds a smaller box lacks.
         let small = vec![Some((1, 0)), Some((0, 1))];
         let large = vec![(2, 1), (1, 1)];
-        let all = seeds(&sectors, &large, None);
-        let new = seeds(&sectors, &large, Some(&small));
-        let old = seeds(&sectors, &[(1, 0), (0, 1)], None);
-        assert_eq!(all.len() as u128, seed_count(&sectors, &large));
+        let all = seeds(&sectors, &large, None, &[true; 2]);
+        let new = seeds(&sectors, &large, Some(&small), &[true; 2]);
+        let old = seeds(&sectors, &[(1, 0), (0, 1)], None, &[true; 2]);
+        assert_eq!(all.len() as u128, seed_count(&sectors, &large, &[true; 2]));
         assert_eq!(new.len() + old.len(), all.len());
         let mut both: Vec<_> = new.iter().chain(&old).copied().collect();
         let mut all = all;
         both.sort_unstable();
         all.sort_unstable();
         assert_eq!(both, all);
+    }
+
+    /// The sectors of a routed box add each routed sector's representative
+    /// and its nonzero subsectors (whose own routed members add theirs), and
+    /// bounds flow from a routed sector to its representative's subsectors.
+    #[test]
+    fn routed_boxes_close_over_representatives_and_carry_their_bounds() {
+        // Lines a, b, c: sector {a, b} is routed to {b, c}, {a} to {c}.
+        let ab = [true, true, false];
+        let bc = [false, true, true];
+        let (a, b, c) = ([true, false, false], [false, true, false], [false, false, true]);
+        let none = [false; 3];
+        let base = sectors(&[[1, 1, 0]], &[none]);
+        assert_eq!(base, vec![b, a, ab]);
+        let representative: HashMap<[bool; 3], [bool; 3]> = [(ab, bc), (a, c)].into();
+        let closed = routed_sectors(&base, &[none], &representative);
+        let mut expected = vec![ab, bc, a, b, c];
+        expected.sort_unstable();
+        assert_eq!(closed, expected);
+        assert_eq!(routed_sectors(&base, &[none], &HashMap::new()), base);
+        // {a, b} carries 2 dots to {b, c}, {b} and {c}; {a} carries rank 3 to {c}.
+        let mut budgets: Budgets = closed.iter().map(|_| (1, 0)).collect();
+        let at = |s: [bool; 3]| closed.iter().position(|t| *t == s).unwrap();
+        budgets[at(ab)] = (2, 0);
+        budgets[at(a)] = (1, 3);
+        propagate(&closed, &mut budgets, &representative);
+        assert_eq!(budgets[at(bc)], (2, 0));
+        assert_eq!(budgets[at(b)], (2, 0));
+        assert_eq!(budgets[at(c)], (2, 3));
+        assert_eq!(budgets[at(ab)], (2, 0));
+        assert_eq!(budgets[at(a)], (1, 3));
     }
 
     #[test]
