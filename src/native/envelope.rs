@@ -442,6 +442,9 @@ const PARALLEL_ROWS: usize = 50_000;
 /// 32,768 rows take 18.4 s on 16 threads against 26.6 s with 8,192, at 10 MB
 /// more peak memory.
 const PARALLEL_WINDOW: usize = 32_768;
+/// Eliminations of at least this many new rows report their row setup
+/// (route rows included) before they start.
+const ROUTE_NOTE_ROWS: usize = 100_000;
 /// Rows a round's ordered pass may reduce itself before the rest go to a
 /// parallel round.
 const PARALLEL_PASS: usize = 32;
@@ -977,6 +980,8 @@ struct Context<'a, const N: usize> {
     cutoff: Option<[i16; N]>,
     /// Rows from which an elimination runs in parallel rounds.
     parallel_rows: usize,
+    /// Progress lines of a large elimination.
+    stage: &'a (dyn Fn(String) -> Result<()> + Sync),
 }
 
 /// Admit a heavy phase of the envelope (an elimination or a formation pass)
@@ -1108,6 +1113,10 @@ pub(super) struct IncrementalEnvelope<const N: usize> {
     rows: usize,
     entries: usize,
     pivoting: Duration,
+    /// Building symmetry route rows, and the rest of the row setup (reached
+    /// integrals, column order, row leads) before elimination.
+    routing: Duration,
+    setup: Duration,
     statistics: Statistics,
     /// Symmetry route rows (a symmetry-routed box), by index.
     routes: Vec<RouteRow<N>>,
@@ -1133,6 +1142,8 @@ impl<const N: usize> IncrementalEnvelope<N> {
             rows: 0,
             entries: 0,
             pivoting: Duration::ZERO,
+            routing: Duration::ZERO,
+            setup: Duration::ZERO,
             statistics: Statistics::default(),
             routes: Vec::new(),
             route_of: ahash::HashMap::default(),
@@ -1197,6 +1208,7 @@ impl<const N: usize> IncrementalEnvelope<N> {
             self.orders.entry(*sector).or_insert_with(|| order.clone());
         }
         let rows = &cx.rows;
+        let setup_started = Instant::now();
         let first_seed = self.seeds.len();
         let count = seeds.len();
         // 1. Every integral the new rows reach.
@@ -1234,11 +1246,14 @@ impl<const N: usize> IncrementalEnvelope<N> {
         self.seeds.extend(seeds);
         // 1b. The symmetry routes of the routed-sector integrals reached.
         let first_route = self.routes.len();
+        let routing_started = Instant::now();
         if let Some(routes) = cx.routes
             && let Err(reason) = self.route(cx, routes, &mut new, wanted)?
         {
             return Ok(Err(reason));
         }
+        let routing = routing_started.elapsed();
+        self.routing += routing;
         // 2. Their columns in the solvers' order; renumber the old ones.
         if !new.is_empty() {
             let numeric = |p: [i16; N]| NativeIntegral::numeric(p).map(|i| (p, i)).map_err(super::native_error);
@@ -1334,6 +1349,17 @@ impl<const N: usize> IncrementalEnvelope<N> {
         (cx.check)()?;
         // 4. Instantiate and eliminate the rows one window at a time.
         let row_count = metas.len();
+        let setup = setup_started.elapsed().saturating_sub(routing);
+        self.setup += setup;
+        if row_count >= ROUTE_NOTE_ROWS {
+            (cx.stage)(format!(
+                "envelope: {} new route rows built in {:.1} s, {row_count} rows over {} unknowns set up in {:.1} s; eliminating",
+                self.routes.len() - first_route,
+                routing.as_secs_f64(),
+                self.unknowns(),
+                setup.as_secs_f64(),
+            ))?;
+        }
         #[cfg(test)]
         let forced = self.force_window;
         #[cfg(not(test))]
@@ -2236,7 +2262,7 @@ pub(super) fn reduce<const N: usize>(
     options: &EnvelopeOptions,
     routes: Option<&Routes<'_, N>>,
     runtime: &Runtime<'_>,
-    emit: &mut dyn FnMut(String) -> Result<()>,
+    emit: &(dyn Fn(String) -> Result<()> + Sync),
 ) -> Result<Outcome<N>> {
     if targets.is_empty() {
         return Ok(Outcome::Declined("no targets in nonzero sectors".into()));
@@ -2259,6 +2285,7 @@ pub(super) fn reduce<const N: usize>(
         max_routes: options.max_equations,
         cutoff: None,
         parallel_rows: PARALLEL_ROWS,
+        stage: emit,
     };
     let templates = cx.rows.templates.len() as u128;
     // Sectors with rows of their own: all but the routed ones.
@@ -2324,6 +2351,10 @@ pub(super) fn reduce<const N: usize>(
     let mut widenings = 0u8;
     // With `masters`: the leaves of the last box before its one-dot check.
     let mut checked: Option<HashSet<[i16; N]>> = None;
+    // `per_sector` with `masters`: the bounds of the check's new seeds by
+    // sector (each sector's own box plus its leaves' check rectangles),
+    // while `budgets` holds the bounds the leaves are classified by.
+    let mut check_seeds: Option<Budgets> = None;
     let bounds = |budgets: &Budgets| {
         let dots = budgets.iter().map(|b| b.0).max().unwrap_or(0);
         let rank = budgets.iter().map(|b| b.1).max().unwrap_or(0);
@@ -2338,7 +2369,7 @@ pub(super) fn reduce<const N: usize>(
         }
         let (seed_dots, seed_rank) = bounds(&budgets);
         let equations = seed_count(sectors, &budgets, &seeded) * templates;
-        if equations > options.max_equations as u128 {
+        if check_seeds.is_none() && equations > options.max_equations as u128 {
             return Ok(Outcome::Declined(format!(
                 "the seed box with dots <= {seed_dots} and rank <= {seed_rank} over {} sectors has {equations} equations, above max_equations = {}",
                 sectors.len(),
@@ -2347,7 +2378,11 @@ pub(super) fn reduce<const N: usize>(
         }
         let previous = if per_sector { solved.as_deref() } else { None };
         let reuse = if per_sector { None } else { kept::find::<N>(&family, sectors, &budgets, orders) };
-        let seeds = if reuse.is_some() { Vec::new() } else { seeds(sectors, &budgets, previous, &seeded) };
+        let seeds = if reuse.is_some() {
+            Vec::new()
+        } else {
+            seeds(sectors, check_seeds.as_ref().unwrap_or(&budgets), previous, &seeded)
+        };
         let new_equations = seeds.len() as u128 * templates;
         if reuse.is_some() {
             emit(format!(
@@ -2378,7 +2413,11 @@ pub(super) fn reduce<const N: usize>(
             if let Err(reason) = state.extend(&cx, seeds, &wanted)? {
                 return Ok(Outcome::Declined(reason));
             }
-            solved = Some(budgets.iter().map(|b| Some(*b)).collect());
+            // The check's seeds fill no rectangle of `budgets`: the state
+            // keeps holding the bounds before it (and more).
+            if check_seeds.is_none() {
+                solved = Some(budgets.iter().map(|b| Some(*b)).collect());
+            }
         } else if let Some(reuse) = reuse {
             shared = Some(reuse);
         } else {
@@ -2514,6 +2553,85 @@ pub(super) fn reduce<const N: usize>(
         // search would reduce only enlarges the basis; and the leaves it keeps
         // are still leaves of a box that holds every row of their own
         // sectors one dot higher.
+        if options.masters && checked.is_none() && per_sector {
+            // `per_sector`: each leaf in the box is checked one dot higher at
+            // its own rank only, in its sector and their subsectors: a
+            // derivative adds a dot and keeps the rank. A leaf with fewer
+            // dots than its sector's bound already has its check rectangle
+            // in the box; one on the dots face (which is kept only if this
+            // check passes) adds the seeds of its sector one dot up, at no
+            // more than its own rank. Leaves outside the box are never kept.
+            let mut next = budgets.clone();
+            let mut rectangles = budgets.clone();
+            let mut grown = HashSet::new();
+            for p in &leaf_powers {
+                let (_, dots, rank) = weight(p);
+                let (d, r) = budget_of(p);
+                if routed_leaf(p) || dots != d || rank > r || (r > 0 && rank == r) {
+                    continue;
+                }
+                let leaf = p.map(|n| n > 0);
+                for (index, sector) in sectors.iter().enumerate() {
+                    if (0..N).all(|a| !sector[a] || leaf[a]) && budgets[index].0 < dots + 1 {
+                        next[index].0 = next[index].0.max(dots + 1);
+                        rectangles[index].0 = rectangles[index].0.max(dots + 1);
+                        rectangles[index].1 = if grown.insert(index) { rank } else { rectangles[index].1.max(rank) };
+                    }
+                }
+            }
+            // A routed sector seeds no rows: its check rectangle goes to its
+            // representative and the representative's subsectors, as its
+            // bounds do (`propagate`).
+            if let Some(routes) = routes {
+                loop {
+                    let mut changed = false;
+                    for index in 0..sectors.len() {
+                        let Some(rep) = routes.representative.get(&sectors[index]) else { continue };
+                        if !grown.contains(&index) {
+                            continue;
+                        }
+                        let bound = rectangles[index];
+                        for (other, sector) in sectors.iter().enumerate() {
+                            if !(0..N).all(|a| !sector[a] || rep[a]) || budgets[other].0 >= bound.0 {
+                                continue;
+                            }
+                            let rectangle = if grown.insert(other) {
+                                bound
+                            } else {
+                                (rectangles[other].0.max(bound.0), rectangles[other].1.max(bound.1))
+                            };
+                            if rectangle != rectangles[other] {
+                                rectangles[other] = rectangle;
+                                next[other].0 = next[other].0.max(bound.0);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            let previous: Vec<Option<(usize, usize)>> = budgets.iter().map(|b| Some(*b)).collect();
+            let new = self::seeds(sectors, &rectangles, Some(&previous), &seeded).len() as u128 * templates;
+            let equations = seed_count(sectors, &budgets, &seeded) * templates + new;
+            checked = Some(HashSet::new());
+            if equations <= options.max_equations as u128 {
+                emit(format!(
+                    "envelope: checking its {} leaves one dot above each, at its own rank ({equations} equations, {new} new in {} sectors) before keeping any as masters",
+                    leaf_powers.len(),
+                    grown.len(),
+                ))?;
+                checked = Some(leaf_powers.iter().copied().collect());
+                budgets = next;
+                check_seeds = Some(rectangles);
+                continue;
+            }
+            emit(format!(
+                "envelope keeps no masters: its check box has {equations} equations, above max_equations = {}",
+                options.max_equations
+            ))?;
+        }
         if options.masters && checked.is_none() {
             let mut next = budgets.clone();
             let leaf_sectors: HashSet<[bool; N]> = leaf_powers.iter().map(|p| p.map(|n| n > 0)).collect();
@@ -2550,6 +2668,7 @@ pub(super) fn reduce<const N: usize>(
             Ok(formation) => formation,
             Err(reason) => return Ok(Outcome::Declined(reason)),
         };
+        let formed = started.elapsed();
         let Replayed {
             pivots: exact,
             rows: replayed_rows,
@@ -2595,7 +2714,7 @@ pub(super) fn reduce<const N: usize>(
         let mut summary = String::new();
         let _ = write!(
             summary,
-            "envelope dots <= {seed_dots}, rank <= {seed_rank}{}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) from {} exact rows; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s (pivots {:.1} s, {} row operations, {}% in parallel), exact rows {:.1} s",
+            "envelope dots <= {seed_dots}, rank <= {seed_rank}{}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) from {} exact rows; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s (route rows {:.1} s, row setup {:.1} s, pivots {:.1} s, {} row operations, {}% in parallel), exact rows {:.1} s",
             if per_sector { " per sector" } else { "" },
             targets.len(),
             modular.seeds.len(),
@@ -2611,6 +2730,8 @@ pub(super) fn reduce<const N: usize>(
             outside.len(),
             boundary.len(),
             if per_sector { (started + eliminated - started_all).as_secs_f64() } else { eliminated.as_secs_f64() },
+            modular.routing.as_secs_f64(),
+            modular.setup.as_secs_f64(),
             modular.pivoting.as_secs_f64(),
             operations,
             (100 * statistics.operations[0]).checked_div(operations).unwrap_or(0),
@@ -2618,11 +2739,12 @@ pub(super) fn reduce<const N: usize>(
         );
         let _ = write!(
             summary,
-            " ({} rounds, {} pivot entries, {:.0} MB held; {} exact depths)",
+            " ({} rounds, {} pivot entries, {:.0} MB held; {} exact depths, formation {:.1} s)",
             statistics.rounds,
             modular.table.entries,
             modular.bytes() as f64 / 1e6,
-            depths
+            depths,
+            formed.saturating_sub(eliminated).as_secs_f64(),
         );
         if routes.is_some() {
             let _ = write!(
@@ -2637,7 +2759,13 @@ pub(super) fn reduce<const N: usize>(
             );
         }
         if per_sector && let Some(state) = owned.take() {
-            kept::store(family, sectors.to_vec(), budgets.clone(), true, Arc::new(state), runtime.kept_bytes);
+            // The bounds the state holds whole (a leaf check adds seeds
+            // outside them, which a later extension may meet again).
+            let held: Budgets = match &solved {
+                Some(solved) => solved.iter().zip(&budgets).map(|(h, b)| h.unwrap_or(*b)).collect(),
+                None => budgets.clone(),
+            };
+            kept::store(family, sectors.to_vec(), held, true, Arc::new(state), runtime.kept_bytes);
         }
         for (budgets, state) in unkept {
             kept::store(family, sectors.to_vec(), budgets, false, state, runtime.kept_bytes);
@@ -2786,6 +2914,7 @@ pub(super) fn reduce_sector<const N: usize>(
         max_routes: 0,
         cutoff: Some(easiest),
         parallel_rows: SECTOR_PARALLEL_ROWS,
+        stage: &|_| Ok(()),
     };
     let seed_count = seeds.len();
     let rows = seed_count * cx.rows.templates.len();

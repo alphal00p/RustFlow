@@ -302,9 +302,19 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   1,094,500 equations with dots <= 3 everywhere replays its 38,931 exact rows
   in 1.9 s. With the subsectors, the widened check box has 668,950 equations
   (pivots 10.2 s, 54,093 exact rows in 62.7 s);
-* the `masters` check adds its dot only in the leaves' sectors and their
-  subsectors. Rows of supersectors' seeds can reach a leaf too, so this check
-  is a weaker, conservative filter, not equivalent to the global check: a leaf
+* the `masters` check is bounded by the leaves themselves. A derivative adds
+  a dot and keeps the rank, so a leaf with fewer dots than its sector's bound
+  already has its check (one dot above it, at its rank) inside the box. Only
+  a leaf on its sector's dots face, strictly inside the rank bound and not in
+  a routed sector, adds seeds: its sector and those of its subsectors below
+  its dots + 1 get the rectangle `dots + 1` by its own rank (the largest such
+  rank in a sector), and a routed sector's rectangle goes to its
+  representative and its subsectors as its bounds do. Only the seeds of these
+  rectangles outside the box are eliminated, on top of the box's pivots; the
+  check prints `envelope: checking its N leaves one dot above each, at its own
+  rank (E equations, M new in S sectors) before keeping any as masters`.
+  Rows of supersectors' seeds can reach a leaf too, so this check is a
+  weaker, conservative filter, not equivalent to the global check: a leaf
   that the global check box would reduce through a supersector's rows may be
   kept as a master. That only enlarges the basis; reductions and flows stay
   exact;
@@ -377,6 +387,41 @@ leaves)`, and the solve emits `envelope: symmetry routing: R of S sectors
 routed to their census representatives (B sectors before routing)`. With
 symmetry rules off, or without `per_sector`, nothing changes (the routing is
 not offered), and `envelope: None` stays bit-identical.
+
+Every elimination of at least 100,000 new rows first prints `envelope: R new
+route rows built in X s, N rows over U unknowns set up in Y s; eliminating`,
+and the stage line splits the elimination into `route rows`, `row setup` and
+`pivots` seconds, and the exact replay's `formation` seconds. Two
+environment switches serve diagnosis only:
+`RUSTFLOW_ENVELOPE_ROUTING=off` turns the routing off (the unrouted
+`per_sector` box of the same request, for ablations), and
+`RUSTFLOW_ENVELOPE_TRACE` (any value) adds a stage line per call listing the
+integrals that enter the level loop, those kept as masters starred.
+
+The leaf-bounded `masters` check matters most for routed boxes (per_sector +
+`masters`, 600 s, 16 workers):
+
+* D1725's boundary family `amflow_boundary_single_mass_child#9b2cf942739d`
+  takes a 77-target routed extension. B6's check raised every sector below a
+  leaf by one dot at its whole rank bound. That box reduced leaves onto new
+  leaves of its own dot layer, which it had not checked and so could not keep.
+  Ten of the 61 integrals entering the level loop were such leaves, for
+  example `[1,2,1,2,1,0,...]` and `[0,5,1,1,1,1,...]`. The level loop's
+  search of them grew the family's graph to 28,000 to 31,000 rules, with
+  round-3 bases of 50 and 68 masters and 87 to 149 s per later replay.
+  Seeding the routed sectors in the check box, or capping the old check at
+  the leaves' rank, still gave 28,341 rules. With the bounded check, all
+  integrals entering the level loop are kept masters, the extension has 577
+  rules (0.7 s), the graph's replays have 1,150 to 1,173 nodes and take 1.2 to
+  2.1 s, and the basis converges to the 62 masters of the global and unrouted
+  boxes. Why the unrouted box with the old check escaped the new layer's
+  leaves was not isolated.
+* D1359's routed main box (1,250,900 equations, 74 of 124 sectors routed) is
+  checked with 4,750 new equations in 12 sectors instead of B6's 801,000 rows.
+  The box completes: 45.9 s of elimination (pivots 40.1 s, 95 % in parallel),
+  then 491.6 s of exact rows (281,577 rows over 20 depths; the whole run
+  averages 3.5 busy cores), and a 110,701-rule main graph at 598 s of the
+  600 s run. The exact replay is now its bottleneck.
 
 Measured (16 workers, unlocked unless stated):
 

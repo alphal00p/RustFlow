@@ -615,6 +615,12 @@ fn source_bytes<const N: usize>(sources: &SourceSystem<N>) -> usize {
         .sum()
 }
 
+/// Whether `per_sector` envelopes with symmetry rules route symmetric sectors
+/// to their census representatives: on unless `RUSTFLOW_ENVELOPE_ROUTING` is
+/// `off` (an ablation switch).
+fn envelope_routing() -> bool {
+    std::env::var("RUSTFLOW_ENVELOPE_ROUTING").map_or(true, |v| v.trim() != "off")
+}
 /// Drop the bounded envelope's boxes kept between calls: the fit's table of
 /// symbolic graphs shed memory.
 pub(crate) fn shed_kept_envelopes() {
@@ -713,7 +719,7 @@ fn bounded_closure<const N: usize>(
     // of its corner integral strictly descends in its own order; the box
     // then holds the representatives and their subsectors, and seeds no rows
     // in routed sectors (see `envelope::Routes`).
-    let bank = bank.filter(|_| envelope_options.per_sector && options.symmetry_rules);
+    let bank = bank.filter(|_| envelope_options.per_sector && options.symmetry_rules && envelope_routing());
     let mut representative = std::collections::HashMap::new();
     let mut sectors = base.clone();
     if let Some(bank) = bank {
@@ -801,7 +807,7 @@ fn bounded_closure<const N: usize>(
         envelope_options,
         routes.as_ref(),
         &runtime,
-        &mut |name| context.emit(Progress::Stage { name }),
+        &|name| context.emit(Progress::Stage { name }),
     )?;
     match outcome {
         envelope::Outcome::Reduced {
@@ -839,6 +845,21 @@ fn bounded_closure<const N: usize>(
             pending.extend(leaves.into_iter().filter(|l| !visited.contains(l)));
             if envelope_options.masters {
                 presumed.extend(interior.into_iter().filter(|l| pending.contains(l)));
+            }
+            if std::env::var_os("RUSTFLOW_ENVELOPE_TRACE").is_some() {
+                let mut entering: Vec<String> = pending
+                    .iter()
+                    .map(|p| format!("{p:?}{}", if presumed.contains(p) { "*" } else { "" }))
+                    .collect();
+                entering.sort();
+                context.emit(Progress::Stage {
+                    name: format!(
+                        "envelope trace {}: {} targets; level loop gets (* kept as master) {}",
+                        original.name,
+                        targets.len(),
+                        entering.join(" ")
+                    ),
+                })?;
             }
             context.emit(Progress::Stage {
                 name: format!(
