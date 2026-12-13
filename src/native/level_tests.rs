@@ -444,3 +444,59 @@ fn a_cancelled_wait_for_a_search_started_ahead_searches_nothing_again() {
         drop(ahead);
     }
 }
+
+/// Lazy rays (opt-in, `RUSTFLOW_LAZY_RAYS=1`): the rays of singleton corner
+/// targets wait for demand and those targets are searched numerically, and
+/// every target reduces onto the same masters with the same coefficients as
+/// with eager rays.
+#[test]
+fn lazy_rays_defer_singleton_corner_rays_and_reduce_to_the_same_masters() {
+    let backend = backend(1);
+    // A ray is the values of a sector's inactive slots: each corner is alone
+    // on its ray (the numerator target of the top sector has another one),
+    // so the corners' rays are deferred.
+    let wanted = [
+        [1, 1, 1, 0, 0],
+        [1, 1, 1, -1, 0],
+        [1, 1, 0, 0, 0],
+        [1, 0, 1, 0, 0],
+        [0, 1, 1, 0, 0],
+    ]
+    .map(|powers| Integral(powers.to_vec()))
+    .to_vec();
+    let epsilon = Rational::from((1, 10));
+    let run = |lazy: bool| {
+        let deferred = Arc::new(AtomicUsize::new(0));
+        let seen = deferred.clone();
+        let progress: Arc<dyn Fn(Progress) + Send + Sync> = Arc::new(move |event| {
+            if let Progress::Stage { name } = event
+                && let Some(phases) = name.strip_prefix("native search phases: ")
+                && let Some(count) = phases
+                    .split_whitespace()
+                    .find_map(|pair| pair.strip_prefix("deferred_rays="))
+            {
+                seen.fetch_add(count.parse::<usize>().unwrap(), Ordering::Relaxed);
+            }
+        });
+        let context = RunContext {
+            progress: Some(progress),
+            ..RunContext::default()
+        };
+        super::parametric::LAZY_RAYS.set(Some(lazy));
+        let reduction = reduce(&backend, &wanted, Some(&epsilon), &context);
+        super::parametric::LAZY_RAYS.set(None);
+        (reduction.unwrap(), deferred.load(Ordering::Relaxed))
+    };
+    let (eager, none) = run(false);
+    let (lazy, deferred) = run(true);
+    assert_eq!(none, 0);
+    assert!(deferred > 0, "no ray was deferred");
+    for target in &wanted {
+        let (a, b) = (lazy.expand(target).unwrap(), eager.expand(target).unwrap());
+        for key in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+            let zero = Atom::new();
+            let (x, y) = (a.get(key).unwrap_or(&zero), b.get(key).unwrap_or(&zero));
+            assert!((x - y).together().cancel().is_zero(), "{target:?} {key:?}: {x} != {y}");
+        }
+    }
+}

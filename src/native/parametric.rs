@@ -28,11 +28,20 @@ pub(super) struct Bank<'a, const N: usize> {
     generic: Option<memo::Rules<N>>,
     rays: BTreeMap<[Option<i16>; N], memo::Rules<N>>,
     memo: Option<memo::BoundSource<'a, N>>,
+    /// Rays the lazy-ray rule defers for the targets last planned
+    /// ([`Self::plan`]): their targets go to the numeric sector search.
+    deferred: std::collections::BTreeSet<[Option<i16>; N]>,
+    /// Every ray this bank deferred, for the counter below.
+    deferred_ever: std::collections::BTreeSet<[Option<i16>; N]>,
+    /// Targets seen on each ray when no session memo is bound.
+    demand: BTreeMap<[Option<i16>; N], ([i16; N], bool)>,
     pub domains: usize,
     pub domain_hits: usize,
     pub generated: usize,
     pub hits: usize,
     pub missed: usize,
+    /// Fixed-ray searches deferred by the lazy-ray rule.
+    pub deferred_rays: usize,
 }
 
 /// The admitted rules, and whether they are a deterministic function of the
@@ -278,11 +287,15 @@ impl<'a, const N: usize> Bank<'a, N> {
             generic: None,
             rays: BTreeMap::new(),
             memo,
+            deferred: Default::default(),
+            deferred_ever: Default::default(),
+            demand: BTreeMap::new(),
             domains: 0,
             domain_hits: 0,
             generated: 0,
             hits: 0,
             missed: 0,
+            deferred_rays: 0,
         }
     }
     fn check_binding(
@@ -423,6 +436,74 @@ impl<'a, const N: usize> Bank<'a, N> {
         );
     }
 
+    /// Plan the fixed rays of `targets` (one sector's targets of one level)
+    /// under the lazy-ray rule (A3): a ray is deferred, and its target left
+    /// to the numeric sector search, when it would serve a single target
+    /// that is the sector's corner integral (every line once, no numerator),
+    /// it is neither installed nor shared by the session, and no other
+    /// target on it was seen in this family before. A ray with two targets,
+    /// a target with dots or numerators, or a ray a different target of the
+    /// family already asked for is searched as before.
+    ///
+    /// Only which exact rules reduce a target changes: a deferred target is
+    /// searched numerically like any target without a ray rule, every rule
+    /// stays a verified descending identity, and the reduction of the
+    /// requested targets onto the masters is unique. Calling it again with
+    /// the same targets plans the same rays. The rule is off unless
+    /// `RUSTFLOW_LAZY_RAYS=1` ([`lazy_rays`]): a target reduced by a numeric
+    /// search instead of its ray gets an equivalent rule in another form,
+    /// which moves the fitted coefficients in their last digits (D187: 82
+    /// deferred rays, epsilon^-1 and epsilon^0 agreeing to 58 and 52 digits
+    /// instead of bit for bit), while 120 s five-loop probes deferred only 21
+    /// and 34 rays (D1725, D1898).
+    pub fn plan(
+        &mut self,
+        targets: &[[i16; N]],
+        sources: &SourceSystem<N>,
+        solver: &SectorSolver<'_, N>,
+        depth: u32,
+    ) {
+        self.deferred.clear();
+        if !lazy_rays() {
+            return;
+        }
+        let mut per_ray = BTreeMap::<[Option<i16>; N], usize>::new();
+        for &target in targets {
+            *per_ray.entry(Self::ray_of(solver, target)).or_default() += 1;
+        }
+        let sector = *solver.ordering().sector();
+        for &target in targets {
+            let ray = Self::ray_of(solver, target);
+            let corner = target
+                .iter()
+                .zip(sector)
+                .all(|(&n, active)| n == i16::from(active));
+            let seen_other = self.note_demand(ray, target);
+            if per_ray[&ray] >= 2
+                || !corner
+                || seen_other
+                || self.rays.contains_key(&ray)
+                || self.find_shared(ray, sources, solver, depth)
+            {
+                continue;
+            }
+            self.deferred.insert(ray);
+            if self.deferred_ever.insert(ray) {
+                self.deferred_rays += 1;
+            }
+        }
+    }
+
+    /// Record `target` on `ray` in the family's demand table (the session
+    /// memo's, else this bank's); whether a different target was recorded on
+    /// it before.
+    fn note_demand(&mut self, ray: [Option<i16>; N], target: [i16; N]) -> bool {
+        if let Some(memo) = &self.memo {
+            return memo.note_ray_demand(ray, target);
+        }
+        note_demand_in(&mut self.demand, ray, target)
+    }
+
     /// Search the rays `try_reduce` would search for `targets`, in that order,
     /// with `map` running the independent searches, possibly concurrently and
     /// with solvers equal to `solver` over equal copies of `sources`.
@@ -475,6 +556,7 @@ impl<'a, const N: usize> Bank<'a, N> {
             }
             let ray = Self::ray_of(solver, target);
             if seen.insert(ray)
+                && !self.deferred.contains(&ray)
                 && !self.rays.contains_key(&ray)
                 && !self.find_shared(ray, sources, solver, depth)
             {
@@ -554,6 +636,9 @@ impl<'a, const N: usize> Bank<'a, N> {
                 return Ok(Lookup::Applied(result, true));
             }
         }
+        if self.deferred.contains(&Self::ray_of(solver, target)) {
+            return Ok(Lookup::Missed);
+        }
         let Some(rules) = self.rays.get(&Self::ray_of(solver, target)) else {
             return Ok(Lookup::Unprepared);
         };
@@ -592,6 +677,10 @@ impl<'a, const N: usize> Bank<'a, N> {
             }
         }
         let ray = Self::ray_of(solver, target);
+        if self.deferred.contains(&ray) {
+            self.missed += 1;
+            return Ok(None);
+        }
         if !self.rays.contains_key(&ray) && !self.find_shared(ray, sources, solver, depth) {
             let searched = search_ray(solver, CoordinateCase::new(ray)?.into(), depth);
             self.install(ray, searched, sources, solver, depth);
@@ -603,6 +692,48 @@ impl<'a, const N: usize> Bank<'a, N> {
         self.missed += 1;
         Ok(None)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the lazy-ray rule for solves on this thread, overriding
+    /// the environment.
+    pub(crate) static LAZY_RAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the lazy-ray rule ([`Bank::plan`]) is on: only when
+/// `RUSTFLOW_LAZY_RAYS` is `1`, `on` or `true` (off by default).
+pub(super) fn lazy_rays() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LAZY_RAYS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RUSTFLOW_LAZY_RAYS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// Record `target` on `ray` in `demand`; whether a different target was
+/// recorded on it before. At most `MAX_DEMAND_RAYS` rays are kept; a ray
+/// beyond them counts as asked for by another target (searched as before).
+pub(super) fn note_demand_in<const N: usize>(
+    demand: &mut BTreeMap<[Option<i16>; N], ([i16; N], bool)>,
+    ray: [Option<i16>; N],
+    target: [i16; N],
+) -> bool {
+    const MAX_DEMAND_RAYS: usize = 1 << 16;
+    if let Some((first, many)) = demand.get_mut(&ray) {
+        if *first != target {
+            *many = true;
+        }
+        return *many;
+    }
+    if demand.len() >= MAX_DEMAND_RAYS {
+        return true;
+    }
+    demand.insert(ray, (target, false));
+    false
 }
 
 /// A bank lookup without search.

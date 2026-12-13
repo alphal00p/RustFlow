@@ -335,7 +335,7 @@ fn prepare_level<'a, const N: usize, C>(
     ahead: Option<&AheadGenerics<N>>,
     depth: u32,
     context: &RunContext,
-) -> Result<()>
+) -> Result<usize>
 where
     C: Fn() -> Option<SourceSystem<N>> + Sync,
 {
@@ -362,7 +362,7 @@ where
         // A search started ahead and cut short by a cancellation is not
         // searched again by the sector's own preparation.
         context.cancellation.check()?;
-        return Ok(());
+        return Ok(0);
     }
     let started = std::time::Instant::now();
     for sector in &sectors {
@@ -422,6 +422,7 @@ where
     }
     context.cancellation.check()?;
     let mut rays = Vec::new();
+    let mut deferred = 0usize;
     for (sector, cases) in remaining {
         let Some(bank) = banks.get_mut(sector) else {
             continue;
@@ -434,6 +435,9 @@ where
             .iter()
             .map(|case| std::array::from_fn(|i| case.integral().powers()[i].value()))
             .collect::<Vec<[i16; N]>>();
+        let before = bank.deferred_rays;
+        bank.plan(&targets, sources, &solvers[sector], depth);
+        deferred += bank.deferred_rays - before;
         let missing = bank
             .missing_rays(&targets, sources, &solvers[sector], depth)
             .map_err(native_error)?;
@@ -463,12 +467,13 @@ where
     }
     context.emit(Progress::Stage {
         name: format!(
-            "level parametric preparation: {} sectors, {} generic domains, {searched_rays} rays in {} ms; {taken_ahead} domains started ahead",
+            "level parametric preparation: {} sectors, {} generic domains, {searched_rays} rays ({deferred} deferred) in {} ms; {taken_ahead} domains started ahead",
             sectors.len(),
             wanted.len(),
             started.elapsed().as_millis()
         ),
-    })
+    })?;
+    Ok(deferred)
 }
 
 fn native_error(error: impl std::fmt::Display) -> Error {
@@ -1903,7 +1908,7 @@ fn solve<const N: usize>(
             }
             if options.parametric_rules && shared.parallel() {
                 let started = std::time::Instant::now();
-                prepare_level(
+                times.deferred_rays += prepare_level(
                     &remaining,
                     &solvers,
                     &solver_configs,
@@ -1966,6 +1971,12 @@ fn solve<const N: usize>(
                     let target_of = |case: &CoordinateCase<N>| -> [i16; N] {
                         std::array::from_fn(|i| case.integral().powers()[i].value())
                     };
+                    // Lazy rays (A3, opt-in): a singleton corner target's ray
+                    // waits for demand; the target goes to the numeric search.
+                    let deferred_before = bank.deferred_rays;
+                    let planned = cases.iter().map(target_of).collect::<Vec<_>>();
+                    bank.plan(&planned, &sources, solver, options.max_depth);
+                    times.deferred_rays += bank.deferred_rays - deferred_before;
                     // With shared workers, search the missing rays and then look
                     // up and convert every case concurrently. The pass below
                     // merges in case order exactly as the serial pass does; a

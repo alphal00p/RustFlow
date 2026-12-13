@@ -272,6 +272,9 @@ struct SourceCache<const N: usize> {
     entries: Mutex<Entries<N>>,
     generic: Mutex<Vec<GenericEntry<N>>>,
     batches: Mutex<Vec<SectorBatches<N>>>,
+    /// The first target seen on each fixed ray, and whether another one
+    /// was seen since (the lazy-ray rule, `Bank::plan`). Small, uncharged.
+    demand: Mutex<std::collections::BTreeMap<[Option<i16>; N], ([i16; N], bool)>>,
 }
 
 #[derive(Default)]
@@ -568,6 +571,7 @@ impl Memo {
                     entries: Default::default(),
                     generic: Default::default(),
                     batches: Default::default(),
+                    demand: Default::default(),
                 };
                 // Publication happens only under the init lock, so it cannot
                 // fail; release the charge defensively if it ever does.
@@ -637,6 +641,16 @@ fn effort_per_kib(elapsed: Duration, bytes: usize) -> u128 {
 }
 
 impl<const N: usize> BoundSource<'_, N> {
+    /// Record `target` on the fixed `ray` for this family; whether a
+    /// different target was recorded on it before (see `Bank::plan`).
+    pub(in crate::native) fn note_ray_demand(&self, ray: [Option<i16>; N], target: [i16; N]) -> bool {
+        match self.cache.demand.lock() {
+            Ok(mut demand) => super::note_demand_in(&mut demand, ray, target),
+            // A poisoned table searches as before.
+            Err(_) => true,
+        }
+    }
+
     pub(in crate::native) fn accepts(
         &self,
         sources: &SourceSystem<N>,
