@@ -112,6 +112,22 @@ pub(super) trait CoefficientDomain {
         rhs: Vec<Self::Scalar>,
         context: &RunContext,
     ) -> Result<Vec<Self::Scalar>>;
+    /// Whether [`Self::solve_resonant`] reads exact resonant structures.
+    fn exact_structures(&self) -> bool {
+        false
+    }
+    /// A resonant system: by its exact `structure` if there is one
+    /// ([`super::resonant`]), otherwise as [`Self::solve_singular`].
+    fn solve_resonant(
+        &self,
+        _structure: Option<&super::resonant::ResonantStructure>,
+        _shift: &Self::Scalar,
+        matrix: Vec<Vec<Self::Scalar>>,
+        rhs: Vec<Self::Scalar>,
+        context: &RunContext,
+    ) -> Result<Vec<Self::Scalar>> {
+        self.solve_singular(matrix, rhs, context)
+    }
     fn polynomial_rows(
         &self,
         _system: &DifferentialSystem,
@@ -347,7 +363,24 @@ impl CoefficientDomain for NumericalDomain<'_> {
         rhs: Vec<C>,
         context: &RunContext,
     ) -> Result<Vec<C>> {
-        solve_any(self.p, matrix, rhs, context, self.strict)
+        solve_any(self.p, matrix, rhs, &self.p.real(0), context)
+    }
+    fn exact_structures(&self) -> bool {
+        true
+    }
+    fn solve_resonant(
+        &self,
+        structure: Option<&super::resonant::ResonantStructure>,
+        shift: &C,
+        matrix: Vec<Vec<C>>,
+        rhs: Vec<C>,
+        context: &RunContext,
+    ) -> Result<Vec<C>> {
+        let shift = self.p.norm(shift);
+        match structure {
+            Some(structure) => structure.solve(self.p, &matrix, &rhs, &shift, context),
+            None => solve_any(self.p, matrix, rhs, &shift, context),
+        }
     }
     fn polynomial_rows(
         &self,
@@ -1021,7 +1054,12 @@ impl PreparedFrobenius {
                                     }
                                     matrix
                                 });
-                                next = resonant_next(domain, m, &rhs, *logs, n, context)?;
+                                let structure =
+                                    |count| self.resonant_structure(index, k, count, context);
+                                let shift = domain.add(&exponent, &domain.integer(k as i64));
+                                next = resonant_next(
+                                    domain, m, &shift, &rhs, *logs, n, &structure, context,
+                                )?;
                             } else {
                                 if solver.is_none() {
                                     let residue = prepared_residue
@@ -1141,9 +1179,11 @@ impl PreparedFrobenius {
 fn resonant_next<D: CoefficientDomain>(
     domain: &D,
     m: &[Vec<D::Scalar>],
+    shift: &D::Scalar,
     rhs: &[Vec<D::Scalar>],
     logs: usize,
     n: usize,
+    structure: &dyn Fn(usize) -> Result<Option<std::sync::Arc<super::resonant::ResonantStructure>>>,
     context: &RunContext,
 ) -> Result<Vec<Vec<D::Scalar>>> {
     for extra in 0..=n {
@@ -1166,7 +1206,18 @@ fn resonant_next<D: CoefficientDomain>(
         }
         let mut extended = rhs.to_vec();
         extended.resize(count, vec![domain.zero(); n]);
-        match domain.solve_singular(system, extended.into_iter().flatten().collect(), context) {
+        let exact = if domain.exact_structures() {
+            structure(count)?
+        } else {
+            None
+        };
+        match domain.solve_resonant(
+            exact.as_deref(),
+            shift,
+            system,
+            extended.into_iter().flatten().collect(),
+            context,
+        ) {
             Ok(flat) => return Ok(flat.chunks(n).map(|r| r.to_vec()).collect()),
             Err(Error::Numerical(_)) => continue,
             Err(e) => return Err(e),

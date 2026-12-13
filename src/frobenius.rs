@@ -30,7 +30,13 @@ mod projection_tests;
 mod report_tests;
 #[cfg(test)]
 mod block_preparation_tests;
+#[cfg(test)]
+mod resonant_tests;
 mod recurrence;
+mod resonant;
+use resonant::solve_any;
+#[cfg(test)]
+use resonant::solve_any_allocating;
 pub(crate) mod stream;
 mod streaming;
 pub use exact::{ExactEliminationMode, ExactFrobeniusBasis, ExactFrobeniusLimits};
@@ -72,6 +78,8 @@ pub struct PreparedFrobenius {
     nonzero_conditions: Vec<Atom>,
     /// The exact finite source rows, built by the first numerical evaluation.
     rows: ExactRowsCell,
+    /// The exact rank structures of resonant orders, built when needed.
+    resonant: resonant::ResonantCache,
 }
 
 /// The exact finite rows `x·M(x)` of the normal system with their storage
@@ -745,6 +753,7 @@ impl DifferentialSystem {
             eigenspaces,
             nonzero_conditions,
             rows: ExactRowsCell::default(),
+            resonant: Default::default(),
         })
     }
 
@@ -959,9 +968,13 @@ impl PreparedFrobenius {
     }
 
     /// Endpoint admission must not erase a small divergent logarithmic sector.
-    /// Keep every nonzero numerical row and require resonant equations to close
-    /// without a magnitude-based zero threshold. Independent profiles remain
-    /// necessary: this strict policy is not an exact arithmetic certificate.
+    /// Keep every nonzero numerical row and test no exponent for a numerical
+    /// near-resonance. Resonant equations take the zero tests of
+    /// [`resonant`] as in [`Self::evaluate`]: an exact-zero test on rounded
+    /// values takes every residue of the rounding for a pivot or an
+    /// inconsistency, and an undecided test is `InsufficientPrecision`.
+    /// Independent profiles remain necessary: this strict policy is not an
+    /// exact arithmetic certificate.
     pub(crate) fn evaluate_endpoint(
         &self,
         p: Precision,
@@ -1110,198 +1123,6 @@ impl PreparedFrobenius {
         });
         Ok(self.rows.0.get_or_init(|| rows).clone())
     }
-}
-
-/// RREF with free parameters set to zero, used only at exact detected resonances.
-fn solve_any(
-    p: Precision,
-    a: Vec<Vec<C>>,
-    b: Vec<C>,
-    context: &RunContext,
-    strict: bool,
-) -> Result<Vec<C>> {
-    #[cfg(feature = "native")]
-    if let Some(solved) = solve_any_registers(p, &a, &b, context, strict) {
-        return solved;
-    }
-    solve_any_allocating(p, a, b, context, strict)
-}
-
-/// [`solve_any`] on allocating values.
-fn solve_any_allocating(
-    p: Precision,
-    mut a: Vec<Vec<C>>,
-    mut b: Vec<C>,
-    context: &RunContext,
-    strict: bool,
-) -> Result<Vec<C>> {
-    let n = b.len();
-    let mut row = 0;
-    let mut pivots = Vec::new();
-    let tol = p.tolerance(p.bits / 4);
-    for col in 0..n {
-        context.cancellation.check()?;
-        let Some(pivot) =
-            (row..n).max_by(|&i, &j| p.norm(&a[i][col]).partial_cmp(&p.norm(&a[j][col])).unwrap())
-        else {
-            break;
-        };
-        if if strict {
-            a[pivot][col] == p.zero()
-        } else {
-            p.norm(&a[pivot][col]) < tol
-        } {
-            continue;
-        }
-        a.swap(row, pivot);
-        b.swap(row, pivot);
-        let v = a[row][col].clone();
-        for j in col..n {
-            a[row][j] = p.div(&a[row][j], &v);
-        }
-        b[row] = p.div(&b[row], &v);
-        for i in 0..n {
-            if i != row && a[i][col] != p.zero() {
-                let f = a[i][col].clone();
-                for j in col..n {
-                    a[i][j] = p.sub(&a[i][j], &p.mul(&f, &a[row][j]));
-                }
-                b[i] = p.sub(&b[i], &p.mul(&f, &b[row]));
-            }
-        }
-        pivots.push(col);
-        row += 1;
-        if row == n {
-            break;
-        }
-    }
-    if b.iter().skip(row).any(|v| {
-        if strict {
-            v != &p.zero()
-        } else {
-            p.norm(v) > tol
-        }
-    }) {
-        return Err(Error::Numerical(
-            "inconsistent resonant Frobenius recurrence".into(),
-        ));
-    }
-    let mut result = vec![p.zero(); n];
-    for (i, &j) in pivots.iter().enumerate() {
-        result[j] = b[i].clone();
-    }
-    Ok(result)
-}
-
-/// [`solve_any`] with every quotient and update in reusable registers
-/// ([`crate::numeric::kernel`] replicas of the same operations, in the same
-/// order), so only pivot norms, multipliers and the result are allocated.
-/// `None` when an entry is not a finite value of exactly the working
-/// precision.
-#[cfg(feature = "native")]
-fn solve_any_registers(
-    p: Precision,
-    entries: &[Vec<C>],
-    rhs: &[C],
-    context: &RunContext,
-    strict: bool,
-) -> Option<Result<Vec<C>>> {
-    use crate::numeric::kernel::{Kernel, Raw};
-    let load = |value: &C| {
-        let mut register = Raw::zero(p);
-        register.load(value).then_some(register)
-    };
-    let mut a = entries
-        .iter()
-        .map(|row| row.iter().map(load).collect::<Option<Vec<_>>>())
-        .collect::<Option<Vec<_>>>()?;
-    let mut b = rhs.iter().map(load).collect::<Option<Vec<_>>>()?;
-    let n = b.len();
-    if a.len() != n || a.iter().any(|row| row.len() != n) {
-        return None;
-    }
-    let mut kernel = Kernel::new(p);
-    let mut quotient = Raw::zero(p);
-    let mut row = 0;
-    let mut pivots = Vec::new();
-    let tol = p.tolerance(p.bits / 4);
-    for col in 0..n {
-        if let Err(error) = context.cancellation.check() {
-            return Some(Err(error));
-        }
-        // The norms `solve_any` compares, each computed once.
-        let norms = a[row..]
-            .iter()
-            .map(|r: &Vec<Raw>| p.norm(&r[col].to_complex()))
-            .collect::<Vec<_>>();
-        let Some(offset) = (0..norms.len()).max_by(|&i, &j| norms[i].partial_cmp(&norms[j]).unwrap())
-        else {
-            break;
-        };
-        let pivot = row + offset;
-        if if strict {
-            a[pivot][col].is_zero()
-        } else {
-            norms[offset] < tol
-        } {
-            continue;
-        }
-        a.swap(row, pivot);
-        b.swap(row, pivot);
-        // Each entry of the pivot row is divided by the pivot's value before
-        // the division: the pivot itself last.
-        let v = a[row][col].to_complex();
-        for j in col..n {
-            kernel.div(&mut quotient, &a[row][j], &v);
-            std::mem::swap(&mut a[row][j], &mut quotient);
-        }
-        kernel.div(&mut quotient, &b[row], &v);
-        std::mem::swap(&mut b[row], &mut quotient);
-        let pivot_row = std::mem::take(&mut a[row]);
-        let (pivot_b, b_rest) = {
-            let (head, tail) = b.split_at_mut(row);
-            let (pivot_b, tail) = tail.split_first_mut().expect("pivot row");
-            (pivot_b as &Raw, (head, tail))
-        };
-        for (i, current) in a.iter_mut().enumerate() {
-            if i == row || current[col].is_zero() {
-                continue;
-            }
-            let f = current[col].to_complex();
-            for (entry, upper) in current[col..].iter_mut().zip(&pivot_row[col..]) {
-                kernel.mul_sub(entry, &f, upper);
-            }
-            let target = if i < row {
-                &mut b_rest.0[i]
-            } else {
-                &mut b_rest.1[i - row - 1]
-            };
-            kernel.mul_sub(target, &f, pivot_b);
-        }
-        a[row] = pivot_row;
-        pivots.push(col);
-        row += 1;
-        if row == n {
-            break;
-        }
-    }
-    if b[row..].iter().any(|v| {
-        if strict {
-            !v.is_zero()
-        } else {
-            p.norm(&v.to_complex()) > tol
-        }
-    }) {
-        return Some(Err(Error::Numerical(
-            "inconsistent resonant Frobenius recurrence".into(),
-        )));
-    }
-    let mut b = b.into_iter().map(Some).collect::<Vec<_>>();
-    let mut result = vec![p.zero(); n];
-    for (i, &j) in pivots.iter().enumerate() {
-        result[j] = b[i].take().expect("pivot value").into_complex();
-    }
-    Some(Ok(result))
 }
 
 impl FrobeniusBasis {

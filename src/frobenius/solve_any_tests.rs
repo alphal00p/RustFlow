@@ -87,21 +87,25 @@ fn register_resonant_solves_match_allocating_ones() -> Result<()> {
                         .collect::<Vec<_>>();
                     let random = (0..size).map(|_| entry(p, &mut seed)).collect::<Vec<_>>();
                     for rhs in [image, random] {
-                        for strict in [false, true] {
-                            let expected =
-                                solve_any_allocating(p, system.clone(), rhs.clone(), &context, strict);
-                            let actual = solve_any(p, system.clone(), rhs.clone(), &context, strict);
-                            match (&expected, &actual) {
-                                (Ok(a), Ok(b)) => {
-                                    assert!(identical(a, b), "{bits} {n} {case} {count} {strict}");
-                                    solved += 1;
-                                }
-                                (Err(a), Err(b)) => {
-                                    assert_eq!(format!("{a:?}"), format!("{b:?}"));
-                                    inconsistent += 1;
-                                }
-                                _ => panic!("{expected:?} vs {actual:?}"),
+                        let expected = solve_any_allocating(
+                            p,
+                            system.clone(),
+                            rhs.clone(),
+                            &p.real(0),
+                            &context,
+                        );
+                        let actual =
+                            solve_any(p, system.clone(), rhs.clone(), &p.real(0), &context);
+                        match (&expected, &actual) {
+                            (Ok(a), Ok(b)) => {
+                                assert!(identical(a, b), "{bits} {n} {case} {count}");
+                                solved += 1;
                             }
+                            (Err(a), Err(b)) => {
+                                assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                                inconsistent += 1;
+                            }
+                            _ => panic!("{expected:?} vs {actual:?}"),
                         }
                     }
                 }
