@@ -1,7 +1,9 @@
 //! One memory budget for the heavy phases of a fit ("the governor").
 //!
-//! The sixteen samples of a fit run their pipelines concurrently, so the
-//! peak is an overlap: replays of one sample next to Frobenius bases and
+//! The samples of a fit's grid batch run their pipelines concurrently, up
+//! to one per sample worker: a batch has 16 samples at four loops and 20 at
+//! five for the default design at 20 digits (`crate::first_fit_batch`). The
+//! peak is therefore an overlap: replays of one sample next to Frobenius bases and
 //! equation compiles of others. Separate per-phase budgets do not bound the
 //! sum, so every heavy phase draws on one fit-wide budget instead
 //! ([`Governor`], held by the fit's [`crate::reduction::SymbolicDags`]).
@@ -54,16 +56,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The budget of a fit that sets none: at 16 workers the D186 and D187
+/// The budget of a fit whose request and environment set none: at 16 workers the D186 and D187
 /// fits wait for it only rarely (their peaks are set by memory outside the
-/// governed phases, see `docs/usage.md`), while it still bounds how many
+/// governed phases, see `docs/usage.md`), and so does the five-loop D2948 at 20
+/// workers (4 to 8 of about 2,250 admissions waited, 2.3 to 2.8 s in all), while it still bounds how many
 /// heavy working sets overlap. See [`configured_budget`].
 pub(crate) const DEFAULT_BUDGET: usize = 512 << 20;
 
-/// The environment variable that overrides the budget: bytes, or a number
-/// with a `K`, `M` or `G` suffix (binary units, also written `KB` or `KiB`);
-/// `0` or `off` disables admission control. A value that is neither is an
-/// error when a fit starts.
+/// The environment variable that sets the budget of a request without
+/// [`crate::FlowOptions::memory_budget`]: bytes, or a number with a `K`, `M`
+/// or `G` suffix (binary units, also written `KB` or `KiB`); `0` or `off`
+/// disables admission control. A value that is neither is an error when a
+/// fit starts, also when the request sets a budget.
 pub(crate) const BUDGET_VARIABLE: &str = "RUSTFLOW_MEMORY_BUDGET";
 
 /// The heavy phases that take reservations.
@@ -195,6 +199,7 @@ impl State {
 /// A fit's memory budget for its heavy phases.
 pub(crate) struct Governor {
     budget: usize,
+    source: crate::MemoryBudgetSource,
     state: Mutex<State>,
     released: Condvar,
     /// Counts the changes of `state` that may admit a waiter (see
@@ -210,6 +215,7 @@ impl Governor {
     pub(crate) fn new(budget: usize, board: Option<Arc<crate::native::parallel::Board>>) -> Self {
         Self {
             budget,
+            source: crate::MemoryBudgetSource::Default,
             state: Mutex::default(),
             released: Condvar::new(),
             changes: AtomicU64::new(0),
@@ -219,6 +225,25 @@ impl Governor {
 
     pub(crate) fn budget(&self) -> usize {
         self.budget
+    }
+
+    /// The governor of `budget`, which records where the budget came from.
+    pub(crate) fn of(
+        budget: crate::MemoryBudget,
+        board: Option<Arc<crate::native::parallel::Board>>,
+    ) -> Self {
+        Self {
+            source: budget.source,
+            ..Self::new(budget.bytes, board)
+        }
+    }
+
+    /// Its budget and where it came from.
+    pub(crate) fn memory_budget(&self) -> crate::MemoryBudget {
+        crate::MemoryBudget {
+            bytes: self.budget,
+            source: self.source,
+        }
     }
 
     /// Its statistics now, with the peaks restarted from what is reserved
@@ -607,6 +632,11 @@ impl Ledger {
         Some(Self { governor, start })
     }
 
+    /// The budget the fit's heavy phases share.
+    pub(crate) fn budget(&self) -> crate::MemoryBudget {
+        self.governor.memory_budget()
+    }
+
     /// One line for the fit's progress log, if any phase was admitted.
     pub(crate) fn report(&self) -> Option<String> {
         let stats = self.governor.stats().since(&self.start);
@@ -658,55 +688,56 @@ pub(crate) fn admit_in(
     }
 }
 
-/// The budget a fit uses: [`BUDGET_VARIABLE`] if it is set, otherwise
-/// [`DEFAULT_BUDGET`]. It is read when the fit starts. (It is a process
-/// setting rather than a `FlowOptions` field: it never changes values, and
-/// the options' debug form is compared against archived fits.)
-pub(crate) fn configured_budget() -> Result<usize> {
+/// The budget a fit of `options` uses: [`crate::FlowOptions::memory_budget`]
+/// if the request sets it, otherwise [`BUDGET_VARIABLE`] if that is set,
+/// otherwise [`DEFAULT_BUDGET`]. It is read when the fit starts. The
+/// variable is checked even when the request sets the budget, so a
+/// malformed value never goes unnoticed. The budget decides only when a
+/// heavy phase runs, so it is left out of the options' debug form, which
+/// identifies archived samples.
+pub(crate) fn budget_for(options: &crate::FlowOptions) -> Result<crate::MemoryBudget> {
     #[cfg(test)]
     if let Some(budget) = TEST_BUDGET.with(Cell::get) {
-        return Ok(budget);
+        return Ok(crate::MemoryBudget {
+            bytes: budget,
+            source: crate::MemoryBudgetSource::Environment,
+        });
     }
-    budget_from(std::env::var_os(BUDGET_VARIABLE).as_deref())
+    let environment = budget_from(std::env::var_os(BUDGET_VARIABLE).as_deref())?;
+    Ok(choose_budget(options.memory_budget, environment))
 }
 
-/// The budget for the variable's value: [`DEFAULT_BUDGET`] if it is unset
-/// or empty. A value that is set but is not a size is an error rather than
-/// the default: a fit meant to run without a budget, or with a larger one,
-/// would otherwise wait for the default unnoticed.
-fn budget_from(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+/// The request's budget wins over the environment's (see [`budget_for`]).
+fn choose_budget(requested: Option<usize>, environment: Option<usize>) -> crate::MemoryBudget {
+    use crate::MemoryBudgetSource as Source;
+    let (bytes, source) = match (requested, environment) {
+        (Some(bytes), _) => (bytes, Source::Request),
+        (None, Some(bytes)) => (bytes, Source::Environment),
+        (None, None) => (DEFAULT_BUDGET, Source::Default),
+    };
+    crate::MemoryBudget { bytes, source }
+}
+
+/// The budget the variable's value sets: none if it is unset or empty. A
+/// value that is set but is not a size is an error rather than the default:
+/// a fit meant to run without a budget, or with a larger one, would
+/// otherwise wait for the default unnoticed.
+fn budget_from(value: Option<&std::ffi::OsStr>) -> Result<Option<usize>> {
     let Some(value) = value else {
-        return Ok(DEFAULT_BUDGET);
+        return Ok(None);
     };
     let text = value.to_string_lossy();
     if text.trim().is_empty() {
-        return Ok(DEFAULT_BUDGET);
+        return Ok(None);
     }
-    parse_budget(&text).ok_or_else(|| {
+    parse_budget(&text).map(Some).ok_or_else(|| {
         Error::InvalidInput(format!(
             "{BUDGET_VARIABLE}={text:?} is not a memory size: give bytes, or a whole number with a K, M or G suffix (binary units), or `off`"
         ))
     })
 }
 
-/// Bytes, or a whole number with a binary `K`, `M` or `G` suffix, which may
-/// be followed by `B` or `iB`; `off` is 0. Case is ignored.
-pub(crate) fn parse_budget(text: &str) -> Option<usize> {
-    let text = text.trim();
-    if text.eq_ignore_ascii_case("off") {
-        return Some(0);
-    }
-    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
-    let (number, unit) = text.split_at(digits);
-    let shift = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 0,
-        "k" | "kb" | "kib" => 10,
-        "m" | "mb" | "mib" => 20,
-        "g" | "gb" | "gib" => 30,
-        _ => return None,
-    };
-    number.parse::<usize>().ok()?.checked_mul(1usize << shift)
-}
+pub(crate) use crate::options::parse_memory_budget as parse_budget;
 
 #[cfg(test)]
 mod tests;

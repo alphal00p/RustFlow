@@ -977,6 +977,7 @@ impl RecursiveBoundary<'_> {
                 };
                 // As `match_region_constants`: regenerate only the basis and
                 // check the same region inventory at the original tolerance.
+                crate::path_ledger::count(crate::path_ledger::Path::BoundaryRefinedMatch);
                 let Some(refined) = retained(precision, retention, RetainedReads::Match)? else {
                     return Ok(None);
                 };
@@ -1128,6 +1129,7 @@ impl RecursiveBoundary<'_> {
                 check_digits,
             )?,
         };
+        crate::path_ledger::count(crate::path_ledger::Path::RegionPlan);
         self.context.emit(Progress::BoundaryPlan {
             basis_size: basis.len(),
             region_series: orders
@@ -1383,6 +1385,7 @@ fn match_region_constants(
             // Region values have already been collected at the original
             // precision. Regenerate only the differential-equation basis and
             // check the same region inventory at the original tolerance.
+            crate::path_ledger::count(crate::path_ledger::Path::BoundaryRefinedMatch);
             let refined = refine(precision)?;
             let constants = refined
                 .match_regions_with_precision_hint(data, solutions.precision, check_digits)

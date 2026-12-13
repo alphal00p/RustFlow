@@ -218,8 +218,13 @@ impl ReductionBackend for RustRedBackend {
             ":bridge-arities={:?}",
             rustred::compiled_runtime_arities()
         ));
+        // Raw builds prune every frontier by its finite-field support.
+        if self.max_exact_frontier > 0 {
+            identity.push_str(":raw-frontier-support-v1");
+        }
         if self.symmetry_rules {
-            identity.push_str(":symmetry-v1");
+            // Automorphisms (v1) plus sector-census routes.
+            identity.push_str(":symmetry-v1:sector-routes-v1");
         }
         if self.max_backward_frontier != DEFAULT_BACKWARD_FRONTIER {
             identity.push_str(&format!(
@@ -552,9 +557,14 @@ impl RustRedBackend {
             {
                 Error::Limit(e.to_string())
             }
+            // Name the switches that lift the limit, as the native path does.
             rustred::solver::SolverError::InvalidInput(ref message)
-                if message.starts_with("the runtime bridge supports")
-                    || message.starts_with("runtime bridge was compiled for arities") =>
+                if message.starts_with("runtime bridge was compiled for arities") =>
+            {
+                crate::native::uncompiled_arity(converted.family.denominator_count())
+            }
+            rustred::solver::SolverError::InvalidInput(ref message)
+                if message.starts_with("the runtime bridge supports") =>
             {
                 Error::Unsupported(e.to_string())
             }

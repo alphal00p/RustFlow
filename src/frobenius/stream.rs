@@ -98,6 +98,7 @@ impl PreparedFrobenius {
             &rows.prepared,
             &admission,
         ) else {
+            crate::path_ledger::count(crate::path_ledger::Path::BasisStreamDeclined);
             return Ok(None);
         };
         Ok(Some(BasisStream {
@@ -134,6 +135,7 @@ impl BasisStream<'_> {
 
     /// Run the recurrence into `sink`.
     pub(crate) fn run(self, sink: &mut dyn BasisSink) -> Result<()> {
+        crate::path_ledger::count(crate::path_ledger::Path::BasisStreamed);
         self.prepared.numerical_recurrence_stream(
             self.p,
             self.values,
@@ -392,6 +394,9 @@ impl RetainedBasis {
         #[cfg(test)]
         if !self.missed.get() {
             retention_stats::MISSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if !self.missed.get() {
+            crate::path_ledger::count(crate::path_ledger::Path::BasisRetainedMissed);
         }
         self.missed.set(true);
     }
@@ -721,6 +726,7 @@ impl Digest {
     /// The coefficients kept by [`Self::with_retention`], at `precision`.
     pub(crate) fn retained(&mut self, precision: Precision) -> Option<RetainedBasis> {
         let (_, columns) = self.retained.take()?;
+        crate::path_ledger::count(crate::path_ledger::Path::BasisRetained);
         Some(RetainedBasis {
             precision,
             n: self.n,

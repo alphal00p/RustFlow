@@ -26,13 +26,21 @@ impl Temporary {
         result
     }
     fn execute(&self, command: &str, card: &Value) -> std::process::Output {
+        self.execute_in(command, card, |_| {})
+    }
+    /// [`Self::execute`] with the process set up by `environment`.
+    fn execute_in(
+        &self,
+        command: &str,
+        card: &Value,
+        environment: impl FnOnce(&mut Command),
+    ) -> std::process::Output {
         let path = self.0.join("input.json");
         fs::write(&path, serde_json::to_vec(card).unwrap()).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_rustflow"))
-            .arg(command)
-            .arg(path)
-            .output()
-            .unwrap()
+        let mut process = Command::new(env!("CARGO_BIN_EXE_rustflow"));
+        process.arg(command).arg(path);
+        environment(&mut process);
+        process.output().unwrap()
     }
     fn run(&self, command: &str, card: &Value) -> Value {
         let result = self.execute(command, card);
@@ -90,6 +98,197 @@ fn native_dot_graph_cli_matches_the_massless_bubble() {
     assert!(p.close(&number(&result["coefficients"]["-2"], p), &p.zero(), 20));
     assert!(p.close(&number(&result["coefficients"]["-1"], p), &p.i(1), 20));
     assert!(p.close(&number(&result["coefficients"]["0"], p), &finite, 20));
+}
+
+/// The graph card of `examples/cli/massless-bubble.json` with its fixture
+/// paths resolved.
+fn massless_bubble() -> Value {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut card: Value =
+        serde_json::from_str(include_str!("../examples/cli/massless-bubble.json")).unwrap();
+    card["model"] = root
+        .join("fixtures/hepkit/massless_phi3.json")
+        .display()
+        .to_string()
+        .into();
+    card["diagram"] = root
+        .join("fixtures/hepkit/massless_bubble.dot")
+        .display()
+        .to_string()
+        .into();
+    card
+}
+
+/// A card's `options.memory_budget` sets the budget of a sampled fit's heavy
+/// phases and wins over `RUSTFLOW_MEMORY_BUDGET`, which still has to be a
+/// size. The record names the budget and where it came from; no value
+/// depends on it.
+#[test]
+fn a_card_sets_the_memory_budget_and_wins_over_the_variable() {
+    const VARIABLE: &str = "RUSTFLOW_MEMORY_BUDGET";
+    let tmp = Temporary::new();
+    let mut card = massless_bubble();
+    let execute = |card: &Value, variable: Option<&str>| {
+        tmp.execute_in("graph", card, |process| {
+            match variable {
+                Some(value) => process.env(VARIABLE, value),
+                None => process.env_remove(VARIABLE),
+            };
+        })
+    };
+    let run = |card: &Value, variable: Option<&str>| -> Value {
+        let output = execute(card, variable);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let reference = run(&card, None);
+    assert_eq!(
+        reference["epsilon_fit"]["memory_budget"],
+        json!({"bytes": 512u64 << 20, "source": "default"})
+    );
+    for (option, variable, bytes, source) in [
+        (None, Some("off"), 0u64, "environment"),
+        (None, Some("256M"), 256 << 20, "environment"),
+        (Some(json!("64M")), None, 64 << 20, "request"),
+        (Some(json!(1_048_576)), None, 1 << 20, "request"),
+        (Some(json!(0)), Some("2G"), 0, "request"),
+        (Some(json!("off")), Some("1K"), 0, "request"),
+    ] {
+        let options = card["options"].as_object_mut().unwrap();
+        match &option {
+            Some(value) => options.insert("memory_budget".into(), value.clone()),
+            None => options.remove("memory_budget"),
+        };
+        let result = run(&card, variable);
+        assert_eq!(
+            result["epsilon_fit"]["memory_budget"],
+            json!({"bytes": bytes, "source": source}),
+            "{option:?} {variable:?}"
+        );
+        assert_eq!(result["coefficients"], reference["coefficients"]);
+    }
+    // A budget that is not a size is refused, in the card and in the
+    // variable alike, also when the card sets one.
+    for (option, variable, message) in [
+        (json!("lots"), None, "options.memory_budget must be"),
+        (json!("1.5G"), None, "options.memory_budget must be"),
+        (json!(-1), None, "options.memory_budget must be"),
+        (json!(true), None, "options.memory_budget must be"),
+        (json!("64M"), Some("lots"), VARIABLE),
+    ] {
+        card["options"]["memory_budget"] = option.clone();
+        let output = execute(&card, variable);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{option} {variable:?}");
+        assert!(stderr.contains(message), "{option} {variable:?}: {stderr}");
+    }
+}
+
+/// `fit-plan` prints the first grid batch a graph fit evaluates, the batch
+/// its record lists first, so that a driver can give the fit as many sample
+/// workers as it evaluates samples at once.
+#[test]
+fn fit_plan_prints_the_first_batch_a_graph_fit_evaluates() {
+    let tmp = Temporary::new();
+    let card = massless_bubble();
+    let plan_card = |loops: u32, options: &Value| {
+        json!({"schema_version": 1, "loops": loops, "options": options})
+    };
+    for design in ["narrow:2", "narrow:1", "wide"] {
+        let mut card = card.clone();
+        card["options"]["epsilon_fit"] = json!(design);
+        let record = tmp.run("graph", &card)["epsilon_fit"].clone();
+        let plan = tmp.run("fit-plan", &plan_card(1, &card["options"]));
+        let mut first = record["attempts"][0].clone();
+        first.as_object_mut().unwrap().remove("outcome");
+        assert_eq!(plan["operation"], "fit-plan");
+        assert_eq!(plan["epsilon_fit"], design);
+        assert_eq!(plan["pole_bound"], record["pole_bound"]);
+        assert_eq!(plan["first_batch"], first, "{design}");
+        let nodes = first["nodes"].as_array().unwrap();
+        assert_eq!(plan["samples"], nodes.iter().map(|n| n.as_u64().unwrap()).sum::<u64>());
+    }
+    // The batches of four and five loops at 20 digits: a five-loop fit, or
+    // a four-loop one whose weights carry an epsilon^-2 pole, evaluates 20
+    // samples at once, not 16.
+    for (loops, depth, design, samples, nodes) in [
+        (4, 0, "narrow:2", 16, json!([8, 8])),
+        (5, 0, "narrow:2", 20, json!([10, 10])),
+        (4, 2, "narrow:2", 20, json!([10, 10])),
+        (5, 0, "narrow:4", 24, json!([12, 12])),
+        (5, 0, "wide", 20, json!([20])),
+    ] {
+        let mut request = plan_card(loops, &json!({"digits": 20, "epsilon_fit": design}));
+        request["weight_pole_depth"] = json!(depth);
+        let plan = tmp.run("fit-plan", &request);
+        assert_eq!(plan["pole_bound"], -2 * loops as i64 - depth, "{request}");
+        assert_eq!(plan["samples"], samples, "{request}");
+        assert_eq!(plan["first_batch"]["nodes"], nodes, "{request}");
+    }
+    for (request, message) in [
+        (json!({"schema_version": 1, "loops": 5, "orders": 3}), "unknown field"),
+        (json!({"schema_version": 2, "loops": 5}), "unsupported steering schema"),
+        (json!({"schema_version": 1, "loops": 2_000_000_000u32}), "out of range"),
+        (json!({"schema_version": 1, "loops": 1, "last_epsilon_power": -3}), "precedes"),
+    ] {
+        let output = tmp.execute("fit-plan", &request);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{request}");
+        assert!(stderr.contains(message), "{request}: {stderr}");
+    }
+}
+
+#[test]
+fn graph_results_record_the_requested_epsilon_fit_and_what_it_did() {
+    let tmp = Temporary::new();
+    let mut card = massless_bubble();
+    // The default design names itself, the one-loop bound epsilon^-2 and
+    // its single accepted pair.
+    let result = tmp.run("graph", &card);
+    let record = &result["epsilon_fit"];
+    assert_eq!(record["requested"], "narrow:2");
+    assert_eq!(record["pole_bound"], -2);
+    assert_eq!(record["requested_window"], json!([-2, 0]));
+    assert_eq!(record["accepted_by"], "narrow");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{record}");
+    assert_eq!(attempts[0]["design"], "narrow");
+    assert_eq!(attempts[0]["window"], json!([-2, 0]));
+    assert_eq!(attempts[0]["outcome"], "accepted");
+    assert_eq!(attempts[0]["nodes"], json!([8, 8]));
+    assert_eq!(result["fit_window"], json!([-2, 0]));
+    // The bubble's simple pole lies inside narrow:1, whose window is the
+    // request's; the wide design records its two attempts.
+    for (design, window, accepted, count) in [
+        ("narrow:1", json!([-1, 0]), "narrow", 1),
+        ("wide", Value::Null, "wide", 2),
+    ] {
+        card["options"]["epsilon_fit"] = design.into();
+        let result = tmp.run("graph", &card);
+        let record = &result["epsilon_fit"];
+        assert_eq!(record["requested"], design);
+        assert_eq!(record["requested_window"], window);
+        assert_eq!(record["accepted_by"], accepted);
+        assert_eq!(
+            record["attempts"].as_array().unwrap().len(),
+            count,
+            "{record}"
+        );
+        assert_eq!(result["fit_window"], window);
+        let p = Precision::decimal(80).unwrap();
+        assert!(p.close(&number(&result["coefficients"]["-1"], p), &p.i(1), 20));
+    }
+    // A depth outside 1..=64 is refused before any work.
+    for design in ["narrow:0", "narrow:65", "narrow:-1", "deep"] {
+        card["options"]["epsilon_fit"] = design.into();
+        let output = tmp.execute("graph", &card);
+        assert!(!output.status.success(), "{design}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("epsilon_fit must be"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

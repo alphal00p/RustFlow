@@ -778,6 +778,7 @@ impl PreparedFrobenius {
         strict: bool,
         fixed_sums: bool,
     ) -> Result<FrobeniusBasis> {
+        crate::path_ledger::count(crate::path_ledger::Path::BasisFull);
         let mut admission = FullBasisAdmission::new(self, p, order, strict);
         let (rows, source_values) =
             self.numerical_rows(p, values, order, context, strict, Some(&admission))?;
@@ -1248,6 +1249,7 @@ pub(crate) fn project_limit_at_digits(
         .find(|d| !d.ambiguous)
         .or_else(|| projected.divergences.first())
     {
+        crate::path_ledger::count(crate::path_ledger::Path::DivergenceSealed);
         return Err(Error::Accuracy(divergence.message.clone()));
     }
     Ok(projected.value)

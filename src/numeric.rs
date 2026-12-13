@@ -607,11 +607,20 @@ pub(crate) fn solve_sparse_constraints(
     }
     let equations = (rows, b.clone());
     let tolerance = p.tolerance(check_digits);
+    // Per row, the largest norm of the terms its elimination combined and
+    // the number of combinations: the rounding it can carry
+    // ([`above_rounding`]).
+    let mut magnitude = blocks
+        .iter()
+        .map(|row| row.iter().map(|v| p.norm(v)).fold(p.real(0), larger))
+        .collect::<Vec<_>>();
+    let mut steps = vec![1_u32; m];
     let mut row_at = (0..m).collect::<Vec<_>>();
     let mut position = (0..m).collect::<Vec<_>>();
     let mut row = 0;
     let mut pivots = Vec::new();
     let mut pivot_rows = Vec::new();
+    let mut rejected_at_rounding = false;
     for col in 0..columns {
         if row >= m {
             break;
@@ -644,6 +653,39 @@ pub(crate) fn solve_sparse_constraints(
         if norm <= tolerance {
             continue;
         }
+        let pivot = if above_rounding(p, &norm, &magnitude[pivot], steps[pivot]) {
+            pivot
+        } else {
+            // The largest entry is rounding: the largest entry above both
+            // its tolerance and its row's rounding, the last of equal norm.
+            crate::path_ledger::count(crate::path_ledger::Path::RankAtRoundingNoise);
+            let mut fallback: Option<(usize, Float)> = None;
+            for &i in &component_rows[c] {
+                if position[i] < row {
+                    continue;
+                }
+                let norm = p.norm(&blocks[i][k]);
+                if norm <= tolerance || !above_rounding(p, &norm, &magnitude[i], steps[i]) {
+                    continue;
+                }
+                let better = match &fallback {
+                    None => true,
+                    Some((current, largest)) => match norm.partial_cmp(largest).unwrap() {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => position[i] > position[*current],
+                        std::cmp::Ordering::Less => false,
+                    },
+                };
+                if better {
+                    fallback = Some((i, norm));
+                }
+            }
+            let Some((pivot, _)) = fallback else {
+                rejected_at_rounding = true;
+                continue;
+            };
+            pivot
+        };
         // Swap positions `row` and that of the pivot.
         let displaced = row_at[row];
         let from = position[pivot];
@@ -659,11 +701,22 @@ pub(crate) fn solve_sparse_constraints(
         }
         b[pivot] = p.div(&b[pivot], &divisor);
         let pivot_block = std::mem::take(&mut blocks[pivot]);
+        let pivot_size = pivot_block[k..]
+            .iter()
+            .map(|v| p.norm(v))
+            .fold(p.real(0), larger);
         for &i in &component_rows[c] {
             if i == pivot {
                 continue;
             }
             let factor = blocks[i][k].clone();
+            if !zero(&factor) {
+                magnitude[i] = larger(
+                    std::mem::replace(&mut magnitude[i], p.real(0)),
+                    p.norm(&factor) * &pivot_size,
+                );
+                steps[i] = steps[i].saturating_add(1);
+            }
             for t in k..k + tail.len() {
                 blocks[i][t] = p.sub(&blocks[i][t], &p.mul(&factor, &pivot_block[t]));
             }
@@ -676,11 +729,16 @@ pub(crate) fn solve_sparse_constraints(
     }
     drop(blocks);
     if pivots.len() != columns {
-        return Err(Error::IncompleteReduction(format!(
-            "boundary data fix {} of {columns} constants",
-            pivots.len()
-        ))
-        .into());
+        let refined_precision = rejected_at_rounding
+            .then(|| p.bits.checked_add(64).map(|bits| Precision { bits }))
+            .flatten();
+        return Err(ConstraintFailure {
+            error: Error::IncompleteReduction(format!(
+                "boundary data fix {} of {columns} constants",
+                pivots.len()
+            )),
+            refined_precision,
+        });
     }
     let mut out = vec![p.zero(); columns];
     for (&j, &i) in pivots.iter().zip(&pivot_rows) {
@@ -713,26 +771,64 @@ fn solve_dense_constraints(
     let equations = (a.clone(), b.clone());
     let mut row = 0;
     let mut pivots = Vec::new();
+    let mut rejected_at_rounding = false;
     let tolerance = p.tolerance(check_digits);
+    let mut magnitude = a
+        .iter()
+        .map(|row| row.iter().map(|v| p.norm(v)).fold(p.real(0), larger))
+        .collect::<Vec<_>>();
+    let mut steps = vec![1_u32; a.len()];
     for col in 0..columns {
         let Some(pivot) = (row..a.len())
             .max_by(|&i, &j| p.norm(&a[i][col]).partial_cmp(&p.norm(&a[j][col])).unwrap())
         else {
             break;
         };
-        if p.norm(&a[pivot][col]) <= tolerance {
+        let norm = p.norm(&a[pivot][col]);
+        if norm <= tolerance {
             continue;
         }
+        let pivot = if above_rounding(p, &norm, &magnitude[pivot], steps[pivot]) {
+            pivot
+        } else {
+            // As in the sparse solve: the largest entry above both tests,
+            // the last of equal norm.
+            crate::path_ledger::count(crate::path_ledger::Path::RankAtRoundingNoise);
+            let Some(pivot) = (row..a.len())
+                .filter(|&i| {
+                    let norm = p.norm(&a[i][col]);
+                    norm > tolerance && above_rounding(p, &norm, &magnitude[i], steps[i])
+                })
+                .max_by(|&i, &j| p.norm(&a[i][col]).partial_cmp(&p.norm(&a[j][col])).unwrap())
+            else {
+                rejected_at_rounding = true;
+                continue;
+            };
+            pivot
+        };
         a.swap(row, pivot);
         b.swap(row, pivot);
+        magnitude.swap(row, pivot);
+        steps.swap(row, pivot);
         let divisor = a[row][col].clone();
         for j in col..columns {
             a[row][j] = p.div(&a[row][j], &divisor);
         }
         b[row] = p.div(&b[row], &divisor);
+        let pivot_size = a[row][col..]
+            .iter()
+            .map(|v| p.norm(v))
+            .fold(p.real(0), larger);
         for i in 0..a.len() {
             if i != row {
                 let factor = a[i][col].clone();
+                if !(factor.re.is_zero() && factor.im.is_zero()) {
+                    magnitude[i] = larger(
+                        std::mem::replace(&mut magnitude[i], p.real(0)),
+                        p.norm(&factor) * &pivot_size,
+                    );
+                    steps[i] = steps[i].saturating_add(1);
+                }
                 for j in col..columns {
                     a[i][j] = p.sub(&a[i][j], &p.mul(&factor, &a[row][j]));
                 }
@@ -743,11 +839,16 @@ fn solve_dense_constraints(
         row += 1;
     }
     if pivots.len() != columns {
-        return Err(Error::IncompleteReduction(format!(
-            "boundary data fix {} of {columns} constants",
-            pivots.len()
-        ))
-        .into());
+        let refined_precision = rejected_at_rounding
+            .then(|| p.bits.checked_add(64).map(|bits| Precision { bits }))
+            .flatten();
+        return Err(ConstraintFailure {
+            error: Error::IncompleteReduction(format!(
+                "boundary data fix {} of {columns} constants",
+                pivots.len()
+            )),
+            refined_precision,
+        });
     }
     let mut out = vec![p.zero(); columns];
     for (i, &j) in pivots.iter().enumerate() {
@@ -763,6 +864,28 @@ fn solve_dense_constraints(
             .collect::<Vec<_>>()
     };
     finish_constraints(p, check, large, &equations.1, out, &tolerance, columns)
+}
+
+/// The rounding a Gauss-Jordan elimination can leave in an entry of a row:
+/// `steps` combinations of terms of norm up to `magnitude`, each rounded at
+/// `2^-bits`, with 16 bits to spare. An entry at or below it cannot be told
+/// from zero at this precision, whatever the absolute tolerance; a pivot
+/// must exceed both. Only a row with terms above `2^(bits - 16) tolerance`
+/// can have an entry above the tolerance and below its noise, so the test
+/// leaves every decision on rows of moderate size unchanged. A non-finite
+/// magnitude keeps the absolute test alone (the dense elimination of
+/// non-finite operands).
+pub(crate) fn above_rounding(p: Precision, norm: &Float, magnitude: &Float, steps: u32) -> bool {
+    if !magnitude.is_finite() {
+        return true;
+    }
+    let noise = p.powi(&p.i(2), 16 - i64::from(p.bits)).re * magnitude * steps;
+    *norm > noise
+}
+
+/// The larger of `a` and `b`.
+fn larger(a: Float, b: Float) -> Float {
+    if b > a { b } else { a }
 }
 
 /// Accept a solution whose every equation holds to the tolerance, or report

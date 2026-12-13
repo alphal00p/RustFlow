@@ -120,6 +120,47 @@ add half this margin per attempt, with an independent minimum precision
 increase of 32 decimal digits between grids. The sample radii, node counts,
 pole bounds and coefficient agreement requirements stay the same.
 
+`options.epsilon_fit` (also a Python `EvaluationOptions` keyword) chooses the
+grid design of automatic Laurent fits: `"narrow:n"` (pole depth `n` from 1 to
+64; `"narrow"` is the default `"narrow:2"`) fits `epsilon^-n..epsilon^last`
+on two small grids and widens the window when a union fit over every power
+from the proven bound finds a deeper pole; `"wide"` fits every power from the
+bound on the grids below. Any other value is refused before work starts. A
+graph result writes `fit_window` (the accepted narrow window) and
+`epsilon_fit`: the `requested` design, the proven `pole_bound`, the
+`requested_window`, `accepted_by` and every grid batch (`attempts`, each with
+its window or attempt, `nodes`, `radii`, `digits` and `outcome`; a pair that
+repeats a rejected window on more nodes for its union fit also writes
+`"union_retry": true`). See
+[`epsilon-reconstruction.md`](epsilon-reconstruction.md).
+
+`rustflow fit-plan INPUT.json` prints the first grid batch a graph fit would
+evaluate, without evaluating it: the input names `loops`, optionally
+`weight_pole_depth` (the deepest epsilon pole of the projection weights, 0 by
+default) and `last_epsilon_power`, and the graph's `options`. The output
+gives the `pole_bound` (`-2` per loop minus that depth), the batch as
+`first_batch` (an entry of `epsilon_fit.attempts` without its outcome) and
+its `samples`: the samples the fit evaluates at once, so the `workers` it can
+keep busy. At 20 digits the default design evaluates 16 samples at four loops
+and 20 at five; `narrow:4` evaluates 24 at five loops. A fit whose first
+batch is refused evaluates more batches, which can be larger:
+
+```json
+{"schema_version": 1, "loops": 5, "options": {"digits": 20}}
+```
+
+`options.memory_budget` (also a Python `EvaluationOptions` keyword, in bytes)
+sets the memory budget the sample workers of a sampled fit share for their
+heavy phases: bytes, or a string such as `"512M"`, `"2G"` or `"off"` (the
+grammar of `RUSTFLOW_MEMORY_BUDGET`; `0` and `"off"` admit every phase at
+once). It wins over the environment variable, which must still be a size if
+it is set. Without either the budget is 512 MiB. It decides only when a phase
+runs, never a value, and it is not part of the identity of archived samples.
+The record writes the budget used as `epsilon_fit.memory_budget`
+(`{"bytes": ..., "source": "request" | "environment" | "default"}`); see
+[`usage.md`](usage.md#memory-budget-of-multi-worker-fits).
+
+The wide design's grids:
 Automatic Laurent fits of at most 40 digits and 12 powers `w` use compact
 grids: `max(2w - 2, 16)` balanced nodes for the first two attempts, at a radius
 of the form `{1,2,5} 10^-k` sized for the requested digits (1/20000 for 20

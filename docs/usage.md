@@ -169,6 +169,26 @@ an in-progress native reduction.
 
 See `docs/coverage.md` for the current completion status and explicit limits.
 
+## The pole depth of the Laurent fit
+
+`FlowOptions::epsilon_fit` chooses how automatic fits find the Laurent
+coefficients (`options.epsilon_fit` in a CLI card, `epsilon_fit=` in Python's
+`EvaluationOptions`). The default `EpsilonFitDesign::Narrow { pole_depth: 2 }`
+(`"narrow:2"`, or `"narrow"`) fits the window `epsilon^-2..epsilon^last` on
+two small grids and checks with a union fit over every power from the proven
+bound (`-2` per loop) that no deeper pole was left out. Set the depth `n` of
+`"narrow:n"` (1 to 64) to the deepest pole you expect: a graph with an
+`epsilon^-4` pole runs fastest with `"narrow:4"`. A wrong `n` never gives a
+wrong value. Too small, the first pair is rejected and a second pair fits the
+window from the pole the union fit found (or the wide design takes over);
+too large, the extra powers are fitted and come out zero, on somewhat larger
+grids at more digits. `"wide"` fits every power from the bound. Every result
+records the requested design, the bound, the accepted window (`fit_window`)
+and each grid batch in `LaurentExpansion::epsilon_fit`, so a receipt shows
+whether `n` was confirmed or corrected. See
+[`epsilon-reconstruction.md`](epsilon-reconstruction.md) for the grids, the
+acceptance conditions and the costs.
+
 ## Supplied auxiliary-mass equations
 
 `PreparedFlow::from_supplied` accepts an `engine::SuppliedAuxiliarySystem` with
@@ -222,6 +242,12 @@ The default reduction budget is intended for smaller families. The
 records the exact executable, input, precision changes, and timings. Keep the
 same reduction settings and omit `--sample 1/2700` to run the complete Laurent
 acceptance calculation. `--workers N` bounds simultaneous epsilon evaluations.
+A fit evaluates the samples of one grid batch at once, so more workers than
+the batch has samples stay idle, and fewer leave a second round: a five-loop
+fit at 20 digits has 20 samples per batch, where 16 workers on the same 16
+CPUs took 4 to 8 percent longer than 20 (D2947 and D2948, three runs each).
+`rustflow fit-plan` and `first_fit_batch` give a batch's sample count before
+the fit runs ([`cli.md`](cli.md)).
 The [complete acceptance report](../reports/validation/2026-10-04-paper-two-loop-acceptance.json)
 records the successful 27- and 31-point fits at 60 and 80 working digits, with
 outer orders 80 and 96. All four Laurent expansions pass 20-digit stability and
@@ -280,17 +306,25 @@ estimate, so a phase larger than the whole budget runs alone. Admission only
 decides when a phase runs: every phase computes the same values whenever it
 runs, and a fit's results do not depend on the budget.
 
-The budget is `RUSTFLOW_MEMORY_BUDGET`, read when a fit starts: bytes, or a
-whole number with a `K`, `M` or `G` suffix (binary units; `KB` and `KiB` mean
-the same); `0` or `off` admits every phase at once. Without it, or if it is
-empty, the budget is 512 MiB. A value that is set but is not such a size
-(`1.5G`, `unlimited`) fails the fit when it starts with an error that names
-the variable. Each fit has its own budget: two fits that run at once in one
-process each get the whole of it. It is a process setting, not
-a `FlowOptions` field, because it never changes values and the options' debug
-form identifies archived fits. A fit's progress log ends with a line
-`memory governor (budget ...)` that counts its admissions, those that waited
-and for how long, and the most bytes reserved at once.
+The budget is read when a fit starts. A request sets it with
+`FlowOptions::memory_budget` (bytes; the CLI's `options.memory_budget` also
+takes a string such as `"512M"` or `"off"`, Python's `memory_budget` keyword
+takes bytes); `0` admits every phase at once. Without it the budget is
+`RUSTFLOW_MEMORY_BUDGET`: bytes, or a whole number with a `K`, `M` or `G`
+suffix (binary units; `KB` and `KiB` mean the same); `0` or `off` admits every
+phase at once. Without either, or if the variable is empty, the budget is
+512 MiB. The request wins when both are set; the variable is still checked,
+and a value that is set but is not such a size (`1.5G`, `unlimited`) fails the
+fit when it starts with an error that names the variable, as an option that
+is not a size fails the request. Each fit has its own budget: two fits that
+run at once in one process each get the whole of it. The budget never changes
+values, so it is left out of the options' debug form, which identifies
+archived samples: samples stored under one budget are found under any other.
+A fit's record names the budget it used and where it came from
+(`EpsilonFitRecord::memory_budget`, `epsilon_fit.memory_budget` in a CLI
+result: `request`, `environment` or `default`), and its progress log ends with
+a line `memory governor (budget ...)` that counts its admissions, those that
+waited and for how long, and the most bytes reserved at once.
 
 The budget bounds the working sets of these phases, and what a flow keeps
 of them across waits: the retained stream of an infinity basis stays charged

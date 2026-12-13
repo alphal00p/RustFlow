@@ -19,6 +19,22 @@ use symbolica_amflow::{
 
 type CliResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// `options.memory_budget`: bytes, or a size such as `"512M"` or `"off"`
+/// (the grammar of `RUSTFLOW_MEMORY_BUDGET`).
+fn memory_size(value: &Value) -> CliResult<usize> {
+    let bytes = match value {
+        Value::Number(number) => number.as_u64().and_then(|n| usize::try_from(n).ok()),
+        Value::String(text) => parse_memory_budget(text),
+        _ => None,
+    };
+    bytes.ok_or_else(|| {
+        format!(
+            "options.memory_budget must be bytes, or a whole number with a K, M or G suffix (binary units), or \"off\"; received {value}"
+        )
+        .into()
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
@@ -48,6 +64,7 @@ struct Settings {
     symbolic_cache: Option<PathBuf>,
     recursive_cache_directory: Option<PathBuf>,
     progress: bool,
+    memory_budget: Option<Value>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -79,6 +96,7 @@ impl Default for Settings {
             symbolic_cache: None,
             recursive_cache_directory: None,
             progress: false,
+            memory_budget: None,
         }
     }
 }
@@ -137,6 +155,7 @@ impl Settings {
                 .recursive_cache_directory
                 .as_ref()
                 .map(|p| directory.join(p)),
+            memory_budget: self.memory_budget.as_ref().map(memory_size).transpose()?,
             ..Default::default()
         };
         options.validate()?;
@@ -262,6 +281,43 @@ struct GraphRequest {
     options: Settings,
 }
 
+/// The first grid batch a fit of a graph with `loops` loops would evaluate.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FitPlanRequest {
+    schema_version: u32,
+    loops: u32,
+    /// Depth of the deepest epsilon pole of the projection weights; a graph
+    /// result reports the bound it led to as `epsilon_fit.pole_bound`.
+    #[serde(default)]
+    weight_pole_depth: u32,
+    #[serde(default)]
+    last_epsilon_power: i32,
+    #[serde(default)]
+    options: Settings,
+}
+
+fn fit_plan(request: FitPlanRequest, directory: &Path) -> CliResult<Value> {
+    version(request.schema_version)?;
+    let options = request.options.options(directory)?;
+    let pole_bound = i32::try_from(request.loops)
+        .ok()
+        .and_then(|loops| loops.checked_mul(-2))
+        .and_then(|bound| bound.checked_sub(i32::try_from(request.weight_pole_depth).ok()?))
+        .ok_or("loops or weight_pole_depth out of range")?;
+    let batch = symbolica_amflow::first_fit_batch(pole_bound, request.last_epsilon_power, &options)?;
+    Ok(json!({
+        "schema_version": 1,
+        "operation": "fit-plan",
+        "epsilon_fit": options.epsilon_fit.as_str(),
+        "digits": options.digits,
+        "pole_bound": pole_bound,
+        "last_epsilon_power": request.last_epsilon_power,
+        "first_batch": batch.to_json(),
+        "samples": batch.samples(),
+    }))
+}
+
 fn graph(request: GraphRequest, directory: &Path) -> CliResult<Value> {
     use feynkit_graph::EdgeId;
     use feynkit_kinematics::Kinematics;
@@ -380,6 +436,11 @@ fn graph(request: GraphRequest, directory: &Path) -> CliResult<Value> {
     // by their comparison errors.
     if let Some((start, last)) = result.fit_window {
         output["fit_window"] = json!([start, last]);
+    }
+    // The requested grid design, the proven pole bound and every grid
+    // batch: whether the requested window was confirmed or corrected.
+    if let Some(record) = &result.epsilon_fit {
+        output["epsilon_fit"] = record.to_json();
     }
     Ok(output)
 }
@@ -1101,7 +1162,7 @@ fn run() -> CliResult<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if arguments.is_empty() || matches!(arguments[0].as_str(), "--help" | "-h" | "help") {
         println!(
-            "RustFlow\n\nUsage: rustflow graph INPUT.json\n       rustflow transport INPUT.json\n\nGraph input references native HEPKit model JSON and DOT files.\nTransport input supplies differential equations and a binary cache directory.\nPaths are relative to INPUT.json; results are JSON on stdout.\nSee docs/cli.md for exact-input and accuracy conventions."
+            "RustFlow\n\nUsage: rustflow graph INPUT.json\n       rustflow transport INPUT.json\n       rustflow fit-plan INPUT.json\n\nGraph input references native HEPKit model JSON and DOT files.\nTransport input supplies differential equations and a binary cache directory.\nFit-plan input names the loops and options of a graph fit; it prints the first\nbatch of regulator samples, which bounds the sample workers the fit can use.\nPaths are relative to INPUT.json; results are JSON on stdout.\nSee docs/cli.md for exact-input and accuracy conventions."
         );
         return Ok(());
     }
@@ -1118,7 +1179,8 @@ fn run() -> CliResult<()> {
     let output = match arguments[0].as_str() {
         "graph" => graph(serde_json::from_str(&text)?, directory)?,
         "transport" => transport(serde_json::from_str(&text)?, directory)?,
-        _ => return Err("unknown command; expected graph or transport".into()),
+        "fit-plan" => fit_plan(serde_json::from_str(&text)?, directory)?,
+        _ => return Err("unknown command; expected graph, transport or fit-plan".into()),
     };
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())

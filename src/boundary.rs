@@ -991,10 +991,16 @@ impl<const SCALE: u8> ExponentOffsets<SCALE> {
     }
 }
 
+/// Echelon rows of the boundary plan. A row is independent if, after
+/// elimination by the earlier rows, an entry exceeds both the absolute
+/// tolerance and the rounding the elimination could leave in it
+/// ([`crate::numeric::above_rounding`]): a dependent row of large entries
+/// leaves rounding above any fixed tolerance.
 struct IndependentBoundaryRows {
     p: Precision,
     tolerance: Float,
-    rows: Vec<(usize, Vec<C>)>,
+    /// Pivot column, normalized row, and its largest entry norm.
+    rows: Vec<(usize, Vec<C>, Float)>,
 }
 impl IndependentBoundaryRows {
     fn new(p: Precision, check_digits: u32) -> Self {
@@ -1006,13 +1012,29 @@ impl IndependentBoundaryRows {
     }
     fn insert(&mut self, mut row: Vec<C>) -> bool {
         let p = self.p;
-        for (pivot, previous) in &self.rows {
+        let larger = |a: Float, b: Float| if b > a { b } else { a };
+        let mut magnitude = row.iter().map(|v| p.norm(v)).fold(p.real(0), larger);
+        let mut steps = 1_u32;
+        for (pivot, previous, size) in &self.rows {
             let factor = row[*pivot].clone();
+            if !(factor.re.is_zero() && factor.im.is_zero()) {
+                magnitude = larger(magnitude, p.norm(&factor) * size);
+                steps = steps.saturating_add(1);
+            }
             for j in *pivot..row.len() {
                 row[j] = p.sub(&row[j], &p.mul(&factor, &previous[j]));
             }
         }
-        let Some(pivot) = row.iter().position(|v| p.norm(v) > self.tolerance) else {
+        let absolute = row.iter().position(|v| p.norm(v) > self.tolerance);
+        let independent = row.iter().position(|v| {
+            let norm = p.norm(v);
+            norm > self.tolerance
+                && crate::numeric::above_rounding(p, &norm, &magnitude, steps)
+        });
+        if independent != absolute {
+            crate::path_ledger::count(crate::path_ledger::Path::RankAtRoundingNoise);
+        }
+        let Some(pivot) = independent else {
             return false;
         };
         row[..pivot].fill(p.zero());
@@ -1020,10 +1042,11 @@ impl IndependentBoundaryRows {
         for value in &mut row[pivot..] {
             *value = p.div(value, &divisor);
         }
+        let size = row[pivot..].iter().map(|v| p.norm(v)).fold(p.real(0), larger);
         // Insertion can discover a pivot left of an older pivot. Keep echelon
         // order so later rows eliminate that new pivot first.
-        let index = self.rows.partition_point(|(column, _)| *column < pivot);
-        self.rows.insert(index, (pivot, row));
+        let index = self.rows.partition_point(|(column, _, _)| *column < pivot);
+        self.rows.insert(index, (pivot, row, size));
         true
     }
 }
@@ -1053,6 +1076,27 @@ mod planning_tests {
         );
         assert_eq!(whole.signed(&zero, &large), Some(i64::MIN));
         assert_eq!(halves.signed(&zero, &large), None);
+    }
+
+    /// A row proportional to an earlier one in exact arithmetic, with
+    /// entries of size `10^50`, leaves rounding near `10^-15` at 60 digits,
+    /// above a 20-digit tolerance. It fixes no further constant.
+    #[test]
+    fn a_dependent_row_of_large_entries_adds_no_constant() {
+        let p = Precision::decimal(60).unwrap();
+        let s = p.powi(&p.i(10), 50);
+        let third = p.div(&s, &p.i(3));
+        let seventh = p.div(&s, &p.i(7));
+        let mut rows = IndependentBoundaryRows::new(p, 20);
+        assert!(rows.insert(vec![s.clone(), third.clone()]));
+        let second = vec![seventh.clone(), p.div(&third, &p.i(7))];
+        let residue = p.sub(&second[1], &p.mul(&seventh, &p.div(&third, &s)));
+        assert!(p.norm(&residue) > p.tolerance(20), "{residue}");
+        assert!(!rows.insert(second));
+        assert_eq!(rows.rows.len(), 1);
+        // An independent row of the same size is still taken.
+        assert!(rows.insert(vec![seventh, third]));
+        assert_eq!(rows.rows.len(), 2);
     }
 
     #[test]

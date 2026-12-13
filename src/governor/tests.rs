@@ -43,16 +43,16 @@ fn budgets_parse_from_text() {
     assert_eq!(parse_budget("2T"), None);
 }
 
-/// An unset or empty variable gives the default budget; a value that is set
-/// but is not a size is an error that names it, not the default.
+/// An unset or empty variable sets no budget; a value that is set but is
+/// not a size is an error that names it, not the default.
 #[test]
 fn a_set_but_invalid_budget_is_an_error() {
     use std::ffi::OsStr;
-    assert_eq!(budget_from(None).unwrap(), DEFAULT_BUDGET);
-    assert_eq!(budget_from(Some(OsStr::new(""))).unwrap(), DEFAULT_BUDGET);
-    assert_eq!(budget_from(Some(OsStr::new("  "))).unwrap(), DEFAULT_BUDGET);
-    assert_eq!(budget_from(Some(OsStr::new("off"))).unwrap(), 0);
-    assert_eq!(budget_from(Some(OsStr::new("2GB"))).unwrap(), 2 << 30);
+    assert_eq!(budget_from(None).unwrap(), None);
+    assert_eq!(budget_from(Some(OsStr::new(""))).unwrap(), None);
+    assert_eq!(budget_from(Some(OsStr::new("  "))).unwrap(), None);
+    assert_eq!(budget_from(Some(OsStr::new("off"))).unwrap(), Some(0));
+    assert_eq!(budget_from(Some(OsStr::new("2GB"))).unwrap(), Some(2 << 30));
     for invalid in ["1.5G", "unlimited", "none", "-1"] {
         match budget_from(Some(OsStr::new(invalid))) {
             Err(Error::InvalidInput(message)) => {
@@ -61,6 +61,21 @@ fn a_set_but_invalid_budget_is_an_error() {
             other => panic!("{invalid}: {other:?}"),
         }
     }
+}
+
+/// A request's budget wins over the variable's, which wins over the
+/// default; the record names which one a fit used.
+#[test]
+fn a_requested_budget_wins_over_the_variable() {
+    use crate::{MemoryBudget, MemoryBudgetSource as Source};
+    let budget = |bytes, source| MemoryBudget { bytes, source };
+    assert_eq!(choose_budget(Some(0), Some(2 << 30)), budget(0, Source::Request));
+    assert_eq!(choose_budget(Some(1 << 30), None), budget(1 << 30, Source::Request));
+    assert_eq!(choose_budget(None, Some(0)), budget(0, Source::Environment));
+    assert_eq!(choose_budget(None, None), budget(DEFAULT_BUDGET, Source::Default));
+    let dags = crate::reduction::SymbolicDags::for_workers(4, budget(3 << 20, Source::Request));
+    assert_eq!(dags.governor().memory_budget(), budget(3 << 20, Source::Request));
+    assert_eq!(dags.governor().budget(), 3 << 20);
 }
 
 #[test]
@@ -458,6 +473,11 @@ fn fits_do_not_depend_on_the_budget() {
         )
         .unwrap();
         TEST_BUDGET.with(|b| b.set(None));
+        let mut result = result;
+        if let Some(record) = result.epsilon_fit.as_mut() {
+            assert_eq!(record.memory_budget.map(|m| m.bytes), Some(budget));
+            record.memory_budget = None;
+        }
         (format!("{result:?}"), CREATED.with(|c| c.take()))
     };
     let (free, governors) = run(0);
@@ -519,7 +539,12 @@ fn sampled_two_loop_fits_do_not_depend_on_the_budget() {
             &RunContext::default(),
         );
         TEST_BUDGET.with(|b| b.set(None));
-        (format!("{:?}", result.unwrap()), CREATED.with(|c| c.take()))
+        // The fit records the budget it shared; the rest is the values.
+        let mut fit = result.unwrap();
+        let record = fit.epsilon_fit.as_mut().unwrap();
+        assert_eq!(record.memory_budget.map(|m| m.bytes), Some(budget));
+        record.memory_budget = None;
+        (format!("{fit:?}"), CREATED.with(|c| c.take()))
     };
     let (free, governors) = run(0);
     assert_eq!(governors.len(), 1);
