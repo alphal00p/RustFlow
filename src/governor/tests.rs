@@ -588,6 +588,38 @@ fn an_admission_kept_as_a_charge_counts_but_does_not_run() {
     assert_eq!((stats.charges, stats.overdrafts), (1, 1));
 }
 
+/// The report's accounting of charges: the most bytes charged at once
+/// (charges taken directly, admissions kept as charges and their resizes),
+/// returned on drop, and the largest estimate of each phase.
+#[test]
+fn charges_and_largest_estimates_are_accounted() {
+    let governor = Arc::new(Governor::new(1000, None));
+    let mut kept = governor
+        .admit(Phase::FrobeniusStream, || 300, &token())
+        .unwrap()
+        .into_charge();
+    let direct = governor.charge(Phase::Build, 200);
+    assert_eq!(governor.lock().charged, 500);
+    // A retained stream resized to what it keeps.
+    kept.resize(120);
+    assert_eq!(governor.lock().charged, 320);
+    let running = governor.admit(Phase::Transport, || 400, &token()).unwrap();
+    assert_eq!(governor.lock().charged, 320);
+    assert_eq!(governor.reserved(), 720);
+    drop(running);
+    drop(direct);
+    assert_eq!(governor.lock().charged, 120);
+    drop(kept);
+    assert_eq!((governor.reserved(), governor.lock().charged), (0, 0));
+    let stats = governor.stats();
+    assert_eq!(stats.peak_charged, 500);
+    assert_eq!(stats.peak_reserved, 720);
+    assert_eq!(stats.largest[Phase::FrobeniusStream.index()], 300);
+    assert_eq!(stats.largest[Phase::Transport.index()], 400);
+    assert_eq!(stats.largest[Phase::Build.index()], 200);
+    assert_eq!(stats.largest[Phase::Replay.index()], 0);
+}
+
 /// A waiter that helps with offered work looks at its admission again
 /// between two items when the governor's state has changed: once the budget
 /// is returned, the oldest waiter and the request behind it start while

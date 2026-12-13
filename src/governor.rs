@@ -157,6 +157,11 @@ pub(crate) struct GovernorStats {
     /// running at once.
     pub(crate) peak_reserved: usize,
     pub(crate) peak_running: usize,
+    /// The most bytes held as charges at once (part of `peak_reserved`
+    /// when both peaks coincide).
+    pub(crate) peak_charged: usize,
+    /// The largest single estimate (or resize) by phase.
+    pub(crate) largest: [usize; PHASES],
 }
 
 #[derive(Default)]
@@ -165,6 +170,8 @@ struct State {
     /// no sum of estimates saturates, so every release returns exactly what
     /// its reservation took).
     reserved: u128,
+    /// The part of `reserved` held as charges.
+    charged: u128,
     /// Admissions that waited or could have (not nested), running now.
     running: usize,
     /// Tickets of the waiting admissions, oldest first.
@@ -174,19 +181,27 @@ struct State {
 }
 
 impl State {
-    fn take(&mut self, bytes: usize, budget: usize, running: bool) {
+    fn take(&mut self, phase: Phase, bytes: usize, budget: usize, running: bool) {
         self.reserved += bytes as u128;
         self.running += usize::from(running);
         if budget != 0 && self.reserved > budget as u128 {
             self.stats.overdrafts += 1;
         }
+        self.note_largest(phase, bytes);
         self.note_peak();
         self.stats.peak_running = self.stats.peak_running.max(self.running);
+    }
+
+    fn note_largest(&mut self, phase: Phase, bytes: usize) {
+        let largest = &mut self.stats.largest[phase.index()];
+        *largest = (*largest).max(bytes);
     }
 
     fn note_peak(&mut self) {
         let reserved = usize::try_from(self.reserved).unwrap_or(usize::MAX);
         self.stats.peak_reserved = self.stats.peak_reserved.max(reserved);
+        let charged = usize::try_from(self.charged).unwrap_or(usize::MAX);
+        self.stats.peak_charged = self.stats.peak_charged.max(charged);
     }
 
     /// Whether `bytes` (at least one, at most the whole budget) fit next to
@@ -253,6 +268,8 @@ impl Governor {
         let mut state = self.lock();
         state.stats.peak_reserved = usize::try_from(state.reserved).unwrap_or(usize::MAX);
         state.stats.peak_running = state.running;
+        state.stats.peak_charged = usize::try_from(state.charged).unwrap_or(usize::MAX);
+        state.stats.largest = [0; PHASES];
         state.stats.clone()
     }
 
@@ -315,7 +332,7 @@ impl Governor {
         if self.budget == 0 || nested() {
             let bytes = bytes().max(1);
             let mut state = self.lock();
-            state.take(bytes, self.budget, false);
+            state.take(phase, bytes, self.budget, false);
             state.stats.admissions[phase.index()] += 1;
             state.stats.nested += usize::from(self.budget != 0);
             drop(state);
@@ -356,7 +373,7 @@ impl Governor {
         };
         waiting.1 = None;
         state.queue.pop_front();
-        state.take(cost.get(), self.budget, true);
+        state.take(phase, cost.get(), self.budget, true);
         let stats = &mut state.stats;
         stats.admissions[phase.index()] += 1;
         let waited = checks.get() > 1;
@@ -414,17 +431,24 @@ impl Governor {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn charge(self: &Arc<Self>, phase: Phase, bytes: usize) -> Reservation {
         let mut state = self.lock();
-        state.take(bytes, self.budget, false);
+        state.charged += bytes as u128;
+        state.take(phase, bytes, self.budget, false);
         state.stats.charges += 1;
         drop(state);
         // A charge does not make this thread's later admissions immediate.
-        Reservation::new(self.clone(), phase, bytes, false, false, false)
+        let mut charge = Reservation::new(self.clone(), phase, bytes, false, false, false);
+        charge.charged = true;
+        charge
     }
 
-    fn release(&self, bytes: usize, running: bool) {
+    fn release(&self, bytes: usize, running: bool, charged: bool) {
         let mut state = self.lock();
         debug_assert!(state.reserved >= bytes as u128 && state.running >= usize::from(running));
         state.reserved -= bytes as u128;
+        if charged {
+            debug_assert!(state.charged >= bytes as u128);
+            state.charged -= bytes as u128;
+        }
         state.running -= usize::from(running);
         drop(state);
         self.wake();
@@ -451,7 +475,6 @@ impl Drop for Helping {
 /// thread that took it.
 pub(crate) struct Reservation {
     governor: Arc<Governor>,
-    #[cfg_attr(not(test), allow(dead_code))]
     phase: Phase,
     bytes: usize,
     /// Whether it counts as running (it was admitted through the queue).
@@ -460,6 +483,8 @@ pub(crate) struct Reservation {
     waited: bool,
     /// Whether it makes this thread's admissions immediate.
     held: bool,
+    /// Whether it is held as a charge.
+    charged: bool,
     _thread: PhantomData<*const ()>,
 }
 
@@ -482,6 +507,7 @@ impl Reservation {
             running,
             waited,
             held,
+            charged: false,
             _thread: PhantomData,
         }
     }
@@ -509,8 +535,13 @@ impl Reservation {
         {
             let mut state = self.governor.lock();
             state.running -= usize::from(self.running);
+            if !self.charged {
+                state.charged += self.bytes as u128;
+                state.note_peak();
+            }
             state.stats.charges += 1;
         }
+        self.charged = true;
         if self.held {
             HELD.with(|held| held.set(held.get() - 1));
         }
@@ -526,6 +557,10 @@ impl Reservation {
     pub(crate) fn resize(&mut self, bytes: usize) {
         let mut state = self.governor.lock();
         state.reserved = state.reserved - self.bytes as u128 + bytes as u128;
+        if self.charged {
+            state.charged = state.charged - self.bytes as u128 + bytes as u128;
+        }
+        state.note_largest(self.phase, bytes);
         state.note_peak();
         drop(state);
         let shrunk = bytes < self.bytes;
@@ -541,7 +576,7 @@ impl Drop for Reservation {
         if self.held {
             HELD.with(|held| held.set(held.get() - 1));
         }
-        self.governor.release(self.bytes, self.running);
+        self.governor.release(self.bytes, self.running, self.charged);
     }
 }
 
@@ -657,8 +692,13 @@ impl Ledger {
             })
             .collect::<Vec<_>>();
         let mib = |bytes: usize| bytes as f64 / f64::from(1u32 << 20);
+        let largest = Phase::ALL
+            .iter()
+            .filter(|phase| stats.largest[phase.index()] > 0)
+            .map(|phase| format!("{} {:.1}", phase.name(), mib(stats.largest[phase.index()])))
+            .collect::<Vec<_>>();
         Some(format!(
-            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}; at most {:.0} MiB reserved and {} phases admitted at once",
+            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}; at most {:.0} MiB reserved ({:.0} MiB charged) and {} phases admitted at once; {} admissions over the budget; largest estimates (MiB): {}",
             mib(self.governor.budget()),
             stats.waits.iter().sum::<usize>(),
             if waited.is_empty() {
@@ -667,7 +707,10 @@ impl Ledger {
                 format!(" ({})", waited.join(", "))
             },
             mib(stats.peak_reserved),
+            mib(stats.peak_charged),
             stats.peak_running,
+            stats.overdrafts,
+            largest.join(", "),
         ))
     }
 }
