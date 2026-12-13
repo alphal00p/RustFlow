@@ -1017,6 +1017,40 @@ enum PrimeCheck {
     /// The rows cannot be proven ([`Decline::Points`] or
     /// [`Decline::Verification`]).
     Declined { decline: Decline, passes: usize },
+    /// Stopped early because an earlier prime of the same batch already
+    /// decided the round ([`check_batch`]). Never read: the round ends at
+    /// that earlier prime.
+    Abandoned,
+}
+
+/// `check(index, stop)` for every prime index of `indices`, on `workers`,
+/// results in index order. Once the check of an index declines or fails,
+/// the checks of later indices see `stop()` and may return early: the
+/// serial loop reads the outcomes in index order and ends the round at that
+/// index, so no later outcome is read. Earlier indices run to their end,
+/// since one of them may still decide first. A check stopped this way, or
+/// finishing after the decision, reports [`PrimeCheck::Abandoned`].
+fn check_batch(
+    workers: crate::native::parallel::Workers<'_>,
+    indices: &[usize],
+    check: impl Fn(usize, &dyn Fn() -> bool) -> Result<PrimeCheck> + Sync,
+) -> Vec<Result<PrimeCheck>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // The least index whose check declined or failed, `usize::MAX` before.
+    let decided = AtomicUsize::new(usize::MAX);
+    workers.map(indices, |&i| {
+        let stop = || decided.load(Ordering::Relaxed) < i;
+        if stop() {
+            return Ok(PrimeCheck::Abandoned);
+        }
+        let outcome = check(i, &stop);
+        if matches!(outcome, Err(_) | Ok(PrimeCheck::Declined { .. })) {
+            decided.fetch_min(i, Ordering::Relaxed);
+        } else if stop() {
+            return Ok(PrimeCheck::Abandoned);
+        }
+        outcome
+    })
 }
 
 /// Check the candidate rows `roots` of `rows` against the subprogram `sub`
@@ -1033,7 +1067,11 @@ fn check_prime(
     requirements: &[(usize, f64)],
     prime: u64,
     check: &dyn Fn() -> Result<()>,
+    stop: &dyn Fn() -> bool,
 ) -> Result<PrimeCheck> {
+    if stop() {
+        return Ok(PrimeCheck::Abandoned);
+    }
     let Some(images) = sub.images(prime) else {
         return Ok(PrimeCheck::Unusable);
     };
@@ -1077,6 +1115,9 @@ fn check_prime(
     let mut stray = Vec::new();
     let (mut denominators, mut prefix) = (Vec::new(), Vec::new());
     while seen.len() < points {
+        if stop() {
+            return Ok(PrimeCheck::Abandoned);
+        }
         if next as usize > 4 * points + 64 {
             return Ok(PrimeCheck::Declined {
                 decline: Decline::Points,
@@ -1209,7 +1250,7 @@ fn prove_rows(
             Some(helpers) if indices.len() > 1 => {
                 let token = helpers.cancellation;
                 let check = || token.check();
-                helpers.workers.map(&indices, |&i| {
+                check_batch(helpers.workers, &indices, |i, stop| {
                     check_prime(
                         sub,
                         leaf_map,
@@ -1220,6 +1261,7 @@ fn prove_rows(
                         &requirements,
                         proof_prime(i),
                         &check,
+                        stop,
                     )
                 })
             }
@@ -1236,6 +1278,7 @@ fn prove_rows(
                         &requirements,
                         proof_prime(i),
                         check,
+                        &|| false,
                     )
                 })
                 .collect(),
@@ -1245,6 +1288,13 @@ fn prove_rows(
             index += 1;
             match outcome? {
                 PrimeCheck::Unusable => {}
+                // Only primes after the one that decided are abandoned, and
+                // the round ends at that one.
+                PrimeCheck::Abandoned => {
+                    return Err(crate::Error::Numerical(
+                        "an abandoned proof prime was read before the prime that decided".into(),
+                    ));
+                }
                 PrimeCheck::Declined { decline, passes } => {
                     telemetry.passes += passes;
                     return Ok(Err(decline));
@@ -1266,5 +1316,119 @@ fn prove_rows(
         if counted < wanted && index >= last {
             return Ok(Err(Decline::Primes));
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Helpers over a fresh four-thread pool.
+    fn with_workers<R>(f: impl FnOnce(crate::native::parallel::Workers<'_>) -> R) -> R {
+        let board = Arc::new(crate::native::parallel::Board::default());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap());
+        board.attach_pool(&pool);
+        f(crate::native::parallel::Workers::new(Some(&board), 3))
+    }
+
+    fn kind(outcome: &Result<PrimeCheck>) -> &'static str {
+        match outcome {
+            Ok(PrimeCheck::Unusable) => "unusable",
+            Ok(PrimeCheck::Proven { .. }) => "proven",
+            Ok(PrimeCheck::Declined { .. }) => "declined",
+            Ok(PrimeCheck::Abandoned) => "abandoned",
+            Err(_) => "error",
+        }
+    }
+
+    /// A decline stops the later checks of its batch early; the checks
+    /// before it run to their end, so the first deciding outcome in index
+    /// order is the serial loop's.
+    #[test]
+    fn a_decline_stops_later_primes_but_not_earlier_ones() {
+        with_workers(|workers| {
+            let indices = (10..16).collect::<Vec<_>>();
+            let steps = (0..16).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+            let started = std::time::Instant::now();
+            let outcomes = check_batch(workers, &indices, |i, stop| {
+                if i == 12 {
+                    return Ok(PrimeCheck::Declined { decline: Decline::Verification, passes: 1 });
+                }
+                // Long checks: indices after the decline must see `stop`;
+                // the ones before it never do and finish.
+                for _ in 0..400 {
+                    if stop() {
+                        return Ok(PrimeCheck::Abandoned);
+                    }
+                    steps[i].fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(PrimeCheck::Proven { points: 1, passes: 1 })
+            });
+            let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+            assert_eq!(&kinds[..3], ["proven", "proven", "declined"]);
+            assert!(kinds[3..].iter().all(|k| *k == "abandoned"), "{kinds:?}");
+            for i in [10, 11] {
+                assert_eq!(steps[i].load(Ordering::Relaxed), 400);
+            }
+            for i in 13..16 {
+                assert!(steps[i].load(Ordering::Relaxed) < 400);
+            }
+            // Two full checks run in about 2 s on the helpers; six would
+            // take longer whichever way they were scheduled.
+            assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        });
+    }
+
+    /// An error decides like a decline; an earlier decline still comes
+    /// first in index order, and nothing before either is abandoned.
+    #[test]
+    fn an_error_stops_later_primes_and_an_earlier_decline_still_decides() {
+        with_workers(|workers| {
+            let indices = (0..8).collect::<Vec<_>>();
+            let outcomes = check_batch(workers, &indices, |i, stop| match i {
+                3 => {
+                    // Decline late, after the error at 5 has been seen.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    Ok(PrimeCheck::Declined { decline: Decline::Points, passes: 2 })
+                }
+                5 => Err(crate::Error::Cancelled),
+                _ => {
+                    for _ in 0..100 {
+                        if stop() {
+                            return Ok(PrimeCheck::Abandoned);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(PrimeCheck::Unusable)
+                }
+            });
+            let kinds = outcomes.iter().map(kind).collect::<Vec<_>>();
+            assert_eq!(&kinds[..4], ["unusable", "unusable", "unusable", "declined"], "{kinds:?}");
+            // Index 5 errs unless index 3 had already decided when it started.
+            assert!(["error", "abandoned"].contains(&kinds[5]), "{kinds:?}");
+            // The serial reading ends at index 3: its decline decides.
+            let first = outcomes
+                .iter()
+                .position(|o| !matches!(o, Ok(PrimeCheck::Unusable)))
+                .unwrap();
+            assert_eq!(first, 3);
+        });
+    }
+
+    /// Without helpers every check runs on this thread, in order, and the
+    /// checks after a decline are not run at all.
+    #[test]
+    fn serial_batches_skip_the_checks_after_a_decline() {
+        let outcomes = check_batch(Default::default(), &[0, 1, 2], |i, stop| {
+            assert!(!stop());
+            Ok(if i == 0 {
+                PrimeCheck::Declined { decline: Decline::Points, passes: 0 }
+            } else {
+                PrimeCheck::Unusable
+            })
+        });
+        assert_eq!(outcomes.iter().map(kind).collect::<Vec<_>>(), ["declined", "abandoned", "abandoned"]);
     }
 }

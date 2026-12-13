@@ -10,7 +10,7 @@
 //! reads the same values, so the normalization and its transformation are
 //! unchanged. The inverses of number matrices are taken on fractions too.
 use crate::algebra::{Fraction, Fractions};
-use crate::{DifferentialSystem, Error, Result, algebra};
+use crate::{DifferentialSystem, Error, Result, RunContext, algebra};
 use symbolica::prelude::*;
 
 #[cfg(test)]
@@ -760,6 +760,7 @@ fn fuchsian_on_fractions(
     variable: Symbol,
     mut a: Vec<Vec<Fraction>>,
     max_balances: usize,
+    check: &dyn Fn() -> Result<()>,
 ) -> Option<Result<(DifferentialSystem, Vec<Vec<Atom>>)>> {
     macro_rules! attempt {
         ($result:expr) => {
@@ -775,6 +776,7 @@ fn fuchsian_on_fractions(
     let mut transformation = domain.read_matrix(&identity(n))?;
     let constants = BalanceConstants::new(&domain, &x)?;
     for iteration in 0..=max_balances {
+        attempt!(check());
         let t = now();
         if let Some((normal, diagonal)) = diagonal_on_fractions(&domain, &a, &x) {
             let transformation = domain.matmul(&transformation, &diagonal);
@@ -801,6 +803,7 @@ fn fuchsian_on_fractions(
         trace(|| format!("iteration {iteration}: {} chains, rank {rank}, order {order}", chains.len()), t);
         let mut best = None;
         for mask in 1..chain_subsets(&chains) {
+            attempt!(check());
             let projector = typed::chain_projector(&jordan, &inverse, &starts, mask);
             let (candidate, balance) = balanced(&domain, &constants, &a, &projector, &x)?;
             let (new_order, new_leading) = typed::leading(&candidate);
@@ -848,12 +851,29 @@ impl DifferentialSystem {
     /// shearing, then exact nilpotent rank-reducing balances. A search that does
     /// not find a decreasing balance reports an unsupported normalization.
     pub fn fuchsian_form(&self, max_balances: usize) -> Result<(Self, Vec<Vec<Atom>>)> {
+        self.fuchsian_form_with_context(Some(max_balances), &RunContext::default())
+    }
+
+    /// [`Self::fuchsian_form`] within at most `max_balances` balances, or
+    /// within [`balance_budget`] of at least [`MINIMUM_BALANCES`] when
+    /// `None`, checking `context`'s cancellation between steps. The entries
+    /// are read as fractions once, for the budget and the normalization.
+    pub(crate) fn fuchsian_form_with_context(
+        &self,
+        max_balances: Option<usize>,
+        context: &RunContext,
+    ) -> Result<(Self, Vec<Vec<Atom>>)> {
         self.validate()?;
+        let check = || context.cancellation.check();
         let t = now();
         let read = fractions(self);
         trace(|| format!("read fractions: {}", read.is_some()), t);
+        let max_balances = max_balances.unwrap_or_else(|| {
+            read.as_deref()
+                .map_or(MINIMUM_BALANCES, |read| balance_budget(read, MINIMUM_BALANCES))
+        });
         if let Some(read) = read
-            && let Some(normalized) = fuchsian_on_fractions(self.variable, read, max_balances)
+            && let Some(normalized) = fuchsian_on_fractions(self.variable, read, max_balances, &check)
         {
             trace(|| "normalized on fractions".into(), t);
             #[cfg(test)]
@@ -866,6 +886,7 @@ impl DifferentialSystem {
         let mut system = self.clone();
         let mut transformation = identity(n);
         for iteration in 0..=max_balances {
+            check()?;
             if let Ok((normal, shifts)) = system.diagonal_fuchsian_form() {
                 return Ok((normal, algebra::matmul(&transformation, &diagonal_of(&shifts, &x))));
             }
@@ -885,6 +906,7 @@ impl DifferentialSystem {
             let subsets = chain_subsets(&chains);
             let mut best = None;
             for mask in 1..subsets {
+                check()?;
                 let balance = balance_of(&chain_projector(&jordan, &inverse, &starts, mask), &x);
                 let candidate = system.change_basis(&balance)?;
                 let (new_order, new_leading) = leading(&candidate)?;
@@ -943,21 +965,20 @@ impl DifferentialSystem {
     }
 }
 
-/// The balances [`DifferentialSystem::fuchsian_form`] may need at most, for
-/// the preparation's budget. Each balance it applies lowers the pair
-/// (pole order, rank of the leading coefficient) lexicographically, and
-/// below order -1 that pair takes at most `(n + 1)` values per order, so a
-/// system with a pole of order `p` at zero takes at most `(p - 1)(n + 1)`
-/// balances. Never below `minimum`; a system outside the fractions'
-/// domain keeps `minimum`.
-pub(crate) fn balance_budget(system: &DifferentialSystem, minimum: usize) -> usize {
-    let Some(read) = fractions(system) else {
-        return minimum;
-    };
+/// The least balance budget of a preparation
+/// ([`DifferentialSystem::fuchsian_form_with_context`] without a budget).
+pub(crate) const MINIMUM_BALANCES: usize = 32;
+
+/// The balances [`DifferentialSystem::fuchsian_form`] may need at most for
+/// the system of the fractions `read`, for the preparation's budget. Each
+/// balance it applies lowers the pair (pole order, rank of the leading
+/// coefficient) lexicographically, and below order -1 that pair takes at
+/// most `(n + 1)` values per order, so a system with a pole of order `p` at
+/// zero takes at most `(p - 1)(n + 1)` balances. Never below `minimum`.
+pub(crate) fn balance_budget(read: &[Vec<Fraction>], minimum: usize) -> usize {
     let order = read.iter().flatten().map(order_of).min().unwrap_or(0);
     let pole = usize::try_from(-order).unwrap_or(0);
-    let n = system.matrix.len();
     pole.saturating_sub(1)
-        .saturating_mul(n + 1)
+        .saturating_mul(read.len() + 1)
         .max(minimum)
 }

@@ -26,6 +26,8 @@ mod typed_preparation_tests;
 mod reuse_adversarial_tests;
 #[cfg(test)]
 mod projection_tests;
+#[cfg(test)]
+mod report_tests;
 mod recurrence;
 pub(crate) mod stream;
 mod streaming;
@@ -139,6 +141,12 @@ fn typed_eigenspaces() -> bool {
         return false;
     }
     true
+}
+
+/// Whether an evaluation of `n` masters that took `elapsed_ms` reports its
+/// time: large systems, and slow evaluations of small ones.
+fn reports_evaluation(n: usize, elapsed_ms: u128) -> bool {
+    n >= 16 || elapsed_ms >= 50
 }
 
 fn phase(context: &RunContext, name: impl Into<String>) -> Result<()> {
@@ -636,8 +644,7 @@ impl DifferentialSystem {
                 clock.elapsed_ms()
             ),
         )?;
-        let (normal, transformation) =
-            self.fuchsian_form(crate::normalize::balance_budget(self, 32))?;
+        let (normal, transformation) = self.fuchsian_form_with_context(None, context)?;
         phase(
             context,
             format!(
@@ -988,14 +995,18 @@ impl PreparedFrobenius {
             &rows.prepared,
             &admission,
         )?;
-        phase(
-            context,
-            format!(
-                "evaluated the prepared Frobenius recurrence ({} masters, order {order}, elapsed_ms: {})",
-                self.source.matrix.len(),
-                clock.elapsed_ms()
-            ),
-        )?;
+        let (n, elapsed_ms) = (self.source.matrix.len(), clock.elapsed_ms());
+        // Report only evaluations worth a line: a fit evaluates small
+        // systems thousands of times. The basis is finished, so this is no
+        // point to cancel at: a cancellation requested now is the caller's
+        // to honour at its next step, and must not discard the basis.
+        if reports_evaluation(n, elapsed_ms) {
+            let _ = context.emit(Progress::Stage {
+                name: format!(
+                    "evaluated the prepared Frobenius recurrence ({n} masters, order {order}, elapsed_ms: {elapsed_ms})"
+                ),
+            });
+        }
         Ok(basis)
     }
 
