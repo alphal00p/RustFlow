@@ -672,6 +672,39 @@ impl Ledger {
     }
 }
 
+/// Graph-build working sets estimated below this run without a reservation:
+/// most sector searches, ray searches and small envelope boxes hold a few
+/// megabytes, and governing them would only add waits.
+pub(crate) const LARGE_BUILD: usize = 64 << 20;
+
+/// Estimated bytes per elimination row of a native sector search (RustRed
+/// GPLU): G6's largest search held 30.1 M U entries over 97,000 rows, about
+/// 310 stored entries of 16 bytes per row.
+pub(crate) const BUILD_BYTES_PER_ROW: usize = 5 << 10;
+
+/// Admit a heavy graph-build phase (a wave of sector searches, an envelope
+/// box, an exact trace) with the working set `bytes` estimates, in the fit
+/// `context` belongs to. `None` outside a fit with a governor, and for an
+/// estimate below [`LARGE_BUILD`], which runs at once without a reservation.
+///
+/// The caller must keep the governor's rules (module notes): call it on the
+/// thread that offers the phase's work, before the work starts and never
+/// from inside offered work; while the reservation is held, wait only for
+/// the helpers that took that work, never for a lock, another build or a
+/// result a waiting worker produces. Re-estimate with
+/// [`Reservation::resize`] once the size is measured. A builder that holds
+/// its family's build lock may wait here: no admitted phase waits for a
+/// graph build, and the waiter helps with offered work meanwhile.
+pub(crate) fn admit_build(
+    context: &crate::RunContext,
+    bytes: impl Fn() -> usize,
+) -> Result<Option<Reservation>> {
+    if bytes() < LARGE_BUILD {
+        return Ok(None);
+    }
+    admit_in(context, Phase::Build, bytes)
+}
+
 /// Admit `phase` with the estimate `bytes` (see [`Governor::admit`]) in
 /// the fit `context` belongs to; `None` outside a fit with a governor.
 pub(crate) fn admit_in(

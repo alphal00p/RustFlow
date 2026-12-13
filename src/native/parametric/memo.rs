@@ -71,6 +71,11 @@ pub(crate) struct Memo {
     /// Serializes first-time publication only; bound lookups never take it.
     init: Mutex<()>,
     budget: Budget,
+    /// The front-end state of the family this memo's searches belong to
+    /// (sources, zero census, symmetry bank; see
+    /// [`crate::native::FamilyCache`]). A shared graph's entry attaches its
+    /// own, which outlives the memo; otherwise one is made on first use.
+    family: OnceLock<Arc<crate::native::FamilyCache>>,
     /// Test-only hook run after the source is charged, before publication.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -82,6 +87,7 @@ impl Default for Memo {
             cache: OnceLock::new(),
             init: Mutex::new(()),
             budget: Budget::new(MAX_SESSION_BYTES),
+            family: OnceLock::new(),
             #[cfg(test)]
             before_publish: Mutex::new(None),
         }
@@ -266,6 +272,9 @@ struct SourceCache<const N: usize> {
     entries: Mutex<Entries<N>>,
     generic: Mutex<Vec<GenericEntry<N>>>,
     batches: Mutex<Vec<SectorBatches<N>>>,
+    /// The first target seen on each fixed ray, and whether another one
+    /// was seen since (the lazy-ray rule, `Bank::plan`). Small, uncharged.
+    demand: Mutex<std::collections::BTreeMap<[Option<i16>; N], ([i16; N], bool)>>,
 }
 
 #[derive(Default)]
@@ -461,6 +470,18 @@ thread_local! {
 }
 
 impl Memo {
+    /// A memo whose searches use the front-end cache `family`.
+    pub(crate) fn with_family(family: Arc<crate::native::FamilyCache>) -> Self {
+        let memo = Self::default();
+        let _ = memo.family.set(family);
+        memo
+    }
+
+    /// The front-end cache of this memo's family.
+    pub(crate) fn family_cache(&self) -> Arc<crate::native::FamilyCache> {
+        self.family.get_or_init(Default::default).clone()
+    }
+
     /// Bytes currently charged to the tables, including the bound source.
     pub(crate) fn charged(&self) -> usize {
         self.budget.charged.load(Ordering::Relaxed)
@@ -550,6 +571,7 @@ impl Memo {
                     entries: Default::default(),
                     generic: Default::default(),
                     batches: Default::default(),
+                    demand: Default::default(),
                 };
                 // Publication happens only under the init lock, so it cannot
                 // fail; release the charge defensively if it ever does.
@@ -619,6 +641,16 @@ fn effort_per_kib(elapsed: Duration, bytes: usize) -> u128 {
 }
 
 impl<const N: usize> BoundSource<'_, N> {
+    /// Record `target` on the fixed `ray` for this family; whether a
+    /// different target was recorded on it before (see `Bank::plan`).
+    pub(in crate::native) fn note_ray_demand(&self, ray: [Option<i16>; N], target: [i16; N]) -> bool {
+        match self.cache.demand.lock() {
+            Ok(mut demand) => super::note_demand_in(&mut demand, ray, target),
+            // A poisoned table searches as before.
+            Err(_) => true,
+        }
+    }
+
     pub(in crate::native) fn accepts(
         &self,
         sources: &SourceSystem<N>,

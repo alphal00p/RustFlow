@@ -3,6 +3,7 @@
 //! search and exact replay remain entirely in RustRed.
 mod coefficient;
 mod envelope;
+mod family_cache;
 mod graph_replay;
 mod modular_replay;
 pub(crate) mod parallel;
@@ -31,6 +32,7 @@ pub(crate) use parametric::memo::Memo as RayMemo;
 #[cfg(test)]
 pub(crate) use parametric::memo::Telemetry;
 pub(crate) use parametric::memo::{probe_override_active, probe_override_events};
+pub(crate) use family_cache::{FamilyCache, PhaseTimes};
 pub(crate) use raw_graph::RawGraph;
 use rayon::prelude::*;
 use rustred::sector::{
@@ -333,7 +335,7 @@ fn prepare_level<'a, const N: usize, C>(
     ahead: Option<&AheadGenerics<N>>,
     depth: u32,
     context: &RunContext,
-) -> Result<()>
+) -> Result<usize>
 where
     C: Fn() -> Option<SourceSystem<N>> + Sync,
 {
@@ -360,7 +362,7 @@ where
         // A search started ahead and cut short by a cancellation is not
         // searched again by the sector's own preparation.
         context.cancellation.check()?;
-        return Ok(());
+        return Ok(0);
     }
     let started = std::time::Instant::now();
     for sector in &sectors {
@@ -420,6 +422,7 @@ where
     }
     context.cancellation.check()?;
     let mut rays = Vec::new();
+    let mut deferred = 0usize;
     for (sector, cases) in remaining {
         let Some(bank) = banks.get_mut(sector) else {
             continue;
@@ -432,6 +435,9 @@ where
             .iter()
             .map(|case| std::array::from_fn(|i| case.integral().powers()[i].value()))
             .collect::<Vec<[i16; N]>>();
+        let before = bank.deferred_rays;
+        bank.plan(&targets, sources, &solvers[sector], depth);
+        deferred += bank.deferred_rays - before;
         let missing = bank
             .missing_rays(&targets, sources, &solvers[sector], depth)
             .map_err(native_error)?;
@@ -461,12 +467,21 @@ where
     }
     context.emit(Progress::Stage {
         name: format!(
-            "level parametric preparation: {} sectors, {} generic domains, {searched_rays} rays in {} ms; {taken_ahead} domains started ahead",
+            "level parametric preparation: {} sectors, {} generic domains, {searched_rays} rays ({deferred} deferred) in {} ms; {taken_ahead} domains started ahead",
             sectors.len(),
             wanted.len(),
             started.elapsed().as_millis()
         ),
-    })
+    })?;
+    Ok(deferred)
+}
+
+/// A sector as a bit mask, slot 0 least significant.
+fn sector_bits<const N: usize>(sector: &[bool; N]) -> u64 {
+    sector
+        .iter()
+        .enumerate()
+        .fold(0u64, |bits, (slot, &active)| bits | (u64::from(active) << slot))
 }
 
 fn native_error(error: impl std::fmt::Display) -> Error {
@@ -955,6 +970,21 @@ fn batch_key<const N: usize>(cases: &[CoordinateCase<N>]) -> Vec<[i16; N]> {
 }
 const GUARD_BATCH: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    /// Test switch: solves on this thread compute their front end afresh.
+    pub(crate) static NO_FRONT_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The zero-sector census of a family with symmetry rules and no cuts: the
+/// sectors proved zero, and the nonempty physical subsectors the analyzer
+/// left inconclusive (the sectors RustRed's sector census declares).
+/// Cached per family ([`FamilyCache`]).
+struct ZeroCensus<const N: usize> {
+    zero: Arc<[[bool; N]]>,
+    inconclusive: Arc<[[bool; N]]>,
+}
+
 fn compact_guards(guards: &mut Vec<Atom>, next_compaction: &mut usize) {
     if guards.len() >= *next_compaction {
         guards.sort_unstable();
@@ -990,65 +1020,140 @@ fn solve<const N: usize>(
         })
         .collect::<Result<BTreeSet<[i16; N]>>>()?;
     let initial = pending.iter().map(|p| p.map(|n| n > 0)).collect::<Vec<_>>();
-    let sources = Arc::new(
-        SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz)
-            .map_err(native_error)?,
-    );
+    // Front-end state reused by every search of this family (A2): the
+    // sources, the zero census and the symmetry bank are deterministic
+    // functions of the family and of the inputs named in their keys.
+    let family_cache = context.native_ray_memo().map(|memo| memo.family_cache());
+    #[cfg(test)]
+    let family_cache = family_cache.filter(|_| !NO_FRONT_CACHE.get());
+    let front_key = |what: &str, extra: &str| {
+        blake3::hash(
+            format!(
+                "native-front-v1\0{what}\0{N}\0{}\0{}\0{extra}",
+                options.include_lorentz,
+                family.family.fingerprint()
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string()
+    };
+    let mut times = PhaseTimes::default();
+    let phase = std::time::Instant::now();
+    let build_sources = || -> Result<Option<Arc<SourceSystem<N>>>> {
+        Ok(Some(Arc::new(
+            SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz)
+                .map_err(native_error)?,
+        )))
+    };
+    let (sources, sources_cached) = match &family_cache {
+        Some(cache) => cache.get_or_try(&front_key("sources", ""), build_sources)?,
+        None => (build_sources()?, false),
+    };
+    let sources = sources.expect("built sources");
+    times.sources_ms = phase.elapsed().as_millis();
     let deltas: [bool; N] = std::array::from_fn(|slot| cuts.is_some_and(|c| c.cuts().is_cut(slot)));
     let cut_key = cuts.map(crate::cuts::CutFamily::fingerprint).transpose()?;
+    let phase = std::time::Instant::now();
     let analyzer = if let Some(cuts) = cuts {
         Analyzer::try_new(&family.family, cuts.native_restrictions()?)
     } else {
         Analyzer::try_unrestricted(&family.family)
     }
     .map_err(native_error)?;
-    let sector_count = u32::try_from(N)
-        .ok()
-        .and_then(|bits| 1usize.checked_shl(bits))
-        .ok_or_else(|| {
-            Error::Limit(format!(
-                "native sector enumeration cannot represent {N} scalar-product slots on this host"
-            ))
-        })?;
-    let mut zero = Vec::new();
-    for bits in 0..sector_count {
-        context.cancellation.check()?;
-        let sector = std::array::from_fn(|i| bits & (1 << i) != 0);
-        // A verified automorphism may route a target into another physical
-        // sector, so that lane needs zero certificates outside the initial
-        // top sectors too. Positive irreducible numerators remain excluded.
-        let relevant = if options.symmetry_rules {
-            sector
-                .iter()
-                .enumerate()
-                .all(|(axis, &active)| !active || axis < original.physical_propagators)
-        } else {
-            initial
-                .iter()
-                .any(|parent| sector.iter().zip(parent).all(|(a, b)| !a || *b))
-        };
-        if !relevant {
-            continue;
+    // With symmetry rules and without cuts the zero census covers every
+    // physical subsector, independently of the targets, and is cached.
+    let census_inputs = options.symmetry_rules && cuts.is_none();
+    let zero_key = census_inputs.then(|| {
+        front_key(
+            "zero",
+            &format!("{}", original.physical_propagators),
+        )
+    });
+    let cached_zero = zero_key
+        .as_ref()
+        .zip(family_cache.as_ref())
+        .and_then(|(key, cache)| cache.get::<ZeroCensus<N>>(key));
+    let (zero_census, zero_cached) = match cached_zero {
+        Some(cached) => (cached, true),
+        None => {
+            let sector_count = u32::try_from(N)
+                .ok()
+                .and_then(|bits| 1usize.checked_shl(bits))
+                .ok_or_else(|| {
+                    Error::Limit(format!(
+                        "native sector enumeration cannot represent {N} scalar-product slots on this host"
+                    ))
+                })?;
+            let mut zero = Vec::new();
+            let mut inconclusive = Vec::new();
+            for bits in 0..sector_count {
+                context.cancellation.check()?;
+                let sector = std::array::from_fn(|i| bits & (1 << i) != 0);
+                // A verified automorphism may route a target into another physical
+                // sector, so that lane needs zero certificates outside the initial
+                // top sectors too. Positive irreducible numerators remain excluded.
+                let relevant = if options.symmetry_rules {
+                    sector
+                        .iter()
+                        .enumerate()
+                        .all(|(axis, &active)| !active || axis < original.physical_propagators)
+                } else {
+                    initial
+                        .iter()
+                        .any(|parent| sector.iter().zip(parent).all(|(a, b)| !a || *b))
+                };
+                if !relevant {
+                    continue;
+                }
+                // A missing required cut vanishes by the authenticated distributional
+                // definition, independently of the Analyzer's scaleless certificates.
+                if deltas
+                    .iter()
+                    .zip(sector)
+                    .any(|(&cut, active)| cut && !active)
+                {
+                    zero.push(sector);
+                    continue;
+                }
+                let mask = Mask::try_new(sector).map_err(native_error)?;
+                match analyzer.analyze(&mask).map_err(native_error)? {
+                    Decision::ProvedZero(_) => zero.push(sector),
+                    // The sectors RustRed's sector census declares: nonempty
+                    // physical subsectors the analyzer leaves inconclusive.
+                    Decision::Inconclusive(_) if census_inputs && bits != 0 => {
+                        inconclusive.push(sector);
+                    }
+                    _ => {}
+                }
+            }
+            let census = Arc::new(ZeroCensus {
+                zero: zero.into(),
+                inconclusive: inconclusive.into(),
+            });
+            if let (Some(key), Some(cache)) = (&zero_key, &family_cache) {
+                cache.insert(key.clone(), census.clone());
+            }
+            (census, false)
         }
-        // A missing required cut vanishes by the authenticated distributional
-        // definition, independently of the Analyzer's scaleless certificates.
-        if deltas
-            .iter()
-            .zip(sector)
-            .any(|(&cut, active)| cut && !active)
-        {
-            zero.push(sector);
-            continue;
-        }
-        let mask = Mask::try_new(sector).map_err(native_error)?;
-        if matches!(
-            analyzer.analyze(&mask).map_err(native_error)?,
-            Decision::ProvedZero(_)
-        ) {
-            zero.push(sector);
-        }
-    }
-    let zero: Arc<[[bool; N]]> = zero.into();
+    };
+    let zero: Arc<[[bool; N]]> = zero_census.zero.clone();
+    times.zero_ms = phase.elapsed().as_millis();
+    times.cached = sources_cached && zero_cached;
+    context.emit(Progress::Stage {
+        name: format!(
+            "native front end: sources {} ms{}, zero-sector pass {} ms ({} zero sectors{})",
+            times.sources_ms,
+            if sources_cached { " (cached)" } else { "" },
+            times.zero_ms,
+            zero.len(),
+            if zero_cached {
+                ", cached"
+            } else {
+                ""
+            }
+        ),
+    })?;
     let zero_set: ahash::HashSet<[bool; N]> = zero.iter().copied().collect();
     let mut result = Reduction::default();
     result.nonzero_conditions.extend(
@@ -1276,55 +1381,6 @@ fn solve<const N: usize>(
         SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz).ok()
     };
     let mut parametric_banks = BTreeMap::new();
-    let mut symmetry_bank = if options.symmetry_rules {
-        context.cancellation.check()?;
-        let started = std::time::Instant::now();
-        let mut bank = symmetry::Bank::discover(
-            &family.family,
-            original.physical_propagators,
-            symmetry::Limits::default(),
-        );
-        context.emit(Progress::SymmetryReduction {
-            candidates: bank.statistics.candidates,
-            automorphisms: bank.statistics.automorphisms,
-            applied: 0,
-            uncovered: 0,
-            transport_failures: 0,
-            search_limited: bank.statistics.search_limited,
-            elapsed_ms: started.elapsed().as_millis(),
-        })?;
-        // Cut families keep the automorphisms only: a route may not leave the
-        // sectors that contain every cut line.
-        if cuts.is_none() && !symmetry::census_can_route(original.physical_propagators, &zero) {
-            context.emit(Progress::Stage {
-                name: "sector census skipped: no two nonzero sectors have the same number of lines"
-                    .into(),
-            })?;
-        } else if cuts.is_none() {
-            let started = std::time::Instant::now();
-            let census = bank.route_sectors(
-                &family.family,
-                original.physical_propagators,
-                &analyzer,
-                &|| context.cancellation.is_cancelled(),
-            );
-            context.cancellation.check()?;
-            context.emit(Progress::Stage {
-                name: match census {
-                    Ok(()) => format!(
-                        "sector census: {} nonzero sectors in {} classes in {} ms",
-                        bank.statistics.census_sectors,
-                        bank.statistics.census_classes,
-                        started.elapsed().as_millis()
-                    ),
-                    Err(reason) => format!("sector census unavailable: {reason}"),
-                },
-            })?;
-        }
-        Some(bank)
-    } else {
-        None
-    };
     let pool = if options.native_workers > 1 {
         Some(
             rayon::ThreadPoolBuilder::new()
@@ -1342,6 +1398,120 @@ fn solve<const N: usize>(
     } else {
         None
     };
+    // Independent pure jobs of this solve (census shards, envelope boxes):
+    // the native pool where there is one. Within a fit the other samples
+    // wait for this build without running offered work, so these get one
+    // process-wide pool of the fit's size instead.
+    let run_parallel = |n: usize, f: &(dyn Fn(usize) + Sync)| match (
+        &pool,
+        envelope_pool(dags.as_ref().map_or(0, |d| d.helpers())),
+    ) {
+        (Some(pool), _) | (None, Some(pool)) => {
+            pool.install(|| (0..n).into_par_iter().for_each(f));
+        }
+        (None, None) => (0..n).for_each(f),
+    };
+    let phase = std::time::Instant::now();
+    let mut symmetry_bank = if options.symmetry_rules {
+        context.cancellation.check()?;
+        let started = std::time::Instant::now();
+        // The bank depends on the family, its physical lines, the zero census
+        // (which sectors the census declares) and the rule set; cut families
+        // are never cached.
+        let bank_key = cuts.is_none().then(|| {
+            let mut zero_bytes = Vec::with_capacity(zero.len() * N);
+            for sector in zero.iter() {
+                zero_bytes.extend(sector.iter().map(|&a| u8::from(a)));
+            }
+            front_key(
+                "bank",
+                &format!(
+                    "{}\0{}\0{}\0limits-default-v1",
+                    original.physical_propagators,
+                    blake3::hash(&zero_bytes).to_hex(),
+                    symmetry::IDENTITY
+                ),
+            )
+        });
+        let cached = bank_key
+            .as_ref()
+            .zip(family_cache.as_ref())
+            .and_then(|(key, cache)| cache.get::<symmetry::Bank>(key));
+        if let Some(cached) = cached {
+            let bank = cached.fresh();
+            context.emit(Progress::SymmetryReduction {
+                candidates: bank.statistics.candidates,
+                automorphisms: bank.statistics.automorphisms,
+                applied: 0,
+                uncovered: 0,
+                transport_failures: 0,
+                search_limited: bank.statistics.search_limited,
+                elapsed_ms: 0,
+            })?;
+            context.emit(Progress::Stage {
+                name: format!(
+                    "sector census: {} nonzero sectors in {} classes, cached for the family",
+                    bank.statistics.census_sectors, bank.statistics.census_classes,
+                ),
+            })?;
+            Some(bank)
+        } else {
+            let mut bank = symmetry::Bank::discover(
+                &family.family,
+                original.physical_propagators,
+                symmetry::Limits::default(),
+            );
+            context.emit(Progress::SymmetryReduction {
+                candidates: bank.statistics.candidates,
+                automorphisms: bank.statistics.automorphisms,
+                applied: 0,
+                uncovered: 0,
+                transport_failures: 0,
+                search_limited: bank.statistics.search_limited,
+                elapsed_ms: started.elapsed().as_millis(),
+            })?;
+            // Cut families keep the automorphisms only: a route may not leave the
+            // sectors that contain every cut line.
+            if cuts.is_none() && !symmetry::census_can_route(original.physical_propagators, &zero) {
+                context.emit(Progress::Stage {
+                    name: "sector census skipped: no two nonzero sectors have the same number of lines"
+                        .into(),
+                })?;
+            } else if cuts.is_none() {
+                let started = std::time::Instant::now();
+                // The analyzer decisions made above stand in for the census's
+                // own 2^lines pass; the shards run concurrently (A1).
+                let census = bank.route_sectors_sharded(
+                    &family.family,
+                    original.physical_propagators,
+                    &zero_census.inconclusive,
+                    &run_parallel,
+                    &|| context.cancellation.is_cancelled(),
+                );
+                context.cancellation.check()?;
+                context.emit(Progress::Stage {
+                    name: match census {
+                        Ok(shards) => format!(
+                            "sector census: {} nonzero sectors in {} classes in {} ms ({shards} shards)",
+                            bank.statistics.census_sectors,
+                            bank.statistics.census_classes,
+                            started.elapsed().as_millis()
+                        ),
+                        Err(reason) => format!("sector census unavailable: {reason}"),
+                    },
+                })?;
+            }
+            // A cancelled census returned above; any other outcome is a
+            // deterministic function of the key.
+            if let (Some(key), Some(cache)) = (bank_key, &family_cache) {
+                cache.insert(key, Arc::new(bank.fresh()));
+            }
+            Some(bank)
+        }
+    } else {
+        None
+    };
+    times.census_ms = phase.elapsed().as_millis();
     let shared = dags
         .as_ref()
         .map_or_else(parallel::Workers::default, |dags| {
@@ -1419,6 +1589,7 @@ fn solve<const N: usize>(
     }
     // Leaves an envelope with `masters` keeps without a sector search.
     let mut presumed: BTreeSet<[i16; N]> = BTreeSet::new();
+    let phase = std::time::Instant::now();
     if let Some(envelope_options) = &options.envelope
         && cuts.is_none()
         && seed.is_none()
@@ -1451,6 +1622,7 @@ fn solve<const N: usize>(
             context,
         )?;
     }
+    times.envelope_ms = phase.elapsed().as_millis();
     let mut provider_calls = 0usize;
     let mut provider_checked = BTreeSet::new();
     let mut saved_before_exact = BTreeSet::new();
@@ -1713,6 +1885,7 @@ fn solve<const N: usize>(
                         search_limited: bank.statistics.search_limited,
                         elapsed_ms: started.elapsed().as_millis(),
                     })?;
+                    times.symmetry_ms += started.elapsed().as_millis();
                     cases = uncovered;
                 }
                 // Leaves the envelope keeps as masters (`masters`): searched
@@ -1742,7 +1915,8 @@ fn solve<const N: usize>(
                 })?;
             }
             if options.parametric_rules && shared.parallel() {
-                prepare_level(
+                let started = std::time::Instant::now();
+                times.deferred_rays += prepare_level(
                     &remaining,
                     &solvers,
                     &solver_configs,
@@ -1756,6 +1930,7 @@ fn solve<const N: usize>(
                     options.max_depth,
                     context,
                 )?;
+                times.rays_ms += started.elapsed().as_millis();
             }
             for (sector, mut cases) in remaining {
                 if options.parametric_rules {
@@ -1804,6 +1979,12 @@ fn solve<const N: usize>(
                     let target_of = |case: &CoordinateCase<N>| -> [i16; N] {
                         std::array::from_fn(|i| case.integral().powers()[i].value())
                     };
+                    // Lazy rays (A3, opt-in): a singleton corner target's ray
+                    // waits for demand; the target goes to the numeric search.
+                    let deferred_before = bank.deferred_rays;
+                    let planned = cases.iter().map(target_of).collect::<Vec<_>>();
+                    bank.plan(&planned, &sources, solver, options.max_depth);
+                    times.deferred_rays += bank.deferred_rays - deferred_before;
                     // With shared workers, search the missing rays and then look
                     // up and convert every case concurrently. The pass below
                     // merges in case order exactly as the serial pass does; a
@@ -1914,6 +2095,7 @@ fn solve<const N: usize>(
                         domain_applied: bank.domain_hits - before.4,
                         elapsed_ms: started.elapsed().as_millis(),
                     })?;
+                    times.rays_ms += started.elapsed().as_millis();
                     cases = uncovered;
                 }
                 // Group nearby complexities so a very easy target does not
@@ -1946,6 +2128,10 @@ fn solve<const N: usize>(
             } else {
                 1
             };
+            let waves_started = std::time::Instant::now();
+            // The most rows one search of this level used so far: the estimate
+            // of a sector this family has not searched before.
+            let mut level_rows = 0usize;
             for wave in jobs.chunks(wave_size) {
                 // Deliver every start event, and observe any cancellation it
                 // requests, before this wave searches: no progress callback
@@ -2036,6 +2222,23 @@ fn solve<const N: usize>(
                             .map(|(key, permit)| (key, raw, elapsed, permit));
                         Ok((batch, completed, fresh))
                     };
+                // A4: a wave whose searches are expected to hold a large
+                // elimination is admitted by the fit's memory governor (this
+                // thread offers the wave and waits only for its helpers).
+                // The estimate is the rows earlier searches of each sector
+                // (or of this level) needed; unknown sectors count nothing.
+                let estimate = wave
+                    .iter()
+                    .map(|(sector, _)| {
+                        family_cache
+                            .as_ref()
+                            .and_then(|cache| cache.rows_of(sector_bits(sector)))
+                            .unwrap_or(level_rows)
+                    })
+                    .fold(0usize, usize::saturating_add)
+                    .saturating_mul(crate::governor::BUILD_BYTES_PER_ROW);
+                let reservation = crate::governor::admit_build(context, || estimate)?;
+                times.governed_waves += usize::from(reservation.is_some());
                 let solutions = if let Some(pool) = &pool {
                     pool.install(|| {
                         wave.par_iter()
@@ -2045,6 +2248,7 @@ fn solve<const N: usize>(
                 } else {
                     shared.map_on(wave, solve)
                 };
+                drop(reservation);
                 for ((sector, cases), solved) in wave.iter().zip(solutions) {
                     let (batch, completed, fresh) = solved?;
                     // Admit only complete fresh searches, in stable merge order.
@@ -2073,6 +2277,13 @@ fn solve<const N: usize>(
                         pending.remove(&powers);
                         visited.insert(powers);
                     }
+                    if let Progress::SectorReduced { rows, .. } = &completed {
+                        level_rows = level_rows.max(*rows);
+                        times.max_rows = times.max_rows.max(*rows);
+                        if let Some(cache) = &family_cache {
+                            cache.record_rows(sector_bits(sector), *rows);
+                        }
+                    }
                     context.emit(completed)?;
                     save_if_due(
                         options,
@@ -2084,6 +2295,8 @@ fn solve<const N: usize>(
                     )?;
                 }
             }
+            times.sectors_ms += waves_started.elapsed().as_millis();
+            let frontier_started = std::time::Instant::now();
             // Back-substitute into the requested targets before searching the
             // next frontier. Exact cancellations can remove intermediate RHS
             // integrals; searching those cancelled terms is unnecessary.
@@ -2108,6 +2321,7 @@ fn solve<const N: usize>(
                     .as_ref()
                     .map_or(result.rules.len(), rule_index::RuleIndex::rule_count),
             })?;
+            times.frontier_ms += frontier_started.elapsed().as_millis();
             let unsearched = |i: &Integral| {
                 <[i16; N]>::try_from(i.0.as_slice()).is_ok_and(|v| !visited.contains(&v))
             };
@@ -2357,6 +2571,12 @@ fn solve<const N: usize>(
             save_stage(options, &stage_key, &mut result, &visited, &pending)?;
         }
         return Err(error);
+    }
+    context.emit(Progress::Stage {
+        name: format!("native search phases: {}", times.summary()),
+    })?;
+    if let Some(cache) = &family_cache {
+        cache.record(times);
     }
     result.residuals.sort();
     result.residuals.dedup();

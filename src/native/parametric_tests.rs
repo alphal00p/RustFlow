@@ -1267,3 +1267,16 @@ fn packed_sets_scan_like_plain_sets() {
     }
     assert!(applied > 50, "applied {applied}, missed {missed}");
 }
+
+/// The lazy-ray demand table: a ray counts as wanted by several targets once
+/// a second, different target is recorded on it, and stays so.
+#[test]
+fn ray_demand_counts_a_second_distinct_target() {
+    let mut demand = BTreeMap::new();
+    let ray = [Some(1i16), None];
+    assert!(!note_demand_in(&mut demand, ray, [1, 1]));
+    assert!(!note_demand_in(&mut demand, ray, [1, 1]));
+    assert!(note_demand_in(&mut demand, ray, [1, 2]));
+    assert!(note_demand_in(&mut demand, ray, [1, 1]));
+    assert!(!note_demand_in(&mut demand, [None, Some(2)], [1, 2]));
+}

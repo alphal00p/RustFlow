@@ -88,6 +88,9 @@ pub(crate) fn with_busy_deferral<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
 const MAX_EXTENSIONS: usize = 4;
 /// Trim the allocator after a build adding at least this many rules.
 const TRIM_RULES: usize = 10_000;
+/// ... or after a build one of whose numeric sector searches eliminated at
+/// least this many rows (about 100 MB at `BUILD_BYTES_PER_ROW`).
+const TRIM_ROWS: usize = 20_000;
 /// Replays of fewer retained nodes run at once: their working sets are a
 /// few megabytes. Larger ones are admitted by the fit's memory governor
 /// ([`crate::governor`]) with their estimated working sets
@@ -165,6 +168,12 @@ struct DagEntry {
     // Whether a memo of this family was dropped: a raw search that then
     // starts with a new one repeats searches the dropped one had kept.
     memo_dropped: AtomicBool,
+    // The family's front-end state (sources, zero census, symmetry bank and
+    // census shards) and an opaque slot for an incremental envelope, reused
+    // by every raw search of this family and attached to each new search
+    // memo. Cleared with the family's graph when that is evicted, and when
+    // the table releases its idle search memos.
+    family: Arc<crate::native::FamilyCache>,
     // A fresh search of this family whose RHS closure outgrew `max_targets`.
     closure_limit: Mutex<Option<ClosureLimit>>,
 }
@@ -384,7 +393,13 @@ impl DagEntry {
     fn search_memo(&self) -> Result<(Arc<crate::native::RayMemo>, bool)> {
         let mut memo = self.memo.lock().map_err(poisoned)?;
         let again = memo.is_none() && self.memo_dropped.load(Ordering::Relaxed);
-        Ok((memo.get_or_insert_with(Default::default).clone(), again))
+        Ok((
+            memo.get_or_insert_with(|| {
+                Arc::new(crate::native::RayMemo::with_family(self.family.clone()))
+            })
+            .clone(),
+            again,
+        ))
     }
 
     /// Bytes charged to the family's search memo.
@@ -584,7 +599,8 @@ impl SymbolicDags {
     /// phases of the fit share the memory budget `memory` (see
     /// [`crate::governor::budget_for`]; `0` bytes admit them at once).
     pub(crate) fn for_workers(workers: usize, memory: crate::MemoryBudget) -> Arc<Self> {
-        let mut dags = Self::with_helpers(workers.clamp(1, 4), 4 << 30, workers.saturating_sub(1));
+        let (builds, table) = table_limits(workers, memory);
+        let mut dags = Self::with_helpers(builds, table, workers.saturating_sub(1));
         dags.governor = Arc::new(crate::governor::Governor::of(memory, Some(dags.board.clone())));
         #[cfg(test)]
         crate::governor::CREATED.with(|created| created.borrow_mut().push(dags.governor.clone()));
@@ -775,6 +791,7 @@ impl SymbolicDags {
         for (_, _, entry) in entries.values().flatten() {
             if let Ok(_building) = entry.build.try_lock() {
                 entry.forget_memo()?;
+                entry.family.clear();
             }
         }
         Ok(())
@@ -848,6 +865,7 @@ impl SymbolicDags {
                 let had = entry.snapshot.lock().map_err(poisoned)?.take().is_some();
                 entry.forget_predictions()?;
                 entry.forget_memo()?;
+                entry.family.clear();
                 total = total.saturating_sub(bytes);
                 evicted += usize::from(had);
             }
@@ -902,6 +920,31 @@ impl Drop for Permit<'_> {
         }
         self.0.released.notify_one();
     }
+}
+
+/// The concurrent raw searches and the retained-graph budget of a fit with
+/// `workers` sample workers and the heavy-phase budget `memory`.
+///
+/// By default (and with admission control off) a fit allows four searches
+/// and 4 GiB of retained graphs, as measured on D186 and D187. A budget the
+/// request or the environment sets below 4 GiB scales both: the graphs may
+/// hold at most the budget (but at least 256 MiB, so that a fit's own graph
+/// is not evicted between its extensions), and one search is allowed per
+/// 512 MiB of it (at least one): a raw search's transient sector solvers are
+/// the dominant memory outside the governed phases. Only scheduling and
+/// eviction change; every graph computes the same values.
+pub(crate) fn table_limits(workers: usize, memory: crate::MemoryBudget) -> (usize, usize) {
+    const TABLE: usize = 4 << 30;
+    const MIN_TABLE: usize = 256 << 20;
+    const PER_SEARCH: usize = 512 << 20;
+    let builds = workers.clamp(1, 4);
+    if memory.source == crate::MemoryBudgetSource::Default || memory.bytes == 0 || memory.bytes >= TABLE {
+        return (builds, TABLE);
+    }
+    (
+        builds.min((memory.bytes / PER_SEARCH).max(1)),
+        memory.bytes.clamp(MIN_TABLE, TABLE),
+    )
 }
 
 /// Run a raw search off the sample workers' pool. A Rayon worker blocked in a
@@ -1200,13 +1243,17 @@ impl<'a> DagBackend<'a> {
             }
             stats.memo_restarts += usize::from(memo_again);
         });
+        let times = entry.family.take_times();
+        let phases = times.map_or_else(|| "unrecorded".to_owned(), |times| times.summary());
         let (graphs, total) = self.dags.evict(entry)?;
-        if added >= TRIM_RULES {
+        // Also after a build whose sector searches held a large elimination,
+        // even when it kept few rules: those pages are free now.
+        if added >= TRIM_RULES || times.is_some_and(|times| times.max_rows >= TRIM_ROWS) {
             trim_allocator();
         }
         context.emit(Progress::Stage {
             name: format!(
-                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}{}",
+                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}{}; phases {}",
                 if extending { "extended" } else { "built" },
                 entry.label,
                 fiber.value,
@@ -1224,6 +1271,7 @@ impl<'a> DagBackend<'a> {
                 } else {
                     ""
                 },
+                phases,
             ),
         })?;
         Ok(dag)

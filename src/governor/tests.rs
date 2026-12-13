@@ -720,3 +720,124 @@ fn concurrent_admissions_charges_cancellations_and_panics_return_every_byte() {
         assert_eq!((state.reserved, state.running, state.queue.len()), (0, 0, 0));
     }
 }
+
+/// A fit context whose table governs `budget` bytes (set by the request).
+fn build_context(budget: usize) -> (Arc<crate::reduction::SymbolicDags>, crate::RunContext) {
+    let dags = crate::reduction::SymbolicDags::for_workers(
+        4,
+        crate::MemoryBudget {
+            bytes: budget,
+            source: crate::MemoryBudgetSource::Request,
+        },
+    );
+    let context = crate::RunContext::default().with_symbolic_dags(&dags);
+    (dags, context)
+}
+
+/// Builds below [`LARGE_BUILD`] run at once without a reservation, even when
+/// the budget is taken; larger ones wait for it like any heavy phase, and
+/// outside a fit nothing is governed.
+#[test]
+fn only_large_builds_take_reservations() {
+    assert!(admit_build(&crate::RunContext::default(), || 4 * LARGE_BUILD).unwrap().is_none());
+    let budget = 2 * LARGE_BUILD;
+    let (dags, context) = build_context(budget);
+    let governor = dags.governor().clone();
+    let replay = governor.admit(Phase::Replay, || budget, &token()).unwrap();
+    let small = std::thread::scope(|scope| {
+        scope
+            .spawn(|| admit_build(&context, || LARGE_BUILD - 1).unwrap().is_none())
+            .join()
+            .unwrap()
+    });
+    assert!(small);
+    let admitted = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let held = admit_build(&context, || LARGE_BUILD).unwrap().expect("governed");
+            assert_eq!(held.phase(), Phase::Build);
+            admitted.store(true, Ordering::SeqCst);
+        });
+        until(|| governor.waiting() == 1);
+        assert!(!admitted.load(Ordering::SeqCst));
+        drop(replay);
+        until(|| admitted.load(Ordering::SeqCst));
+    });
+    assert_eq!(governor.reserved(), 0);
+    let stats = governor.stats();
+    assert_eq!(stats.admissions[Phase::Build.index()], 1);
+    assert_eq!(stats.waits[Phase::Build.index()], 1);
+}
+
+/// Deadlock freedom of governed build waves: a builder holding its wave's
+/// reservation offers the wave and waits for its helpers; other builders
+/// waiting for the budget help with that wave instead of blocking it, and
+/// every wave finishes. Items never take reservations of their own (the
+/// rule `admit_build` states), and the peak never exceeds the budget.
+#[test]
+fn governed_build_waves_finish_and_stay_within_the_budget() {
+    use crate::native::parallel::Workers;
+    let budget = 4 * LARGE_BUILD;
+    let (dags, context) = build_context(budget);
+    let governor = dags.governor().clone();
+    let board = dags.board().clone();
+    let finished = AtomicUsize::new(0);
+    let items_run = AtomicUsize::new(0);
+    let builders = 6;
+    std::thread::scope(|scope| {
+        for builder in 0..builders {
+            let (context, board, finished, items_run) = (&context, &board, &finished, &items_run);
+            scope.spawn(move || {
+                for wave in 0..3 {
+                    // Waves of 1.5 or 2.5 budget quarters: at most two fit.
+                    let estimate = LARGE_BUILD * (3 + 2 * ((builder + wave) % 2)) / 2;
+                    let held = admit_build(context, || estimate).unwrap().expect("large");
+                    let workers = Workers::new(Some(board), 3);
+                    let items = (0..32).collect::<Vec<_>>();
+                    let out = workers.map(&items, |k| {
+                        items_run.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_micros(200));
+                        k + 1
+                    });
+                    assert_eq!(out, items.iter().map(|k| k + 1).collect::<Vec<_>>());
+                    drop(held);
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        until(|| finished.load(Ordering::SeqCst) == builders);
+    });
+    assert_eq!(items_run.load(Ordering::SeqCst), builders * 3 * 32);
+    assert_eq!(governor.reserved(), 0);
+    let stats = governor.stats();
+    assert_eq!(stats.admissions[Phase::Build.index()], builders * 3);
+    assert!(stats.peak_reserved <= budget, "{} > {budget}", stats.peak_reserved);
+    assert!(stats.peak_running <= 2, "{}", stats.peak_running);
+    assert_eq!(stats.overdrafts, 0);
+}
+
+/// A builder that already holds a reservation (a nested admission, e.g. a
+/// build started while a replay of the same thread is admitted) is admitted
+/// at once, and a wave larger than the whole budget runs alone.
+#[test]
+fn nested_and_oversized_builds_never_deadlock() {
+    let budget = 2 * LARGE_BUILD;
+    let (dags, context) = build_context(budget);
+    let governor = dags.governor().clone();
+    let outer = governor.admit(Phase::Replay, || budget, &token()).unwrap();
+    let inner = admit_build(&context, || 8 * LARGE_BUILD).unwrap().expect("governed");
+    drop(inner);
+    drop(outer);
+    let other = governor.admit(Phase::Replay, || LARGE_BUILD, &token()).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _alone = admit_build(&context, || 8 * LARGE_BUILD).unwrap().expect("governed");
+            done.store(true, Ordering::SeqCst);
+        });
+        until(|| governor.waiting() == 1);
+        drop(other);
+        until(|| done.load(Ordering::SeqCst));
+    });
+    assert_eq!(governor.reserved(), 0);
+}
