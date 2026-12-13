@@ -142,8 +142,14 @@ impl<'a> CoefficientDomain for Watched<'a> {
     fn insignificant(&self, value: &C) -> bool {
         self.inner.insignificant(value)
     }
-    fn trailing_log_zero(&self, next: &[Vec<C>]) -> Result<bool> {
-        self.inner.trailing_log_zero(next)
+    fn trailing_log_zero(&self, last: &[C], scales: Option<&[Float]>) -> bool {
+        self.inner.trailing_log_zero(last, scales)
+    }
+    fn trims_rounded_trailing(&self) -> bool {
+        self.inner.trims_rounded_trailing()
+    }
+    fn is_scaled_zero(&self, value: &C, scale: &Float) -> bool {
+        self.inner.is_scaled_zero(value, scale)
     }
     fn scalar_magnitude(&self, value: &C) -> Option<Float> {
         self.inner.scalar_magnitude(value)
@@ -199,7 +205,7 @@ impl<'a> CoefficientDomain for Watched<'a> {
         rhs: Vec<C>,
         rhs_scales: Option<&[Float]>,
         context: &RunContext,
-    ) -> Result<Vec<C>> {
+    ) -> Result<(Vec<C>, Option<Vec<Float>>)> {
         self.inner
             .solve_resonant(structure, shift, matrix, rhs, rhs_scales, context)
     }

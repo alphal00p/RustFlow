@@ -619,6 +619,123 @@ fn review_y_m3_trailing_logarithm_uses_relative_order_scale() -> Result<()> {
     Ok(())
 }
 
+/// Review YZ2 H-1: a huge entry in one component (1e40) must never cause
+/// trailing-log trimming to drop a genuine O(1) logarithm in another component
+/// (at the resonant order or at later non-resonant orders), in normal or
+/// strict mode, with exact structures on or off.
+#[test]
+fn review_yz2_h1_large_decoupled_component_does_not_trim_real_log() -> Result<()> {
+    let x = symbol!("frobenius_review_yz2_h1::x");
+    let xa = Atom::var(x);
+    let huge = Atom::num((0..40).fold(int(1), |k, _| &k * &int(10)));
+    let cases = [
+        // Review YZ2's exact counterexample: R = diag(0, 1), C00 = 1e40, C10 = 1.
+        vec![
+            vec![huge.clone(), Atom::new()],
+            vec![Atom::num(1), Atom::num(1) / &xa],
+        ],
+        // Harder case: at k=2..4 (non-resonant), component 1 itself holds 1e40
+        // in log^0 and O(1) in log^1 (`next = [[0, 1e40], [0, 1]]`).
+        vec![
+            vec![Atom::new(), huge.clone()],
+            vec![Atom::num(1), Atom::num(1) / &xa + Atom::num(1)],
+        ],
+    ];
+    let context = RunContext::default();
+    let p = Precision::decimal(60)?;
+    let values = ahash::HashMap::default();
+    for (ci, matrix) in cases.into_iter().enumerate() {
+        let system = DifferentialSystem { variable: x, matrix };
+        let prepared = system.prepare_frobenius(&context)?;
+        for exact in [true, false] {
+            for strict in [false, true] {
+                let prev = EXACT_RESONANCES.with(|f| f.replace(exact));
+                let basis = if strict {
+                    prepared.evaluate_endpoint(p, &values, 4, &context)
+                } else {
+                    prepared.evaluate(p, &values, 4, &context)
+                };
+                EXACT_RESONANCES.with(|f| f.set(prev));
+                let basis = basis?;
+                let col0 = &basis.columns[0];
+                assert_eq!(
+                    col0.coefficients[1].len(),
+                    2,
+                    "case {ci} exact={exact} strict={strict}: k=1 resonant log was dropped"
+                );
+                assert!(
+                    p.norm(&col0.coefficients[1][1][1]) > p.real(1) / 2,
+                    "case {ci} exact={exact} strict={strict}: k=1 log coefficient lost"
+                );
+                if ci == 1 {
+                    for k in 2..=4 {
+                        assert_eq!(
+                            col0.coefficients[k].len(),
+                            2,
+                            "case {ci} exact={exact} strict={strict}: k={k} non-resonant log was dropped"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Review YZ2 M-1 and M-2: (a) the nonsingular fallback in `choose` refuses a
+/// candidate below the forward-error floor `2^(-3*bits/4) * forward` (pure
+/// noise) while still accepting a genuine small candidate that clears the
+/// forward floor; (b) a single-row consistency test keeps an undecided band
+/// `[2^(-7*bits/8) * s, 2^(-3*bits/4) * s]`.
+#[test]
+fn review_yz2_m1_and_m2_forward_floor_and_single_row_undecided_band() {
+    let context = RunContext::default();
+    for bits in [128u32, 216] {
+        let p = Precision { bits };
+        let bounds = super::resonant::Bounds::new(p);
+        let one = low(&p.real(1));
+        // M-1: `norm = 2^(-bits/2 + 4)` exceeds `zero * tight` (so Undecided,
+        // not Zero) but sits far below `2^(-3*bits/4) * forward` when
+        // `forward = 2^(bits/2)` (amplified rounding noise). The nonsingular
+        // fallback must reject it as undecided rather than pivoting on noise.
+        let noise_like = p.powi(&p.i(2), -i64::from(bits / 2) + 4).re;
+        let big_forward = low(&p.powi(&p.i(2), i64::from(bits / 2)).re);
+        assert_eq!(
+            super::resonant::choose(&bounds, &[noise_like], &[&one], &[&big_forward], true),
+            (None, true),
+            "{bits} bits: M-1 nonsingular fallback accepted a candidate below forward floor"
+        );
+        // Conversely, an Undecided candidate `2^(-bits/3)` with `forward = 1`
+        // clearly clears `2^(-3*bits/4) * 1` and IS accepted on the nonsingular
+        // path.
+        let safe_small = p.powi(&p.i(2), -i64::from(bits / 3)).re;
+        assert_eq!(
+            super::resonant::choose(&bounds, &[safe_small], &[&one], &[&one], true),
+            (Some(0), false),
+            "{bits} bits: M-1 nonsingular fallback rejected a safe candidate"
+        );
+
+        // M-2: single-row consistency test with remainder at 2^(-13*bits/16) * s
+        // (strictly inside (2^(-7*bits/8), 2^(-3*bits/4))) must be Undecided.
+        let m_sing = vec![vec![int(1), int(0)], vec![int(0), int(0)]];
+        let sing = ResonantStructure::new(&m_sing, 1, &context).unwrap();
+        let a_sing = vec![vec![p.i(1), p.zero()], vec![p.zero(), p.zero()]];
+        let mid = p.powi(&p.i(2), -i64::from(13 * bits / 16));
+        let b_mid = vec![p.i(1), mid];
+        let scales = vec![low(&p.real(1)), low(&p.real(1))];
+        let res_exact = sing.solve_with_scales(p, &a_sing, &b_mid, &p.real(1), Some(&scales), &context);
+        let res_maj = solve_any_with_scales(p, a_sing, b_mid, &p.real(1), Some(&scales), &context);
+        assert!(
+            matches!(res_exact, Err(Error::InsufficientPrecision { .. })),
+            "{bits} bits: M-2 exact expected InsufficientPrecision, got {res_exact:?}"
+        );
+        assert!(
+            matches!(res_maj, Err(Error::InsufficientPrecision { .. })),
+            "{bits} bits: M-2 majorant expected InsufficientPrecision, got {res_maj:?}"
+        );
+    }
+}
+
 /// Review Y: end-to-end against the exact rational recurrence. For sheared
 /// residues (`10^digits` shears, entries up to about `10^(2 digits)`) at low
 /// working precision, every numerical evaluation, exact structures on and

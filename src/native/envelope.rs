@@ -4268,6 +4268,7 @@ mod tests {
                     lines.len()
                 );
                 differ += usize::from(reference != parallel);
+                assert!(parallel_sectors_compose(&family, targets, backend) > 0);
             }
         }
         eprintln!("REVIEWZ default-mode master sets differ in {differ} of 4 runs");

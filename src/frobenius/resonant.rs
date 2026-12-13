@@ -61,12 +61,21 @@ pub(crate) enum Decision {
 
 /// The relative bounds of the zero tests at `p`: at most `zero` times its
 /// tight scale a magnitude is zero, above `value` times its tight scale and
-/// `forward` times its forward-error majorant it is a value.
+/// `forward` times its forward-error majorant it is a value. `noise` bounds
+/// rows that already cancelled to rounding noise during their own RHS
+/// assembly, leaving a `2^(bits/8)` undecided band below `forward`.
+///
+/// Note on multi-order error propagation: per-row `rhs_scales` bound the
+/// single-order RHS assembly cancellation (`sum_j |A_j| |c_{k-j}|`) rather
+/// than cumulative conditioning loss carried in `c_{k-j}` from earlier
+/// orders; cumulative accuracy relies on working guard precision, the
+/// `2^(bits/8)` undecided band, and downstream defect/endpoint checks.
 pub(crate) struct Bounds {
     bits: u32,
     zero: Float,
     value: Float,
     forward: Float,
+    noise: Float,
 }
 
 impl Bounds {
@@ -77,21 +86,30 @@ impl Bounds {
             zero: low(&p.powi(&two, -i64::from(p.bits / 2)).re),
             value: low(&p.powi(&two, -i64::from(p.bits / 4)).re),
             forward: low(&p.powi(&two, -i64::from(3 * p.bits / 4)).re),
+            noise: low(&p.powi(&two, -i64::from(7 * p.bits / 8)).re),
         }
     }
 
     /// The tight per-row right-hand-side scale of a row whose value has
     /// magnitude `norm` and whose assembly terms sum in magnitude to `scale`.
     /// When the row already cancelled to rounding noise of its own assembly
-    /// (`norm <= 2^(-3*bits/4) * scale`), its own assembly scale `scale` is
-    /// the tight zero scale; otherwise `norm` is kept so that cancellation
-    /// upstream cannot mask a later inconsistency.
+    /// (`norm <= 2^(-7*bits/8) * scale`), its own assembly scale `scale` is
+    /// the tight zero scale; between `2^(-7*bits/8) * scale` and
+    /// `2^(-3*bits/4) * scale` a single-row test stays `Undecided`; otherwise
+    /// `norm` is kept so that cancellation upstream cannot mask a later
+    /// inconsistency.
     pub(crate) fn row_tight(&self, norm: &Float, scale: &Float) -> Float {
-        if *norm <= scale.clone() * &self.forward {
+        if *norm <= scale.clone() * &self.noise {
             scale.clone()
         } else {
             norm.clone()
         }
+    }
+
+    /// Whether `magnitude` clears the forward-error safety floor
+    /// `2^(-3*bits/4) * upper_scale` (`2^(bits/4)` above unit roundoff).
+    pub(crate) fn clears_forward(&self, magnitude: &Float, upper_scale: &Float) -> bool {
+        *magnitude > upper_scale.clone() * &self.forward
     }
 
     /// Whether `magnitude` is certified zero against its tight scale.
@@ -116,7 +134,7 @@ impl Bounds {
         if self.is_zero(magnitude, tight_scale) {
             Decision::Zero
         } else if *magnitude > tight_scale.clone() * &self.value
-            && *magnitude > upper_scale.clone() * &self.forward
+            && self.clears_forward(magnitude, upper_scale)
         {
             Decision::Value
         } else {
@@ -142,6 +160,8 @@ struct Reduced {
     pivots: Vec<usize>,
     /// The right-hand side, reduced.
     b: Vec<C>,
+    /// Tight per-row backward scales of the reduced right-hand side.
+    mb_tight: Vec<Float>,
     /// The worst decision on the remainders of the rows without a pivot.
     remainder: Decision,
     /// Whether a column was left without a pivot only because a candidate
@@ -249,20 +269,27 @@ fn majorants(
 /// be a value, and whether a candidate was undecided. In an exactly
 /// full-column-rank matrix (`nonsingular`), ties prefer the earlier row (the
 /// exact pivot rows are placed first) and without a `Value` candidate the
-/// largest `Undecided` magnitude above the zero bound is taken; otherwise ties
-/// prefer the last maximal entry as before.
-fn choose(
+/// largest `Undecided` magnitude that still clears the forward-error floor
+/// `2^(-3*bits/4) * forward` is taken (never a candidate that could be pure
+/// amplified rounding noise); otherwise ties prefer the last maximal entry.
+pub(super) fn choose(
     bounds: &Bounds,
     norms: &[Float],
     tight: &[&Float],
     forward: &[&Float],
     nonsingular: bool,
 ) -> (Option<usize>, bool) {
-    let (mut best, mut fallback) = (None::<usize>, None::<usize>);
+    let (mut best, mut fallback, mut undecided_noise) = (None::<usize>, None::<usize>, false);
     for (i, ((norm, t), f)) in norms.iter().zip(tight).zip(forward).enumerate() {
         let slot = match bounds.decide_remainder(norm, t, f) {
             Decision::Zero => continue,
-            Decision::Undecided => &mut fallback,
+            Decision::Undecided => {
+                if nonsingular && !bounds.clears_forward(norm, f) {
+                    undecided_noise = true;
+                    continue;
+                }
+                &mut fallback
+            }
             Decision::Value => &mut best,
         };
         let better = match *slot {
@@ -275,9 +302,9 @@ fn choose(
         }
     }
     match (best, fallback) {
-        (Some(best), _) => (Some(best), fallback.is_some()),
+        (Some(best), _) => (Some(best), fallback.is_some() || undecided_noise),
         (None, Some(fallback)) if nonsingular => (Some(fallback), false),
-        (None, fallback) => (None, fallback.is_some()),
+        (None, fallback) => (None, fallback.is_some() || undecided_noise),
     }
 }
 
@@ -388,6 +415,7 @@ fn reduce_allocating(
     Ok(Reduced {
         pivots,
         b,
+        mb_tight,
         remainder,
         undecided_column,
     })
@@ -550,6 +578,7 @@ fn reduce_registers(
     Some(Ok(Reduced {
         pivots,
         b: b.into_iter().map(Raw::into_complex).collect(),
+        mb_tight,
         remainder,
         undecided_column,
     }))
@@ -574,7 +603,7 @@ fn reduce(
 /// `Error::Numerical` for an inconsistent right-hand side, so that the
 /// caller adds a logarithm, and `InsufficientPrecision` when a remainder or
 /// a pivot candidate is undecided.
-fn solution(p: Precision, reduced: Reduced, n: usize) -> Result<Vec<C>> {
+fn solution(p: Precision, reduced: Reduced, n: usize) -> Result<(Vec<C>, Vec<Float>)> {
     let bounds = Bounds::new(p);
     // An undecided pivot candidate first: a pivot there could make the
     // system consistent, so no remainder is read without it.
@@ -591,10 +620,17 @@ fn solution(p: Precision, reduced: Reduced, n: usize) -> Result<Vec<C>> {
         Decision::Zero => {}
     }
     let mut result = vec![p.zero(); n];
-    for (value, &j) in reduced.b.into_iter().zip(&reduced.pivots) {
+    let mut scales = vec![low(&p.real(0)); n];
+    for ((value, scale), &j) in reduced
+        .b
+        .into_iter()
+        .zip(reduced.mb_tight)
+        .zip(&reduced.pivots)
+    {
         result[j] = value;
+        scales[j] = scale;
     }
-    Ok(result)
+    Ok((result, scales))
 }
 
 /// RREF with free unknowns set to zero, at resonances without an exact
@@ -607,10 +643,11 @@ pub(crate) fn solve_any(
     shift: &Float,
     context: &RunContext,
 ) -> Result<Vec<C>> {
-    solve_any_with_scales(p, a, b, shift, None, context)
+    solve_any_with_scales_and_bounds(p, a, b, shift, None, context).map(|(x, _)| x)
 }
 
 /// [`solve_any`] with optional per-row right-hand-side assembly majorants.
+#[cfg(test)]
 pub(crate) fn solve_any_with_scales(
     p: Precision,
     a: Vec<Vec<C>>,
@@ -619,6 +656,19 @@ pub(crate) fn solve_any_with_scales(
     rhs_scales: Option<&[Float]>,
     context: &RunContext,
 ) -> Result<Vec<C>> {
+    solve_any_with_scales_and_bounds(p, a, b, shift, rhs_scales, context).map(|(x, _)| x)
+}
+
+/// [`solve_any_with_scales`], also returning each unknown's tight backward
+/// scale from the Gauss-Jordan elimination (`0` for free unknowns).
+pub(crate) fn solve_any_with_scales_and_bounds(
+    p: Precision,
+    a: Vec<Vec<C>>,
+    b: Vec<C>,
+    shift: &Float,
+    rhs_scales: Option<&[Float]>,
+    context: &RunContext,
+) -> Result<(Vec<C>, Vec<Float>)> {
     let n = b.len();
     let start = majorants(p, &a, &b, shift, rhs_scales, |i, j| i == j, false);
     solution(p, reduce(p, a, b, start, context)?, n)
@@ -635,7 +685,7 @@ pub(crate) fn solve_any_allocating(
 ) -> Result<Vec<C>> {
     let n = b.len();
     let start = majorants(p, &a, &b, shift, None, |i, j| i == j, false);
-    solution(p, reduce_allocating(p, a, b, start, context)?, n)
+    solution(p, reduce_allocating(p, a, b, start, context)?, n).map(|(x, _)| x)
 }
 
 /// The exact rank structure of one resonant system `S(M, count)`.
@@ -792,6 +842,7 @@ impl ResonantStructure {
         self.solve_with_scales(p, system, rhs, shift, None, context)
     }
 
+    #[cfg(test)]
     pub(crate) fn solve_with_scales(
         &self,
         p: Precision,
@@ -801,6 +852,19 @@ impl ResonantStructure {
         rhs_scales: Option<&[Float]>,
         context: &RunContext,
     ) -> Result<Vec<C>> {
+        self.solve_with_scales_and_bounds(p, system, rhs, shift, rhs_scales, context)
+            .map(|(x, _)| x)
+    }
+
+    pub(crate) fn solve_with_scales_and_bounds(
+        &self,
+        p: Precision,
+        system: &[Vec<C>],
+        rhs: &[C],
+        shift: &Float,
+        rhs_scales: Option<&[Float]>,
+        context: &RunContext,
+    ) -> Result<(Vec<C>, Vec<Float>)> {
         if system.len() != self.size || rhs.len() != self.size {
             return Err(Error::Numerical("resonant structure dimension".into()));
         }
@@ -863,12 +927,14 @@ impl ResonantStructure {
             })
             .collect::<Vec<_>>();
         let b = row_order.iter().map(|&row| rhs[row].clone()).collect::<Vec<_>>();
-        let reordered_scales = rhs_scales.map(|scales| {
-            row_order
-                .iter()
-                .map(|&row| scales[row].clone())
-                .collect::<Vec<_>>()
-        });
+        let reordered_scales = rhs_scales
+            .filter(|scales| scales.len() == self.size)
+            .map(|scales| {
+                row_order
+                    .iter()
+                    .map(|&row| scales[row].clone())
+                    .collect::<Vec<_>>()
+            });
         let start = majorants(
             p,
             &a,
@@ -883,10 +949,17 @@ impl ResonantStructure {
             return Err(bounds.undecided("pivot of an exactly nonsingular system"));
         }
         let mut result = vec![p.zero(); self.size];
-        for (value, &k) in reduced.b.into_iter().zip(&reduced.pivots) {
+        let mut scales = vec![low(&p.real(0)); self.size];
+        for ((value, scale), &k) in reduced
+            .b
+            .into_iter()
+            .zip(reduced.mb_tight)
+            .zip(&reduced.pivots)
+        {
             result[self.pivots[k].0] = value;
+            scales[self.pivots[k].0] = scale;
         }
-        Ok(result)
+        Ok((result, scales))
     }
 }
 

@@ -476,7 +476,8 @@ fn the_resonant_elimination_decides_as_the_mpfr_solver() -> Result<()> {
         let mut a = matrix.iter().flatten().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
         let mut b = rhs.iter().map(|v| real_of::<L>(v).unwrap()).collect::<Vec<_>>();
         let fixed = eliminate::<L, A>(&mut a, &mut b, None, size, p.bits, &p.real(0), &context)
-            .map_err(|_| Error::Numerical("range".into()))?;
+            .map_err(|_| Error::Numerical("range".into()))?
+            .map(|(x, _)| x);
         let mpfr =
             super::super::super::solve_any(p, matrix.clone(), rhs.clone(), &p.real(0), &context);
         match (fixed, mpfr) {

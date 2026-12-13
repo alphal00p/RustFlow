@@ -170,7 +170,7 @@ fn resonant<const L: usize, const A: usize>(
     n: usize,
     bits: u32,
     context: &RunContext,
-) -> std::result::Result<Vec<Vec<Real<L>>>, Stop> {
+) -> std::result::Result<(Vec<Vec<Real<L>>>, Vec<Vec<Float>>), Stop> {
     for extra in 0..=n {
         context.cancellation.check()?;
         let count = logs + extra;
@@ -196,8 +196,12 @@ fn resonant<const L: usize, const A: usize>(
         for (l, row) in rhs_scales.iter().enumerate() {
             scales[l * n..(l + 1) * n].clone_from_slice(row);
         }
-        if let Some(flat) = eliminate::<L, A>(&mut a, &mut b, Some(&scales), size, bits, shift, context)? {
-            return Ok(flat.chunks(n).map(<[Real<L>]>::to_vec).collect());
+        if let Some((flat, out_scales)) =
+            eliminate::<L, A>(&mut a, &mut b, Some(&scales), size, bits, shift, context)?
+        {
+            let values = flat.chunks(n).map(<[Real<L>]>::to_vec).collect();
+            let out_scales = out_scales.chunks(n).map(<[Float]>::to_vec).collect();
+            return Ok((values, out_scales));
         }
     }
     Err(Stop::Failed(Error::Numerical(
@@ -213,7 +217,8 @@ fn magnitude<const L: usize>(x: &Real<L>, bits: u32) -> Float {
 }
 
 /// The Gauss-Jordan elimination of [`resonant`] on the row-major `size`
-/// square `a` and `b`: the solution, or `None` when inconsistent.
+/// square `a` and `b`: the solution and each unknown's tight backward scale,
+/// or `None` when inconsistent.
 fn eliminate<const L: usize, const A: usize>(
     a: &mut [Real<L>],
     b: &mut [Real<L>],
@@ -222,7 +227,7 @@ fn eliminate<const L: usize, const A: usize>(
     bits: u32,
     shift: &Float,
     context: &RunContext,
-) -> std::result::Result<Option<Vec<Real<L>>>, Stop> {
+) -> std::result::Result<Option<(Vec<Real<L>>, Vec<Float>)>, Stop> {
     let checked = |x: Real<L>| if in_range(&x) { Ok(x) } else { Err(Stop::Range) };
     let bounds = Bounds::new(Precision { bits });
     // The diagonal of `S(M, count)` holds `shift - R_ii` (see [`super::super::resonant`]).
@@ -380,10 +385,12 @@ fn eliminate<const L: usize, const A: usize>(
         Decision::Zero => {}
     }
     let mut result = vec![Real::<L>::ZERO; size];
+    let mut out_scales = vec![Float::with_val(53, 0); size];
     for (i, &j) in pivots.iter().enumerate() {
         result[j] = b[i];
+        out_scales[j] = mb_tight[i].clone();
     }
-    Ok(Some(result))
+    Ok(Some((result, out_scales)))
 }
 
 /// `x` exactly at `L` limbs inside [`MAX_OPERAND_EXPONENT`].
@@ -948,6 +955,7 @@ fn recurrence<const L: usize, const A: usize>(
                         let logs = state.logs;
                         let rhs = right_hand_side::<L, A>(setup, &state.window, k, logs, &mut weight)?;
                         let mut next: Vec<Vec<Real<L>>>;
+                        let mut resonant_scales: Option<Vec<Vec<Float>>> = None;
                         // A resonant order with an exact structure takes the MPFR
                         // solve of that structure (resonant orders are few); so
                         // does every resonant order of a strict domain.
@@ -983,7 +991,7 @@ fn recurrence<const L: usize, const A: usize>(
                             let rhs_scales = right_hand_side_scales::<L>(
                                 setup, &state.window, k, logs, &mut weight,
                             )?;
-                            let solved = resonant_next(
+                            let (solved, scales) = resonant_next(
                                 domain,
                                 m,
                                 &shift,
@@ -1002,6 +1010,7 @@ fn recurrence<const L: usize, const A: usize>(
                                 }
                                 next.push(values);
                             }
+                            resonant_scales = scales;
                         } else if resonance {
                             if singular_fixed.is_none() {
                                 // `(lambda + k) I - R` as the MPFR solver forms it.
@@ -1034,7 +1043,7 @@ fn recurrence<const L: usize, const A: usize>(
                             let rhs_scales = right_hand_side_scales::<L>(
                                 setup, &state.window, k, logs, &mut weight,
                             )?;
-                            next = resonant::<L, A>(
+                            let (solved, scales) = resonant::<L, A>(
                                 domain,
                                 m,
                                 &shift,
@@ -1045,6 +1054,8 @@ fn recurrence<const L: usize, const A: usize>(
                                 bits,
                                 context,
                             )?;
+                            next = solved;
+                            resonant_scales = Some(scales);
                             hooks::resonant();
                         } else {
                             if solver.is_none() {
@@ -1068,29 +1079,69 @@ fn recurrence<const L: usize, const A: usize>(
                                 next[l] = solved;
                             }
                         }
+                        // Never trim a logarithm that this resonant order just
+                        // added after certifying an inconsistency.
+                        let min_logs = if resonance && next.len() > logs {
+                            next.len()
+                        } else {
+                            1
+                        };
                         let bounds = Bounds::new(Precision { bits });
-                        while next.len() > 1 {
-                            let mut order_scale = Float::with_val(bits, 0);
-                            for row in &next {
-                                for v in row {
-                                    let norm = magnitude(v, bits);
-                                    if norm > order_scale {
-                                        order_scale = norm;
-                                    }
-                                }
+                        let mut popped: Option<Vec<Real<L>>> = None;
+                        while next.len() > min_logs {
+                            let last_idx = next.len() - 1;
+                            let last = &next[last_idx];
+                            if last.iter().all(Real::is_zero) {
+                                popped = next.pop();
+                                continue;
                             }
-                            let mut row_max = Float::with_val(bits, 0);
-                            for v in next.last().unwrap() {
-                                let norm = magnitude(v, bits);
-                                if norm > row_max {
-                                    row_max = norm;
-                                }
-                            }
-                            if bounds.is_zero(&row_max, &low(&order_scale)) {
-                                next.pop();
-                            } else {
+                            if domain.strict {
                                 break;
                             }
+                            let trim = if resonance {
+                                resonant_scales.as_ref().is_some_and(|scales| {
+                                    last.iter()
+                                        .zip(&scales[last_idx])
+                                        .all(|(v, s)| bounds.is_zero(&magnitude(v, bits), s))
+                                })
+                            } else {
+                                let mut all_zero = true;
+                                for i in 0..n {
+                                    let mut acc = rhs[last_idx][i];
+                                    let mut scale = right_hand_side_row_scale::<L>(
+                                        setup,
+                                        &state.window,
+                                        k,
+                                        last_idx,
+                                        i,
+                                        &mut weight,
+                                    )?;
+                                    if let Some(upper) = &popped
+                                        && !upper[i].is_zero()
+                                    {
+                                        acc.add_product(
+                                            &integer::<L>((last_idx + 1) as u64),
+                                            &upper[i],
+                                            true,
+                                        );
+                                        scale = scale
+                                            + &(Float::with_val(53, (last_idx + 1) as u64)
+                                                * &low(&magnitude(&upper[i], bits)));
+                                    }
+                                    let value: Real<L> = acc.round(bits);
+                                    if !value.is_zero()
+                                        && !bounds.is_zero(&magnitude(&value, bits), &scale)
+                                    {
+                                        all_zero = false;
+                                        break;
+                                    }
+                                }
+                                all_zero
+                            };
+                            if !trim {
+                                break;
+                            }
+                            popped = next.pop();
                         }
                         state.logs = state.logs.max(next.len());
                         domain.preflight_column(n, order, state.logs)?;
@@ -1257,6 +1308,61 @@ fn right_hand_side_scales<const L: usize>(
         }
     }
     Ok(scales)
+}
+
+/// Single-row, single-log assembly majorant of [`right_hand_side`].
+fn right_hand_side_row_scale<const L: usize>(
+    setup: &Setup<L>,
+    window: &VecDeque<Vec<Vec<Real<L>>>>,
+    k: usize,
+    l: usize,
+    i: usize,
+    weight: &mut dyn FnMut(usize) -> std::result::Result<Real<L>, Stop>,
+) -> std::result::Result<Float, Stop> {
+    let bits = setup.bits;
+    let mut scale = Float::with_val(53, 0);
+    let available = window.len();
+    let at = |j: usize| -> Option<&Vec<Vec<Real<L>>>> {
+        (j >= 1 && j <= available).then(|| &window[available - j])
+    };
+    let row = &setup.rows[i];
+    for (column, terms) in &row.entries {
+        for (j, value) in terms {
+            if *j > k {
+                break;
+            }
+            let Some(previous) = at(*j).and_then(|p| p.get(l)) else {
+                continue;
+            };
+            let c = &previous[*column];
+            if !c.is_zero() {
+                let term = low(&magnitude(value, bits)) * &low(&magnitude(c, bits));
+                scale = scale + &term;
+            }
+        }
+    }
+    for (j, value) in &row.denominator {
+        if *j > k {
+            break;
+        }
+        let Some(previous) = at(*j) else {
+            continue;
+        };
+        let Some(previous_row) = previous.get(l) else {
+            continue;
+        };
+        let mv = low(&magnitude(value, bits));
+        let w = weight(k - j)?;
+        let mut d_scale = low(&magnitude(&w, bits)) * &low(&magnitude(&previous_row[i], bits));
+        if let Some(next_log) = previous.get(l + 1) {
+            let log_term =
+                Float::with_val(53, (l + 1) as u64) * &low(&magnitude(&next_log[i], bits));
+            d_scale = d_scale + &log_term;
+        }
+        let term = mv * &d_scale;
+        scale = scale + &term;
+    }
+    Ok(scale)
 }
 
 /// Solve `M x = rhs - (l + 1) next` blockwise, with `next` the solution of
