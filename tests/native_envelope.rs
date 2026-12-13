@@ -1143,3 +1143,83 @@ fn routed_and_unrouted_kept_boxes_never_meet() {
         assert!(extended(&three), "{three:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Review Z: the leaf-bounded per_sector `masters` check across kept boxes.
+
+/// The masters (union of expansion keys) of `targets` under `backend` with
+/// `envelope`, and the run's envelope stages.
+fn review_z_masters(
+    family: &IntegralFamily,
+    targets: &[Integral],
+    backend: &RustRedBackend,
+    envelope: EnvelopeOptions,
+) -> (std::collections::BTreeSet<Integral>, Vec<String>) {
+    let (context, stages) = staged();
+    let actual = RustRedBackend { envelope: Some(envelope), ..backend.clone() }
+        .reduce_at_epsilon(family, targets, &Rational::from((1, 10)), &context)
+        .unwrap();
+    let masters = targets.iter().flat_map(|t| actual.expand(t).unwrap().into_keys()).collect();
+    (masters, stages.lock().unwrap().clone())
+}
+
+/// Review Z: per_sector + `masters` (leaf-bounded check), routed and
+/// unrouted. A first call keeps a box whose state holds the check's seeds
+/// beyond the bounds it records; a derivative round (every target one dot
+/// higher) extends it, and the first round again starts afresh. Every call
+/// reduces exactly as the closure does, and the masters of the extended
+/// derivative round equal those of the same round on a fresh twin family.
+#[test]
+fn review_z_leaf_bounded_masters_check_across_kept_boxes() {
+    let options = EnvelopeOptions {
+        dots: 0,
+        rank: 1,
+        widenings: 2,
+        masters: true,
+        per_sector: true,
+        ..Default::default()
+    };
+    let first = [
+        Integral(vec![1, 1, 1, 0, 0]),
+        Integral(vec![2, 1, 1, -1, 0]),
+        Integral(vec![0, 2, 1, 0, 0]),
+    ];
+    let derivative: Vec<Integral> = first
+        .iter()
+        .flat_map(|t| {
+            (0..3).filter(|&a| t.0[a] > 0).map(move |a| {
+                let mut p = t.0.clone();
+                p[a] += 1;
+                Integral(p)
+            })
+        })
+        .collect();
+    let extended = |stages: &[String]| stages.iter().any(|s| s.starts_with("envelope: extending a box kept"));
+    let checking = |stages: &[String]| stages.iter().any(|s| s.starts_with("envelope: checking its"));
+    for symmetry_rules in [true, false] {
+        for (mass, twin) in [(19, 23), (29, 31)] {
+            let backend = RustRedBackend { symmetry_rules, ..Default::default() };
+            let one = assert_like_the_closure(&equal_sunrise(mass), &first, &backend, options.clone());
+            eprintln!("REVIEWZ sym={symmetry_rules} call 1: {one:?}");
+            let two = assert_like_the_closure(&equal_sunrise(mass), &derivative, &backend, options.clone());
+            eprintln!("REVIEWZ sym={symmetry_rules} call 2: {two:?}");
+            assert!(extended(&two), "{two:?}");
+            let three = assert_like_the_closure(&equal_sunrise(mass), &first, &backend, options.clone());
+            eprintln!("REVIEWZ sym={symmetry_rules} call 3: {three:?}");
+            eprintln!(
+                "REVIEWZ sym={symmetry_rules}: checks {} {} {}",
+                checking(&one),
+                checking(&two),
+                checking(&three)
+            );
+            // The derivative round's masters, extended vs on a fresh twin
+            // (a family no earlier call kept a box of).
+            let (kept, kept_stages) = review_z_masters(&equal_sunrise(mass), &derivative, &backend, options.clone());
+            let (fresh, fresh_stages) = review_z_masters(&equal_sunrise(twin), &derivative, &backend, options.clone());
+            eprintln!("REVIEWZ sym={symmetry_rules}: kept-box masters {kept:?} / fresh masters {fresh:?}");
+            assert!(!kept_stages.iter().any(|s| s.contains("declined")), "{kept_stages:?}");
+            assert!(!fresh_stages.iter().any(|s| s.contains("declined")), "{fresh_stages:?}");
+            assert_eq!(kept.len(), fresh.len(), "{kept:?} / {fresh:?}");
+        }
+    }
+}

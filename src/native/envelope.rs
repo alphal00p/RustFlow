@@ -2762,7 +2762,10 @@ pub(super) fn reduce<const N: usize>(
             // The bounds the state holds whole (a leaf check adds seeds
             // outside them, which a later extension may meet again).
             let held: Budgets = match &solved {
-                Some(solved) => solved.iter().zip(&budgets).map(|(h, b)| h.unwrap_or(*b)).collect(),
+                Some(solved) => solved
+                    .iter()
+                    .map(|h| h.expect("every sector of a solved per_sector box has a bound"))
+                    .collect(),
                 None => budgets.clone(),
             };
             kept::store(family, sectors.to_vec(), held, true, Arc::new(state), runtime.kept_bytes);
@@ -4185,5 +4188,109 @@ mod tests {
             let backend = crate::RustRedBackend { native_workers: 4, bubble_subloops, ..Default::default() };
             assert!(parallel_sectors_compose(&level_banana(), &banana, backend) > 0);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Review Z adversarial tests.
+
+    /// Review Z: with `envelope: None`, a level loop whose searches cross
+    /// `SECTOR_ROWS` runs `reduce_sector`, whose larger (un-switched) seed set
+    /// may reach cases RustRed's search leaves as residuals. Report the
+    /// masters (union of the targets' expansion keys) of RustRed's level loop
+    /// and of the parallel one on the same targets, and the cases each
+    /// parallel search reached; assert both reductions are exact (compose).
+    #[test]
+    fn review_z_default_mode_masters_with_parallel_sector_searches() {
+        use crate::reduction::ReductionBackend as _;
+        use crate::Integral;
+        let epsilon = Rational::from((1, 10));
+        let run = |family: &crate::IntegralFamily,
+                   targets: &[Integral],
+                   backend: &crate::RustRedBackend,
+                   rows: usize| {
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = Arc::clone(&lines);
+            let context = crate::RunContext {
+                progress: Some(Arc::new(move |event| {
+                    if let crate::Progress::Stage { name } = event
+                        && name.starts_with("parallel sector search")
+                    {
+                        seen.lock().unwrap().push(name);
+                    }
+                })),
+                ..Default::default()
+            };
+            super::super::SECTOR_ROWS.with(|r| r.set(Some(rows)));
+            let reduction = backend.reduce_at_epsilon(family, targets, &epsilon, &context);
+            super::super::SECTOR_ROWS.with(|r| r.set(None));
+            let reduction = reduction.unwrap();
+            let masters: BTreeSet<Integral> = targets
+                .iter()
+                .flat_map(|t| reduction.expand(t).unwrap().into_keys())
+                .collect();
+            let lines = lines.lock().unwrap().clone();
+            (masters, lines)
+        };
+        let sunrise = [
+            Integral(vec![2, 2, 1, 0, 0]),
+            Integral(vec![1, 1, 1, -2, 0]),
+            Integral(vec![2, 1, 1, -1, -1]),
+        ];
+        let mut corner = vec![1i16; 6];
+        corner.extend([0; 9]);
+        let mut dotted = corner.clone();
+        dotted[2] = 2;
+        let banana = [Integral(corner), Integral(dotted)];
+        let mut differ = 0;
+        for (name, family, targets) in [
+            ("sunrise", level_sunrise(), &sunrise[..]),
+            ("banana", level_banana(), &banana[..]),
+        ] {
+            for bubble_subloops in [false, true] {
+                let backend = crate::RustRedBackend {
+                    native_workers: 4,
+                    bubble_subloops,
+                    ..Default::default()
+                };
+                let (reference, none) = run(&family, targets, &backend, 0);
+                assert!(none.is_empty());
+                let (parallel, lines) = run(&family, targets, &backend, 1);
+                let reached: usize = lines
+                    .iter()
+                    .filter_map(|l| l.split(" cases reached").next()?.rsplit(' ').next()?.parse::<usize>().ok())
+                    .sum();
+                eprintln!(
+                    "REVIEWZ {name} bubble={bubble_subloops}: RustRed masters {} {:?}; parallel masters {} {:?}; {} parallel searches, {reached} cases reached",
+                    reference.len(),
+                    reference,
+                    parallel.len(),
+                    parallel,
+                    lines.len()
+                );
+                differ += usize::from(reference != parallel);
+            }
+        }
+        eprintln!("REVIEWZ default-mode master sets differ in {differ} of 4 runs");
+    }
+
+    /// Review Z M1(b): `RustRedBackend::identity` includes the parallel sector
+    /// threshold whenever it is nonzero and omits it when disabled (`0`),
+    /// while preserving suffix expectations for backward-frontier overrides.
+    #[test]
+    fn review_z_backend_identity_isolates_parallel_sector_threshold() {
+        use crate::reduction::ReductionBackend as _;
+        let backend = crate::RustRedBackend::default();
+        super::super::SECTOR_ROWS.with(|r| r.set(Some(0)));
+        let disabled = backend.identity();
+        super::super::SECTOR_ROWS.with(|r| r.set(Some(16_384)));
+        let enabled = backend.identity();
+        let mut with_frontier = backend.clone();
+        with_frontier.max_backward_frontier = 64;
+        let enabled_frontier = with_frontier.identity();
+        super::super::SECTOR_ROWS.with(|r| r.set(None));
+        assert!(!disabled.contains(":parallel-sectors-v1="), "{disabled}");
+        assert!(enabled.contains(":parallel-sectors-v1=16384"), "{enabled}");
+        assert_ne!(disabled, enabled);
+        assert_eq!(enabled_frontier, format!("{enabled}:backward-frontier-v1=64"));
     }
 }

@@ -913,7 +913,14 @@ fn family_stage_key(
     );
     // A recognizable key prefix distinguishes this reusable identity bank
     // from a target-specific search checkpoint, without changing the codec.
-    let base = format!("family-v1-{digest}");
+    let base = match parallel_sector_rows() {
+        0 => format!("family-v1-{digest}"),
+        rows => {
+            let keyed =
+                blake3::hash(format!("parallel-sectors-v1={rows}:family-v1-{digest}").as_bytes());
+            format!("family-v1-{keyed}")
+        }
+    };
     match &options.envelope {
         Some(envelope) => {
             let keyed = blake3::hash(format!("{}:{base}", envelope.identity_tag()).as_bytes());
@@ -1111,15 +1118,22 @@ thread_local! {
 /// Rows (seeds times source rows) from which a single-sector search of the
 /// level loop runs as [`envelope::reduce_sector`] rather than as RustRed's
 /// sequential search: [`envelope::SECTOR_ROWS`], or
-/// `RUSTFLOW_PARALLEL_SECTOR_ROWS` (`0` or `off`: never).
-fn parallel_sector_rows() -> usize {
+/// `RUSTFLOW_PARALLEL_SECTOR_ROWS` (`0`, `off`, or `false`, case-insensitive:
+/// never).
+pub(crate) fn parallel_sector_rows() -> usize {
     #[cfg(test)]
     if let Some(rows) = SECTOR_ROWS.with(std::cell::Cell::get) {
         return rows;
     }
     match std::env::var("RUSTFLOW_PARALLEL_SECTOR_ROWS") {
-        Ok(value) if value.trim() == "off" => 0,
-        Ok(value) => value.trim().parse().unwrap_or(envelope::SECTOR_ROWS),
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("false") {
+                0
+            } else {
+                trimmed.parse().unwrap_or(envelope::SECTOR_ROWS)
+            }
+        }
         Err(_) => envelope::SECTOR_ROWS,
     }
 }
@@ -1352,6 +1366,12 @@ fn solve<const N: usize>(
         )
         .to_hex()
         .to_string();
+        let raw = match parallel_sector_rows() {
+            0 => raw,
+            rows => blake3::hash(format!("parallel-sectors-v1={rows}:{raw}").as_bytes())
+                .to_hex()
+                .to_string(),
+        };
         provider_key(
             identity_seed_key(cut_stage_key(raw, cut_key.as_deref()), seed),
             provider,
@@ -2317,7 +2337,11 @@ fn solve<const N: usize>(
             };
             let screen = |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>)| -> Option<Vec<[i16; N]>> {
                 let rows_per_seed = sources.rows().len();
-                if sector_rows == 0 || rows_per_seed == 0 || deltas.iter().any(|&d| d) {
+                if sector_rows == 0
+                    || rows_per_seed == 0
+                    || deltas.iter().any(|&d| d)
+                    || probe_override_active()
+                {
                     return None;
                 }
                 let solver = solvers.get(sector)?;
@@ -2346,7 +2370,7 @@ fn solve<const N: usize>(
                     |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>),
                      helper: bool,
                      seeds: Option<Vec<[i16; N]>>|
-                     -> Result<(Reduction, Progress, Option<FreshBatch<N>>, Option<String>)> {
+                     -> Result<(Reduction, Progress, Option<FreshBatch<N>>, Option<String>, bool, bool)> {
                         context.cancellation.check()?;
                         let solver = &solvers[sector];
                         // Session replay is exact only for this constructor and
@@ -2383,14 +2407,16 @@ fn solve<const N: usize>(
                                 elapsed_ms: 0,
                                 exact_ms: 0,
                             };
-                            return Ok((batch, completed, None, None));
+                            return Ok((batch, completed, None, None, false, false));
                         }
                         let mut declined = None;
+                        let mut fallback_rows = 0usize;
                         if let Some(seeds) = seeds {
                             // A large search: the parallel sector search, run
                             // on this thread with every worker. Its outcome is
                             // admitted like RustRed's when no probe override or
                             // cooperative limit was seen around it.
+                            let candidate_rows = seeds.len().saturating_mul(sources.rows().len());
                             let options_checked = SearchOptions {
                                 max_depth: Some(options.max_depth),
                                 ..Default::default()
@@ -2432,9 +2458,10 @@ fn solve<const N: usize>(
                                     let fresh = key.zip(before.and(after)).map(|(key, permit)| {
                                         (key, found.batch, found.elapsed, permit)
                                     });
-                                    return Ok((batch, completed, fresh, Some(found.summary)));
+                                    return Ok((batch, completed, fresh, Some(found.summary), true, false));
                                 }
                                 Err(reason) => {
+                                    fallback_rows = candidate_rows;
                                     declined = Some(format!(
                                         "parallel sector search declined, RustRed searches the {} cases: {reason}",
                                         powers.len()
@@ -2442,6 +2469,22 @@ fn solve<const N: usize>(
                                 }
                             }
                         }
+                        // A large search whose parallel elimination declined
+                        // was excluded from the small wave's admission; admit
+                        // its RustRed fallback on this offering thread before
+                        // searching and drop the reservation before merging.
+                        let fallback_reservation = if declined.is_some() {
+                            let rows = family_cache
+                                .as_ref()
+                                .and_then(|cache| cache.rows_of(sector_bits(sector)))
+                                .unwrap_or(level_rows)
+                                .max(fallback_rows);
+                            let estimate = rows.saturating_mul(crate::governor::BUILD_BYTES_PER_ROW);
+                            crate::governor::admit_build(context, || estimate)?
+                        } else {
+                            None
+                        };
+                        let governed_fallback = fallback_reservation.is_some();
                         // Only a closed, callback-free RustRed search bracketed by
                         // clean probe checks may be admitted.
                         let search = |solver: &SectorSolver<'_, N>| {
@@ -2467,6 +2510,7 @@ fn solve<const N: usize>(
                         } else {
                             search(solver)
                         };
+                        drop(fallback_reservation);
                         let solved = solved.map_err(native_error)?;
                         let elapsed = solved.stats.elapsed;
                         let (raw, completed) = raw_batch(solved)?;
@@ -2474,7 +2518,7 @@ fn solve<const N: usize>(
                         let fresh = key
                             .zip(permit)
                             .map(|(key, permit)| (key, raw, elapsed, permit));
-                        Ok((batch, completed, fresh, declined))
+                        Ok((batch, completed, fresh, declined, false, governed_fallback))
                     };
                 let mut screened: Vec<Option<Vec<[i16; N]>>> = wave.iter().map(screen).collect();
                 let small: Vec<([bool; N], Vec<CoordinateCase<N>>)> = wave
@@ -2531,13 +2575,15 @@ fn solve<const N: usize>(
                                     .pop()
                                     .expect("one search")
                             };
-                            times.parallel_sectors += 1;
                             solutions.push(solved);
                         }
                     }
                 }
                 for ((sector, cases), solved) in wave.iter().zip(solutions) {
-                    let (batch, completed, fresh, message) = solved?;
+                    let (batch, completed, fresh, message, used_parallel, governed_fallback) =
+                        solved?;
+                    times.parallel_sectors += usize::from(used_parallel);
+                    times.governed_waves += usize::from(governed_fallback);
                     if let Some(name) = message {
                         context.emit(Progress::Stage { name })?;
                     }

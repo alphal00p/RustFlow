@@ -300,6 +300,10 @@ impl ReductionBackend for RustRedBackend {
             // Automorphisms (v1) plus sector-census routes.
             identity.push_str(":symmetry-v1:sector-routes-v1");
         }
+        let parallel_sector_rows = crate::native::parallel_sector_rows();
+        if parallel_sector_rows > 0 {
+            identity.push_str(&format!(":parallel-sectors-v1={parallel_sector_rows}"));
+        }
         if self.max_backward_frontier != DEFAULT_BACKWARD_FRONTIER {
             identity.push_str(&format!(
                 ":backward-frontier-v1={}",

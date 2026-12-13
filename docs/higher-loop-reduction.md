@@ -385,8 +385,10 @@ symmetry rules too. The stage line adds `; symmetry-routed: X of Y sectors
 seeded, Z routed, R route rows, U routed integrals without a route (L
 leaves)`, and the solve emits `envelope: symmetry routing: R of S sectors
 routed to their census representatives (B sectors before routing)`. With
-symmetry rules off, or without `per_sector`, nothing changes (the routing is
-not offered), and `envelope: None` stays bit-identical.
+symmetry rules off, or without `per_sector`, the routing is not offered; with
+`envelope: None` the envelope itself is not run (the level loop's parallel
+sector search still activates for single-sector searches reaching
+`envelope::SECTOR_ROWS` = 16,384 rows, which D186 and D187 stay below).
 
 Every elimination of at least 100,000 new rows first prints `envelope: R new
 route rows built in X s, N rows over U unknowns set up in Y s; eliminating`,
