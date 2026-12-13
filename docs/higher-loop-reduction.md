@@ -236,7 +236,25 @@ or `envelope declined, the closure reduces the targets: <reason>`, plus
 `envelope widened from ...`, `envelope not widened from ...` and
 `envelope: N leaves inside its box kept as masters without a sector search`
 where they apply. The reduction identity and native checkpoint stage keys carry
-`envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters]`.
+`envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters][,per-sector]`.
+
+With `per_sector`, every sector has its own bounds on dots and rank:
+* a box is widened only in the sectors of the leaves outside it or on a
+  nonzero face of it, in any sector, each as far as its leaves need (the leaf
+  one dot or one rank inside);
+* the `masters` check adds its dot only in the leaves' sectors and their
+  subsectors, the only seeds whose rows can reach them;
+* every later box eliminates only its new seeds' rows on top of the pivots of
+  the box before.
+
+In any echelon form with distinct leads, the leads are the leading columns of
+the row space in the fixed column order, which are unique. So the leaves and
+the fully back-substituted target reductions are those of one elimination of
+the final box; only intermediate pivot rows, and so the rules, can differ. New
+integrals take their place in the solvers' order and the columns are
+renumbered, which keeps every pivot sorted. A kept leaf that a larger box would
+reduce stays a master, exactly as with the global check: the reductions and the
+flow stay exact.
 
 Measured (16 workers, unlocked unless stated):
 

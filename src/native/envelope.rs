@@ -40,6 +40,13 @@
 //! as a master without the level loop's sector search; the rules come from
 //! the larger box.
 //!
+//! With `per_sector`, every sector has its own bounds on dots and rank. A box
+//! is widened only in the sectors of the leaves that lie outside it or on a
+//! nonzero face of it (in any sector), the `masters` check adds a dot only in
+//! the leaves' sectors and their subsectors, and every later box is solved
+//! incrementally: only the rows of its new seeds are eliminated, on top of
+//! the pivots of the box before ([`IncrementalEnvelope`]).
+//!
 //! # Elimination
 //!
 //! Pivots live in one arena ([`PivotTable`], 12 bytes per entry). A row is
@@ -1568,10 +1575,15 @@ pub(super) fn reduce<const N: usize>(
         (d.max(dots), r.max(rank))
     });
     let index_of: HashMap<[bool; N], usize> = sectors.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+    let per_sector = options.per_sector;
     let mut budgets: Budgets = vec![
         (max_dots + usize::from(options.dots), max_rank + usize::from(options.rank));
         sectors.len()
     ];
+    // The bounds the incremental state holds by sector (`per_sector`).
+    let mut solved: Option<Vec<Option<(usize, usize)>>> = None;
+    // `per_sector`: the state every box extends. Otherwise each box's own.
+    let mut envelope: Option<IncrementalEnvelope<N>> = None;
     let mut widenings = 0u8;
     // With `masters`: the leaves of the last box before its one-dot check.
     let mut checked: Option<HashSet<[i16; N]>> = None;
@@ -1580,8 +1592,10 @@ pub(super) fn reduce<const N: usize>(
         let rank = budgets.iter().map(|b| b.1).max().unwrap_or(0);
         (dots, rank)
     };
+    let mut started_all = None;
     loop {
         let started = Instant::now();
+        let started_all = *started_all.get_or_insert(started);
         let (seed_dots, seed_rank) = bounds(&budgets);
         let equations = seed_count(sectors, &budgets) * templates;
         if equations > options.max_equations as u128 {
@@ -1591,21 +1605,38 @@ pub(super) fn reduce<const N: usize>(
                 options.max_equations
             )));
         }
-        let seeds = seeds(sectors, &budgets, None);
+        let previous = if per_sector { solved.as_deref() } else { None };
+        let seeds = seeds(sectors, &budgets, previous);
+        let new_equations = seeds.len() as u128 * templates;
         // A large box can take minutes; say what is being solved.
-        if equations >= 100_000 {
-            emit(format!(
-                "envelope: eliminating {} targets over dots <= {seed_dots}, rank <= {seed_rank}: {} seeds over {} sectors, {equations} equations",
-                targets.len(),
-                seeds.len(),
-                sectors.len()
-            ))?;
+        if new_equations >= 100_000 {
+            if previous.is_some() {
+                emit(format!(
+                    "envelope: eliminating {} targets over dots <= {seed_dots}, rank <= {seed_rank} per sector: {} new seeds over {} sectors, {new_equations} new equations of {equations}",
+                    targets.len(),
+                    seeds.len(),
+                    sectors.len()
+                ))?;
+            } else {
+                emit(format!(
+                    "envelope: eliminating {} targets over dots <= {seed_dots}, rank <= {seed_rank}: {} seeds over {} sectors, {equations} equations",
+                    targets.len(),
+                    seeds.len(),
+                    sectors.len()
+                ))?;
+            }
         }
-        let mut modular = IncrementalEnvelope::new(parameters.clone());
+        if !per_sector {
+            envelope = None;
+        }
+        let modular = envelope.get_or_insert_with(|| IncrementalEnvelope::new(parameters.clone()));
         if let Err(reason) = modular.extend(&cx, seeds)? {
             return Ok(Outcome::Declined(reason));
         }
-        let modular = &modular;
+        if per_sector {
+            solved = Some(budgets.iter().map(|b| Some(*b)).collect());
+        }
+        let modular = &*modular;
         let eliminated = started.elapsed();
         let unknowns = modular.unknowns();
         // The targets' expansions at the modular point.
@@ -1627,8 +1658,9 @@ pub(super) fn reduce<const N: usize>(
         }
         let budget_of = |p: &[i16; N]| budgets[index_of[&p.map(|n| n > 0)]];
         // Leaves that are no seed (a row reached them from inside the box),
-        // in any sector, and leaves of a target's own sector on a nonzero
-        // face of the box, whose own rows reach outside it.
+        // in any sector, and leaves of a target's own sector (of any sector
+        // with `per_sector`) on a nonzero face of the box, whose own rows
+        // reach outside it.
         let outside: Vec<[i16; N]> = leaf_powers
             .iter()
             .filter(|p| {
@@ -1645,28 +1677,45 @@ pub(super) fn reduce<const N: usize>(
         };
         let boundary: Vec<[i16; N]> = leaf_powers
             .iter()
-            .filter(|p| tops.contains(&p.map(|n| n > 0)))
+            .filter(|p| per_sector || tops.contains(&p.map(|n| n > 0)))
             .filter(|p| on_face(p))
             .copied()
             .collect();
         if checked.is_none() && !(outside.is_empty() && boundary.is_empty()) && widenings < options.widenings {
             let mut next = budgets.clone();
-            let dots_face = seed_dots > 0;
-            let rank_face = seed_rank > 0;
-            let more_dots = outside.iter().any(|p| weight(p).1 > seed_dots)
-                || (dots_face && boundary.iter().any(|p| weight(p).1 == seed_dots));
-            let more_rank = outside.iter().any(|p| weight(p).2 > seed_rank)
-                || (rank_face && boundary.iter().any(|p| weight(p).2 == seed_rank));
-            for b in &mut next {
-                *b = (b.0 + usize::from(more_dots), b.1 + usize::from(more_rank));
+            if per_sector {
+                // Only the sectors of these leaves grow, each as far as its
+                // leaves need: the leaf one dot (rank) inside.
+                for p in outside.iter().chain(&boundary) {
+                    let (_, dots, rank) = weight(p);
+                    let (d, r) = &mut next[index_of[&p.map(|n| n > 0)]];
+                    if dots > *d || (*d > 0 && dots == *d) {
+                        *d = (*d).max(dots + 1);
+                    }
+                    if rank > *r || (*r > 0 && rank == *r) {
+                        *r = (*r).max(rank + 1);
+                    }
+                }
+            } else {
+                let dots_face = seed_dots > 0;
+                let rank_face = seed_rank > 0;
+                let more_dots = outside.iter().any(|p| weight(p).1 > seed_dots)
+                    || (dots_face && boundary.iter().any(|p| weight(p).1 == seed_dots));
+                let more_rank = outside.iter().any(|p| weight(p).2 > seed_rank)
+                    || (rank_face && boundary.iter().any(|p| weight(p).2 == seed_rank));
+                for b in &mut next {
+                    *b = (b.0 + usize::from(more_dots), b.1 + usize::from(more_rank));
+                }
             }
             let equations = seed_count(sectors, &next) * templates;
             let example = outside.first().or(boundary.first()).expect("a leaf");
             if equations <= options.max_equations as u128 {
+                let grown = next.iter().zip(&budgets).filter(|(a, b)| a != b).count();
                 emit(format!(
-                    "envelope widened from dots <= {seed_dots}, rank <= {seed_rank}: {} leaves lie outside the box and {} on its face in the targets' sectors, e.g. {example:?}; the next box has {equations} equations",
+                    "envelope widened from dots <= {seed_dots}, rank <= {seed_rank}: {} leaves lie outside the box and {} on its face in the targets' sectors, e.g. {example:?}; the next box has {equations} equations{}",
                     outside.len(),
                     boundary.len(),
+                    if per_sector { format!(" ({grown} sectors grow)") } else { String::new() },
                 ))?;
                 widenings += 1;
                 budgets = next;
@@ -1681,19 +1730,30 @@ pub(super) fn reduce<const N: usize>(
         }
         // A leaf is kept as a master only if one more dot does not reduce it
         // either: derivatives add dots, and a leaf a larger box reduces would
-        // otherwise bring its derivatives into the basis too.
+        // otherwise bring its derivatives into the basis too. With
+        // `per_sector` the dot is added only in the leaves' sectors and their
+        // subsectors: rows of other sectors' seeds cannot reach them.
         if options.masters && checked.is_none() {
             let mut next = budgets.clone();
-            for b in &mut next {
-                b.0 += 1;
+            let leaf_sectors: HashSet<[bool; N]> = leaf_powers.iter().map(|p| p.map(|n| n > 0)).collect();
+            for (index, sector) in sectors.iter().enumerate() {
+                let below = |top: &[bool; N]| (0..N).all(|a| !sector[a] || top[a]);
+                if !per_sector || leaf_sectors.iter().any(below) {
+                    next[index].0 += 1;
+                }
             }
             let equations = seed_count(sectors, &next) * templates;
             checked = Some(HashSet::new());
             let (check_dots, _) = bounds(&next);
             if equations <= options.max_equations as u128 {
                 emit(format!(
-                    "envelope: checking its {} leaves against dots <= {check_dots}, rank <= {seed_rank} ({equations} equations) before keeping any as masters",
+                    "envelope: checking its {} leaves against dots <= {check_dots}, rank <= {seed_rank} ({equations} equations{}) before keeping any as masters",
                     leaf_powers.len(),
+                    if per_sector {
+                        format!(", {} new in {} sectors", seed_count(sectors, &next) * templates - seed_count(sectors, &budgets) * templates, next.iter().zip(&budgets).filter(|(a, b)| a != b).count())
+                    } else {
+                        String::new()
+                    },
                 ))?;
                 checked = Some(leaf_powers.iter().copied().collect());
                 budgets = next;
@@ -1753,7 +1813,8 @@ pub(super) fn reduce<const N: usize>(
         let mut summary = String::new();
         let _ = write!(
             summary,
-            "envelope dots <= {seed_dots}, rank <= {seed_rank}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) from {} exact rows; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s (pivots {:.1} s, {} row operations, {}% in parallel), exact rows {:.1} s",
+            "envelope dots <= {seed_dots}, rank <= {seed_rank}{}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) from {} exact rows; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s (pivots {:.1} s, {} row operations, {}% in parallel), exact rows {:.1} s",
+            if per_sector { " per sector" } else { "" },
             targets.len(),
             modular.seeds.len(),
             sectors.len(),
@@ -1767,7 +1828,7 @@ pub(super) fn reduce<const N: usize>(
             leaf_powers.len(),
             outside.len(),
             boundary.len(),
-            eliminated.as_secs_f64(),
+            if per_sector { (started + eliminated - started_all).as_secs_f64() } else { eliminated.as_secs_f64() },
             modular.pivoting.as_secs_f64(),
             operations,
             (100 * statistics.operations[0]).checked_div(operations).unwrap_or(0),

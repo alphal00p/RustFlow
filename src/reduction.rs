@@ -189,6 +189,15 @@ pub struct EnvelopeOptions {
     /// flow remain exact, the basis is larger than it need be. Off by
     /// default.
     pub masters: bool,
+    /// Bounds on dots and rank per sector: a box is widened only in the
+    /// sectors of the leaves outside it or on a nonzero face of it (in any
+    /// sector), the `masters` check adds its dot only in the leaves' sectors
+    /// and their subsectors, and each later box eliminates only its new
+    /// seeds' rows on top of the box before. The leaves and the target
+    /// reductions are those of one elimination of the final box; the rules
+    /// (its intermediate pivots) may differ. Off by default; off, the
+    /// identity is unchanged.
+    pub per_sector: bool,
 }
 impl Default for EnvelopeOptions {
     fn default() -> Self {
@@ -198,6 +207,7 @@ impl Default for EnvelopeOptions {
             widenings: 0,
             max_equations: 8_000_000,
             masters: false,
+            per_sector: false,
         }
     }
 }
@@ -210,6 +220,9 @@ impl EnvelopeOptions {
         );
         if self.masters {
             tag.push_str(",masters");
+        }
+        if self.per_sector {
+            tag.push_str(",per-sector");
         }
         tag
     }
