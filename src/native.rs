@@ -1368,57 +1368,6 @@ fn solve<const N: usize>(
         SourceSystem::<N>::from_family_with_lorentz(&family.family, options.include_lorentz).ok()
     };
     let mut parametric_banks = BTreeMap::new();
-    let phase = std::time::Instant::now();
-    let mut symmetry_bank = if options.symmetry_rules {
-        context.cancellation.check()?;
-        let started = std::time::Instant::now();
-        let mut bank = symmetry::Bank::discover(
-            &family.family,
-            original.physical_propagators,
-            symmetry::Limits::default(),
-        );
-        context.emit(Progress::SymmetryReduction {
-            candidates: bank.statistics.candidates,
-            automorphisms: bank.statistics.automorphisms,
-            applied: 0,
-            uncovered: 0,
-            transport_failures: 0,
-            search_limited: bank.statistics.search_limited,
-            elapsed_ms: started.elapsed().as_millis(),
-        })?;
-        // Cut families keep the automorphisms only: a route may not leave the
-        // sectors that contain every cut line.
-        if cuts.is_none() && !symmetry::census_can_route(original.physical_propagators, &zero) {
-            context.emit(Progress::Stage {
-                name: "sector census skipped: no two nonzero sectors have the same number of lines"
-                    .into(),
-            })?;
-        } else if cuts.is_none() {
-            let started = std::time::Instant::now();
-            let census = bank.route_sectors(
-                &family.family,
-                original.physical_propagators,
-                &analyzer,
-                &|| context.cancellation.is_cancelled(),
-            );
-            context.cancellation.check()?;
-            context.emit(Progress::Stage {
-                name: match census {
-                    Ok(()) => format!(
-                        "sector census: {} nonzero sectors in {} classes in {} ms",
-                        bank.statistics.census_sectors,
-                        bank.statistics.census_classes,
-                        started.elapsed().as_millis()
-                    ),
-                    Err(reason) => format!("sector census unavailable: {reason}"),
-                },
-            })?;
-        }
-        Some(bank)
-    } else {
-        None
-    };
-    times.census_ms = phase.elapsed().as_millis();
     let pool = if options.native_workers > 1 {
         Some(
             rayon::ThreadPoolBuilder::new()
@@ -1436,6 +1385,120 @@ fn solve<const N: usize>(
     } else {
         None
     };
+    // Independent pure jobs of this solve (census shards, envelope boxes):
+    // the native pool where there is one. Within a fit the other samples
+    // wait for this build without running offered work, so these get one
+    // process-wide pool of the fit's size instead.
+    let run_parallel = |n: usize, f: &(dyn Fn(usize) + Sync)| match (
+        &pool,
+        envelope_pool(dags.as_ref().map_or(0, |d| d.helpers())),
+    ) {
+        (Some(pool), _) | (None, Some(pool)) => {
+            pool.install(|| (0..n).into_par_iter().for_each(f));
+        }
+        (None, None) => (0..n).for_each(f),
+    };
+    let phase = std::time::Instant::now();
+    let mut symmetry_bank = if options.symmetry_rules {
+        context.cancellation.check()?;
+        let started = std::time::Instant::now();
+        // The bank depends on the family, its physical lines, the zero census
+        // (which sectors the census declares) and the rule set; cut families
+        // are never cached.
+        let bank_key = cuts.is_none().then(|| {
+            let mut zero_bytes = Vec::with_capacity(zero.len() * N);
+            for sector in zero.iter() {
+                zero_bytes.extend(sector.iter().map(|&a| u8::from(a)));
+            }
+            front_key(
+                "bank",
+                &format!(
+                    "{}\0{}\0{}\0limits-default-v1",
+                    original.physical_propagators,
+                    blake3::hash(&zero_bytes).to_hex(),
+                    symmetry::IDENTITY
+                ),
+            )
+        });
+        let cached = bank_key
+            .as_ref()
+            .zip(family_cache.as_ref())
+            .and_then(|(key, cache)| cache.get::<symmetry::Bank>(key));
+        if let Some(cached) = cached {
+            let bank = cached.fresh();
+            context.emit(Progress::SymmetryReduction {
+                candidates: bank.statistics.candidates,
+                automorphisms: bank.statistics.automorphisms,
+                applied: 0,
+                uncovered: 0,
+                transport_failures: 0,
+                search_limited: bank.statistics.search_limited,
+                elapsed_ms: 0,
+            })?;
+            context.emit(Progress::Stage {
+                name: format!(
+                    "sector census: {} nonzero sectors in {} classes, cached for the family",
+                    bank.statistics.census_sectors, bank.statistics.census_classes,
+                ),
+            })?;
+            Some(bank)
+        } else {
+            let mut bank = symmetry::Bank::discover(
+                &family.family,
+                original.physical_propagators,
+                symmetry::Limits::default(),
+            );
+            context.emit(Progress::SymmetryReduction {
+                candidates: bank.statistics.candidates,
+                automorphisms: bank.statistics.automorphisms,
+                applied: 0,
+                uncovered: 0,
+                transport_failures: 0,
+                search_limited: bank.statistics.search_limited,
+                elapsed_ms: started.elapsed().as_millis(),
+            })?;
+            // Cut families keep the automorphisms only: a route may not leave the
+            // sectors that contain every cut line.
+            if cuts.is_none() && !symmetry::census_can_route(original.physical_propagators, &zero) {
+                context.emit(Progress::Stage {
+                    name: "sector census skipped: no two nonzero sectors have the same number of lines"
+                        .into(),
+                })?;
+            } else if cuts.is_none() {
+                let started = std::time::Instant::now();
+                // The analyzer decisions made above stand in for the census's
+                // own 2^lines pass; the shards run concurrently (A1).
+                let census = bank.route_sectors_sharded(
+                    &family.family,
+                    original.physical_propagators,
+                    &zero_census.inconclusive,
+                    &run_parallel,
+                    &|| context.cancellation.is_cancelled(),
+                );
+                context.cancellation.check()?;
+                context.emit(Progress::Stage {
+                    name: match census {
+                        Ok(shards) => format!(
+                            "sector census: {} nonzero sectors in {} classes in {} ms ({shards} shards)",
+                            bank.statistics.census_sectors,
+                            bank.statistics.census_classes,
+                            started.elapsed().as_millis()
+                        ),
+                        Err(reason) => format!("sector census unavailable: {reason}"),
+                    },
+                })?;
+            }
+            // A cancelled census returned above; any other outcome is a
+            // deterministic function of the key.
+            if let (Some(key), Some(cache)) = (bank_key, &family_cache) {
+                cache.insert(key, Arc::new(bank.fresh()));
+            }
+            Some(bank)
+        }
+    } else {
+        None
+    };
+    times.census_ms = phase.elapsed().as_millis();
     let shared = dags
         .as_ref()
         .map_or_else(parallel::Workers::default, |dags| {

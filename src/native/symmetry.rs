@@ -8,6 +8,7 @@
 //! exhausted search, or transport limit leaves the ordinary reducer available.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustred::algebra::{Coefficient, CoefficientContext};
@@ -89,13 +90,80 @@ pub(super) struct Statistics {
 /// written with another rule set is not reused.
 pub(super) const IDENTITY: &str = "symmetry-v1/sector-routes-v1";
 
+/// The verified automorphisms and the sector census of one family, with the
+/// statistics of one solve's use of them. Cloning shares the maps and the
+/// census (immutable once discovered) and keeps the statistics, so a bank
+/// cached per family serves every later solve of the family
+/// ([`Self::fresh`] restarts the per-solve counters).
+#[derive(Clone)]
 pub(super) struct Bank {
     fingerprint: String,
     arity: usize,
-    maps: Vec<Prepared>,
+    maps: Arc<Vec<Prepared>>,
     expansion: ExpansionLimits,
-    census: Option<SectorSymmetryCensus>,
+    /// The census, as one or more shards over disjoint sets of sectors (see
+    /// [`Bank::route_sectors_sharded`]); empty without a census.
+    census: Arc<Vec<SectorSymmetryCensus>>,
     pub statistics: Statistics,
+}
+
+/// The shard of a sector: the multiset of its lines' exact (constant, power
+/// shift) labels over the support RustRed's census uses for it (the raw mask
+/// plus every power-shifted slot).
+///
+/// Two sectors of different shards are never routed onto one another by
+/// [`SectorSymmetryCensus::discover`]: a sector is matched only against class
+/// representatives with an equal canonical support key, and that key is the
+/// canonical colored graph of the support, with one `Center` vertex per
+/// support line colored by `(mass, diagonal, shift)` (RustRed
+/// `sector::symmetry::discovery::signed_graph`). Equal graphs have equal
+/// multisets of vertex colors, so equal numbers of support lines and, per
+/// exact `(mass, shift)` value, equally many lines. For a family without
+/// external momenta the line mass is exactly the denominator's constant
+/// (`line_mass` subtracts only the external part of its momentum square), so
+/// the label of a slot is a function of its color and equal keys follow. With
+/// external momenta the mass depends on the line's momentum row, so every
+/// slot gets one label and only the support line count is compared.
+///
+/// The census of a set of sectors closed under "same canonical key" equals
+/// the restriction of the census of all sectors: every lookup in its class
+/// loop (`by_key`) and every match touches only sectors of the same key, the
+/// shared discovery cache memoizes deterministic per-slot and per-mask values,
+/// and the representative policy orders a subset in the same relative order.
+pub(super) fn shard_labels(family: &IntegralFamily) -> Vec<usize> {
+    let arity = family.denominator_count();
+    if family.external_count() != 0 {
+        return vec![0; arity];
+    }
+    let denominators = family.denominators();
+    let shifts = family.power_shifts();
+    let mut labels = Vec::with_capacity(arity);
+    for slot in 0..arity {
+        let label = (0..slot)
+            .find(|&earlier| {
+                denominators[earlier].constant() == denominators[slot].constant()
+                    && shifts[earlier] == shifts[slot]
+            })
+            .map_or(slot, |earlier| labels[earlier]);
+        labels.push(label);
+    }
+    labels
+}
+
+/// The shard key of `sector` under `labels` ([`shard_labels`]): sorted
+/// (label, line count) pairs over the raw mask plus the power-shifted slots.
+pub(super) fn shard_key(
+    family: &IntegralFamily,
+    labels: &[usize],
+    sector: &[bool],
+) -> Vec<(usize, usize)> {
+    let mut counts = BTreeMap::new();
+    for (slot, &active) in sector.iter().enumerate() {
+        if active || !family.power_shifts()[slot].is_zero() {
+            *counts.entry(labels[slot]).or_insert(0usize) += 1;
+        }
+    }
+    counts.into_iter().collect()
 }
 
 /// Largest physical line count whose subsectors the sector census ranks: the
@@ -147,9 +215,9 @@ impl Bank {
         let mut bank = Self {
             fingerprint: family.fingerprint().to_owned(),
             arity: family.denominator_count(),
-            maps: Vec::new(),
+            maps: Arc::new(Vec::new()),
             expansion: limits.expansion,
-            census: None,
+            census: Arc::new(Vec::new()),
             statistics: Statistics::default(),
         };
         if physical > bank.arity
@@ -174,6 +242,7 @@ impl Bank {
         let Ok(root) = Mask::try_new((0..bank.arity).map(|i| i < physical)) else {
             return bank;
         };
+        let mut maps = Vec::new();
         for candidate in candidates.maps {
             bank.statistics.candidates += 1;
             let Ok(map) = symmetry::verify(family, &target, candidate, limits.verification) else {
@@ -199,9 +268,10 @@ impl Bank {
                 root.clone(),
                 limits.expansion,
             ) {
-                bank.maps.push(prepared);
+                maps.push(prepared);
             }
         }
+        bank.maps = Arc::new(maps);
         bank.statistics.automorphisms = bank.maps.len();
         bank
     }
@@ -219,6 +289,11 @@ impl Bank {
     /// finds nothing, and equivalent subsectors are otherwise searched one by
     /// one: D1992's 160 nonzero sectors form 66 classes. A failed or
     /// cancelled census leaves the bank as it was and says why.
+    ///
+    /// This serial reference runs RustRed's own `2^lines` analyzer pass;
+    /// solves use [`Self::route_sectors_sharded`] with the analyzer decisions
+    /// they already made.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn route_sectors(
         &mut self,
         family: &IntegralFamily,
@@ -226,6 +301,29 @@ impl Bank {
         analyzer: &Analyzer,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        let (copy, options) = self.census_options(family, physical)?;
+        let top = Mask::try_new((0..self.arity).map(|i| i < physical))
+            .map_err(|e| e.to_string())?;
+        let control = SectorSymmetryCensusControl {
+            cancelled: Some(cancelled),
+            progress: None,
+        };
+        let census =
+            SectorSymmetryCensus::discover_subsectors(Arc::new(copy), &top, analyzer, options, &control)
+                .map_err(|e| e.to_string())?;
+        self.statistics.census_sectors = census.statistics().declared_sectors;
+        self.statistics.census_classes = census.statistics().classes;
+        self.census = Arc::new(vec![census]);
+        Ok(())
+    }
+
+    /// The census family copy and options: the representative order lists
+    /// every subsector of the physical top sector, easiest first.
+    fn census_options(
+        &self,
+        family: &IntegralFamily,
+        physical: usize,
+    ) -> Result<(IntegralFamily, SectorSymmetryCensusOptions), String> {
         if physical == 0 || physical > self.arity {
             return Err(format!("{physical} physical lines of {}", self.arity));
         }
@@ -235,8 +333,6 @@ impl Bank {
             ));
         }
         let copy = rebuilt(family).ok_or("the family could not be rebuilt")?;
-        let top = Mask::try_new((0..self.arity).map(|i| i < physical))
-            .map_err(|e| e.to_string())?;
         // Easiest first: at the first slot where two sectors of equal line
         // count differ, the default order ranks the one with the line harder.
         let mut preferred = (0..1usize << physical)
@@ -253,17 +349,108 @@ impl Bank {
             representative: RepresentativePolicy::Preferred(preferred.into()),
             ..Default::default()
         };
-        let control = SectorSymmetryCensusControl {
-            cancelled: Some(cancelled),
-            progress: None,
-        };
-        let census =
-            SectorSymmetryCensus::discover_subsectors(Arc::new(copy), &top, analyzer, options, &control)
-                .map_err(|e| e.to_string())?;
-        self.statistics.census_sectors = census.statistics().declared_sectors;
-        self.statistics.census_classes = census.statistics().classes;
-        self.census = Some(census);
-        Ok(())
+        Ok((copy, options))
+    }
+
+    /// [`Self::route_sectors`] from the analyzer decisions a solve already
+    /// made, in parallel shards.
+    ///
+    /// `nonzero` lists exactly the nonempty subsectors of the physical top
+    /// sector that the family's unrestricted analyzer left inconclusive: the
+    /// sectors `discover_subsectors` declares after its own analyzer pass,
+    /// which is not repeated here. They are split into shards by
+    /// [`shard_key`], which no verified route crosses, and each shard is
+    /// classified by RustRed's public [`SectorSymmetryCensus::discover`] with
+    /// the same global representative order. The members, classes,
+    /// representatives and routes therefore equal the serial census (tested
+    /// against it); only the diagnostic skip list is split by shard.
+    ///
+    /// `run(n, f)` calls `f(0..n)`, possibly concurrently. The first error
+    /// in shard order is returned and leaves the bank as it was.
+    pub fn route_sectors_sharded<const N: usize>(
+        &mut self,
+        family: &IntegralFamily,
+        physical: usize,
+        nonzero: &[[bool; N]],
+        run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<usize, String> {
+        if N != self.arity {
+            return Err(format!("{N} slots for a family of {}", self.arity));
+        }
+        let (copy, options) = self.census_options(family, physical)?;
+        if let Some(outside) = nonzero
+            .iter()
+            .find(|sector| sector[physical..].iter().any(|&a| a) || !sector.iter().any(|&a| a))
+        {
+            return Err(format!("{outside:?} is not a nonempty physical subsector"));
+        }
+        let labels = shard_labels(&copy);
+        let mut shards: Vec<Vec<Mask>> = Vec::new();
+        let mut index = BTreeMap::<Vec<(usize, usize)>, usize>::new();
+        for sector in nonzero {
+            let key = shard_key(&copy, &labels, sector);
+            let next = shards.len();
+            let shard = *index.entry(key).or_insert(next);
+            if shard == next {
+                shards.push(Vec::new());
+            }
+            shards[shard].push(Mask::try_new(sector.iter().copied()).map_err(|e| e.to_string())?);
+        }
+        // Largest first, so the longest shard starts at once.
+        shards.sort_by_key(|shard| std::cmp::Reverse(shard.len()));
+        let copy = Arc::new(copy);
+        let results = std::sync::Mutex::new(
+            (0..shards.len()).map(|_| None).collect::<Vec<Option<Result<SectorSymmetryCensus, String>>>>(),
+        );
+        run(shards.len(), &|shard| {
+            let control = SectorSymmetryCensusControl {
+                cancelled: Some(cancelled),
+                progress: None,
+            };
+            let census = SectorSymmetryCensus::discover(
+                Arc::clone(&copy),
+                shards[shard].iter().cloned(),
+                options.clone(),
+                &control,
+            )
+            .map_err(|e| e.to_string());
+            if let Ok(mut results) = results.lock() {
+                results[shard] = Some(census);
+            }
+        });
+        let results = results.into_inner().map_err(|_| "a census shard panicked".to_owned())?;
+        let mut censuses = Vec::with_capacity(results.len());
+        for result in results {
+            censuses.push(result.ok_or("a census shard did not run")??);
+        }
+        self.statistics.census_sectors = censuses.iter().map(|c| c.statistics().declared_sectors).sum();
+        self.statistics.census_classes = censuses.iter().map(|c| c.statistics().classes).sum();
+        let count = censuses.len();
+        self.census = Arc::new(censuses);
+        Ok(count)
+    }
+
+    /// This bank with its per-solve counters restarted (discovery and census
+    /// statistics kept), sharing its maps and census.
+    pub fn fresh(&self) -> Self {
+        let mut bank = self.clone();
+        bank.statistics.applied = 0;
+        bank.statistics.missed = 0;
+        bank.statistics.transport_failures = 0;
+        bank.statistics.routed = 0;
+        bank
+    }
+
+    /// The census shard declaring `sector` and its member, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn member(
+        &self,
+        sector: &Mask,
+    ) -> Option<(&SectorSymmetryCensus, &rustred::sector::symmetry::SectorSymmetryMember)> {
+        self.census
+            .iter()
+            .find_map(|census| census.member(sector).map(|member| (census, member)))
     }
 
     /// Return a complete exact identity or no rule. Partial transport results,
@@ -294,7 +481,8 @@ impl Bank {
         }
         let lhs = Integral::numeric(powers).ok()?;
         let key = IntegralKey::try_new(powers.map(i64::from)).ok()?;
-        for map in &self.maps {
+        let maps = Arc::clone(&self.maps);
+        for map in maps.iter() {
             let transported = match map.transport(&key, self.expansion) {
                 Ok(value) => value,
                 Err(_) => {
@@ -325,8 +513,11 @@ impl Bank {
                 return Some(terms);
             }
         }
-        let census = self.census.as_ref()?;
-        let member = census.member(&Mask::try_new(powers.iter().map(|&p| p > 0)).ok()?)?;
+        let shards = Arc::clone(&self.census);
+        let mask = Mask::try_new(powers.iter().map(|&p| p > 0)).ok()?;
+        let (census, member) = shards
+            .iter()
+            .find_map(|census| census.member(&mask).map(|member| (census, member)))?;
         if member.is_representative() {
             return None;
         }
@@ -976,5 +1167,306 @@ mod tests {
         };
         let overflow = [1, 0, 0, -64, 1, 0, 1, 0, -1];
         assert!(bank.apply(&family, overflow, &order(overflow)).is_none());
+    }
+
+    /// A five-loop vacuum family from an oriented edge list: chords of a BFS
+    /// spanning tree carry the loop momenta, `masses[e]` is line `e`'s
+    /// constant, the lines in `shifted` get the auxiliary mass `eta`, and
+    /// irreducible numerators `(l_i +- l_j)^2` complete the fifteen slots.
+    fn five_loop_family(
+        name: &str,
+        vertices: usize,
+        edges: &[(usize, usize)],
+        masses: &[i64],
+        shifted: Vec<usize>,
+    ) -> IntegralFamily {
+        let loops = edges.len() + 1 - vertices;
+        assert_eq!(loops, 5);
+        // BFS tree.
+        let mut parent = vec![None; vertices];
+        let mut seen = vec![false; vertices];
+        seen[0] = true;
+        let mut queue = std::collections::VecDeque::from([0usize]);
+        let mut tree = vec![false; edges.len()];
+        while let Some(v) = queue.pop_front() {
+            for (e, &(a, b)) in edges.iter().enumerate() {
+                let w = if a == v { b } else if b == v { a } else { continue };
+                if !seen[w] {
+                    seen[w] = true;
+                    parent[w] = Some((v, e));
+                    tree[e] = true;
+                    queue.push_back(w);
+                }
+            }
+        }
+        let mut momenta = vec![vec![0i64; loops]; edges.len()];
+        let path_to_root = |mut v: usize| {
+            let mut path = Vec::new();
+            while let Some((p, e)) = parent[v] {
+                path.push((v, p, e));
+                v = p;
+            }
+            path
+        };
+        for (k, (c, &(u, v))) in edges.iter().enumerate().filter(|(e, _)| !tree[*e]).enumerate() {
+            momenta[c][k] = 1;
+            // l_k flows u -> v on the chord and back v -> u through the tree:
+            // v -> root, then root -> u.
+            for (from, to, e) in path_to_root(v) {
+                momenta[e][k] += if edges[e] == (from, to) { 1 } else { -1 };
+            }
+            for (from, to, e) in path_to_root(u) {
+                // traversed to -> from on the way root -> u
+                momenta[e][k] += if edges[e] == (to, from) { 1 } else { -1 };
+            }
+        }
+        let quadratic = |v: &[i64]| {
+            let mut q = Vec::new();
+            for i in 0..loops {
+                for j in i..loops {
+                    q.push(if i == j { v[i] * v[i] } else { 2 * v[i] * v[j] });
+                }
+            }
+            q
+        };
+        let rank = |rows: &[Vec<i64>]| {
+            let mut m = rows
+                .iter()
+                .map(|r| r.iter().map(|&x| Rational::from(x)).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            let mut rank = 0;
+            for col in 0..15 {
+                let Some(p) = (rank..m.len()).find(|&r| !m[r][col].is_zero()) else {
+                    continue;
+                };
+                m.swap(rank, p);
+                for r in 0..m.len() {
+                    if r != rank && !m[r][col].is_zero() {
+                        let f = &m[r][col] / &m[rank][col];
+                        let pivot = m[rank].clone();
+                        for (x, y) in m[r].iter_mut().zip(pivot) {
+                            *x = &*x - &(&f * &y);
+                        }
+                    }
+                }
+                rank += 1;
+            }
+            rank
+        };
+        let mut forms = momenta.iter().map(|m| quadratic(m)).collect::<Vec<_>>();
+        assert_eq!(rank(&forms), edges.len(), "lines must be independent");
+        let mut numerators = Vec::new();
+        'search: for i in 0..loops {
+            for j in i + 1..loops {
+                for sign in [1, -1] {
+                    let v: Vec<i64> = (0..loops)
+                        .map(|k| i64::from(k == i) + if k == j { sign } else { 0 })
+                        .collect();
+                    let mut trial = forms.clone();
+                    trial.push(quadratic(&v));
+                    if rank(&trial) == trial.len() {
+                        forms = trial;
+                        numerators.push(v);
+                        if forms.len() == 15 {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(forms.len(), 15);
+        let mut propagators = momenta
+            .iter()
+            .zip(masses)
+            .map(|(m, &mass)| crate::Propagator::quadratic(m, &[], Atom::num(mass), &[]).unwrap())
+            .collect::<Vec<_>>();
+        propagators.extend(
+            numerators
+                .iter()
+                .map(|v| crate::Propagator::quadratic(v, &[], Atom::num(0), &[]).unwrap()),
+        );
+        let family = crate::IntegralFamily {
+            name: name.into(),
+            loops: (1..=5).map(|i| format!("l{i}")).collect(),
+            external: vec![],
+            external_gram: vec![],
+            propagators,
+            physical_propagators: edges.len(),
+            epsilon: symbol!("symmetry_tests::eps_shards"),
+            dimension: 4,
+        };
+        let family = if shifted.is_empty() {
+            family
+        } else {
+            family
+                .deform(
+                    symbol!("symmetry_tests::eta_shards"),
+                    &crate::MassMode::Propagators(shifted),
+                )
+                .unwrap()
+                .0
+        };
+        family
+            .convert_at_epsilon(Some(&Rational::from((1, 13))))
+            .unwrap()
+            .family
+    }
+
+    /// The sectors `solve` hands the sharded census: nonempty physical
+    /// subsectors the unrestricted analyzer leaves inconclusive.
+    fn inconclusive<const N: usize>(family: &IntegralFamily, physical: usize) -> Vec<[bool; N]> {
+        let analyzer = Analyzer::try_unrestricted(family).unwrap();
+        (1usize..1 << physical)
+            .map(|bits| std::array::from_fn::<bool, N, _>(|i| i < physical && bits & (1 << i) != 0))
+            .filter(|sector| {
+                matches!(
+                    analyzer.analyze(&Mask::try_new(*sector).unwrap()).unwrap(),
+                    rustred::sector::zero::Decision::Inconclusive(_)
+                )
+            })
+            .collect()
+    }
+
+    /// The sharded census from the solve's analyzer decisions equals RustRed's
+    /// serial `discover_subsectors`: the same declared sectors, the same
+    /// class of every member and representative, and the same exact
+    /// transport of concrete integrals (with dots and numerators) and the
+    /// same installed rules.
+    fn assert_sharded_census_equals_serial(family: &IntegralFamily, physical: usize) -> usize {
+        use rayon::prelude::*;
+        let analyzer = Analyzer::try_unrestricted(family).unwrap();
+        let mut serial = Bank::discover(family, physical, Limits::default());
+        serial.route_sectors(family, physical, &analyzer, &|| false).unwrap();
+        let nonzero = inconclusive::<15>(family, physical);
+        let mut sharded = Bank::discover(family, physical, Limits::default());
+        let shards = sharded
+            .route_sectors_sharded(
+                family,
+                physical,
+                &nonzero,
+                &|n, f| (0..n).into_par_iter().for_each(f),
+                &|| false,
+            )
+            .unwrap();
+        let serial_census = Arc::clone(&serial.census);
+        let reference = &serial_census[0];
+        assert_eq!(sharded.statistics.census_sectors, reference.statistics().declared_sectors);
+        assert_eq!(sharded.statistics.census_classes, reference.statistics().classes);
+        let declared = reference.members().map(|m| m.sector().clone()).collect::<Vec<_>>();
+        let mut ours = nonzero.iter().map(|s| Mask::try_new(*s).unwrap()).collect::<Vec<_>>();
+        ours.sort();
+        assert_eq!(declared, ours, "declared sectors");
+        let mut routed = 0;
+        for member in reference.members() {
+            let (_, shard_member) = sharded.member(member.sector()).expect("member in a shard");
+            assert_eq!(member.is_representative(), shard_member.is_representative());
+            assert_eq!(member.representative(), shard_member.representative());
+            assert_eq!(member.canonical_key(), shard_member.canonical_key());
+            routed += usize::from(!member.is_representative());
+            // Concrete keys: the corner, a dot on the first line, and a
+            // numerator on the first irreducible slot.
+            let active = member.sector().active_bits().to_vec();
+            let first = active.iter().position(|&a| a).unwrap();
+            let corner: [i16; 15] = std::array::from_fn(|i| i16::from(active[i]));
+            let mut dotted = corner;
+            dotted[first] = 2;
+            let mut numerator = corner;
+            numerator[physical] = -1;
+            for powers in [corner, dotted, numerator] {
+                let key = IntegralKey::try_new(powers.map(i64::from)).unwrap();
+                let (shard, _) = sharded.member(member.sector()).unwrap();
+                let a = reference.transport_to_representative(&key).unwrap();
+                let b = shard.transport_to_representative(&key).unwrap();
+                let terms = |t: &rustred::sector::symmetry::integral_transport::TransportedIntegral| {
+                    t.terms()
+                        .iter()
+                        .map(|e| (e.key().powers().to_vec(), e.coefficient().clone()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(terms(&a), terms(&b), "{powers:?}");
+                let order = order(powers);
+                let x = serial.apply(family, powers, &order);
+                let y = sharded.apply(family, powers, &order);
+                assert_eq!(x.is_some(), y.is_some(), "{powers:?}");
+                if let (Some(x), Some(y)) = (x, y) {
+                    let flat = |t: Vec<Term<15, Coefficient>>| {
+                        t.into_iter()
+                            .map(|t| (t.integral.powers().map(|p| p.value()), t.coefficient))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(flat(x), flat(y), "{powers:?}");
+                }
+            }
+        }
+        assert_eq!(serial.statistics.routed, sharded.statistics.routed);
+        assert!(routed > 0, "the family has equivalent sectors");
+        shards
+    }
+
+    /// Multi-mass five-loop wheel (10 lines, hub and five spokes), with the
+    /// auxiliary mass on two lines.
+    #[test]
+    fn sharded_census_equals_serial_on_a_multi_mass_five_loop_wheel() {
+        let mut edges = (1..=5).map(|i| (0, i)).collect::<Vec<_>>();
+        edges.extend((1..=5).map(|i| (i, i % 5 + 1)));
+        let masses = [-1, -1, -1, -1, -1, 0, -2, 0, -2, 0];
+        let family = five_loop_family("shards_wheel", 6, &edges, &masses, vec![0, 5]);
+        let shards = assert_sharded_census_equals_serial(&family, 10);
+        assert!(shards > 1, "{shards} shards");
+    }
+
+    /// The same without eta, all masses equal on the spokes and the rim
+    /// split in two masses: line counts alone would merge shards that the
+    /// mass labels keep apart.
+    #[test]
+    fn sharded_census_equals_serial_on_a_two_mass_five_loop_wheel() {
+        let mut edges = (1..=5).map(|i| (0, i)).collect::<Vec<_>>();
+        edges.extend((1..=5).map(|i| (i, i % 5 + 1)));
+        let masses = [-1, -1, -1, -1, -1, -3, -3, -3, -3, -3];
+        let family = five_loop_family("shards_wheel_two", 6, &edges, &masses, vec![]);
+        let labels = shard_labels(&family);
+        assert_eq!(labels[..10], [0, 0, 0, 0, 0, 5, 5, 5, 5, 5]);
+        assert!(assert_sharded_census_equals_serial(&family, 10) > 1);
+    }
+
+    /// Nine lines (K5 without one edge) with three masses.
+    #[test]
+    fn sharded_census_equals_serial_on_a_nine_line_five_loop_graph() {
+        let edges = [(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4)];
+        let masses = [-1, -2, -1, -2, 0, -1, -1, 0, -2];
+        let family = five_loop_family("shards_k5", 5, &edges, &masses, vec![4]);
+        assert!(assert_sharded_census_equals_serial(&family, 9) > 1);
+    }
+
+    /// Twelve lines: the cube graph (five loops, cubic), three masses and an
+    /// eta shift. Slow (the serial census of over a thousand sectors runs on
+    /// one core): `cargo test --release -- --ignored sharded_census`.
+    #[test]
+    #[ignore]
+    fn sharded_census_equals_serial_on_a_twelve_line_cube() {
+        let mut edges = Vec::new();
+        for v in 0usize..8 {
+            for bit in 0..3 {
+                let w = v ^ (1 << bit);
+                if v < w {
+                    edges.push((v, w));
+                }
+            }
+        }
+        let masses = [-1, 0, -1, -2, 0, -1, 0, -2, -1, 0, -1, 0];
+        let family = five_loop_family("shards_cube", 8, &edges, &masses, vec![0, 3]);
+        assert!(assert_sharded_census_equals_serial(&family, 12) > 1);
+    }
+
+    /// A family with external momenta labels every slot alike, so only the
+    /// support line count separates shards.
+    #[test]
+    fn external_momenta_shard_by_line_count_only() {
+        let family = paper(vec![4]);
+        assert!(shard_labels(&family).iter().all(|&l| l == 0));
+        let labels = shard_labels(&family);
+        let a = shard_key(&family, &labels, &[true, true, false, false, false, false, false, false, false]);
+        let b = shard_key(&family, &labels, &[false, false, true, true, false, false, false, false, false]);
+        assert_eq!(a, b);
     }
 }

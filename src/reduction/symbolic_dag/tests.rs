@@ -2395,8 +2395,8 @@ fn a_bounded_closure_builds_a_raw_graph_with_the_closures_prepared_system() {
     }
 }
 
-/// Derivative extensions of a family reuse its front end (sources and zero
-/// census) from the family's entry, and
+/// Derivative extensions of a family reuse its front end (sources, zero
+/// census, symmetry bank and sector census) from the family's entry, and
 /// build exactly the graph a build that computes them afresh on every call
 /// builds.
 #[test]
@@ -2423,8 +2423,8 @@ fn extensions_reuse_the_family_front_end_and_build_the_same_graph() {
     assert_eq!(cached_flow.reduced.basis, fresh_flow.reduced.basis);
     assert_eq!(cached_flow.reduced.matrix, fresh_flow.reduced.matrix);
     assert_eq!(cached_flow.reduced.targets, fresh_flow.reduced.targets);
-    // Sources and zero census are kept; every extension finds them.
-    assert_eq!(entries, 2);
+    // Sources, zero census and bank are kept; every extension finds them.
+    assert_eq!(entries, 3);
     assert_eq!(fresh_entries, 0);
     let cached_front = |stages: &[String]| {
         stages
