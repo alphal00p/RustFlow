@@ -248,8 +248,14 @@ its 1,228,920-row box twice, for two target sets.
 
 With `per_sector`, every sector has its own bounds on dots and rank:
 * a box is widened only in the sectors of the leaves outside it or on a
-  nonzero face of it, in any sector, each as far as its leaves need (the leaf
-  one dot or one rank inside);
+  nonzero face of it, in any sector, and in their subsectors, each as far as
+  its leaves need (the leaf one dot or one rank inside). A sector's rows reach
+  its subsectors with its own dots and rank: with the subsectors left behind,
+  D2302's widened check box (344,850 equations, dots <= 3 in 26 sectors) ran
+  out of a 3,600 s limit in its exact replay, while the global box of
+  1,094,500 equations with dots <= 3 everywhere replays its 38,931 exact rows
+  in 1.9 s. With the subsectors, the widened check box has 668,950 equations
+  (pivots 10.2 s, 54,093 exact rows in 62.7 s);
 * the `masters` check adds its dot only in the leaves' sectors and their
   subsectors, the only seeds whose rows can reach them;
 * every later box eliminates only its new seeds' rows on top of the pivots of

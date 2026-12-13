@@ -42,10 +42,10 @@
 //!
 //! With `per_sector`, every sector has its own bounds on dots and rank. A box
 //! is widened only in the sectors of the leaves that lie outside it or on a
-//! nonzero face of it (in any sector), the `masters` check adds a dot only in
-//! the leaves' sectors and their subsectors, and every later box is solved
-//! incrementally: only the rows of its new seeds are eliminated, on top of
-//! the pivots of the box before ([`IncrementalEnvelope`]).
+//! nonzero face of it (in any sector) and their subsectors, the `masters`
+//! check adds a dot only in the leaves' sectors and their subsectors, and
+//! every later box is solved incrementally: only the rows of its new seeds
+//! are eliminated, on top of the pivots of the box before ([`IncrementalEnvelope`]).
 //!
 //! # Elimination
 //!
@@ -1852,16 +1852,26 @@ pub(super) fn reduce<const N: usize>(
         if checked.is_none() && !(outside.is_empty() && boundary.is_empty()) && widenings < options.widenings {
             let mut next = budgets.clone();
             if per_sector {
-                // Only the sectors of these leaves grow, each as far as its
-                // leaves need: the leaf one dot (rank) inside.
+                // Only the sectors of these leaves and their subsectors grow,
+                // each as far as its leaves need: the leaf one dot (rank)
+                // inside. A sector's rows reach its subsectors with as many
+                // dots and as much rank as its own seeds; a subsector left
+                // behind holds integrals no seed of its own reduces, and the
+                // exact replay of such a box runs through long formations.
                 for p in outside.iter().chain(&boundary) {
                     let (_, dots, rank) = weight(p);
-                    let (d, r) = &mut next[index_of[&p.map(|n| n > 0)]];
-                    if dots > *d || (*d > 0 && dots == *d) {
-                        *d = (*d).max(dots + 1);
+                    let leaf = p.map(|n| n > 0);
+                    let (mut d, mut r) = budget_of(p);
+                    if dots > d || (d > 0 && dots == d) {
+                        d = d.max(dots + 1);
                     }
-                    if rank > *r || (*r > 0 && rank == *r) {
-                        *r = (*r).max(rank + 1);
+                    if rank > r || (r > 0 && rank == r) {
+                        r = r.max(rank + 1);
+                    }
+                    for (index, sector) in sectors.iter().enumerate() {
+                        if (0..N).all(|a| !sector[a] || leaf[a]) {
+                            next[index] = (next[index].0.max(d), next[index].1.max(r));
+                        }
                     }
                 }
             } else {
