@@ -655,3 +655,53 @@ fn parametric_skips_screen_job_ordered_batches_only_when_enabled() {
     );
     assert!(matches!(failing, Err(Error::Reduction(_))));
 }
+
+/// Review D5 L-4: the job loop and `parametric_skips` sort a sector's cases
+/// with one helper, `sort_job_cases`: easiest first in the sector's job
+/// order (here RustRed's order of sector `[1, 1, 0]`, bubble permutation
+/// none), so the screen cuts exactly the job loop's batches.
+#[test]
+fn the_screen_and_the_job_loop_cut_the_same_batches() {
+    let case = |powers: [i16; 3]| CoordinateCase::<3>::new(powers.map(Some)).unwrap();
+    let sector = [true, true, false];
+    let order = rustred::solver::IntegralOrder::new(sector, [false; 3]);
+    let cases = vec![
+        case([1, 1, 0]),
+        case([2, 1, 0]),
+        case([1, 1, -1]),
+        case([1, 2, 0]),
+        case([3, 1, 0]),
+        case([2, 2, 0]),
+        case([1, 1, -2]),
+    ];
+    let mut sorted = cases.clone();
+    sort_job_cases(&order, &mut sorted);
+    // Easiest first: no case is harder than the next one (`Less` is harder).
+    for pair in sorted.windows(2) {
+        assert_ne!(
+            order.compare(&pair[0].integral(), &pair[1].integral()),
+            std::cmp::Ordering::Less,
+            "{sorted:?}"
+        );
+    }
+    assert_eq!(sorted[0], case([1, 1, 0]));
+    assert_eq!(sorted[sorted.len() - 1], case([1, 1, -2]));
+    // The screen sees the job loop's batches, in its order.
+    let jobs: Vec<Vec<CoordinateCase<3>>> = sorted.chunks(3).map(<[_]>::to_vec).collect();
+    let screened = std::cell::RefCell::new(Vec::new());
+    parametric_skips(
+        true,
+        3,
+        &[(sector, cases)],
+        |_, cases| {
+            sort_job_cases(&order, cases);
+            Ok(())
+        },
+        |_, batch| {
+            screened.borrow_mut().push(batch.to_vec());
+            false
+        },
+    )
+    .unwrap();
+    assert_eq!(screened.into_inner(), jobs);
+}

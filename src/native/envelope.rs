@@ -332,9 +332,15 @@ fn new_seed_count<const N: usize>(
         .fold(0u128, u128::saturating_add)
 }
 
-/// Build the `rank = 1` check rectangles for scalar (`rank == 0`) leaves whose
-/// sectors have never had numerator seeds (`budgets[i].1 == 0`), capping the
-/// checked dots at `max_dots` and propagating through symmetry `routes`.
+/// Build the `rank = 1` check rectangles for scalar (`rank == 0`) leaves of a
+/// pure-scalar box (no sector has numerator seeds: every `budgets[i].1 ==
+/// 0`), capping the checked dots at `max_dots` and propagating through
+/// symmetry `routes`. A box with a numerator bound anywhere gets none
+/// (Review D5 M-1): its rank-1 rows reach the subsectors that hold rank-1
+/// integrals inside the box, where a new rank-1 leaf would not be told
+/// apart from one the box holds anyway. No such box ran a rank-1 check in
+/// the cold five-loop Wave 7 (every check was on a rank-0 box); in Wave 5
+/// about 1% did, all of them boxes the leaking D4b check had widened.
 fn rank1_check_rectangles<const N: usize>(
     sectors: &[[bool; N]],
     budgets: &[(usize, usize)],
@@ -346,6 +352,9 @@ fn rank1_check_rectangles<const N: usize>(
 ) -> (Budgets, HashSet<usize>) {
     let mut rects = budgets.to_vec();
     let mut grown = HashSet::new();
+    if budgets.iter().any(|b| b.1 > 0) {
+        return (rects, grown);
+    }
     for p in leaf_powers {
         let sector = p.map(|n| n > 0);
         let idx = index_of[&sector];
@@ -400,6 +409,63 @@ fn rank1_check_rectangles<const N: usize>(
         }
     }
     (rects, grown)
+}
+
+/// The leaves of the rank-1 check's copy that make its reduction not taken
+/// (D5b; Review D5 M-1): every leaf the dot check does not reach (`known`)
+/// that lies outside the box (`beyond`), in a routed sector (`routed`: no
+/// route, which the level loop searches) or above the targets' largest
+/// numerator rank `max_rank`. A dotted scalar reduced onto an unreduced
+/// rank-1 integral is a change of basis, not a reduction, and would bring
+/// that integral and its derivatives to every later box.
+fn rank1_escapes<const N: usize>(
+    leaves: &[[i16; N]],
+    known: &HashSet<[i16; N]>,
+    beyond: impl Fn(&[i16; N]) -> bool,
+    routed: impl Fn(&[i16; N]) -> bool,
+    max_rank: usize,
+) -> Vec<[i16; N]> {
+    leaves
+        .iter()
+        .filter(|p| !known.contains(*p) && (beyond(p) || routed(p) || weight(p).2 > max_rank))
+        .copied()
+        .collect()
+}
+
+/// The `per_sector` `masters` check's rank-1 seeds eliminated on a copy of
+/// the box (D5b), with the governor's reservation for the copy, held for as
+/// long as the copy lives (through its formation and exact replay, Review D5
+/// L-1).
+struct Rank1Check<const N: usize> {
+    state: IncrementalEnvelope<N>,
+    _reservation: Option<crate::governor::Reservation>,
+}
+
+/// A step at which the test switch [`RANK1_FAULT`] makes the rank-1 check's
+/// copy decline (Review D5 L-2), as a coincidence of the modular point or
+/// the routes would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Rank1Fault {
+    Extend,
+    Formation,
+    Exact,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RANK1_FAULT: std::cell::Cell<Option<Rank1Fault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the test switch [`RANK1_FAULT`] makes the copy decline at `step`.
+#[cfg(test)]
+fn rank1_fault(step: Rank1Fault) -> bool {
+    RANK1_FAULT.get() == Some(step)
+}
+
+#[cfg(not(test))]
+fn rank1_fault(_: Rank1Fault) -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2686,8 +2752,10 @@ pub(super) mod kept {
 
     static KEPT: Mutex<(u64, Vec<Entry>)> = Mutex::new((0, Vec::new()));
 
-    /// Test record of a box this thread kept: the largest numerator rank of
-    /// its seeds and of its held bounds, and its seed count.
+    /// Test record of a box this thread offered to keep (`store`), whether or
+    /// not it fit under the cap (with `CAP` 0 nothing is kept, and every
+    /// offered box is still recorded): the largest numerator rank of its
+    /// seeds and of its held bounds, and its seed count.
     #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Stored {
@@ -3088,9 +3156,9 @@ pub(super) fn reduce<const N: usize>(
         // `D1631`, `D2302`: rank-2 and rank-3 boxes of 0.36-1.95 M
         // equations). The copy's reduction is taken only if it reaches no
         // leaf outside the box that the dot check alone does not reach (see
-        // `rank1_note` below). A state larger than a box the fit may keep is
+        // `rank1_escapes`). A state larger than a box the fit may keep is
         // not copied, and its check is the dot check alone.
-        let mut rank1: Option<IncrementalEnvelope<N>> = None;
+        let mut rank1: Option<Rank1Check<N>> = None;
         let mut rank1_note: Option<String> = None;
         if per_sector {
             let state = owned.get_or_insert_with(|| IncrementalEnvelope::new(parameters.clone()));
@@ -3107,17 +3175,28 @@ pub(super) fn reduce<const N: usize>(
                 let count = extra.len();
                 let bytes = state.bytes();
                 if bytes <= runtime.kept_bytes {
+                    // The copy is admitted for as long as it lives: its
+                    // elimination, formation and exact replay admit their own
+                    // working sets on top (nested, at once).
+                    let reservation = (cx.govern)(bytes)?;
                     let copying = Instant::now();
                     let mut copy = state.clone();
                     let copied = copying.elapsed();
-                    match copy.extend(&cx, extra, &wanted)? {
+                    let mut extended = copy.extend(&cx, extra, &wanted)?;
+                    if extended.is_ok() && rank1_fault(Rank1Fault::Extend) {
+                        extended = Err("a test fault".into());
+                    }
+                    match extended {
                         Ok(()) => {
                             rank1_note = Some(format!(
                                 "rank-1 check: {count} seeds on a copy of the box ({:.1} MB copied in {:.3} s)",
                                 bytes as f64 / 1e6,
                                 copied.as_secs_f64()
                             ));
-                            rank1 = Some(copy);
+                            rank1 = Some(Rank1Check {
+                                state: copy,
+                                _reservation: reservation,
+                            });
                         }
                         Err(reason) => {
                             rank1_note = Some(format!("rank-1 check declined ({reason}); the dot check stands"));
@@ -3184,14 +3263,13 @@ pub(super) fn reduce<const N: usize>(
         // integral to the level loop, and its derivatives to every later box
         // (the five-loop banana's `[2, 2, 1, 1, 1, 1]` reaches
         // `[1, 1, 1, 1, 1, 1, -1, ...]`: a change of basis, not a reduction).
+        // The dot check's leaves stand if the copy is not taken, or if its
+        // formation or exact replay declines below.
+        let mut dot_leaves: Option<Vec<[i16; N]>> = None;
         if let Some(copy) = &rank1 {
-            let checked_leaves = leaves_of(copy);
+            let checked_leaves = leaves_of(&copy.state);
             let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
-            let escaped: Vec<[i16; N]> = checked_leaves
-                .iter()
-                .filter(|p| beyond(p) && !known.contains(*p))
-                .copied()
-                .collect();
+            let escaped = rank1_escapes(&checked_leaves, &known, &beyond, &routed_leaf, max_rank);
             let note = rank1_note.as_mut().expect("a rank-1 copy has its note");
             if let Some(example) = escaped.first() {
                 let _ = write!(
@@ -3203,32 +3281,32 @@ pub(super) fn reduce<const N: usize>(
                 rank1 = None;
             } else {
                 note.push_str(", taken");
-                leaf_powers = checked_leaves;
+                dot_leaves = Some(std::mem::replace(&mut leaf_powers, checked_leaves));
             }
         }
-        let modular: &IncrementalEnvelope<N> = rank1.as_ref().unwrap_or(base);
-        let unknowns = modular.unknowns();
         // Leaves that are no seed (a row reached them from inside the box),
         // in any sector, and leaves of a target's own sector (of any sector
         // with `per_sector`) on a nonzero face of the box, whose own rows
         // reach outside it.
-        let outside: Vec<[i16; N]> = leaf_powers
-            .iter()
-            .filter(|p| !routed_leaf(p) && beyond(p))
-            .copied()
-            .collect();
+        let outside_of = |leaves: &[[i16; N]]| -> Vec<[i16; N]> {
+            leaves.iter().filter(|p| !routed_leaf(p) && beyond(p)).copied().collect()
+        };
         let on_face = |p: &[i16; N]| {
             let (_, dots, rank) = weight(p);
             let (d, r) = budget_of(p);
             (d > 0 && dots == d) || (r > 0 && rank == r)
         };
-        let boundary: Vec<[i16; N]> = leaf_powers
-            .iter()
-            .filter(|p| !routed_leaf(p))
-            .filter(|p| per_sector || tops.contains(&p.map(|n| n > 0)))
-            .filter(|p| on_face(p))
-            .copied()
-            .collect();
+        let boundary_of = |leaves: &[[i16; N]]| -> Vec<[i16; N]> {
+            leaves
+                .iter()
+                .filter(|p| !routed_leaf(p))
+                .filter(|p| per_sector || tops.contains(&p.map(|n| n > 0)))
+                .filter(|p| on_face(p))
+                .copied()
+                .collect()
+        };
+        let mut outside = outside_of(&leaf_powers);
+        let mut boundary = boundary_of(&leaf_powers);
         if checked.is_none() && !(outside.is_empty() && boundary.is_empty()) && widenings < options.widenings {
             let mut next = budgets.clone();
             if per_sector {
@@ -3464,23 +3542,50 @@ pub(super) fn reduce<const N: usize>(
                 options.max_equations
             ))?;
         }
-        let structural = modular.structural(targets);
-        let formation = match modular.formation(&cx, &structural)? {
-            Ok(formation) => formation,
-            Err(reason) => return Ok(Outcome::Declined(reason)),
+        // The structural pivots, their formation and their exact replay, in
+        // the rank-1 check's copy if it was taken. Its formation or replay
+        // may decline (a coincidence at the modular point): the dot check's
+        // box then stands, as when the copy is not taken (Review D5 L-2).
+        let (replayed_box, formed) = loop {
+            let modular: &IncrementalEnvelope<N> = rank1.as_ref().map_or(base, |copy| &copy.state);
+            let structural = modular.structural(targets);
+            let mut formation = modular.formation(&cx, &structural)?;
+            if formation.is_ok() && rank1.is_some() && rank1_fault(Rank1Fault::Formation) {
+                formation = Err("a test fault".into());
+            }
+            let (step, reason) = match formation {
+                Ok(formation) => {
+                    let formed = started.elapsed();
+                    let mut replay = exact_pivots(&cx, modular, &formation, &structural, true)?;
+                    if replay.is_ok() && rank1.is_some() && rank1_fault(Rank1Fault::Exact) {
+                        replay = Err("a test fault".into());
+                    }
+                    match replay {
+                        Ok(replayed) => break (replayed, formed),
+                        Err(reason) => ("exact replay", reason),
+                    }
+                }
+                Err(reason) => ("formation", reason),
+            };
+            if rank1.take().is_none() {
+                return Ok(Outcome::Declined(reason));
+            }
+            let note = rank1_note.as_mut().expect("a rank-1 copy has its note");
+            let _ = write!(note, ", but its {step} declined ({reason}); the dot check stands");
+            emit(format!("envelope: {note}"))?;
+            leaf_powers = dot_leaves.take().expect("a taken rank-1 copy kept the dot check's leaves");
+            outside = outside_of(&leaf_powers);
+            boundary = boundary_of(&leaf_powers);
         };
-        let formed = started.elapsed();
         let Replayed {
             pivots: exact,
             guard_bases,
             rows: replayed_rows,
             depths,
-        } = match exact_pivots(&cx, modular, &formation, &structural, true)? {
-            Ok(exact) => exact,
-            Err(reason) => return Ok(Outcome::Declined(reason)),
-        };
-        drop(formation);
+        } = replayed_box;
         let replayed = started.elapsed();
+        let modular: &IncrementalEnvelope<N> = rank1.as_ref().map_or(base, |copy| &copy.state);
+        let unknowns = modular.unknowns();
         let mut keyed_rules = Vec::with_capacity(exact.len());
         let mut rule_entries = 0usize;
         for (lead, (row, guards)) in exact {
@@ -3567,6 +3672,8 @@ pub(super) fn reduce<const N: usize>(
                 leaf_powers.iter().filter(|p| routed_leaf(p)).count(),
             );
         }
+        // The copy and its reservation go before the box is kept.
+        drop(rank1);
         if per_sector && let Some(state) = owned.take() {
             // The bounds the state holds whole (a leaf check adds seeds
             // outside them, which a later extension may meet again).
@@ -5125,6 +5232,8 @@ mod tests {
         parallel_rows: Vec<usize>,
         /// Line counts of the parametric banks built.
         banks_built: Vec<usize>,
+        /// Envelopes that declined.
+        declined: usize,
     }
 
     /// [`level_sunrise`] reduced with `parametric_rules`, the parallel sector
@@ -5159,7 +5268,9 @@ mod tests {
                             let rest = &name[name.find(prefix)? + prefix.len()..];
                             rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok()
                         };
-                        if name.starts_with("parallel sector search") {
+                        if name.starts_with("envelope declined") {
+                            seen.declined += 1;
+                        } else if name.starts_with("parallel sector search") {
                             seen.parallel_rows.push(number_after("seeds, ").unwrap());
                         } else if name.starts_with("level parametric preparation") {
                             seen.prepared_sectors += number_after("preparation: ").unwrap();
@@ -5282,6 +5393,65 @@ mod tests {
         }
     }
 
+    /// Review D5 H-1: an envelope that declines (every box above
+    /// `max_equations: 1`) leaves the whole problem to the level loop, which
+    /// then runs exactly as without an envelope: the same bank passes, rules
+    /// applied, banks built and parallel sector searches, and the same
+    /// reductions, even when every batch crosses the parallel threshold
+    /// (`rows = 1`), where a bounded envelope's leftovers skip the bank.
+    #[test]
+    fn a_declined_envelope_skips_no_parametric_search() {
+        use crate::Integral;
+        let targets = [
+            Integral(vec![2, 2, 1, 0, 0]),
+            Integral(vec![1, 1, 1, -2, 0]),
+            Integral(vec![2, 1, 1, -1, -1]),
+        ];
+        let declined = EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            max_equations: 1,
+            ..Default::default()
+        };
+        for workers in [1, 4] {
+            for rows in [0, 1, 64] {
+                let (plain, without) = level_passes(rows, workers, None, &targets);
+                let (reduction, passes) = level_passes(rows, workers, Some(declined.clone()), &targets);
+                assert_eq!((without.declined, passes.declined), (0, 1), "workers={workers}, rows={rows}");
+                let sorted = |rows: &[usize]| {
+                    let mut rows = rows.to_vec();
+                    rows.sort_unstable();
+                    rows
+                };
+                assert_eq!(
+                    (
+                        passes.parametric,
+                        passes.applied,
+                        passes.prepared_sectors,
+                        &passes.banks_built,
+                        sorted(&passes.parallel_rows)
+                    ),
+                    (
+                        without.parametric,
+                        without.applied,
+                        without.prepared_sectors,
+                        &without.banks_built,
+                        sorted(&without.parallel_rows)
+                    ),
+                    "a declined envelope must leave the level loop as without one (workers={workers}, rows={rows})"
+                );
+                assert!(passes.parametric > 0, "workers={workers}, rows={rows}: {passes:?}");
+                for target in &targets {
+                    let (a, b) = (reduction.expand(target).unwrap(), plain.expand(target).unwrap());
+                    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
+                    for (master, c) in &a {
+                        assert!((c - &b[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+                    }
+                }
+            }
+        }
+    }
+
 
     /// The equal-mass `l`-loop vacuum banana ([`level_banana`] at five loops
     /// with mass term `mass`; each mass is another family, whose kept boxes
@@ -5385,6 +5555,16 @@ mod tests {
     /// (`rank: 0`, `widenings: 2`, as production runs) requesting
     /// `requested`.
     fn envelope_round(family: &crate::IntegralFamily, requested: &[crate::Integral], dots: u8) -> Round {
+        envelope_round_at(family, requested, dots, &Rational::from((1, 10)))
+    }
+
+    /// [`envelope_round`] at `epsilon` (another family for the kept boxes).
+    fn envelope_round_at(
+        family: &crate::IntegralFamily,
+        requested: &[crate::Integral],
+        dots: u8,
+        epsilon: &Rational,
+    ) -> Round {
         use crate::reduction::ReductionBackend as _;
         let stages = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&stages);
@@ -5410,7 +5590,7 @@ mod tests {
             ..Default::default()
         };
         kept::STORED.with_borrow_mut(Vec::clear);
-        let reduction = backend.reduce_at_epsilon(family, requested, &Rational::from((1, 10)), &context).unwrap();
+        let reduction = backend.reduce_at_epsilon(family, requested, epsilon, &context).unwrap();
         let stored = kept::STORED.take();
         let stages = stages.lock().unwrap().clone();
         Round {
@@ -5424,9 +5604,19 @@ mod tests {
     /// whose reductions of `targets` must equal the closure's composed with
     /// its reductions of the closure's leaves.
     fn rank1_round(family: &crate::IntegralFamily, targets: &[crate::Integral], dots: u8) -> Round {
+        rank1_round_at(family, targets, dots, &Rational::from((1, 10)))
+    }
+
+    /// [`rank1_round`] at `epsilon`.
+    fn rank1_round_at(
+        family: &crate::IntegralFamily,
+        targets: &[crate::Integral],
+        dots: u8,
+        epsilon: &Rational,
+    ) -> Round {
         use crate::reduction::ReductionBackend as _;
         let closure = crate::RustRedBackend::default()
-            .reduce_at_epsilon(family, targets, &Rational::from((1, 10)), &crate::RunContext::default())
+            .reduce_at_epsilon(family, targets, epsilon, &crate::RunContext::default())
             .unwrap();
         let mut requested = targets.to_vec();
         for target in targets {
@@ -5436,9 +5626,18 @@ mod tests {
                 }
             }
         }
-        let round = envelope_round(family, &requested, dots);
+        let round = envelope_round_at(family, &requested, dots, epsilon);
         assert_reduces_like(&closure, &round.reduction, targets);
         round
+    }
+
+    /// The massive two-loop sunrise whose `[3, 1, 1, 0, 0]` only the rank-1
+    /// check reduces (the dot check alone keeps it as a master).
+    fn rank1_sunrise() -> crate::IntegralFamily {
+        let mut sunrise = level_sunrise();
+        let gram = vec![vec![Atom::num(7)]];
+        sunrise.propagators[0] = crate::Propagator::quadratic(&[1, 0], &[0], Atom::num(5), &gram).unwrap();
+        sunrise
     }
 
     /// D5b, taken: the `per_sector` `masters` check's rank-1 seeds (D4b),
@@ -5452,9 +5651,7 @@ mod tests {
     /// box with scalar leaves.
     #[test]
     fn rank1_masters_checks_keep_scalar_boxes_for_later_rounds() {
-        let mut sunrise = level_sunrise();
-        let gram = vec![vec![Atom::num(7)]];
-        sunrise.propagators[0] = crate::Propagator::quadratic(&[1, 0], &[0], Atom::num(5), &gram).unwrap();
+        let sunrise = rank1_sunrise();
         let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
         let cases = [
             (sunrise, vec![crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()], Some(fake)),
@@ -5538,6 +5735,79 @@ mod tests {
         let later = envelope_round(&family, &second, 0);
         later.assert_stays_scalar();
         assert!(later.scalar(&second));
+    }
+
+    /// Review D5 L-2 and L-7: a rank-1 check's copy that declines (its
+    /// extension, or the formation or exact replay of a taken copy) leaves
+    /// the dot check standing: the call says why, keeps its scalar box for
+    /// later calls instead of declining the whole envelope, and reduces onto
+    /// the dot check's leaves, which keep the sunrise's `[3, 1, 1, 0, 0]`
+    /// that the taken copy reduces. Each run is at its own epsilon, so no
+    /// call meets another's kept box (a kept box changes which leaves a
+    /// later call of the same reduction keeps, so the reference is the
+    /// declined extension, which is the dot check as it runs in a fit, not
+    /// `kept::CAP` 0).
+    #[test]
+    fn a_declined_rank1_copy_leaves_the_dot_check_standing() {
+        let sunrise = rank1_sunrise();
+        let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
+        let first = [crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()];
+        let leaves = |round: &Round| -> Vec<BTreeSet<crate::Integral>> {
+            first.iter().map(|target| round.of(target).into_keys().collect()).collect()
+        };
+        let taken = rank1_round_at(&sunrise, &first, 0, &Rational::from((1, 13)));
+        assert!(taken.summary().contains(", taken"), "{}", taken.summary());
+        assert!(!taken.of(&fake).contains_key(&fake), "{:?}", taken.of(&fake));
+        let faults = [
+            (Rank1Fault::Extend, 3, "rank-1 check declined (a test fault); the dot check stands"),
+            (Rank1Fault::Formation, 7, ", taken, but its formation declined (a test fault); the dot check stands"),
+            (Rank1Fault::Exact, 9, ", taken, but its exact replay declined (a test fault); the dot check stands"),
+        ];
+        let mut reference = None;
+        for (fault, denominator, note) in faults {
+            RANK1_FAULT.set(Some(fault));
+            // The dot check alone keeps the fake as a master beside the
+            // sunrise's, so the closure's leaves do not compose to it.
+            let round = envelope_round_at(&sunrise, &first, 0, &Rational::from((1, denominator)));
+            RANK1_FAULT.set(None);
+            assert!(round.summary().contains(note), "{fault:?}: {}", round.summary());
+            round.assert_keeps_scalar_boxes();
+            assert!(round.of(&fake).contains_key(&fake), "{fault:?}: {:?}", round.stages);
+            let reference = reference.get_or_insert_with(|| leaves(&round));
+            assert_eq!(&leaves(&round), reference, "{fault:?}: {:?}", round.stages);
+        }
+    }
+
+    /// Review D5 M-1: the copy's leaves that make it not taken. A new leaf
+    /// counts when it lies outside the box, in a routed sector, or above the
+    /// targets' rank, also inside a sector whose box already holds rank 1
+    /// (where it is on the rank face, not beyond); a leaf the dot check
+    /// reaches never counts, nor a new scalar leaf inside the box.
+    #[test]
+    fn rank1_escapes_include_new_rank1_leaves_inside_ranked_sectors() {
+        let ranked = [true, true, false, false];
+        let routed = [true, false, true, false];
+        // Rank bound 1 on `ranked`, 0 elsewhere; dots up to 2.
+        let budget = |p: &[i16; 4]| if p.map(|n| n > 0) == ranked { (2, 1) } else { (2, 0) };
+        let beyond = |p: &[i16; 4]| {
+            let (_, dots, rank) = weight(p);
+            let (d, r) = budget(p);
+            dots > d || rank > r
+        };
+        let in_routed = |p: &[i16; 4]| p.map(|n| n > 0) == routed;
+        let face = [1, 1, -1, 0];
+        let outside = [3, 2, 1, 0];
+        let routed_leaf = [1, 0, 1, 0];
+        let inside = [2, 1, 0, 0];
+        let known_leaf = [1, 1, 0, -1];
+        let known: HashSet<[i16; 4]> = [known_leaf].into_iter().collect();
+        assert!(!beyond(&face) && !beyond(&known_leaf));
+        let leaves = [face, outside, routed_leaf, inside, known_leaf];
+        let escapes = rank1_escapes(&leaves, &known, beyond, in_routed, 0);
+        assert_eq!(escapes, vec![face, outside, routed_leaf]);
+        // Targets of rank 1 allow a new rank-1 leaf on the face.
+        let escapes = rank1_escapes(&leaves, &known, beyond, in_routed, 1);
+        assert_eq!(escapes, vec![outside, routed_leaf]);
     }
 
     // -----------------------------------------------------------------------
@@ -6130,6 +6400,21 @@ mod tests {
         );
         assert_eq!(r_rects, ranked_budgets);
         assert!(r_grown.is_empty());
+
+        // A mixed box (rank bound 1 in one sector only, Review D5 M-1) gets
+        // no rank-1 check, even for the scalar sectors' leaves.
+        let mixed_budgets = vec![(2, 0), (2, 0), (1, 1)];
+        let (m_rects, m_grown) = rank1_check_rectangles(
+            &sectors,
+            &mixed_budgets,
+            &index_of,
+            &seeded,
+            None,
+            &leaves,
+            usize::MAX,
+        );
+        assert_eq!(m_rects, mixed_budgets);
+        assert!(m_grown.is_empty());
 
         // `max_dots` cap bounds the checked dots cleanly.
         let deep_leaf = [[5, 1, 1, 0]];

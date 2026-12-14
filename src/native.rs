@@ -522,6 +522,14 @@ fn parametric_skips<const N: usize>(
     Ok(skipped)
 }
 
+/// Sort one sector's concrete cases as the job loop searches and batches
+/// them: easiest first in the sector's job order, so that nearby
+/// complexities share a batch. [`parametric_skips`] screens the batches cut
+/// from this same order.
+fn sort_job_cases<const N: usize>(order: &rustred::solver::IntegralOrder<N>, cases: &mut [CoordinateCase<N>]) {
+    cases.sort_by(|a, b| order.compare(&a.integral(), &b.integral()).reverse());
+}
+
 /// A sector as a bit mask, slot 0 least significant.
 fn sector_bits<const N: usize>(sector: &[bool; N]) -> u64 {
     sector
@@ -695,6 +703,9 @@ fn envelope_pool(helpers: usize) -> Option<&'static rayon::ThreadPool> {
 /// cache, their integrals count as searched, and the leaves with a nonzero
 /// coefficient replace the targets as the level loop's first frontier. A
 /// declined envelope changes nothing: the closure reduces the targets.
+/// Returns whether the envelope reduced the targets (`false` when it
+/// declined), which decides whether the level loop sees only its leftover
+/// leaves ([`parametric_skips`]).
 ///
 /// An extension of an earlier graph (a raw restart, e.g. the derivatives of
 /// a graph's targets) keeps every rule and searched master it holds; the
@@ -720,7 +731,7 @@ fn bounded_closure<const N: usize>(
     workers: usize,
     bank: Option<&symmetry::Bank>,
     context: &RunContext,
-) -> Result<()> {
+) -> Result<bool> {
     let started = std::time::Instant::now();
     let targets = pending
         .iter()
@@ -973,9 +984,10 @@ fn bounded_closure<const N: usize>(
                     started.elapsed().as_secs_f64()
                 ),
             })?;
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 /// The rule set of `symmetry_rules` in stage keys; `false` keeps the keys of
 /// runs without symmetry rules unchanged.
@@ -2061,13 +2073,15 @@ fn solve<const N: usize>(
     let mut presumed: BTreeSet<[i16; N]> = BTreeSet::new();
     let phase = std::time::Instant::now();
     // Whether a bounded envelope reduced the targets first: the level search
-    // below then sees only its leftover leaves.
-    let envelope_ran =
-        options.envelope.is_some() && cuts.is_none() && seed.is_none() && provider.is_none();
+    // below then sees only its leftover leaves. A declined envelope leaves
+    // the whole problem to the level loop, as without an envelope.
+    let mut envelope_ran = false;
     if let Some(envelope_options) = &options.envelope
-        && envelope_ran
+        && cuts.is_none()
+        && seed.is_none()
+        && provider.is_none()
     {
-        bounded_closure::<N>(
+        envelope_ran = bounded_closure::<N>(
             envelope_options,
             &sources,
             original,
@@ -2443,8 +2457,7 @@ fn solve<const N: usize>(
                 options.max_sector_batch,
                 &remaining,
                 |sector, cases| {
-                    let order = job_order(sector)?;
-                    cases.sort_by(|a, b| order.compare(&a.integral(), &b.integral()).reverse());
+                    sort_job_cases(&job_order(sector)?, cases);
                     Ok(())
                 },
                 |sector, cases| screen_cases(sector, cases).is_some(),
@@ -2644,8 +2657,7 @@ fn solve<const N: usize>(
                     times.rays_ms += started.elapsed().as_millis();
                     cases = uncovered;
                 }
-                let order = job_order(&sector)?;
-                cases.sort_by(|a, b| order.compare(&a.integral(), &b.integral()).reverse());
+                sort_job_cases(&job_order(&sector)?, &mut cases);
                 for cases in cases.chunks(options.max_sector_batch) {
                     jobs.push((sector, cases.to_vec()));
                 }
