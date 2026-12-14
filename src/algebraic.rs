@@ -41,7 +41,8 @@ pub(crate) use connection::check_orders;
 pub(crate) use kernel::{ALGEBRAIC_KERNEL_PROVENANCE, KERNEL_PROVENANCE};
 pub use kernel::{
     AlgebraicKernel, CanonicalKernel, ImaginaryDirection, KernelDiagnostics, KernelRequest,
-    KernelSolution, PathPrescription, PlannedCrossing, PlannedPath, RegularEndpoint, SideRule,
+    KernelSolution, LaurentEndpoint, MAX_LAURENT_POLE_ORDER, PathPrescription, PlannedCrossing,
+    PlannedPath, RegularEndpoint, SideRule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;

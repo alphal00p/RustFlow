@@ -55,7 +55,7 @@ use limbs::LimbArithmetic;
 pub use path::{ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath, SideRule};
 use propagator::{Closure, SignedState, smaller};
 use real::RealArithmetic;
-pub use rows::RegularEndpoint;
+pub use rows::{LaurentEndpoint, MAX_LAURENT_POLE_ORDER, RegularEndpoint};
 use series::{Dyadic, Numbers};
 
 /// What one run tells [`AlgebraicKernel::transport`] besides its result.

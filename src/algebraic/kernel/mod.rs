@@ -60,8 +60,8 @@ use arithmetic::Ring;
 use chart::*;
 use connection::*;
 pub use general::{
-    AlgebraicKernel, ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath,
-    RegularEndpoint, SideRule,
+    AlgebraicKernel, ImaginaryDirection, LaurentEndpoint, MAX_LAURENT_POLE_ORDER, PathPrescription,
+    PlannedCrossing, PlannedPath, RegularEndpoint, SideRule,
 };
 use series::*;
 use singular::*;

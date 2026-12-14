@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- `AlgebraicKernel::laurent_endpoint`: the constant term of the Laurent expansion at a singular end point of a solution
+  meromorphic there (for one, the regular part after a monodromy projection, which keeps the solutions of integer
+  exponents, poles included). The series of `regular_endpoint` is multiplied by `s^m` (`s = 1 - t`) and the constant
+  term summed with binomial weights; the pole order of each value is the smallest `m <= max_pole_order` (at most
+  `MAX_LAURENT_POLE_ORDER = 8`) that passes the tail test, and the pole coefficients are returned in `s`. Non-integer
+  exponents, logarithms, higher poles and nearer singular points fail with `Error::Accuracy`, which names the failing
+  values; `laurent_endpoint_partial` reports them (`LaurentEndpoint::unconverged`, infinite errors) instead. With a pole,
+  the defect against the connection is measured at `t = 2^-j`, where the truncated series converges. Without poles the
+  values are those of `regular_endpoint`, to the last bit.
+- The errors of `regular_endpoint` include the rounding of the values to the bits of the precision.
 - `AlgebraicKernel::regular_endpoint`: the value at a singular end point of a solution holomorphic there (for one, the
   regular part after a monodromy projection), from one chart summed at the end point with a geometric tail test and the
   differential defect against the exact connection at the midpoint; `Error::Accuracy` for a singular component or a

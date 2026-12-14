@@ -611,7 +611,8 @@ pub struct RegularEndpoint {
     pub values: Vec<Vec<C>>,
     /// Bounds of the moduli of the errors of [`Self::values`]: the errors of
     /// the coefficients at the source carried through the series, the
-    /// remainder estimate of [`Self::tail_error`] and the rounding.
+    /// remainder estimate of [`Self::tail_error`] and the rounding, the last
+    /// one to the bits of the precision included.
     pub errors: Vec<Vec<f64>>,
     /// Estimate of the remainder of the Taylor series at the destination,
     /// relative to `max(1, |value|)`, largest over the components: the smallest
@@ -651,6 +652,115 @@ pub struct RegularEndpoint {
     pub floor_limited: usize,
 }
 
+/// The Laurent expansion at a singular end point of a solution that is
+/// meromorphic there, from [`AlgebraicKernel::laurent_endpoint`].
+///
+/// Along the segment `x(t) = source + t (destination - source)` the expansion
+/// is in `s = 1 - t`, so that `x - destination = s (source - destination)`:
+/// `Y = sum_(i = 1..=m) poles[i - 1] s^-i + values + O(s)`. The constant term
+/// does not depend on the scale of the parameter; with several coordinates
+/// varying along the segment it is the one of the restriction to the segment.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct LaurentEndpoint {
+    /// The constant terms of the Laurent expansions at the destination, by
+    /// epsilon order and component.
+    pub values: Vec<Vec<C>>,
+    /// The order of the pole removed from each value, by epsilon order and
+    /// component: the smallest one, up to the largest allowed, for which the
+    /// terms of its constant term pass the tail test. Zero for a value
+    /// holomorphic at the destination, which is then that of
+    /// [`AlgebraicKernel::regular_endpoint`].
+    pub pole_orders: Vec<Vec<usize>>,
+    /// The largest of [`Self::pole_orders`].
+    pub pole_order: usize,
+    /// The coefficients of the poles in `s`: `poles[i - 1]` that of `s^-i`, for
+    /// `i` from 1 to [`Self::pole_order`], by epsilon order and component; zero
+    /// where the pole order of the value is smaller than `i`. Summed like
+    /// [`Self::values`], without error bounds of their own.
+    pub poles: Vec<Vec<Vec<C>>>,
+    /// Bounds of the moduli of the errors of [`Self::values`]: those of
+    /// [`Self::series_errors`] and the errors of the coefficients at the source
+    /// carried through the series. The latter are unbounded (infinite) toward a
+    /// singular end point unless the carried coefficients reach the noise floor
+    /// (see [`RegularEndpoint::errors`]): the constant term is a linear function
+    /// of the solutions meromorphic at the destination only.
+    pub errors: Vec<Vec<f64>>,
+    /// The remainder estimate of the tail test and the rounding (the last one
+    /// to the bits of the precision included), per value: the errors for exact
+    /// coefficients at the source.
+    pub series_errors: Vec<Vec<f64>>,
+    /// The values, by epsilon order and component, whose terms pass the tail
+    /// test for no pole order up to the largest allowed: always empty from
+    /// [`AlgebraicKernel::laurent_endpoint`], which fails instead. From
+    /// [`AlgebraicKernel::laurent_endpoint_partial`] their pole order is the one
+    /// whose last terms are smallest and their errors are infinite.
+    pub unconverged: Vec<(usize, usize)>,
+    /// `log2` of the remainder estimate of each value at its pole order,
+    /// relative to its scale (see [`Self::tail_error`]); infinite where the
+    /// terms do not decay.
+    pub tail_error_log2_by_value: Vec<Vec<f64>>,
+    /// `log2` of the largest term of the last quarter of each value's series at
+    /// its pole order, relative to its scale: the level of what keeps an
+    /// unconverged value from converging.
+    pub last_terms_log2_by_value: Vec<Vec<f64>>,
+    /// As [`RegularEndpoint::tail_error`], largest over the converged values,
+    /// for the terms `C(k, m) g_k` of the constant term, with `g_k` the Taylor
+    /// coefficients of `s^m Y`, relative to the largest modulus of the
+    /// constant term and the pole coefficients of the value, at least one.
+    pub tail_error: f64,
+    /// `log2` of [`Self::tail_error`], without underflow.
+    pub tail_error_log2: f64,
+    /// Largest per-order decay of the terms of the converged values over the
+    /// last half of the series.
+    pub convergence_ratio: f64,
+    /// As [`RegularEndpoint::midpoint_defect`]; with a pole, at `t = 2^-j`
+    /// instead of `t = 1/2`, with `j` the smallest integer for which the
+    /// truncated series converges to the precision there.
+    pub midpoint_defect: f64,
+    /// Taylor order of the series.
+    pub order: usize,
+    /// Bits of the arithmetic of the series.
+    pub working_bits: u32,
+    /// As [`RegularEndpoint::guard_bits`].
+    pub guard_bits: u32,
+    /// As [`RegularEndpoint::floor_limited`], among the converged values.
+    pub floor_limited: usize,
+}
+
+/// The largest pole order that [`AlgebraicKernel::laurent_endpoint`] removes.
+pub const MAX_LAURENT_POLE_ORDER: usize = 8;
+
+/// `C(k, m)` exactly, if it fits an `i64`.
+fn binomial(k: usize, m: usize) -> Option<i64> {
+    if m > k {
+        return Some(0);
+    }
+    let mut value: u128 = 1;
+    for i in 0..m {
+        // C(k, i) (k - i) = C(k, i + 1) (i + 1): every quotient is exact.
+        value = value.checked_mul((k - i) as u128)? / (i as u128 + 1);
+    }
+    i64::try_from(value).ok()
+}
+
+/// One value of [`AlgebraicKernel::laurent_endpoint`] at one pole order.
+#[derive(Clone)]
+struct Term {
+    value: C,
+    /// `poles[j - 1]`: the coefficient of `s^-j`.
+    poles: Vec<C>,
+    error: f64,
+    series_error: f64,
+    /// `log2` of the remainder estimate, relative to the scale.
+    tail_log2: f64,
+    /// `log2` of the largest term of the last quarter, relative to the scale.
+    last_log2: f64,
+    /// The decay per order, where it was measured.
+    ratio: Option<f64>,
+    at_floor: bool,
+}
+
 impl AlgebraicKernel {
     /// The value at `destination` of the solution through `coefficients` at
     /// `source` (by epsilon order and component), which the caller asserts to
@@ -673,7 +783,8 @@ impl AlgebraicKernel {
     ///
     /// Connections with registered roots are not supported. The branch of a
     /// multivalued solution is the one continued from `source` along the
-    /// segment; a holomorphic one has no other.
+    /// segment; a holomorphic one has no other. A solution with a pole at the
+    /// destination fails; [`Self::laurent_endpoint`] gives its constant term.
     pub fn regular_endpoint(
         &self,
         source: &BTreeMap<Symbol, Atom>,
@@ -701,40 +812,202 @@ impl AlgebraicKernel {
         order: usize,
         context: &RunContext,
     ) -> Result<RegularEndpoint> {
+        let result = self.endpoint(
+            "regular_endpoint",
+            source,
+            destination,
+            coefficients,
+            errors,
+            p,
+            order,
+            0,
+            true,
+            context,
+        )?;
+        Ok(RegularEndpoint {
+            values: result.values,
+            errors: result.errors,
+            tail_error: result.tail_error,
+            tail_error_log2: result.tail_error_log2,
+            convergence_ratio: result.convergence_ratio,
+            midpoint_defect: result.midpoint_defect,
+            order: result.order,
+            working_bits: result.working_bits,
+            guard_bits: result.guard_bits,
+            floor_limited: result.floor_limited,
+        })
+    }
+
+    /// The constant term at `destination` of the Laurent expansion of the
+    /// solution through `coefficients` at `source` (by epsilon order and
+    /// component, with `errors` as in [`Self::regular_endpoint_with_errors`]),
+    /// which the caller asserts to be meromorphic at `destination` with poles
+    /// of order at most `max_pole_order` (at most [`MAX_LAURENT_POLE_ORDER`]):
+    /// for example the regular part of a solution at a regular singular point
+    /// after a monodromy projection, which keeps the solutions of integer
+    /// exponents, poles included.
+    ///
+    /// The chart of [`Self::regular_endpoint`] gives the Taylor coefficients
+    /// `c_k` of the solution in `t`, with the destination at `t = 1`. For a
+    /// pole of order `m` (in `s = 1 - t`), `g = s^m Y` is holomorphic at the
+    /// destination and its coefficients `g_k = sum_j (-1)^j C(m, j) c_(k-j)`
+    /// decay geometrically, while those of `Y` grow like `k^(m - 1)`. The
+    /// Laurent coefficients are those of `g` at `s = 0`: the constant term is
+    /// `(-1)^m sum_k C(k, m) g_k` and the coefficient of `s^(i - m)` is
+    /// `(-1)^i sum_k C(k, i) g_k`. The pole order of each value is the
+    /// smallest `m` from zero whose terms `C(k, m) g_k` pass the tail test of
+    /// [`Self::regular_endpoint`] (geometric decay, or the noise floor) on the
+    /// scale of its largest Laurent coefficient, at least one; for a value with
+    /// `m = 0` the result is that of [`Self::regular_endpoint`]. A solution
+    /// with a non-integer exponent or a logarithm at the destination, a pole of
+    /// a higher order, or a singular point nearer than the destination fails
+    /// with [`Error::Accuracy`], which names the values that fail and the level
+    /// of their last terms. The Taylor polynomial of `Y` must satisfy the exact
+    /// connection at a point of the segment where it converges (see
+    /// [`LaurentEndpoint::midpoint_defect`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn laurent_endpoint(
+        &self,
+        source: &BTreeMap<Symbol, Atom>,
+        destination: &BTreeMap<Symbol, Atom>,
+        coefficients: &[Vec<C>],
+        errors: &[Vec<Float>],
+        p: Precision,
+        order: usize,
+        max_pole_order: usize,
+        context: &RunContext,
+    ) -> Result<LaurentEndpoint> {
+        self.checked_laurent(
+            source,
+            destination,
+            coefficients,
+            errors,
+            p,
+            order,
+            max_pole_order,
+            true,
+            context,
+        )
+    }
+
+    /// [`Self::laurent_endpoint`] that does not fail on the tail test of single
+    /// values: those that pass it for no pole order are listed in
+    /// [`LaurentEndpoint::unconverged`], with infinite errors, and the others
+    /// are those of [`Self::laurent_endpoint`]. For diagnosing an input that is
+    /// meromorphic at the destination only up to a small admixture of other
+    /// solutions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn laurent_endpoint_partial(
+        &self,
+        source: &BTreeMap<Symbol, Atom>,
+        destination: &BTreeMap<Symbol, Atom>,
+        coefficients: &[Vec<C>],
+        errors: &[Vec<Float>],
+        p: Precision,
+        order: usize,
+        max_pole_order: usize,
+        context: &RunContext,
+    ) -> Result<LaurentEndpoint> {
+        self.checked_laurent(
+            source,
+            destination,
+            coefficients,
+            errors,
+            p,
+            order,
+            max_pole_order,
+            false,
+            context,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checked_laurent(
+        &self,
+        source: &BTreeMap<Symbol, Atom>,
+        destination: &BTreeMap<Symbol, Atom>,
+        coefficients: &[Vec<C>],
+        errors: &[Vec<Float>],
+        p: Precision,
+        order: usize,
+        max_pole_order: usize,
+        strict: bool,
+        context: &RunContext,
+    ) -> Result<LaurentEndpoint> {
+        if max_pole_order > MAX_LAURENT_POLE_ORDER {
+            return Err(Error::InvalidInput(format!(
+                "laurent_endpoint removes poles of order at most {MAX_LAURENT_POLE_ORDER}"
+            )));
+        }
+        if binomial(order + 1, max_pole_order + 1).is_none() {
+            return Err(Error::InvalidInput(
+                "laurent_endpoint: the Taylor order is too large for this pole order".into(),
+            ));
+        }
+        self.endpoint(
+            "laurent_endpoint",
+            source,
+            destination,
+            coefficients,
+            errors,
+            p,
+            order,
+            max_pole_order,
+            strict,
+            context,
+        )
+    }
+
+    /// [`Self::laurent_endpoint`], also for [`Self::regular_endpoint`] with
+    /// `max_pole_order = 0`; with `strict`, a value that fails the tail test
+    /// fails the call.
+    #[allow(clippy::too_many_arguments)]
+    fn endpoint(
+        &self,
+        name: &str,
+        source: &BTreeMap<Symbol, Atom>,
+        destination: &BTreeMap<Symbol, Atom>,
+        coefficients: &[Vec<C>],
+        errors: &[Vec<Float>],
+        p: Precision,
+        order: usize,
+        max_pole_order: usize,
+        strict: bool,
+        context: &RunContext,
+    ) -> Result<LaurentEndpoint> {
         context.cancellation.check()?;
         let connection = &*self.connection;
         let n = connection.dimension;
         let count = coefficients.len();
         if count == 0 || count > connection.orders || coefficients.iter().any(|c| c.len() != n) {
-            return Err(Error::InvalidInput(
-                "regular_endpoint needs the coefficients of 1 to the prepared number of epsilon \
+            return Err(Error::InvalidInput(format!(
+                "{name} needs the coefficients of 1 to the prepared number of epsilon \
                  orders, each with one value per master"
-                    .into(),
-            ));
+            )));
         }
         if !connection.roots.is_empty() {
-            return Err(Error::Unsupported(
-                "regular_endpoint supports connections without registered roots".into(),
-            ));
+            return Err(Error::Unsupported(format!(
+                "{name} supports connections without registered roots"
+            )));
         }
         if order < 8 {
-            return Err(Error::InvalidInput(
-                "regular_endpoint needs a Taylor order of at least 8".into(),
-            ));
+            return Err(Error::InvalidInput(format!(
+                "{name} needs a Taylor order of at least 8"
+            )));
         }
         if !errors.is_empty() && (errors.len() != count || errors.iter().any(|e| e.len() != n)) {
-            return Err(Error::InvalidInput(
-                "regular_endpoint needs one error per coefficient, or none".into(),
-            ));
+            return Err(Error::InvalidInput(format!(
+                "{name} needs one error per coefficient, or none"
+            )));
         }
         let ends = [source, destination]
             .map(|point| gaussian_coordinates(&connection.variables, point))
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
         if ends[0] == ends[1] {
-            return Err(Error::InvalidInput(
-                "regular_endpoint needs distinct end points".into(),
-            ));
+            return Err(Error::InvalidInput(format!(
+                "{name} needs distinct end points"
+            )));
         }
         let segment = {
             let _stage = stage(Stage::Pullback);
@@ -784,7 +1057,7 @@ impl AlgebraicKernel {
                         }
                         _ => {
                             return Err(Error::Accuracy(format!(
-                                "regular_endpoint: the sums of the series cancel beyond \
+                                "{name}: the sums of the series cancel beyond \
                                  {guard} guard bits"
                             )));
                         }
@@ -800,9 +1073,16 @@ impl AlgebraicKernel {
                 .rev()
                 .fold(wide.real(0), |sum, x| sum.add_round(x, wide.bits, Nearest))
         };
+        let negated = |x: Float| wide.real(0).sub_round(&x, wide.bits, Nearest);
+        let narrow = |x: &Float, y: &Float| {
+            C::new(
+                Float::with_val(p.bits, x.as_raw()),
+                Float::with_val(p.bits, y.as_raw()),
+            )
+        };
         // log2 of a bound of the modulus of a coefficient, sqrt(2) max(|re|, |im|),
         // without the underflow of binary64.
-        let log_modulus = |k: usize, target: usize| {
+        let log_modulus = |re: &Float, im: &Float| {
             let part = |x: &Float| {
                 let raw = x.as_raw();
                 if raw.is_zero() {
@@ -812,9 +1092,8 @@ impl AlgebraicKernel {
                     mantissa.abs().log2() + f64::from(exponent)
                 }
             };
-            part(&solution.real[target][k]).max(part(&solution.imaginary[target][k])) + 0.5
+            part(re).max(part(im)) + 0.5
         };
-        let precision = 2.0_f64.powi(-(p.bits as i32));
         let input = (0..n * count)
             .map(|target| {
                 errors
@@ -823,114 +1102,348 @@ impl AlgebraicKernel {
             })
             .collect::<Vec<_>>();
         let carried = propagated_errors(&layout, &rows, order, &input);
-        let mut value_errors = vec![vec![0.0_f64; n]; count];
-        let (mut tail_log2, mut convergence_ratio) = (f64::NEG_INFINITY, 0.0_f64);
-        let mut floor_limited = 0;
         let terms = ((order + 1) as f64).log2();
-        let mut result = Vec::with_capacity(count);
-        for e in 0..count {
-            let mut order_values = Vec::with_capacity(n);
-            for row in 0..n {
-                let target = e * n + row;
-                let (x, y) = (
-                    sum(&solution.real[target]),
-                    sum(&solution.imaginary[target]),
-                );
+        // The coefficients of s^m Y: g_k = sum_j (-1)^j C(m, j) c_(k-j).
+        let shifted = |series: &[Float], m: usize| {
+            (0..=order)
+                .map(|k| {
+                    let mut g = series[k].clone();
+                    for j in 1..=m.min(k) {
+                        let weight = wide.real(binomial(m, j).expect("small binomial"));
+                        let term = series[k - j].mul_round(&weight, wide.bits, Nearest);
+                        g = if j % 2 == 1 {
+                            g.sub_round(&term, wide.bits, Nearest)
+                        } else {
+                            g.add_round(&term, wide.bits, Nearest)
+                        };
+                    }
+                    g
+                })
+                .collect::<Vec<_>>()
+        };
+        // The terms C(k, i) g_k of the coefficient of s^i of g.
+        let weighted = |g: &[Float], i: usize| {
+            g.iter()
+                .enumerate()
+                .map(|(k, x)| {
+                    let weight = wide.real(binomial(k, i).expect("checked binomial"));
+                    x.mul_round(&weight, wide.bits, Nearest)
+                })
+                .collect::<Vec<_>>()
+        };
+        // The constant term of one value with a pole of order m, its tail test
+        // and its errors.
+        let evaluate = |target: usize, m: usize| -> Term {
+            let (c_re, c_im) = (&solution.real[target], &solution.imaginary[target]);
+            let mut poles = vec![C::new(wide.real(0), wide.real(0)); m];
+            let (re, im, x, y, scale, largest_coefficient) = if m == 0 {
+                let (x, y) = (sum(c_re), sum(c_im));
                 let scale = x.to_f64().hypot(y.to_f64()).max(1.0);
-                // Decay over the last half, from the largest terms of its two quarters.
-                let half = order / 2;
-                let quarter = (order - half) / 2;
-                let largest = |range: std::ops::Range<usize>| {
-                    range
-                        .map(|k| log_modulus(k, target))
-                        .fold(f64::NEG_INFINITY, f64::max)
+                (
+                    std::borrow::Cow::Borrowed(c_re.as_slice()),
+                    std::borrow::Cow::Borrowed(c_im.as_slice()),
+                    x,
+                    y,
+                    scale,
+                    0.0,
+                )
+            } else {
+                let largest_coefficient = c_re
+                    .iter()
+                    .zip(c_im)
+                    .map(|(a, b)| a.to_f64().hypot(b.to_f64()))
+                    .fold(0.0_f64, f64::max);
+                let (g_re, g_im) = (shifted(c_re, m), shifted(c_im, m));
+                let mut scale = 1.0_f64;
+                for i in 0..m {
+                    let sign = |x: Float| if i % 2 == 1 { negated(x) } else { x };
+                    let (a, b) = if i == 0 {
+                        (sum(&g_re), sum(&g_im))
+                    } else {
+                        (sum(&weighted(&g_re, i)), sum(&weighted(&g_im, i)))
+                    };
+                    let (a, b) = (sign(a), sign(b));
+                    scale = scale.max(a.to_f64().hypot(b.to_f64()));
+                    // The coefficient of s^i of g is that of s^-(m - i) of Y.
+                    poles[m - i - 1] = narrow(&a, &b);
+                }
+                let (w_re, w_im) = (weighted(&g_re, m), weighted(&g_im, m));
+                let sign = |x: Float| if m % 2 == 1 { negated(x) } else { x };
+                let (x, y) = (sign(sum(&w_re)), sign(sum(&w_im)));
+                let scale = scale.max(x.to_f64().hypot(y.to_f64()));
+                (
+                    std::borrow::Cow::Owned(w_re),
+                    std::borrow::Cow::Owned(w_im),
+                    x,
+                    y,
+                    scale,
+                    largest_coefficient,
+                )
+            };
+            let log_term = |k: usize| log_modulus(&re[k], &im[k]);
+            // Decay over the last half, from the largest terms of its two quarters.
+            let half = order / 2;
+            let quarter = (order - half) / 2;
+            let largest = |range: std::ops::Range<usize>| {
+                range.map(log_term).fold(f64::NEG_INFINITY, f64::max)
+            };
+            let early = largest(half..half + quarter);
+            let late = largest(half + quarter..order + 1);
+            let mut own_rest = f64::NEG_INFINITY;
+            let mut measured = None;
+            // Below the floor, as many more coefficients as the series has
+            // stay 8 bits below the precision.
+            let floor = scale.log2() - f64::from(p.bits) - terms - 8.0;
+            let at_floor = late > f64::NEG_INFINITY && late <= floor;
+            if at_floor {
+                own_rest = late + terms - scale.log2();
+            } else if early > f64::NEG_INFINITY || late > f64::NEG_INFINITY {
+                // log2 of the decay per order.
+                let decay = if early > f64::NEG_INFINITY {
+                    (late - early) / (order + 1 - half - quarter) as f64
+                } else {
+                    f64::INFINITY
                 };
-                let early = largest(half..half + quarter);
-                let late = largest(half + quarter..order + 1);
-                let mut own_rest = f64::NEG_INFINITY;
-                // Below the floor, as many more coefficients as the series has
-                // stay 8 bits below the precision.
-                let floor = scale.log2() - f64::from(p.bits) - terms - 8.0;
-                let at_floor = late > f64::NEG_INFINITY && late <= floor;
-                if at_floor {
-                    floor_limited += 1;
-                    own_rest = late + terms - scale.log2();
-                    tail_log2 = tail_log2.max(own_rest);
-                } else if early > f64::NEG_INFINITY || late > f64::NEG_INFINITY {
-                    // log2 of the decay per order.
-                    let decay = if early > f64::NEG_INFINITY {
-                        (late - early) / (order + 1 - half - quarter) as f64
-                    } else {
-                        f64::INFINITY
-                    };
-                    let ratio = decay.exp2();
-                    // The smallest geometric majorant M ratio^k of the last
-                    // quarter's coefficients, summed beyond the order:
-                    // max_k |c_k| ratio^(order - k) ratio / (1 - ratio).
-                    let rest = if ratio < 1.0 {
-                        let envelope = (half + quarter..order + 1)
-                            .map(|k| log_modulus(k, target) + (order - k) as f64 * decay)
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        envelope + decay - (1.0 - ratio).log2() - scale.log2()
-                    } else {
-                        f64::INFINITY
-                    };
-                    convergence_ratio = convergence_ratio.max(ratio);
-                    tail_log2 = tail_log2.max(rest);
-                    own_rest = rest;
-                }
-                // The carried input errors summed at m = 1, with their own
-                // geometric tail beyond the order where the series decays, the
-                // remainder of the series and the rounding of the sum.
-                let series = &carried[target];
-                let mut carried_sum = series.iter().sum::<f64>();
-                let last = series[order];
-                if last > 0.0 {
-                    // The decay of the carried errors over the last half.
-                    let largest = |range: std::ops::Range<usize>| {
-                        series[range].iter().copied().fold(0.0_f64, f64::max)
-                    };
-                    let (early, late) = (
-                        largest(half..half + quarter),
-                        largest(half + quarter..order + 1),
-                    );
-                    let ratio = (late / early).powf(1.0 / (order + 1 - half - quarter) as f64);
-                    carried_sum += if ratio < 1.0 {
-                        last * ratio / (1.0 - ratio)
-                    } else if at_floor {
-                        // As for the coefficients at the floor.
-                        last * (order + 1) as f64
-                    } else {
-                        f64::INFINITY
-                    };
-                }
-                let remainder = own_rest.exp2() * scale;
-                value_errors[e][row] = (carried_sum
-                    + remainder
-                    + (order as f64 + 4.0) * 2.0_f64.powi(-(wide.bits as i32)) * scale)
-                    * (1.0 + 1e-12);
-                order_values.push(C::new(
-                    Float::with_val(p.bits, x.as_raw()),
-                    Float::with_val(p.bits, y.as_raw()),
-                ));
+                let ratio = decay.exp2();
+                // The smallest geometric majorant M ratio^k of the last
+                // quarter's coefficients, summed beyond the order:
+                // max_k |c_k| ratio^(order - k) ratio / (1 - ratio).
+                own_rest = if ratio < 1.0 {
+                    let envelope = (half + quarter..order + 1)
+                        .map(|k| log_term(k) + (order - k) as f64 * decay)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    envelope + decay - (1.0 - ratio).log2() - scale.log2()
+                } else {
+                    f64::INFINITY
+                };
+                measured = Some(ratio);
             }
-            result.push(order_values);
+            // The carried input errors summed at m = 1, with their own
+            // geometric tail beyond the order where the series decays, the
+            // remainder of the series and the rounding of the sum. For a
+            // pole, those of s^m Y weighted as its terms, without
+            // cancellations.
+            let shifted_errors;
+            let series = if m == 0 {
+                &carried[target]
+            } else {
+                let errors = &carried[target];
+                shifted_errors = (0..=order)
+                    .map(|k| {
+                        let g = (0..=m.min(k))
+                            .map(|j| binomial(m, j).expect("small") as f64 * errors[k - j])
+                            .sum::<f64>();
+                        binomial(k, m).expect("checked") as f64 * g
+                    })
+                    .collect::<Vec<_>>();
+                &shifted_errors
+            };
+            let mut carried_sum = series.iter().sum::<f64>();
+            let last = series[order];
+            if last > 0.0 {
+                // The decay of the carried errors over the last half.
+                let largest = |range: std::ops::Range<usize>| {
+                    series[range].iter().copied().fold(0.0_f64, f64::max)
+                };
+                let (early, late) = (
+                    largest(half..half + quarter),
+                    largest(half + quarter..order + 1),
+                );
+                let ratio = (late / early).powf(1.0 / (order + 1 - half - quarter) as f64);
+                carried_sum += if ratio < 1.0 {
+                    last * ratio / (1.0 - ratio)
+                } else if at_floor {
+                    // As for the coefficients at the floor.
+                    last * (order + 1) as f64
+                } else {
+                    f64::INFINITY
+                };
+            }
+            let remainder = own_rest.exp2() * scale;
+            // The rounding of the coefficients, carried into the terms of a
+            // pole: sum_k C(k, m) 2^m max |c| = 2^m C(order + 1, m + 1) max |c|.
+            let rounded = if m == 0 {
+                scale
+            } else {
+                let count = (0..=m).fold(1.0_f64, |product, i| {
+                    product * (order + 1 - i) as f64 / (i + 1) as f64
+                });
+                scale.max(2.0_f64.powi(m as i32) * count * largest_coefficient)
+            };
+            let rounding = (order as f64 + 4.0) * 2.0_f64.powi(-(wide.bits as i32)) * rounded
+                // The rounding of the value to the bits of `p`.
+                + 2.0_f64.powi(-(p.bits as i32)) * x.to_f64().hypot(y.to_f64());
+            Term {
+                value: narrow(&x, &y),
+                poles,
+                error: (carried_sum + remainder + rounding) * (1.0 + 1e-12),
+                series_error: (remainder + rounding) * (1.0 + 1e-12),
+                tail_log2: own_rest,
+                last_log2: late - scale.log2(),
+                ratio: measured,
+                at_floor,
+            }
+        };
+        // Each value at the smallest pole order that passes the tail test.
+        let size = n * count;
+        let mut chosen: Vec<Option<(usize, Term)>> = vec![None; size];
+        // Of a value that passes for no pole order: the pole order whose last
+        // terms are smallest.
+        let mut smallest: Vec<Option<(usize, Term)>> = vec![None; size];
+        // The largest remainder estimate and decay over every value without a
+        // pole, for the message of regular_endpoint.
+        let (mut regular_tail, mut regular_ratio) = (f64::NEG_INFINITY, 0.0_f64);
+        for m in 0..=max_pole_order {
+            context.cancellation.check()?;
+            for target in 0..size {
+                if chosen[target].is_some() {
+                    continue;
+                }
+                let term = evaluate(target, m);
+                if m == 0 {
+                    regular_tail = regular_tail.max(term.tail_log2);
+                    regular_ratio = regular_ratio.max(term.ratio.unwrap_or(0.0));
+                }
+                if term.tail_log2 <= -f64::from(p.bits) {
+                    chosen[target] = Some((m, term));
+                } else if smallest[target]
+                    .as_ref()
+                    .is_none_or(|(_, best)| term.last_log2 < best.last_log2)
+                {
+                    smallest[target] = Some((m, term));
+                }
+            }
         }
-        let tail_error = tail_log2.exp2();
-        if !(tail_log2 <= -f64::from(p.bits)) {
+        let unconverged = (0..size)
+            .filter(|&target| chosen[target].is_none())
+            .map(|target| (target / n, target % n))
+            .collect::<Vec<_>>();
+        if strict && !unconverged.is_empty() {
+            if max_pole_order == 0 {
+                return Err(Error::Accuracy(format!(
+                    "regular_endpoint: the Taylor series does not converge to the precision at the \
+                     destination (tail bound 2^{regular_tail:.1} at order {order}, decay {regular_ratio:.4} \
+                     per order): the solution is not holomorphic there, or a singular point is nearer \
+                     than the destination"
+                )));
+            }
+            let mut failing = unconverged
+                .iter()
+                .map(|&(e, row)| {
+                    let (m, term) = smallest[e * n + row]
+                        .as_ref()
+                        .expect("an unconverged value");
+                    (term.last_log2, e, row, *m, term.ratio.unwrap_or(f64::NAN))
+                })
+                .collect::<Vec<_>>();
+            failing.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let listed = failing
+                .iter()
+                .take(6)
+                .map(|(last, e, row, m, ratio)| {
+                    format!(
+                        "order {e}, component {row}: last terms 2^{last:.1} at pole order {m}, \
+                         decay {ratio:.4}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
             return Err(Error::Accuracy(format!(
-                "regular_endpoint: the Taylor series does not converge to the precision at the \
-                 destination (tail bound 2^{tail_log2:.1} at order {order}, decay {convergence_ratio:.4} \
-                 per order): the solution is not holomorphic there, or a singular point is nearer \
-                 than the destination"
+                "{name}: {} of {size} values pass the tail test for no pole order up to \
+                 {max_pole_order} at order {order}, the largest last terms first ({listed}): the \
+                 solution is not meromorphic there with a pole of at most that order, or a singular \
+                 point is nearer than the destination",
+                unconverged.len()
             )));
         }
-        // The differential defect at the midpoint against the exact connection.
-        let middle = dyadic(1, 2)?;
+        let selected = (0..size)
+            .map(|target| match chosen[target].take() {
+                Some(selected) => (true, selected),
+                None => {
+                    let (m, mut term) = smallest[target].take().expect("an unconverged value");
+                    term.error = f64::INFINITY;
+                    term.series_error = f64::INFINITY;
+                    (false, (m, term))
+                }
+            })
+            .collect::<Vec<_>>();
+        let pole_order = selected.iter().map(|(_, (m, _))| *m).max().unwrap_or(0);
+        let (mut tail_log2, mut convergence_ratio) = (f64::NEG_INFINITY, 0.0_f64);
+        let mut floor_limited = 0;
+        for (converged, (_, term)) in &selected {
+            if *converged {
+                tail_log2 = tail_log2.max(term.tail_log2);
+                convergence_ratio = convergence_ratio.max(term.ratio.unwrap_or(0.0));
+                floor_limited += usize::from(term.at_floor);
+            }
+        }
+        let by_value = |f: &dyn Fn(usize, &Term) -> f64| {
+            (0..count)
+                .map(|e| {
+                    (0..n)
+                        .map(|row| {
+                            let (_, (m, term)) = &selected[e * n + row];
+                            f(*m, term)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let errors = by_value(&|_, term| term.error);
+        let series_errors = by_value(&|_, term| term.series_error);
+        let tail_error_log2_by_value = by_value(&|_, term| term.tail_log2);
+        let last_terms_log2_by_value = by_value(&|_, term| term.last_log2);
+        let pole_orders = (0..count)
+            .map(|e| (0..n).map(|row| selected[e * n + row].1.0).collect())
+            .collect::<Vec<Vec<usize>>>();
+        let poles = (1..=pole_order)
+            .map(|j| {
+                (0..count)
+                    .map(|e| {
+                        (0..n)
+                            .map(|row| {
+                                let (_, (m, term)) = &selected[e * n + row];
+                                if j <= *m {
+                                    term.poles[j - 1].clone()
+                                } else {
+                                    C::new(p.real(0), p.real(0))
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect::<Vec<Vec<Vec<C>>>>();
+        let values = (0..count)
+            .map(|e| {
+                (0..n)
+                    .map(|row| selected[e * n + row].1.1.value.clone())
+                    .collect()
+            })
+            .collect::<Vec<Vec<C>>>();
+        let precision = 2.0_f64.powi(-(p.bits as i32));
+        // The differential defect against the exact connection at the midpoint,
+        // or, with a pole at the destination (where the series converges like
+        // t^k only), at t = 2^-j, where the truncation stays below the
+        // precision.
+        let depth = if pole_order == 0 {
+            1
+        } else {
+            let needed = f64::from(p.bits) + 2.0 * terms + 16.0;
+            ((needed / order as f64).ceil() as i64).max(1)
+        };
+        if depth > 62 {
+            return Err(Error::InvalidInput(format!(
+                "{name}: the Taylor order is too small for a defect test at this precision"
+            )));
+        }
+        let middle = dyadic(1, 1_i64 << depth)?;
         let middle_point = numbers.point(&middle, &[])?;
         let one = RealArithmetic::scaled(wide, &Integer::one());
         let matrix = numbers.matrix_at(&middle, &one, count, &middle_point)?;
-        let half = wide.real(1).div_round(&wide.real(2), wide.bits, Nearest);
+        let half = wide
+            .real(1)
+            .div_round(&wide.real(1_i64 << depth), wide.bits, Nearest);
         let mut midpoint_defect = 0.0_f64;
         let horner = |series: &[Float]| {
             let mut value = wide.real(0);
@@ -988,14 +1501,21 @@ impl AlgebraicKernel {
         }
         if !(midpoint_defect <= precision) {
             return Err(Error::Accuracy(format!(
-                "regular_endpoint: the Taylor polynomial misses the connection at the midpoint \
+                "{name}: the Taylor polynomial misses the connection at the midpoint \
                  (defect {midpoint_defect:.3e})"
             )));
         }
-        Ok(RegularEndpoint {
-            values: result,
-            errors: value_errors,
-            tail_error,
+        Ok(LaurentEndpoint {
+            values,
+            pole_orders,
+            pole_order,
+            poles,
+            errors,
+            series_errors,
+            unconverged,
+            tail_error_log2_by_value,
+            last_terms_log2_by_value,
+            tail_error: tail_log2.exp2(),
             tail_error_log2: tail_log2,
             convergence_ratio,
             midpoint_defect,
