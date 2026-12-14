@@ -62,8 +62,28 @@ fn failure(message: impl std::fmt::Display) -> Error {
 #[derive(Clone, Copy, Debug)]
 struct Fp {
     p: u64,
+    /// floor(2^124 / p): Barrett reduction of products below p^2 < 2^124.
+    mu: u128,
 }
 impl Fp {
+    fn new(p: u64) -> Self {
+        debug_assert!(p > 1 << 60 && p < 1 << 62);
+        Self {
+            p,
+            mu: (1u128 << 124) / p as u128,
+        }
+    }
+    /// x mod p for x < p^2. The quotient estimate is at most a few units
+    /// low and never high, so a few conditional subtractions finish.
+    fn reduce(self, x: u128) -> u64 {
+        let p = self.p as u128;
+        let q = ((x >> 62) * self.mu) >> 62;
+        let mut r = x - q * p;
+        while r >= p {
+            r -= p;
+        }
+        r as u64
+    }
     fn add(self, a: u64, b: u64) -> u64 {
         let s = a + b;
         if s >= self.p { s - self.p } else { s }
@@ -75,7 +95,7 @@ impl Fp {
         if a == 0 { 0 } else { self.p - a }
     }
     fn mul(self, a: u64, b: u64) -> u64 {
-        ((a as u128 * b as u128) % self.p as u128) as u64
+        self.reduce(a as u128 * b as u128)
     }
     fn pow(self, mut a: u64, mut e: u64) -> u64 {
         let mut r = 1;
@@ -137,7 +157,13 @@ struct PolyStore {
     exponents: Vec<[u16; MAX_VARIABLES]>,
     ranges: Vec<(usize, usize)>,
     degrees: [u16; MAX_VARIABLES],
+    /// Distinct polynomials are stored once.
+    lookup: HashMap<Monomials, u32>,
+    /// Distinct polynomials used as denominators (inverted per point).
+    denominators: Vec<u32>,
+    is_denominator: Vec<bool>,
 }
+type Monomials = Vec<(Integer, [u16; MAX_VARIABLES])>;
 impl PolyStore {
     /// Store `poly`, whose variable `i` is the free variable `slots[i]`.
     fn push(
@@ -145,7 +171,7 @@ impl PolyStore {
         poly: &MultivariatePolynomial<IntegerRing, u16>,
         slots: &[Option<usize>],
     ) -> Result<u32> {
-        let start = self.coefficients.len();
+        let mut monomials = Monomials::new();
         for monomial in poly {
             let mut exponents = [0u16; MAX_VARIABLES];
             for (variable, &power) in monomial.exponents.iter().enumerate() {
@@ -160,17 +186,37 @@ impl PolyStore {
                 exponents[slot] = power;
                 self.degrees[slot] = self.degrees[slot].max(power);
             }
-            self.coefficients.push(monomial.coefficient.clone());
-            self.exponents.push(exponents);
+            monomials.push((monomial.coefficient.clone(), exponents));
+        }
+        if let Some(&id) = self.lookup.get(&monomials) {
+            return Ok(id);
+        }
+        let start = self.coefficients.len();
+        for (coefficient, exponents) in &monomials {
+            self.coefficients.push(coefficient.clone());
+            self.exponents.push(*exponents);
         }
         self.ranges.push((start, self.coefficients.len()));
-        u32::try_from(self.ranges.len() - 1).map_err(|_| unsupported("too many polynomials"))
+        let id = u32::try_from(self.ranges.len() - 1)
+            .map_err(|_| unsupported("too many polynomials"))?;
+        self.lookup.insert(monomials, id);
+        Ok(id)
     }
-    fn is_one(&self, id: u32) -> bool {
-        let (start, end) = self.ranges[id as usize];
-        end == start + 1
-            && self.exponents[start] == [0; MAX_VARIABLES]
-            && self.coefficients[start].is_one()
+    /// Store a denominator: [`Reduced::tables`] inverts it at every point.
+    fn push_denominator(
+        &mut self,
+        poly: &MultivariatePolynomial<IntegerRing, u16>,
+        slots: &[Option<usize>],
+    ) -> Result<u32> {
+        let id = self.push(poly, slots)?;
+        if self.is_denominator.len() <= id as usize {
+            self.is_denominator.resize(id as usize + 1, false);
+        }
+        if !self.is_denominator[id as usize] {
+            self.is_denominator[id as usize] = true;
+            self.denominators.push(id);
+        }
+        Ok(id)
     }
     fn reduce(&self, f: Fp) -> Vec<u64> {
         let field = Zp64::new(f.p);
@@ -207,6 +253,34 @@ impl Powers {
     }
 }
 impl Reduced<'_> {
+    /// Values of all polynomials at one point and inverses of all
+    /// denominators (one field inversion: Montgomery's batch trick), or None
+    /// when a denominator vanishes.
+    fn tables(&self, powers: &Powers) -> Option<(Vec<u64>, Vec<u64>)> {
+        let f = self.f;
+        let n = self.store.ranges.len();
+        let values = (0..n as u32)
+            .map(|id| self.eval(id, powers))
+            .collect::<Vec<_>>();
+        let mut inverses = vec![0u64; n];
+        let denominators = &self.store.denominators;
+        let mut prefix = Vec::with_capacity(denominators.len());
+        let mut product = 1u64;
+        for &d in denominators {
+            let value = values[d as usize];
+            if value == 0 {
+                return None;
+            }
+            prefix.push(product);
+            product = f.mul(product, value);
+        }
+        let mut inverse = f.inv(product);
+        for (&d, before) in denominators.iter().zip(prefix).rev() {
+            inverses[d as usize] = f.mul(inverse, before);
+            inverse = f.mul(inverse, values[d as usize]);
+        }
+        Some((values, inverses))
+    }
     fn eval(&self, id: u32, powers: &Powers) -> u64 {
         let (start, end) = self.store.ranges[id as usize];
         let mut sum = 0;
@@ -297,16 +371,21 @@ impl FfTrace {
                 if coefficient.numerator.is_zero() {
                     continue;
                 }
-                let mut push = |poly: &MultivariatePolynomial<IntegerRing, u16>| {
+                let mut push = |poly: &MultivariatePolynomial<IntegerRing, u16>,
+                                denominator: bool| {
                     let key = std::sync::Arc::as_ptr(&poly.get_vars());
                     let slots = cache
                         .entry(key)
                         .or_insert_with(|| slots(poly.get_vars_ref(), free, rename))
                         .clone();
-                    store.push(poly, &slots)
+                    if denominator {
+                        store.push_denominator(poly, &slots)
+                    } else {
+                        store.push(poly, &slots)
+                    }
                 };
-                let numerator = push(&coefficient.numerator)?;
-                let denominator = push(&coefficient.denominator)?;
+                let numerator = push(&coefficient.numerator, false)?;
+                let denominator = push(&coefficient.denominator, true)?;
                 out.push((column, numerator, denominator));
             }
             rows.push(out);
@@ -332,7 +411,7 @@ impl FfTrace {
     /// The generic pivot sequence and supports: majority over three points.
     fn generic(&mut self, seed: u64) -> Result<()> {
         let p = primes(PROBE_PRIMES_FROM, 1)[0];
-        let f = Fp { p };
+        let f = Fp::new(p);
         let table = self.store.reduce(f);
         let reduced = Reduced {
             store: &self.store,
@@ -390,6 +469,7 @@ impl FfTrace {
         let f = reduced.f;
         let field = Zp64::new(f.p);
         let powers = Powers::new(f, point, &self.store.degrees);
+        let (polynomials, inverses) = reduced.tables(&powers)?;
         let columns = u32::try_from(self.columns.len() + 1).ok()?;
         let mut reducer = SparseRowReducer::new(columns, field.clone(), LuLMode::None);
         let mut wanted = HashMap::with_capacity(self.targets.len());
@@ -408,16 +488,10 @@ impl FfTrace {
             values.clear();
             ids.clear();
             for &(column, numerator, denominator) in row {
-                let value = reduced.eval(numerator, &powers);
-                let value = if self.store.is_one(denominator) {
-                    value
-                } else {
-                    let d = reduced.eval(denominator, &powers);
-                    if d == 0 {
-                        return None;
-                    }
-                    f.mul(value, f.inv(d))
-                };
+                let value = f.mul(
+                    polynomials[numerator as usize],
+                    inverses[denominator as usize],
+                );
                 if value != 0 {
                     ids.push(column);
                     values.push(field.to_element(value));
@@ -619,7 +693,7 @@ impl FfReduction {
                         );
                         let pair = (
                             exact.push(&rational.numerator, &s)?,
-                            exact.push(&rational.denominator, &s)?,
+                            exact.push_denominator(&rational.denominator, &s)?,
                         );
                         converted.insert(coefficient.clone(), pair);
                         pair
@@ -657,7 +731,7 @@ struct PrimePlan<'a> {
 }
 impl<'a> PrimePlan<'a> {
     fn new(owner: &'a FfReduction, plan: &'a Plan, p: u64) -> Self {
-        let f = Fp { p };
+        let f = Fp::new(p);
         Self {
             plan,
             owner,
@@ -701,6 +775,7 @@ impl<'a> PrimePlan<'a> {
             );
         }
         let powers = Powers::new(f, point, &self.plan.exact.degrees);
+        let (polynomials, inverses) = self.exact.tables(&powers)?;
         let width = self.plan.terminals.len();
         let mut values = vec![Vec::new(); self.plan.slots];
         for (k, value) in values.iter_mut().enumerate().take(width) {
@@ -713,11 +788,7 @@ impl<'a> PrimePlan<'a> {
             for (child, coefficient) in edges {
                 let c = match *coefficient {
                     Coefficient::Exact(n, d) => {
-                        let d = self.exact.eval(d, &powers);
-                        if d == 0 {
-                            return None;
-                        }
-                        f.mul(self.exact.eval(n, &powers), f.inv(d))
+                        f.mul(polynomials[n as usize], inverses[d as usize])
                     }
                     Coefficient::Deferred {
                         trace,
@@ -730,7 +801,8 @@ impl<'a> PrimePlan<'a> {
                 }
                 for (s, v) in sum.iter_mut().zip(&values[*child]) {
                     if *v != 0 {
-                        *s = f.add(*s, f.mul(c, *v));
+                        // s + c v < p + p^2 < 2^124: one reduction.
+                        *s = f.reduce(*s as u128 + c as u128 * *v as u128);
                     }
                 }
             }
@@ -803,6 +875,17 @@ impl FfReduction {
         let mut rng = Rng::new(self.seed(0x5eed));
         let mut support = vec![BTreeSet::new(); plan.roots.len()];
         let mut good = 0;
+        // Cost split of one evaluation, for progress reports.
+        let replay_seconds = {
+            let point = [rng.element(probe), rng.element(probe)];
+            let started = std::time::Instant::now();
+            for (t, reduced) in &prime.traces {
+                let trace = &self.traces[*t];
+                let _ = trace.replay(reduced, &point, Some(trace.pivots.as_slice()));
+            }
+            started.elapsed().as_secs_f64()
+        };
+        let probe_started = std::time::Instant::now();
         for _ in 0..32 {
             if good == 2 {
                 break;
@@ -823,6 +906,28 @@ impl FfReduction {
         if good < 2 {
             return Err(failure("no usable probe point for reconstruction"));
         }
+        context.emit(Progress::Stage {
+            name: format!(
+                "ff-progress: plan {} nodes, {} edges, {} terminals, {} traces ({} rows, {} \
+                 polynomials), {} exact polynomials, {:.4}s per evaluation ({:.4}s trace \
+                 replays)",
+                plan.nodes.len(),
+                plan.nodes.iter().map(|n| n.1.len()).sum::<usize>(),
+                plan.terminals.len(),
+                plan.traces.len(),
+                plan.traces
+                    .iter()
+                    .map(|t| self.traces[*t].rows.len())
+                    .sum::<usize>(),
+                plan.traces
+                    .iter()
+                    .map(|t| self.traces[*t].store.ranges.len())
+                    .sum::<usize>(),
+                plan.exact.ranges.len(),
+                probe_started.elapsed().as_secs_f64() / good as f64,
+                replay_seconds
+            ),
+        })?;
         let entries = support
             .iter()
             .enumerate()
@@ -1227,7 +1332,7 @@ fn prime_images(
     rng: &mut Rng,
     context: &RunContext,
 ) -> Result<Option<(Vec<EntryImage>, usize, usize, usize)>> {
-    let f = Fp { p };
+    let f = Fp::new(p);
     let eval = bb.at_prime(p);
     let entries = bb.entries();
     let threads = rayon::current_num_threads().max(4);
@@ -1366,8 +1471,21 @@ fn prime_images(
     let mut done: Vec<Option<EntryImage>> = vec![None; entries];
     let outer_count = known.map(|k| k.1);
     let mut misses = 0;
+    let started = std::time::Instant::now();
     loop {
         context.cancellation.check()?;
+        if started.elapsed().as_secs() >= 10 {
+            context.emit(Progress::Stage {
+                name: format!(
+                    "ff-progress: prime {p}: {} outer samples x {:?} inner points, {} of {entries} \
+                     entries open, {points} points, {:.1}s",
+                    outer_xs.len(),
+                    inner_points,
+                    done.iter().filter(|d| d.is_none()).count(),
+                    started.elapsed().as_secs_f64()
+                ),
+            })?;
+        }
         let wanted = match outer_count {
             Some(c) => c.saturating_sub(outer_xs.len()),
             None if outer_xs.is_empty() => 2,
@@ -1484,6 +1602,7 @@ fn prime_images(
 
 /// Chinese remaindering and rational reconstruction across primes.
 fn reconstruct(bb: &impl Oracle, context: &RunContext, seed: u64) -> Result<Images> {
+    let started = std::time::Instant::now();
     let mut rng = Rng::new(seed);
     let candidates = primes(RECONSTRUCTION_PRIMES_FROM, MAX_PRIMES);
     let verification = primes(VERIFICATION_PRIMES_FROM, 8);
@@ -1541,6 +1660,15 @@ fn reconstruct(bb: &impl Oracle, context: &RunContext, seed: u64) -> Result<Imag
         }
         modulus = &modulus * &prime;
         used += 1;
+        if started.elapsed().as_secs() >= 10 {
+            context.emit(Progress::Stage {
+                name: format!(
+                    "ff-progress: {used} primes, {points} points (last prime: inner {inner}, \
+                     outer {outer}, {n} points), {:.1}s",
+                    started.elapsed().as_secs_f64()
+                ),
+            })?;
+        }
         // Rational reconstruction of every coefficient.
         let rationals = residues
             .par_iter()
@@ -1603,7 +1731,7 @@ fn verify(
 ) -> Result<bool> {
     for &p in primes {
         context.cancellation.check()?;
-        let f = Fp { p };
+        let f = Fp::new(p);
         let eval = bb.at_prime(p);
         let points = (0..VERIFICATION_POINTS)
             .map(|_| (rng.element(p), rng.element(p)))
