@@ -5,6 +5,7 @@
 mod contract;
 mod differential;
 mod gate;
+mod isolation;
 mod must_fix;
 mod replay;
 mod support;
