@@ -962,14 +962,26 @@ pub(crate) fn project_limit(
             }
         }
     }
+    // A divergent term must cancel to the working accuracy relative to the
+    // contributions that cancel, not absolutely: contributions of size S
+    // leave a rounding residual of order S times the accuracy, while a
+    // genuine divergence leaves a coefficient of order S. Below unit scale
+    // the absolute criterion is kept.
     let tolerance = p.tolerance(p.bits / 5);
+    let one = p.real(1);
     for ((power, log), value) in &terms {
-        if (*power < Rational::zero() || *log > 0) && p.norm(value) > tolerance {
+        let scale = &scales[&(power.clone(), *log)];
+        let allowed = if *scale > one {
+            tolerance.clone() * scale.clone()
+        } else {
+            tolerance.clone()
+        };
+        if (*power < Rational::zero() || *log > 0) && p.norm(value) > allowed {
             return Err(Error::Numerical(format!(
                 "uncancelled physical endpoint divergence (eta^{power} log(eta)^{log}: \
-                 coefficient {:.3e}, largest cancelling term {:.3e}, tolerance {:.3e}, {} bits)",
+                 coefficient {:.3e}, largest cancelling term {:.3e}, relative tolerance {:.3e}, {} bits)",
                 p.norm(value).to_f64(),
-                scales[&(power.clone(), *log)].to_f64(),
+                scale.to_f64(),
                 tolerance.to_f64(),
                 p.bits
             )));
