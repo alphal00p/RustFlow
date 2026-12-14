@@ -31,6 +31,54 @@ pub(crate) fn reduce(
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
     ff_free: Option<Vec<Atom>>,
 ) -> Result<Reduction> {
+    reduce_or_capture(
+        family, original, dimension, targets, options, context, cuts, seed, provider, ff_free, None,
+    )
+}
+
+/// Run a finite-field native search and return its state before any
+/// reconstruction (see [`ff::FfCaptured`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_ff(
+    family: &ConvertedFamily,
+    original: &IntegralFamily,
+    dimension: &Atom,
+    targets: &[Vec<i16>],
+    options: &RustRedBackend,
+    context: &RunContext,
+    free: Vec<Atom>,
+) -> Result<ff::FfCaptured> {
+    let mut captured = None;
+    reduce_or_capture(
+        family,
+        original,
+        dimension,
+        targets,
+        options,
+        context,
+        None,
+        None,
+        None,
+        Some(free),
+        Some(&mut captured),
+    )?;
+    captured.ok_or_else(|| Error::Reduction("ff-setup: nothing captured".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reduce_or_capture(
+    family: &ConvertedFamily,
+    original: &IntegralFamily,
+    dimension: &Atom,
+    targets: &[Vec<i16>],
+    options: &RustRedBackend,
+    context: &RunContext,
+    cuts: Option<&crate::cuts::CutFamily>,
+    seed: Option<&crate::reduction::ResolvedIdentityBank>,
+    provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
+    ff_free: Option<Vec<Atom>>,
+    capture: Option<&mut Option<ff::FfCaptured>>,
+) -> Result<Reduction> {
     let cut_options;
     let options = if cuts.is_some() {
         cut_options = RustRedBackend {
@@ -46,7 +94,8 @@ pub(crate) fn reduce(
     rustred::dispatch_arity!(
         family.family.denominator_count(),
         solve(
-            family, original, dimension, targets, options, context, cuts, seed, provider, ff_free
+            family, original, dimension, targets, options, context, cuts, seed, provider, ff_free,
+            capture
         ),
         n => Err(Error::Unsupported(format!(
             "native runtime was compiled for {:?} scalar-product slots; received {n}",
@@ -337,6 +386,7 @@ fn solve<const N: usize>(
     seed: Option<&crate::reduction::ResolvedIdentityBank>,
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
     ff_free: Option<Vec<Atom>>,
+    capture: Option<&mut Option<ff::FfCaptured>>,
 ) -> Result<Reduction> {
     // Finite-field setup (RustRedBackend::ff_setup): union traces stay
     // unreplayed, frontiers and root expansions come from replays over Z/p.
@@ -1269,18 +1319,20 @@ fn solve<const N: usize>(
             context,
         )?;
     }
-    if let Some(ff) = &ff {
-        let (expansions, denominators) = ff.reconstruct(&result, &roots, context)?;
-        result.nonzero_conditions.extend(denominators);
-        result.nonzero_conditions.sort();
-        result.nonzero_conditions.dedup();
-        for (integral, terms) in expansions {
-            residuals.extend(terms.keys().cloned());
-            if result.rules.contains_key(&integral) {
-                flattened.insert(integral, terms);
-            }
+    if let Some(ff) = ff {
+        let captured = ff::FfCaptured {
+            ff,
+            result,
+            roots,
+            visited: visited.iter().map(|v| v.to_vec()).collect(),
+        };
+        if let Some(slot) = capture {
+            *slot = Some(captured);
+            return Ok(Reduction::default());
         }
-    } else {
+        return captured.finish(None, context);
+    }
+    {
         let expansions = if let Some(completed) = completed_expansions {
             completed
         } else {

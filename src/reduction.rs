@@ -138,6 +138,41 @@ pub struct RustRedBackend {
     /// checkpoint-free factorized reductions only; others fall back to the
     /// exact path. Opt-in while benchmarked.
     pub ff_setup: bool,
+    /// With `ff_setup`, reductions at a numerical epsilon share one
+    /// symbolic-epsilon search per family and target set (traces,
+    /// substitution plan and search frontier, run once and kept in
+    /// `ff_shared`); each epsilon sample then reconstructs only in its
+    /// remaining variable (eta), with epsilon fixed to the exact sample
+    /// modulo every prime, and verifies at fresh primes. Anything the
+    /// shared path cannot serve uses the per-sample finite-field path.
+    pub ff_per_eps: bool,
+    /// Shared symbolic-epsilon searches of `ff_per_eps` (shared by clones).
+    pub ff_shared: FfShared,
+}
+
+/// Completed symbolic-epsilon finite-field searches, keyed by family and
+/// targets, shared by all clones of a backend and all epsilon samples.
+#[derive(Clone, Default)]
+pub struct FfShared(
+    #[allow(clippy::type_complexity)]
+    std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::sync::Arc<
+                    std::sync::OnceLock<
+                        std::result::Result<std::sync::Arc<crate::native::ff::FfCaptured>, String>,
+                    >,
+                >,
+            >,
+        >,
+    >,
+);
+impl std::fmt::Debug for FfShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
+        write!(f, "FfShared({n} searches)")
+    }
 }
 impl Default for RustRedBackend {
     fn default() -> Self {
@@ -156,6 +191,8 @@ impl Default for RustRedBackend {
             checkpoints: None,
             checkpoint_interval: std::time::Duration::from_secs(60),
             ff_setup: false,
+            ff_per_eps: false,
+            ff_shared: FfShared::default(),
         }
     }
 }
@@ -215,6 +252,9 @@ impl ReductionBackend for RustRedBackend {
         }
         if self.ff_setup {
             identity.push_str(":ff-setup-v1");
+            if self.ff_per_eps {
+                identity.push_str(":ff-per-eps-v1");
+            }
         }
         identity
     }
@@ -237,6 +277,66 @@ impl ReductionBackend for RustRedBackend {
     }
 }
 impl RustRedBackend {
+    /// A reduction at `epsilon` from the shared symbolic-epsilon search of
+    /// (`family`, `targets`), reconstructed in the remaining variable only.
+    fn ff_shared_at_epsilon(
+        &self,
+        family: &IntegralFamily,
+        targets: &[Vec<i16>],
+        epsilon: &Rational,
+        sample_free: &[Atom],
+        context: &RunContext,
+    ) -> Result<Reduction> {
+        let key = format!("{}:{family:?}:{targets:?}", self.identity());
+        let cell = self
+            .ff_shared
+            .0
+            .lock()
+            .map_err(|_| Error::Reduction("ff-per-eps cache poisoned".into()))?
+            .entry(key)
+            .or_default()
+            .clone();
+        let captured = cell
+            .get_or_init(|| {
+                let started = std::time::Instant::now();
+                let run = || -> Result<crate::native::ff::FfCaptured> {
+                    let converted = family.convert_at_epsilon(None)?;
+                    let epsilon_atom = Atom::var(family.epsilon);
+                    let mut free = sample_free.to_vec();
+                    if converted.reverse.values().any(|a| *a == epsilon_atom) {
+                        free.insert(0, epsilon_atom);
+                    }
+                    let dimension =
+                        Atom::num(family.dimension) - Atom::num(2) * Atom::var(family.epsilon);
+                    crate::native::capture_ff(
+                        &converted, family, &dimension, targets, self, context, free,
+                    )
+                };
+                let result = run().map(std::sync::Arc::new).map_err(|e| e.to_string());
+                let _ = context.emit(Progress::Stage {
+                    name: format!(
+                        "ff-per-eps: shared symbolic-epsilon search of {} targets {} in {:.1}s",
+                        targets.len(),
+                        if result.is_ok() { "done" } else { "failed" },
+                        started.elapsed().as_secs_f64()
+                    ),
+                });
+                result
+            })
+            .clone()
+            .map_err(|e| Error::Unsupported(format!("shared search: {e}")))?;
+        context.cancellation.check()?;
+        let started = std::time::Instant::now();
+        let reduction = captured.finish(Some((&Atom::var(family.epsilon), epsilon)), context)?;
+        context.emit(Progress::Stage {
+            name: format!(
+                "ff-per-eps: epsilon = {epsilon}: {} rules reconstructed in {:.1}s",
+                reduction.rules.len(),
+                started.elapsed().as_secs_f64()
+            ),
+        })?;
+        Ok(reduction)
+    }
     fn reduce_native(
         &self,
         family: &IntegralFamily,
@@ -337,6 +437,16 @@ impl RustRedBackend {
                 }
                 free
             });
+            if let (Some(free), Some(epsilon)) = (&ff_free, epsilon)
+                && self.ff_per_eps
+            {
+                match self.ff_shared_at_epsilon(family, &targets, epsilon, free, context) {
+                    Ok(reduction) => return Ok(reduction),
+                    Err(error) => context.emit(Progress::Stage {
+                        name: format!("ff-per-eps: {error}; per-sample finite-field setup"),
+                    })?,
+                }
+            }
             if let Some(free) = ff_free {
                 match crate::native::reduce(
                     &converted,

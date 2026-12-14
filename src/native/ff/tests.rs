@@ -322,3 +322,266 @@ fn ff_setup_matches_the_exact_two_loop_reduction_at_fixed_epsilon() {
     assert!(!stage.contains("ff_sunrise_eps"), "{stage}");
     assert_parity(&exact, &ff, &targets);
 }
+
+thread_local! {
+    /// (compiled, points compared, mismatches) of every trace pushed on this
+    /// thread.
+    static COMPILED_PARITY: std::cell::RefCell<Vec<(bool, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Compare the compiled replay of `trace` with the sparse replay at random
+/// points of two primes, bit for bit.
+pub(super) fn record_compiled_parity(trace: &FfTrace, seed: u64) {
+    let mut compared = 0;
+    let mut mismatches = 0;
+    if let Some(compiled) = &trace.compiled {
+        let mut rng = Rng::new(seed);
+        for p in primes(RECONSTRUCTION_PRIMES_FROM, 2) {
+            let f = Fp::new(p);
+            let reduced = Reduced {
+                store: &trace.store,
+                table: trace.store.reduce(f),
+                f,
+            };
+            for _ in 0..8 {
+                let point = [rng.element(p), rng.element(p)];
+                let Some(sparse) = trace.sparse_rules(&reduced, &point) else {
+                    continue;
+                };
+                let powers = Powers::new(f, &point, &trace.store.degrees);
+                let (polynomials, inverses) = reduced.tables(&powers).unwrap();
+                let fast = compiled.run(trace, f, &polynomials, &inverses);
+                compared += 1;
+                if fast.as_ref() != Some(&sparse) {
+                    mismatches += 1;
+                }
+            }
+        }
+    }
+    COMPILED_PARITY.with(|c| {
+        c.borrow_mut()
+            .push((trace.compiled.is_some(), compared, mismatches))
+    });
+}
+
+#[test]
+fn compiled_trace_replay_is_bit_exact_against_the_sparse_replay() {
+    COMPILED_PARITY.with(|c| c.borrow_mut().clear());
+    let family = massive_sunrise("compiled");
+    let targets = sunrise_targets();
+    let exact = RustRedBackend::default()
+        .reduce(&family, &targets, &RunContext::default())
+        .unwrap();
+    let (context, stages) = recording();
+    let ff = RustRedBackend {
+        ff_setup: true,
+        ..RustRedBackend::default()
+    }
+    .reduce(&family, &targets, &context)
+    .unwrap();
+    assert_parity(&exact, &ff, &targets);
+    let parity = COMPILED_PARITY.with(|c| c.borrow().clone());
+    assert!(!parity.is_empty());
+    assert!(
+        parity.iter().all(|(compiled, _, _)| *compiled),
+        "{parity:?}"
+    );
+    assert!(
+        parity.iter().all(|(_, n, bad)| *n >= 8 && *bad == 0),
+        "{parity:?}"
+    );
+    let stages = stages.lock().unwrap();
+    assert!(
+        stages
+            .iter()
+            .any(|s| s.contains("traces compiled") && !s.contains(" 0 of ")),
+        "{stages:?}"
+    );
+}
+
+/// A black box with its outer variable fixed at an exact rational.
+struct FixedOuter {
+    inner: Synthetic,
+    x: Rational,
+}
+impl Oracle for FixedOuter {
+    fn entries(&self) -> usize {
+        4
+    }
+    fn has_outer(&self) -> bool {
+        false
+    }
+    fn has_inner(&self) -> bool {
+        true
+    }
+    fn at_prime(&self, p: u64) -> PrimeEval<'_> {
+        let f = Fp::new(p);
+        let x = f.rational(&self.x);
+        let eval = self.inner.at_prime(p);
+        Box::new(move |_, y| eval(x?, y))
+    }
+}
+
+#[test]
+fn univariate_reconstruction_at_a_fixed_rational_is_exact_and_verified() {
+    let x = Rational::from((7, 3));
+    let free = synthetic_free();
+    let honest = FixedOuter {
+        inner: Synthetic { lie: false },
+        x: x.clone(),
+    };
+    let images = reconstruct(&honest, &RunContext::default(), 13).unwrap();
+    let rules = BTreeMap::from([(free[0].clone(), Atom::num(x.clone()))]);
+    for (entry, expected) in images.values.iter().zip(Synthetic::expected()) {
+        let (atom, _) = entry.to_atom(&free, None, Some(1)).unwrap();
+        let expected = crate::family::substitute(&expected, &rules);
+        assert!(same(&atom, &expected), "{atom} != {expected}");
+    }
+    // Negative control: consistent at every reconstruction prime, wrong at
+    // fresh primes.
+    let error = reconstruct(
+        &FixedOuter {
+            inner: Synthetic { lie: true },
+            x,
+        },
+        &RunContext::default(),
+        13,
+    )
+    .err()
+    .expect("a lying fixed-outer black box must not verify");
+    assert!(
+        error.to_string().contains("no verified reconstruction"),
+        "{error}"
+    );
+}
+
+/// Two-loop sunrise, s = 1/2, masses 1, 0, 1 (numerical kinematics).
+fn numeric_sunrise(tag: &str) -> IntegralFamily {
+    let gram = vec![vec![Atom::num((1, 2))]];
+    IntegralFamily {
+        name: format!("ff_numeric_sunrise_{tag}"),
+        loops: vec!["l1".into(), "l2".into()],
+        external: vec!["p".into()],
+        propagators: [
+            ([1, 0], [0], Atom::num(1)),
+            ([0, 1], [0], Atom::num(0)),
+            ([1, 1], [1], Atom::num(1)),
+            ([1, 0], [-1], Atom::num(0)),
+            ([0, 1], [-1], Atom::num(0)),
+        ]
+        .iter()
+        .map(|(l, e, m)| Propagator::quadratic(l, e, m.clone(), &gram).unwrap())
+        .collect(),
+        external_gram: gram,
+        physical_propagators: 3,
+        epsilon: symbol!("ff_numeric_sunrise_eps"),
+        dimension: 4,
+    }
+}
+
+#[test]
+fn per_epsilon_shared_search_matches_the_exact_reduction() {
+    // An auxiliary-mass-like family: symbolic eta on line 1, numerical
+    // kinematics; two epsilon samples share one symbolic-epsilon search.
+    let family = massive_sunrise("per-eps");
+    let targets = sunrise_targets();
+    let (context, stages) = recording();
+    let backend = RustRedBackend {
+        ff_setup: true,
+        ff_per_eps: true,
+        ..RustRedBackend::default()
+    };
+    for epsilon in [Rational::from((3, 97)), Rational::from((-5, 1003))] {
+        let exact = RustRedBackend::default()
+            .reduce_at_epsilon(&family, &targets, &epsilon, &RunContext::default())
+            .unwrap();
+        let ff = backend
+            .clone()
+            .reduce_at_epsilon(&family, &targets, &epsilon, &context)
+            .unwrap();
+        assert_parity(&exact, &ff, &targets);
+        // Reconstructed in eta only.
+        for terms in ff.rules.values() {
+            for c in terms.values() {
+                assert!(!c.to_canonical_string().contains("ff_sunrise_eps"), "{c}");
+            }
+        }
+    }
+    let stages = stages.lock().unwrap();
+    let shared = stages
+        .iter()
+        .filter(|s| s.starts_with("ff-per-eps: shared symbolic-epsilon search"))
+        .collect::<Vec<_>>();
+    assert_eq!(shared.len(), 1, "{stages:?}");
+    assert!(shared[0].contains(" done "), "{stages:?}");
+    assert_eq!(
+        stages
+            .iter()
+            .filter(|s| s.starts_with("ff-per-eps: epsilon ="))
+            .count(),
+        2,
+        "{stages:?}"
+    );
+    assert!(
+        !stages.iter().any(|s| s.contains("per-sample finite-field")),
+        "{stages:?}"
+    );
+    assert_ne!(
+        backend.identity(),
+        RustRedBackend {
+            ff_setup: true,
+            ..RustRedBackend::default()
+        }
+        .identity()
+    );
+}
+
+#[test]
+fn per_epsilon_prepared_flow_matches_the_exact_prepared_flow() {
+    let family = numeric_sunrise("flow");
+    let targets = vec![Integral(vec![1, 1, 1, 0, 0]), Integral(vec![2, 1, 1, 0, 0])];
+    let point = crate::KinematicPoint::default();
+    let epsilon = Rational::from((1, 37));
+    let options = crate::FlowOptions {
+        sampled_reduction: true,
+        ..crate::FlowOptions::default()
+    };
+    let exact = crate::PreparedFlow::new_at_epsilon(
+        &family,
+        &targets,
+        &point,
+        &RustRedBackend::default(),
+        &options,
+        &RunContext::default(),
+        &epsilon,
+    )
+    .unwrap();
+    let (context, stages) = recording();
+    let backend = RustRedBackend {
+        ff_setup: true,
+        ff_per_eps: true,
+        ..RustRedBackend::default()
+    };
+    let ff = crate::PreparedFlow::new_at_epsilon(
+        &family, &targets, &point, &backend, &options, &context, &epsilon,
+    )
+    .unwrap();
+    assert_eq!(exact.reduced.basis, ff.reduced.basis);
+    for (a, b) in exact
+        .reduced
+        .matrix
+        .iter()
+        .flatten()
+        .zip(ff.reduced.matrix.iter().flatten())
+    {
+        assert!(same(a, b), "{a} != {b}");
+    }
+    let stages = stages.lock().unwrap();
+    assert!(
+        stages
+            .iter()
+            .any(|s| s.starts_with("ff-per-eps: epsilon =")),
+        "{stages:?}"
+    );
+}

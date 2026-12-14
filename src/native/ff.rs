@@ -45,6 +45,9 @@ const PROBE_PRIMES_FROM: u64 = (1 << 61) + (1 << 40);
 const MAX_PRIMES: usize = 400;
 const MAX_POINTS: usize = 4096;
 const VERIFICATION_POINTS: usize = 4;
+/// Fresh primes, never used for reconstruction, that must each reproduce a
+/// candidate at two or more points.
+const VERIFICATION_PRIMES: usize = 2;
 
 fn unsupported(message: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("{FF_UNSUPPORTED}: {message}"))
@@ -333,6 +336,9 @@ pub(crate) struct FfTrace {
     pivots: Vec<Option<u32>>,
     /// Generic right-hand-side columns of each rule.
     supports: Vec<Vec<u32>>,
+    /// The generic elimination as a flat program; None when it could not be
+    /// compiled (the sparse replay is used then).
+    compiled: Option<Compiled>,
 }
 
 impl FfTrace {
@@ -403,8 +409,10 @@ impl FfTrace {
             targets,
             pivots: Vec::new(),
             supports: Vec::new(),
+            compiled: None,
         };
         trace.generic(seed)?;
+        trace.compiled = Compiled::new(&trace, seed).ok();
         Ok(trace)
     }
 
@@ -539,6 +547,45 @@ impl FfTrace {
     pub(crate) fn rules(&self) -> usize {
         self.targets.len()
     }
+
+    /// Each rule's U row on its generic support (aligned with `supports`),
+    /// from the compiled program when there is one, or None at an unusable
+    /// point.
+    fn evaluate_rules(
+        &self,
+        reduced: &Reduced<'_>,
+        point: &[u64; MAX_VARIABLES],
+    ) -> Option<Vec<Vec<u64>>> {
+        match &self.compiled {
+            Some(compiled) => {
+                let powers = Powers::new(reduced.f, point, &self.store.degrees);
+                let (polynomials, inverses) = reduced.tables(&powers)?;
+                compiled.run(self, reduced.f, &polynomials, &inverses)
+            }
+            None => self.sparse_rules(reduced, point),
+        }
+    }
+
+    /// [`Self::evaluate_rules`] by the sparse replay.
+    fn sparse_rules(
+        &self,
+        reduced: &Reduced<'_>,
+        point: &[u64; MAX_VARIABLES],
+    ) -> Option<Vec<Vec<u64>>> {
+        let (rows, _) = self.replay(reduced, point, Some(self.pivots.as_slice()))?;
+        Some(
+            rows.into_iter()
+                .zip(&self.supports)
+                .map(|(row, support)| {
+                    let row = row.into_iter().collect::<HashMap<_, _>>();
+                    support
+                        .iter()
+                        .map(|c| row.get(c).copied().unwrap_or(0))
+                        .collect()
+                })
+                .collect(),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -579,7 +626,8 @@ enum Coefficient {
     Deferred {
         trace: usize,
         rule: usize,
-        column: u32,
+        /// Index of the column in the rule's generic support.
+        position: u32,
     },
 }
 
@@ -609,6 +657,8 @@ impl FfReduction {
     /// Register a trace; returns its rules with placeholder coefficients.
     /// Placeholders are distinct per rule so a replaced rule is detected.
     pub(crate) fn push(&mut self, trace: FfTrace) -> Vec<(Integral, LinearCombination, Deferred)> {
+        #[cfg(test)]
+        tests::record_compiled_parity(&trace, self.seed(self.traces.len() as u64));
         let id = self.traces.len();
         let mut rules = Vec::with_capacity(trace.rules());
         for k in 0..trace.rules() {
@@ -674,10 +724,13 @@ impl FfReduction {
                         .index
                         .get(child)
                         .ok_or_else(|| failure("deferred rule term outside its trace"))?;
+                    let position = trace.supports[source.rule]
+                        .binary_search(&column)
+                        .map_err(|_| failure("deferred rule term outside its support"))?;
                     Coefficient::Deferred {
                         trace: source.trace,
                         rule: source.rule,
-                        column,
+                        position: position as u32,
                     }
                 } else {
                     let (n, d) = if let Some(c) = converted.get(coefficient) {
@@ -762,17 +815,10 @@ impl<'a> PrimePlan<'a> {
     /// at an unusable point.
     fn evaluate(&self, point: &[u64; MAX_VARIABLES]) -> Option<Vec<Vec<u64>>> {
         let f = self.f;
-        let mut rows: HashMap<usize, Vec<HashMap<u32, u64>>> = HashMap::new();
+        let mut rows: HashMap<usize, Vec<Vec<u64>>> = HashMap::new();
         for (t, reduced) in &self.traces {
             let trace = &self.owner.traces[*t];
-            let (replayed, _) = trace.replay(reduced, point, Some(trace.pivots.as_slice()))?;
-            rows.insert(
-                *t,
-                replayed
-                    .into_iter()
-                    .map(|row| row.into_iter().collect())
-                    .collect(),
-            );
+            rows.insert(*t, trace.evaluate_rules(reduced, point)?);
         }
         let powers = Powers::new(f, point, &self.plan.exact.degrees);
         let (polynomials, inverses) = self.exact.tables(&powers)?;
@@ -793,8 +839,8 @@ impl<'a> PrimePlan<'a> {
                     Coefficient::Deferred {
                         trace,
                         rule,
-                        column,
-                    } => f.neg(rows[&trace][rule].get(&column).copied().unwrap_or(0)),
+                        position,
+                    } => f.neg(rows[&trace][rule][position as usize]),
                 };
                 if c == 0 {
                     continue;
@@ -859,38 +905,95 @@ impl FfReduction {
     }
 
     /// Reconstruct the exact expansions of `roots` over all leaves, with the
-    /// nonconstant denominators of the reconstructed coefficients.
+    /// nonconstant denominators of the reconstructed coefficients,
+    /// optionally with the free variable `fixed.0` held at the
+    /// exact rational `fixed.1` (reduced modulo every prime): the
+    /// coefficients are reconstructed in the remaining variable only.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn reconstruct(
+    pub(crate) fn reconstruct_at(
         &self,
         reduction: &Reduction,
         roots: &[Integral],
+        fixed: Option<(&Atom, &Rational)>,
         context: &RunContext,
     ) -> Result<(BTreeMap<Integral, BTreeMap<Integral, Atom>>, Vec<Atom>)> {
         let started = std::time::Instant::now();
         let plan = self.plan(reduction, roots, 0, context)?;
+        let fixed = fixed.and_then(|(atom, value)| {
+            self.free
+                .iter()
+                .position(|f| f == atom)
+                .map(|i| (i, value.clone()))
+        });
+        let at = |f: Fp, point: &mut [u64; MAX_VARIABLES]| -> bool {
+            match &fixed {
+                Some((i, value)) => match f.rational(value) {
+                    Some(v) => {
+                        point[*i] = v;
+                        true
+                    }
+                    None => false,
+                },
+                None => true,
+            }
+        };
         // Entries: (root, terminal) pairs nonzero at two probe points.
         let probe = primes(PROBE_PRIMES_FROM, 3)[2];
+        let probe_f = Fp::new(probe);
         let prime = PrimePlan::new(self, &plan, probe);
         let mut rng = Rng::new(self.seed(0x5eed));
         let mut support = vec![BTreeSet::new(); plan.roots.len()];
         let mut good = 0;
-        // Cost split of one evaluation, for progress reports.
-        let replay_seconds = {
-            let point = [rng.element(probe), rng.element(probe)];
+        // Cost split of one evaluation, for progress reports, and a bit-exact
+        // check of every compiled trace against the sparse replay.
+        let (sparse_seconds, compiled_seconds, compiled_traces, operations) = {
+            let mut point = [rng.element(probe), rng.element(probe)];
+            at(probe_f, &mut point);
             let started = std::time::Instant::now();
-            for (t, reduced) in &prime.traces {
-                let trace = &self.traces[*t];
-                let _ = trace.replay(reduced, &point, Some(trace.pivots.as_slice()));
+            let sparse = prime
+                .traces
+                .iter()
+                .map(|(t, reduced)| self.traces[*t].sparse_rules(reduced, &point))
+                .collect::<Vec<_>>();
+            let sparse_seconds = started.elapsed().as_secs_f64();
+            let started = std::time::Instant::now();
+            let compiled = prime
+                .traces
+                .iter()
+                .map(|(t, reduced)| self.traces[*t].evaluate_rules(reduced, &point))
+                .collect::<Vec<_>>();
+            let compiled_seconds = started.elapsed().as_secs_f64();
+            for ((t, _), (a, b)) in prime.traces.iter().zip(sparse.iter().zip(&compiled)) {
+                if a.is_some() && a != b {
+                    return Err(failure(format!(
+                        "compiled replay of union trace {t} differs from the sparse replay"
+                    )));
+                }
             }
-            started.elapsed().as_secs_f64()
+            let with = plan
+                .traces
+                .iter()
+                .filter(|t| self.traces[**t].compiled.is_some())
+                .count();
+            let operations = plan
+                .traces
+                .iter()
+                .filter_map(|t| self.traces[*t].compiled.as_ref())
+                .map(|c| c.operations)
+                .sum::<usize>();
+            (sparse_seconds, compiled_seconds, with, operations)
         };
         let probe_started = std::time::Instant::now();
         for _ in 0..32 {
             if good == 2 {
                 break;
             }
-            let point = [rng.element(probe), rng.element(probe)];
+            let mut point = [rng.element(probe), rng.element(probe)];
+            if !at(probe_f, &mut point) {
+                return Err(failure(
+                    "the fixed value is singular modulo the probe prime",
+                ));
+            }
             if let Some(rows) = prime.evaluate(&point) {
                 good += 1;
                 for (s, row) in support.iter_mut().zip(rows) {
@@ -910,7 +1013,7 @@ impl FfReduction {
             name: format!(
                 "ff-progress: plan {} nodes, {} edges, {} terminals, {} traces ({} rows, {} \
                  polynomials), {} exact polynomials, {:.4}s per evaluation ({:.4}s trace \
-                 replays)",
+                 replays; sparse replays {:.4}s; {} of {} traces compiled, {} operations)",
                 plan.nodes.len(),
                 plan.nodes.iter().map(|n| n.1.len()).sum::<usize>(),
                 plan.terminals.len(),
@@ -925,7 +1028,11 @@ impl FfReduction {
                     .sum::<usize>(),
                 plan.exact.ranges.len(),
                 probe_started.elapsed().as_secs_f64() / good as f64,
-                replay_seconds
+                compiled_seconds,
+                sparse_seconds,
+                compiled_traces,
+                plan.traces.len(),
+                operations
             ),
         })?;
         let entries = support
@@ -933,7 +1040,10 @@ impl FfReduction {
             .enumerate()
             .flat_map(|(r, s)| s.iter().map(move |t| (r, *t)))
             .collect::<Vec<_>>();
-        let used = self.used_variables(&plan);
+        let mut used = self.used_variables(&plan);
+        if let Some((i, _)) = &fixed {
+            used[*i] = false;
+        }
         let outer = used
             .iter()
             .position(|u| *u)
@@ -945,6 +1055,7 @@ impl FfReduction {
             entries: &entries,
             outer,
             inner,
+            fixed: fixed.clone(),
         };
         let images = reconstruct(&black_box, context, self.seed(0xab5))?;
         let mut out = BTreeMap::new();
@@ -1011,6 +1122,8 @@ struct BlackBox<'a> {
     entries: &'a [(usize, usize)],
     outer: Option<usize>,
     inner: Option<usize>,
+    /// A free variable held at an exact rational value.
+    fixed: Option<(usize, Rational)>,
 }
 /// Evaluations of all entries at (outer, inner) modulo one prime; None at
 /// unlucky points.
@@ -1035,8 +1148,19 @@ impl Oracle for BlackBox<'_> {
     }
     fn at_prime(&self, p: u64) -> PrimeEval<'_> {
         let prime = PrimePlan::new(self.owner, self.plan, p);
+        let fixed = match &self.fixed {
+            Some((i, value)) => match Fp::new(p).rational(value) {
+                Some(v) => Some((*i, v)),
+                // p divides the denominator: no usable point at this prime.
+                None => return Box::new(|_, _| None),
+            },
+            None => None,
+        };
         Box::new(move |outer, inner| {
             let mut point = [0u64; MAX_VARIABLES];
+            if let Some((i, v)) = fixed {
+                point[i] = v;
+            }
             if let Some(o) = self.outer {
                 point[o] = outer;
             }
@@ -1729,6 +1853,7 @@ fn verify(
     rng: &mut Rng,
     context: &RunContext,
 ) -> Result<bool> {
+    let mut verified = 0;
     for &p in primes {
         context.cancellation.check()?;
         let f = Fp::new(p);
@@ -1756,10 +1881,454 @@ fn verify(
             }
         }
         if checked >= 2 {
-            return Ok(true);
+            verified += 1;
+            if verified == VERIFICATION_PRIMES {
+                return Ok(true);
+            }
         }
     }
     Err(failure("no usable verification point"))
+}
+
+// ---------------------------------------------------------------------------
+// A completed finite-field search, finished once or at many fixed values.
+
+/// The state of a native finite-field reduction after its search: the
+/// reduction with deferred (placeholder) trace rules, the unreplayed traces
+/// and the searched integrals. [`Self::finish`] reconstructs the requested
+/// roots; with a fixed value of a free variable (epsilon) it reconstructs
+/// only in the remaining variable, so one symbolic-epsilon search serves the
+/// reductions at every epsilon sample.
+pub(crate) struct FfCaptured {
+    pub(crate) ff: FfReduction,
+    pub(crate) result: Reduction,
+    pub(crate) roots: Vec<Integral>,
+    pub(crate) visited: BTreeSet<Vec<i16>>,
+}
+
+impl FfCaptured {
+    pub(crate) fn finish(
+        &self,
+        fixed: Option<(&Atom, &Rational)>,
+        context: &RunContext,
+    ) -> Result<Reduction> {
+        let mut result = self.result.clone();
+        let mut conditions = std::mem::take(&mut result.nonzero_conditions);
+        if let Some((atom, value)) = fixed {
+            let rules = BTreeMap::from([(atom.clone(), Atom::num(value.clone()))]);
+            let mut kept = Vec::new();
+            for condition in &conditions {
+                let v = crate::family::substitute(condition, &rules)
+                    .together()
+                    .cancel();
+                if v.is_zero() {
+                    return Err(unsupported(format!(
+                        "nonzero condition {condition} vanishes at {atom} = {value}"
+                    )));
+                }
+                if !matches!(v.as_view(), AtomView::Num(_)) {
+                    kept.push(v);
+                }
+            }
+            conditions = kept;
+        }
+        let (expansions, denominators) =
+            self.ff
+                .reconstruct_at(&self.result, &self.roots, fixed, context)?;
+        conditions.extend(denominators);
+        conditions.sort();
+        conditions.dedup();
+        result.nonzero_conditions = conditions;
+        let mut flattened = BTreeMap::new();
+        let mut residuals = BTreeSet::new();
+        for (integral, terms) in expansions {
+            residuals.extend(terms.keys().cloned());
+            if result.rules.contains_key(&integral) {
+                flattened.insert(integral, terms);
+            }
+        }
+        if residuals.iter().any(|i| !self.visited.contains(&i.0)) {
+            return Err(Error::IncompleteReduction(
+                "native reduction left an unsearched target contribution".into(),
+            ));
+        }
+        result.rules = flattened;
+        result.residuals = residuals.into_iter().collect();
+        for root in &self.roots {
+            result.expand(root)?;
+        }
+        Ok(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Precompiled fixed-pattern replay of a union trace.
+
+/// No entry: the value is zero.
+const ABSENT: u32 = u32::MAX;
+
+/// The generic elimination of one union trace, compiled once into flat index
+/// arrays. It performs the same row operations as `SparseRowReducer` (each
+/// new row is reduced by the U rows of the pivot columns left of its own
+/// pivot, in increasing column order, then normalized), but over a fixed
+/// pivot sequence and fill pattern: no hash maps, no column scans and no
+/// allocation per evaluation. Rows whose U row no rule needs are dropped.
+///
+/// The pattern is the structural fill restricted to the entries that are
+/// nonzero at one of two probe points (and to the rules' generic supports);
+/// an entry outside it vanishes identically. At any point where every pivot
+/// is nonzero the result is the value of the same rational functions as the
+/// sparse replay with the generic pivot sequence; a vanishing pivot makes the
+/// point unusable (None), like a non-generic sparse replay.
+#[derive(Debug, Default)]
+struct Compiled {
+    rows: Vec<CompiledRow>,
+    /// Eliminations of every row: indices into `rows`.
+    steps: Vec<u32>,
+    /// Off-pivot columns of every U row, flat; U values share this layout.
+    u_columns: Vec<u32>,
+    /// Workspace columns written by every row, cleared after it.
+    clear: Vec<u32>,
+    /// Per rule: the U value index of each generic support column.
+    outputs: Vec<Vec<u32>>,
+    /// Row of each rule.
+    rule_rows: Vec<u32>,
+    /// Workspace width.
+    columns: usize,
+    /// Number of multiply-subtract operations of one evaluation (upper bound).
+    operations: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompiledRow {
+    /// Index into the trace rows.
+    source: u32,
+    pivot: u32,
+    steps: (u32, u32),
+    u: (u32, u32),
+    clear: (u32, u32),
+}
+
+thread_local! {
+    /// Zeroed workspace and U values of [`Compiled::run`], reused per thread.
+    static WORKSPACE: std::cell::RefCell<(Vec<u64>, Vec<u64>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+impl Compiled {
+    /// Compile `trace` (with its generic pivots and supports).
+    fn new(trace: &FfTrace, seed: u64) -> Result<Self> {
+        let columns = trace.columns.len() + 1;
+        // Candidate rows: the generic prefix through the last rule pivot.
+        let wanted = trace
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(k, t)| (*t, k))
+            .collect::<HashMap<_, _>>();
+        // Two probe evaluations at independent primes and points.
+        let mut rng = Rng::new(seed ^ 0xC0_4F11ED);
+        let probe_primes = primes(PROBE_PRIMES_FROM + (1 << 36), 2);
+        let mut probes = Vec::new();
+        for &p in &probe_primes {
+            let f = Fp::new(p);
+            let table = trace.store.reduce(f);
+            let reduced = Reduced {
+                store: &trace.store,
+                table,
+                f,
+            };
+            let mut found = None;
+            for _ in 0..16 {
+                let point = [rng.element(p), rng.element(p)];
+                let powers = Powers::new(f, &point, &trace.store.degrees);
+                if let Some(t) = reduced.tables(&powers) {
+                    found = Some(t);
+                    break;
+                }
+            }
+            let (polynomials, inverses) =
+                found.ok_or_else(|| failure("no probe point to compile a union trace"))?;
+            probes.push((f, polynomials, inverses, vec![0u64; columns]));
+        }
+        // Row of the pivot of each column (generic sequence).
+        let mut pivot_row: Vec<u32> = vec![ABSENT; columns];
+        // Per compiled row: pattern (u columns) and probe U values.
+        struct Draft {
+            source: u32,
+            pivot: u32,
+            steps: Vec<u32>,
+            u_columns: Vec<u32>,
+            values: Vec<[u64; 2]>,
+            clear: Vec<u32>,
+        }
+        let mut drafts: Vec<Draft> = Vec::new();
+        let mut rule_rows = vec![ABSENT; trace.targets.len()];
+        let mut remaining = trace.targets.len();
+        let mut pattern = std::collections::BTreeSet::<u32>::new();
+        for (ordinal, pivot) in trace.pivots.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let Some(pivot) = *pivot else { continue };
+            let row = &trace.rows[ordinal];
+            pattern.clear();
+            for (f, polynomials, inverses, w) in probes.iter_mut() {
+                for &(column, numerator, denominator) in row {
+                    let v = f.mul(
+                        polynomials[numerator as usize],
+                        inverses[denominator as usize],
+                    );
+                    w[column as usize] = f.add(w[column as usize], v);
+                }
+            }
+            pattern.extend(row.iter().map(|t| t.0));
+            let mut touched = pattern.iter().copied().collect::<Vec<_>>();
+            let mut steps = Vec::new();
+            let mut next = 0u32;
+            loop {
+                let Some(&c) = pattern.range(next..).next() else {
+                    break;
+                };
+                if c >= pivot {
+                    break;
+                }
+                next = c + 1;
+                let k = pivot_row[c as usize];
+                if k == ABSENT {
+                    // Generically zero (the generic pivot lies further right).
+                    for (_, _, _, w) in probes.iter() {
+                        if w[c as usize] != 0 {
+                            return Err(failure(
+                                "union trace: a column left of the generic pivot is nonzero",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                steps.push(k);
+                let draft = &drafts[k as usize];
+                for (slot, (f, _, _, w)) in probes.iter_mut().enumerate() {
+                    let factor = w[c as usize];
+                    if factor == 0 {
+                        continue;
+                    }
+                    w[c as usize] = 0;
+                    for (j, u) in draft.u_columns.iter().zip(&draft.values) {
+                        w[*j as usize] = f.sub(w[*j as usize], f.mul(factor, u[slot]));
+                    }
+                }
+                for j in &draft.u_columns {
+                    if pattern.insert(*j) {
+                        touched.push(*j);
+                    }
+                }
+            }
+            // Normalize at both probes.
+            let mut inverse = [0u64; 2];
+            for (slot, (f, _, _, w)) in probes.iter().enumerate() {
+                let v = w[pivot as usize];
+                if v == 0 {
+                    return Err(failure("union trace: generic pivot vanishes at a probe"));
+                }
+                inverse[slot] = f.inv(v);
+            }
+            let rule = wanted.get(&pivot).copied();
+            let support = rule.map(|k| trace.supports[k].as_slice()).unwrap_or(&[]);
+            let mut u_columns = Vec::new();
+            let mut values = Vec::new();
+            for &j in pattern.range(pivot + 1..) {
+                let v = [
+                    probes[0].0.mul(probes[0].3[j as usize], inverse[0]),
+                    probes[1].0.mul(probes[1].3[j as usize], inverse[1]),
+                ];
+                if v != [0, 0] || support.binary_search(&j).is_ok() {
+                    u_columns.push(j);
+                    values.push(v);
+                }
+            }
+            for (_, _, _, w) in probes.iter_mut() {
+                for &c in &touched {
+                    w[c as usize] = 0;
+                }
+            }
+            touched.sort_unstable();
+            let index = drafts.len() as u32;
+            pivot_row[pivot as usize] = index;
+            if let Some(k) = rule
+                && rule_rows[k] == ABSENT
+            {
+                rule_rows[k] = index;
+                remaining -= 1;
+            }
+            drafts.push(Draft {
+                source: ordinal as u32,
+                pivot,
+                steps,
+                u_columns,
+                values,
+                clear: touched,
+            });
+        }
+        if remaining != 0 {
+            return Err(failure("union trace: a rule pivot is missing"));
+        }
+        // Keep the rows the rules need, transitively.
+        let mut needed = vec![false; drafts.len()];
+        for &r in &rule_rows {
+            needed[r as usize] = true;
+        }
+        for r in (0..drafts.len()).rev() {
+            if needed[r] {
+                for &k in &drafts[r].steps {
+                    needed[k as usize] = true;
+                }
+            }
+        }
+        let mut renumber = vec![ABSENT; drafts.len()];
+        let mut out = Self {
+            columns,
+            ..Self::default()
+        };
+        for (r, draft) in drafts.into_iter().enumerate() {
+            if !needed[r] {
+                continue;
+            }
+            renumber[r] = out.rows.len() as u32;
+            let steps = (out.steps.len() as u32, 0);
+            out.steps
+                .extend(draft.steps.iter().map(|k| renumber[*k as usize]));
+            let u = (out.u_columns.len() as u32, 0);
+            out.u_columns.extend(&draft.u_columns);
+            let clear = (out.clear.len() as u32, 0);
+            out.clear.extend(&draft.clear);
+            out.rows.push(CompiledRow {
+                source: draft.source,
+                pivot: draft.pivot,
+                steps: (steps.0, out.steps.len() as u32),
+                u: (u.0, out.u_columns.len() as u32),
+                clear: (clear.0, out.clear.len() as u32),
+            });
+        }
+        out.operations = out
+            .rows
+            .iter()
+            .map(|row| {
+                out.steps[row.steps.0 as usize..row.steps.1 as usize]
+                    .iter()
+                    .map(|k| {
+                        let u = out.rows[*k as usize].u;
+                        (u.1 - u.0) as usize
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        out.rule_rows = rule_rows.iter().map(|r| renumber[*r as usize]).collect();
+        out.outputs = out
+            .rule_rows
+            .iter()
+            .zip(&trace.supports)
+            .map(|(&r, support)| {
+                let row = out.rows[r as usize];
+                let columns = &out.u_columns[row.u.0 as usize..row.u.1 as usize];
+                support
+                    .iter()
+                    .map(|c| match columns.binary_search(c) {
+                        Ok(i) => row.u.0 + i as u32,
+                        Err(_) => ABSENT,
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Each rule's U row on its generic support (dense, aligned with
+    /// `FfTrace::supports`), or None when a pivot vanishes.
+    fn run(
+        &self,
+        trace: &FfTrace,
+        f: Fp,
+        polynomials: &[u64],
+        inverses: &[u64],
+    ) -> Option<Vec<Vec<u64>>> {
+        WORKSPACE.with(|cell| {
+            let (w, u) = &mut *cell.borrow_mut();
+            if w.len() < self.columns {
+                w.resize(self.columns, 0);
+            }
+            if u.len() < self.u_columns.len() {
+                u.resize(self.u_columns.len(), 0);
+            }
+            let ok = self.eliminate(trace, f, polynomials, inverses, w, u);
+            if !ok {
+                return None;
+            }
+            Some(
+                self.outputs
+                    .iter()
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .map(|&i| if i == ABSENT { 0 } else { u[i as usize] })
+                            .collect()
+                    })
+                    .collect(),
+            )
+        })
+    }
+
+    /// Fill `u` (U values); `w` is zero on entry and on exit.
+    fn eliminate(
+        &self,
+        trace: &FfTrace,
+        f: Fp,
+        polynomials: &[u64],
+        inverses: &[u64],
+        w: &mut [u64],
+        u: &mut [u64],
+    ) -> bool {
+        for row in &self.rows {
+            for &(column, numerator, denominator) in &trace.rows[row.source as usize] {
+                let v = f.mul(
+                    polynomials[numerator as usize],
+                    inverses[denominator as usize],
+                );
+                let x = &mut w[column as usize];
+                *x = f.add(*x, v);
+            }
+            for &k in &self.steps[row.steps.0 as usize..row.steps.1 as usize] {
+                let pivot_row = &self.rows[k as usize];
+                let c = pivot_row.pivot as usize;
+                let factor = w[c];
+                if factor == 0 {
+                    continue;
+                }
+                w[c] = 0;
+                let (start, end) = (pivot_row.u.0 as usize, pivot_row.u.1 as usize);
+                for (j, value) in self.u_columns[start..end].iter().zip(&u[start..end]) {
+                    let x = &mut w[*j as usize];
+                    *x = f.sub(*x, f.mul(factor, *value));
+                }
+            }
+            let v = w[row.pivot as usize];
+            let ok = v != 0;
+            if ok {
+                let inverse = f.inv(v);
+                let (start, end) = (row.u.0 as usize, row.u.1 as usize);
+                for i in start..end {
+                    u[i] = f.mul(w[self.u_columns[i] as usize], inverse);
+                }
+            }
+            for &c in &self.clear[row.clear.0 as usize..row.clear.1 as usize] {
+                w[c as usize] = 0;
+            }
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
