@@ -10,6 +10,7 @@
 //! s251_flow run SYSTEM CONNECTION ROUTES EPS ROUTE EPS_KEY DIGITS GUARD ORDER OUTPUT [--loops N] [--soft ORDER]
 //!     [--stop NAME] [--resume FILE] [--exact-boundary] [--dry] [--unprojected-endpoint]
 //! s251_flow endpoint SYSTEM CONNECTION ROUTES EPS ROUTE EPS_KEY BITS ORDER STAGE CHECKPOINT OUTPUT
+//!     [--max-pole-order M] [--partial]
 //! ```
 //!
 //! The boundary carries the error of its rounding to the working precision and
@@ -21,8 +22,10 @@
 //! boundary of one route through its checkpoints, around the monodromy loops at
 //! the end point, projects the regular part with the Vandermonde system of the
 //! loop eigenvalues `exp(2 pi i c e)` and, with `--soft`, continues the regular
-//! part to the singular point `eta = 0` with
-//! [`AlgebraicKernel::regular_endpoint_with_errors`]. Every line of the output is
+//! part to the singular point `eta = 0` with [`AlgebraicKernel::laurent_endpoint`]:
+//! the regular part keeps the solutions of integer exponents, among them poles at
+//! `eta = 0`, and `I0` is the constant term of its Laurent expansion there (poles of
+//! order at most `--max-pole-order`, default 4). Every line of the output is
 //! JSON, with the bounds of the errors of the values (`errors`): those of the
 //! transports, carried through the loops, the projection (with the first row
 //! of the inverse Vandermonde matrix) and the series to `eta = 0`.
@@ -337,6 +340,7 @@ fn run(arguments: &[String]) -> Result<()> {
     let dry = arguments.iter().any(|a| a == "--dry");
     let exact_boundary = arguments.iter().any(|a| a == "--exact-boundary");
     let unprojected = arguments.iter().any(|a| a == "--unprojected-endpoint");
+    let max_pole_order: usize = flag("--max-pole-order").map_or(4, |v| v.parse().unwrap());
     // Lines of an earlier, interrupted run of the same request: completed checkpoints
     // and loops are taken from there (a torn last line is ignored).
     let resumed: Vec<Value> = flag("--resume")
@@ -627,6 +631,8 @@ fn run(arguments: &[String]) -> Result<()> {
             source_errors,
             p,
             soft_order,
+            max_pole_order,
+            false,
         ) {
             Ok((values, value_errors, report)) => {
                 let agreement = digits(reference_p, &values, &reference("I0"));
@@ -657,11 +663,13 @@ fn run(arguments: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `endpoint`: the stored vector `STAGE` of a route (640-bit fixed point, so with
-/// an uncertainty of `2^-641` per part), taken at the end point of its checkpoint
+/// `endpoint`: the stored vector `STAGE` of a route (640-bit fixed point, read
+/// exactly, with an uncertainty of `2^-641` per part), taken at the end point of its checkpoint
 /// `CHECKPOINT`, continued to `eta = 0` with
-/// [`AlgebraicKernel::regular_endpoint_with_errors`] in `BITS` bits to Taylor order
-/// `ORDER`, and compared with the stored `I0` of the route.
+/// [`AlgebraicKernel::laurent_endpoint`] (poles of order at most `M`, default 4) in
+/// `BITS` bits to Taylor order `ORDER`, and compared with the stored `I0` of the route.
+/// `--partial` uses [`AlgebraicKernel::laurent_endpoint_partial`] instead, which reports
+/// the values that do not converge instead of failing.
 fn endpoint_command(arguments: &[String]) -> Result<()> {
     let (c0, w0) = (cpu_seconds(), Instant::now());
     let (system_path, connection_path, routes_path, eps_path) =
@@ -670,6 +678,11 @@ fn endpoint_command(arguments: &[String]) -> Result<()> {
     let bits: u32 = arguments[6].parse().unwrap();
     let order: usize = arguments[7].parse().unwrap();
     let (stage_name, checkpoint_name, output) = (&arguments[8], &arguments[9], &arguments[10]);
+    let max_pole_order: usize = arguments
+        .iter()
+        .position(|a| a == "--max-pole-order")
+        .map_or(4, |i| arguments[i + 1].parse().unwrap());
+    let partial = arguments.iter().any(|a| a == "--partial");
     let mut out = std::fs::File::create(output).expect("output file");
     let mut emit = |value: Value| {
         use std::io::Write;
@@ -720,14 +733,26 @@ fn endpoint_command(arguments: &[String]) -> Result<()> {
     let reference_p = Precision {
         bits: bits.max(704),
     };
-    let values = hex_vector(p, &route["reference_hex"][stage_name.as_str()]);
+    // Read exactly: rounded to `BITS`, the vector would excite the solutions that
+    // are singular at `eta = 0`, whose coefficients grow there, at the level 2^-BITS.
+    let values = hex_vector(reference_p, &route["reference_hex"][stage_name.as_str()]);
     let unit = 2f64.powi(-641);
     let errors = values
         .iter()
         .map(|_| Float::with_val(64, 2.0 * unit))
         .collect::<Vec<_>>();
     let (c1, w1) = (cpu_seconds(), Instant::now());
-    match endpoint(&kernel, &from, &origin, &values, &errors, p, order) {
+    match endpoint(
+        &kernel,
+        &from,
+        &origin,
+        &values,
+        &errors,
+        p,
+        order,
+        max_pole_order,
+        partial,
+    ) {
         Ok((result, result_errors, report)) => {
             let agreement = digits(
                 reference_p,
@@ -736,13 +761,13 @@ fn endpoint_command(arguments: &[String]) -> Result<()> {
             );
             emit(
                 json!({"stage": "I0", "from": stage_name, "at": checkpoint_name, "bits": bits,
-                "cpu_s": cpu_seconds() - c1, "wall_s": w1.elapsed().as_secs_f64(), "endpoint": report,
+                "max_pole_order": max_pole_order, "partial": partial, "cpu_s": cpu_seconds() - c1, "wall_s": w1.elapsed().as_secs_f64(), "endpoint": report,
                 "vs_baseline": summary(&agreement), "values": vector_json(&result), "errors": result_errors}),
             );
         }
         Err(error) => emit(
             json!({"stage": "I0", "from": stage_name, "at": checkpoint_name, "bits": bits,
-            "cpu_s": cpu_seconds() - c1, "error": error.to_string()}),
+            "max_pole_order": max_pole_order, "partial": partial, "cpu_s": cpu_seconds() - c1, "error": error.to_string()}),
         ),
     }
     emit(json!({"stage": "done", "cpu_s_total": cpu_seconds() - c0,
@@ -750,8 +775,10 @@ fn endpoint_command(arguments: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The regular part continued to the singular end point with
-/// [`AlgebraicKernel::regular_endpoint_with_errors`].
+/// The constant term at the singular end point of the Laurent expansion of the
+/// regular part, with [`AlgebraicKernel::laurent_endpoint`] (or, `partial`,
+/// [`AlgebraicKernel::laurent_endpoint_partial`]).
+#[allow(clippy::too_many_arguments)]
 fn endpoint(
     kernel: &AlgebraicKernel,
     from: &Point,
@@ -760,15 +787,24 @@ fn endpoint(
     errors: &[Float],
     p: Precision,
     order: usize,
+    max_pole_order: usize,
+    partial: bool,
 ) -> Result<(Vec<ComplexFloat>, Vec<f64>, Value)> {
     let (c0, w0) = (cpu_seconds(), Instant::now());
-    let result = kernel.regular_endpoint_with_errors(
+    let method = if partial {
+        AlgebraicKernel::laurent_endpoint_partial
+    } else {
+        AlgebraicKernel::laurent_endpoint
+    };
+    let result = method(
+        kernel,
         from,
         to,
         &[values.to_vec()],
         &[errors.to_vec()],
         p,
         order,
+        max_pole_order,
         &RunContext::default(),
     )?;
     let report = json!({
@@ -782,6 +818,13 @@ fn endpoint(
         "floor_limited": result.floor_limited,
         "convergence_ratio": result.convergence_ratio,
         "midpoint_defect": result.midpoint_defect,
+        "pole_order": result.pole_order,
+        "pole_orders": result.pole_orders[0],
+        "unconverged": result.unconverged.iter().map(|(_, row)| row).collect::<Vec<_>>(),
+        "tail_error_log2_by_value": result.tail_error_log2_by_value[0],
+        "last_terms_log2_by_value": result.last_terms_log2_by_value[0],
+        "series_errors": result.series_errors[0],
+        "poles": result.poles.iter().map(|pole| vector_json(&pole[0])).collect::<Vec<_>>(),
     });
     Ok((
         result.values.into_iter().next().unwrap(),
