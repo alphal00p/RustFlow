@@ -76,6 +76,7 @@ pub mod physical_family;
 #[cfg(feature = "automatic")]
 pub mod physical_targets;
 pub mod physical_transport;
+pub mod plan_cache;
 pub mod projections;
 #[cfg(feature = "python_api")]
 pub mod python;
@@ -133,6 +134,7 @@ pub use physical_family::PreparedPhysicalFamily;
 #[cfg(feature = "automatic")]
 pub use physical_targets::ProjectedLaurentExpansion;
 pub use physical_transport::RustFlow;
+pub use plan_cache::{PlanCache, PlanCachePolicy, PlanCacheStatistics};
 pub use projections::{ProjectionFactors, SampleNormalization};
 #[cfg(feature = "automatic")]
 pub use reduction::{

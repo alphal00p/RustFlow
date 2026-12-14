@@ -96,6 +96,23 @@ impl PreparedFlow {
                 positive_mass_contour,
             });
         }
+        let planned;
+        let backend = match &options.plan_cache {
+            Some(cache) => {
+                planned = crate::plan_cache::PlanCachedBackend::new(
+                    cache,
+                    backend,
+                    serde_json::json!({
+                        "mass_mode": format!("{:?}", options.mass_mode),
+                        "deformation": mask,
+                        "auxiliary": Atom::var(eta).to_canonical_string(),
+                        "skip_reduction": options.skip_reduction,
+                    }),
+                );
+                &planned as &dyn ReductionBackend
+            }
+            None => backend,
+        };
         let session = crate::reduction::ReductionSession::new(backend);
         let backend = &session as &dyn ReductionBackend;
         let mut reduced = if options.skip_reduction {

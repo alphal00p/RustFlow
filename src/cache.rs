@@ -79,7 +79,7 @@ fn write_entry(file: &mut std::fs::File, entry: &Entry) -> Result<()> {
 type StoredRule = (Vec<i16>, Vec<(Vec<i16>, Vec<u8>)>);
 
 #[derive(Serialize, Deserialize)]
-struct StoredReduction {
+pub(crate) struct StoredReduction {
     rules: Vec<StoredRule>,
     residuals: Vec<Vec<i16>>,
     conditions: Vec<Vec<u8>>,
@@ -134,7 +134,7 @@ impl AtomDecoder {
 }
 
 impl StoredReduction {
-    fn encode(r: &Reduction) -> Result<Self> {
+    pub(crate) fn encode(r: &Reduction) -> Result<Self> {
         // All atoms already exist, so a single state snapshot covers every
         // symbol and coefficient-variable list they can reference. Retain the
         // ordinary self-contained Atom format for backward compatibility.
@@ -177,7 +177,7 @@ impl StoredReduction {
                 .collect::<Result<_>>()?,
         })
     }
-    fn decode(self) -> Result<Reduction> {
+    pub(crate) fn decode(self) -> Result<Reduction> {
         let mut decoder = AtomDecoder::default();
         let mut decode = |bytes: Vec<u8>| decoder.decode(&bytes);
         Ok(Reduction {

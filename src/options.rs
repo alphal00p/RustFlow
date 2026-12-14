@@ -233,6 +233,10 @@ pub struct FlowOptions {
     /// False forces fresh numerical samples while retaining exact reductions.
     /// Successfully recomputed samples still replace their checkpoints.
     pub reuse_samples: bool,
+    /// Persistent pre-sample reduction plans (see [`crate::plan_cache`]):
+    /// every symbolic-epsilon reduction of a preparation, including boundary
+    /// flows, is read from and written to this cache.
+    pub plan_cache: Option<crate::plan_cache::PlanCache>,
 }
 impl Default for FlowOptions {
     fn default() -> Self {
@@ -260,6 +264,7 @@ impl Default for FlowOptions {
             cache_directory: None,
             sample_cache_directory: None,
             reuse_samples: true,
+            plan_cache: None,
         }
     }
 }
