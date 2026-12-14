@@ -79,6 +79,21 @@ impl<T: std::hash::Hash + Eq + Clone> Interned<T> {
         self.values.push(value.clone());
         (id, true)
     }
+
+    /// Like [`Self::intern`], moving `value` into the table when it is new.
+    fn intern_owned(&mut self, hasher: &ahash::RandomState, value: T) -> (u32, bool) {
+        let hash = hasher.hash_one(&value);
+        if let Some(id) = self.find(hash, &value) {
+            return (id, false);
+        }
+        let id = u32::try_from(self.values.len())
+            .ok()
+            .filter(|&id| id != NONE)
+            .expect("fewer than 2^32 - 1 interned values");
+        self.next.push(self.heads.insert(hash, id).unwrap_or(NONE));
+        self.values.push(value);
+        (id, true)
+    }
 }
 
 /// See the module documentation.
@@ -144,9 +159,35 @@ impl RuleIndex {
         id
     }
 
+    /// Like [`Self::node`], moving `integral` into the table when it is new.
+    pub(super) fn node_owned(&mut self, integral: Integral) -> u32 {
+        let lines = integral.0.iter().filter(|&&n| n > 0).count();
+        let (id, new) = self.integrals.intern_owned(&self.hasher, integral);
+        if new {
+            self.lines.push(u16::try_from(lines).expect("fewer than 2^16 lines"));
+            self.rules.push(None);
+        }
+        id
+    }
+
     /// Record `integral`'s rule `terms`, replacing any earlier rule.
     pub(super) fn insert(&mut self, integral: &Integral, terms: &LinearCombination) {
         self.insert_terms(integral, terms.iter());
+    }
+
+    /// Record `integral`'s rule `terms` (given in ascending integral order),
+    /// moving newly interned integrals and coefficients without cloning.
+    pub(super) fn insert_owned(&mut self, integral: Integral, terms: Vec<(Integral, Atom)>) {
+        let id = self.node_owned(integral);
+        let mut children = Vec::with_capacity(terms.len());
+        for (child, coefficient) in terms {
+            let child = self.node_owned(child);
+            let (coefficient, _) = self.coefficients.intern_owned(&self.hasher, coefficient);
+            children.push((child, coefficient));
+        }
+        let slot = &mut self.rules[id as usize];
+        self.rule_count += usize::from(slot.is_none());
+        *slot = Some(children.into_boxed_slice());
     }
 
     /// [`Self::insert`] of terms given in the rule's order.
@@ -185,6 +226,24 @@ impl RuleIndex {
         &self,
         integral: &Integral,
         terms: &LinearCombination,
+    ) -> Option<bool> {
+        let children = self.rule(self.find(integral)?)?;
+        Some(
+            children.len() == terms.len()
+                && children
+                    .iter()
+                    .zip(terms)
+                    .all(|(&(child, coefficient), (c, a))| {
+                        self.integral(child) == c && self.coefficient(coefficient) == a
+                    }),
+        )
+    }
+
+    /// Like [`Self::rule_equals`], over an ordered slice of `(child, coefficient)`.
+    pub(super) fn rule_equals_slice(
+        &self,
+        integral: &Integral,
+        terms: &[(Integral, Atom)],
     ) -> Option<bool> {
         let children = self.rule(self.find(integral)?)?;
         Some(

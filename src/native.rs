@@ -879,9 +879,18 @@ fn bounded_closure<const N: usize>(
             };
             guards.sort_unstable();
             guards.dedup();
-            let reduction = convert_raw_inner(&batch, family, zero_set, false);
-            visited.extend(batch.rules.iter().map(|rule| rule.target));
-            cache.insert_rules(result, reduction.rules);
+            insert_raw_batch(
+                &mut batch,
+                false,
+                family,
+                zero_set,
+                result,
+                cache,
+                visited,
+                parallel,
+                workers,
+                context,
+            )?;
             result.nonzero_conditions.extend(guards);
             pending.retain(|t| !visited.contains(t));
             pending.extend(leaves.into_iter().filter(|l| !visited.contains(l)));
@@ -1102,15 +1111,6 @@ fn convert_raw<const N: usize>(
     family: &ConvertedFamily,
     zero: &ahash::HashSet<[bool; N]>,
 ) -> Reduction {
-    convert_raw_inner(raw, family, zero, true)
-}
-
-fn convert_raw_inner<const N: usize>(
-    raw: &parametric::memo::RawBatch<N>,
-    family: &ConvertedFamily,
-    zero: &ahash::HashSet<[bool; N]>,
-    collect_guards: bool,
-) -> Reduction {
     let mut result = Reduction::default();
     result
         .residuals
@@ -1119,7 +1119,7 @@ fn convert_raw_inner<const N: usize>(
         let target = Integral(rule.target.to_vec());
         let mut combination = LinearCombination::new();
         for (powers, coefficient) in &rule.rhs {
-            if collect_guards && !coefficient.denominator.is_constant() {
+            if !coefficient.denominator.is_constant() {
                 result.nonzero_conditions.push(substitute(
                     &coefficient.denominator.to_expression(),
                     &family.reverse,
@@ -1143,6 +1143,184 @@ fn convert_raw_inner<const N: usize>(
         result.rules.insert(target, combination);
     }
     result
+}
+
+/// Convert a subchunk of owned raw rules into solver coordinates, deduplicating
+/// repeated coefficients within the subchunk (bounded cache) and ordering each
+/// rule's RHS in ascending integral order with duplicate powers combined and
+/// zeros dropped, matching [`convert_raw`]. Returns `None` if cancelled.
+#[allow(clippy::type_complexity)]
+fn convert_raw_subchunk<const N: usize>(
+    rules: Vec<parametric::memo::RawRule<N>>,
+    family: &ConvertedFamily,
+    zero: &ahash::HashSet<[bool; N]>,
+    collect_guards: bool,
+    cancellation: &crate::CancellationToken,
+) -> Option<(Vec<([i16; N], Vec<(Integral, Atom)>)>, Vec<Atom>)> {
+    const SUBCHUNK_CACHE_LIMIT: usize = 4096;
+    let mut converted_cache = ahash::HashMap::<rustred::algebra::Coefficient, Atom>::default();
+    let mut guard_cache = ahash::HashSet::<rustred::algebra::CoefficientPolynomial>::default();
+    let mut guards = Vec::new();
+    let mut out = Vec::with_capacity(rules.len());
+    for (idx, rule) in rules.into_iter().enumerate() {
+        if idx & 15 == 15 && cancellation.is_cancelled() {
+            return None;
+        }
+        let mut entries: Vec<([i16; N], Atom)> = Vec::with_capacity(rule.rhs.len());
+        for (powers, coefficient) in rule.rhs {
+            if collect_guards
+                && !coefficient.denominator.is_constant()
+                && guard_cache.insert(coefficient.denominator.clone())
+            {
+                guards.push(substitute(
+                    &coefficient.denominator.to_expression(),
+                    &family.reverse,
+                ));
+            }
+            if zero.contains(&powers.map(|n| n > 0)) {
+                continue;
+            }
+            let converted = match converted_cache.get(&coefficient) {
+                Some(atom) => atom.clone(),
+                None => {
+                    let atom = substitute(&coefficient.to_expression(), &family.reverse);
+                    if converted_cache.len() < SUBCHUNK_CACHE_LIMIT {
+                        converted_cache.insert(coefficient, atom.clone());
+                    }
+                    atom
+                }
+            };
+            entries.push((powers, converted));
+        }
+        // Stable sort preserves left-to-right combination order on duplicate
+        // powers, matching `convert_raw`'s `BTreeMap`.
+        entries.sort_by_key(|(powers, _)| *powers);
+        let mut terms: Vec<(Integral, Atom)> = Vec::with_capacity(entries.len());
+        for (powers, atom) in entries {
+            if let Some((last_int, last_atom)) = terms.last_mut()
+                && last_int.0.as_slice() == &powers[..]
+            {
+                *last_atom = (&*last_atom + atom).together().cancel();
+            } else {
+                terms.push((Integral(powers.to_vec()), atom));
+            }
+        }
+        terms.retain(|(_, c)| !c.is_zero());
+        out.push((rule.target, terms));
+    }
+    Some((out, guards))
+}
+
+/// Stream a raw native batch directly into `cache` (and `visited` / `result`)
+/// in parallel chunks, freeing each chunk's RustRed rules before converting
+/// the next so large envelope batches never coexist with an intermediate
+/// `BTreeMap<Integral, LinearCombination>`.
+///
+/// Rules are inserted in ascending `target` order and each rule's children in
+/// ascending integral order, numbering [`rule_index::RuleIndex`] identically
+/// to `convert_raw` followed by `FrontierCache::insert_rules`.
+#[allow(clippy::too_many_arguments)]
+fn insert_raw_batch<const N: usize>(
+    batch: &mut parametric::memo::RawBatch<N>,
+    collect_guards: bool,
+    family: &ConvertedFamily,
+    zero: &ahash::HashSet<[bool; N]>,
+    result: &mut Reduction,
+    cache: &mut FrontierCache,
+    visited: &mut BTreeSet<[i16; N]>,
+    parallel: envelope::Parallel<'_>,
+    workers: usize,
+    context: &RunContext,
+) -> Result<()> {
+    const CONVERT_CHUNK: usize = 2048;
+    const SUBCHUNK_MAX: usize = 64;
+    const TRIM_CONVERTED_RULES: usize = 20_000;
+
+    result
+        .residuals
+        .extend(batch.residuals.iter().map(|powers| Integral(powers.to_vec())));
+    let mut rules = std::mem::take(&mut batch.rules);
+    let total_rules = rules.len();
+    if total_rules == 0 {
+        return Ok(());
+    }
+    // Sort stably by target (preserving last-writer semantics on duplicate
+    // targets) and reverse so `split_off` pops chunks in ascending target order
+    // while freeing consumed rules immediately.
+    rules.sort_by_key(|rule| rule.target);
+    rules.reverse();
+
+    while !rules.is_empty() {
+        context.cancellation.check()?;
+        let cut = rules.len().saturating_sub(CONVERT_CHUNK);
+        let mut chunk = rules.split_off(cut);
+        chunk.reverse();
+        let converted = if workers > 1 && chunk.len() >= 16 {
+            let subchunk_len = chunk.len().div_ceil(workers).clamp(1, SUBCHUNK_MAX);
+            let mut inputs: Vec<std::sync::Mutex<Option<Vec<parametric::memo::RawRule<N>>>>> =
+                Vec::with_capacity(chunk.len().div_ceil(subchunk_len));
+            chunk.reverse();
+            while !chunk.is_empty() {
+                let sub_cut = chunk.len().saturating_sub(subchunk_len);
+                let mut sub = chunk.split_off(sub_cut);
+                sub.reverse();
+                inputs.push(std::sync::Mutex::new(Some(sub)));
+            }
+            drop(chunk);
+            let outputs: Vec<std::sync::Mutex<Option<(Vec<([i16; N], Vec<(Integral, Atom)>)>, Vec<Atom>)>>> =
+                (0..inputs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            parallel(inputs.len(), &|item| {
+                let sub = inputs[item]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .expect("each subchunk is taken once");
+                if let Some(done) =
+                    convert_raw_subchunk(sub, family, zero, collect_guards, &context.cancellation)
+                {
+                    *outputs[item]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(done);
+                }
+            });
+            context.cancellation.check()?;
+            let mut all_rules = Vec::new();
+            let mut all_guards = Vec::new();
+            for slot in outputs {
+                if let Some((sub_rules, sub_guards)) = slot
+                    .into_inner()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                {
+                    all_rules.extend(sub_rules);
+                    all_guards.extend(sub_guards);
+                }
+            }
+            (all_rules, all_guards)
+        } else {
+            let Some(done) =
+                convert_raw_subchunk(chunk, family, zero, collect_guards, &context.cancellation)
+            else {
+                return Err(Error::Cancelled);
+            };
+            done
+        };
+        context.cancellation.check()?;
+        let (chunk_rules, chunk_guards) = converted;
+        let mut owned = Vec::with_capacity(chunk_rules.len());
+        for (target, terms) in chunk_rules {
+            visited.insert(target);
+            owned.push((Integral(target.to_vec()), terms));
+        }
+        cache.insert_owned_rules(result, owned);
+        if !chunk_guards.is_empty() {
+            result.nonzero_conditions.extend(chunk_guards);
+        }
+    }
+    drop(rules);
+    if total_rules >= TRIM_CONVERTED_RULES {
+        let _ = crate::allocator::trim();
+    }
+    Ok(())
 }
 /// A freshly searched batch offered to the session: key, outcome, search time
 /// and the provenance of its modular probe.
@@ -3485,6 +3663,48 @@ impl FrontierCache {
             return;
         }
         for (integral, terms) in rules {
+            match reduction.rules.entry(integral) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(terms);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if entry.get() != &terms {
+                        self.targets = None;
+                        entry.insert(terms);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Like [`Self::insert_rules`], taking each rule's terms already sorted
+    /// and deduplicated in ascending integral order so a raw build moves
+    /// newly interned values straight into its index without allocating an
+    /// intermediate ordered map.
+    fn insert_owned_rules(
+        &mut self,
+        reduction: &mut Reduction,
+        rules: Vec<(Integral, Vec<(Integral, Atom)>)>,
+    ) {
+        if let Some(index) = &mut self.index {
+            let mut replaced = false;
+            for (integral, terms) in rules {
+                match index.rule_equals_slice(&integral, &terms) {
+                    Some(true) => {}
+                    Some(false) => {
+                        replaced = true;
+                        index.insert_owned(integral, terms);
+                    }
+                    None => index.insert_owned(integral, terms),
+                }
+            }
+            if replaced {
+                self.targets = None;
+            }
+            return;
+        }
+        for (integral, terms) in rules {
+            let terms: LinearCombination = terms.into_iter().collect();
             match reduction.rules.entry(integral) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(terms);
@@ -6899,5 +7119,170 @@ mod tests {
         };
         assert!(!at_other(&expanded_ok[0]));
         assert!(!at_other(&factored_ok[0]));
+    }
+
+    #[test]
+    fn streaming_insert_raw_batch_matches_convert_raw_bit_identically() {
+        let family = IntegralFamily {
+            name: "stream_convert_test".into(),
+            loops: vec!["k1".into()],
+            external: vec![],
+            external_gram: vec![],
+            propagators: vec![
+                crate::Propagator::quadratic(&[1], &[], parse!("stream_convert_test::m"), &[])
+                    .unwrap(),
+            ],
+            physical_propagators: 1,
+            epsilon: symbol!("stream_convert_test::eps"),
+            dimension: 4,
+        };
+        let converted = family.convert().unwrap();
+        let vars: Vec<PolyVariable> = converted
+            .reverse
+            .keys()
+            .map(|a| match a.as_view() {
+                AtomView::Var(v) => PolyVariable::Symbol(v.get_symbol()),
+                _ => unreachable!(),
+            })
+            .collect();
+        let vars = Arc::new(vars);
+        let coeff = |num: &str, den: &str| -> rustred::algebra::Coefficient {
+            use symbolica::domains::rational_polynomial::FromNumeratorAndDenominator;
+            let n = Atom::parse(num, "stream_convert_test", Default::default())
+                .unwrap()
+                .try_to_rational_polynomial(&Q, &Z, Some(vars.clone()))
+                .unwrap()
+                .numerator;
+            let d = Atom::parse(den, "stream_convert_test", Default::default())
+                .unwrap()
+                .try_to_rational_polynomial(&Q, &Z, Some(vars.clone()))
+                .unwrap()
+                .numerator;
+            rustred::algebra::Coefficient::from_num_den(n, d, &Z, true)
+        };
+        let d_var = converted.reverse.keys().next().unwrap().to_string();
+        let m_var = converted.reverse.keys().nth(1).unwrap().to_string();
+        let c1 = coeff(&format!("{d_var} + 1"), &format!("{d_var} - 2"));
+        let c2 = coeff(&format!("-({d_var} + 1)"), &format!("{d_var} - 2"));
+        let c3 = coeff(&format!("{m_var} + 3"), &format!("2*{m_var} + 1"));
+        let c4 = coeff("5", "3");
+
+        // Unsorted targets, unsorted RHS, duplicate RHS powers (some cancelling
+        // to zero), zero-sector term whose denominator still guards, and 40
+        // rules so both serial and multi-worker chunk paths exercise.
+        let mut raw_rules = Vec::new();
+        for k in (2i16..42).rev() {
+            raw_rules.push(parametric::memo::RawRule {
+                target: [k],
+                rhs: vec![
+                    ([k - 1], c1.clone()),
+                    ([1], c3.clone()),
+                    ([k - 1], if k % 5 == 0 { c2.clone() } else { c4.clone() }),
+                    ([0], c3.clone()),
+                    ([2], c4.clone()),
+                ],
+            });
+        }
+        let batch = parametric::memo::RawBatch {
+            rules: raw_rules,
+            residuals: vec![[1]],
+        };
+        let zero_set: ahash::HashSet<[bool; 1]> = [[false]].into_iter().collect();
+
+        // Reference: serial convert_raw + FrontierCache::insert_rules.
+        let ref_converted = convert_raw(&batch, &converted, &zero_set);
+        let mut ref_result = Reduction::default();
+        ref_result.residuals.extend(ref_converted.residuals);
+        let mut ref_cache = FrontierCache {
+            index: Some(rule_index::RuleIndex::new(&BTreeMap::new())),
+            ..Default::default()
+        };
+        let ref_visited: BTreeSet<[i16; 1]> = batch.rules.iter().map(|r| r.target).collect();
+        ref_cache.insert_rules(&mut ref_result, ref_converted.rules);
+        let mut ref_guards = ref_converted.nonzero_conditions;
+        ref_guards.sort_unstable();
+        ref_guards.dedup();
+
+        // Streaming serial (1 worker) and parallel (4 workers) via rayon pool.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let run_par = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+            pool.install(|| (0..n).into_par_iter().for_each(f));
+        };
+        let run_ser = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
+
+        for (workers, par) in [
+            (1usize, &run_ser as envelope::Parallel<'_>),
+            (4usize, &run_par as envelope::Parallel<'_>),
+        ] {
+            let mut copy = parametric::memo::RawBatch {
+                rules: batch
+                    .rules
+                    .iter()
+                    .map(|r| parametric::memo::RawRule {
+                        target: r.target,
+                        rhs: r.rhs.clone(),
+                    })
+                    .collect(),
+                residuals: batch.residuals.clone(),
+            };
+            let mut res = Reduction::default();
+            let mut cache = FrontierCache {
+                index: Some(rule_index::RuleIndex::new(&BTreeMap::new())),
+                ..Default::default()
+            };
+            let mut visited = BTreeSet::new();
+            insert_raw_batch(
+                &mut copy,
+                true,
+                &converted,
+                &zero_set,
+                &mut res,
+                &mut cache,
+                &mut visited,
+                par,
+                workers,
+                &RunContext::default(),
+            )
+            .unwrap();
+            assert!(copy.rules.is_empty());
+            assert_eq!(visited, ref_visited);
+            assert_eq!(res.residuals, ref_result.residuals);
+            res.nonzero_conditions.sort_unstable();
+            res.nonzero_conditions.dedup();
+            assert_eq!(res.nonzero_conditions, ref_guards);
+            assert!(cache.index.as_ref().unwrap().same(ref_cache.index.as_ref().unwrap()));
+        }
+
+        // Also check non-indexed (`index: None`) mode produces identical BTreeMaps.
+        let mut copy = parametric::memo::RawBatch {
+            rules: batch
+                .rules
+                .iter()
+                .map(|r| parametric::memo::RawRule {
+                    target: r.target,
+                    rhs: r.rhs.clone(),
+                })
+                .collect(),
+            residuals: batch.residuals.clone(),
+        };
+        let mut res = Reduction::default();
+        let mut cache = FrontierCache::default();
+        let mut visited = BTreeSet::new();
+        insert_raw_batch(
+            &mut copy,
+            true,
+            &converted,
+            &zero_set,
+            &mut res,
+            &mut cache,
+            &mut visited,
+            &run_par,
+            4,
+            &RunContext::default(),
+        )
+        .unwrap();
+        assert_eq!(visited, ref_visited);
+        assert_eq!(res.rules, ref_cache.index.as_ref().unwrap().to_rules());
+        let _ = ref_visited.len();
     }
 }
