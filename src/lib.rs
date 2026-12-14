@@ -92,6 +92,7 @@ mod root_path;
 pub mod rustred_harness;
 #[cfg(feature = "automatic")]
 mod sample_checkpoint;
+pub mod sector;
 mod series_limits;
 pub mod singular_endpoint;
 #[cfg(feature = "native")]
@@ -139,4 +140,7 @@ pub use reduction::{
     NativeIdentityLimits, NativeIdentityProvider, ProvidedRustRedBackend, ReductionBackend,
     RustRedBackend, ScopedTableBackend, SeededRustRedBackend, TableBackend,
 };
+pub use sector::SectorCompaction;
+#[cfg(feature = "automatic")]
+pub use sector::solve_integrals_compacted;
 pub use transport_cache::RustFlowCache;

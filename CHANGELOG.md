@@ -10,6 +10,12 @@
   elimination stays at the working precision, and without extra digits nothing changes.
 
 ### Added
+- Sector compaction (`SectorCompaction`, `solve_integrals_compacted`): integrals that vanish on some propagators are
+  evaluated in a complete family of the propagators they use. A shift of the loop momenta by external momenta removes
+  as many external momenta as possible, the remaining directions become new external momenta with Gram matrix
+  `R G R^T`, and massless numerators complete the family; every used propagator is checked exactly to be unchanged as
+  a function of the original momenta. Indices map both ways (`to_compact`, `to_full`); explicit
+  `MassMode::Propagators` slots are mapped. Opt-in; families that do not become smaller are evaluated as given.
 - Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
   transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR,
   with shared-reference calls for concurrent use; the checked `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
