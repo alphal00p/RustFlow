@@ -366,3 +366,83 @@ fn digest_sums_are_the_allocating_sums() -> Result<()> {
     }
     Ok(())
 }
+
+/// `Digest::held_values` counts every defect column's retained top orders
+/// (`TopOrder::Complex` and fixed-width `TopOrder::Real`), so shrinking a
+/// finished infinity stream's charge never undercounts its digest (Review D1 M1).
+#[test]
+fn digest_held_values_includes_retained_defect_top_orders() -> Result<()> {
+    let p = Precision::decimal(30)?;
+    let n = 3usize;
+    let top = 4usize;
+    let exponents = vec![Atom::num(0); n];
+    let z = C::new(p.real(1) / 4, p.real(0));
+    let mut complex_digest = stream::Digest::new(
+        exponents.clone(),
+        0,
+        Vec::new(),
+        vec![stream::DefectRequest {
+            precision: p,
+            parameters: Default::default(),
+            z: z.clone(),
+            top,
+        }],
+    );
+    let mut no_top_digest = stream::Digest::new(
+        exponents.clone(),
+        0,
+        Vec::new(),
+        vec![stream::DefectRequest {
+            precision: p,
+            parameters: Default::default(),
+            z: z.clone(),
+            top: 0,
+        }],
+    );
+    use stream::BasisSink;
+    let logs = 2usize;
+    let rows = vec![vec![p.i(1); n]; logs];
+    for col in 0..n {
+        for k in 0..7 {
+            complex_digest.order(col, k, &rows)?;
+            no_top_digest.order(col, k, &rows)?;
+        }
+        complex_digest.column(col)?;
+        no_top_digest.column(col)?;
+    }
+    let expected_top = (n * top * logs * n) as u128;
+    assert_eq!(
+        complex_digest.held_values(),
+        no_top_digest.held_values() + expected_top
+    );
+    assert_eq!(
+        complex_digest.held_values(),
+        n as u128 * (4 * n as u128 + 6) + expected_top
+    );
+
+    #[cfg(feature = "native")]
+    {
+        let limbs = (p.bits as usize).div_ceil(64);
+        let words = vec![0u64; logs * n * (limbs + 2)];
+        let real_rows = stream::RealRows::new(limbs, p.bits, n, logs, &words);
+        let mut real_digest = stream::Digest::new(
+            exponents,
+            0,
+            Vec::new(),
+            vec![stream::DefectRequest {
+                precision: p,
+                parameters: Default::default(),
+                z,
+                top,
+            }],
+        );
+        for col in 0..n {
+            for k in 0..7 {
+                real_digest.real_order(col, k, &real_rows)?;
+            }
+            real_digest.column(col)?;
+        }
+        assert_eq!(real_digest.held_values(), complex_digest.held_values());
+    }
+    Ok(())
+}

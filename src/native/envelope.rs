@@ -2725,7 +2725,7 @@ pub(super) mod kept {
             use crate::{MemoryBudget, MemoryBudgetSource as Source};
             let budget = |bytes, source| Some(MemoryBudget { bytes, source });
             assert_eq!(cap(None), KEPT_BYTES);
-            assert_eq!(cap(budget(512 << 20, Source::Default)), KEPT_BYTES);
+            assert_eq!(cap(budget(crate::governor::DEFAULT_BUDGET, Source::Default)), KEPT_BYTES);
             assert_eq!(cap(budget(0, Source::Request)), KEPT_BYTES);
             assert_eq!(cap(budget(5 << 30, Source::Environment)), KEPT_BYTES);
             assert_eq!(cap(budget(1 << 30, Source::Request)), 512 << 20);

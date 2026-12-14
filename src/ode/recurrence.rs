@@ -530,8 +530,11 @@ impl Pricing {
     /// The second test keeps the certificate from costing more than its
     /// fallback. A source polynomial of length `L <= N + 1` costs the
     /// certificate `L^2 + L min(L, N + 1)` operations and the residual
-    /// `L^2 + L (N + 1)`, so the test only refuses systems whose sources are
-    /// longer than their order (and above the fixed floor). The earlier
+    /// `L^2 + L (N + 1)`; `work` also counts rounded (discrepancy) terms and
+    /// factor multiplicities that `fallback` leaves out, so systems with
+    /// `L <= N + 1` above the fixed floor can still be refused by a small
+    /// margin, while the test mainly refuses systems whose sources are longer
+    /// than their order. The earlier
     /// limit charged these operations against the storage cap instead
     /// (`min(4,000,000 / limbs, 64 MiB / ball bytes)`, 87,381 at 890 bits)
     /// and refused the two four-loop boundary systems that dominate the
@@ -1366,6 +1369,9 @@ impl Certificate {
         let tail_scale_down = (0..self.order).fold(constant(1), |a, _| {
             a.mul_round(&radius, MAJORANT_BITS, Down)
         });
+        // `max_source_len` tracks the exact source polynomials; this guard is
+        // only a step-proposal heuristic (`Accept` still returns rigorous
+        // recurrence bounds and `Reject` runs `certified_rejection`).
         let l = self.order + self.max_source_len;
         // Two upward Horner operations per retained power, plus endpoint
         // reconstruction, complex width summation and the final scaling.

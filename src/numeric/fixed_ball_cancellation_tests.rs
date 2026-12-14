@@ -160,7 +160,7 @@ fn ball_sum_near_cancellation_is_bracketed() {
         11 => 13, 12 => 14, 13 => 15, 14 => 16, 15 => 17, 16 => 18);
 }
 
-/// The shift is generic in the degree; production sources stop at 24
+/// The shift is generic in the degree; production sources stop at 127
 /// (`MAX_SOURCE_LEN`), this goes to 189 with radii and cancellation.
 #[test]
 fn shift_encloses_at_high_degree() {

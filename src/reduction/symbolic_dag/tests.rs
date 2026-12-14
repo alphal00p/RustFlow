@@ -2476,7 +2476,7 @@ fn evicting_a_graph_clears_its_family_cache() {
 fn table_limits_follow_a_set_memory_budget() {
     use crate::{MemoryBudget, MemoryBudgetSource as Source};
     let budget = |bytes, source| MemoryBudget { bytes, source };
-    assert_eq!(table_limits(16, budget(512 << 20, Source::Default)), (4, 4 << 30));
+    assert_eq!(table_limits(16, budget(crate::governor::DEFAULT_BUDGET, Source::Default)), (4, 4 << 30));
     assert_eq!(table_limits(16, budget(0, Source::Request)), (4, 4 << 30));
     assert_eq!(table_limits(16, budget(8 << 30, Source::Environment)), (4, 4 << 30));
     assert_eq!(table_limits(16, budget(2 << 30, Source::Request)), (4, 2 << 30));

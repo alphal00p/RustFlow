@@ -324,8 +324,8 @@ A fit's record names the budget it used and where it came from
 (`EpsilonFitRecord::memory_budget`, `epsilon_fit.memory_budget` in a CLI
 result: `request`, `environment` or `default`), and its progress log ends with
 a line `memory governor (budget ...)` that counts its admissions, those that
-waited and for how long, the most bytes reserved at once and how much of them
-was charged, the admissions that went past the budget, and the largest
+waited and for how long, the most bytes reserved at once and the most bytes
+charged at once, the admissions that went past the budget, and the largest
 estimate of each phase.
 
 The budget bounds the working sets of these phases, and what a flow keeps

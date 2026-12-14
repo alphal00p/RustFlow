@@ -655,21 +655,52 @@ impl ColumnDefect {
 }
 
 impl Digest {
-    /// The prefix values and the per-column point and defect states it
-    /// holds, counted in complex values (a state's running sums are counted
-    /// for every component).
+    /// The prefix values and the per-column point and defect states it holds
+    /// (including each defect column's retained top orders), counted in
+    /// complex values (a state's running sums are counted for every component,
+    /// and a real fixed-width top order counts conservatively as one complex
+    /// value per component and logarithm power).
     pub(crate) fn held_values(&self) -> u128 {
         let prefix = self.prefix.iter().flatten().flatten().map(Vec::len).sum::<usize>() as u128;
         let n = self.n as u128;
         let points = self
             .points
             .iter()
-            .map(|point| point.columns.iter().flatten().count() as u128 * (2 * n + 1))
+            .map(|point| {
+                point
+                    .columns
+                    .iter()
+                    .flatten()
+                    .filter(|slot| slot.is_ok())
+                    .count() as u128
+                    * (2 * n + 1)
+            })
             .sum::<u128>();
         let defects = self
             .defects
             .iter()
-            .map(|defect| defect.columns.iter().flatten().count() as u128 * (4 * n + 6))
+            .map(|defect| {
+                defect
+                    .columns
+                    .iter()
+                    .flatten()
+                    .filter_map(|slot| slot.as_ref().ok())
+                    .map(|col| {
+                        let top: u128 = col
+                            .top
+                            .iter()
+                            .map(|order| match order {
+                                TopOrder::Complex(rows) => {
+                                    rows.iter().map(Vec::len).sum::<usize>() as u128
+                                }
+                                #[cfg(feature = "native")]
+                                TopOrder::Real(order) => order.logs as u128 * n,
+                            })
+                            .sum();
+                        4 * n + 6 + top
+                    })
+                    .sum::<u128>()
+            })
             .sum::<u128>();
         prefix + points + defects
     }
