@@ -28,7 +28,13 @@ required-features = ["automatic"]
 [dependencies]
 symbolica = { version = "3.0.2", default-features = false, features = ["bincode", "serde", "tracing_max_level_info"] }
 # Pinned: later RustRed main needs Symbolica APIs missing from the shared revision below.
-rustred = { git = "https://github.com/alphal00p/rustred", rev = "7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa", default-features = false, optional = true }
+# d13b282b8 = 7142e80ed plus one commit, "Numeric solver: expose the union pivot
+# trace before exact materialization" (SectorSolver::trace_numeric_cases,
+# DeferredNumericResult::materialize), which the finite-field replay of
+# src/reduction.rs uses. It is not yet on the upstream remote: until it is
+# pushed there, this revision resolves only where that commit is present in
+# the Cargo git database (see the PR description).
+rustred = { git = "https://github.com/alphal00p/rustred", rev = "d13b282b8ff2d3660612a4d0c55798ec243279ef", default-features = false, optional = true }
 rug = { version = "1.28", default-features = false, features = ["float", "integer", "rational", "complex"], optional = true }
 rayon = { version = "1.11", optional = true }
 libc = { version = "0.2", optional = true }
