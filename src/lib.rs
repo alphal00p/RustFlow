@@ -138,9 +138,10 @@ pub use plan_cache::{PlanCache, PlanCachePolicy, PlanCacheStatistics};
 pub use projections::{ProjectionFactors, SampleNormalization};
 #[cfg(feature = "automatic")]
 pub use reduction::{
-    FF_AUTO_PER_EPSILON, FallbackBackend, LiteRedBackendOptions, LiteRedRustRedBackend,
-    NativeIdentityBank, NativeIdentityLimits, NativeIdentityProvider, ProvidedRustRedBackend,
-    ReductionBackend, RustRedBackend, ScopedTableBackend, SeededRustRedBackend, TableBackend,
+    DEFAULT_MAX_TARGETS, FF_AUTO_PER_EPSILON, FallbackBackend, LiteRedBackendOptions,
+    LiteRedRustRedBackend, NativeIdentityBank, NativeIdentityLimits, NativeIdentityProvider,
+    ProvidedRustRedBackend, ReductionBackend, RustRedBackend, ScopedTableBackend,
+    SeededRustRedBackend, TableBackend,
 };
 pub use sector::SectorCompaction;
 #[cfg(feature = "automatic")]

@@ -739,9 +739,14 @@ fn solve<const N: usize>(
                 break;
             }
             if visited.len() + pending.len() > options.max_targets {
+                // Name the configured limit (RustRedBackend::max_targets) and
+                // the closure size reached, so a caller can raise the limit
+                // knowingly instead of guessing.
                 return Err(Error::Limit(format!(
-                    "Laporta RHS closure exceeds max_targets={}",
-                    options.max_targets
+                    "Laporta RHS closure exceeds max_targets={} ({} visited + {} pending)",
+                    options.max_targets,
+                    visited.len(),
+                    pending.len()
                 )));
             }
             // Finish higher sectors before introducing their descendants into

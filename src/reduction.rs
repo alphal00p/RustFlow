@@ -94,6 +94,9 @@ pub trait ReductionBackend: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct RustRedBackend {
     pub max_depth: u32,
+    /// Upper bound on the integrals (visited plus pending) of one Laporta
+    /// right-hand-side closure; a larger closure fails with `Error::Limit`.
+    /// The default is [`DEFAULT_MAX_TARGETS`].
     pub max_targets: usize,
     pub include_lorentz: bool,
     /// Above this frontier size, search a conservative dependency superset
@@ -189,11 +192,14 @@ impl std::fmt::Debug for FfShared {
         write!(f, "FfShared({n} searches)")
     }
 }
+/// Default [`RustRedBackend::max_targets`].
+pub const DEFAULT_MAX_TARGETS: usize = 4096;
+
 impl Default for RustRedBackend {
     fn default() -> Self {
         Self {
             max_depth: 2,
-            max_targets: 4096,
+            max_targets: DEFAULT_MAX_TARGETS,
             include_lorentz: false,
             max_exact_frontier: 512,
             max_backward_frontier: 128,

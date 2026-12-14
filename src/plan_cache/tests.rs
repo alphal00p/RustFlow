@@ -519,3 +519,41 @@ fn target_order_does_not_change_the_key() {
         .unwrap();
     assert_eq!(a, b);
 }
+
+#[test]
+fn max_targets_is_honoured_at_the_default_and_when_raised() {
+    let context = RunContext::default();
+    let family = bubble((1, 3), 1, 2);
+    let targets = integrals(&[&[3, 2], &[2, 3], &[2, 2], &[2, 1], &[1, 2]]);
+    let default = RustRedBackend::default();
+    assert_eq!(default.max_targets, crate::reduction::DEFAULT_MAX_TARGETS);
+    assert_eq!(default.max_targets, 4096);
+    let reference = default.reduce(&family, &targets, &context).unwrap();
+
+    // A closure larger than the limit is a typed resource limit naming it.
+    let tight = RustRedBackend {
+        max_targets: 2,
+        ..RustRedBackend::default()
+    };
+    match tight.reduce(&family, &targets, &context) {
+        Err(Error::Limit(message)) => {
+            assert!(
+                message.starts_with("Laporta RHS closure exceeds max_targets=2 ("),
+                "{message}"
+            );
+            assert!(message.contains(" visited + ") && message.ends_with(" pending)"));
+        }
+        other => panic!("expected Error::Limit, got {other:?}"),
+    }
+
+    // Raising the limit changes nothing but the limit: the same exact rules.
+    let raised = RustRedBackend {
+        max_targets: 32768,
+        ..RustRedBackend::default()
+    };
+    let wide = raised.reduce(&family, &targets, &context).unwrap();
+    assert_eq!(text(&wide), text(&reference));
+    // The limit is part of the backend identity (plan-cache key).
+    assert_ne!(raised.identity(), default.identity());
+    assert_ne!(tight.identity(), default.identity());
+}
