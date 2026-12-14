@@ -849,6 +849,35 @@ impl FrobeniusBasis {
     }
 }
 
+/// Context prefix of the [`Error::InsufficientPrecision`] raised by
+/// [`project_limit`] for a divergent coefficient whose cancellation cannot be
+/// certified at the current precision.
+pub(crate) const ENDPOINT_CANCELLATION_CONTEXT: &str =
+    "indeterminate physical endpoint cancellation";
+
+/// Working bits at which a rounding residual `residual` observed at `bits`
+/// falls below the absolute endpoint tolerance 10^-(bits/5), assuming it
+/// shrinks with the working accuracy (one decimal digit per log2(10) bits),
+/// plus one digit of margin. At least 32 bits more, at most four times as
+/// many: a genuine divergence never meets the target and is rejected once the
+/// relative band 10^-(bits/5) * S no longer contains it.
+pub(crate) fn endpoint_cancellation_bits(bits: u32, residual: &Float) -> u32 {
+    let log10_residual = residual
+        .as_raw()
+        .get_exp()
+        .map_or(0.0, |e| f64::from(e) * std::f64::consts::LOG10_2);
+    // log10 r(b') = log10 r(b) - (b' - b) log10(2) <= -b'/5 - 1
+    let target = (log10_residual + f64::from(bits) * std::f64::consts::LOG10_2 + 1.0)
+        / (std::f64::consts::LOG10_2 - 0.2);
+    let floor = bits.saturating_add(32);
+    let ceiling = bits.saturating_mul(4).max(floor);
+    if target.is_finite() {
+        (target.ceil().max(0.0) as u32).clamp(floor, ceiling)
+    } else {
+        ceiling
+    }
+}
+
 pub(crate) fn project_limit(
     basis: &FrobeniusBasis,
     constants: &[C],
@@ -962,30 +991,61 @@ pub(crate) fn project_limit(
             }
         }
     }
-    // A divergent term must cancel to the working accuracy relative to the
-    // contributions that cancel, not absolutely: contributions of size S
-    // leave a rounding residual of order S times the accuracy, while a
-    // genuine divergence leaves a coefficient of order S. Below unit scale
-    // the absolute criterion is kept.
+    // A divergent coefficient is accepted only when it cancels below the
+    // absolute tolerance. Contributions of size S leave a rounding residual of
+    // order S times the working accuracy, so a residual inside tolerance * S
+    // is indistinguishable from a genuine pole of that size (contributions
+    // 10^48 and 1 - 10^48 on 1/eta leave the exact unit pole 1 at 236 bits,
+    // where tolerance * S = 10). Such a coefficient is indeterminate: report
+    // the precision at which rounding would fall below the absolute tolerance
+    // instead of returning a finite part. A residual above tolerance * S is a
+    // genuine divergence at any precision.
     let tolerance = p.tolerance(p.bits / 5);
     let one = p.real(1);
+    let mut indeterminate: Option<(u32, String)> = None;
     for ((power, log), value) in &terms {
-        let scale = &scales[&(power.clone(), *log)];
-        let allowed = if *scale > one {
-            tolerance.clone() * scale.clone()
-        } else {
-            tolerance.clone()
-        };
-        if (*power < Rational::zero() || *log > 0) && p.norm(value) > allowed {
-            return Err(Error::Numerical(format!(
-                "uncancelled physical endpoint divergence (eta^{power} log(eta)^{log}: \
-                 coefficient {:.3e}, largest cancelling term {:.3e}, relative tolerance {:.3e}, {} bits)",
-                p.norm(value).to_f64(),
-                scale.to_f64(),
-                tolerance.to_f64(),
-                p.bits
-            )));
+        if !(*power < Rational::zero() || *log > 0) {
+            continue;
         }
+        let residual = p.norm(value);
+        if residual <= tolerance {
+            continue;
+        }
+        let scale = &scales[&(power.clone(), *log)];
+        if *scale > one && residual <= tolerance.clone() * scale.clone() {
+            let minimum_bits = endpoint_cancellation_bits(p.bits, &residual);
+            if indeterminate
+                .as_ref()
+                .is_none_or(|(bits, _)| minimum_bits > *bits)
+            {
+                indeterminate = Some((
+                    minimum_bits,
+                    format!(
+                        "{ENDPOINT_CANCELLATION_CONTEXT} (eta^{power} log(eta)^{log}: coefficient \
+                         {:.3e}, largest cancelling term {:.3e}, absolute tolerance {:.3e}, {} bits)",
+                        residual.to_f64(),
+                        scale.to_f64(),
+                        tolerance.to_f64(),
+                        p.bits
+                    ),
+                ));
+            }
+            continue;
+        }
+        return Err(Error::Numerical(format!(
+            "uncancelled physical endpoint divergence (eta^{power} log(eta)^{log}: \
+             coefficient {:.3e}, largest cancelling term {:.3e}, tolerance {:.3e}, {} bits)",
+            residual.to_f64(),
+            scale.to_f64(),
+            tolerance.to_f64(),
+            p.bits
+        )));
+    }
+    if let Some((minimum_bits, context)) = indeterminate {
+        return Err(Error::InsufficientPrecision {
+            minimum_bits,
+            context,
+        });
     }
     Ok(terms
         .remove(&(Rational::zero(), 0))

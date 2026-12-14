@@ -235,7 +235,42 @@ impl PreparedFlow {
         boundary: &dyn BoundaryProvider,
         context: &RunContext,
     ) -> Result<Vec<ComplexFloat>> {
-        Ok(self.evaluate_with(eps, options, boundary, context, None)?.0)
+        // An endpoint divergence whose cancellation is indeterminate at this
+        // precision (see `frobenius::project_limit`) is resolved here, inside
+        // the sample: callers that evaluate fixed sample profiles have no
+        // outer refinement loop. Only the arithmetic guard grows, so accuracy
+        // targets are unchanged and a genuine divergence is still rejected.
+        let mut refined = std::borrow::Cow::Borrowed(options);
+        let mut attempt = 0;
+        loop {
+            match self.evaluate_with(eps, &refined, boundary, context, None) {
+                Err(Error::InsufficientPrecision {
+                    minimum_bits,
+                    context: reason,
+                }) if attempt < options.max_precision_attempts
+                    && reason.starts_with(frobenius::ENDPOINT_CANCELLATION_CONTEXT) =>
+                {
+                    attempt += 1;
+                    let current = refined
+                        .digits
+                        .checked_add(refined.guard_digits)
+                        .and_then(|v| v.checked_add(refined.arithmetic_guard_digits))
+                        .ok_or_else(|| Error::InvalidInput("precision overflow".into()))?;
+                    let next = Precision::refinement_digits(current, minimum_bits)?;
+                    let options = refined.to_mut();
+                    options.arithmetic_guard_digits = options
+                        .arithmetic_guard_digits
+                        .checked_add(next - current)
+                        .ok_or_else(|| Error::Limit("arithmetic guard overflow".into()))?;
+                    context.emit(Progress::Stage {
+                        name: format!(
+                            "endpoint cancellation indeterminate; retrying at {next} digits ({reason})"
+                        ),
+                    })?;
+                }
+                result => return Ok(result?.0),
+            }
+        }
     }
 
     /// The sample pipeline of [`PreparedFlow::evaluate`]. With a spectral

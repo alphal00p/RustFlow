@@ -75,19 +75,145 @@ fn log_cancellation(p: Precision, s: &C, residual: &C) -> Result<C> {
     )
 }
 
+/// Columns y_A = 1/eta + 1 and y_B = 1/eta with constants `a` and `b`: the
+/// 1/eta coefficient of the limit is a + b, the finite part a.
+fn pole_cancellation(p: Precision, a: &C, b: &C) -> Result<C> {
+    let epsilon = symbol!("projection_pole_tests::epsilon");
+    let eta = symbol!("projection_pole_tests::eta");
+    let column = |finite: i64| FrobeniusColumn {
+        exponent: Atom::num(-1),
+        coefficients: vec![vec![vec![p.i(1), p.i(0)]], vec![vec![p.i(finite), p.i(0)]]],
+    };
+    let basis = FrobeniusBasis {
+        columns: vec![column(1), column(0)],
+        precision: p,
+    };
+    project_limit(
+        &basis,
+        &[a.clone(), b.clone()],
+        &[Atom::num(1), Atom::new()],
+        epsilon,
+        eta,
+        &ahash::HashMap::default(),
+    )
+}
+
+/// astra-v85's counterexample, stated against `project_limit` alone: at 236
+/// bits, 10^48 and 1 - 10^48 on 1/eta (or on log(eta)) leave the exact unit
+/// coefficient 1, inside the relative band tolerance * S = 10. No finite part
+/// may be returned. (`0f10aa57` returned Ok(10^48) for both.)
 #[test]
-fn endpoint_cancellation_is_judged_relative_to_the_cancelling_terms() -> Result<()> {
+fn astra_unit_pole_counterexample_is_rejected_at_236_bits() -> Result<()> {
+    let p = Precision::decimal(66)?;
+    assert_eq!(p.bits, 236);
+    let big = p.powi(&p.i(10), 48);
+    let pole = pole_cancellation(p, &big, &p.sub(&p.i(1), &big));
+    assert!(pole.is_err(), "unit 1/eta pole accepted: {pole:?}");
+    let log = log_cancellation(p, &big, &p.i(1));
+    assert!(log.is_err(), "unit log(eta) accepted: {log:?}");
+    Ok(())
+}
+
+fn indeterminate_bits(result: Result<C>) -> u32 {
+    match result {
+        Err(Error::InsufficientPrecision {
+            minimum_bits,
+            context,
+        }) if context.starts_with(ENDPOINT_CANCELLATION_CONTEXT) => minimum_bits,
+        other => panic!("expected an indeterminate endpoint cancellation, got {other:?}"),
+    }
+}
+
+/// astra-v85 counterexample: at 236 bits the exactly representable constants
+/// 10^48 and 1 - 10^48 leave the exact unit pole 1/eta (and, separately, a
+/// unit log(eta)). The relative band tolerance * S = 10 contains it, so a
+/// relative-only test returns the finite part 10^48 despite the divergence.
+/// It must never be accepted: indeterminate at 236 bits, and rejected as a
+/// genuine divergence at the precision the hint asks for.
+#[test]
+fn unit_pole_under_large_cancellation_is_never_accepted() -> Result<()> {
+    let p = Precision::decimal(66)?;
+    assert_eq!(p.bits, 236);
+    let ten = p.i(10);
+    let big = p.powi(&ten, 48);
+    let rest = p.sub(&p.i(1), &big);
+    // Both constants and their sum are exact at this precision.
+    assert_eq!(p.add(&big, &rest), p.i(1));
+    let tolerance = p.tolerance(p.bits / 5);
+    assert!(p.norm(&p.i(1)) <= tolerance.clone() * p.norm(&big));
+    assert!(p.norm(&p.i(1)) > tolerance);
+    let pole = |p: Precision| {
+        let ten = p.i(10);
+        let big = p.powi(&ten, 48);
+        pole_cancellation(p, &big, &p.sub(&p.i(1), &big))
+    };
+    // A log(eta) residual of 1 from contributions 10^48: the same control.
+    let log = |p: Precision| {
+        let ten = p.i(10);
+        log_cancellation(p, &p.powi(&ten, 48), &p.i(1))
+    };
+    for case in [&pole as &dyn Fn(Precision) -> Result<C>, &log] {
+        let minimum_bits = indeterminate_bits(case(p));
+        assert!(minimum_bits > p.bits);
+        let mut digits = 66;
+        let mut q = p;
+        // Follow the precision hints exactly as PreparedFlow::evaluate does.
+        for _ in 0..4 {
+            match case(q) {
+                Err(Error::InsufficientPrecision { minimum_bits, .. }) => {
+                    digits = Precision::refinement_digits(digits, minimum_bits)?;
+                    q = Precision::decimal(digits)?;
+                }
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("uncancelled physical endpoint divergence"),
+                        "{error}"
+                    );
+                    break;
+                }
+                Ok(value) => panic!("unit pole accepted at {} bits: {value:?}", q.bits),
+            }
+        }
+        assert!(q.bits > p.bits);
+        assert!(case(q).is_err_and(|e| matches!(e, Error::Numerical(_))));
+    }
+    // Exact cancellation of the same large constants is accepted at 236 bits.
+    let value = pole_cancellation(p, &big, &p.neg(&big))?;
+    assert!(p.close(&value, &big, 60));
+    Ok(())
+}
+
+/// Rounding residuals of large cancelling terms shrink with the working
+/// precision; a genuine divergence does not. A residual inside the relative
+/// band is reported as indeterminate with a precision hint, and the same
+/// rounding at the hinted precision cancels below the absolute tolerance.
+#[test]
+fn endpoint_rounding_in_the_relative_band_escalates_precision_then_cancels() -> Result<()> {
     for digits in [30, 60, 120] {
         let p = Precision::decimal(digits)?;
         let accuracy = i64::from(p.bits / 5);
         let ten = p.i(10);
         let s = p.powi(&ten, 8);
         // Rounding residual of terms of size 1e8, three digits inside the
-        // tolerance: above the absolute tolerance, accepted relative to S.
-        let rounding = p.mul(&s, &p.powi(&ten, -accuracy - 3));
-        assert!(p.norm(&rounding) > p.tolerance(p.bits / 5));
-        let value = log_cancellation(p, &s, &rounding)?;
-        assert!(p.close(&value, &s, digits / 2));
+        // relative band and above the absolute tolerance.
+        let lost = 3 + accuracy - (f64::from(p.bits) * std::f64::consts::LOG10_2) as i64;
+        let rounding = |q: Precision| {
+            let ten = q.i(10);
+            let exponent = (f64::from(q.bits) * std::f64::consts::LOG10_2) as i64 + lost;
+            q.mul(&q.powi(&ten, 8), &q.powi(&ten, -exponent))
+        };
+        assert!(p.norm(&rounding(p)) > p.tolerance(p.bits / 5));
+        let minimum_bits = indeterminate_bits(log_cancellation(p, &s, &rounding(p)));
+        let q = Precision::decimal(Precision::refinement_digits(digits, minimum_bits)?)?;
+        assert!(q.bits >= minimum_bits);
+        let s = q.powi(&q.i(10), 8);
+        let value = log_cancellation(q, &s, &rounding(q))?;
+        assert!(q.close(&value, &s, digits / 2));
+        // The same rounding as an inverse-power coefficient.
+        let value = pole_cancellation(q, &s, &q.sub(&rounding(q), &s))?;
+        assert!(q.close(&value, &s, digits / 2));
     }
     Ok(())
 }
