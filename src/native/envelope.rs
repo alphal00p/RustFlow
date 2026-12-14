@@ -1847,6 +1847,26 @@ fn exact_rational(c: &Exact) -> Coefficient {
     )
 }
 
+/// When a formation spreads a subtraction over the replay's idle workers
+/// (`run`, [`replay`]'s `spread`): after a subtraction of at least `after`,
+/// for a pivot of at least `entries` entries past its lead.
+#[derive(Clone, Copy)]
+struct Spread<'a> {
+    run: Parallel<'a>,
+    after: Duration,
+    entries: usize,
+}
+
+impl<'a> Spread<'a> {
+    fn new(run: Parallel<'a>) -> Self {
+        Self {
+            run,
+            after: Duration::from_micros(200),
+            entries: 16,
+        }
+    }
+}
+
 /// The exact pivot of `lead` from its exact source `row`: the row reduced by
 /// the exact pivots `used` of its modular formation, in order, and made
 /// monic, over rational functions with factorized denominators (`field`):
@@ -1857,7 +1877,8 @@ fn exact_rational(c: &Exact) -> Coefficient {
 /// touches only the pivot's columns. `Err` when it leaves the formation or
 /// differs from the modular pivot (`columns`, `values`) at the modular point
 /// (`value_of`); `name` names a column. Checks for cancellation every 64
-/// subtractions.
+/// subtractions. A subtraction after one that took long enough computes its
+/// new entries (they are independent) with `spread`.
 #[allow(clippy::too_many_arguments)]
 fn form_exact(
     field: &ExactField,
@@ -1868,17 +1889,22 @@ fn form_exact(
     value_of: &dyn Fn(&Exact) -> Option<u64>,
     check: &(dyn Fn() -> Result<()> + Sync),
     name: &dyn Fn(u32) -> String,
+    spread: Spread<'_>,
 ) -> Result<std::result::Result<Vec<(u32, Exact)>, String>> {
+    /// Pivot entries (past the lead) per spread item.
+    const SPREAD_ITEM: usize = 4;
     let mut row: BTreeMap<u32, Exact> = row.into_iter().collect();
     let minus_one = {
         let one = field.one();
         let one = &one.as_rational().numerator;
         Exact::from_num_den(one.constant(Integer::from(-1)), one.clone())
     };
+    let mut last_step = Duration::ZERO;
     for (step, pivot) in used.iter().enumerate() {
         if step % 64 == 63 {
             check()?;
         }
+        let started = Instant::now();
         let factor = match row.pop_first() {
             Some((head, factor)) if head == pivot[0].0 => field.mul(&factor, &minus_one),
             _ => {
@@ -1888,7 +1914,35 @@ fn form_exact(
                 )));
             }
         };
-        for (column, entry) in &pivot[1..] {
+        let entries = &pivot[1..];
+        if last_step >= spread.after && entries.len() >= spread.entries {
+            // Each new entry is `old + factor * entry` from this step's row.
+            let new: Vec<std::sync::OnceLock<Exact>> = entries.iter().map(|_| std::sync::OnceLock::new()).collect();
+            {
+                let old: Vec<Option<&Exact>> = entries.iter().map(|(column, _)| row.get(column)).collect();
+                (spread.run)(entries.len().div_ceil(SPREAD_ITEM), &|item| {
+                    for k in item * SPREAD_ITEM..((item + 1) * SPREAD_ITEM).min(entries.len()) {
+                        let product = field.mul(&factor, &entries[k].1);
+                        let value = match old[k] {
+                            Some(old) => field.add(old, &product),
+                            None => product,
+                        };
+                        new[k].set(value).ok().expect("one item per entry");
+                    }
+                });
+            }
+            for ((column, _), value) in entries.iter().zip(new) {
+                let value = value.into_inner().expect("every item ran");
+                if value.is_zero() {
+                    row.remove(column);
+                } else {
+                    row.insert(*column, value);
+                }
+            }
+            last_step = started.elapsed();
+            continue;
+        }
+        for (column, entry) in entries {
             let product = field.mul(&factor, entry);
             match row.entry(*column) {
                 std::collections::btree_map::Entry::Vacant(vacant) => {
@@ -1904,6 +1958,7 @@ fn form_exact(
                 }
             }
         }
+        last_step = started.elapsed();
     }
     let Some((&head, scale)) = row.first_key_value() else {
         return Ok(Err(format!("the exact row for modular lead {} vanishes", name(lead))));
@@ -2009,6 +2064,48 @@ struct ReplayBoard {
     error: Option<(u32, String)>,
     failed: Option<crate::Error>,
     panicked: bool,
+    /// Items of running formations that idle workers may take.
+    helps: Vec<Arc<Help>>,
+}
+
+/// The independent items of one step of a running formation, offered to the
+/// replay's idle workers ([`replay`]'s `spread`). Every item is claimed once,
+/// by the formation's own worker or a helper, and the formation waits until
+/// every claimed item has finished before its step (which `job` borrows)
+/// ends; a late helper claims past `len` and never calls `job`.
+struct Help {
+    /// The step's `Fn(item)`, its lifetime erased: called only for claimed
+    /// items below `len`, which all finish before the step returns.
+    job: *const (dyn Fn(usize) + Sync + 'static),
+    len: usize,
+    next: AtomicUsize,
+    finished: AtomicUsize,
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+// SAFETY: `job` is only dereferenced for claimed items below `len`, while the
+// step that owns it waits for them (see `Help`); everything else is atomic or
+// locked.
+unsafe impl Send for Help {}
+unsafe impl Sync for Help {}
+
+impl Help {
+    /// Run items until none is left; true if this call finished the last.
+    fn run(&self) -> bool {
+        let mut last = false;
+        loop {
+            let item = self.next.fetch_add(1, Atomic::AcqRel);
+            if item >= self.len {
+                return last;
+            }
+            // SAFETY: `item < len` was claimed here, so the step still waits.
+            let job = unsafe { &*self.job };
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(item))) {
+                self.panic.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert(panic);
+            }
+            last = self.finished.fetch_add(1, Atomic::AcqRel) + 1 == self.len;
+        }
+    }
 }
 
 /// Form every position of `schedule` with `form` (given the values of the
@@ -2019,12 +2116,16 @@ struct ReplayBoard {
 /// or the disagreement of least rank: the one a replay depth by depth meets
 /// first, since every position of a lesser rank is still formed after a
 /// disagreement. The values do not depend on the order of formation.
+///
+/// `form` gets a `spread` that runs `f(0..n)` with the workers that wait for
+/// formable positions (the end of a replay is often one long chain of heavy
+/// formations), or on its own thread when none waits.
 fn replay<T: Send + Sync>(
     schedule: &Schedule,
     keep: &[bool],
     parallel: Parallel<'_>,
     workers: usize,
-    form: &(dyn Fn(usize, &[&T]) -> Result<std::result::Result<T, String>> + Sync),
+    form: &(dyn Fn(usize, &[&T], Parallel<'_>) -> Result<std::result::Result<T, String>> + Sync),
 ) -> Result<std::result::Result<Vec<Option<T>>, String>> {
     use std::cmp::Reverse;
     let n = schedule.leads.len();
@@ -2040,9 +2141,42 @@ fn replay<T: Send + Sync>(
         error: None,
         failed: None,
         panicked: false,
+        helps: Vec::new(),
     });
     let changed = std::sync::Condvar::new();
     let board_lock = || board.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Workers waiting on `changed` for work.
+    let idle = AtomicUsize::new(0);
+    let spread = |len: usize, f: &(dyn Fn(usize) + Sync)| {
+        if len < 2 || idle.load(Atomic::Acquire) == 0 {
+            (0..len).for_each(f);
+            return;
+        }
+        // SAFETY: only the lifetime is erased; this call returns only after
+        // every claimed item below `len` has finished (`Help`).
+        let job = unsafe {
+            std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f)
+        };
+        let help = Arc::new(Help {
+            job,
+            len,
+            next: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            panic: Mutex::new(None),
+        });
+        board_lock().helps.push(help.clone());
+        changed.notify_all();
+        help.run();
+        let mut b = board_lock();
+        while help.finished.load(Atomic::Acquire) < len {
+            b = changed.wait(b).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        b.helps.retain(|h| !Arc::ptr_eq(h, &help));
+        drop(b);
+        if let Some(panic) = help.panic.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            std::panic::resume_unwind(panic);
+        }
+    };
     // Marks the board when a formation unwinds, so that no worker waits
     // for it; the panic resumes on the caller once every worker is done.
     struct Unwind<'a>(&'a Mutex<ReplayBoard>, &'a std::sync::Condvar);
@@ -2073,7 +2207,18 @@ fn replay<T: Send + Sync>(
                 if b.running == 0 {
                     break;
                 }
+                if let Some(help) = b.helps.iter().find(|h| h.next.load(Atomic::Acquire) < h.len).cloned() {
+                    drop(b);
+                    let last = help.run();
+                    b = board_lock();
+                    if last {
+                        changed.notify_all();
+                    }
+                    continue;
+                }
+                idle.fetch_add(1, Atomic::AcqRel);
                 b = changed.wait(b).unwrap_or_else(|poisoned| poisoned.into_inner());
+                idle.fetch_sub(1, Atomic::AcqRel);
                 continue;
             };
             b.running += 1;
@@ -2085,7 +2230,7 @@ fn replay<T: Send + Sync>(
                     .map(|&u| lock(&values[u as usize]).expect("a used value is kept until its last use"))
                     .collect();
                 let refs: Vec<&T> = used.iter().map(|v| &**v).collect();
-                let outcome = form(k, &refs);
+                let outcome = form(k, &refs, &spread);
                 drop(refs);
                 drop(used);
                 std::mem::forget(unwind);
@@ -2156,9 +2301,10 @@ fn replay<T: Send + Sync>(
 /// needs, eliminated over rational functions of the parameters (factorized
 /// denominators, [`form_exact`]) along their modular formation ([`replay`]:
 /// each pivot as soon as the pivots its formation uses are formed, in
-/// parallel). A helper pivot is freed after its last use. `Err` names the first disagreement with the modular rows, the
-/// one a replay depth by depth meets first. Returns the structural exact
-/// pivots and how many rows were replayed, at how many formation depths.
+/// parallel). A helper pivot is freed after its last use. `Err` names the
+/// first disagreement with the modular rows, the one a replay depth by depth
+/// meets first. Returns the structural exact pivots and how many rows were
+/// replayed, at how many formation depths.
 fn exact_pivots<const N: usize>(
     cx: &Context<'_, N>,
     state: &IncrementalEnvelope<N>,
@@ -2179,7 +2325,10 @@ fn exact_pivots<const N: usize>(
     let (check, routes) = (cx.check, cx.routes);
     // Each row checks for cancellation as it starts and every 64
     // subtractions: a long exact formation can run for minutes (D2302).
-    let form = |k: usize, used: &[&Vec<(u32, Exact)>]| -> Result<std::result::Result<Vec<(u32, Exact)>, String>> {
+    let form = |k: usize,
+                used: &[&Vec<(u32, Exact)>],
+                spread: Parallel<'_>|
+     -> Result<std::result::Result<Vec<(u32, Exact)>, String>> {
         check()?;
         let lead = schedule.leads[k];
         let (seed, template) = state.origin[lead as usize];
@@ -2201,6 +2350,7 @@ fn exact_pivots<const N: usize>(
                 &|c| exact.exact_value_of(c),
                 check,
                 &|id| format!("{:?}", state.keys[id as usize]),
+                Spread::new(spread),
             ),
             Err(reason) => Ok(Err(reason)),
         }
@@ -4634,7 +4784,7 @@ mod tests {
                 let alive = Arc::new(AtomicUsize::new(0));
                 let peak = AtomicUsize::new(0);
                 let formed: Vec<AtomicUsize> = (0..schedule.leads.len()).map(|_| AtomicUsize::new(0)).collect();
-                let form = |k: usize, used: &[&Counted]| -> Result<std::result::Result<Counted, String>> {
+                let form = |k: usize, used: &[&Counted], _: Parallel<'_>| -> Result<std::result::Result<Counted, String>> {
                     for &u in &schedule.uses[k] {
                         assert_eq!(formed[u as usize].load(Atomic::SeqCst), 1, "a use formed first");
                     }
@@ -4681,7 +4831,7 @@ mod tests {
             let failing: Vec<bool> = (0..n).map(|_| next() % 40 == 0).collect();
             let expected = (0..n).filter(|&k| failing[k]).min_by_key(|&k| schedule.rank[k]);
             for workers in [1, 4, 16] {
-                let form = |k: usize, used: &[&Vec<(u32, u64)>]| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
+                let form = |k: usize, used: &[&Vec<(u32, u64)>], _: Parallel<'_>| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
                     if (k + trial) % 3 == 0 {
                         std::thread::yield_now();
                     }
@@ -4701,7 +4851,7 @@ mod tests {
         // A failed check (cancellation): every later formation's check
         // fails too, and the replay ends with the error.
         let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let form = |k: usize, used: &[&Vec<(u32, u64)>]| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
+        let form = |k: usize, used: &[&Vec<(u32, u64)>], _: Parallel<'_>| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
             if k == n / 3 {
                 cancelled.store(true, Atomic::SeqCst);
             }
@@ -4716,10 +4866,56 @@ mod tests {
             assert!(matches!(replay(&schedule, &keep, &four, workers, &form), Err(crate::Error::Cancelled)));
         }
         // A panic.
-        let form = |k: usize, used: &[&Vec<(u32, u64)>]| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
+        let form = |k: usize, used: &[&Vec<(u32, u64)>], _: Parallel<'_>| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
             assert!(k != n / 2, "formation panics");
             let lead = schedule.leads[k];
             Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form)));
+        assert!(outcome.is_err());
+    }
+
+    /// A formation's `spread` runs every item exactly once, on the waiting
+    /// workers when there are any (a chain leaves all but one waiting), and
+    /// a panic in an item, on whichever thread, resumes on the caller.
+    #[test]
+    fn a_formation_spreads_its_items_over_the_waiting_workers() {
+        let pool = pool4();
+        let four = threads(&pool);
+        let n = 40u32;
+        // A chain: every pivot uses the one before it.
+        let formation: BTreeMap<u32, Vec<u32>> = (0..n).map(|c| (c, (c > 0).then(|| c - 1).into_iter().collect())).collect();
+        let schedule = Schedule::new((0..n).collect(), &formation, |_| 1);
+        let keep = vec![true; n as usize];
+        let helped = AtomicUsize::new(0);
+        let form = |k: usize, used: &[&u64], spread: Parallel<'_>| -> Result<std::result::Result<u64, String>> {
+            let owner = std::thread::current().id();
+            let items: Vec<AtomicUsize> = (0..257).map(|_| AtomicUsize::new(0)).collect();
+            spread(items.len(), &|item| {
+                // Long enough for a waiting worker to take items.
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_micros(20) {
+                    std::hint::spin_loop();
+                }
+                items[item].fetch_add(1, Atomic::SeqCst);
+                if std::thread::current().id() != owner {
+                    helped.fetch_add(1, Atomic::SeqCst);
+                }
+            });
+            assert!(items.iter().all(|i| i.load(Atomic::SeqCst) == 1), "every item once");
+            Ok(Ok(used.first().map_or(0, |&&u| u) + k as u64))
+        };
+        for workers in [1, 4] {
+            let formed = replay(&schedule, &keep, &four, workers, &form).unwrap().unwrap();
+            let expected: Vec<Option<u64>> = (0..n as u64).map(|k| Some(k * (k + 1) / 2)).collect();
+            assert_eq!(formed, expected);
+        }
+        eprintln!("{} of {} items ran on waiting workers", helped.load(Atomic::SeqCst), n * 257);
+        let form = |k: usize, _: &[&u64], spread: Parallel<'_>| -> Result<std::result::Result<u64, String>> {
+            spread(64, &|item| {
+                assert!(k != 20 || item != 63, "an item panics");
+            });
+            Ok(Ok(k as u64))
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form)));
         assert!(outcome.is_err());
@@ -4851,6 +5047,7 @@ mod tests {
         let point = [12_345_678_901u64, 987_654_321_123];
         let never = || Ok(());
         let field = ExactField::new(exact_parameters().get_vars());
+        let serial = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
         let exact_at = |c: &Exact| exact_value(c, &|poly| poly_at(poly, &point));
         for (unknowns, rows) in [(12usize, 16usize), (40, 60), (90, 130), (160, 230)] {
             let exact = exact_system(&mut next, unknowns, rows);
@@ -4873,9 +5070,15 @@ mod tests {
                 let p = pivots[lead as usize].as_ref().unwrap();
                 (p.iter().map(|e| e.0).collect::<Vec<_>>(), p.iter().map(|e| e.1).collect::<Vec<_>>())
             };
-            for workers in [1, 4] {
+            for (workers, eager) in [(1, false), (4, false), (4, true)] {
                 for wrong in [None, schedule.leads.last().copied()] {
-                    let form = |k: usize, used: &[&Vec<(u32, Exact)>]| {
+                    let form = |k: usize, used: &[&Vec<(u32, Exact)>], spread: Parallel<'_>| {
+                        // Eagerly: every subtraction spread over the idle workers.
+                        let spread = if eager {
+                            Spread { run: spread, after: Duration::ZERO, entries: 1 }
+                        } else {
+                            Spread::new(spread)
+                        };
                         let lead = schedule.leads[k];
                         let (columns, mut values) = table(lead);
                         if wrong == Some(lead) {
@@ -4890,6 +5093,7 @@ mod tests {
                             &exact_at,
                             &never,
                             &|id| format!("#{id}"),
+                            spread,
                         )
                     };
                     let outcome = replay(&schedule, &keep, &four, workers, &form).unwrap();
@@ -4926,6 +5130,7 @@ mod tests {
                     &exact_at,
                     &never,
                     &|id| format!("#{id}"),
+                    Spread::new(&serial),
                 )
                 .unwrap();
                 assert!(outcome.is_err());
@@ -4941,12 +5146,12 @@ mod tests {
         };
         let outcome = form_exact(&field, vec![(0, one.clone())], &used, 300, (&[300], &[1]), &exact_at, &check, &|id| {
             format!("#{id}")
-        });
+        }, Spread::new(&serial));
         assert!(matches!(outcome, Err(crate::Error::Cancelled)));
         assert_eq!(checks.load(Atomic::SeqCst), 3);
         let outcome = form_exact(&field, vec![(0, one.clone())], &used, 300, (&[300], &[1]), &exact_at, &never, &|id| {
             format!("#{id}")
-        });
+        }, Spread::new(&serial));
         // 1 - 1 + 1 - ...: (-1)^300 at column 300, monic.
         assert_eq!(outcome.unwrap().unwrap(), vec![(300, one)]);
     }
