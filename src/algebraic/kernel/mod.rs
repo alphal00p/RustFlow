@@ -60,7 +60,8 @@ use arithmetic::Ring;
 use chart::*;
 use connection::*;
 pub use general::{
-    AlgebraicKernel, ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath, SideRule,
+    AlgebraicKernel, ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath,
+    RegularEndpoint, SideRule,
 };
 use series::*;
 use singular::*;
@@ -711,6 +712,13 @@ pub struct KernelDiagnostics {
     /// rounding alone exceeded the requested budget, before this run. The
     /// algebraic kernel continues a run with the relaxed budget.
     pub budget_relaxations: usize,
+    /// Chart expansions of the algebraic kernel whose solution series came from
+    /// the row form of the connection (multiprecision arithmetic beyond 508
+    /// bits, rational connections).
+    pub row_form_expansions: usize,
+    /// Chart expansions beyond 508 bits that kept the dense recurrence because
+    /// the row form's sums cancelled beyond its guard bits.
+    pub row_form_fallbacks: usize,
 }
 
 /// Retries that preceded one run of [`CanonicalKernel::transport`].

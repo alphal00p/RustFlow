@@ -564,7 +564,27 @@ impl<A: RealArithmetic> Run<'_, A> {
             couplings: &chart.couplings,
             active: self.active,
         };
-        let solution = ar.recurrence(&layout, &chart.matrix, order, values, context)?;
+        let row_solution = ar.row_solution(
+            numbers,
+            &center_dyadic,
+            &unit_dyadic,
+            &layout,
+            order,
+            values,
+            context,
+        )?;
+        let solution = match row_solution {
+            Some(Ok(solution)) => {
+                diagnostics.row_form_expansions += 1;
+                solution
+            }
+            fallback => {
+                if fallback.is_some() {
+                    diagnostics.row_form_fallbacks += 1;
+                }
+                ar.recurrence(&layout, &chart.matrix, order, values, context)?
+            }
+        };
         let moduli = solution
             .real
             .iter()
