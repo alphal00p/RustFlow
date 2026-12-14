@@ -11,10 +11,37 @@ fn same(a: &Atom, b: &Atom) -> bool {
 }
 
 #[test]
+fn barrett_multiplication_matches_u128_remainder() {
+    let mut rng = Rng::new(5);
+    for from in [
+        PROBE_PRIMES_FROM,
+        VERIFICATION_PRIMES_FROM,
+        RECONSTRUCTION_PRIMES_FROM,
+        (1 << 62) - (1 << 20),
+    ] {
+        for p in primes(from, 3) {
+            let f = Fp::new(p);
+            let edges = [0, 1, 2, p / 2, p - 2, p - 1];
+            let samples = (0..2000).map(|_| (rng.element(p), rng.element(p))).chain(
+                edges
+                    .iter()
+                    .flat_map(|a| edges.iter().map(move |b| (*a, *b))),
+            );
+            for (a, b) in samples {
+                let expected = ((a as u128 * b as u128) % p as u128) as u64;
+                assert_eq!(f.mul(a, b), expected, "{a} * {b} mod {p}");
+            }
+            // Fused multiply-add as used by plan evaluation.
+            let (s, c, v) = (p - 1, p - 1, p - 1);
+            let expected = ((s as u128 + c as u128 * v as u128) % p as u128) as u64;
+            assert_eq!(f.reduce(s as u128 + c as u128 * v as u128), expected);
+        }
+    }
+}
+
+#[test]
 fn univariate_rational_interpolation_recovers_degrees_and_values() {
-    let f = Fp {
-        p: primes(RECONSTRUCTION_PRIMES_FROM, 1)[0],
-    };
+    let f = Fp::new(primes(RECONSTRUCTION_PRIMES_FROM, 1)[0]);
     // (3 x^3 - x + 5) / (x^2 + 2 x - 7), monic denominator.
     let num = [5, f.neg(1), 0, 3];
     let den = [f.neg(7), 2, 1];
@@ -80,7 +107,7 @@ impl Oracle for Synthetic {
         true
     }
     fn at_prime(&self, p: u64) -> PrimeEval<'_> {
-        let f = Fp { p };
+        let f = Fp::new(p);
         let lie = self.lie && p < RECONSTRUCTION_PRIMES_FROM;
         Box::new(move |x, y| {
             let mut values = Self::values(f, x, y)?;
