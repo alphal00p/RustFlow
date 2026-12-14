@@ -2121,6 +2121,67 @@ fn prime_images(
     let mut done: Vec<Option<EntryImage>> = vec![None; entries];
     let outer_count = known.map(|k| k.1);
     let mut misses = 0;
+    // Known counts: every (outer, inner) point of this prime is evaluated in
+    // one parallel sweep of whole batches (one outer value alone has too few
+    // batches to occupy the threads). An outer value whose inner fit fails is
+    // replaced below, one value at a time.
+    let mut prefilled: Vec<(u64, Vec<Image>)> = Vec::new();
+    if let (Some(c), Some(count), true) = (outer_count, inner_points, bb.has_inner()) {
+        let mut outer_values: Vec<u64> = Vec::with_capacity(c);
+        while outer_values.len() < c {
+            let x = rng.element(p);
+            if !outer_values.contains(&x) {
+                outer_values.push(x);
+            }
+        }
+        let inner_values = outer_values
+            .iter()
+            .map(|_| {
+                let mut ys: Vec<u64> = Vec::with_capacity(count);
+                while ys.len() < count {
+                    let y = rng.element(p);
+                    if !ys.contains(&y) {
+                        ys.push(y);
+                    }
+                }
+                ys
+            })
+            .collect::<Vec<_>>();
+        let all = outer_values
+            .iter()
+            .zip(&inner_values)
+            .flat_map(|(x, ys)| ys.iter().map(move |y| (*x, *y)))
+            .collect::<Vec<_>>();
+        context.cancellation.check()?;
+        let values = evaluate_points(&batch_eval, lanes, &all);
+        points += all.len();
+        let fits = values
+            .par_chunks(count)
+            .zip(inner_values.par_iter())
+            .map(|(values, ys)| {
+                let mut xs = Vec::with_capacity(count);
+                let mut rows = Vec::with_capacity(count);
+                for (y, v) in ys.iter().zip(values) {
+                    if let Some(v) = v {
+                        xs.push(*y);
+                        rows.push(v.clone());
+                    }
+                }
+                if xs.len() < count {
+                    return None;
+                }
+                interpolate_columns(f, &xs, &rows, entries)
+                    .into_iter()
+                    .collect::<Option<Vec<Image>>>()
+            })
+            .collect::<Vec<_>>();
+        for (x, fit) in outer_values.into_iter().zip(fits) {
+            match fit {
+                Some(images) => prefilled.push((x, images)),
+                None => misses += 1,
+            }
+        }
+    }
     let started = std::time::Instant::now();
     loop {
         context.cancellation.check()?;
@@ -2141,23 +2202,31 @@ fn prime_images(
             None if outer_xs.is_empty() => 2,
             None => 4,
         };
+        let mut fresh = std::mem::take(&mut prefilled).into_iter();
         for _ in 0..wanted {
-            let x = rng.element(p);
-            if outer_xs.contains(&x) {
-                continue;
-            }
-            let Some((images, used)) = inner_images(x, inner_points, rng, &mut points)? else {
-                misses += 1;
-                if misses > 16 + outer_xs.len() {
-                    return Ok(None);
+            let (x, images) = match fresh.next() {
+                Some(sample) => sample,
+                None => {
+                    let x = rng.element(p);
+                    if outer_xs.contains(&x) {
+                        continue;
+                    }
+                    let Some((images, used)) = inner_images(x, inner_points, rng, &mut points)?
+                    else {
+                        misses += 1;
+                        if misses > 16 + outer_xs.len() {
+                            return Ok(None);
+                        }
+                        continue;
+                    };
+                    if inner_points.is_none() {
+                        // Fix the inner count for this prime (spare point and
+                        // whole batches included).
+                        inner_points = Some(used);
+                    }
+                    (x, images)
                 }
-                continue;
             };
-            if inner_points.is_none() {
-                // Fix the inner count for this prime (spare point and whole
-                // batches included).
-                inner_points = Some(used);
-            }
             let s = images
                 .iter()
                 .map(|i| (i.num.len(), i.den.len()))
