@@ -282,6 +282,12 @@ impl RawGraph {
         &self.atoms[c as usize]
     }
 
+    /// Inline and heap bytes of one interned coefficient atom.
+    pub(crate) fn coefficient_bytes(&self, c: u32) -> usize {
+        let a = &self.atoms[c as usize];
+        std::mem::size_of::<Atom>() + a.as_view().get_data().len()
+    }
+
     pub(crate) fn guards(&self) -> &[Atom] {
         &self.guards
     }

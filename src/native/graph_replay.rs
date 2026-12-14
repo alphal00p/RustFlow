@@ -451,10 +451,12 @@ pub(crate) struct PreparedReplay<'a> {
     /// The layout, shared with concurrent replays of the same targets on
     /// the snapshot, or `None` while parked.
     shape: Option<Arc<Shape>>,
-    /// Retained nodes, distinct retained coefficients, and whether every
-    /// target is interned: what the working set is estimated from.
+    /// Retained nodes, distinct retained coefficients, their atom byte size,
+    /// and whether every target is interned: what the working set and modular
+    /// eligibility are estimated from.
     retained: usize,
     used: usize,
+    used_bytes: usize,
     rooted: bool,
 }
 
@@ -492,6 +494,7 @@ pub(crate) fn prepare_cached_replay<'a>(
         targets,
         retained: shape.retained(),
         used: shape.used.len(),
+        used_bytes: shape.used_bytes,
         rooted: shape.roots.iter().all(Option::is_some),
         shape: Some(shape),
     })
@@ -516,13 +519,33 @@ thread_local! {
 /// memory.)
 const MODULAR_UNIT_BYTES: usize = 384;
 const EXACT_UNIT_BYTES: usize = 224;
+/// Subgraphs with more distinct retained coefficients or larger retained
+/// coefficient atoms than these skip modular replay and take the univariate
+/// exact path directly: `compact::specialize` and `proof::Atoms::new` would
+/// allocate gigabytes and exceed `proof::MAX_PROOF_BYTES` (128 MiB) or spend
+/// minutes factoring millions of polynomials only to decline.
+pub(crate) const MODULAR_MAX_COEFFICIENTS: usize = 512_000;
+pub(crate) const MODULAR_MAX_BYTES: usize = 256 << 20;
 
-/// Whether a replay of `retained` nodes, whose targets are all interned
+/// Whether a replay of `retained` nodes and `used` distinct retained
+/// coefficients (`used_bytes` of atoms), whose targets are all interned
 /// (`rooted`), attempts a modular replay in `mode` with `budget` before any
 /// exact one.
-fn attempts_modular(retained: usize, rooted: bool, mode: ReplayMode, budget: ReplayBudget) -> bool {
+fn attempts_modular(
+    retained: usize,
+    used: usize,
+    used_bytes: usize,
+    rooted: bool,
+    mode: ReplayMode,
+    budget: ReplayBudget,
+) -> bool {
     let eligible = match mode {
-        ReplayMode::Modular { minimum_nodes } => retained >= minimum_nodes && rooted,
+        ReplayMode::Modular { minimum_nodes } => {
+            retained >= minimum_nodes
+                && rooted
+                && used <= MODULAR_MAX_COEFFICIENTS
+                && used_bytes <= MODULAR_MAX_BYTES
+        }
         ReplayMode::Exact => false,
     };
     eligible && matches!(budget, ReplayBudget::Work(_))
@@ -547,7 +570,14 @@ impl PreparedReplay<'_> {
     /// Whether [`Self::replay`] in `mode` with `budget` attempts a modular
     /// replay first.
     pub(crate) fn attempts_modular(&self, mode: ReplayMode, budget: ReplayBudget) -> bool {
-        attempts_modular(self.retained, self.rooted, mode, budget)
+        attempts_modular(
+            self.retained,
+            self.used,
+            self.used_bytes,
+            self.rooted,
+            mode,
+            budget,
+        )
     }
 
     /// Retained nodes of the union: rules on a path to a leaf, and leaves.
@@ -556,15 +586,27 @@ impl PreparedReplay<'_> {
     }
 
     /// Estimated peak bytes of [`Self::replay`] in `mode` with `budget`.
+    /// Scales with both retained node/coefficient count and the actual byte
+    /// footprint of the retained coefficient atoms so graphs with large
+    /// high-degree coefficients do not admit multiple multi-gigabyte replays
+    /// at once.
     pub(crate) fn working_set(&self, mode: ReplayMode, budget: ReplayBudget) -> usize {
-        let units = self.retained + self.used;
-        units.saturating_mul(
-            if attempts_modular(self.retained, self.rooted, mode, budget) {
-                MODULAR_UNIT_BYTES
-            } else {
-                EXACT_UNIT_BYTES
-            },
-        )
+        let modular = attempts_modular(
+            self.retained,
+            self.used,
+            self.used_bytes,
+            self.rooted,
+            mode,
+            budget,
+        );
+        let units = self.retained.saturating_add(self.used);
+        let by_count = units.saturating_mul(if modular {
+            MODULAR_UNIT_BYTES
+        } else {
+            EXACT_UNIT_BYTES
+        });
+        let by_bytes = self.used_bytes.saturating_mul(if modular { 3 } else { 2 });
+        by_count.max(by_bytes)
     }
 
     /// Release the layout until [`Self::replay`] lays it out again, the
@@ -653,6 +695,8 @@ fn replay_rows(
         // Eligible for a modular attempt, whatever the budget.
         let modular = attempts_modular(
             shape.retained(),
+            shape.used.len(),
+            shape.used_bytes,
             shape.roots.iter().all(Option::is_some),
             mode,
             ReplayBudget::Work(0),

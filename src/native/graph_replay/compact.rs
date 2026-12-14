@@ -50,6 +50,8 @@ pub(crate) struct Shape {
     pub(super) coefficient: Vec<u32>,
     /// Graph coefficient of each local coefficient.
     pub(super) used: Vec<u32>,
+    /// Sum of inline and heap bytes of the distinct retained coefficient atoms.
+    pub(super) used_bytes: usize,
     /// Terminal index of each rank, or [`NONE`] for a rule.
     pub(super) terminal: Vec<u32>,
     /// Rank of each terminal; terminals are in integral order.
@@ -140,6 +142,7 @@ impl Shape {
         drop(order);
         let mut local = vec![NONE; graph.distinct_coefficients()];
         let mut used = Vec::new();
+        let mut used_bytes = 0usize;
         let mut offsets = Vec::with_capacity(nodes.len() + 1);
         let mut children = Vec::new();
         let mut coefficient = Vec::new();
@@ -156,6 +159,7 @@ impl Shape {
                         if local[c as usize] == NONE {
                             local[c as usize] = used.len() as u32;
                             used.push(c);
+                            used_bytes = used_bytes.saturating_add(graph.coefficient_bytes(c));
                         }
                         children.push(child);
                         coefficient.push(local[c as usize]);
@@ -183,6 +187,7 @@ impl Shape {
             children,
             coefficient,
             used,
+            used_bytes,
             terminal,
             terminals: leaves,
             reachable_coefficients,

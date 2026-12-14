@@ -214,8 +214,35 @@ impl<'a> Splitter<'a> {
 }
 
 impl Atoms {
-    /// The atoms of every coefficient; `None` if an exponent overflows.
-    fn new(program: &Program, check: &dyn Fn() -> Result<()>) -> Result<Option<Self>> {
+    /// The atoms of every coefficient within `atom_budget` bytes of atom table
+    /// state; returns `Err(Decline::ProofMemory)` as soon as the live atom
+    /// table exceeds `atom_budget` (before factoring remaining coefficients or
+    /// refining integer coprime bases), or `Err(Decline::Overflow)` if an
+    /// exponent overflows.
+    fn new(
+        program: &Program,
+        fixed: usize,
+        max_bytes: usize,
+        peak_bytes: &mut usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<std::result::Result<Self, Decline>> {
+        let entry = std::mem::size_of::<(u32, i32)>();
+        let Some(of_header) = program
+            .coefficients
+            .len()
+            .checked_mul(std::mem::size_of::<Vec<(u32, i32)>>())
+        else {
+            *peak_bytes = usize::MAX;
+            return Ok(Err(Decline::ProofMemory));
+        };
+        let Some(base_live) = fixed.checked_add(of_header) else {
+            *peak_bytes = usize::MAX;
+            return Ok(Err(Decline::ProofMemory));
+        };
+        *peak_bytes = (*peak_bytes).max(base_live);
+        if base_live > max_bytes {
+            return Ok(Err(Decline::ProofMemory));
+        }
         let mut atoms = Self {
             degree: Vec::new(),
             bits: Vec::new(),
@@ -228,6 +255,7 @@ impl Atoms {
                 "rustflow_modular_proof::x"
             ))]),
         };
+        let mut entry_bytes = 0usize;
         for (k, fraction) in program.coefficients.iter().enumerate() {
             if k & 255 == 255 {
                 check()?;
@@ -241,12 +269,30 @@ impl Atoms {
                 splitter.split(&mut atoms, &fraction.numerator),
                 splitter.split(&mut atoms, &fraction.denominator),
             ) else {
-                return Ok(None);
+                return Ok(Err(Decline::Overflow));
             };
             let Some(quotient) = negate(&denominator).and_then(|d| sum(&numerator, &d)) else {
-                return Ok(None);
+                return Ok(Err(Decline::Overflow));
             };
+            entry_bytes = entry_bytes.saturating_add(quotient.capacity().saturating_mul(entry));
             atoms.of.push(quotient);
+            let table_bytes = atoms
+                .degree
+                .capacity()
+                .saturating_mul(std::mem::size_of::<usize>())
+                .saturating_add(
+                    atoms
+                        .bits
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<f64>()),
+                );
+            let live = base_live
+                .saturating_add(entry_bytes)
+                .saturating_add(table_bytes);
+            *peak_bytes = (*peak_bytes).max(live);
+            if live > max_bytes {
+                return Ok(Err(Decline::ProofMemory));
+            }
         }
         let Splitter { index, split, .. } = splitter;
         drop(split);
@@ -255,10 +301,10 @@ impl Atoms {
             .filter(|(key, _)| key.len() == 1)
             .map(|(mut key, id)| (id, key.pop().expect("one integer")))
             .collect::<Vec<_>>();
-        if atoms.refine_integers(integers, check)?.is_none() {
-            return Ok(None);
+        match atoms.refine_integers(integers, fixed, max_bytes, peak_bytes, check)? {
+            Ok(()) => Ok(Ok(atoms)),
+            Err(decline) => Ok(Err(decline)),
         }
-        Ok(Some(atoms))
     }
 
     /// Bytes held by the atom table.
@@ -287,18 +333,27 @@ impl Atoms {
     fn refine_integers(
         &mut self,
         mut integers: Vec<(u32, Integer)>,
+        fixed: usize,
+        max_bytes: usize,
+        peak_bytes: &mut usize,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Option<()>> {
+    ) -> Result<std::result::Result<(), Decline>> {
         integers.sort_unstable_by_key(|(id, _)| *id);
         let values = integers.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
         let Some((base, decompositions)) = coprime_base(&values, check)? else {
-            return Ok(Some(()));
+            return Ok(Ok(()));
         };
         let first = self.degree.len() as u32;
         for b in &base {
             self.degree.push(0);
             self.bits.push(norm_bits(std::slice::from_ref(b)));
         }
+        let mut live = fixed.saturating_add(self.bytes());
+        *peak_bytes = (*peak_bytes).max(live);
+        if live > max_bytes {
+            return Ok(Err(Decline::ProofMemory));
+        }
+        let entry = std::mem::size_of::<(u32, i32)>();
         let mut map = ahash::HashMap::<u32, Vec<(u32, i32)>>::default();
         for ((id, _), decomposition) in integers.iter().zip(&decompositions) {
             map.insert(
@@ -316,13 +371,14 @@ impl Atoms {
             if !of.iter().any(|(a, _)| map.contains_key(a)) {
                 continue;
             }
+            let old_bytes = of.capacity().saturating_mul(entry);
             let mut out = Vec::with_capacity(of.len());
             for &(a, e) in of.iter() {
                 match map.get(&a) {
                     Some(parts) => {
                         for &(b, k) in parts {
                             let Some(e) = k.checked_mul(e) else {
-                                return Ok(None);
+                                return Ok(Err(Decline::Overflow));
                             };
                             out.push((b, e));
                         }
@@ -336,7 +392,7 @@ impl Atoms {
                 match merged.last_mut() {
                     Some(last) if last.0 == a => {
                         let Some(e) = last.1.checked_add(e) else {
-                            return Ok(None);
+                            return Ok(Err(Decline::Overflow));
                         };
                         last.1 = e;
                     }
@@ -344,9 +400,15 @@ impl Atoms {
                 }
             }
             merged.retain(|(_, e)| *e != 0);
+            let new_bytes = merged.capacity().saturating_mul(entry);
+            live = live.saturating_sub(old_bytes).saturating_add(new_bytes);
+            *peak_bytes = (*peak_bytes).max(live);
             *of = merged;
+            if live > max_bytes {
+                return Ok(Err(Decline::ProofMemory));
+            }
         }
-        Ok(Some(()))
+        Ok(Ok(()))
     }
 
     /// Degree and `log2` norm bound of the atoms with positive (`sign = 1`)
@@ -605,22 +667,31 @@ pub(super) fn row_bounds_within(
     let entry = std::mem::size_of::<(u32, i32)>();
     let nodes = program.leaf.len();
     // Per-node scalars: references, degree, bits and an empty map.
-    let fixed = nodes.checked_mul(
+    let Some(fixed) = nodes.checked_mul(
         std::mem::size_of::<u32>()
             + std::mem::size_of::<usize>()
             + std::mem::size_of::<f64>()
             + std::mem::size_of::<Vec<(u32, i32)>>(),
-    );
-    if fixed.is_none_or(|b| b > max_bytes) {
+    ) else {
+        return Ok(Err(Decline::ProofMemory));
+    };
+    if fixed > max_bytes {
         return Ok(Err(Decline::ProofMemory));
     }
-    let Some(atoms) = Atoms::new(program, check)? else {
-        return Ok(Err(Decline::Overflow));
+    let atoms = match Atoms::new(
+        program,
+        fixed,
+        max_bytes,
+        &mut telemetry.bounds_peak_bytes,
+        check,
+    )? {
+        Ok(atoms) => atoms,
+        Err(decline) => return Ok(Err(decline)),
     };
-    let Some(mut live) = fixed.and_then(|f| f.checked_add(atoms.bytes())) else {
+    let Some(mut live) = fixed.checked_add(atoms.bytes()) else {
         return Ok(Err(Decline::ProofMemory));
     };
-    telemetry.bounds_peak_bytes = live;
+    telemetry.bounds_peak_bytes = telemetry.bounds_peak_bytes.max(live);
     if live > max_bytes {
         return Ok(Err(Decline::ProofMemory));
     }
@@ -1593,5 +1664,45 @@ mod review_x_batch_tests {
                 }
             }
         });
+    }
+
+    /// `row_bounds_within` declines `ProofMemory` during `Atoms::new` as soon
+    /// as the atom table exceeds the byte budget, without factoring the rest
+    /// of the coefficient table.
+    #[test]
+    fn row_bounds_declines_during_atom_table_construction() {
+        let coefficients = (1..=200i64)
+            .map(|k| Fraction {
+                numerator: vec![Integer::from(k), Integer::from(1)],
+                denominator: vec![Integer::from(k + 1000), Integer::from(1)],
+            })
+            .collect::<Vec<_>>();
+        let program = Program {
+            offsets: vec![0, 0, 1],
+            leaf: vec![0, NO_LEAF],
+            children: vec![0],
+            coefficient: vec![0],
+            coefficients,
+            roots: vec![1],
+            leaves: 1,
+        };
+        let mut telemetry = ProofTelemetry::default();
+        // Tight budget: fits fixed per-node scalars and header, but not all
+        // 200 distinct linear factors' atom maps.
+        let fixed = 2
+            * (std::mem::size_of::<u32>()
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<f64>()
+                + std::mem::size_of::<Vec<(u32, i32)>>());
+        let header = 200 * std::mem::size_of::<Vec<(u32, i32)>>();
+        let budget = fixed + header + 256;
+        let outcome = row_bounds_within(&program, budget, &mut telemetry, &|| Ok(())).unwrap();
+        assert_eq!(outcome, Err(Decline::ProofMemory));
+        assert!(telemetry.bounds_peak_bytes > budget);
+        // Header alone exceeding the budget declines immediately before any factoring.
+        let mut tiny_telemetry = ProofTelemetry::default();
+        let tiny = row_bounds_within(&program, fixed + 16, &mut tiny_telemetry, &|| Ok(())).unwrap();
+        assert_eq!(tiny, Err(Decline::ProofMemory));
+        assert!(tiny_telemetry.bounds_peak_bytes >= fixed + header);
     }
 }

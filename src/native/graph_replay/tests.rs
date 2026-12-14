@@ -978,3 +978,58 @@ fn parsed_term_limits_match_the_expander() {
         assert_matches(&graph, &top, &FIBERS[..2]);
     }
 }
+
+/// Huge coefficient counts or byte footprints bypass the modular attempt
+/// (cost decision only), while small graphs keep their count-based working set
+/// and large-atom graphs scale with their actual retained coefficient bytes.
+#[test]
+fn large_coefficient_tables_skip_modular_and_scale_working_set() {
+    let mode = ReplayMode::default();
+    let budget = ReplayBudget::default();
+    assert!(attempts_modular(
+        MODULAR_MIN_NODES,
+        125_000,
+        16 << 20,
+        true,
+        mode,
+        budget,
+    ));
+    assert!(!attempts_modular(
+        MODULAR_MIN_NODES,
+        MODULAR_MAX_COEFFICIENTS + 1,
+        16 << 20,
+        true,
+        mode,
+        budget,
+    ));
+    assert!(!attempts_modular(
+        MODULAR_MIN_NODES,
+        10_000,
+        MODULAR_MAX_BYTES + 1,
+        true,
+        mode,
+        budget,
+    ));
+
+    // A small graph with compact coefficients keeps the exact count-based estimate.
+    let small = graph(rules(&[(2, &[(1, "1/(x+eps)")])]), &[]);
+    let prepared_small = prepare_replay(&small, &[&[i(2)]], &RunContext::default()).unwrap();
+    assert_eq!(
+        prepared_small.working_set(ReplayMode::Exact, budget),
+        (prepared_small.retained + prepared_small.used) * EXACT_UNIT_BYTES
+    );
+
+    // A graph whose coefficient atom is much larger than `EXACT_UNIT_BYTES`
+    // scales `working_set` with `2 * used_bytes`.
+    let big_poly = (1..=80)
+        .map(|k| format!("{k}*x^{k}*eps^{}", k % 7))
+        .collect::<Vec<_>>()
+        .join("+");
+    let big = graph(rules(&[(2, &[(1, &big_poly)])]), &[]);
+    let prepared_big = prepare_replay(&big, &[&[i(2)]], &RunContext::default()).unwrap();
+    assert!(prepared_big.used_bytes * 2 > (prepared_big.retained + prepared_big.used) * EXACT_UNIT_BYTES);
+    assert_eq!(
+        prepared_big.working_set(ReplayMode::Exact, budget),
+        prepared_big.used_bytes * 2
+    );
+}
