@@ -863,6 +863,8 @@ pub(crate) fn project_limit(
         return Err(Error::InvalidInput("endpoint projection dimensions".into()));
     }
     let mut terms: BTreeMap<(Rational, usize), C> = BTreeMap::new();
+    // Largest single contribution to each term: the scale of its cancellation.
+    let mut scales: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
     // Several endpoint columns share an exponent. A target's rational
     // weights have the same valuation and series in each such column;
     // expand and evaluate each required prefix only once per projection.
@@ -944,6 +946,13 @@ pub(crate) fn project_limit(
                     }
                     for (l, row) in logs.iter().enumerate() {
                         let term = p.mul(constant, &p.mul(coefficient, &row[i]));
+                        let size = p.norm(&term);
+                        let scale = scales
+                            .entry((exponent.clone(), l))
+                            .or_insert_with(|| p.real(0));
+                        if size > *scale {
+                            *scale = size;
+                        }
                         let entry = terms
                             .entry((exponent.clone(), l))
                             .or_insert_with(|| p.zero());
@@ -953,11 +962,17 @@ pub(crate) fn project_limit(
             }
         }
     }
+    let tolerance = p.tolerance(p.bits / 5);
     for ((power, log), value) in &terms {
-        if (*power < Rational::zero() || *log > 0) && p.norm(value) > p.tolerance(p.bits / 5) {
-            return Err(Error::Numerical(
-                "uncancelled physical endpoint divergence".into(),
-            ));
+        if (*power < Rational::zero() || *log > 0) && p.norm(value) > tolerance {
+            return Err(Error::Numerical(format!(
+                "uncancelled physical endpoint divergence (eta^{power} log(eta)^{log}: \
+                 coefficient {:.3e}, largest cancelling term {:.3e}, tolerance {:.3e}, {} bits)",
+                p.norm(value).to_f64(),
+                scales[&(power.clone(), *log)].to_f64(),
+                tolerance.to_f64(),
+                p.bits
+            )));
         }
     }
     Ok(terms
