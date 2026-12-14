@@ -717,8 +717,12 @@ pub struct KernelDiagnostics {
     /// bits, rational connections).
     pub row_form_expansions: usize,
     /// Chart expansions beyond 508 bits that kept the dense recurrence because
-    /// the row form's sums cancelled beyond its guard bits.
+    /// the row form's sums cancelled beyond its guard bits, also after a second
+    /// run with more guard bits.
     pub row_form_fallbacks: usize,
+    /// Row-form expansions that ran a second time with more guard bits because
+    /// the sums cancelled beyond the first ones.
+    pub row_form_widened: usize,
 }
 
 /// Retries that preceded one run of [`CanonicalKernel::transport`].

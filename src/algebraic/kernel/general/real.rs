@@ -174,7 +174,8 @@ pub(super) trait RealArithmetic: Copy {
         }
     }
     /// The Taylor coefficients of a chart's solution from the row form of the
-    /// connection (see [`super::rows`]): `Ok(None)` where this arithmetic or the
+    /// connection (see [`super::rows`]), and whether the row form needed more
+    /// guard bits than the first ones: `Ok(None)` where this arithmetic or the
     /// connection does not use it, `Ok(Some(Err(())))` where its sums cancelled
     /// beyond its guard bits; [`Self::recurrence`] runs then.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -187,7 +188,7 @@ pub(super) trait RealArithmetic: Copy {
         _order: usize,
         _values: &[(Self::Number, Self::Number)],
         _context: &RunContext,
-    ) -> Result<Option<std::result::Result<SolutionSeries<Self::Number>, ()>>> {
+    ) -> Result<Option<std::result::Result<(SolutionSeries<Self::Number>, bool), ()>>> {
         Ok(None)
     }
     /// The Taylor coefficients of the solution from its values at the center:
@@ -264,11 +265,11 @@ impl RealArithmetic for Precision {
         order: usize,
         values: &[(Float, Float)],
         context: &RunContext,
-    ) -> Result<Option<std::result::Result<SolutionSeries<Float>, ()>>> {
+    ) -> Result<Option<std::result::Result<(SolutionSeries<Float>, bool), ()>>> {
         use super::rows::RowOutcome;
         Ok(
             match numbers.row_solution(center, unit, layout, order, values, context)? {
-                Ok(solution) => Some(Ok(solution)),
+                Ok(solved) => Some(Ok((solved.solution, solved.widened))),
                 Err(RowOutcome::NotApplicable) => None,
                 Err(RowOutcome::Cancelled) => Some(Err(())),
             },

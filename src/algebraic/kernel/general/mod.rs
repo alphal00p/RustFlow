@@ -135,6 +135,7 @@ fn joined(first: &KernelDiagnostics, next: &KernelDiagnostics) -> KernelDiagnost
         budget_relaxations: first.budget_relaxations + next.budget_relaxations,
         row_form_expansions: first.row_form_expansions + next.row_form_expansions,
         row_form_fallbacks: first.row_form_fallbacks + next.row_form_fallbacks,
+        row_form_widened: first.row_form_widened + next.row_form_widened,
     }
 }
 

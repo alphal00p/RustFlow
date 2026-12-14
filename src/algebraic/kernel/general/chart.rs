@@ -574,8 +574,9 @@ impl<A: RealArithmetic> Run<'_, A> {
             context,
         )?;
         let solution = match row_solution {
-            Some(Ok(solution)) => {
+            Some(Ok((solution, widened))) => {
                 diagnostics.row_form_expansions += 1;
+                diagnostics.row_form_widened += usize::from(widened);
                 solution
             }
             fallback => {

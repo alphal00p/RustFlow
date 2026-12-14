@@ -16,8 +16,19 @@
 //! The two give the same coefficients up to rounding. The row form runs with
 //! [`GUARD_BITS`] more bits than the chart, so that its own rounding stays
 //! below that of the dense recurrence that the error accounts of the chart
-//! bound; a chart whose sums cancel by more than these guard bits allow, or a
-//! connection with registered roots, keeps the dense recurrence.
+//! bound. A chart whose sums cancel by more than these guard bits allow runs
+//! the row form once more with the measured cancellation as guard bits (up to
+//! [`MAX_GUARD_BITS`]); beyond, and for a connection with registered roots, the
+//! chart keeps the dense recurrence.
+//!
+//! Every sum of the recurrence is accumulated exactly: its products of the
+//! significands of two MPFR numbers are integers, shifted to one unit
+//! `2^(top - bits - 32)` below the largest product and added, and only the sum
+//! is rounded, once. A product below that unit is left out, and a shifted one
+//! is truncated, each by less than the unit, `2^-32` of the rounding of the
+//! sum. The components of one Taylor order are independent and are computed in
+//! parallel, each by one task, so that the result does not depend on the
+//! number of threads.
 use super::real::{Layout, SolutionSeries};
 use super::series::{Dyadic, Numbers, RowForm};
 use super::*;
@@ -30,9 +41,13 @@ pub(super) const ROW_FORM_MIN_BITS: u32 = 508;
 /// Bits of the row form beyond those of the chart.
 pub(super) const GUARD_BITS: u32 = 64;
 
-/// The largest cancellation, as a power of two, that the guard bits absorb with
-/// a margin of 16 bits.
-const CANCELLATION_BITS: i32 = GUARD_BITS as i32 - 16;
+/// The most guard bits of a second run of the row form of a chart whose sums
+/// cancelled beyond [`GUARD_BITS`].
+pub(super) const MAX_GUARD_BITS: u32 = GUARD_BITS + 1024;
+
+/// Margin, in bits, between the cancellation that the guard bits absorb and
+/// the guard bits.
+const CANCELLATION_MARGIN: u32 = 16;
 
 /// How a chart's solution was formed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,16 +58,311 @@ pub(super) enum RowOutcome {
     Cancelled,
 }
 
-/// The row-form recurrence in `p`, from the values at the center. `None` if the
-/// sums of a component cancel beyond the guard bits.
+/// What [`row_recurrence`] gives.
+pub(super) enum RowSeries {
+    /// The solution's Taylor coefficients.
+    Solved(SolutionSeries<Float>),
+    /// The sums of a component cancel beyond the guard bits: the guard bits
+    /// that would have absorbed the cancellation with the margin.
+    Cancelled { needed_guard_bits: f64 },
+}
+
+/// A nonzero MPFR number as `mantissa 2^exponent`, with `|value| < 2^top` and
+/// its modulus in binary64.
+#[cfg(feature = "native")]
+#[derive(Clone)]
+struct Exact {
+    mantissa: rug::Integer,
+    exponent: i64,
+    top: i64,
+    modulus: f64,
+}
+
+#[cfg(feature = "native")]
+impl Exact {
+    /// `None` for zero.
+    fn of(value: &Float) -> Option<Self> {
+        let raw = value.as_raw();
+        if raw.is_zero() {
+            return None;
+        }
+        let (mantissa, exponent) = raw.to_integer_exp()?;
+        let exponent = i64::from(exponent);
+        Some(Self {
+            top: exponent + i64::from(mantissa.significant_bits()),
+            mantissa,
+            exponent,
+            modulus: raw.to_f64().abs(),
+        })
+    }
+}
+
+/// A sum of products accumulated exactly on the unit `2^floor`.
+#[cfg(feature = "native")]
+struct ExactSum {
+    total: rug::Integer,
+    product: rug::Integer,
+    floor: i64,
+}
+
+#[cfg(feature = "native")]
+impl ExactSum {
+    fn new(floor: i64) -> Self {
+        Self {
+            total: rug::Integer::new(),
+            product: rug::Integer::new(),
+            floor,
+        }
+    }
+
+    /// Add `a b`, or subtract it if `negative`.
+    #[inline]
+    fn add(&mut self, a: &Exact, b: &Exact, negative: bool) {
+        if a.top + b.top <= self.floor {
+            // Below one unit.
+            return;
+        }
+        use rug::Assign;
+        self.product.assign(&a.mantissa * &b.mantissa);
+        let shift = a.exponent + b.exponent - self.floor;
+        if shift > 0 {
+            self.product <<= shift as u32;
+        } else if shift < 0 {
+            self.product >>= (-shift) as u32;
+        }
+        if negative {
+            self.total -= &self.product;
+        } else {
+            self.total += &self.product;
+        }
+    }
+
+    /// The sum rounded to `bits`.
+    fn rounded(&self, bits: u32) -> Float {
+        let mut value = rug::Float::with_val(bits, &self.total);
+        if self.floor >= 0 {
+            value <<= self.floor as u32;
+        } else {
+            value >>= (-self.floor) as u32;
+        }
+        Float::with_val(bits, &value)
+    }
+}
+
+/// `f(0), ..., f(count - 1)`, in parallel where the crate has a thread pool.
+#[cfg(feature = "native")]
+fn map_components<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    #[cfg(feature = "automatic")]
+    {
+        use rayon::prelude::*;
+        (0..count).into_par_iter().map(f).collect()
+    }
+    #[cfg(not(feature = "automatic"))]
+    {
+        (0..count).map(f).collect()
+    }
+}
+
+/// The row-form recurrence in `p`, which has `guard` bits more than the chart,
+/// from the values at the center.
+#[cfg(feature = "native")]
 pub(super) fn row_recurrence(
     p: Precision,
+    guard: u32,
     layout: &Layout<'_>,
     rows: &RowForm<Float>,
     order: usize,
     values: &[(Float, Float)],
     context: &RunContext,
-) -> Result<Option<SolutionSeries<Float>>> {
+) -> Result<RowSeries> {
+    let n = layout.dimension;
+    let size = n * layout.count;
+    let import = |value: &Float| Float::with_val(p.bits, value.as_raw());
+    let zero = p.real(0);
+    let exact = |series: &[Float]| series.iter().map(Exact::of).collect::<Vec<_>>();
+    let numerators = rows
+        .numerators
+        .iter()
+        .map(|couplings| {
+            couplings
+                .iter()
+                .map(|coupling| exact(&coupling.polynomial))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let denominators = rows
+        .denominators
+        .iter()
+        .map(|d| exact(d))
+        .collect::<Vec<_>>();
+    let start = |value: &Float| {
+        let mut series = Vec::with_capacity(order + 1);
+        series.push(import(value));
+        series
+    };
+    let mut real = values.iter().map(|(x, _)| start(x)).collect::<Vec<_>>();
+    let mut imaginary = values.iter().map(|(_, y)| start(y)).collect::<Vec<_>>();
+    let exact_start = |series: &[Vec<Float>]| {
+        series
+            .iter()
+            .map(|component| {
+                let mut exact = Vec::with_capacity(order + 1);
+                exact.push(Exact::of(&component[0]));
+                exact
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut exact_real = exact_start(&real);
+    let mut exact_imaginary = exact_start(&imaginary);
+    // W(k) = k Y(k), exact; W(0) = 0.
+    let weighted = || {
+        let mut series: Vec<Option<Exact>> = Vec::with_capacity(order + 1);
+        series.push(None);
+        series
+    };
+    let mut weighted_real = (0..size).map(|_| weighted()).collect::<Vec<_>>();
+    let mut weighted_imaginary = (0..size).map(|_| weighted()).collect::<Vec<_>>();
+    // Of every component: the sum over the orders of the moduli of the
+    // summands over `k + 1`, which bounds the rounding of the series in units
+    // of the arithmetic, and the norm of the series.
+    let mut summands = vec![0.0_f64; size];
+    let mut norms = values
+        .iter()
+        .map(|(x, y)| x.to_f64().abs() + y.to_f64().abs())
+        .collect::<Vec<_>>();
+    let modulus = |x: &Option<Exact>| x.as_ref().map_or(0.0, |x| x.modulus);
+    let top = |x: &Option<Exact>| x.as_ref().map(|x| x.top);
+    // Units of the sums below the largest product.
+    let below = i64::from(p.bits) + 32;
+    for k in 0..order {
+        context.cancellation.check()?;
+        let next = map_components(size, |target| {
+            let (e, row) = (target / n, target % n);
+            if !layout.active[target] {
+                return None;
+            }
+            // The terms of the sum: coefficient, real and imaginary part of
+            // the series it multiplies, and whether the term multiplies `i`.
+            let mut terms: Vec<(&Exact, &Option<Exact>, &Option<Exact>, bool)> = Vec::new();
+            for (coupling, polynomial) in rows.numerators[row].iter().zip(&numerators[row]) {
+                if coupling.order > e {
+                    continue;
+                }
+                let source = (e - coupling.order) * n + coupling.column;
+                if !layout.active[source] {
+                    continue;
+                }
+                for (t, a) in polynomial.iter().enumerate().take(k + 1) {
+                    if let Some(a) = a {
+                        terms.push((
+                            a,
+                            &exact_real[source][k - t],
+                            &exact_imaginary[source][k - t],
+                            coupling.imaginary,
+                        ));
+                    }
+                }
+            }
+            let first_denominator = terms.len();
+            for (s, d) in denominators[row].iter().enumerate().take(k + 2).skip(1) {
+                if let Some(d) = d {
+                    terms.push((
+                        d,
+                        &weighted_real[target][k + 1 - s],
+                        &weighted_imaginary[target][k + 1 - s],
+                        false,
+                    ));
+                }
+            }
+            let mut moduli = 0.0;
+            let mut largest: Option<i64> = None;
+            for &(a, x, y, _) in &terms {
+                moduli += a.modulus * (modulus(x) + modulus(y));
+                for part in [top(x), top(y)].into_iter().flatten() {
+                    let product = a.top + part;
+                    largest = Some(largest.map_or(product, |largest| largest.max(product)));
+                }
+            }
+            let floor = largest.map_or(0, |largest| largest - below);
+            let (mut x, mut y) = (ExactSum::new(floor), ExactSum::new(floor));
+            for (index, &(a, u, v, turned)) in terms.iter().enumerate() {
+                // P (u + i v), i P (u + i v) = -P v + i P u, or -D W.
+                let subtract = index >= first_denominator;
+                if let Some(u) = u {
+                    if turned {
+                        y.add(a, u, false);
+                    } else {
+                        x.add(a, u, subtract);
+                    }
+                }
+                if let Some(v) = v {
+                    if turned {
+                        x.add(a, v, true);
+                    } else {
+                        y.add(a, v, subtract);
+                    }
+                }
+            }
+            let (x, y) = (x.rounded(p.bits), y.rounded(p.bits));
+            let divisor = p.real((k + 1) as i64);
+            let next_real = x.div_round(&divisor, p.bits, Nearest);
+            let next_imaginary = y.div_round(&divisor, p.bits, Nearest);
+            Some((x, y, next_real, next_imaginary, moduli))
+        });
+        for (target, result) in next.into_iter().enumerate() {
+            let (x, y, next_real, next_imaginary, moduli) = result
+                .unwrap_or_else(|| (zero.clone(), zero.clone(), zero.clone(), zero.clone(), 0.0));
+            summands[target] += moduli / (k + 1) as f64;
+            norms[target] += next_real.to_f64().abs() + next_imaginary.to_f64().abs();
+            exact_real[target].push(Exact::of(&next_real));
+            exact_imaginary[target].push(Exact::of(&next_imaginary));
+            real[target].push(next_real);
+            imaginary[target].push(next_imaginary);
+            weighted_real[target].push(Exact::of(&x));
+            weighted_imaginary[target].push(Exact::of(&y));
+        }
+    }
+    Ok(cancellation(guard, &summands, &norms).map_or(
+        RowSeries::Solved(SolutionSeries { real, imaginary }),
+        |needed_guard_bits| RowSeries::Cancelled { needed_guard_bits },
+    ))
+}
+
+/// `None` if the rounding of every component, `summands` in units of the
+/// arithmetic, stays `2^-(guard - margin)` below the scale `max(1, norm)`,
+/// otherwise the guard bits that would have sufficed.
+fn cancellation(guard: u32, summands: &[f64], norms: &[f64]) -> Option<f64> {
+    let limit = 2.0_f64.powi(guard as i32 - CANCELLATION_MARGIN as i32);
+    let mut worst = 0.0_f64;
+    let mut cancelled = false;
+    for (&summands, &norm) in summands.iter().zip(norms) {
+        let scale = norm.max(1.0);
+        if !(summands <= limit * scale) {
+            cancelled = true;
+            worst = worst.max(summands / scale);
+        }
+    }
+    cancelled.then(|| {
+        if worst.is_finite() {
+            worst.log2() + f64::from(CANCELLATION_MARGIN)
+        } else {
+            f64::INFINITY
+        }
+    })
+}
+
+/// The row-form recurrence in `p`, which has `guard` bits more than the chart,
+/// from the values at the center, rounded after every operation.
+#[cfg(not(feature = "native"))]
+pub(super) fn row_recurrence(
+    p: Precision,
+    guard: u32,
+    layout: &Layout<'_>,
+    rows: &RowForm<Float>,
+    order: usize,
+    values: &[(Float, Float)],
+    context: &RunContext,
+) -> Result<RowSeries> {
     let n = layout.dimension;
     let size = n * layout.count;
     let import = |value: &Float| Float::with_val(p.bits, value.as_raw());
@@ -64,7 +374,6 @@ pub(super) fn row_recurrence(
     };
     let mut real = values.iter().map(|(x, _)| start(x)).collect::<Vec<_>>();
     let mut imaginary = values.iter().map(|(_, y)| start(y)).collect::<Vec<_>>();
-    // W(k) = k Y(k).
     let weighted = || {
         let mut series = Vec::with_capacity(order + 1);
         series.push(zero.clone());
@@ -72,9 +381,6 @@ pub(super) fn row_recurrence(
     };
     let mut weighted_real = (0..size).map(|_| weighted()).collect::<Vec<_>>();
     let mut weighted_imaginary = (0..size).map(|_| weighted()).collect::<Vec<_>>();
-    // Of every component: the sum over the orders of the moduli of the
-    // summands over `k + 1`, which bounds the rounding of the series in units
-    // of the arithmetic, and the norm of the series.
     let mut summands = vec![0.0_f64; size];
     let mut norms = values
         .iter()
@@ -138,23 +444,105 @@ pub(super) fn row_recurrence(
             }
         }
     }
-    // The rounding of a component, in units of the arithmetic, against its
-    // scale `max(1, norm)`.
-    let limit = 2.0_f64.powi(CANCELLATION_BITS);
-    let cancelled = summands
+    Ok(cancellation(guard, &summands, &norms).map_or(
+        RowSeries::Solved(SolutionSeries { real, imaginary }),
+        |needed_guard_bits| RowSeries::Cancelled { needed_guard_bits },
+    ))
+}
+
+/// Bounds, in binary64, of the moduli of the Taylor coefficients of the
+/// difference of two solutions whose values at the center differ by at most
+/// `input` (componentwise): the difference solves the same recurrence, so
+/// `E_i(k + 1) <= (sum |P_ij(t)| E_j(k - t) + sum_(s >= 1) |D_i(s)| s' E_i(s'))
+/// / (k + 1)` with `s' = k + 1 - s`, rounded upwards.
+fn propagated_errors(
+    layout: &Layout<'_>,
+    rows: &RowForm<Float>,
+    order: usize,
+    input: &[f64],
+) -> Vec<Vec<f64>> {
+    const UP: f64 = 1.0 + 1e-12;
+    let n = layout.dimension;
+    let size = n * layout.count;
+    let moduli = |series: &[Float]| {
+        series
+            .iter()
+            .map(|x| x.to_f64().abs() * UP)
+            .collect::<Vec<_>>()
+    };
+    let numerators = rows
+        .numerators
         .iter()
-        .zip(&norms)
-        .any(|(&summands, &norm)| !(summands <= limit * norm.max(1.0)));
-    if cancelled {
-        return Ok(None);
+        .map(|couplings| {
+            couplings
+                .iter()
+                .map(|coupling| moduli(&coupling.polynomial))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let denominators = rows
+        .denominators
+        .iter()
+        .map(|d| moduli(d))
+        .collect::<Vec<_>>();
+    let mut errors = input
+        .iter()
+        .map(|&error| {
+            let mut series = Vec::with_capacity(order + 1);
+            series.push(error);
+            series
+        })
+        .collect::<Vec<_>>();
+    for k in 0..order {
+        let next = (0..size)
+            .map(|target| {
+                let (e, row) = (target / n, target % n);
+                if !layout.active[target] {
+                    return 0.0;
+                }
+                let mut bound = 0.0;
+                for (coupling, polynomial) in rows.numerators[row].iter().zip(&numerators[row]) {
+                    if coupling.order > e {
+                        continue;
+                    }
+                    let source = (e - coupling.order) * n + coupling.column;
+                    for (t, a) in polynomial.iter().enumerate().take(k + 1) {
+                        bound += a * errors[source][k - t];
+                    }
+                }
+                for (s, d) in denominators[row].iter().enumerate().take(k + 2).skip(1) {
+                    bound += d * (k + 1 - s) as f64 * errors[target][k + 1 - s];
+                }
+                bound * UP / (k + 1) as f64
+            })
+            .collect::<Vec<_>>();
+        for (target, bound) in next.into_iter().enumerate() {
+            errors[target].push(bound);
+        }
     }
-    Ok(Some(SolutionSeries { real, imaginary }))
+    errors
+}
+
+/// The guard bits of a second run of the row form after a cancellation that
+/// asked for `needed` guard bits, if that is a larger guard within
+/// [`MAX_GUARD_BITS`].
+pub(super) fn wider_guard(guard: u32, needed: f64) -> Option<u32> {
+    let next = (needed.ceil() + 8.0).max(f64::from(guard) + 1.0);
+    (next <= f64::from(MAX_GUARD_BITS)).then_some(next as u32)
+}
+
+/// The row form of a chart and its recurrence.
+pub(super) struct RowSolved {
+    pub(super) solution: SolutionSeries<Float>,
+    /// Whether the row form ran a second time with more guard bits.
+    pub(super) widened: bool,
 }
 
 impl Numbers<'_, Precision> {
     /// The solution's Taylor coefficients in a chart from the row form of the
-    /// connection, with [`GUARD_BITS`] more bits, rounded to those of the chart;
-    /// `Err` with the reason when the dense recurrence must run instead.
+    /// connection, with [`GUARD_BITS`] more bits (more after a cancellation,
+    /// see the module documentation), rounded to those of the chart; `Err`
+    /// with the reason when the dense recurrence must run instead.
     pub(super) fn row_solution(
         &self,
         center: &Dyadic,
@@ -163,21 +551,35 @@ impl Numbers<'_, Precision> {
         order: usize,
         values: &[(Float, Float)],
         context: &RunContext,
-    ) -> Result<std::result::Result<SolutionSeries<Float>, RowOutcome>> {
+    ) -> Result<std::result::Result<RowSolved, RowOutcome>> {
         if self.ar.bits <= ROW_FORM_MIN_BITS || !self.segment.connection.roots.is_empty() {
             return Ok(Err(RowOutcome::NotApplicable));
         }
-        let wide = Precision {
-            bits: self.ar.bits + GUARD_BITS,
-        };
-        let numbers = Numbers::new(wide, self.kernel, self.segment);
-        let point = numbers.point(center, &[])?;
-        let Some(rows) = numbers.row_form(center, unit, layout.count, order, &point, context)?
-        else {
-            return Ok(Err(RowOutcome::NotApplicable));
-        };
-        let Some(solution) = row_recurrence(wide, layout, &rows, order, values, context)? else {
-            return Ok(Err(RowOutcome::Cancelled));
+        let mut guard = GUARD_BITS;
+        let mut widened = false;
+        let solution = loop {
+            let wide = Precision {
+                bits: self.ar.bits + guard,
+            };
+            let numbers = Numbers::new(wide, self.kernel, self.segment);
+            let point = numbers.point(center, &[])?;
+            let Some(rows) =
+                numbers.row_form(center, unit, layout.count, order, &point, context)?
+            else {
+                return Ok(Err(RowOutcome::NotApplicable));
+            };
+            match row_recurrence(wide, guard, layout, &rows, order, values, context)? {
+                RowSeries::Solved(solution) => break solution,
+                RowSeries::Cancelled { needed_guard_bits } => {
+                    match wider_guard(guard, needed_guard_bits) {
+                        Some(next) if !widened => {
+                            guard = next;
+                            widened = true;
+                        }
+                        _ => return Ok(Err(RowOutcome::Cancelled)),
+                    }
+                }
+            }
         };
         let narrow = |series: Vec<Vec<Float>>| {
             series
@@ -190,9 +592,12 @@ impl Numbers<'_, Precision> {
                 })
                 .collect::<Vec<_>>()
         };
-        Ok(Ok(SolutionSeries {
-            real: narrow(solution.real),
-            imaginary: narrow(solution.imaginary),
+        Ok(Ok(RowSolved {
+            solution: SolutionSeries {
+                real: narrow(solution.real),
+                imaginary: narrow(solution.imaginary),
+            },
+            widened,
         }))
     }
 }
@@ -204,12 +609,21 @@ impl Numbers<'_, Precision> {
 pub struct RegularEndpoint {
     /// The values at the destination, by epsilon order and component.
     pub values: Vec<Vec<C>>,
-    /// Bound of the remainder of the Taylor series at the destination, relative
-    /// to `max(1, |value|)`, largest over the components: the largest
-    /// coefficient of the last quarter of the series continued geometrically
-    /// with [`Self::convergence_ratio`], an overestimate by up to the decay over
-    /// that quarter.
+    /// Bounds of the moduli of the errors of [`Self::values`]: the errors of
+    /// the coefficients at the source carried through the series, the
+    /// remainder estimate of [`Self::tail_error`] and the rounding.
+    pub errors: Vec<Vec<f64>>,
+    /// Estimate of the remainder of the Taylor series at the destination,
+    /// relative to `max(1, |value|)`, largest over the components: the smallest
+    /// geometric majorant `M r^k` with the decay `r` of
+    /// [`Self::convergence_ratio`] of the coefficients of the last quarter of
+    /// the series, summed beyond the order. An a posteriori estimate under the
+    /// assumption that the coefficients keep decaying at least as fast as over
+    /// the last half; zero where it is below the binary64 range, see
+    /// [`Self::tail_error_log2`].
     pub tail_error: f64,
+    /// `log2` of [`Self::tail_error`], without underflow.
+    pub tail_error_log2: f64,
     /// Largest per-order decay of the coefficients over the last half of the
     /// series; below one for a solution holomorphic beyond the destination.
     pub convergence_ratio: f64,
@@ -221,6 +635,9 @@ pub struct RegularEndpoint {
     pub order: usize,
     /// Bits of the arithmetic of the series.
     pub working_bits: u32,
+    /// Guard bits of the row form beyond `working_bits`: more than
+    /// [`GUARD_BITS`] where its sums cancelled beyond those.
+    pub guard_bits: u32,
 }
 
 impl AlgebraicKernel {
@@ -254,6 +671,24 @@ impl AlgebraicKernel {
         order: usize,
         context: &RunContext,
     ) -> Result<RegularEndpoint> {
+        self.regular_endpoint_with_errors(source, destination, coefficients, &[], p, order, context)
+    }
+
+    /// [`Self::regular_endpoint`] for coefficients known up to `errors` (bounds
+    /// of the moduli of their uncertainties, by epsilon order and component, or
+    /// empty for exact coefficients): [`RegularEndpoint::errors`] carries them
+    /// through the series to the destination.
+    #[allow(clippy::too_many_arguments)]
+    pub fn regular_endpoint_with_errors(
+        &self,
+        source: &BTreeMap<Symbol, Atom>,
+        destination: &BTreeMap<Symbol, Atom>,
+        coefficients: &[Vec<C>],
+        errors: &[Vec<Float>],
+        p: Precision,
+        order: usize,
+        context: &RunContext,
+    ) -> Result<RegularEndpoint> {
         context.cancellation.check()?;
         let connection = &*self.connection;
         let n = connection.dimension;
@@ -275,6 +710,11 @@ impl AlgebraicKernel {
                 "regular_endpoint needs a Taylor order of at least 8".into(),
             ));
         }
+        if !errors.is_empty() && (errors.len() != count || errors.iter().any(|e| e.len() != n)) {
+            return Err(Error::InvalidInput(
+                "regular_endpoint needs one error per coefficient, or none".into(),
+            ));
+        }
         let ends = [source, destination]
             .map(|point| gaussian_coordinates(&connection.variables, point))
             .into_iter()
@@ -288,19 +728,8 @@ impl AlgebraicKernel {
             let _stage = stage(Stage::Pullback);
             Segment::new_gaussian(connection, &ends[0], &ends[1], count, context)?
         };
-        let wide = Precision {
-            bits: p.bits + GUARD_BITS,
-        };
-        let numbers = Numbers::new(wide, self, &segment);
         let dyadic = |n: i64, d: i64| Dyadic::new(&Rational::from((n, d)));
         let (center, unit) = (dyadic(0, 1)?, dyadic(1, 1)?);
-        let point = numbers.point(&center, &[])?;
-        let rows = {
-            let _stage = stage(Stage::KernelSeries);
-            numbers
-                .row_form(&center, &unit, count, order, &point, context)?
-                .ok_or_else(|| Error::Unsupported("no row form for this connection".into()))?
-        };
         let active = vec![true; n * count];
         let layout = Layout {
             dimension: n,
@@ -314,13 +743,42 @@ impl AlgebraicKernel {
             .flatten()
             .map(|value| (value.re.clone(), value.im.clone()))
             .collect::<Vec<_>>();
-        let solution = {
-            let _stage = stage(Stage::Recurrence);
-            row_recurrence(wide, &layout, &rows, order, &values, context)?.ok_or_else(|| {
-                Error::Accuracy(
-                    "regular_endpoint: the sums of the series cancel beyond the guard bits".into(),
-                )
-            })?
+        // With more guard bits once if the sums cancel beyond the first ones.
+        let mut guard = GUARD_BITS;
+        let mut widened = false;
+        let (wide, numbers, rows, solution) = loop {
+            let wide = Precision {
+                bits: p.bits + guard,
+            };
+            let numbers = Numbers::new(wide, self, &segment);
+            let point = numbers.point(&center, &[])?;
+            let rows = {
+                let _stage = stage(Stage::KernelSeries);
+                numbers
+                    .row_form(&center, &unit, count, order, &point, context)?
+                    .ok_or_else(|| Error::Unsupported("no row form for this connection".into()))?
+            };
+            let outcome = {
+                let _stage = stage(Stage::Recurrence);
+                row_recurrence(wide, guard, &layout, &rows, order, &values, context)?
+            };
+            match outcome {
+                RowSeries::Solved(solution) => break (wide, numbers, rows, solution),
+                RowSeries::Cancelled { needed_guard_bits } => {
+                    match wider_guard(guard, needed_guard_bits) {
+                        Some(next) if !widened => {
+                            guard = next;
+                            widened = true;
+                        }
+                        _ => {
+                            return Err(Error::Accuracy(format!(
+                                "regular_endpoint: the sums of the series cancel beyond \
+                                 {guard} guard bits"
+                            )));
+                        }
+                    }
+                }
+            }
         };
         let _checks = stage(Stage::AcceptanceChecks);
         // The sums at the destination, m = 1, from the smallest terms up.
@@ -330,13 +788,31 @@ impl AlgebraicKernel {
                 .rev()
                 .fold(wide.real(0), |sum, x| sum.add_round(x, wide.bits, Nearest))
         };
-        let moduli = |k: usize, target: usize| {
-            solution.real[target][k]
-                .to_f64()
-                .hypot(solution.imaginary[target][k].to_f64())
+        // log2 of a bound of the modulus of a coefficient, sqrt(2) max(|re|, |im|),
+        // without the underflow of binary64.
+        let log_modulus = |k: usize, target: usize| {
+            let part = |x: &Float| {
+                let raw = x.as_raw();
+                if raw.is_zero() {
+                    f64::NEG_INFINITY
+                } else {
+                    let (mantissa, exponent) = raw.to_f64_exp();
+                    mantissa.abs().log2() + f64::from(exponent)
+                }
+            };
+            part(&solution.real[target][k]).max(part(&solution.imaginary[target][k])) + 0.5
         };
         let precision = 2.0_f64.powi(-(p.bits as i32));
-        let (mut tail_error, mut convergence_ratio) = (0.0_f64, 0.0_f64);
+        let input = (0..n * count)
+            .map(|target| {
+                errors
+                    .get(target / n)
+                    .map_or(0.0, |errors| errors[target % n].to_f64().abs())
+            })
+            .collect::<Vec<_>>();
+        let carried = propagated_errors(&layout, &rows, order, &input);
+        let mut value_errors = vec![vec![0.0_f64; n]; count];
+        let (mut tail_log2, mut convergence_ratio) = (f64::NEG_INFINITY, 0.0_f64);
         let mut result = Vec::with_capacity(count);
         for e in 0..count {
             let mut order_values = Vec::with_capacity(n);
@@ -351,24 +827,63 @@ impl AlgebraicKernel {
                 let half = order / 2;
                 let quarter = (order - half) / 2;
                 let largest = |range: std::ops::Range<usize>| {
-                    range.map(|k| moduli(k, target)).fold(0.0_f64, f64::max)
+                    range
+                        .map(|k| log_modulus(k, target))
+                        .fold(f64::NEG_INFINITY, f64::max)
                 };
                 let early = largest(half..half + quarter);
                 let late = largest(half + quarter..order + 1);
-                if early > 0.0 || late > 0.0 {
-                    let ratio = if early > 0.0 {
-                        (late / early).powf(1.0 / (order + 1 - half - quarter) as f64)
+                let mut own_rest = f64::NEG_INFINITY;
+                if early > f64::NEG_INFINITY || late > f64::NEG_INFINITY {
+                    // log2 of the decay per order.
+                    let decay = if early > f64::NEG_INFINITY {
+                        (late - early) / (order + 1 - half - quarter) as f64
                     } else {
                         f64::INFINITY
                     };
+                    let ratio = decay.exp2();
+                    // The smallest geometric majorant M ratio^k of the last
+                    // quarter's coefficients, summed beyond the order:
+                    // max_k |c_k| ratio^(order - k) ratio / (1 - ratio).
                     let rest = if ratio < 1.0 {
-                        late * ratio / (1.0 - ratio) / scale
+                        let envelope = (half + quarter..order + 1)
+                            .map(|k| log_modulus(k, target) + (order - k) as f64 * decay)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        envelope + decay - (1.0 - ratio).log2() - scale.log2()
                     } else {
                         f64::INFINITY
                     };
                     convergence_ratio = convergence_ratio.max(ratio);
-                    tail_error = tail_error.max(rest);
+                    tail_log2 = tail_log2.max(rest);
+                    own_rest = rest;
                 }
+                // The carried input errors summed at m = 1, with their own
+                // geometric tail beyond the order where the series decays, the
+                // remainder of the series and the rounding of the sum.
+                let series = &carried[target];
+                let mut carried_sum = series.iter().sum::<f64>();
+                let last = series[order];
+                if last > 0.0 {
+                    // The decay of the carried errors over the last half.
+                    let largest = |range: std::ops::Range<usize>| {
+                        series[range].iter().copied().fold(0.0_f64, f64::max)
+                    };
+                    let (early, late) = (
+                        largest(half..half + quarter),
+                        largest(half + quarter..order + 1),
+                    );
+                    let ratio = (late / early).powf(1.0 / (order + 1 - half - quarter) as f64);
+                    carried_sum += if ratio < 1.0 {
+                        last * ratio / (1.0 - ratio)
+                    } else {
+                        f64::INFINITY
+                    };
+                }
+                let remainder = own_rest.exp2() * scale;
+                value_errors[e][row] = (carried_sum
+                    + remainder
+                    + (order as f64 + 4.0) * 2.0_f64.powi(-(wide.bits as i32)) * scale)
+                    * (1.0 + 1e-12);
                 order_values.push(C::new(
                     Float::with_val(p.bits, x.as_raw()),
                     Float::with_val(p.bits, y.as_raw()),
@@ -376,10 +891,11 @@ impl AlgebraicKernel {
             }
             result.push(order_values);
         }
-        if !(tail_error <= precision) {
+        let tail_error = tail_log2.exp2();
+        if !(tail_log2 <= -f64::from(p.bits)) {
             return Err(Error::Accuracy(format!(
                 "regular_endpoint: the Taylor series does not converge to the precision at the \
-                 destination (tail bound {tail_error:.3e} at order {order}, decay {convergence_ratio:.4} \
+                 destination (tail bound 2^{tail_log2:.1} at order {order}, decay {convergence_ratio:.4} \
                  per order): the solution is not holomorphic there, or a singular point is nearer \
                  than the destination"
             )));
@@ -453,11 +969,14 @@ impl AlgebraicKernel {
         }
         Ok(RegularEndpoint {
             values: result,
+            errors: value_errors,
             tail_error,
+            tail_error_log2: tail_log2,
             convergence_ratio,
             midpoint_defect,
             order,
             working_bits: p.bits,
+            guard_bits: guard,
         })
     }
 }
