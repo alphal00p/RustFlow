@@ -427,10 +427,14 @@ fn normalize(row: &mut Vec<(u32, u64)>) {
 
 /// The envelope's outcome.
 pub(super) enum Outcome<const N: usize> {
-    /// Exact rules for the reached pivots, and the leaves the targets reduce
-    /// onto with a nonzero coefficient at the modular point.
+    /// Exact rules for the reached pivots, their factored nonconstant
+    /// denominator guards (each rule's `rule_guards[i]` indexes into
+    /// `guard_bases`), and the leaves the targets reduce onto with a nonzero
+    /// coefficient at the modular point.
     Reduced {
         batch: RawBatch<N>,
+        guard_bases: Vec<CoefficientPolynomial>,
+        rule_guards: Vec<Vec<u32>>,
         leaves: Vec<[i16; N]>,
         /// The leaves strictly inside the box: no row of theirs leaves it.
         interior: Vec<[i16; N]>,
@@ -1831,6 +1835,17 @@ fn exact_inverse(c: &Exact) -> Exact {
     Exact::from_num_den(numerator, c.numerator.clone().mul_coeff(c.numer_coeff.clone()))
 }
 
+/// Total degree of `p` (`0` for a constant or zero polynomial).
+fn total_degree(p: &CoefficientPolynomial) -> usize {
+    if p.is_constant() {
+        return 0;
+    }
+    p.exponents_iter()
+        .map(|e| e.iter().map(|&x| usize::from(x)).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+}
+
 /// `c` with its denominator expanded, in lowest terms: the canonical
 /// rational function the rules carry.
 fn exact_rational(c: &Exact) -> Coefficient {
@@ -1845,6 +1860,42 @@ fn exact_rational(c: &Exact) -> Coefficient {
         &Z,
         true,
     )
+}
+
+/// [`exact_rational`], also recording into `guards` the nonconstant polynomial
+/// factors whose vanishing locus equals that of the canonical denominator.
+///
+/// Over the integral domain `Z[params]`, `from_num_den(..., true)` divides out
+/// `g = gcd(N, D_raw)`, so `deg(D_raw) == deg(D_red)` holds if and only if `g`
+/// is a nonzero constant; in that case `D_red` equals `prod base^power` up to
+/// a nonzero rational scalar and has the exact same zero locus as the set of
+/// nonconstant `base` factors. Should any nonconstant factor have cancelled
+/// during canonicalization, the reduced denominator itself is recorded instead.
+fn exact_rational_with_guards(
+    c: &Exact,
+    guards: &mut ahash::HashSet<CoefficientPolynomial>,
+) -> Coefficient {
+    let rational = exact_rational(c);
+    if !rational.denominator.is_constant() {
+        let factorized = c.as_rational();
+        let factored_degree = factorized
+            .denominators
+            .iter()
+            .filter(|(base, power)| *power > 0 && !base.is_constant())
+            .try_fold(0usize, |acc, (base, power)| {
+                acc.checked_add(total_degree(base).checked_mul(*power)?)
+            });
+        if factored_degree == Some(total_degree(&rational.denominator)) {
+            for (base, power) in &factorized.denominators {
+                if *power > 0 && !base.is_constant() {
+                    guards.insert(base.clone());
+                }
+            }
+        } else {
+            guards.insert(rational.denominator.clone());
+        }
+    }
+    rational
 }
 
 /// When a formation spreads a subtraction over the replay's idle workers
@@ -1984,10 +2035,31 @@ fn form_exact(
 }
 
 
-/// The exact pivots of the structural columns, and how many rows were
-/// replayed at how many formation depths.
+/// Distinct nonconstant denominator guard factors interned across an exact replay.
+#[derive(Default)]
+struct GuardTable {
+    index: ahash::HashMap<CoefficientPolynomial, u32>,
+    bases: Vec<CoefficientPolynomial>,
+}
+
+impl GuardTable {
+    fn intern(&mut self, poly: CoefficientPolynomial) -> u32 {
+        if let Some(&id) = self.index.get(&poly) {
+            return id;
+        }
+        let id = u32::try_from(self.bases.len()).expect("fewer than 2^32 guard bases");
+        self.bases.push(poly.clone());
+        self.index.insert(poly, id);
+        id
+    }
+}
+
+/// The exact pivots of the structural columns, their interned factored
+/// denominator guards (when collected), and how many rows were replayed at
+/// how many formation depths.
 struct Replayed {
-    pivots: BTreeMap<u32, Vec<(u32, Coefficient)>>,
+    pivots: BTreeMap<u32, (Vec<(u32, Coefficient)>, Vec<u32>)>,
+    guard_bases: Vec<CoefficientPolynomial>,
     rows: usize,
     depths: usize,
 }
@@ -2340,6 +2412,7 @@ fn exact_pivots<const N: usize>(
     state: &IncrementalEnvelope<N>,
     formation: &BTreeMap<u32, Vec<u32>>,
     structural: &[bool],
+    collect_guards: bool,
 ) -> Result<std::result::Result<Replayed, String>> {
     let exact = ExactRows::new(cx.sources, &state.parameters);
     let zero = &cx.rows.zero;
@@ -2385,15 +2458,51 @@ fn exact_pivots<const N: usize>(
             Err(reason) => Ok(Err(reason)),
         }
     };
+    let guard_table = Mutex::new(GuardTable::default());
     // A structural pivot becomes canonical rational functions once no later
-    // formation uses it, while the replay goes on.
-    let canonical = |row: Vec<(u32, Exact)>| -> Vec<(u32, Coefficient)> {
-        row.into_iter().map(|(column, c)| (column, exact_rational(&c))).collect()
+    // formation uses it, while the replay goes on. When `collect_guards` is
+    // set, each pivot also records its unique factored nonconstant denominator
+    // bases so callers need not expand and deduplicate composite denominators.
+    let canonical = |row: Vec<(u32, Exact)>| -> (Vec<(u32, Coefficient)>, Vec<u32>) {
+        if !collect_guards {
+            let entries = row
+                .into_iter()
+                .map(|(column, c)| (column, exact_rational(&c)))
+                .collect();
+            return (entries, Vec::new());
+        }
+        let mut local = ahash::HashSet::default();
+        let entries: Vec<(u32, Coefficient)> = row
+            .into_iter()
+            .enumerate()
+            .map(|(i, (column, c))| {
+                // Index 0 is the monic lead (coefficient 1).
+                let rational = if i == 0 {
+                    exact_rational(&c)
+                } else {
+                    exact_rational_with_guards(&c, &mut local)
+                };
+                (column, rational)
+            })
+            .collect();
+        let ids = if local.is_empty() {
+            Vec::new()
+        } else {
+            let mut table = guard_table
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            local.into_iter().map(|poly| table.intern(poly)).collect()
+        };
+        (entries, ids)
     };
     let formed = match replay(&schedule, &keep, cx.parallel, cx.workers, &form, &canonical)? {
         Ok(formed) => formed,
         Err(reason) => return Ok(Err(reason)),
     };
+    let guard_bases = guard_table
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .bases;
     Ok(Ok(Replayed {
         pivots: schedule
             .leads
@@ -2401,6 +2510,7 @@ fn exact_pivots<const N: usize>(
             .zip(formed)
             .filter_map(|(&lead, row)| row.map(|row| (lead, row)))
             .collect(),
+        guard_bases,
         rows: schedule.leads.len(),
         depths: schedule.depths,
     }))
@@ -3095,28 +3205,33 @@ pub(super) fn reduce<const N: usize>(
         let formed = started.elapsed();
         let Replayed {
             pivots: exact,
+            guard_bases,
             rows: replayed_rows,
             depths,
-        } = match exact_pivots(&cx, modular, &formation, &structural)? {
+        } = match exact_pivots(&cx, modular, &formation, &structural, true)? {
             Ok(exact) => exact,
             Err(reason) => return Ok(Outcome::Declined(reason)),
         };
         drop(formation);
         let replayed = started.elapsed();
-        let mut rules = Vec::new();
+        let mut keyed_rules = Vec::with_capacity(exact.len());
         let mut rule_entries = 0usize;
-        for (lead, row) in exact {
+        for (lead, (row, guards)) in exact {
             rule_entries += row.len() - 1;
-            rules.push(RawRule {
-                target: modular.keys[lead as usize],
-                rhs: row
-                    .into_iter()
-                    .skip(1)
-                    .map(|(id, c)| (modular.keys[id as usize], -c))
-                    .collect(),
-            });
+            keyed_rules.push((
+                RawRule {
+                    target: modular.keys[lead as usize],
+                    rhs: row
+                        .into_iter()
+                        .skip(1)
+                        .map(|(id, c)| (modular.keys[id as usize], -c))
+                        .collect(),
+                },
+                guards,
+            ));
         }
-        rules.sort_unstable_by_key(|r| r.target);
+        keyed_rules.sort_unstable_by_key(|(r, _)| r.target);
+        let (rules, rule_guards): (Vec<_>, Vec<_>) = keyed_rules.into_iter().unzip();
         // Inside this box, and with `masters` a leaf of the box before its
         // check as well.
         let interior: Vec<[i16; N]> = leaf_powers
@@ -3202,6 +3317,8 @@ pub(super) fn reduce<const N: usize>(
                 rules,
                 residuals: Vec::new(),
             },
+            guard_bases,
+            rule_guards,
             leaves: leaf_powers,
             interior,
             summary,
@@ -3396,14 +3513,19 @@ pub(super) fn reduce_sector<const N: usize>(
         Ok(formation) => formation,
         Err(reason) => return Ok(Err(reason)),
     };
-    let Replayed { pivots, rows: replayed, depths } = match exact_pivots(&cx, &state, &formation, &structural)? {
+    let Replayed {
+        pivots,
+        rows: replayed,
+        depths,
+        ..
+    } = match exact_pivots(&cx, &state, &formation, &structural, false)? {
         Ok(replayed) => replayed,
         Err(reason) => return Ok(Err(reason)),
     };
     let exact = exact_started.elapsed();
     let mut rules: Vec<RawRule<N>> = pivots
         .into_iter()
-        .map(|(lead, row)| RawRule {
+        .map(|(lead, (row, _))| RawRule {
             target: state.keys[lead as usize],
             rhs: row
                 .into_iter()
@@ -5210,5 +5332,47 @@ mod tests {
         }, Spread::new(&serial));
         // 1 - 1 + 1 - ...: (-1)^300 at column 300, monic.
         assert_eq!(outcome.unwrap().unwrap(), vec![(300, one)]);
+    }
+
+    #[test]
+    fn factored_guards_extract_unique_nonconstant_denominator_bases() {
+        let variables = Arc::new(vec![
+            PolyVariable::Symbol(symbol!("envelope_guard_test::d")),
+            PolyVariable::Symbol(symbol!("envelope_guard_test::x")),
+        ]);
+        let poly = |text: &str| -> CoefficientPolynomial {
+            Atom::parse(text, "envelope_guard_test", Default::default())
+                .unwrap()
+                .try_to_rational_polynomial(&Q, &Z, Some(variables.clone()))
+                .unwrap()
+                .numerator
+        };
+        let mut guards = ahash::HashSet::default();
+        // Constant denominator emits no guard.
+        let constant_den = Exact::from_num_den(poly("d + x"), poly("6"));
+        let r = exact_rational_with_guards(&constant_den, &mut guards);
+        assert!(r.denominator.is_constant());
+        assert!(guards.is_empty());
+
+        // Composite denominator (d - 4)^2 * (x + 1) * (d - 2*x) emits its
+        // irreducible nonconstant bases once each, not their expanded product.
+        let field = ExactField::new(variables.clone());
+        let a = Exact::from_num_den(poly("1"), poly("(d - 4)^2 * (x + 1)"));
+        let b = Exact::from_num_den(poly("1"), poly("(d - 4) * (d - 2*x)"));
+        let sum = field.add(&a, &b);
+        let r = exact_rational_with_guards(&sum, &mut guards);
+        assert!(!r.denominator.is_constant());
+        assert_eq!(
+            guards,
+            [poly("d - 4"), poly("x + 1"), poly("d - 2*x")]
+                .into_iter()
+                .collect()
+        );
+
+        // A factor that completely cancels against the numerator does not enter.
+        let mut cancelled_guards = ahash::HashSet::default();
+        let cancelled = Exact::from_num_den(poly("(d - 4) * (x + 2)"), poly("(d - 4) * (x + 1)"));
+        let _ = exact_rational_with_guards(&cancelled, &mut cancelled_guards);
+        assert_eq!(cancelled_guards, [poly("x + 1")].into_iter().collect());
     }
 }

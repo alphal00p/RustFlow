@@ -812,6 +812,8 @@ fn bounded_closure<const N: usize>(
     match outcome {
         envelope::Outcome::Reduced {
             batch,
+            guard_bases,
+            rule_guards,
             leaves,
             interior,
             summary,
@@ -828,7 +830,17 @@ fn bounded_closure<const N: usize>(
                 }
             };
             let before = batch.rules.len();
-            batch.rules.retain(|rule| !ruled(&rule.target));
+            let mut used_guards = vec![false; guard_bases.len()];
+            let mut kept_rules = Vec::with_capacity(batch.rules.len());
+            for (rule, gids) in batch.rules.into_iter().zip(rule_guards) {
+                if !ruled(&rule.target) {
+                    for id in gids {
+                        used_guards[id as usize] = true;
+                    }
+                    kept_rules.push(rule);
+                }
+            }
+            batch.rules = kept_rules;
             let kept = before - batch.rules.len();
             if kept > 0 {
                 context.emit(Progress::Stage {
@@ -837,10 +849,40 @@ fn bounded_closure<const N: usize>(
                     ),
                 })?;
             }
-            let reduction = convert_raw(&batch, family, zero_set);
+            let guard_polys: Vec<_> = guard_bases
+                .into_iter()
+                .zip(used_guards)
+                .filter_map(|(poly, used)| used.then_some(poly))
+                .collect();
+            let mut guards: Vec<Atom> = if workers > 1 && guard_polys.len() >= 16 {
+                let slots: Vec<std::sync::Mutex<Option<Atom>>> =
+                    (0..guard_polys.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                parallel(guard_polys.len(), &|i| {
+                    let atom = substitute(&guard_polys[i].to_expression(), &family.reverse);
+                    *slots[i]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(atom);
+                });
+                slots
+                    .into_iter()
+                    .map(|slot| {
+                        slot.into_inner()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .expect("every guard converted")
+                    })
+                    .collect()
+            } else {
+                guard_polys
+                    .iter()
+                    .map(|poly| substitute(&poly.to_expression(), &family.reverse))
+                    .collect()
+            };
+            guards.sort_unstable();
+            guards.dedup();
+            let reduction = convert_raw_inner(&batch, family, zero_set, false);
             visited.extend(batch.rules.iter().map(|rule| rule.target));
             cache.insert_rules(result, reduction.rules);
-            result.nonzero_conditions.extend(reduction.nonzero_conditions);
+            result.nonzero_conditions.extend(guards);
             pending.retain(|t| !visited.contains(t));
             pending.extend(leaves.into_iter().filter(|l| !visited.contains(l)));
             if envelope_options.masters {
@@ -1060,6 +1102,15 @@ fn convert_raw<const N: usize>(
     family: &ConvertedFamily,
     zero: &ahash::HashSet<[bool; N]>,
 ) -> Reduction {
+    convert_raw_inner(raw, family, zero, true)
+}
+
+fn convert_raw_inner<const N: usize>(
+    raw: &parametric::memo::RawBatch<N>,
+    family: &ConvertedFamily,
+    zero: &ahash::HashSet<[bool; N]>,
+    collect_guards: bool,
+) -> Reduction {
     let mut result = Reduction::default();
     result
         .residuals
@@ -1068,7 +1119,7 @@ fn convert_raw<const N: usize>(
         let target = Integral(rule.target.to_vec());
         let mut combination = LinearCombination::new();
         for (powers, coefficient) in &rule.rhs {
-            if !coefficient.denominator.is_constant() {
+            if collect_guards && !coefficient.denominator.is_constant() {
                 result.nonzero_conditions.push(substitute(
                     &coefficient.denominator.to_expression(),
                     &family.reverse,
@@ -6792,5 +6843,61 @@ mod tests {
                 .cancel()
                 .is_zero()
         );
+    }
+
+    #[test]
+    fn factored_envelope_guards_match_expanded_denominator_degenerate_fibers() {
+        let eps = symbol!("factored_guard_test::eps");
+        let expanded = parse!("(2*factored_guard_test::eps - 1)^2 * (factored_guard_test::eps + factored_guard_test::x) * (3*factored_guard_test::eps + 2)");
+        let factors = [
+            parse!("2*factored_guard_test::eps - 1"),
+            parse!("factored_guard_test::eps + factored_guard_test::x"),
+            parse!("3*factored_guard_test::eps + 2"),
+        ];
+        // Degenerate fibers where any factor vanishes identically in x.
+        for bad in [Rational::from((1, 2)), Rational::from((-2, 3))] {
+            let fiber = EpsilonFiber {
+                symbol: eps,
+                value: bad,
+            };
+            let expanded_err = specialize_guard(&expanded, &fiber).unwrap_err();
+            assert!(is_degenerate_fiber(&expanded_err));
+            assert!(
+                factors
+                    .iter()
+                    .any(|f| specialize_guard(f, &fiber).is_err_and(|e| is_degenerate_fiber(&e)))
+            );
+        }
+        // Regular fiber: both succeed and emit nonconstant factors in x with
+        // the exact same vanishing point x = -1/5.
+        let fiber = EpsilonFiber {
+            symbol: eps,
+            value: Rational::from((1, 5)),
+        };
+        let expanded_ok = specialize_guard(&expanded, &fiber).unwrap();
+        let factored_ok: Vec<Atom> = factors
+            .iter()
+            .flat_map(|f| specialize_guard(f, &fiber).unwrap())
+            .collect();
+        assert_eq!(expanded_ok.len(), 1);
+        assert_eq!(factored_ok.len(), 1);
+        let at_root = |a: &Atom| {
+            substitute(
+                a,
+                &BTreeMap::from([(parse!("factored_guard_test::x"), parse!("-1/5"))]),
+            )
+            .is_zero()
+        };
+        assert!(at_root(&expanded_ok[0]));
+        assert!(at_root(&factored_ok[0]));
+        let at_other = |a: &Atom| {
+            substitute(
+                a,
+                &BTreeMap::from([(parse!("factored_guard_test::x"), parse!("7"))]),
+            )
+            .is_zero()
+        };
+        assert!(!at_other(&expanded_ok[0]));
+        assert!(!at_other(&factored_ok[0]));
     }
 }
