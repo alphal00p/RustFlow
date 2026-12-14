@@ -381,9 +381,27 @@ pub fn solve(
 
 pub(crate) fn solve_constraints(
     p: Precision,
+    a: Vec<Vec<ComplexFloat>>,
+    b: Vec<ComplexFloat>,
+    columns: usize,
+) -> Result<Vec<ComplexFloat>> {
+    solve_constraints_to(p, a, b, columns, p)
+}
+
+/// Solve constraints in the working precision `p` whose right-hand sides are
+/// only accurate to `accuracy`.
+///
+/// Elimination and the rank test stay at `p`. Consistency is checked against
+/// `10^-(accuracy.bits / 5)`, so extra arithmetic digits above the accuracy
+/// target (`FlowOptions::arithmetic_guard_digits`) do not tighten the check
+/// beyond what boundary values computed to that target can satisfy. An
+/// `accuracy` above `p` is clamped to `p`.
+pub(crate) fn solve_constraints_to(
+    p: Precision,
     mut a: Vec<Vec<ComplexFloat>>,
     mut b: Vec<ComplexFloat>,
     columns: usize,
+    accuracy: Precision,
 ) -> Result<Vec<ComplexFloat>> {
     if a.len() != b.len() || a.iter().any(|r| r.len() != columns) {
         return Err(Error::InvalidInput("constraint dimensions".into()));
@@ -392,6 +410,8 @@ pub(crate) fn solve_constraints(
     let mut row = 0;
     let mut pivots = Vec::new();
     let tolerance = p.tolerance(p.bits / 5);
+    let accuracy_bits = accuracy.bits.min(p.bits);
+    let consistency = p.tolerance(accuracy_bits / 5);
     for col in 0..columns {
         let Some(pivot) = (row..a.len())
             .max_by(|&i, &j| p.norm(&a[i][col]).partial_cmp(&p.norm(&a[j][col])).unwrap())
@@ -431,15 +451,15 @@ pub(crate) fn solve_constraints(
         out[j] = b[i].clone();
     }
     let check = ConstraintResiduals::new(p, &equations.0, &equations.1, &out);
-    if check.violated(&tolerance) > 0 {
+    if check.violated(&consistency) > 0 {
         return Err(Error::Numerical(format!(
             "inconsistent asymptotic boundary constraints ({} of {} equations violated; \
              max relative residual {:.3e}, tolerance {:.3e}, max absolute residual {:.3e}, \
-             max |constant| {:.3e}, {columns} constants, {} bits)",
-            check.violated(&tolerance),
+             max |constant| {:.3e}, {columns} constants, {} bits, {accuracy_bits} accurate bits)",
+            check.violated(&consistency),
             equations.0.len(),
             check.max_relative().to_f64(),
-            tolerance.to_f64(),
+            consistency.to_f64(),
             check.max_absolute().to_f64(),
             check.max_constant(&out).to_f64(),
             p.bits
@@ -610,5 +630,67 @@ impl BlockSolve {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod constraint_accuracy_tests {
+    use super::*;
+
+    /// x0 = 1, x1 = 2 and x0 + x1 = 3 + 10^-defect: consistent to `defect` digits.
+    fn system(p: Precision, defect: u32) -> (Vec<Vec<ComplexFloat>>, Vec<ComplexFloat>) {
+        let (one, zero) = (p.i(1), p.zero());
+        let error = ComplexFloat::new(p.tolerance(defect), p.real(0));
+        (
+            vec![
+                vec![one.clone(), zero.clone()],
+                vec![zero, one.clone()],
+                vec![one.clone(), one],
+            ],
+            vec![p.i(1), p.i(2), p.add(&p.i(3), &error)],
+        )
+    }
+
+    fn inconsistent(result: Result<Vec<ComplexFloat>>) -> bool {
+        matches!(result, Err(Error::Numerical(m)) if m.starts_with("inconsistent asymptotic boundary"))
+    }
+
+    #[test]
+    fn guard_digits_do_not_tighten_the_consistency_check() {
+        // 60 target digits plus 200 extra arithmetic digits, as with
+        // FlowOptions { digits + guard_digits = 60, arithmetic_guard_digits = 200 }.
+        let p = Precision::decimal(260).unwrap();
+        let target = Precision::decimal(60).unwrap();
+        // Boundary data accurate to 70 digits, beyond the 60-digit target.
+        let (a, b) = system(p, 70);
+        // Judged at the working precision (10^-176), the data look inconsistent:
+        // this is the failure of a large arithmetic guard.
+        assert!(inconsistent(solve_constraints(p, a.clone(), b.clone(), 2)));
+        // Judged at the accuracy of the data (10^-43), they are consistent.
+        let x = solve_constraints_to(p, a, b, 2, target).unwrap();
+        assert!(p.close(&x[0], &p.i(1), 60) && p.close(&x[1], &p.i(2), 60));
+    }
+
+    #[test]
+    fn inconsistent_boundary_data_are_still_rejected() {
+        // Negative control: data wrong in the tenth digit fail at any accuracy
+        // target of more than 50 digits.
+        let p = Precision::decimal(260).unwrap();
+        for target in [60, 120, 260] {
+            let (a, b) = system(p, 10);
+            let result = solve_constraints_to(p, a, b, 2, Precision::decimal(target).unwrap());
+            assert!(inconsistent(result), "target {target}");
+        }
+        // An accuracy above the working precision is clamped to it: data
+        // consistent at 10^-176 are not judged at 10^-667.
+        let (a, b) = system(p, 200);
+        let higher = Precision::decimal(1000).unwrap();
+        assert!(solve_constraints_to(p, a, b, 2, higher).is_ok());
+        // Equal accuracy and precision is the previous behaviour.
+        let (a, b) = system(p, 200);
+        assert_eq!(
+            solve_constraints(p, a.clone(), b.clone(), 2).is_ok(),
+            solve_constraints_to(p, a, b, 2, p).is_ok()
+        );
     }
 }

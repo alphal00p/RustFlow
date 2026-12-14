@@ -60,6 +60,10 @@ impl<'a> RecursiveBoundary<'a> {
     fn numerical_options(&self, p: Precision) -> FlowOptions {
         child_numerical_options(self.options, p)
     }
+    /// Accuracy of boundary values computed for a parent working at `p`.
+    pub(crate) fn boundary_accuracy(&self, p: Precision) -> Precision {
+        boundary_accuracy(self.options, p)
+    }
     fn child(&self, keys: BTreeSet<String>) -> Self {
         let mut ancestry = self.ancestry.clone();
         ancestry.push(keys);
@@ -456,7 +460,10 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
                 .iter()
                 .all(|d| d.scalar_products.first() == Some(&Atom::num(1)))
         {
-            return solutions.match_leading(&self.leading(family, basis, epsilon, p)?);
+            return solutions.match_leading_to(
+                &self.leading(family, basis, epsilon, p)?,
+                self.boundary_accuracy(p),
+            );
         }
         let regions = crate::regions::enumerate_regions(family, 10000)?;
         let parameters =
@@ -606,7 +613,7 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
             data[coefficient.component][coefficient.series].coefficients[coefficient.order] =
                 p.mul(&value, &coefficient.jacobian);
         }
-        solutions.match_regions(&data)
+        solutions.match_regions_to(&data, self.boundary_accuracy(p))
     }
 }
 
@@ -616,8 +623,7 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     let mut options = parent.clone();
     // Extra arithmetic digits are not an accuracy target: children keep
     // the parent's targets and receive the same extra digits themselves.
-    let working_digits = (((u64::from(p.bits.saturating_sub(16)) * 1000) / 3322) as u32)
-        .saturating_sub(options.arithmetic_guard_digits);
+    let working_digits = target_digits(parent, p);
     let extra = working_digits.saturating_sub(options.digits + options.guard_digits);
     options.guard_digits = options
         .guard_digits
@@ -625,6 +631,27 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     options.series_order += extra as usize * 4 / 5;
     options.refine_rational_order(extra.div_ceil(20) as usize);
     options
+}
+
+/// Decimal digits of `p` that are an accuracy target: the working digits
+/// without the extra arithmetic digits.
+fn target_digits(options: &FlowOptions, p: Precision) -> u32 {
+    (((u64::from(p.bits.saturating_sub(16)) * 1000) / 3322) as u32)
+        .saturating_sub(options.arithmetic_guard_digits)
+}
+
+/// Accuracy of boundary values that children compute for a parent working at
+/// `p`: children solve to `target_digits`, not to the arithmetic guard, so
+/// constraint consistency is judged there. Without extra arithmetic digits
+/// this is `p` itself.
+fn boundary_accuracy(options: &FlowOptions, p: Precision) -> Precision {
+    if options.arithmetic_guard_digits == 0 {
+        return p;
+    }
+    match Precision::decimal(target_digits(options, p).max(1)) {
+        Ok(accuracy) if accuracy.bits < p.bits => accuracy,
+        _ => p,
+    }
 }
 
 #[cfg(test)]
@@ -682,5 +709,42 @@ mod arithmetic_guard_tests {
                 assert_eq!(grandchild.arithmetic_guard_digits, arithmetic);
             }
         }
+    }
+
+    #[test]
+    fn boundary_accuracy_tracks_targets_not_arithmetic_digits() {
+        // Without extra digits the accuracy is the working precision itself.
+        let plain = FlowOptions::default();
+        for digits in [20, 60, 416] {
+            let p = Precision::decimal(digits).unwrap();
+            assert_eq!(boundary_accuracy(&plain, p).bits, p.bits);
+        }
+        // With extra digits it is the precision of the children's targets,
+        // independent of the extra digits, and never above `p`.
+        for arithmetic in [1, 40, 80, 200, 400] {
+            let guarded = FlowOptions {
+                arithmetic_guard_digits: arithmetic,
+                ..FlowOptions::default()
+            };
+            let p = Precision::decimal(60 + arithmetic).unwrap();
+            let accuracy = boundary_accuracy(&guarded, p);
+            assert!(accuracy.bits <= p.bits);
+            let target = target_digits(&guarded, p);
+            assert!(
+                (59..=60).contains(&target),
+                "arithmetic {arithmetic}: {target}"
+            );
+            assert_eq!(accuracy.bits, Precision::decimal(target).unwrap().bits);
+            // Children are asked for at least this accuracy.
+            let child = child_numerical_options(&guarded, p);
+            assert!(child.digits + child.guard_digits >= target);
+        }
+        // A guard above the working digits keeps a positive accuracy.
+        let huge = FlowOptions {
+            arithmetic_guard_digits: 10_000,
+            ..FlowOptions::default()
+        };
+        let p = Precision::decimal(60).unwrap();
+        assert!(boundary_accuracy(&huge, p).bits >= Precision::decimal(1).unwrap().bits);
     }
 }

@@ -1,6 +1,6 @@
 //! Boundary providers and matching of asymptotic data to a Frobenius basis.
 use crate::frobenius::FrobeniusBasis;
-use crate::numeric::solve_constraints;
+use crate::numeric::solve_constraints_to;
 use crate::{ComplexFloat as C, Error, Integral, IntegralFamily, Precision, Result};
 use symbolica::prelude::*;
 
@@ -160,6 +160,16 @@ impl FrobeniusBasis {
     /// Fix constants from asymptotic leading coefficients and absence of other
     /// power sectors. Only valid when the provider supplies all contributing regions.
     pub fn match_leading(&self, leading: &[LeadingBoundary]) -> Result<Vec<C>> {
+        self.match_leading_to(leading, self.precision)
+    }
+
+    /// `match_leading` for leading coefficients accurate to `accuracy` while
+    /// the basis carries more digits; see [`FrobeniusBasis::match_regions_to`].
+    pub fn match_leading_to(
+        &self,
+        leading: &[LeadingBoundary],
+        accuracy: Precision,
+    ) -> Result<Vec<C>> {
         let p = self.precision;
         let n = self.columns.len();
         if leading.len() != n {
@@ -221,7 +231,7 @@ impl FrobeniusBasis {
                 });
             }
         }
-        solve_constraints(p, equations, rhs, n)
+        solve_constraints_to(p, equations, rhs, n, accuracy)
     }
 }
 
@@ -236,6 +246,19 @@ impl FrobeniusBasis {
     /// Match every supplied power and require logarithmic coefficients to vanish.
     /// Distinct epsilon-dependent exponent classes are kept separate.
     pub fn match_regions(&self, data: &[Vec<RegionBoundary>]) -> Result<Vec<C>> {
+        self.match_regions_to(data, self.precision)
+    }
+
+    /// `match_regions` for region coefficients accurate to `accuracy`, which
+    /// may be lower than the basis precision: elimination stays at the basis
+    /// precision and consistency is judged at `accuracy`. Boundary values
+    /// computed to an accuracy target below extra arithmetic digits
+    /// (`FlowOptions::arithmetic_guard_digits`) are matched this way.
+    pub fn match_regions_to(
+        &self,
+        data: &[Vec<RegionBoundary>],
+        accuracy: Precision,
+    ) -> Result<Vec<C>> {
         let p = self.precision;
         let n = self.columns.len();
         if data.len() != n {
@@ -379,7 +402,7 @@ impl FrobeniusBasis {
                 rhs.push(p.zero());
             }
         }
-        solve_constraints(p, rows, rhs, n)
+        solve_constraints_to(p, rows, rhs, n, accuracy)
     }
 }
 

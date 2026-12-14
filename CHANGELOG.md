@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+- Boundary constraints with `arithmetic_guard_digits`: the consistency check of matched asymptotic boundary data
+  (`10^-(bits/5)`) counted the extra arithmetic digits, which boundary children do not solve to, so guards of about 80
+  digits or more failed with "inconsistent asymptotic boundary constraints". Recursive and cut boundaries now judge
+  consistency at the children's accuracy target (`FrobeniusBasis::match_regions_to`, `match_leading_to`);
+  elimination stays at the working precision, and without extra digits nothing changes.
+
 ### Added
 - Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
   transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR,

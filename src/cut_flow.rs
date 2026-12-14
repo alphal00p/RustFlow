@@ -975,7 +975,7 @@ impl BoundaryProvider for CutBoundary<'_, '_> {
                 p.mul(&value, &coefficient.jacobian);
         }
         self.context.cancellation.check()?;
-        solutions.match_regions(&data)
+        solutions.match_regions_to(&data, self.ordinary.boundary_accuracy(p))
     }
 }
 
