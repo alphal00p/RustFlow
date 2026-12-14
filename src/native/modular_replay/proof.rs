@@ -881,7 +881,10 @@ pub(in crate::native) struct ProofTelemetry {
     pub(in crate::native) passes: usize,
     /// Planned work units ([`plan`]) of the last admission or proof.
     pub(in crate::native) work: u128,
-    /// Peak bytes of live proof state while bounding the rows.
+    /// Peak bytes of live proof state observed while bounding the rows
+    /// (including an over-budget atom-table size that triggered `ProofMemory`
+    /// during `Atoms::new` or `refine_integers`; during the edge loop, checks
+    /// fire before allocating an over-budget node entry).
     pub(in crate::native) bounds_peak_bytes: usize,
     /// Seconds spent bounding the rows, and checking them.
     pub(in crate::native) bounds_seconds: f64,

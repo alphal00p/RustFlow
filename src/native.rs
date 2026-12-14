@@ -1236,6 +1236,8 @@ fn insert_raw_batch<const N: usize>(
     const SUBCHUNK_MAX: usize = 64;
     const TRIM_CONVERTED_RULES: usize = 20_000;
 
+    // Envelope batches carry no residuals, but forwarding preserves `convert_raw`
+    // semantics for any caller passing a general `RawBatch`.
     result
         .residuals
         .extend(batch.residuals.iter().map(|powers| Integral(powers.to_vec())));
@@ -1244,11 +1246,16 @@ fn insert_raw_batch<const N: usize>(
     if total_rules == 0 {
         return Ok(());
     }
-    // Sort stably by target (preserving last-writer semantics on duplicate
-    // targets) and reverse so `split_off` pops chunks in ascending target order
-    // while freeing consumed rules immediately.
+    // Sort stably by target and reverse so the last writer for any duplicate
+    // target comes first, deduplicate to keep only that last writer (matching
+    // `convert_raw`'s BTreeMap rules and `RuleIndex` numbering; when
+    // `collect_guards` is true, guards from superseded duplicate rules are not
+    // emitted, unlike `convert_raw`; envelope batches have unique pivot leads
+    // and pass `collect_guards = false`), then pop chunks in ascending target
+    // order while freeing consumed rules immediately.
     rules.sort_by_key(|rule| rule.target);
     rules.reverse();
+    rules.dedup_by_key(|rule| rule.target);
 
     while !rules.is_empty() {
         context.cancellation.check()?;
@@ -1287,13 +1294,14 @@ fn insert_raw_batch<const N: usize>(
             let mut all_rules = Vec::new();
             let mut all_guards = Vec::new();
             for slot in outputs {
-                if let Some((sub_rules, sub_guards)) = slot
+                let Some((sub_rules, sub_guards)) = slot
                     .into_inner()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                {
-                    all_rules.extend(sub_rules);
-                    all_guards.extend(sub_guards);
-                }
+                else {
+                    return Err(Error::Cancelled);
+                };
+                all_rules.extend(sub_rules);
+                all_guards.extend(sub_guards);
             }
             (all_rules, all_guards)
         } else {
@@ -7167,11 +7175,20 @@ mod tests {
         let c3 = coeff(&format!("{m_var} + 3"), &format!("2*{m_var} + 1"));
         let c4 = coeff("5", "3");
 
-        // Unsorted targets, unsorted RHS, duplicate RHS powers (some cancelling
-        // to zero), zero-sector term whose denominator still guards, and 40
-        // rules so both serial and multi-worker chunk paths exercise.
+        // Unsorted targets, duplicate targets (testing last-writer semantics and
+        // identical `RuleIndex` numbering; earlier duplicates use constant `c4`
+        // so `collect_guards = true` agrees with `convert_raw`), unsorted RHS,
+        // duplicate RHS powers (some cancelling to zero), zero-sector term whose
+        // denominator still guards, and >2048 rules so chunk boundaries exercise
+        // in both serial and multi-worker modes.
         let mut raw_rules = Vec::new();
-        for k in (2i16..42).rev() {
+        for k in (2i16..2102).rev() {
+            if k % 250 == 0 {
+                raw_rules.push(parametric::memo::RawRule {
+                    target: [k],
+                    rhs: vec![([k - 1], c4.clone())],
+                });
+            }
             raw_rules.push(parametric::memo::RawRule {
                 target: [k],
                 rhs: vec![
@@ -7251,6 +7268,47 @@ mod tests {
             res.nonzero_conditions.dedup();
             assert_eq!(res.nonzero_conditions, ref_guards);
             assert!(cache.index.as_ref().unwrap().same(ref_cache.index.as_ref().unwrap()));
+        }
+
+        // Pre-cancelled context exits at the top-of-chunk cancellation check.
+        let cancelled = RunContext::default();
+        cancelled.cancellation.cancel();
+        for (workers, par) in [
+            (1usize, &run_ser as envelope::Parallel<'_>),
+            (4usize, &run_par as envelope::Parallel<'_>),
+        ] {
+            let mut copy = parametric::memo::RawBatch {
+                rules: batch
+                    .rules
+                    .iter()
+                    .take(32)
+                    .map(|r| parametric::memo::RawRule {
+                        target: r.target,
+                        rhs: r.rhs.clone(),
+                    })
+                    .collect(),
+                residuals: Vec::new(),
+            };
+            let mut res = Reduction::default();
+            let mut cache = FrontierCache {
+                index: Some(rule_index::RuleIndex::new(&BTreeMap::new())),
+                ..Default::default()
+            };
+            let mut visited = BTreeSet::new();
+            let err = insert_raw_batch(
+                &mut copy,
+                true,
+                &converted,
+                &zero_set,
+                &mut res,
+                &mut cache,
+                &mut visited,
+                par,
+                workers,
+                &cancelled,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Cancelled), "expected Cancelled, got {err:?}");
         }
 
         // Also check non-indexed (`index: None`) mode produces identical BTreeMaps.

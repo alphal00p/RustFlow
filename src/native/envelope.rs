@@ -1887,11 +1887,11 @@ fn exact_rational_with_guards(
             });
         if factored_degree == Some(total_degree(&rational.denominator)) {
             for (base, power) in &factorized.denominators {
-                if *power > 0 && !base.is_constant() {
+                if *power > 0 && !base.is_constant() && !guards.contains(base) {
                     guards.insert(base.clone());
                 }
             }
-        } else {
+        } else if !guards.contains(&rational.denominator) {
             guards.insert(rational.denominator.clone());
         }
     }
@@ -2499,6 +2499,9 @@ fn exact_pivots<const N: usize>(
         Ok(formed) => formed,
         Err(reason) => return Ok(Err(reason)),
     };
+    if schedule.leads.len() >= 10_000 {
+        let _ = crate::allocator::trim();
+    }
     let guard_bases = guard_table
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
