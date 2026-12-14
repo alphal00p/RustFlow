@@ -590,9 +590,11 @@ fn a_per_sector_box_widens_only_the_sectors_of_its_leaves() {
     assert!(last.contains(" 0 outside the box, 0 on its face"), "{last}");
 }
 
-/// The per-sector `masters` check (one more dot only below the leaves'
-/// sectors) keeps the masters of the global check, with the same exact
-/// reductions, on families with masters in several sectors.
+/// The per-sector `masters` check keeps the global check's masters with the
+/// same exact reductions on ranked families (`sunrise_with(11)`), and on pure
+/// scalar (`rank == 0`) families (`banana`) its rank-1 check reduces dotted
+/// scalar targets that the `rank == 0` global check leaves unreduced, matching
+/// the full closure identically.
 #[test]
 fn per_sector_master_checks_keep_the_global_checks_masters() {
     let sunrise_targets = vec![
@@ -601,6 +603,28 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
         Integral(vec![0, 2, 1, 0, 0]),
         Integral(vec![2, 0, 1, -1, 0]),
     ];
+    let global = EnvelopeOptions {
+        masters: true,
+        ..Default::default()
+    };
+    let per_sector = EnvelopeOptions {
+        per_sector: true,
+        ..global.clone()
+    };
+    let (a, a_stages) = reductions(&sunrise_with(11), &sunrise_targets, global.clone());
+    let (b, b_stages) = reductions(&sunrise_with(11), &sunrise_targets, per_sector.clone());
+    assert!(a_stages.iter().any(|s| s.contains("kept as masters")), "{a_stages:?}");
+    assert!(b_stages.iter().any(|s| s.contains("kept as masters")), "{b_stages:?}");
+    for ((target, a), b) in sunrise_targets.iter().zip(&a).zip(&b) {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
+        for (master, c) in a {
+            assert!((c - &b[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+        }
+    }
+
+    // Pure-scalar five-loop banana targets (`rank == 0`): the global check
+    // (`rank == 0`) leaves `[2, 2, 1, 1, 1, 1]` unreduced as a fake master,
+    // while `per_sector`'s rank-1 check eliminates it and matches the closure.
     let mut raised = vec![1i16; 6];
     raised.extend([0; 9]);
     raised[0] = 2;
@@ -608,26 +632,13 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
     let mut subsector = raised.clone();
     subsector[5] = 0;
     let banana_targets = vec![Integral(raised), Integral(subsector)];
-    for (family, targets) in [(sunrise_with(11), sunrise_targets), (banana(), banana_targets)] {
-        let global = EnvelopeOptions {
-            masters: true,
-            ..Default::default()
-        };
-        let per_sector = EnvelopeOptions {
-            per_sector: true,
-            ..global.clone()
-        };
-        let (a, a_stages) = reductions(&family, &targets, global);
-        let (b, b_stages) = reductions(&family, &targets, per_sector);
-        assert!(a_stages.iter().any(|s| s.contains("kept as masters")), "{a_stages:?}");
-        assert!(b_stages.iter().any(|s| s.contains("kept as masters")), "{b_stages:?}");
-        for ((target, a), b) in targets.iter().zip(&a).zip(&b) {
-            assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
-            for (master, c) in a {
-                assert!((c - &b[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
-            }
-        }
-    }
+    let (global_out, global_stages) = reductions(&banana(), &banana_targets, global);
+    assert!(global_stages.iter().any(|s| s.contains("kept as masters")), "{global_stages:?}");
+    assert_eq!(global_out[0].keys().collect::<Vec<_>>(), vec![&banana_targets[0]]);
+    let (ps_stages, reduced) = reduce_both(&banana(), &banana_targets, per_sector);
+    assert!(ps_stages.iter().any(|s| s.contains("rank-1 check")), "{ps_stages:?}");
+    assert!(ps_stages.iter().any(|s| s.contains("kept as masters")), "{ps_stages:?}");
+    assert!(reduced >= 1);
 }
 
 /// A derivative round (the same family, targets with one more dot) extends

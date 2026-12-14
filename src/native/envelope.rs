@@ -295,17 +295,111 @@ fn seeds<const N: usize>(
     seeds
 }
 
+fn sector_seed_count<const N: usize>(sector: &[bool; N], dots: usize, rank: usize) -> u128 {
+    let lines = sector.iter().filter(|&&a| a).count();
+    binomial(lines + dots, dots).saturating_mul(binomial(N - lines + rank, rank))
+}
+
 fn seed_count<const N: usize>(sectors: &[[bool; N]], budgets: &[(usize, usize)], seeded: &[bool]) -> u128 {
     sectors
         .iter()
         .zip(budgets)
         .zip(seeded)
         .filter(|(_, seeded)| **seeded)
-        .map(|((s, &(dots, rank)), _)| {
-            let lines = s.iter().filter(|&&a| a).count();
-            binomial(lines + dots, dots) * binomial(N - lines + rank, rank)
+        .map(|((s, &(dots, rank)), _)| sector_seed_count(s, dots, rank))
+        .fold(0u128, u128::saturating_add)
+}
+
+/// Exact number of seeds inside `rect` that lie outside `previous`, for
+/// `seeded` sectors.
+fn new_seed_count<const N: usize>(
+    sectors: &[[bool; N]],
+    rect: &[(usize, usize)],
+    previous: &[(usize, usize)],
+    seeded: &[bool],
+) -> u128 {
+    sectors
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| seeded[i])
+        .map(|(i, s)| {
+            let (rd, rr) = rect[i];
+            let (pd, pr) = previous[i];
+            let total = sector_seed_count(s, rd, rr);
+            let overlap = sector_seed_count(s, rd.min(pd), rr.min(pr));
+            total.saturating_sub(overlap)
         })
-        .sum()
+        .fold(0u128, u128::saturating_add)
+}
+
+/// Build the `rank = 1` check rectangles for scalar (`rank == 0`) leaves whose
+/// sectors have never had numerator seeds (`budgets[i].1 == 0`), capping the
+/// checked dots at `max_dots` and propagating through symmetry `routes`.
+fn rank1_check_rectangles<const N: usize>(
+    sectors: &[[bool; N]],
+    budgets: &[(usize, usize)],
+    index_of: &HashMap<[bool; N], usize>,
+    seeded: &[bool],
+    routes: Option<&Routes<N>>,
+    leaf_powers: &[[i16; N]],
+    max_dots: usize,
+) -> (Budgets, HashSet<usize>) {
+    let mut rects = budgets.to_vec();
+    let mut grown = HashSet::new();
+    for p in leaf_powers {
+        let sector = p.map(|n| n > 0);
+        let idx = index_of[&sector];
+        if !seeded[idx] {
+            continue;
+        }
+        let (_, dots, rank) = weight(p);
+        let (d, r) = budgets[idx];
+        if dots > d || rank != 0 || r != 0 {
+            continue;
+        }
+        let check_dots = dots.min(max_dots);
+        for (index, sub) in sectors.iter().enumerate() {
+            if (0..N).all(|a| !sub[a] || sector[a]) && budgets[index].1 == 0 {
+                if grown.insert(index) {
+                    rects[index] = (check_dots, 1);
+                } else {
+                    rects[index] = (rects[index].0.max(check_dots), 1);
+                }
+            }
+        }
+    }
+    if let Some(routes) = routes {
+        loop {
+            let mut changed = false;
+            for index in 0..sectors.len() {
+                let Some(rep) = routes.representative.get(&sectors[index]) else {
+                    continue;
+                };
+                if !grown.contains(&index) {
+                    continue;
+                }
+                let bound = rects[index];
+                for (other, sub) in sectors.iter().enumerate() {
+                    if !(0..N).all(|a| !sub[a] || rep[a]) || budgets[other].1 > 0 {
+                        continue;
+                    }
+                    let next = if grown.insert(other) {
+                        bound
+                    } else {
+                        (rects[other].0.max(bound.0), 1)
+                    };
+                    if next != rects[other] {
+                        rects[other] = next;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    (rects, grown)
 }
 
 // ---------------------------------------------------------------------------
@@ -2888,10 +2982,11 @@ pub(super) fn reduce<const N: usize>(
     let mut widenings = 0u8;
     // With `masters`: the leaves of the last box before its one-dot check.
     let mut checked: Option<HashSet<[i16; N]>> = None;
-    // `per_sector` with `masters`: the bounds of the check's new seeds by
-    // sector (each sector's own box plus its leaves' check rectangles),
-    // while `budgets` holds the bounds the leaves are classified by.
-    let mut check_seeds: Option<Budgets> = None;
+    // `per_sector` with `masters`: explicit new check seeds (one dot above each
+    // dots-face leaf, plus `(dots, rank = 1)` for scalar leaves whose sectors
+    // have never had numerator seeds), while `budgets` holds the bounds the
+    // leaves are classified by.
+    let mut check_seeds: Option<Vec<[i16; N]>> = None;
     let bounds = |budgets: &Budgets| {
         let dots = budgets.iter().map(|b| b.0).max().unwrap_or(0);
         let rank = budgets.iter().map(|b| b.1).max().unwrap_or(0);
@@ -2906,7 +3001,8 @@ pub(super) fn reduce<const N: usize>(
         }
         let (seed_dots, seed_rank) = bounds(&budgets);
         let equations = seed_count(sectors, &budgets, &seeded) * templates;
-        if check_seeds.is_none() && equations > options.max_equations as u128 {
+        let is_check = check_seeds.is_some();
+        if !is_check && equations > options.max_equations as u128 {
             return Ok(Outcome::Declined(format!(
                 "the seed box with dots <= {seed_dots} and rank <= {seed_rank} over {} sectors has {equations} equations, above max_equations = {}",
                 sectors.len(),
@@ -2916,9 +3012,12 @@ pub(super) fn reduce<const N: usize>(
         let previous = if per_sector { solved.as_deref() } else { None };
         let reuse = if per_sector { None } else { kept::find::<N>(&family, sectors, &budgets, orders) };
         let seeds = if reuse.is_some() {
+            check_seeds = None;
             Vec::new()
+        } else if let Some(extra) = check_seeds.take() {
+            extra
         } else {
-            seeds(sectors, check_seeds.as_ref().unwrap_or(&budgets), previous, &seeded)
+            seeds(sectors, &budgets, previous, &seeded)
         };
         let new_equations = seeds.len() as u128 * templates;
         if reuse.is_some() {
@@ -2952,7 +3051,7 @@ pub(super) fn reduce<const N: usize>(
             }
             // The check's seeds fill no rectangle of `budgets`: the state
             // keeps holding the bounds before it (and more).
-            if check_seeds.is_none() {
+            if !is_check {
                 solved = Some(budgets.iter().map(|b| Some(*b)).collect());
             }
         } else if let Some(reuse) = reuse {
@@ -3149,23 +3248,78 @@ pub(super) fn reduce<const N: usize>(
                     }
                 }
             }
-            let previous: Vec<Option<(usize, usize)>> = budgets.iter().map(|b| Some(*b)).collect();
-            let new = self::seeds(sectors, &rectangles, Some(&previous), &seeded).len() as u128 * templates;
-            let equations = seed_count(sectors, &budgets, &seeded) * templates + new;
+            // Also check scalar (`rank == 0`) leaves in sectors that have never
+            // had numerator seeds (`budgets[i].1 == 0`) with `(dots, rank = 1)`
+            // seeds: many dotted scalar boundary integrals reduce only through
+            // linear numerator IBPs, and keeping them as masters inflates
+            // subsequent derivative bases by 3-4x. Try full leaf dots first,
+            // fall back to `dots <= 2`, and fall back to the dot-only check if
+            // `max_equations` would be exceeded.
+            let base_equations = seed_count(sectors, &budgets, &seeded).saturating_mul(templates);
+            let dot_new_count = new_seed_count(sectors, &rectangles, &budgets, &seeded);
+            let max_eq = options.max_equations as u128;
+            let mut chosen_rank1: Option<(Budgets, usize)> = None;
+            for cap in [usize::MAX, 2] {
+                let (r1_rects, r1_grown) = rank1_check_rectangles(
+                    sectors,
+                    &budgets,
+                    &index_of,
+                    &seeded,
+                    routes,
+                    &leaf_powers,
+                    cap,
+                );
+                if r1_grown.is_empty() {
+                    break;
+                }
+                let r1_new_count = new_seed_count(sectors, &r1_rects, &budgets, &seeded);
+                let upper_eq = base_equations.saturating_add(
+                    dot_new_count.saturating_add(r1_new_count).saturating_mul(templates),
+                );
+                if upper_eq <= max_eq {
+                    chosen_rank1 = Some((r1_rects, r1_grown.len()));
+                    break;
+                }
+            }
+            let dot_equations = base_equations.saturating_add(dot_new_count.saturating_mul(templates));
             checked = Some(HashSet::new());
-            if equations <= options.max_equations as u128 {
-                emit(format!(
-                    "envelope: checking its {} leaves one dot above each, at its own rank ({equations} equations, {new} new in {} sectors) before keeping any as masters",
-                    leaf_powers.len(),
-                    grown.len(),
-                ))?;
-                checked = Some(leaf_powers.iter().copied().collect());
-                budgets = next;
-                check_seeds = Some(rectangles);
-                continue;
+            if chosen_rank1.is_some() || dot_equations <= max_eq {
+                let previous: Vec<Option<(usize, usize)>> = budgets.iter().map(|b| Some(*b)).collect();
+                let mut combined = self::seeds(sectors, &rectangles, Some(&previous), &seeded);
+                let mut rank1_sectors = 0usize;
+                if let Some((r1_rects, r1_count)) = chosen_rank1 {
+                    rank1_sectors = r1_count;
+                    combined.extend(self::seeds(sectors, &r1_rects, Some(&previous), &seeded));
+                }
+                if let Some(state) = owned.as_ref() {
+                    if !state.seeds.is_empty() && !combined.is_empty() {
+                        let existing: HashSet<[i16; N]> = state.seeds.iter().copied().collect();
+                        combined.retain(|s| !existing.contains(s));
+                    }
+                }
+                let mut seen = HashSet::with_capacity(combined.len());
+                combined.retain(|s| seen.insert(*s));
+                let new = combined.len() as u128 * templates;
+                let equations = base_equations.saturating_add(new);
+                if equations <= max_eq {
+                    emit(format!(
+                        "envelope: checking its {} leaves one dot above each, at its own rank{} ({equations} equations, {new} new in {} sectors) before keeping any as masters",
+                        leaf_powers.len(),
+                        if rank1_sectors > 0 {
+                            format!(" (+ rank-1 check in {rank1_sectors} scalar sectors)")
+                        } else {
+                            String::new()
+                        },
+                        grown.len().max(rank1_sectors),
+                    ))?;
+                    checked = Some(leaf_powers.iter().copied().collect());
+                    budgets = next;
+                    check_seeds = Some(combined);
+                    continue;
+                }
             }
             emit(format!(
-                "envelope keeps no masters: its check box has {equations} equations, above max_equations = {}",
+                "envelope keeps no masters: its check box has {dot_equations} equations, above max_equations = {}",
                 options.max_equations
             ))?;
         }
@@ -5377,5 +5531,76 @@ mod tests {
         let cancelled = Exact::from_num_den(poly("(d - 4) * (x + 2)"), poly("(d - 4) * (x + 1)"));
         let _ = exact_rational_with_guards(&cancelled, &mut cancelled_guards);
         assert_eq!(cancelled_guards, [poly("x + 1")].into_iter().collect());
+    }
+
+    #[test]
+    fn rank1_check_rectangles_and_new_seed_count_cover_scalar_leaves_only() {
+        let s_top = [true, true, true, false];
+        let s_sub = [true, true, false, false];
+        let s_full = [true, true, true, true];
+        let sectors = [s_sub, s_top, s_full];
+        let seeded = [true, true, true];
+        let budgets = vec![(2, 0), (2, 0), (1, 0)];
+        let index_of: HashMap<[bool; 4], usize> = sectors
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i))
+            .collect();
+
+        // Scalar leaf in `s_top` with 1 dot (`r == 0`) grows `s_top` and its
+        // subsector `s_sub` to `(1, 1)` without touching unrelated `s_full`.
+        let leaves = [[2, 1, 1, 0]];
+        let (rects, grown) = rank1_check_rectangles(
+            &sectors,
+            &budgets,
+            &index_of,
+            &seeded,
+            None,
+            &leaves,
+            usize::MAX,
+        );
+        assert_eq!(rects, vec![(1, 1), (1, 1), (1, 0)]);
+        assert_eq!(grown, [0, 1].into_iter().collect());
+
+        // `new_seed_count` matches materialized `seeds` exactly across `rd < pd`,
+        // `rd > pd`, and `lines == N`.
+        let previous: Vec<Option<(usize, usize)>> = budgets.iter().map(|&b| Some(b)).collect();
+        assert_eq!(
+            new_seed_count(&sectors, &rects, &budgets, &seeded),
+            seeds(&sectors, &rects, Some(&previous), &seeded).len() as u128
+        );
+        let full_rects = vec![(3, 1), (1, 1), (2, 1)];
+        assert_eq!(
+            new_seed_count(&sectors, &full_rects, &budgets, &seeded),
+            seeds(&sectors, &full_rects, Some(&previous), &seeded).len() as u128
+        );
+
+        // Sectors that already have numerator seeds (`r >= 1`) add nothing.
+        let ranked_budgets = vec![(2, 1), (2, 1), (1, 1)];
+        let (r_rects, r_grown) = rank1_check_rectangles(
+            &sectors,
+            &ranked_budgets,
+            &index_of,
+            &seeded,
+            None,
+            &leaves,
+            usize::MAX,
+        );
+        assert_eq!(r_rects, ranked_budgets);
+        assert!(r_grown.is_empty());
+
+        // `max_dots` cap bounds the checked dots cleanly.
+        let deep_leaf = [[5, 1, 1, 0]];
+        let deep_budgets = vec![(4, 0), (4, 0), (1, 0)];
+        let (capped, _) = rank1_check_rectangles(
+            &sectors,
+            &deep_budgets,
+            &index_of,
+            &seeded,
+            None,
+            &deep_leaf,
+            2,
+        );
+        assert_eq!(capped, vec![(2, 1), (2, 1), (1, 0)]);
     }
 }
