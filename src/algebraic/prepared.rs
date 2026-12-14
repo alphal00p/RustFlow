@@ -384,8 +384,8 @@ impl PreparedAlgebraicSystem {
             .collect::<Result<Vec<_>>>()?;
         let n = connection.dimension;
         let scale = |power: i64| {
-            let scale = Rational::from(segment.scale.pow(power.unsigned_abs()));
-            if power >= 0 { scale } else { scale.inv() }
+            // A real segment has one base, the common denominator.
+            segment.scale_rational(&[power])
         };
         // The terms of every entry.
         let mut normalized = Vec::new();
@@ -407,8 +407,8 @@ impl PreparedAlgebraicSystem {
                     .coefficients
                     .iter()
                     .fold(Integer::zero(), |gcd, coefficient| gcd.gcd(coefficient));
-                let constant =
-                    &(&term.constant * &scale(line.power)) * &Rational::from(content.clone());
+                let constant = &(&term.constant * &segment.scale_rational(&line.power))
+                    * &Rational::from(content.clone());
                 let coefficients = line
                     .coefficients
                     .iter()

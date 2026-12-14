@@ -574,20 +574,24 @@ impl<N: Clone> RootSeries<N> {
 impl<'a, A: RealArithmetic> Numbers<'a, A> {
     pub(super) fn new(ar: A, kernel: &'a AlgebraicKernel, segment: &'a Segment<'a>) -> Self {
         let connection = segment.connection;
-        let mut powers = BTreeMap::<i64, Scaled<A::Number>>::new();
-        let mut power = |exponent: i64| {
+        // `prod_v q_v^(e_v)` over the segment's bases. With one base this is
+        // `q^e` or `1 / q^|e|`, each rounded once.
+        let mut powers = BTreeMap::<Vec<i64>, Scaled<A::Number>>::new();
+        let mut power = |exponents: &[i64]| {
             powers
-                .entry(exponent)
+                .entry(exponents.to_vec())
                 .or_insert_with(|| {
-                    let power = ar.scaled(&segment.scale.pow(exponent.unsigned_abs()));
-                    if exponent >= 0 {
-                        power
-                    } else {
-                        let one = Scaled {
-                            value: ar.one(),
-                            exponent: 0,
-                        };
-                        ar.scaled_div(&one, &power)
+                    let (numerator, denominator) = segment.scale_parts(exponents);
+                    let one = Scaled {
+                        value: ar.one(),
+                        exponent: 0,
+                    };
+                    match (numerator.is_one(), denominator.is_one()) {
+                        (_, true) => ar.scaled(&numerator),
+                        (true, false) => ar.scaled_div(&one, &ar.scaled(&denominator)),
+                        (false, false) => {
+                            ar.scaled_div(&ar.scaled(&numerator), &ar.scaled(&denominator))
+                        }
                     }
                 })
                 .clone()
@@ -597,8 +601,12 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
             .iter()
             .zip(&segment.numerators)
             .map(|(term, line)| {
-                (!line.coefficients.is_empty() || !line.imaginary.is_empty())
-                    .then(|| ar.scaled_mul(&ar.scaled_rational(&term.constant), &power(line.power)))
+                (!line.coefficients.is_empty() || !line.imaginary.is_empty()).then(|| {
+                    ar.scaled_mul(
+                        &ar.scaled_rational(&term.constant),
+                        &power(line.power.as_slice()),
+                    )
+                })
             })
             .collect();
         let radicands = connection
@@ -614,7 +622,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                     }
                 };
                 if let Some(complex) = &segment.complex {
-                    let exponent = complex.roots[index].exponent;
+                    let exponent = complex.roots[index].exponent.as_slice();
                     return ar.scaled_mul(&ar.scaled_rational(constant), &power(exponent));
                 }
                 let (constant, exponent) = match (&root.radicand, line) {
@@ -641,7 +649,7 @@ impl<'a, A: RealArithmetic> Numbers<'a, A> {
                             - line.as_ref().map_or(0, |line| line.2 as i64),
                     ),
                 };
-                ar.scaled_mul(&ar.scaled_rational(constant), &power(exponent))
+                ar.scaled_mul(&ar.scaled_rational(constant), &power(&[exponent][..]))
             })
             .collect();
         Self {
@@ -1578,6 +1586,261 @@ fn product_error_bound<A: RealArithmetic>(
     b: &Tracked<A::Number>,
 ) -> f64 {
     a.error * (b.size + b.error) + a.size * b.error + ar.rounding(a.size * b.size)
+}
+
+/// The connection of a chart in row form: every row `i` as
+/// `D_i(m) Y_i'(m) = sum_j P_ij(m) Y_j(m)` with polynomials `D_i`, the product of
+/// the normalized factors of the row's denominators to their largest powers, and
+/// `P_ij`. A chart of `nnz` series to Taylor order `K` costs `O(nnz K^2)`
+/// products in the dense recurrence and `O(K sum (deg D_i + deg P_ij))` in this
+/// one (see [`super::rows`]).
+pub(super) struct RowForm<N> {
+    /// `D_i` of every row from its constant one, to at most `order + 1` terms.
+    pub(super) denominators: Vec<Vec<N>>,
+    /// Of every row: the epsilon order and column of a coupling, whether it
+    /// multiplies the imaginary unit, and `P_ij` to at most `order` terms.
+    pub(super) numerators: Vec<Vec<RowCoupling<N>>>,
+}
+
+/// One polynomial `P_ij` of a [`RowForm`].
+pub(super) struct RowCoupling<N> {
+    pub(super) order: usize,
+    pub(super) column: usize,
+    pub(super) imaginary: bool,
+    pub(super) polynomial: Vec<N>,
+}
+
+/// Product of two polynomials, truncated to `length` terms.
+fn truncated_product<A: RealArithmetic>(
+    ar: A,
+    a: &[A::Number],
+    b: &[A::Number],
+    length: usize,
+) -> Vec<A::Number> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let size = (a.len() + b.len() - 1).min(length);
+    let mut result = vec![ar.zero(); size];
+    for (i, x) in a.iter().enumerate().take(size) {
+        if ar.is_zero(x) {
+            continue;
+        }
+        for (j, y) in b.iter().enumerate().take(size - i) {
+            result[i + j] = ar.add(&result[i + j], &ar.mul(x, y));
+        }
+    }
+    result
+}
+
+impl<A: RealArithmetic> Numbers<'_, A> {
+    /// The row form of the connection in the chart `l = center + unit m`
+    /// through `count` epsilon orders, for Taylor order `order`; `None` for a
+    /// connection with registered roots, whose entries are not rational on the
+    /// segment.
+    pub(super) fn row_form(
+        &self,
+        center: &Dyadic,
+        unit: &Dyadic,
+        count: usize,
+        order: usize,
+        point: &Point<A::Number>,
+        context: &RunContext,
+    ) -> Result<Option<RowForm<A::Number>>> {
+        let ar = self.ar;
+        let connection = self.segment.connection;
+        if !connection.roots.is_empty() {
+            return Ok(None);
+        }
+        let bits = center.bits.max(unit.bits);
+        let (center, unit) = (center.over(bits), unit.over(bits));
+        let plan = self.plan();
+        let factors = self
+            .segment
+            .factors
+            .iter()
+            .zip(&plan.used_factors)
+            .map(|(coefficients, &used)| {
+                used.then(|| {
+                    FactorSeries::new(ar, &shifted(coefficients, &center, &unit, bits))
+                        .normalized
+                        .all
+                        .series
+                })
+            })
+            .collect::<Vec<_>>();
+        // `F^e` of every factor, truncated to `order + 1` terms.
+        let mut powers: Vec<Vec<Vec<A::Number>>> =
+            factors.iter().map(|_| vec![vec![ar.one()]]).collect();
+        let mut power = |factor: usize, exponent: usize| -> Result<Vec<A::Number>> {
+            let base = factors[factor]
+                .as_ref()
+                .ok_or_else(|| Error::Numerical("a factor of a row is not restricted".into()))?;
+            while powers[factor].len() <= exponent {
+                let next = truncated_product(ar, powers[factor].last().unwrap(), base, order + 1);
+                powers[factor].push(next);
+            }
+            Ok(powers[factor][exponent].clone())
+        };
+        let scaled_unit = {
+            let mut value = ar.scaled(&unit);
+            value.exponent -= bits as i64;
+            value
+        };
+        let mut denominators = Vec::with_capacity(connection.dimension);
+        let mut numerators = Vec::with_capacity(connection.dimension);
+        for row in 0..connection.dimension {
+            context.cancellation.check()?;
+            let positions = self.kernel.rows[row]
+                .clone()
+                .filter(|&index| connection.positions[index].order < count)
+                .collect::<Vec<_>>();
+            // The largest power of every factor in the denominators of the row.
+            let mut largest = BTreeMap::<usize, i32>::new();
+            for &index in &positions {
+                for term in connection.positions[index].terms.clone() {
+                    if self.constants[term].is_none() {
+                        continue;
+                    }
+                    for &(factor, power) in &plan.term_powers[term] {
+                        if power > 0 {
+                            let entry = largest.entry(factor).or_insert(0);
+                            *entry = (*entry).max(power);
+                        }
+                    }
+                }
+            }
+            let mut denominator = vec![ar.one()];
+            for (&factor, &exponent) in &largest {
+                denominator = truncated_product(
+                    ar,
+                    &denominator,
+                    &power(factor, exponent as usize)?,
+                    order + 1,
+                );
+            }
+            // Products of factor powers that bring a term to the row's denominator.
+            let mut multipliers = BTreeMap::<Vec<(usize, usize)>, Vec<A::Number>>::new();
+            let mut couplings = Vec::new();
+            for &index in &positions {
+                let position = &connection.positions[index];
+                // Per part (real, imaginary) and multiplier: the sum of the
+                // numerators times their constants.
+                let mut sums = BTreeMap::<(usize, Vec<(usize, usize)>), Vec<A::Number>>::new();
+                for term_index in position.terms.clone() {
+                    let Some(constant) = self.term_constant(term_index, point) else {
+                        continue;
+                    };
+                    let term = &connection.terms[term_index];
+                    let line = &self.segment.numerators[term_index];
+                    let length = line.coefficients.len().max(line.imaginary.len());
+                    let exact_parts = [&line.coefficients, &line.imaginary]
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, part)| !part.is_empty())
+                        .map(|(turns, part)| {
+                            let mut padded = part.clone();
+                            padded.resize(length, Integer::zero());
+                            (turns as u8, shifted(&padded, &center, &unit, bits))
+                        })
+                        .collect::<Vec<_>>();
+                    if exact_parts.is_empty() {
+                        continue;
+                    }
+                    let exponent = exact_parts
+                        .iter()
+                        .flat_map(|(_, exact)| exact.iter().map(|c| ar.scale_of(c)))
+                        .max()
+                        .unwrap_or(0);
+                    let mut constant = ar.scaled_mul(&constant, &scaled_unit);
+                    constant.exponent += exponent - (bits * (length - 1)) as i64;
+                    let constant = self.plain(&constant, "a constant of the connection")?;
+                    // The factor powers that bring this term to the row's denominator.
+                    let own = &plan.term_powers[term_index];
+                    let mut key = Vec::new();
+                    for (&factor, &exponent) in &largest {
+                        let mine = own
+                            .iter()
+                            .find(|(f, _)| *f == factor)
+                            .map_or(0, |(_, p)| *p);
+                        if exponent > mine {
+                            key.push((factor, (exponent - mine) as usize));
+                        }
+                    }
+                    for &(factor, p) in own {
+                        if p < 0 {
+                            key.push((factor, p.unsigned_abs() as usize));
+                        }
+                    }
+                    key.sort_unstable();
+                    let base_phase =
+                        point.monomials[term.monomial].phase + u8::from(term.imaginary);
+                    for (turns, exact) in &exact_parts {
+                        let phase = base_phase + turns;
+                        let part = usize::from(phase % 2);
+                        let negative = phase % 4 >= 2;
+                        let sum = sums
+                            .entry((part, key.clone()))
+                            .or_insert_with(|| vec![ar.zero(); exact.len()]);
+                        if sum.len() < exact.len() {
+                            sum.resize(exact.len(), ar.zero());
+                        }
+                        for (total, c) in sum.iter_mut().zip(exact) {
+                            let value = ar.mul(&constant, &ar.integer(c, -exponent));
+                            *total = if negative {
+                                ar.sub(total, &value)
+                            } else {
+                                ar.add(total, &value)
+                            };
+                        }
+                    }
+                }
+                let mut parts: [Option<Vec<A::Number>>; 2] = [None, None];
+                for ((part, key), sum) in sums {
+                    let multiplier = match multipliers.get(&key) {
+                        Some(multiplier) => multiplier.clone(),
+                        None => {
+                            let mut multiplier = vec![ar.one()];
+                            for &(factor, exponent) in &key {
+                                multiplier = truncated_product(
+                                    ar,
+                                    &multiplier,
+                                    &power(factor, exponent)?,
+                                    order,
+                                );
+                            }
+                            multipliers.insert(key, multiplier.clone());
+                            multiplier
+                        }
+                    };
+                    let product = truncated_product(ar, &sum, &multiplier, order);
+                    let total = parts[part].get_or_insert_with(Vec::new);
+                    if total.len() < product.len() {
+                        total.resize(product.len(), ar.zero());
+                    }
+                    for (target, value) in total.iter_mut().zip(&product) {
+                        *target = ar.add(target, value);
+                    }
+                }
+                for (part, polynomial) in parts.into_iter().enumerate() {
+                    if let Some(polynomial) = polynomial {
+                        couplings.push(RowCoupling {
+                            order: position.order,
+                            column: position.column,
+                            imaginary: part == 1,
+                            polynomial,
+                        });
+                    }
+                }
+            }
+            denominators.push(denominator);
+            numerators.push(couplings);
+        }
+        Ok(Some(RowForm {
+            denominators,
+            numerators,
+        }))
+    }
 }
 
 #[cfg(test)]

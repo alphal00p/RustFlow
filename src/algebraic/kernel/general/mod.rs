@@ -46,6 +46,7 @@ mod limbs;
 mod path;
 mod propagator;
 mod real;
+mod rows;
 mod series;
 
 use chart::{ORDER_RESERVE_DIGITS, Run, Steps};
@@ -54,6 +55,7 @@ use limbs::LimbArithmetic;
 pub use path::{ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath, SideRule};
 use propagator::{Closure, SignedState, smaller};
 use real::RealArithmetic;
+pub use rows::RegularEndpoint;
 use series::{Dyadic, Numbers};
 
 /// What one run tells [`AlgebraicKernel::transport`] besides its result.
@@ -131,6 +133,8 @@ fn joined(first: &KernelDiagnostics, next: &KernelDiagnostics) -> KernelDiagnost
         rounding_error: first.rounding_error + next.rounding_error,
         precision_escalations: first.precision_escalations + next.precision_escalations,
         budget_relaxations: first.budget_relaxations + next.budget_relaxations,
+        row_form_expansions: first.row_form_expansions + next.row_form_expansions,
+        row_form_fallbacks: first.row_form_fallbacks + next.row_form_fallbacks,
     }
 }
 

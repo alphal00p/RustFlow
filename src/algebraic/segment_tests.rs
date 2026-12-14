@@ -105,7 +105,7 @@ fn check(
                     for &(factor, power) in factors {
                         let degree = connection.factors[factor].degree as u64;
                         let f = &line_value(&segment.factors[factor], &l)
-                            / &Rational::from(segment.scale.pow(degree));
+                            / &Rational::from(segment.scales[0].pow(degree));
                         for _ in 0..power.unsigned_abs() {
                             value = if power > 0 { &value * &f } else { &value / &f };
                         }
@@ -119,11 +119,11 @@ fn check(
                 } => {
                     let (re, im, degree) = segment.radicands[index].as_ref().unwrap();
                     let mut scale =
-                        &constant.clone() / &Rational::from(segment.scale.pow(*degree as u64));
+                        &constant.clone() / &Rational::from(segment.scales[0].pow(*degree as u64));
                     for &(factor, power) in denominator {
                         let degree = connection.factors[factor].degree as u64;
                         let f = &line_value(&segment.factors[factor], &l)
-                            / &Rational::from(segment.scale.pow(degree));
+                            / &Rational::from(segment.scales[0].pow(degree));
                         for _ in 0..power {
                             scale = &scale / &f;
                         }
@@ -146,12 +146,7 @@ fn check(
                 let term = &connection.terms[index];
                 let numerator = &segment.numerators[index];
                 let mut value = &term.constant.clone() * &line_value(&numerator.coefficients, &l);
-                let q = Rational::from(segment.scale.pow(numerator.power.unsigned_abs()));
-                value = if numerator.power >= 0 {
-                    &value * &q
-                } else {
-                    &value / &q
-                };
+                value = &value * &segment.scale_rational(&numerator.power);
                 for &(factor, power) in &term.denominator {
                     let f = line_value(&segment.factors[factor], &l);
                     for _ in 0..power {

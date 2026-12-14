@@ -173,6 +173,23 @@ pub(super) trait RealArithmetic: Copy {
             series[k] = value;
         }
     }
+    /// The Taylor coefficients of a chart's solution from the row form of the
+    /// connection (see [`super::rows`]): `Ok(None)` where this arithmetic or the
+    /// connection does not use it, `Ok(Some(Err(())))` where its sums cancelled
+    /// beyond its guard bits; [`Self::recurrence`] runs then.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn row_solution(
+        self,
+        _numbers: &Numbers<'_, Self>,
+        _center: &Dyadic,
+        _unit: &Dyadic,
+        _layout: &Layout<'_>,
+        _order: usize,
+        _values: &[(Self::Number, Self::Number)],
+        _context: &RunContext,
+    ) -> Result<Option<std::result::Result<SolutionSeries<Self::Number>, ()>>> {
+        Ok(None)
+    }
     /// The Taylor coefficients of the solution from its values at the center:
     /// `(k + 1) Y_(e, i, k + 1) = sum A_(o, i, j, l) Y_(e - o, j, k - l)`.
     /// `matrix` holds `order` coefficients of every coupling.
@@ -238,6 +255,25 @@ pub(super) trait RealArithmetic: Copy {
 
 impl RealArithmetic for Precision {
     type Number = Float;
+    fn row_solution(
+        self,
+        numbers: &Numbers<'_, Self>,
+        center: &Dyadic,
+        unit: &Dyadic,
+        layout: &Layout<'_>,
+        order: usize,
+        values: &[(Float, Float)],
+        context: &RunContext,
+    ) -> Result<Option<std::result::Result<SolutionSeries<Float>, ()>>> {
+        use super::rows::RowOutcome;
+        Ok(
+            match numbers.row_solution(center, unit, layout, order, values, context)? {
+                Ok(solution) => Some(Ok(solution)),
+                Err(RowOutcome::NotApplicable) => None,
+                Err(RowOutcome::Cancelled) => Some(Err(())),
+            },
+        )
+    }
     fn bits(self) -> u32 {
         self.bits
     }

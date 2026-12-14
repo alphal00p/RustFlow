@@ -111,9 +111,9 @@ pub(crate) struct LineNumerator {
     /// The imaginary part of the numerator on a complex segment; empty
     /// otherwise.
     pub(crate) imaginary: Vec<Integer>,
-    /// The power of the common denominator `q` that multiplies the term (see
-    /// [`Segment`]).
-    pub(crate) power: i64,
+    /// The exponents of the bases [`Segment::scales`] whose product multiplies
+    /// the term (see [`Segment`]); empty for a vanishing term.
+    pub(crate) power: Vec<i64>,
 }
 
 /// Real and imaginary part of a polynomial along a segment, and its degree there.
@@ -123,14 +123,14 @@ type LineRadicand = (Vec<Integer>, Vec<Integer>, usize);
 pub(crate) type GaussianLine = (Vec<Integer>, Vec<Integer>);
 
 /// The radicand of a root on a complex segment:
-/// `constant * q^exponent * (real + i imaginary)(l) / prod factors_a(l)^power`,
-/// with the restricted factors of [`Segment::factors`].
+/// `constant * prod_v q_v^(exponent_v) * (real + i imaginary)(l) / prod factors_a(l)^power`,
+/// with the restricted factors of [`Segment::factors`] and the bases [`Segment::scales`].
 #[derive(Clone, Debug)]
 pub(crate) struct LineRoot {
     pub(crate) real: Vec<Integer>,
     pub(crate) imaginary: Vec<Integer>,
     pub(crate) denominator: Vec<(usize, u32)>,
-    pub(crate) exponent: i64,
+    pub(crate) exponent: Vec<i64>,
 }
 
 /// What a complex segment adds to the restriction.
@@ -150,16 +150,25 @@ pub(crate) struct ComplexSegment {
 /// The `dl` component of one term is
 ///
 /// ```text
-/// i^imaginary * constant * monomial * q^power * numerator(l)
+/// i^imaginary * constant * monomial * prod_v q_v^(power_v) * numerator(l)
 ///     / prod_a factors_a(l)^(n_a)
 /// ```
+///
+/// A real segment ([`Self::new`]) has one base, the common denominator `q` of
+/// all coordinates, and every polynomial is homogenized by its total degree. A
+/// complex segment ([`Self::new_gaussian`]) has one base per variable, the
+/// denominator `q_v` of that variable's start and direction, and a polynomial
+/// `p` is scaled by `prod_v q_v^(deg_v p)` with its degrees in every variable:
+/// a coordinate that does not move, with a large denominator, then enters
+/// every polynomial only to its own degree.
 #[derive(Debug)]
 pub(crate) struct Segment<'a> {
     pub(crate) connection: &'a ExactConnection,
-    /// The common denominator `q`.
-    pub(crate) scale: Integer,
-    /// `q^degree F_a(x(l))` of every factor; one for a factor of other epsilon
-    /// orders.
+    /// The bases of the scale exponents: `[q]` on a real segment, `q_v` of
+    /// every variable on a complex one.
+    pub(crate) scales: Vec<Integer>,
+    /// The scaled restriction of every factor (see above); one for a factor of
+    /// other epsilon orders.
     pub(crate) factors: Vec<Vec<Integer>>,
     /// Of every term, in the order of the connection; empty for a term whose
     /// epsilon order is not needed.
@@ -303,6 +312,34 @@ impl Lines {
 /// The integer `n` of a rational `n / d` times `scale / d`.
 fn scaled(value: &Rational, scale: &Integer) -> Integer {
     value.numerator_ref() * &(scale / value.denominator_ref())
+}
+
+impl Segment<'_> {
+    /// `prod_v q_v^(exponents_v)` over the bases [`Self::scales`], as the
+    /// integers `(numerator, denominator)` of the positive and the negative
+    /// exponents. Missing exponents are zero.
+    pub(crate) fn scale_parts(&self, exponents: &[i64]) -> (Integer, Integer) {
+        let mut numerator = Integer::one();
+        let mut denominator = Integer::one();
+        for (base, &exponent) in self.scales.iter().zip(exponents) {
+            if exponent == 0 || base.is_one() {
+                continue;
+            }
+            let power = base.pow(exponent.unsigned_abs());
+            if exponent > 0 {
+                numerator = &numerator * &power;
+            } else {
+                denominator = &denominator * &power;
+            }
+        }
+        (numerator, denominator)
+    }
+
+    /// `prod_v q_v^(exponents_v)` as an exact rational.
+    pub(crate) fn scale_rational(&self, exponents: &[i64]) -> Rational {
+        let (numerator, denominator) = self.scale_parts(exponents);
+        &Rational::from(numerator) / &Rational::from(denominator)
+    }
 }
 
 impl<'a> Segment<'a> {
@@ -519,12 +556,12 @@ impl<'a> Segment<'a> {
             numerators.push(LineNumerator {
                 coefficients: trimmed(total),
                 imaginary: Vec::new(),
-                power: denominator_degree as i64 - degree as i64 - 1,
+                power: vec![denominator_degree as i64 - degree as i64 - 1],
             });
         }
         Ok(Self {
             connection,
-            scale,
+            scales: vec![scale],
             factors,
             numerators,
             singular,
@@ -573,10 +610,28 @@ fn gaussian_scaled(a: &GaussianLine, (re, im): (&Integer, &Integer)) -> Gaussian
 }
 
 /// Gaussian integer polynomials in the segment parameter of every needed
-/// monomial of a complex segment.
+/// monomial of a complex segment, with one denominator per variable.
+///
+/// Variable `v` is `(a_v + b_v l) / q_v` on the segment, so that the monomial
+/// `x^alpha` is `prod_v (a_v + b_v l)^(alpha_v) / prod_v q_v^(alpha_v)`.
 struct GaussianLines {
-    scale: Integer,
+    /// `q_v` of every variable.
+    scales: Vec<Integer>,
     monomials: Vec<GaussianLine>,
+    /// The exponent of every variable in every monomial of the table.
+    exponents: Vec<Vec<u16>>,
+    /// `q_v^k` of every variable for `k` up to its largest exponent.
+    powers: Vec<Vec<Integer>>,
+}
+
+/// Componentwise maximum of two scale exponent vectors.
+fn widest(a: &[i64], b: &[i64]) -> Vec<i64> {
+    a.iter().zip(b).map(|(x, y)| *x.max(y)).collect()
+}
+
+/// `a + factor * b` of two scale exponent vectors.
+fn added(a: &[i64], b: &[i64], factor: i64) -> Vec<i64> {
+    a.iter().zip(b).map(|(x, y)| x + factor * y).collect()
 }
 
 impl GaussianLines {
@@ -584,9 +639,16 @@ impl GaussianLines {
         connection: &ExactConnection,
         start: &[(Integer, Integer)],
         direction: &[(Integer, Integer)],
-        scale: &Integer,
+        scales: &[Integer],
         needed: &[bool],
     ) -> Self {
+        let variables = scales.len();
+        let mut exponents = vec![vec![0_u16; variables]; needed.len()];
+        for (index, &(parent, variable)) in connection.table.products.iter().enumerate() {
+            let mut exponent = exponents[parent as usize].clone();
+            exponent[variable as usize] += 1;
+            exponents[index + 1] = exponent;
+        }
         let mut monomials = vec![(Vec::new(), Vec::new()); needed.len()];
         monomials[0] = (vec![Integer::one()], Vec::new());
         for (index, &(parent, variable)) in connection.table.products.iter().enumerate() {
@@ -614,52 +676,81 @@ impl GaussianLines {
             add_scaled(&mut imaginary, &shift(&linear.1), &Integer::one());
             monomials[index] = (trimmed(real), trimmed(imaginary));
         }
+        let powers = (0..variables)
+            .map(|v| {
+                let largest = exponents.iter().map(|e| e[v]).max().unwrap_or(0);
+                let mut table = vec![Integer::one()];
+                for _ in 0..largest {
+                    let next = table.last().unwrap() * &scales[v];
+                    table.push(next);
+                }
+                table
+            })
+            .collect();
         Self {
-            scale: scale.clone(),
+            scales: scales.to_vec(),
             monomials,
+            exponents,
+            powers,
         }
     }
 
-    /// `q^degree p(x(l))`.
-    fn line(&self, connection: &ExactConnection, polynomial: &Polynomial) -> GaussianLine {
+    /// `q_v^k`.
+    fn power(&self, variable: usize, k: u64) -> Integer {
+        match self.powers[variable].get(k as usize) {
+            Some(power) => power.clone(),
+            None => self.scales[variable].pow(k),
+        }
+    }
+
+    /// `prod_v q_v^(exponents_v)` of nonnegative exponents.
+    fn product(&self, exponents: &[i64]) -> Integer {
+        let mut result = Integer::one();
+        for (variable, &k) in exponents.iter().enumerate() {
+            debug_assert!(k >= 0, "a negative scale exponent in a numerator");
+            if k > 0 && !self.scales[variable].is_one() {
+                result = &result * &self.power(variable, k as u64);
+            }
+        }
+        result
+    }
+
+    /// The degree of `polynomial` in every variable.
+    fn degrees(&self, polynomial: &Polynomial) -> Vec<i64> {
+        let mut result = vec![0_i64; self.scales.len()];
+        for (index, _) in &polynomial.terms {
+            for (target, &e) in result.iter_mut().zip(&self.exponents[*index as usize]) {
+                *target = (*target).max(i64::from(e));
+            }
+        }
+        result
+    }
+
+    /// `prod_v q_v^(target_v) p(x(l))`, for `target` at least the degrees of `p`.
+    fn line_at(&self, polynomial: &Polynomial, target: &[i64]) -> GaussianLine {
         let mut real: Vec<Integer> = Vec::new();
         let mut imaginary: Vec<Integer> = Vec::new();
-        let mut degree = 0;
-        let raise = |result: &mut Vec<Integer>, count: usize| {
-            if count > 0 && !self.scale.is_one() && !result.is_empty() {
-                let factor = self.scale.pow(count as u64);
-                for coefficient in result {
-                    *coefficient = &*coefficient * &factor;
-                }
-            }
-        };
+        let mut gap = vec![0_i64; target.len()];
         for (index, coefficient) in &polynomial.terms {
-            let term_degree = usize::from(connection.table.degrees[*index as usize]);
-            raise(&mut real, term_degree - degree);
-            raise(&mut imaginary, term_degree - degree);
-            degree = term_degree;
+            for ((g, t), &e) in gap
+                .iter_mut()
+                .zip(target)
+                .zip(&self.exponents[*index as usize])
+            {
+                *g = t - i64::from(e);
+            }
+            let multiplier = coefficient * &self.product(&gap);
             let (re, im) = &self.monomials[*index as usize];
-            add_scaled(&mut real, re, coefficient);
-            add_scaled(&mut imaginary, im, coefficient);
+            add_scaled(&mut real, re, &multiplier);
+            add_scaled(&mut imaginary, im, &multiplier);
         }
         (trimmed(real), trimmed(imaginary))
     }
 
-    /// `q^degree p(x(l))` with the degree raised by `extra`.
-    fn raised(
-        &self,
-        connection: &ExactConnection,
-        polynomial: &Polynomial,
-        extra: usize,
-    ) -> GaussianLine {
-        let (mut real, mut imaginary) = self.line(connection, polynomial);
-        if extra > 0 {
-            let factor = self.scale.pow(extra as u64);
-            for coefficient in real.iter_mut().chain(imaginary.iter_mut()) {
-                *coefficient = &*coefficient * &factor;
-            }
-        }
-        (real, imaginary)
+    /// `prod_v q_v^(deg_v p) p(x(l))` and the degrees `deg_v p`.
+    fn line(&self, polynomial: &Polynomial) -> (GaussianLine, Vec<i64>) {
+        let degrees = self.degrees(polynomial);
+        (self.line_at(polynomial, &degrees), degrees)
     }
 }
 
@@ -672,6 +763,20 @@ impl<'a> Segment<'a> {
         start: &[GaussianRational],
         end: &[GaussianRational],
         orders: usize,
+        context: &RunContext,
+    ) -> Result<Self> {
+        Self::new_gaussian_scaled(connection, start, end, orders, false, context)
+    }
+
+    /// [`Self::new_gaussian`], with the denominator of every variable replaced
+    /// by the common one of all coordinates if `common`: the same restriction
+    /// in another normalization, which the tests compare exactly.
+    pub(crate) fn new_gaussian_scaled(
+        connection: &'a ExactConnection,
+        start: &[GaussianRational],
+        end: &[GaussianRational],
+        orders: usize,
+        common: bool,
         context: &RunContext,
     ) -> Result<Self> {
         if start.iter().chain(end).all(|(_, im)| im.is_zero()) {
@@ -696,17 +801,31 @@ impl<'a> Segment<'a> {
             .zip(end)
             .map(|(a, b)| (&b.0 - &a.0, &b.1 - &a.1))
             .collect::<Vec<_>>();
-        let scale = start
+        // One denominator per variable: that of its start and its direction.
+        let scales = start
             .iter()
-            .chain(&direction)
-            .flat_map(|(re, im)| [re, im])
-            .fold(Integer::one(), |lcm, value| {
-                lcm.lcm(value.denominator_ref())
-            });
+            .zip(&direction)
+            .map(|(a, d)| {
+                [&a.0, &a.1, &d.0, &d.1]
+                    .into_iter()
+                    .fold(Integer::one(), |lcm, value| {
+                        lcm.lcm(value.denominator_ref())
+                    })
+            })
+            .collect::<Vec<_>>();
+        let scales = if common {
+            let lcm = scales
+                .iter()
+                .fold(Integer::one(), |lcm, scale| lcm.lcm(scale));
+            vec![lcm; scales.len()]
+        } else {
+            scales
+        };
         let integers = |point: &[GaussianRational]| {
             point
                 .iter()
-                .map(|(re, im)| (scaled(re, &scale), scaled(im, &scale)))
+                .zip(&scales)
+                .map(|((re, im), scale)| (scaled(re, scale), scaled(im, scale)))
                 .collect::<Vec<_>>()
         };
         let (start, direction) = (integers(start), integers(&direction));
@@ -769,37 +888,54 @@ impl<'a> Segment<'a> {
                 needed[connection.table.products[index - 1].0 as usize] = true;
             }
         }
-        let lines = GaussianLines::new(connection, &start, &direction, &scale, &needed);
+        let lines = GaussianLines::new(connection, &start, &direction, &scales, &needed);
         context.cancellation.check()?;
+        let variables = scales.len();
+        let unit = |variable: usize| {
+            let mut unit = vec![0_i64; variables];
+            unit[variable] = 1;
+            unit
+        };
         let on_surface = || {
             Error::InvalidInput(
                 "straight path lies identically on a singular surface of the connection".into(),
             )
         };
-        // The factors on the segment, and those that are complex there.
+        // The factors on the segment with their scale exponents, and those that
+        // are complex there.
         let factor_lines = connection
             .factors
             .iter()
             .zip(&factor_needed)
-            .map(|(polynomial, &needed)| needed.then(|| lines.line(connection, polynomial)))
+            .map(|(polynomial, &needed)| needed.then(|| lines.line(polynomial)))
             .collect::<Vec<_>>();
         if factor_lines
             .iter()
             .flatten()
-            .any(|(re, im)| re.is_empty() && im.is_empty())
+            .any(|((re, im), _)| re.is_empty() && im.is_empty())
         {
             return Err(on_surface());
         }
+        // The scale exponents of a factor; zero for one that is not restricted
+        // (whose line is one).
+        let zero = vec![0_i64; variables];
+        let factor_scales = factor_lines
+            .iter()
+            .map(|line| {
+                line.as_ref()
+                    .map_or_else(|| zero.clone(), |(_, scale)| scale.clone())
+            })
+            .collect::<Vec<_>>();
         let complex_factors = factor_lines
             .iter()
-            .map(|line| line.as_ref().is_some_and(|(_, im)| !im.is_empty()))
+            .map(|line| line.as_ref().is_some_and(|((_, im), _)| !im.is_empty()))
             .collect::<Vec<_>>();
         let factors = factor_lines
             .iter()
             .map(|line| match line {
                 None => vec![Integer::one()],
-                Some((re, im)) if im.is_empty() => re.clone(),
-                Some((re, im)) => {
+                Some(((re, im), _)) if im.is_empty() => re.clone(),
+                Some(((re, im), _)) => {
                     let mut norm = product(re, re);
                     add_scaled(&mut norm, &product(im, im), &Integer::one());
                     trimmed(norm)
@@ -809,9 +945,9 @@ impl<'a> Segment<'a> {
         let conjugate = |factor: usize| {
             factor_lines[factor]
                 .as_ref()
-                .map(|(re, im)| (re.clone(), negated(im)))
+                .map(|((re, im), _)| (re.clone(), negated(im)))
         };
-        // `prod conj(q^d F)^power` over the complex factors of a denominator.
+        // `prod conj(S_F F)^power` over the complex factors of a denominator.
         let mut conjugates = std::collections::HashMap::<Vec<(usize, u32)>, GaussianLine>::new();
         let mut conjugate_product = |denominator: &[(usize, u32)]| -> Option<GaussianLine> {
             let complex = denominator
@@ -839,16 +975,16 @@ impl<'a> Segment<'a> {
                     .clone(),
             )
         };
-        // A polynomial `real + i imaginary` with both parts at one degree.
-        let pair = |real: &Polynomial, imaginary: &Polynomial| -> (GaussianLine, usize) {
-            let degree = real.degree.max(imaginary.degree);
-            let (a, b) = lines.raised(connection, real, degree - real.degree);
-            let (c, d) = lines.raised(connection, imaginary, degree - imaginary.degree);
+        // A polynomial `real + i imaginary` with both parts at one scale.
+        let pair = |real: &Polynomial, imaginary: &Polynomial| -> (GaussianLine, Vec<i64>) {
+            let scale = widest(&lines.degrees(real), &lines.degrees(imaginary));
+            let (a, b) = lines.line_at(real, &scale);
+            let (c, d) = lines.line_at(imaginary, &scale);
             let mut re = a;
             add_scaled(&mut re, &d, &Integer::from(-1));
             let mut im = b;
             add_scaled(&mut im, &c, &Integer::one());
-            ((trimmed(re), trimmed(im)), degree)
+            ((trimmed(re), trimmed(im)), scale)
         };
         let singular = singular_polynomials()
             .map(|polynomial| {
@@ -867,12 +1003,13 @@ impl<'a> Segment<'a> {
                     factors: powers, ..
                 } => {
                     let mut line = (vec![Integer::one()], Vec::new());
-                    let mut exponent = 0_i64;
+                    let mut exponent = vec![0_i64; variables];
                     for &(factor, power) in powers {
-                        exponent -= connection.factors[factor].degree as i64 * i64::from(power);
-                        let restricted = factor_lines[factor].as_ref().ok_or_else(|| {
-                            Error::Numerical("a factor of a radicand is not restricted".into())
-                        })?;
+                        let (restricted, scale) =
+                            factor_lines[factor].as_ref().ok_or_else(|| {
+                                Error::Numerical("a factor of a radicand is not restricted".into())
+                            })?;
+                        exponent = added(&exponent, scale, -i64::from(power));
                         if power > 0 {
                             for _ in 0..power {
                                 line = gaussian_product(&line, restricted);
@@ -889,10 +1026,10 @@ impl<'a> Segment<'a> {
                     denominator: powers,
                     ..
                 } => {
-                    let (line, degree) = pair(real, imaginary);
-                    let mut exponent = -(degree as i64);
+                    let (line, scale) = pair(real, imaginary);
+                    let mut exponent = added(&zero, &scale, -1);
                     for &(factor, power) in powers {
-                        exponent += connection.factors[factor].degree as i64 * i64::from(power);
+                        exponent = added(&exponent, &factor_scales[factor], i64::from(power));
                         denominator.push((factor, power));
                     }
                     (line, exponent)
@@ -924,9 +1061,9 @@ impl<'a> Segment<'a> {
                 context.cancellation.check()?;
             }
             numerator_lines.push(if needed {
-                lines.line(connection, polynomial)
+                lines.line(polynomial)
             } else {
-                (Vec::new(), Vec::new())
+                ((Vec::new(), Vec::new()), zero.clone())
             });
         }
         let mut numerators = Vec::with_capacity(connection.terms.len());
@@ -938,50 +1075,65 @@ impl<'a> Segment<'a> {
                 numerators.push(LineNumerator::default());
                 continue;
             }
-            let active = || term.parts.iter().filter(|part| moving(part.variable));
-            let degree = active().map(|part| part.degree).max().unwrap_or(0);
-            let mut total: GaussianLine = (Vec::new(), Vec::new());
-            for part in active() {
-                let mut line = numerator_lines[part.numerator].clone();
-                if line.0.is_empty() && line.1.is_empty() {
+            // Every moving part with its restricted line and the scale of
+            // `part * dx_v/dl`: the numerator's, its complement factors' and
+            // `q_v` of the direction `b_v / q_v`.
+            let mut parts = Vec::new();
+            for part in term.parts.iter().filter(|part| moving(part.variable)) {
+                let ((re, im), scale) = &numerator_lines[part.numerator];
+                if re.is_empty() && im.is_empty() {
                     continue;
                 }
+                let mut line = (re.clone(), im.clone());
+                let mut scale = added(scale, &unit(part.variable), 1);
                 for &(factor, power) in &part.complement {
-                    if let Some(restricted) = &factor_lines[factor] {
+                    if let Some((restricted, factor_scale)) = &factor_lines[factor] {
                         for _ in 0..power {
                             line = gaussian_product(&line, restricted);
                         }
+                        scale = added(&scale, factor_scale, i64::from(power));
                     }
                 }
-                let mut multiplier = part.multiplier.clone();
-                if degree > part.degree {
-                    multiplier = &multiplier * &scale.pow((degree - part.degree) as u64);
-                }
+                parts.push((part, line, scale));
+            }
+            let common = parts
+                .iter()
+                .fold(zero.clone(), |common, (_, _, scale)| widest(&common, scale));
+            let mut total: GaussianLine = (Vec::new(), Vec::new());
+            for (part, line, scale) in &parts {
+                let multiplier = &part.multiplier * &lines.product(&added(&common, scale, -1));
                 let (re, im) = &direction[part.variable];
-                let scaled = gaussian_scaled(&line, (&(&multiplier * re), &(&multiplier * im)));
+                let scaled = gaussian_scaled(line, (&(&multiplier * re), &(&multiplier * im)));
                 add_scaled(&mut total.0, &scaled.0, &Integer::one());
                 add_scaled(&mut total.1, &scaled.1, &Integer::one());
             }
             let mut total = (trimmed(total.0), trimmed(total.1));
-            if !(total.0.is_empty() && total.1.is_empty())
-                && let Some(conjugates) = conjugate_product(&term.denominator)
-            {
+            if total.0.is_empty() && total.1.is_empty() {
+                numerators.push(LineNumerator::default());
+                continue;
+            }
+            if let Some(conjugates) = conjugate_product(&term.denominator) {
                 total = gaussian_product(&total, &conjugates);
             }
-            let denominator_degree = term
+            // The value is `total / prod lines^n` times
+            // `prod_v q_v^(sum_F n deg_v F - common_v)`: the conjugates of the
+            // complex factors in the numerator and their norms in the
+            // denominator leave one power of their scales.
+            let power = term
                 .denominator
                 .iter()
-                .map(|&(factor, power)| connection.factors[factor].degree * power as usize)
-                .sum::<usize>();
+                .fold(added(&zero, &common, -1), |power, &(factor, n)| {
+                    added(&power, &factor_scales[factor], i64::from(n))
+                });
             numerators.push(LineNumerator {
                 coefficients: total.0,
                 imaginary: total.1,
-                power: denominator_degree as i64 - degree as i64 - 1,
+                power,
             });
         }
         Ok(Self {
             connection,
-            scale,
+            scales,
             factors,
             numerators,
             singular,
