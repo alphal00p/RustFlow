@@ -4998,6 +4998,177 @@ mod tests {
         assert_eq!(enabled_frontier, format!("{enabled}:backward-frontier-v1=64"));
     }
 
+    /// What one reduction of [`level_sunrise`] reported about its level
+    /// loop's parametric pass and parallel sector searches.
+    #[derive(Debug, Default)]
+    struct LevelPasses {
+        /// `ParametricReduction` events: one per sector pass of the bank.
+        parametric: usize,
+        /// Their applied rules.
+        applied: usize,
+        /// Sectors handed to `prepare_level`'s concurrent preparation.
+        prepared_sectors: usize,
+        /// Rows of each parallel sector search, in order.
+        parallel_rows: Vec<usize>,
+        /// Line counts of the parametric banks built.
+        banks_built: Vec<usize>,
+    }
+
+    /// [`level_sunrise`] reduced with `parametric_rules`, the parallel sector
+    /// threshold `rows`, `workers` and an optional envelope, and what its
+    /// level loop reported.
+    fn level_passes(
+        rows: usize,
+        workers: usize,
+        envelope: Option<EnvelopeOptions>,
+        requested: &[crate::Integral],
+    ) -> (crate::reduction::Reduction, LevelPasses) {
+        use crate::reduction::ReductionBackend as _;
+        let seen = Arc::new(Mutex::new(LevelPasses::default()));
+        let record = Arc::clone(&seen);
+        let backend = crate::RustRedBackend {
+            native_workers: workers,
+            parametric_rules: true,
+            max_sector_batch: 3,
+            envelope,
+            ..Default::default()
+        };
+        let context = crate::RunContext {
+            progress: Some(Arc::new(move |event| {
+                let mut seen = record.lock().unwrap();
+                match event {
+                    crate::Progress::ParametricReduction { applied, .. } => {
+                        seen.parametric += 1;
+                        seen.applied += applied;
+                    }
+                    crate::Progress::Stage { name } => {
+                        let number_after = |prefix: &str| {
+                            let rest = &name[name.find(prefix)? + prefix.len()..];
+                            rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok()
+                        };
+                        if name.starts_with("parallel sector search") {
+                            seen.parallel_rows.push(number_after("seeds, ").unwrap());
+                        } else if name.starts_with("level parametric preparation") {
+                            seen.prepared_sectors += number_after("preparation: ").unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            })),
+            ..Default::default()
+        };
+        let epsilon = Rational::from((1, 10));
+        let (reduction, observed) = super::super::level_hooks::with(false, None, || {
+            super::super::SECTOR_ROWS.with(|r| r.set(Some(rows)));
+            let reduction = backend.reduce_at_epsilon(&level_sunrise(), requested, &epsilon, &context);
+            super::super::SECTOR_ROWS.with(|r| r.set(None));
+            reduction.unwrap()
+        });
+        let mut passes = std::mem::take(&mut *seen.lock().unwrap());
+        passes.banks_built = observed.banks_built;
+        (reduction, passes)
+    }
+
+    /// `actual` reduces each target exactly as `reference` composed with
+    /// `actual`'s reductions of `reference`'s leaves.
+    fn assert_reduces_like(reference: &crate::reduction::Reduction, actual: &crate::reduction::Reduction, targets: &[crate::Integral]) {
+        for target in targets {
+            let direct = actual.expand(target).unwrap();
+            let mut composed = BTreeMap::<crate::Integral, Atom>::new();
+            for (leaf, coefficient) in reference.expand(target).unwrap() {
+                for (master, c) in actual.expand(&leaf).unwrap() {
+                    let slot = composed.entry(master).or_insert_with(Atom::new);
+                    *slot = (&*slot + &coefficient * c).together().cancel();
+                }
+            }
+            composed.retain(|_, c| !c.is_zero());
+            assert_eq!(direct.keys().collect::<Vec<_>>(), composed.keys().collect::<Vec<_>>(), "{target:?}");
+            for (master, coefficient) in &direct {
+                assert!((coefficient - &composed[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+            }
+        }
+    }
+
+    /// D5a: only a bounded envelope's leftover leaves skip the parametric
+    /// bank on sectors whose concrete `max_sector_batch` batches go to the
+    /// parallel sector search. Without an envelope (four-loop `D186`/`D187`)
+    /// the bank stays the primary reducer even when every batch crosses the
+    /// threshold (`rows = 1`: `seeds * rows_per_seed >= 1` always): the same
+    /// bank passes, rules applied, banks built and reductions as with the
+    /// parallel sector search off.
+    #[test]
+    fn parametric_searches_skip_only_envelope_leftovers_routed_to_parallel_sector_search() {
+        use crate::Integral;
+        let targets = [
+            Integral(vec![2, 2, 1, 0, 0]),
+            Integral(vec![1, 1, 1, -2, 0]),
+            Integral(vec![2, 1, 1, -1, -1]),
+        ];
+        let (reference, off) = level_passes(0, 1, None, &targets);
+        assert!(off.parametric > 0 && off.applied > 0, "{off:?}");
+        assert!(off.parallel_rows.is_empty(), "{off:?}");
+        let mut requested = targets.to_vec();
+        for target in &targets {
+            for leaf in reference.expand(target).unwrap().into_keys() {
+                if !requested.contains(&leaf) {
+                    requested.push(leaf);
+                }
+            }
+        }
+        for workers in [1, 4] {
+            // Without an envelope nothing skips, however low the threshold.
+            let (plain_off, plain) = level_passes(0, workers, None, &requested);
+            assert!(plain.parametric > 0, "workers={workers}: {plain:?}");
+            for rows in [1, 2, 64] {
+                let (routed, passes) = level_passes(rows, workers, None, &requested);
+                assert_eq!(
+                    (passes.parametric, passes.applied, passes.prepared_sectors, &passes.banks_built),
+                    (plain.parametric, plain.applied, plain.prepared_sectors, &plain.banks_built),
+                    "envelope: None must never skip the bank (workers={workers}, rows={rows})"
+                );
+                for target in &requested {
+                    let (a, b) = (routed.expand(target).unwrap(), plain_off.expand(target).unwrap());
+                    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
+                    for (master, c) in &a {
+                        assert!((c - &b[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+                    }
+                }
+            }
+            // A bounded envelope's leftover leaves reach the level loop and
+            // its bank with the parallel sector search off ...
+            let envelope = EnvelopeOptions {
+                dots: 0,
+                rank: 0,
+                ..Default::default()
+            };
+            let (_, kept) = level_passes(0, workers, Some(envelope.clone()), &requested);
+            assert!(kept.parametric > 0 && kept.parallel_rows.is_empty(), "workers={workers}: {kept:?}");
+            assert!(!kept.banks_built.is_empty(), "workers={workers}: {kept:?}");
+            // ... and skip it entirely when every batch crosses the threshold.
+            let (all, skipped) = level_passes(1, workers, Some(envelope.clone()), &requested);
+            assert_eq!(
+                (skipped.parametric, skipped.applied, skipped.prepared_sectors),
+                (0, 0, 0),
+                "workers={workers}: {skipped:?}"
+            );
+            assert!(skipped.banks_built.is_empty(), "workers={workers}: {skipped:?}");
+            assert!(!skipped.parallel_rows.is_empty(), "workers={workers}: {skipped:?}");
+            assert_reduces_like(&reference, &all, &targets);
+            // Mixed: only the sectors whose largest batch reaches the largest
+            // search skip; the others keep their bank pass.
+            let largest = *skipped.parallel_rows.iter().max().unwrap();
+            assert!(
+                skipped.parallel_rows.iter().any(|&r| r < largest),
+                "workers={workers}: the leftovers need batches of different sizes: {skipped:?}"
+            );
+            let (mixed, passes) = level_passes(largest, workers, Some(envelope), &requested);
+            assert!(passes.parametric > 0 && passes.parametric < kept.parametric, "workers={workers}: {passes:?} vs {kept:?}");
+            assert!(passes.banks_built.len() < kept.banks_built.len(), "workers={workers}: {passes:?} vs {kept:?}");
+            assert!(passes.parallel_rows.contains(&largest), "workers={workers}: {passes:?}");
+            assert_reduces_like(&reference, &mixed, &targets);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // The exact replay's schedule.
 

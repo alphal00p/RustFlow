@@ -500,3 +500,158 @@ fn lazy_rays_defer_singleton_corner_rays_and_reduce_to_the_same_masters() {
         }
     }
 }
+
+/// Review D5a M2: a level of one sector takes the generic search started
+/// ahead for it even when the sector has no bank yet, building the bank the
+/// per-sector pass would build; the search is run once and installed, not
+/// searched again. A sector with no search started ahead gets no bank here.
+#[test]
+fn a_level_of_one_sector_takes_its_search_started_ahead_without_a_bank() {
+    let (family, _) = crate::benchmarks::paper_two_loop().unwrap();
+    let (deformed, _) = family
+        .deform(
+            symbol!("level_tests::eta"),
+            &crate::MassMode::Propagators(vec![4]),
+        )
+        .unwrap();
+    let epsilon = Rational::from((1, 2700));
+    let family = deformed.convert_at_epsilon(Some(&epsilon)).unwrap().family;
+    let sources = SourceSystem::<9>::from_family_with_lorentz(&family, false).unwrap();
+    let sector = [true, true, false, false, true, false, true, false, false];
+    let depth = 3;
+    let solvers = BTreeMap::from([(
+        sector,
+        SectorSolver::new(&sources, sector, SectorConfig::default()).unwrap(),
+    )]);
+    let remaining = vec![(
+        sector,
+        vec![CoordinateCase::new(std::array::from_fn(|i| Some(i16::from(sector[i])))).unwrap()],
+    )];
+    let board = Arc::new(parallel::Board::default());
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+    board.attach_pool(&pool);
+    let shared = parallel::Workers::new(Some(&board), 1);
+    let context = RunContext::default();
+    for started_ahead in [true, false] {
+        let searches = Arc::new(AtomicUsize::new(0));
+        let job: Arc<AheadJob<9>> = {
+            let (searches, deformed, epsilon) = (searches.clone(), deformed.clone(), epsilon.clone());
+            Arc::new(move |(sector, config): &AheadItem<9>| {
+                searches.fetch_add(1, Ordering::SeqCst);
+                let family = deformed.convert_at_epsilon(Some(&epsilon)).ok()?.family;
+                let sources = SourceSystem::<9>::from_family_with_lorentz(&family, false).ok()?;
+                let solver = SectorSolver::new(&sources, *sector, config.clone()).ok()?;
+                Some(parametric::Bank::search_generic(&solver, depth))
+            })
+        };
+        let mut ahead = AheadGenerics {
+            job,
+            untaken_panic: Arc::new(|_: &AheadItem<9>, message: &str| panic!("{message}")),
+            batches: Vec::new(),
+            started: BTreeMap::new(),
+        };
+        if started_ahead {
+            assert_eq!(ahead.start(&shared, vec![(sector, SectorConfig::default())]), 1);
+        }
+        let mut banks = BTreeMap::new();
+        let (prepared, observed) = with(false, None, || {
+            prepare_level(
+                &remaining,
+                &solvers,
+                &BTreeMap::new(),
+                &mut banks,
+                &sources,
+                None,
+                &shared,
+                [0; 32],
+                &|| None,
+                Some(&ahead),
+                depth,
+                &context,
+            )
+        });
+        assert_eq!(prepared.unwrap(), 0);
+        if started_ahead {
+            assert_eq!(observed.banks_built, vec![4]);
+            let bank = banks.get_mut(&sector).expect("the level builds the sector's bank");
+            assert!(
+                !bank.wants_generic(&sources, &solvers[&sector], depth),
+                "the search started ahead was not installed"
+            );
+            assert_eq!(searches.load(Ordering::SeqCst), 1);
+            // Taken once: nothing is left for a later level.
+            assert!(ahead.take(&sector, &context.cancellation).is_none());
+        } else {
+            assert!(observed.banks_built.is_empty() && banks.is_empty());
+            assert_eq!(searches.load(Ordering::SeqCst), 0);
+        }
+        drop(ahead);
+    }
+}
+
+/// D5a: [`parametric_skips`] skips nothing unless enabled (no bounded
+/// envelope ran: four-loop `D186`/`D187`), even where every batch crosses
+/// into the parallel sector search; enabled, it skips exactly the sectors
+/// with a crossing batch of at most `batch_size` cases cut from the cases in
+/// their job order, and never screens a sector without cases.
+#[test]
+fn parametric_skips_screen_job_ordered_batches_only_when_enabled() {
+    let case = |first: i16, second: i16| {
+        CoordinateCase::<3>::new([Some(first), Some(second), Some(0)]).unwrap()
+    };
+    let a = [true, false, false];
+    let b = [false, true, false];
+    let c = [true, true, false];
+    let d = [false, false, true];
+    let e = [true, false, true];
+    let remaining = vec![
+        // Small and crossing: skipped.
+        (a, vec![case(5, 1)]),
+        // Small and not crossing: searched by the bank.
+        (b, vec![case(1, 1), case(1, 2)]),
+        // A batch crosses once its first powers sum to 5 or more: here only
+        // the batch [4, 3] of the cases sorted (descending by the first
+        // power) in batches of two; the unsorted batches [3, 1], [1, 1],
+        // [4] do not cross.
+        (c, vec![case(3, 1), case(1, 1), case(1, 2), case(1, 3), case(4, 1)]),
+        // No cases: never screened.
+        (d, Vec::new()),
+        // Large but no batch crosses.
+        (e, vec![case(3, 1), case(1, 1), case(1, 2), case(1, 3)]),
+    ];
+    let screened = std::cell::RefCell::new(Vec::new());
+    let sorted = std::cell::RefCell::new(Vec::new());
+    let sort = |sector: &[bool; 3], cases: &mut Vec<CoordinateCase<3>>| -> Result<()> {
+        sorted.borrow_mut().push(*sector);
+        cases.sort_by_key(|case| std::cmp::Reverse(case.integral().powers()[0].value()));
+        Ok(())
+    };
+    let crosses = |sector: &[bool; 3], cases: &[CoordinateCase<3>]| {
+        screened.borrow_mut().push((*sector, cases.len()));
+        cases.iter().map(|case| case.integral().powers()[0].value()).sum::<i16>() >= 5
+    };
+    // Disabled: nothing is sorted, screened or skipped.
+    let skipped = parametric_skips(false, 2, &remaining, sort, crosses).unwrap();
+    assert!(skipped.is_empty());
+    assert!(screened.borrow().is_empty() && sorted.borrow().is_empty());
+    // Enabled.
+    let skipped = parametric_skips(true, 2, &remaining, sort, crosses).unwrap();
+    assert_eq!(skipped, BTreeSet::from([a, c]));
+    assert_eq!(*sorted.borrow(), vec![c, e]);
+    assert!(screened.borrow().iter().all(|(sector, len)| *sector != d && *len <= 2));
+    // Unsorted, the large sector `c` would not cross.
+    let unsorted = parametric_skips(true, 2, &remaining, |_, _| Ok(()), crosses).unwrap();
+    assert_eq!(unsorted, BTreeSet::from([a]));
+    // A batch size of zero is one case per batch, as no batch is empty.
+    let single = parametric_skips(true, 0, &remaining, sort, crosses).unwrap();
+    assert_eq!(single, BTreeSet::from([a]));
+    // A failing job order is reported.
+    let failing = parametric_skips(
+        true,
+        2,
+        &remaining,
+        |_, _| Err(Error::Reduction("order".into())),
+        crosses,
+    );
+    assert!(matches!(failing, Err(Error::Reduction(_))));
+}

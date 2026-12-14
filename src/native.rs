@@ -345,15 +345,21 @@ where
         .map(|(sector, _)| *sector)
         .collect::<Vec<_>>();
     // One sector's own preparation already searches its rays concurrently;
-    // it only takes a generic search started ahead.
+    // it only takes a generic search started ahead, building the sector's
+    // bank if it has none yet (the per-sector pass would build the same
+    // bank, and search the domains again instead of taking them).
     if sectors.len() < 2 {
         for sector in &sectors {
-            let (Some(ahead), Some(bank)) = (ahead, banks.get_mut(sector)) else {
+            let Some(ahead) = ahead.filter(|ahead| ahead.started(sector)) else {
                 continue;
             };
             let solver = &solvers[sector];
-            if ahead.started(sector)
-                && bank.wants_generic(sources, solver, depth)
+            let bank = banks.entry(*sector).or_insert_with(|| {
+                #[cfg(test)]
+                level_hooks::built(&level_hooks::BANKS, sector);
+                parametric::Bank::new(sources, solver, memo)
+            });
+            if bank.wants_generic(sources, solver, depth)
                 && let Some(searched) = ahead.take(sector, &context.cancellation)
             {
                 bank.install_generic(searched, sources, solver, depth);
@@ -474,6 +480,46 @@ where
         ),
     })?;
     Ok(deferred)
+}
+
+/// The sectors of one level whose RustRed parametric (ray and generic
+/// numerator-domain) searches are skipped (D5a): those with a concrete batch
+/// of at most `batch_size` cases, cut from the cases sorted by `sort` as the
+/// job loop cuts them, that already `crosses` into the parallel sector
+/// search. Nothing skips unless `enabled`: only a bounded envelope's
+/// leftover leaves skip. Without an envelope the parametric bank is the
+/// primary reducer of every level, and the job loop's screen sees only the
+/// cases the bank left uncovered (four-loop `D186`: no parallel sector
+/// search at all; screening its cases before the bank instead sent 93
+/// batches of up to 108,624 rows to `reduce_sector`, 33+ minutes instead of
+/// 50 s).
+fn parametric_skips<const N: usize>(
+    enabled: bool,
+    batch_size: usize,
+    remaining: &[([bool; N], Vec<CoordinateCase<N>>)],
+    mut sort: impl FnMut(&[bool; N], &mut Vec<CoordinateCase<N>>) -> Result<()>,
+    mut crosses: impl FnMut(&[bool; N], &[CoordinateCase<N>]) -> bool,
+) -> Result<BTreeSet<[bool; N]>> {
+    let mut skipped = BTreeSet::new();
+    if !enabled {
+        return Ok(skipped);
+    }
+    let batch_size = batch_size.max(1);
+    for (sector, cases) in remaining {
+        let crossed = if cases.is_empty() {
+            false
+        } else if cases.len() <= batch_size {
+            crosses(sector, cases)
+        } else {
+            let mut sorted = cases.clone();
+            sort(sector, &mut sorted)?;
+            sorted.chunks(batch_size).any(|chunk| crosses(sector, chunk))
+        };
+        if crossed {
+            skipped.insert(*sector);
+        }
+    }
+    Ok(skipped)
 }
 
 /// A sector as a bit mask, slot 0 least significant.
@@ -2014,10 +2060,12 @@ fn solve<const N: usize>(
     // Leaves an envelope with `masters` keeps without a sector search.
     let mut presumed: BTreeSet<[i16; N]> = BTreeSet::new();
     let phase = std::time::Instant::now();
+    // Whether a bounded envelope reduced the targets first: the level search
+    // below then sees only its leftover leaves.
+    let envelope_ran =
+        options.envelope.is_some() && cuts.is_none() && seed.is_none() && provider.is_none();
     if let Some(envelope_options) = &options.envelope
-        && cuts.is_none()
-        && seed.is_none()
-        && provider.is_none()
+        && envelope_ran
     {
         bounded_closure::<N>(
             envelope_options,
@@ -2344,10 +2392,78 @@ fn solve<const N: usize>(
                     ),
                 })?;
             }
+            // Large single-sector searches go to the parallel sector search
+            // (`envelope::reduce_sector`), one at a time on every worker,
+            // after the wave's other searches. Cut families and two-sided
+            // axes keep RustRed's search.
+            let sector_rows = parallel_sector_rows();
+            let screen_cases = |sector: &[bool; N], cases: &[CoordinateCase<N>]| -> Option<Vec<[i16; N]>> {
+                let rows_per_seed = sources.rows().len();
+                if sector_rows == 0
+                    || rows_per_seed == 0
+                    || cases.is_empty()
+                    || deltas.iter().any(|&d| d)
+                    || probe_override_active()
+                {
+                    return None;
+                }
+                let solver = solvers.get(sector)?;
+                if solver.ordering().two_sided_axes().iter().any(|&a| a) {
+                    return None;
+                }
+                let frozen: [bool; N] = std::array::from_fn(|axis| axis >= sources.active_arity());
+                let seeds = envelope::sector_seeds(&rustred_cases(cases), options.max_depth, frozen);
+                (seeds.len().saturating_mul(rows_per_seed) >= sector_rows).then_some(seeds)
+            };
+            // The order a sector's cases are searched and batched in: nearby
+            // complexities are grouped so a very easy target does not
+            // enlarge the exact elimination needed by every difficult target.
+            let job_order = |sector: &[bool; N]| -> Result<rustred::solver::IntegralOrder<N>> {
+                let order = rustred::solver::IntegralOrder::new(*sector, deltas);
+                match patterns.get(sector).and_then(|p| p.as_ref()) {
+                    Some(pattern) => order
+                        .with_permutation(
+                            pattern
+                                .permutation()
+                                .try_into()
+                                .expect("bubble permutation arity"),
+                        )
+                        .map_err(native_error),
+                    None => Ok(order),
+                }
+            };
+            // Leftover leaves of a bounded envelope on sectors whose concrete
+            // batches already cross `sector_rows` skip RustRed's sequential
+            // symbolic ray and generic-domain searches (D5a): on five-loop
+            // boundary sectors those single-threaded searches burn minutes
+            // per call while `reduce_sector` solves the same batch across
+            // all workers in seconds. Without an envelope, nothing skips.
+            let skip_parametric = parametric_skips(
+                envelope_ran && options.parametric_rules && sector_rows > 0,
+                options.max_sector_batch,
+                &remaining,
+                |sector, cases| {
+                    let order = job_order(sector)?;
+                    cases.sort_by(|a, b| order.compare(&a.integral(), &b.integral()).reverse());
+                    Ok(())
+                },
+                |sector, cases| screen_cases(sector, cases).is_some(),
+            )?;
             if options.parametric_rules && shared.parallel() {
                 let started = std::time::Instant::now();
+                let filtered: Vec<_>;
+                let slice: &[([bool; N], Vec<CoordinateCase<N>>)] = if skip_parametric.is_empty() {
+                    &remaining
+                } else {
+                    filtered = remaining
+                        .iter()
+                        .filter(|(sector, _)| !skip_parametric.contains(sector))
+                        .cloned()
+                        .collect();
+                    &filtered
+                };
                 times.deferred_rays += prepare_level(
-                    &remaining,
+                    slice,
                     &solvers,
                     &solver_configs,
                     &mut parametric_banks,
@@ -2363,7 +2479,7 @@ fn solve<const N: usize>(
                 times.rays_ms += started.elapsed().as_millis();
             }
             for (sector, mut cases) in remaining {
-                if options.parametric_rules {
+                if options.parametric_rules && !skip_parametric.contains(&sector) {
                     let started = std::time::Instant::now();
                     let solver = &solvers[&sector];
                     let bank = parametric_banks.entry(sector).or_insert_with(|| {
@@ -2528,21 +2644,7 @@ fn solve<const N: usize>(
                     times.rays_ms += started.elapsed().as_millis();
                     cases = uncovered;
                 }
-                // Group nearby complexities so a very easy target does not
-                // enlarge the exact elimination needed by every difficult target.
-                let order = rustred::solver::IntegralOrder::new(sector, deltas);
-                let order = if let Some(pattern) = patterns.get(&sector).and_then(|p| p.as_ref()) {
-                    order
-                        .with_permutation(
-                            pattern
-                                .permutation()
-                                .try_into()
-                                .expect("bubble permutation arity"),
-                        )
-                        .map_err(native_error)?
-                } else {
-                    order
-                };
+                let order = job_order(&sector)?;
                 cases.sort_by(|a, b| order.compare(&a.integral(), &b.integral()).reverse());
                 for cases in cases.chunks(options.max_sector_batch) {
                     jobs.push((sector, cases.to_vec()));
@@ -2562,32 +2664,13 @@ fn solve<const N: usize>(
             // The most rows one search of this level used so far: the estimate
             // of a sector this family has not searched before.
             let mut level_rows = 0usize;
-            // Large single-sector searches go to the parallel sector search
-            // (`envelope::reduce_sector`), one at a time on every worker,
-            // after the wave's other searches. Cut families and two-sided
-            // axes keep RustRed's search.
-            let sector_rows = parallel_sector_rows();
             let threads = match (&pool, dags.as_ref().map_or(0, |d| d.helpers())) {
                 (Some(pool), _) => pool.current_num_threads(),
                 (None, helpers) if envelope_pool(helpers).is_some() => helpers + 1,
                 _ => 1,
             };
             let screen = |(sector, cases): &([bool; N], Vec<CoordinateCase<N>>)| -> Option<Vec<[i16; N]>> {
-                let rows_per_seed = sources.rows().len();
-                if sector_rows == 0
-                    || rows_per_seed == 0
-                    || deltas.iter().any(|&d| d)
-                    || probe_override_active()
-                {
-                    return None;
-                }
-                let solver = solvers.get(sector)?;
-                if solver.ordering().two_sided_axes().iter().any(|&a| a) {
-                    return None;
-                }
-                let frozen: [bool; N] = std::array::from_fn(|axis| axis >= sources.active_arity());
-                let seeds = envelope::sector_seeds(&rustred_cases(cases), options.max_depth, frozen);
-                (seeds.len().saturating_mul(rows_per_seed) >= sector_rows).then_some(seeds)
+                screen_cases(sector, cases)
             };
             for wave in jobs.chunks(wave_size) {
                 // Deliver every start event, and observe any cancellation it
