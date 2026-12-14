@@ -2190,8 +2190,9 @@ fn replay<T: Send + Sync, U: Send>(
             std::panic::resume_unwind(panic);
         }
     };
-    // Marks the board when a formation unwinds, so that no worker waits
-    // for it; the panic resumes on the caller once every worker is done.
+    // Marks the board when a formation or its release/finish unwinds, so that
+    // no worker waits for it; the panic resumes on the caller once every
+    // worker is done.
     struct Unwind<'a>(&'a Mutex<ReplayBoard>, &'a std::sync::Condvar);
     impl Drop for Unwind<'_> {
         fn drop(&mut self) {
@@ -2203,6 +2204,11 @@ fn replay<T: Send + Sync, U: Send>(
             }
         }
     }
+    // Note (Review D2 L4): idle replay workers park on `changed` inside
+    // `parallel`'s thread pool (in production, the shared static
+    // `envelope_pool`). `form`, `finish` and `routes.route` must therefore
+    // never re-enter that rayon pool (`join`/`par_iter`), or rayon work
+    // stealing could nest another `work` loop on top of a suspended formation.
     let work = |_: usize| {
         let mut b = board_lock();
         loop {
@@ -2236,8 +2242,8 @@ fn replay<T: Send + Sync, U: Send>(
             };
             b.running += 1;
             drop(b);
+            let unwind = Unwind(&board, &changed);
             let outcome = {
-                let unwind = Unwind(&board, &changed);
                 let used: Vec<Arc<T>> = schedule.uses[k]
                     .iter()
                     .map(|&u| lock(&values[u as usize]).expect("a used value is kept until its last use"))
@@ -2246,7 +2252,6 @@ fn replay<T: Send + Sync, U: Send>(
                 let outcome = form(k, &refs, &spread);
                 drop(refs);
                 drop(used);
-                std::mem::forget(unwind);
                 outcome
             };
             let mut ready = Vec::new();
@@ -2278,6 +2283,7 @@ fn replay<T: Send + Sync, U: Send>(
                 Ok(Err(reason)) => Ok(Err(reason)),
                 Err(error) => Err(error),
             };
+            std::mem::forget(unwind);
             b = board_lock();
             b.running -= 1;
             match outcome {
@@ -4899,13 +4905,28 @@ mod tests {
             cancelled.store(false, Atomic::SeqCst);
             assert!(matches!(replay(&schedule, &keep, &four, workers, &form, &|v| v), Err(crate::Error::Cancelled)));
         }
-        // A panic.
+        // A panic inside `form`.
         let form = |k: usize, used: &[&Vec<(u32, u64)>], _: Parallel<'_>| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
             assert!(k != n / 2, "formation panics");
             let lead = schedule.leads[k];
             Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form, &|v| v)));
+        assert!(outcome.is_err());
+        // Review D2 M1: a panic inside `finish` (called from `release` after
+        // `form` succeeds) must unwind cleanly to the caller on 4 workers
+        // instead of hanging waiting workers on `changed`.
+        let form_ok = |k: usize, used: &[&Vec<(u32, u64)>], _: Parallel<'_>| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
+            let lead = schedule.leads[k];
+            Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
+        };
+        let finish_count = AtomicUsize::new(0);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            replay(&schedule, &keep, &four, 4, &form_ok, &|v| {
+                assert!(finish_count.fetch_add(1, Atomic::SeqCst) != 1, "finish panics");
+                v
+            })
+        }));
         assert!(outcome.is_err());
     }
 
