@@ -126,6 +126,49 @@ impl Fp {
     }
 }
 
+/// Montgomery arithmetic modulo p < 2^62 (R = 2^64), for the inner loops
+/// of the compiled trace replay: one 64 x 64 product and two 64-bit
+/// products per multiplication.
+#[derive(Clone, Copy, Debug)]
+struct Montgomery {
+    p: u64,
+    /// -p^-1 mod 2^64.
+    neg_inv: u64,
+    /// R^2 mod p.
+    r2: u64,
+}
+impl Montgomery {
+    fn new(p: u64) -> Self {
+        let mut inv: u64 = 1;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(p.wrapping_mul(inv)));
+        }
+        let r = ((1u128 << 64) % p as u128) as u64;
+        let r2 = ((r as u128 * r as u128) % p as u128) as u64;
+        Self {
+            p,
+            neg_inv: inv.wrapping_neg(),
+            r2,
+        }
+    }
+    /// a b R^-1 mod p.
+    #[inline(always)]
+    fn mul(self, a: u64, b: u64) -> u64 {
+        let t = a as u128 * b as u128;
+        let m = (t as u64).wrapping_mul(self.neg_inv);
+        let u = ((t + m as u128 * self.p as u128) >> 64) as u64;
+        if u >= self.p { u - self.p } else { u }
+    }
+    #[inline(always)]
+    fn to(self, a: u64) -> u64 {
+        self.mul(a, self.r2)
+    }
+    #[inline(always)]
+    fn from(self, a: u64) -> u64 {
+        self.mul(a, 1)
+    }
+}
+
 /// Deterministic splitmix64 stream.
 #[derive(Clone, Debug)]
 pub(crate) struct Rng(u64);
@@ -2261,6 +2304,7 @@ impl Compiled {
                 u.resize(self.u_columns.len(), 0);
             }
             let ok = self.eliminate(trace, f, polynomials, inverses, w, u);
+            let m = Montgomery::new(f.p);
             if !ok {
                 return None;
             }
@@ -2270,7 +2314,13 @@ impl Compiled {
                     .map(|indices| {
                         indices
                             .iter()
-                            .map(|&i| if i == ABSENT { 0 } else { u[i as usize] })
+                            .map(|&i| {
+                                if i == ABSENT {
+                                    0
+                                } else {
+                                    m.from(u[i as usize])
+                                }
+                            })
                             .collect()
                     })
                     .collect(),
@@ -2288,12 +2338,14 @@ impl Compiled {
         w: &mut [u64],
         u: &mut [u64],
     ) -> bool {
+        // Workspace and U values are in Montgomery form.
+        let m = Montgomery::new(f.p);
         for row in &self.rows {
             for &(column, numerator, denominator) in &trace.rows[row.source as usize] {
-                let v = f.mul(
+                let v = m.to(f.mul(
                     polynomials[numerator as usize],
                     inverses[denominator as usize],
-                );
+                ));
                 let x = &mut w[column as usize];
                 *x = f.add(*x, v);
             }
@@ -2308,16 +2360,17 @@ impl Compiled {
                 let (start, end) = (pivot_row.u.0 as usize, pivot_row.u.1 as usize);
                 for (j, value) in self.u_columns[start..end].iter().zip(&u[start..end]) {
                     let x = &mut w[*j as usize];
-                    *x = f.sub(*x, f.mul(factor, *value));
+                    *x = f.sub(*x, m.mul(factor, *value));
                 }
             }
             let v = w[row.pivot as usize];
             let ok = v != 0;
             if ok {
-                let inverse = f.inv(v);
+                // (v R)^-1 R^2 = v^-1 R: the inverse in Montgomery form.
+                let inverse = m.to(m.to(f.inv(v)));
                 let (start, end) = (row.u.0 as usize, row.u.1 as usize);
                 for i in start..end {
-                    u[i] = f.mul(w[self.u_columns[i] as usize], inverse);
+                    u[i] = m.mul(w[self.u_columns[i] as usize], inverse);
                 }
             }
             for &c in &self.clear[row.clear.0 as usize..row.clear.1 as usize] {

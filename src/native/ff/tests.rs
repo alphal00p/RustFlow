@@ -585,3 +585,32 @@ fn per_epsilon_prepared_flow_matches_the_exact_prepared_flow() {
         "{stages:?}"
     );
 }
+
+#[test]
+fn montgomery_multiplication_matches_u128_remainder() {
+    let mut rng = Rng::new(9);
+    for from in [
+        PROBE_PRIMES_FROM,
+        VERIFICATION_PRIMES_FROM,
+        RECONSTRUCTION_PRIMES_FROM,
+    ] {
+        for p in primes(from, 3) {
+            let m = Montgomery::new(p);
+            let edges = [0, 1, 2, p / 2, p - 2, p - 1];
+            let samples = (0..2000).map(|_| (rng.element(p), rng.element(p))).chain(
+                edges
+                    .iter()
+                    .flat_map(|a| edges.iter().map(move |b| (*a, *b))),
+            );
+            for (a, b) in samples {
+                let expected = ((a as u128 * b as u128) % p as u128) as u64;
+                assert_eq!(
+                    m.from(m.mul(m.to(a), m.to(b))),
+                    expected,
+                    "{a} * {b} mod {p}"
+                );
+                assert_eq!(m.from(m.to(a)), a);
+            }
+        }
+    }
+}
