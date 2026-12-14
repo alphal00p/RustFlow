@@ -313,7 +313,7 @@ takes bytes); `0` admits every phase at once. Without it the budget is
 `RUSTFLOW_MEMORY_BUDGET`: bytes, or a whole number with a `K`, `M` or `G`
 suffix (binary units; `KB` and `KiB` mean the same); `0` or `off` admits every
 phase at once. Without either, or if the variable is empty, the budget is
-512 MiB. The request wins when both are set; the variable is still checked,
+2 GiB. The request wins when both are set; the variable is still checked,
 and a value that is set but is not such a size (`1.5G`, `unlimited`) fails the
 fit when it starts with an error that names the variable, as an option that
 is not a size fails the request. Each fit has its own budget: two fits that

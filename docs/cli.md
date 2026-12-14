@@ -154,7 +154,7 @@ sets the memory budget the sample workers of a sampled fit share for their
 heavy phases: bytes, or a string such as `"512M"`, `"2G"` or `"off"` (the
 grammar of `RUSTFLOW_MEMORY_BUDGET`; `0` and `"off"` admit every phase at
 once). It wins over the environment variable, which must still be a size if
-it is set. Without either the budget is 512 MiB. It decides only when a phase
+it is set. Without either the budget is 2 GiB. It decides only when a phase
 runs, never a value, and it is not part of the identity of archived samples.
 The record writes the budget used as `epsilon_fit.memory_budget`
 (`{"bytes": ..., "source": "request" | "environment" | "default"}`); see

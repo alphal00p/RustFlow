@@ -56,12 +56,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The budget of a fit whose request and environment set none: at 16 workers the D186 and D187
-/// fits wait for it only rarely (their peaks are set by memory outside the
-/// governed phases, see `docs/usage.md`), and so does the five-loop D2948 at 20
-/// workers (4 to 8 of about 2,250 admissions waited, 2.3 to 2.8 s in all), while it still bounds how many
-/// heavy working sets overlap. See [`configured_budget`].
-pub(crate) const DEFAULT_BUDGET: usize = 512 << 20;
+/// The budget of a fit whose request and environment set none. At 16
+/// workers a five-loop fit holds more than 512 MiB in governed phases: on
+/// D1725 the finished infinity streams alone are charged 610 to 777 MiB, so
+/// under 512 MiB every phase ran alone (1,176 of 4,528 admissions waited,
+/// 1,183 s against 350 s at 4 GiB); at 2 GiB none waits (at most 1,805 MiB
+/// reserved, 363 s). The four-loop D186 and D187 never reserve 512 MiB (at
+/// most 430 and 171 MiB; 11 and 1 admissions waited under 512 MiB), so their
+/// peaks (614 to 636 MB and 324 to 330 MB) and values are the same under
+/// 512 MiB, 2 GiB and 4 GiB. It still
+/// bounds how many heavy working sets overlap. A default budget does not size
+/// the graph table or the kept envelope boxes (see
+/// `symbolic_dag::table_limits`). See [`configured_budget`].
+pub(crate) const DEFAULT_BUDGET: usize = 2 << 30;
 
 /// The environment variable that sets the budget of a request without
 /// [`crate::FlowOptions::memory_budget`]: bytes, or a number with a `K`, `M`

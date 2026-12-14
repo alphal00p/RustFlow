@@ -145,7 +145,7 @@ parts agree to 62 digits (beyond the 20 verified digits).
 ## Memory budget, shared graph table and front-end cache
 
 A fit's memory budget (the request's `memory_budget`, else
-`RUSTFLOW_MEMORY_BUDGET`, else 512 MiB) admits its heavy phases, and when the
+`RUSTFLOW_MEMORY_BUDGET`, else 2 GiB) admits its heavy phases, and when the
 request or the environment sets it below 4 GiB it also sizes the fit's table
 of shared symbolic graphs (`symbolic_dag::table_limits`): one concurrent raw
 search per 512 MiB of the budget (at least one, at most four) and a
