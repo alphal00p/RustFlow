@@ -367,3 +367,135 @@ fn paths_on_singular_surfaces_are_refused() {
     let pole = system(&["x"], &[&[&["1/(x*eps)"]]], &[]);
     assert!(ExactConnection::new(&pole, 1, 1, &RunContext::default()).is_err());
 }
+
+/// Fix 1: the restriction to a complex segment with one denominator per
+/// variable equals, entry by entry as exact Gaussian rationals, the one with
+/// the common denominator of all coordinates, for a moving coordinate with
+/// small denominators and a fixed one with the denominator `3 2^200`; a wrong
+/// scale exponent is caught by the same comparison.
+#[test]
+fn per_variable_denominators_match_the_common_denominator_exactly() {
+    let s = system(
+        &["x", "y"],
+        &[
+            &[
+                &["1/(x-y)", "x/(x^2+y+1)"],
+                &["eps*y/(x+2*y-3)^2", "(x+eps)/(y-eps)"],
+            ],
+            &[&["0", "0"], &["0", "0"]],
+        ],
+        &[],
+    );
+    let orders = 2;
+    let context = RunContext::default();
+    let connection = ExactConnection::new(&s, orders, 1, &context).unwrap();
+    let big = Rational::from(Integer::from(2).pow(200));
+    let y = (&q(1, 3) + &(&q(3, 1) / &big), &q(5, 1) / &big);
+    let start = [("x", (q(9, 2), q(1, 3))), ("y", y.clone())];
+    let end = [("x", (q(37, 5), q(-2, 7))), ("y", y)];
+    let ordered = |point: &[(&str, (Rational, Rational))]| {
+        connection
+            .variables
+            .iter()
+            .map(|variable| {
+                point
+                    .iter()
+                    .find(|(name, _)| symbol(name) == *variable)
+                    .unwrap()
+                    .1
+                    .clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let restrict = |common: bool| {
+        Segment::new_gaussian_scaled(
+            &connection,
+            &ordered(&start),
+            &ordered(&end),
+            orders,
+            common,
+            &context,
+        )
+        .unwrap()
+    };
+    let per_variable = restrict(false);
+    let common = restrict(true);
+    assert_ne!(per_variable.scales, common.scales);
+    // `i^imaginary constant prod_v q_v^(power_v) numerator(l) / prod factors(l)^n`.
+    let entry = |segment: &Segment<'_>, terms: std::ops::Range<usize>, l: &Rational| {
+        let (mut re, mut im) = (Rational::zero(), Rational::zero());
+        for index in terms {
+            let term = &connection.terms[index];
+            let numerator = &segment.numerators[index];
+            if numerator.coefficients.is_empty() && numerator.imaginary.is_empty() {
+                continue;
+            }
+            let mut factor = &term.constant.clone() * &segment.scale_rational(&numerator.power);
+            for &(f, power) in &term.denominator {
+                let value = line_value(&segment.factors[f], l);
+                for _ in 0..power {
+                    factor = &factor / &value;
+                }
+            }
+            let a = &factor * &line_value(&numerator.coefficients, l);
+            let b = &factor * &line_value(&numerator.imaginary, l);
+            let (a, b) = if term.imaginary {
+                (&Rational::zero() - &b, a)
+            } else {
+                (a, b)
+            };
+            re = &re + &a;
+            im = &im + &b;
+        }
+        (re, im)
+    };
+    let points = [(0, 1), (1, 3), (5, 7), (1, 1)].map(Rational::from);
+    let mut compared = 0;
+    for l in &points {
+        for position in &connection.positions {
+            if position.order >= orders {
+                continue;
+            }
+            let a = entry(&per_variable, position.terms.clone(), l);
+            let b = entry(&common, position.terms.clone(), l);
+            assert_eq!(
+                a, b,
+                "entry ({}, {}, {}) at {l}",
+                position.order, position.row, position.column
+            );
+            if !a.0.is_zero() || !a.1.is_zero() {
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 0);
+    // The per-variable restriction has the smaller integers.
+    let bits = |segment: &Segment<'_>| {
+        segment
+            .numerators
+            .iter()
+            .flat_map(|n| n.coefficients.iter().chain(&n.imaginary))
+            .map(|c| c.significant_bits() as u64)
+            .sum::<u64>()
+    };
+    assert!(bits(&per_variable) < bits(&common));
+    // Negative control: one wrong scale exponent changes an entry.
+    let mut wrong = restrict(false);
+    let index = wrong
+        .numerators
+        .iter()
+        .position(|n| !n.coefficients.is_empty() && !n.power.is_empty())
+        .unwrap();
+    wrong.numerators[index].power[0] += 1;
+    let position = connection
+        .positions
+        .iter()
+        .find(|position| position.terms.contains(&index))
+        .unwrap();
+    assert!(
+        points
+            .iter()
+            .any(|l| entry(&wrong, position.terms.clone(), l)
+                != entry(&per_variable, position.terms.clone(), l))
+    );
+}
