@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- `AlgebraicKernel::regular_endpoint`: the value at a singular end point of a solution holomorphic there (for one, the
+  regular part after a monodromy projection), from one chart summed at the end point with a geometric tail test and the
+  differential defect against the exact connection at the midpoint; `Error::Accuracy` for a singular component or a
+  nearer singular point. Connections without registered roots.
+- Algebraic kernel beyond 508 bits: the solution series of a chart from the row form `D_i Y_i' = sum_j P_ij Y_j` of a
+  rational connection, with 64 guard bits and a fallback to the dense recurrence when its sums cancel;
+  `KernelDiagnostics::row_form_expansions` and `row_form_fallbacks`.
+- Complex segments of the algebraic kernel are restricted with one denominator per variable (changed): a coordinate that
+  the path holds fixed, with a large denominator, enters every polynomial only to its own degree. The transported values
+  are unchanged to the last bit on the system measured (`docs/s251-p1-diagnosis.md`).
 - Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
   transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR,
   with shared-reference calls for concurrent use; the checked `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
