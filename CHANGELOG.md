@@ -10,6 +10,14 @@
   elimination stays at the working precision, and without extra digits nothing changes.
 
 ### Added
+- Pre-sample reduction plan cache (`PlanCache`, `FlowOptions::plan_cache`, `PlanCachedBackend`): every symbolic-epsilon
+  reduction of a `PreparedFlow` preparation, including the differential-closure rounds and every boundary flow, is
+  stored as soon as it completes and reused by later fits, restarts and retries. Entries are keyed by the complete
+  problem (family coefficients and masses, Gram matrix, signed target powers, numerator structure, auxiliary-mass mode
+  and deformation, conventions, engine and backend revision), compared in full on every read and revalidated
+  (digest, arity, target coverage, acyclic substitution graph with declared leaves, coefficient symbols). Invalid
+  entries are recomputed and replaced (`PlanCachePolicy::Recompute`) or reported (`PlanCachePolicy::Strict`);
+  reductions at a numerical epsilon are never cached.
 - Sector compaction (`SectorCompaction`, `solve_integrals_compacted`): integrals that vanish on some propagators are
   evaluated in a complete family of the propagators they use. A shift of the loop momenta by external momenta removes
   as many external momenta as possible, the remaining directions become new external momenta with Gram matrix
