@@ -620,7 +620,9 @@ pub struct RegularEndpoint {
     /// the series, summed beyond the order. An a posteriori estimate under the
     /// assumption that the coefficients keep decaying at least as fast as over
     /// the last half; zero where it is below the binary64 range, see
-    /// [`Self::tail_error_log2`].
+    /// [`Self::tail_error_log2`]. Of a component whose coefficients of the last
+    /// quarter all lie below its noise floor (see [`Self::floor_limited`]), the
+    /// sum of `order + 1` more coefficients as large as the largest of them.
     pub tail_error: f64,
     /// `log2` of [`Self::tail_error`], without underflow.
     pub tail_error_log2: f64,
@@ -638,6 +640,15 @@ pub struct RegularEndpoint {
     /// Guard bits of the row form beyond `working_bits`: more than
     /// [`GUARD_BITS`] where its sums cancelled beyond those.
     pub guard_bits: u32,
+    /// Components whose coefficients of the last quarter all lie below
+    /// `2^-(bits + log2(order + 1) + 8)` relative to `max(1, |value|)`, where
+    /// their decay is no longer measured: the floor of the errors of the
+    /// coefficients at the source, carried into the series, and of the
+    /// rounding. A solution holomorphic at the destination only up to such
+    /// errors (for example after a monodromy projection) has coefficients that
+    /// decay to this floor and stay there; their remainder is estimated as
+    /// `order + 1` more coefficients at the floor instead of a geometric tail.
+    pub floor_limited: usize,
 }
 
 impl AlgebraicKernel {
@@ -654,7 +665,8 @@ impl AlgebraicKernel {
     /// singular point at which the solution is not holomorphic, so the call
     /// fails with [`Error::Accuracy`] unless the coefficients decay
     /// geometrically and the remainder after `order` terms lies below the
-    /// precision of `p` on the scale `max(1, |value|)`: a solution with a
+    /// precision of `p` on the scale `max(1, |value|)`, or reach the noise
+    /// floor of [`RegularEndpoint::floor_limited`]: a solution with a
     /// nonzero singular component at the destination, or a singular point
     /// nearer than the destination, fails this tail test. The Taylor polynomial
     /// must also satisfy the exact connection at the segment's midpoint.
@@ -813,6 +825,8 @@ impl AlgebraicKernel {
         let carried = propagated_errors(&layout, &rows, order, &input);
         let mut value_errors = vec![vec![0.0_f64; n]; count];
         let (mut tail_log2, mut convergence_ratio) = (f64::NEG_INFINITY, 0.0_f64);
+        let mut floor_limited = 0;
+        let terms = ((order + 1) as f64).log2();
         let mut result = Vec::with_capacity(count);
         for e in 0..count {
             let mut order_values = Vec::with_capacity(n);
@@ -834,7 +848,15 @@ impl AlgebraicKernel {
                 let early = largest(half..half + quarter);
                 let late = largest(half + quarter..order + 1);
                 let mut own_rest = f64::NEG_INFINITY;
-                if early > f64::NEG_INFINITY || late > f64::NEG_INFINITY {
+                // Below the floor, as many more coefficients as the series has
+                // stay 8 bits below the precision.
+                let floor = scale.log2() - f64::from(p.bits) - terms - 8.0;
+                let at_floor = late > f64::NEG_INFINITY && late <= floor;
+                if at_floor {
+                    floor_limited += 1;
+                    own_rest = late + terms - scale.log2();
+                    tail_log2 = tail_log2.max(own_rest);
+                } else if early > f64::NEG_INFINITY || late > f64::NEG_INFINITY {
                     // log2 of the decay per order.
                     let decay = if early > f64::NEG_INFINITY {
                         (late - early) / (order + 1 - half - quarter) as f64
@@ -875,6 +897,9 @@ impl AlgebraicKernel {
                     let ratio = (late / early).powf(1.0 / (order + 1 - half - quarter) as f64);
                     carried_sum += if ratio < 1.0 {
                         last * ratio / (1.0 - ratio)
+                    } else if at_floor {
+                        // As for the coefficients at the floor.
+                        last * (order + 1) as f64
                     } else {
                         f64::INFINITY
                     };
@@ -977,6 +1002,7 @@ impl AlgebraicKernel {
             order,
             working_bits: p.bits,
             guard_bits: guard,
+            floor_limited,
         })
     }
 }

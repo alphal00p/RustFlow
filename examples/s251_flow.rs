@@ -779,6 +779,7 @@ fn endpoint(
         "tail_error": result.tail_error,
         "tail_error_log2": result.tail_error_log2,
         "guard_bits": result.guard_bits,
+        "floor_limited": result.floor_limited,
         "convergence_ratio": result.convergence_ratio,
         "midpoint_defect": result.midpoint_defect,
     });

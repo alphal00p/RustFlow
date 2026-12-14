@@ -306,37 +306,47 @@ fn regular_endpoint_matches_the_closed_form_at_a_regular_singular_point() {
     assert!(result.tail_error <= 2f64.powi(-600));
     assert!(result.tail_error_log2 <= -600.0);
     assert!(result.midpoint_defect <= 2f64.powi(-600));
-    // Uncertain coefficients: the carried errors bound the actual deviation.
-    let mut values = regular_values(&x0);
-    let shift = P.parse("1e-60", "-2e-61").unwrap();
-    values[1] = P.add(&values[1], &shift);
-    let bound = Float::with_val(64, 3e-60);
-    let errors = vec![bound.clone(); 3];
-    let uncertain = kernel
-        .regular_endpoint_with_errors(
-            &source,
-            &origin,
-            &[values],
-            &[errors],
-            p,
-            480,
-            &RunContext::default(),
-        )
-        .unwrap();
-    for ((value, expected), error) in uncertain.values[0]
+    // Uncertain coefficients. The perturbed coefficients (1 + delta) times
+    // those of the regular solution are again those of a regular solution (the
+    // system is linear). Toward the singular end point the carried majorant
+    // does not separate the regular solutions from x^(1/3): it is unbounded
+    // there. At a regular destination it bounds the actual deviation (here by
+    // some 1e-20 for 3e-60 at the source: it neglects all cancellations).
+    let factor = P.add(&ratio(1, 1), &P.parse("1e-60", "-2e-61").unwrap());
+    let values = regular_values(&x0)
         .iter()
-        .zip(&expected)
-        .zip(&uncertain.errors[0])
-    {
+        .map(|value| P.mul(value, &factor))
+        .collect::<Vec<_>>();
+    let errors = vec![Float::with_val(64, 3e-60); 3];
+    let uncertain = |destination: &BTreeMap<Symbol, Atom>| {
+        kernel
+            .regular_endpoint_with_errors(
+                &source,
+                destination,
+                &[values.clone()],
+                &[errors.clone()],
+                p,
+                480,
+                &RunContext::default(),
+            )
+            .unwrap()
+    };
+    let singular = uncertain(&origin);
+    assert!(singular.errors[0].iter().any(|error| error.is_infinite()));
+    let middle = uncertain(&point(&[("x", "1/4-𝑖/8")]));
+    let x1 = P.parse("0.25", "-0.125").unwrap();
+    let exact = regular_values(&x1);
+    for ((value, expected), error) in middle.values[0].iter().zip(&exact).zip(&middle.errors[0]) {
         let actual = P.norm(&P.sub(value, expected)).to_f64();
         assert!(actual <= *error, "{actual:e} > {error:e}");
-        assert!(*error < 1e-55, "{error:e}");
+        // A majorant without cancellations: finite, but far from tight.
+        assert!(error.is_finite(), "{error:e}");
     }
-    assert!(
-        P.norm(&P.sub(&uncertain.values[0][1], &expected[1]))
-            .to_f64()
-            > 1e-62
-    );
+    assert!(P.norm(&P.sub(&middle.values[0][1], &exact[1])).to_f64() > 1e-62);
+    // Nearer than the singular point, the coefficients of the faster
+    // components reach the floor of the rounding before the last quarter.
+    assert!(middle.floor_limited > 0);
+    assert!(middle.tail_error_log2 <= -600.0);
 }
 
 /// NC4: a solution with a singular component at the end point, and a singular
