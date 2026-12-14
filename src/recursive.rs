@@ -3,8 +3,9 @@ use crate::boundary::{BoundaryProvider, LeadingBoundary, OneLoopBoundary, Region
 use crate::frobenius::FrobeniusBasis;
 use crate::*;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 use symbolica::prelude::*;
 
@@ -22,8 +23,136 @@ pub trait TerminalProvider: Send + Sync {
 
 #[derive(Default)]
 struct Memo {
-    flows: BTreeMap<String, Arc<PreparedFlow>>,
+    flows: BTreeMap<String, Arc<FlowSlot<PreparedFlow>>>,
     values: BTreeMap<String, ComplexFloat>,
+    statistics: BoundaryFlowStatistics,
+}
+
+/// How often the recursive boundary prepared (reduced) an auxiliary-mass
+/// flow and how often it reused one. Epsilon samples, refinements and
+/// boundary children share prepared flows whose reduction does not depend on
+/// the sample, so for `sampled_reduction = false` every boundary family is
+/// reduced once per distinct key, also when samples run in parallel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoundaryFlowStatistics {
+    /// Flows built and stored for later requests.
+    pub prepared: usize,
+    /// Requests served by a stored flow, including after waiting for it.
+    pub reused: usize,
+    /// Requests that waited for another thread to finish the same flow.
+    pub waited: usize,
+    /// Flows built again by a thread that was itself preparing a flow when
+    /// it reached a key under construction (a work-stealing rayon join).
+    /// Such a thread never waits, so preparations cannot wait on each other.
+    pub duplicated: usize,
+}
+
+/// One value built at most once by the first thread that asks for it;
+/// concurrent requests for the same key wait for that thread.
+struct FlowSlot<T> {
+    state: Mutex<SlotState<T>>,
+    ready: Condvar,
+}
+
+enum SlotState<T> {
+    Empty,
+    Building,
+    Ready(Arc<T>),
+}
+
+impl<T> Default for FlowSlot<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(SlotState::Empty),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotOutcome {
+    Prepared,
+    Reused { waited: bool },
+    Duplicated,
+}
+
+thread_local! {
+    /// Number of slot preparations running on this thread's stack.
+    static PREPARING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Marks a preparation on this thread; resets an unfinished slot (error or
+/// panic) to empty and wakes its waiters, one of which then builds it.
+struct Preparation<'a, T> {
+    slot: &'a FlowSlot<T>,
+    finished: bool,
+}
+
+impl<'a, T> Preparation<'a, T> {
+    fn start(slot: &'a FlowSlot<T>) -> Self {
+        PREPARING.with(|n| n.set(n.get() + 1));
+        Self {
+            slot,
+            finished: false,
+        }
+    }
+}
+
+impl<T> Drop for Preparation<'_, T> {
+    fn drop(&mut self) {
+        PREPARING.with(|n| n.set(n.get() - 1));
+        if !self.finished {
+            let mut state = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *state = SlotState::Empty;
+            self.slot.ready.notify_all();
+        }
+    }
+}
+
+impl<T> FlowSlot<T> {
+    /// The stored value, or the value built by `build`. Only a thread that
+    /// is not itself inside a preparation waits for another thread's build,
+    /// so no wait cycle can form (preparation never waits); a nested request
+    /// builds its own copy instead. A failed build is not stored: the next
+    /// request (or a waiter) builds again and reports its own error.
+    fn get_or_prepare(&self, build: impl FnOnce() -> Result<T>) -> Result<(Arc<T>, SlotOutcome)> {
+        let mut waited = false;
+        let mut state = self.state.lock().map_err(memo_error)?;
+        loop {
+            match &*state {
+                SlotState::Ready(value) => {
+                    return Ok((value.clone(), SlotOutcome::Reused { waited }));
+                }
+                SlotState::Building if PREPARING.with(Cell::get) == 0 => {
+                    waited = true;
+                    state = self.ready.wait(state).map_err(memo_error)?;
+                }
+                SlotState::Building => {
+                    drop(state);
+                    // Not stored: the slot stays with its owner.
+                    let mut preparing = Preparation::start(self);
+                    preparing.finished = true;
+                    return Ok((Arc::new(build()?), SlotOutcome::Duplicated));
+                }
+                SlotState::Empty => {
+                    *state = SlotState::Building;
+                    break;
+                }
+            }
+        }
+        drop(state);
+        let mut preparation = Preparation::start(self);
+        let value = Arc::new(build()?);
+        let mut state = self.state.lock().map_err(memo_error)?;
+        *state = SlotState::Ready(value.clone());
+        preparation.finished = true;
+        self.ready.notify_all();
+        Ok((value, SlotOutcome::Prepared))
+    }
 }
 
 /// Automatic boundary provider. All recursive children share symbolic and
@@ -52,6 +181,10 @@ impl<'a> RecursiveBoundary<'a> {
             terminal: None,
             vacuum_ft: Arc::new(crate::ft::FtEvaluator::new(backend, context)),
         }
+    }
+    /// Prepared-flow counters of this provider and all its children.
+    pub fn flow_statistics(&self) -> Result<BoundaryFlowStatistics> {
+        Ok(self.memo.lock().map_err(memo_error)?.statistics)
     }
     pub fn with_terminal(mut self, terminal: &'a dyn TerminalProvider) -> Self {
         self.terminal = Some(terminal);
@@ -226,24 +359,27 @@ impl<'a> RecursiveBoundary<'a> {
                 .collect::<Vec<_>>();
             // PreparedFlow stores a reduction for each target. A family-only
             // cache key would accidentally reuse another target's projection.
+            // The family key fixes the kinematics, masses and propagators;
+            // the remaining fields are every option the preparation reads.
+            // Without sampled reduction the flow keeps epsilon symbolic and is
+            // shared by every sample, refinement and precision.
             let mut key = format!(
-                "{family_key}:{placement:?}:{targets:?}:{}:{}",
-                options.skip_reduction, options.refine_basis
+                "{family_key}:{placement:?}:{targets:?}:{}:{}:{}",
+                options.skip_reduction, options.refine_basis, options.dimension
             );
             if sampled {
                 key.push_str(&format!(":epsilon={epsilon}"));
             }
-            let cached = self
+            let slot = self
                 .memo
                 .lock()
                 .map_err(memo_error)?
                 .flows
-                .get(&key)
-                .cloned();
-            let prepared = if let Some(v) = cached {
-                v
-            } else {
-                let v = Arc::new(if sampled {
+                .entry(key)
+                .or_default()
+                .clone();
+            let (prepared, outcome) = slot.get_or_prepare(|| {
+                if sampled {
                     PreparedFlow::new_at_epsilon(
                         family,
                         &targets,
@@ -252,7 +388,7 @@ impl<'a> RecursiveBoundary<'a> {
                         &options,
                         self.context,
                         epsilon,
-                    )?
+                    )
                 } else {
                     PreparedFlow::new(
                         family,
@@ -261,15 +397,14 @@ impl<'a> RecursiveBoundary<'a> {
                         self.backend,
                         &options,
                         self.context,
-                    )?
-                });
-                self.memo
-                    .lock()
-                    .map_err(memo_error)?
-                    .flows
-                    .insert(key, v.clone());
-                v
-            };
+                    )
+                }
+            })?;
+            self.memo
+                .lock()
+                .map_err(memo_error)?
+                .statistics
+                .record(outcome);
             // One ancestry frame per recursive solve, regardless of batch size.
             let child = self.child(
                 requests
@@ -300,6 +435,19 @@ impl<'a> RecursiveBoundary<'a> {
                     .ok_or_else(|| Error::Numerical("missing boundary batch result".into()))
             })
             .collect()
+    }
+}
+
+impl BoundaryFlowStatistics {
+    fn record(&mut self, outcome: SlotOutcome) {
+        match outcome {
+            SlotOutcome::Prepared => self.prepared += 1,
+            SlotOutcome::Reused { waited } => {
+                self.reused += 1;
+                self.waited += usize::from(waited);
+            }
+            SlotOutcome::Duplicated => self.duplicated += 1,
+        }
     }
 }
 
@@ -746,5 +894,293 @@ mod arithmetic_guard_tests {
         };
         let p = Precision::decimal(60).unwrap();
         assert!(boundary_accuracy(&huge, p).bits >= Precision::decimal(1).unwrap().bits);
+    }
+}
+
+#[cfg(test)]
+mod flow_cache_tests {
+    use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn concurrent_requests_build_once_and_share_the_value() {
+        let slot = FlowSlot::<usize>::default();
+        let builds = AtomicUsize::new(0);
+        let barrier = Barrier::new(8);
+        let outcomes = std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        slot.get_or_prepare(|| {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            Ok(42)
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(outcomes.iter().all(|(v, _)| **v == 42));
+        let prepared = outcomes
+            .iter()
+            .filter(|(_, o)| *o == SlotOutcome::Prepared)
+            .count();
+        let reused = outcomes
+            .iter()
+            .filter(|(_, o)| matches!(o, SlotOutcome::Reused { .. }))
+            .count();
+        assert_eq!((prepared, reused), (1, 7));
+    }
+
+    #[test]
+    fn a_request_inside_a_preparation_builds_instead_of_waiting() {
+        // A work-stealing join can run a sample on the thread that prepares
+        // the same flow. Waiting there would deadlock; it builds a copy.
+        let slot = FlowSlot::<usize>::default();
+        let (outer, outcome) = slot
+            .get_or_prepare(|| {
+                let (inner, outcome) = slot.get_or_prepare(|| Ok(7))?;
+                assert_eq!((*inner, outcome), (7, SlotOutcome::Duplicated));
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!((*outer, outcome), (1, SlotOutcome::Prepared));
+        // The owner's value is the stored one.
+        let (again, outcome) = slot.get_or_prepare(|| Ok(99)).unwrap();
+        assert_eq!(
+            (*again, outcome),
+            (1, SlotOutcome::Reused { waited: false })
+        );
+        assert_eq!(PREPARING.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn failed_or_panicking_builds_are_not_stored() {
+        let slot = FlowSlot::<usize>::default();
+        assert!(
+            slot.get_or_prepare(|| Err(Error::Numerical("first".into())))
+                .is_err()
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot.get_or_prepare(|| -> Result<usize> { panic!("second") })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(PREPARING.with(Cell::get), 0);
+        let (value, outcome) = slot.get_or_prepare(|| Ok(3)).unwrap();
+        assert_eq!((*value, outcome), (3, SlotOutcome::Prepared));
+    }
+
+    #[test]
+    fn waiters_take_over_after_a_failed_build() {
+        let slot = FlowSlot::<usize>::default();
+        let builds = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+        let results = std::thread::scope(|scope| {
+            let handles = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        slot.get_or_prepare(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            if builds.fetch_add(1, Ordering::SeqCst) == 0 {
+                                Err(Error::Numerical("first build fails".into()))
+                            } else {
+                                Ok(5)
+                            }
+                        })
+                        .map(|(v, _)| *v)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        // One failure reported; the others are served by one second build.
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+        assert!(results.iter().flatten().all(|&v| v == 5));
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "automatic")]
+    mod boundary {
+        use super::*;
+
+        /// One-loop bubble, p^2 = s, masses m1^2 and m2^2.
+        fn bubble(s: (i64, i64), m1: i64, m2: i64) -> IntegralFamily {
+            let gram = vec![vec![Atom::num(s)]];
+            IntegralFamily {
+                name: "cache_bubble".into(),
+                loops: vec!["k".into()],
+                external: vec!["p".into()],
+                propagators: vec![
+                    Propagator::quadratic(&[1], &[0], Atom::num(m1), &gram).unwrap(),
+                    Propagator::quadratic(&[1], &[1], Atom::num(m2), &gram).unwrap(),
+                ],
+                external_gram: gram,
+                physical_propagators: 2,
+                epsilon: symbol!("cache_bubble_eps"),
+                dimension: 4,
+            }
+        }
+
+        fn text(v: &ComplexFloat) -> String {
+            format!("{} {}", v.re, v.im)
+        }
+
+        #[test]
+        fn parallel_samples_share_one_boundary_reduction_bit_exactly() {
+            let backend = crate::RustRedBackend::default();
+            let context = RunContext::default();
+            let options = FlowOptions {
+                sampled_reduction: false,
+                ..FlowOptions::default()
+            };
+            let p = Precision::decimal(options.digits + options.guard_digits).unwrap();
+            let family = bubble((1, 3), 1, 1);
+            let target = Integral(vec![1, 1]);
+            let samples = (0..8)
+                .map(|k| Rational::from((1, 97 + 2 * k as i64)))
+                .collect::<Vec<_>>();
+            // Reference: an independent provider (and reduction) per sample.
+            let reference = samples
+                .iter()
+                .map(|eps| {
+                    RecursiveBoundary::new(&backend, &options, &context)
+                        .evaluate(&family, &target, eps, p)
+                        .map(|v| text(&v))
+                })
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let shared = RecursiveBoundary::new(&backend, &options, &context);
+            let barrier = Barrier::new(samples.len());
+            let values = std::thread::scope(|scope| {
+                let handles = samples
+                    .iter()
+                    .map(|eps| {
+                        let (shared, barrier, family, target) =
+                            (&shared, &barrier, &family, &target);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            shared.evaluate(family, target, eps, p).map(|v| text(&v))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Result<Vec<_>>>()
+            })
+            .unwrap();
+            assert_eq!(values, reference);
+            let statistics = shared.flow_statistics().unwrap();
+            assert_eq!(statistics.prepared, 1, "{statistics:?}");
+            assert_eq!(statistics.reused, samples.len() - 1, "{statistics:?}");
+            assert_eq!(statistics.duplicated, 0, "{statistics:?}");
+        }
+
+        #[test]
+        fn changed_kinematics_powers_or_masses_prepare_new_flows() {
+            let backend = crate::RustRedBackend::default();
+            let context = RunContext::default();
+            let options = FlowOptions {
+                sampled_reduction: false,
+                ..FlowOptions::default()
+            };
+            let p = Precision::decimal(options.digits + options.guard_digits).unwrap();
+            let boundary = RecursiveBoundary::new(&backend, &options, &context);
+            let eps = [Rational::from((1, 101)), Rational::from((1, 103))];
+            let base = bubble((1, 3), 1, 1);
+            let one = Integral(vec![1, 1]);
+            let prepared = |b: &RecursiveBoundary| b.flow_statistics().unwrap().prepared;
+            let first = boundary.evaluate(&base, &one, &eps[0], p).unwrap();
+            assert_eq!(prepared(&boundary), 1);
+            // Same family and target at another epsilon: shared.
+            boundary.evaluate(&base, &one, &eps[1], p).unwrap();
+            assert_eq!(prepared(&boundary), 1);
+            // Negative controls: each change needs its own reduction.
+            let s = boundary
+                .evaluate(&bubble((1, 5), 1, 1), &one, &eps[0], p)
+                .unwrap();
+            assert_eq!(prepared(&boundary), 2, "changed kinematics");
+            let power = boundary
+                .evaluate(&base, &Integral(vec![2, 1]), &eps[0], p)
+                .unwrap();
+            assert_eq!(prepared(&boundary), 3, "changed powers");
+            let mass = boundary
+                .evaluate(&bubble((1, 3), 1, 2), &one, &eps[0], p)
+                .unwrap();
+            assert_eq!(prepared(&boundary), 4, "changed masses");
+            for other in [&s, &power, &mass] {
+                assert_ne!(text(other), text(&first));
+            }
+            // And the original key is still served without a reduction.
+            let again = boundary.evaluate(&base, &one, &eps[1], p).unwrap();
+            assert_eq!(prepared(&boundary), 4);
+            let fresh = RecursiveBoundary::new(&backend, &options, &context)
+                .evaluate(&base, &one, &eps[1], p)
+                .unwrap();
+            assert_eq!(text(&again), text(&fresh));
+        }
+
+        #[test]
+        fn sampled_reduction_keys_flows_by_epsilon() {
+            let backend = crate::RustRedBackend::default();
+            let context = RunContext::default();
+            let options = FlowOptions {
+                sampled_reduction: true,
+                ..FlowOptions::default()
+            };
+            let p = Precision::decimal(options.digits + options.guard_digits).unwrap();
+            let boundary = RecursiveBoundary::new(&backend, &options, &context);
+            // Two loops are needed for a sampled reduction: a sunrise with
+            // one massive line keeps a nonvacuum boundary family.
+            let gram = vec![vec![Atom::num((1, 2))]];
+            let family = IntegralFamily {
+                name: "cache_sunrise".into(),
+                loops: vec!["l1".into(), "l2".into()],
+                external: vec!["p".into()],
+                propagators: [
+                    ([1, 0], [0], 1),
+                    ([0, 1], [0], 0),
+                    ([1, 1], [1], 0),
+                    ([1, 0], [-1], 0),
+                    ([0, 1], [-1], 0),
+                ]
+                .iter()
+                .map(|(l, e, m)| Propagator::quadratic(l, e, Atom::num(*m), &gram).unwrap())
+                .collect(),
+                external_gram: gram,
+                physical_propagators: 3,
+                epsilon: symbol!("cache_sunrise_eps"),
+                dimension: 4,
+            };
+            let target = Integral(vec![1, 1, 1, 0, 0]);
+            boundary
+                .evaluate(&family, &target, &Rational::from((1, 101)), p)
+                .unwrap();
+            let after_one = prepared_count(&boundary);
+            boundary
+                .evaluate(&family, &target, &Rational::from((1, 103)), p)
+                .unwrap();
+            // The two-loop flow of the second sample is new (epsilon is in
+            // its key); one-loop children keep symbolic epsilon and are shared.
+            assert!(prepared_count(&boundary) > after_one);
+        }
+
+        fn prepared_count(b: &RecursiveBoundary) -> usize {
+            b.flow_statistics().unwrap().prepared
+        }
     }
 }
