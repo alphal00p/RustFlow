@@ -130,6 +130,14 @@ pub struct RustRedBackend {
     /// Save completed batches at this interval, and on cancellation or search
     /// completion. Zero saves after every analytic rule or native batch.
     pub checkpoint_interval: std::time::Duration,
+    /// Finite-field setup: keep RustRed's union pivot traces unreplayed,
+    /// compose the substitution DAG over word-size primes and reconstruct
+    /// only the requested root coefficients (at most two coefficient
+    /// variables, including epsilon when symbolic). Every reconstruction must
+    /// reproduce fresh replays at unused primes. Uncut, unseeded,
+    /// checkpoint-free factorized reductions only; others fall back to the
+    /// exact path. Opt-in while benchmarked.
+    pub ff_setup: bool,
 }
 impl Default for RustRedBackend {
     fn default() -> Self {
@@ -147,6 +155,7 @@ impl Default for RustRedBackend {
             symmetry_rules: false,
             checkpoints: None,
             checkpoint_interval: std::time::Duration::from_secs(60),
+            ff_setup: false,
         }
     }
 }
@@ -203,6 +212,9 @@ impl ReductionBackend for RustRedBackend {
                 ":backward-frontier-v1={}",
                 self.max_backward_frontier
             ));
+        }
+        if self.ff_setup {
+            identity.push_str(":ff-setup-v1");
         }
         identity
     }
@@ -307,6 +319,47 @@ impl RustRedBackend {
             } else {
                 family
             };
+            let ff_free = (self.ff_setup
+                && cuts.is_none()
+                && resolved_seed.is_none()
+                && provider.is_none()
+                && self.checkpoints.is_none())
+            .then(|| {
+                let epsilon_atom = Atom::var(family.epsilon);
+                let mut free = converted
+                    .reverse
+                    .values()
+                    .filter(|a| **a != epsilon_atom)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if epsilon.is_none() && converted.reverse.values().any(|a| *a == epsilon_atom) {
+                    free.insert(0, epsilon_atom);
+                }
+                free
+            });
+            if let Some(free) = ff_free {
+                match crate::native::reduce(
+                    &converted,
+                    original,
+                    &dimension,
+                    &targets,
+                    self,
+                    context,
+                    cuts,
+                    None,
+                    None,
+                    Some(free),
+                ) {
+                    Err(Error::Unsupported(message))
+                        if message.starts_with(crate::native::ff::FF_UNSUPPORTED) =>
+                    {
+                        context.emit(Progress::Stage {
+                            name: format!("{message}; exact native setup"),
+                        })?;
+                    }
+                    result => return result,
+                }
+            }
             return crate::native::reduce(
                 &converted,
                 original,
@@ -317,6 +370,7 @@ impl RustRedBackend {
                 cuts,
                 resolved_seed.as_ref(),
                 provider,
+                None,
             );
         }
         let cut_constraint = if let Some(cuts) = cuts {
