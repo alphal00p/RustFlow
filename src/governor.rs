@@ -615,6 +615,13 @@ pub(crate) mod estimate {
         )
     }
 
+    /// What a streamed basis still holds once its stream has finished:
+    /// `values` coefficient values (its kept values and, when it is
+    /// matched, its digest), without the running column.
+    pub(crate) fn retained(values: u128, p: Precision) -> usize {
+        bytes(values.saturating_mul(complex(p)))
+    }
+
     /// Compiling `matrix`: its exact polynomial rows (about four times the
     /// expressions' storage while they are put over common denominators)
     /// and their values at `p`, a few per entry.

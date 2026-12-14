@@ -940,9 +940,37 @@ impl PreparedFlow {
                     ensure_generic_indicial(basis, &parameters)
                 },
             )?;
-            *retained_charge.borrow_mut() = admitted
-                .filter(|_| streamed.is_some())
-                .map(crate::governor::Reservation::into_charge);
+            // The stream was admitted for everything it may keep; once it
+            // has finished, charge only what it holds while the flow goes on:
+            // the kept coefficients and, when matched, the digest (about
+            // three quarters of the estimate on five-loop boundaries).
+            *retained_charge.borrow_mut() = match (admitted, &streamed) {
+                (Some(mut reservation), Some((kept, outer))) => {
+                    let orders = options.series_order + 1;
+                    let stored = kept.values() as u128;
+                    let digest = if matched { outer.digest.held_values() } else { 0 };
+                    let held = crate::governor::estimate::retained(stored.saturating_add(digest), precision);
+                    crate::ode::transport_trace::record("retained_stream", || {
+                        serde_json::json!({
+                            "masters": n,
+                            "orders": orders,
+                            "columns": kept.columns(),
+                            "bits": precision.bits,
+                            "matched": matched,
+                            "estimated_values": retention.kept_values(n, orders).to_string(),
+                            "stored_values": stored.to_string(),
+                            "digest_values": digest.to_string(),
+                            "admitted_bytes": reservation.bytes(),
+                            "charged_bytes": held.min(reservation.bytes()),
+                        })
+                    });
+                    if held < reservation.bytes() {
+                        reservation.resize(held);
+                    }
+                    Some(reservation.into_charge())
+                }
+                _ => None,
+            };
             Ok(streamed.map(|(kept, outer)| {
                 if matched {
                     *streamed_outer.borrow_mut() = Some(outer);

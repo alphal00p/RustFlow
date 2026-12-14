@@ -401,8 +401,9 @@ impl RetainedBasis {
         self.missed.set(true);
     }
 
-    /// The number of coefficient values held.
-    #[cfg(test)]
+    /// The number of coefficient values held (the dense orders and the
+    /// kept nonzero coefficients of the later orders). With one log power,
+    /// [`Retention::kept_values`] bounds it.
     pub(crate) fn values(&self) -> usize {
         self.columns
             .iter()
@@ -654,6 +655,25 @@ impl ColumnDefect {
 }
 
 impl Digest {
+    /// The prefix values and the per-column point and defect states it
+    /// holds, counted in complex values (a state's running sums are counted
+    /// for every component).
+    pub(crate) fn held_values(&self) -> u128 {
+        let prefix = self.prefix.iter().flatten().flatten().map(Vec::len).sum::<usize>() as u128;
+        let n = self.n as u128;
+        let points = self
+            .points
+            .iter()
+            .map(|point| point.columns.iter().flatten().count() as u128 * (2 * n + 1))
+            .sum::<u128>();
+        let defects = self
+            .defects
+            .iter()
+            .map(|defect| defect.columns.iter().flatten().count() as u128 * (4 * n + 6))
+            .sum::<u128>();
+        prefix + points + defects
+    }
+
     /// A digest of a basis with these column `exponents` (lifted as its
     /// consumers read them), keeping the first `prefix_orders` orders.
     pub(crate) fn new(

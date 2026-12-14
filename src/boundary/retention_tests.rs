@@ -89,7 +89,12 @@ fn retained_bases_plan_and_match_as_the_full_basis() {
         let max_half_order = rng.next(12) as usize;
         let exponents = basis.columns.iter().map(|c| c.exponent.clone()).collect::<Vec<_>>();
         let retention = region_retention(&exponents, &powers, max_half_order);
+        let estimate = retention.kept_values(n, orders);
         let kept = retained_of(&basis, retention);
+        // The stream is admitted for `estimate` values per log power and
+        // charged, once finished, for what it holds.
+        let logs = basis.columns.iter().map(|c| c.coefficients[0].len()).max().unwrap() as u128;
+        assert!(kept.values() as u128 <= estimate * logs, "case {case}: {} > {estimate}·{logs}", kept.values());
         let total: usize = basis.columns.iter().flat_map(|c| &c.coefficients).flatten().map(Vec::len).sum();
         if kept.values() < total {
             smaller += 1;
