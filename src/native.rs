@@ -1,6 +1,7 @@
 //! Runtime orchestration of RustRed's native exact sector solver with a
 //! factorized coefficient field. Source derivation, zero certificates, seed
 //! search and exact replay remain entirely in RustRed.
+pub(crate) mod ff;
 mod parametric;
 mod symmetry;
 
@@ -28,6 +29,7 @@ pub(crate) fn reduce(
     cuts: Option<&crate::cuts::CutFamily>,
     seed: Option<&crate::reduction::ResolvedIdentityBank>,
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
+    ff_free: Option<Vec<Atom>>,
 ) -> Result<Reduction> {
     let cut_options;
     let options = if cuts.is_some() {
@@ -43,7 +45,9 @@ pub(crate) fn reduce(
     };
     rustred::dispatch_arity!(
         family.family.denominator_count(),
-        solve(family, original, dimension, targets, options, context, cuts, seed, provider),
+        solve(
+            family, original, dimension, targets, options, context, cuts, seed, provider, ff_free
+        ),
         n => Err(Error::Unsupported(format!(
             "native runtime was compiled for {:?} scalar-product slots; received {n}",
             rustred::compiled_runtime_arities()
@@ -332,7 +336,20 @@ fn solve<const N: usize>(
     cuts: Option<&crate::cuts::CutFamily>,
     seed: Option<&crate::reduction::ResolvedIdentityBank>,
     provider: Option<&dyn crate::reduction::NativeIdentityProvider>,
+    ff_free: Option<Vec<Atom>>,
 ) -> Result<Reduction> {
+    // Finite-field setup (RustRedBackend::ff_setup): union traces stay
+    // unreplayed, frontiers and root expansions come from replays over Z/p.
+    let mut ff = ff_free
+        .map(|free| {
+            let digest = blake3::hash(
+                format!("ff-setup-v1:{:?}:{targets:?}", family.family.fingerprint()).as_bytes(),
+            );
+            let seed = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
+            ff::FfReduction::new(free, seed)
+        })
+        .transpose()?;
+    let ff_inputs = ff.as_ref().map(|ff| (ff.free().to_vec(), ff.seed(1)));
     let mut pending = targets
         .iter()
         .map(|t| {
@@ -979,16 +996,32 @@ fn solve<const N: usize>(
                     })?;
                     // A progress callback may request cancellation itself.
                     context.cancellation.check()?;
+                    let search = SearchOptions {
+                        max_depth: Some(options.max_depth),
+                        ..Default::default()
+                    };
+                    if let Some((free, seed)) = &ff_inputs {
+                        let deferred = solvers[sector]
+                            .trace_numeric_cases(cases.to_vec(), search)
+                            .map_err(native_error)?;
+                        let trace = deferred
+                            .trace
+                            .as_ref()
+                            .map(|trace| ff::FfTrace::new(trace, free, &family.reverse, *seed))
+                            .transpose()?;
+                        let direct = rustred::solver::NumericResult {
+                            rules: deferred.rules,
+                            residuals: deferred.residuals,
+                            stats: deferred.stats,
+                        };
+                        return convert_batch(direct, family)
+                            .map(|(batch, completed)| (batch, completed, trace));
+                    }
                     solvers[sector]
-                        .solve_numeric_cases(
-                            cases.to_vec(),
-                            SearchOptions {
-                                max_depth: Some(options.max_depth),
-                                ..Default::default()
-                            },
-                        )
+                        .solve_numeric_cases(cases.to_vec(), search)
                         .map_err(native_error)
                         .and_then(|solved| convert_batch(solved, family))
+                        .map(|(batch, completed)| (batch, completed, None))
                 };
                 let solutions = if let Some(pool) = &pool {
                     pool.install(|| wave.par_iter().map(solve).collect::<Vec<_>>())
@@ -997,7 +1030,15 @@ fn solve<const N: usize>(
                 };
                 for ((_, cases), solved) in wave.iter().zip(solutions) {
                     let solved = solved?;
-                    let (batch, completed) = solved;
+                    let (mut batch, completed, trace) = solved;
+                    let mut sources = BTreeMap::new();
+                    if let (Some(ff), Some(trace)) = (&mut ff, trace) {
+                        for (target, terms, source) in ff.push(trace) {
+                            sources.insert(target.clone(), source);
+                            batch.rules.insert(target, terms);
+                        }
+                    }
+                    let inserted = batch.rules.keys().cloned().collect::<Vec<_>>();
                     for terms in batch.rules.values() {
                         for integral in terms.keys() {
                             let powers: [i16; N] = integral
@@ -1011,6 +1052,11 @@ fn solve<const N: usize>(
                         }
                     }
                     frontier_cache.insert_rules(&mut result, batch.rules);
+                    if let Some(ff) = &mut ff {
+                        for integral in &inserted {
+                            ff.record(integral, sources.get(integral).copied());
+                        }
+                    }
                     result.residuals.extend(batch.residuals);
                     result.nonzero_conditions.extend(batch.nonzero_conditions);
                     // Only completed searches enter the visited set. A checkpoint
@@ -1081,6 +1127,49 @@ fn solve<const N: usize>(
                 if options.checkpoints.is_some() && saved_before_exact.insert(active_lines) {
                     save_stage(options, &stage_key, &mut result, &visited, &pending)?;
                     last_saved = std::time::Instant::now();
+                }
+                if let Some(ff) = &ff {
+                    // Nonzero leaves of one modular evaluation replace the
+                    // exact expansion; a random point modulo p ~ 2^61 misses
+                    // a nonzero leaf with probability at most degree / p.
+                    let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
+                    let salt = visited.len() as u64;
+                    let filtered = ff.frontier(&result, &roots, active_lines, context, salt)?;
+                    frontier = filtered.values().flatten().cloned().collect();
+                    let unfinished = frontier
+                        .iter()
+                        .any(|i| line_count(i) == active_lines && unsearched(i));
+                    if !unfinished {
+                        frontier_cache.targets = None;
+                        if lower_count > options.max_exact_frontier {
+                            frontier = structural
+                                .into_iter()
+                                .filter(|i| line_count(i) < active_lines)
+                                .collect();
+                        } else if !structural.iter().all(|i| line_count(i) >= active_lines) {
+                            frontier = ff
+                                .frontier(&result, &roots, 0, context, salt + 1)?
+                                .values()
+                                .flatten()
+                                .cloned()
+                                .collect();
+                        }
+                    }
+                    pending = frontier
+                        .iter()
+                        .map(|i| {
+                            i.0.as_slice()
+                                .try_into()
+                                .map_err(|_| Error::Reduction("native frontier arity".into()))
+                        })
+                        .collect::<Result<BTreeSet<[i16; N]>>>()?;
+                    pending.retain(|i| !visited.contains(i));
+                    context.emit(Progress::ReductionFrontier {
+                        searched: visited.len(),
+                        remaining: pending.len(),
+                    })?;
+                    result.residuals = frontier.into_iter().collect();
+                    continue;
                 }
                 let mut expander = Expander::new(&result, context)?
                     .with_max_backward_frontier(options.max_backward_frontier);
@@ -1166,9 +1255,7 @@ fn solve<const N: usize>(
     let mut flattened = BTreeMap::new();
     let mut residuals = BTreeSet::new();
     let roots = targets.iter().cloned().map(Integral).collect::<Vec<_>>();
-    let expansions = if let Some(completed) = completed_expansions {
-        completed
-    } else {
+    if completed_expansions.is_none() {
         // A completed checkpoint can skip the search loop entirely. Apply the
         // same certificate-based pruning before its final fresh expansion.
         let mut structural = structural_frontier(&result, targets, context)?;
@@ -1181,20 +1268,37 @@ fn solve<const N: usize>(
             &mut pending,
             context,
         )?;
-        Expander::new(&result, context)?
-            .with_max_backward_frontier(options.max_backward_frontier)
-            .expand_many(&roots, 0)?
-    };
-    for (integral, terms) in expansions {
-        residuals.extend(terms.keys().cloned());
-        if result.rules.contains_key(&integral) {
-            flattened.insert(
-                integral,
-                terms
-                    .iter()
-                    .map(|(i, c)| (i.clone(), coefficient_atom(c)))
-                    .collect(),
-            );
+    }
+    if let Some(ff) = &ff {
+        let (expansions, denominators) = ff.reconstruct(&result, &roots, context)?;
+        result.nonzero_conditions.extend(denominators);
+        result.nonzero_conditions.sort();
+        result.nonzero_conditions.dedup();
+        for (integral, terms) in expansions {
+            residuals.extend(terms.keys().cloned());
+            if result.rules.contains_key(&integral) {
+                flattened.insert(integral, terms);
+            }
+        }
+    } else {
+        let expansions = if let Some(completed) = completed_expansions {
+            completed
+        } else {
+            Expander::new(&result, context)?
+                .with_max_backward_frontier(options.max_backward_frontier)
+                .expand_many(&roots, 0)?
+        };
+        for (integral, terms) in expansions {
+            residuals.extend(terms.keys().cloned());
+            if result.rules.contains_key(&integral) {
+                flattened.insert(
+                    integral,
+                    terms
+                        .iter()
+                        .map(|(i, c)| (i.clone(), coefficient_atom(c)))
+                        .collect(),
+                );
+            }
         }
     }
     for i in &residuals {
