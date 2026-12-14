@@ -178,6 +178,20 @@ impl PreparedFlow {
             backend,
             epsilon: epsilon.clone(),
         };
+        // Reductions at a numerical epsilon are sample dependent and are never
+        // cached: the plan cache only stores symbolic-epsilon reductions.
+        let uncached;
+        let options = match &options.plan_cache {
+            Some(cache) => {
+                cache.record_bypass();
+                uncached = FlowOptions {
+                    plan_cache: None,
+                    ..options.clone()
+                };
+                &uncached
+            }
+            None => options,
+        };
         let mut flow = Self::new(family, targets, point, &sampled, options, context)?;
         flow.epsilon_sample = Some(epsilon.clone());
         Ok(flow)

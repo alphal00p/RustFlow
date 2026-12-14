@@ -94,6 +94,11 @@ impl PlanCache {
             .map(|s| s.clone())
             .unwrap_or_default()
     }
+    /// Count one preparation that ran without the cache because its
+    /// reductions are not symbolic-epsilon uncut reductions.
+    pub(crate) fn record_bypass(&self) {
+        self.update(|s| s.bypassed += 1);
+    }
     fn update(&self, f: impl FnOnce(&mut PlanCacheStatistics)) {
         if let Ok(mut s) = self.statistics.lock() {
             f(&mut s);
@@ -160,6 +165,12 @@ mod backend {
         /// engine revision, with every Atom in Symbolica's canonical form.
         pub fn material(&self, family: &IntegralFamily, targets: &[Integral]) -> Result<Value> {
             let canonical = |a: &Atom| a.to_canonical_string();
+            // The key does not depend on the order or multiplicity of targets.
+            let targets = targets
+                .iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
             let converted = family.convert()?;
             let fingerprint = converted.family.fingerprint();
             let slots = family.propagators.len();
@@ -277,16 +288,32 @@ mod backend {
                 payload,
             };
             std::fs::create_dir_all(&self.cache.directory)?;
-            let temporary = self.cache.directory.join(format!(
-                ".plan-{key}.{}.{}.tmp",
-                std::process::id(),
-                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
-            ));
+            // Temporary names carry a random nonce besides the process id and
+            // a counter, so processes on different hosts sharing the
+            // directory never collide; a collision is retried.
+            let (mut file, temporary) = {
+                let mut attempt = 0;
+                loop {
+                    let temporary = self.cache.directory.join(format!(
+                        ".plan-{key}.{}.{}.{:016x}.tmp",
+                        std::process::id(),
+                        NEXT_FILE.fetch_add(1, Ordering::Relaxed),
+                        nonce()
+                    ));
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temporary)
+                    {
+                        Ok(file) => break (file, temporary),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
+                            attempt += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            };
             let write = (|| -> Result<()> {
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temporary)?;
                 let mut writer = std::io::BufWriter::new(&mut file);
                 writer.write_all(MAGIC)?;
                 bincode::serde::encode_into_std_write(
@@ -305,6 +332,18 @@ mod backend {
             }
             write
         }
+    }
+
+    /// 64 random bits from the standard library's randomly keyed hasher,
+    /// mixed with the time and a process-wide counter.
+    fn nonce() -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(NEXT_FILE.fetch_add(1, Ordering::Relaxed));
+        if let Ok(t) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.write_u128(t.as_nanos());
+        }
+        h.finish()
     }
 
     /// Structural validation of a reduction plan for `targets` in `family`.
@@ -383,6 +422,14 @@ mod backend {
             .chain(family.external_gram.iter().flatten())
         {
             allowed.extend(a.as_view().get_all_symbols(true));
+            // Exact complex inputs are carried through the reduction by the
+            // reserved imaginary-unit parameter (see `family::encode_complex`).
+            let mut scalars = BTreeSet::new();
+            if crate::family::scalar_symbols(a.as_view(), &mut scalars).is_ok()
+                && scalars.contains(&Atom::var(crate::family::imaginary_parameter()))
+            {
+                allowed.insert(crate::family::imaginary_parameter());
+            }
         }
         for a in reduction
             .rules

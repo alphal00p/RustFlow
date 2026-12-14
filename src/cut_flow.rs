@@ -325,6 +325,10 @@ fn validate_placement(options: &FlowOptions, shifted: &[bool]) -> Result<()> {
 
 fn flow_options(options: &FlowOptions, shifted: &[bool]) -> FlowOptions {
     let mut options = options.clone();
+    // Cut reductions are never stored in the symbolic-epsilon plan cache.
+    if let Some(cache) = options.plan_cache.take() {
+        cache.record_bypass();
+    }
     options.mass_mode = MassMode::Propagators(
         shifted
             .iter()
@@ -1158,6 +1162,22 @@ fn independent_soft_poles<'a>(poles: impl Iterator<Item = &'a Propagator>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_flows_never_use_the_plan_cache() {
+        let cache = crate::plan_cache::PlanCache::new(
+            std::env::temp_dir().join(format!("rustflow-plan-cache-cut-{}", std::process::id())),
+        );
+        let options = FlowOptions {
+            plan_cache: Some(cache.clone()),
+            ..FlowOptions::default()
+        };
+        let inner = flow_options(&options, &[true, false]);
+        assert!(inner.plan_cache.is_none());
+        assert!(options.plan_cache.is_some());
+        assert_eq!(cache.statistics().bypassed, 1);
+        assert!(!cache.directory().exists());
+    }
 
     #[test]
     fn distinct_masses_do_not_authorize_dependent_soft_partial_fractions() {

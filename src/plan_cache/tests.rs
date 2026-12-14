@@ -417,3 +417,105 @@ fn corrupt_or_incompatible_entries_fail_loudly_or_are_recomputed() {
     }
     assert_eq!(SCHEMA, "rustflow-presample-plan-v1");
 }
+
+#[test]
+fn a_flow_prepared_at_a_numerical_epsilon_writes_no_plan() {
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let family = bubble((1, 3), 1, 2);
+    let targets = integrals(&[&[1, 1], &[2, 1]]);
+    let point = KinematicPoint::default();
+    let eps = Rational::from((1, 97));
+    let dir = directory("new-at-epsilon");
+    let cache = PlanCache::new(&dir);
+    let options = FlowOptions {
+        sampled_reduction: true,
+        plan_cache: Some(cache.clone()),
+        ..FlowOptions::default()
+    };
+    let flow = PreparedFlow::new_at_epsilon(
+        &family, &targets, &point, &backend, &options, &context, &eps,
+    )
+    .unwrap();
+    let plain = FlowOptions {
+        plan_cache: None,
+        ..options.clone()
+    };
+    let reference =
+        PreparedFlow::new_at_epsilon(&family, &targets, &point, &backend, &plain, &context, &eps)
+            .unwrap();
+    let s = cache.statistics();
+    assert_eq!(
+        (s.hits, s.misses, s.stored, s.invalid),
+        (0, 0, 0, 0),
+        "{s:?}"
+    );
+    assert_eq!(s.bypassed, 1, "{s:?}");
+    assert!(files(&dir).is_empty(), "{:?}", files(&dir));
+    assert_eq!(flow.reduced.basis, reference.reduced.basis);
+    assert_eq!(flow.reduced.matrix, reference.reduced.matrix);
+}
+
+/// The bubble with the complex mass squared 1 - i/10 on line 2.
+fn complex_bubble() -> IntegralFamily {
+    let mut family = bubble((1, 3), 1, 0);
+    let gram = family.external_gram.clone();
+    let mass = Atom::num(Complex::new(Rational::from(1), Rational::from((-1, 10))));
+    family.propagators[1] = Propagator::quadratic(&[1], &[1], mass, &gram).unwrap();
+    family
+}
+
+#[test]
+fn complex_mass_plans_are_cached_and_served() {
+    let backend = RustRedBackend::default();
+    let context = RunContext::default();
+    let family = complex_bubble();
+    let targets = integrals(&[&[2, 1], &[1, 2], &[1, 1]]);
+    let uncached = backend.reduce(&family, &targets, &context).unwrap();
+    // The reduction carries the reserved imaginary-unit parameter.
+    let imaginary = crate::family::imaginary_parameter();
+    assert!(
+        uncached
+            .rules
+            .values()
+            .flat_map(|t| t.values())
+            .chain(&uncached.nonzero_conditions)
+            .any(|a| a.as_view().get_all_symbols(true).contains(&imaginary)),
+        "{}",
+        text(&uncached)
+    );
+    validate(&uncached, &family, &targets).unwrap();
+    let dir = directory("complex");
+    let cold = PlanCache::new(&dir);
+    PlanCachedBackend::new(&cold, &backend, json!("test"))
+        .reduce(&family, &targets, &context)
+        .unwrap();
+    let c = cold.statistics();
+    assert_eq!((c.misses, c.stored, c.bypassed), (1, 1, 0), "{c:?}");
+    let warm = PlanCache::new(&dir);
+    let served = PlanCachedBackend::new(&warm, &backend, json!("test"))
+        .reduce(&family, &targets, &context)
+        .unwrap();
+    let w = warm.statistics();
+    assert_eq!(
+        (w.hits, w.misses, w.bypassed, w.invalid),
+        (1, 0, 0, 0),
+        "{w:?}"
+    );
+    assert_eq!(text(&served), text(&uncached));
+}
+
+#[test]
+fn target_order_does_not_change_the_key() {
+    let backend = RustRedBackend::default();
+    let family = bubble((1, 3), 1, 2);
+    let cache = PlanCache::new(directory("order"));
+    let wrapped = PlanCachedBackend::new(&cache, &backend, json!("test"));
+    let a = wrapped
+        .material(&family, &integrals(&[&[2, 1], &[1, 1]]))
+        .unwrap();
+    let b = wrapped
+        .material(&family, &integrals(&[&[1, 1], &[2, 1], &[1, 1]]))
+        .unwrap();
+    assert_eq!(a, b);
+}
