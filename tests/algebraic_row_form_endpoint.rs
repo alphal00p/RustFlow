@@ -381,3 +381,215 @@ fn regular_endpoint_refuses_singular_components_and_nearer_singular_points() {
     );
     assert!(matches!(nearer, Err(Error::Accuracy(_))), "{nearer:?}");
 }
+
+/// `y' = (-2/x) y + (2c/x - c/(1 + x)) u + (b/x^2 + 2k/x) w`,
+/// `z' = (-5/(3x)) (z - w)`, `u' = -u/(1 + x)`, `w' = 0` with `c = 1/3`,
+/// `b = -7/4`, `k = 2/7` and `w = 1`: `y = a/x^2 + b/x + k + c/(1 + x)` for any
+/// `a` (`x^-2` solves the homogeneous equation of `y`), with the constant term
+/// `k + c = 13/21` at the regular singular point `x = 0`; `z = 1` there, and
+/// `x^(-5/3)` solves the homogeneous equation of `z`.
+fn pole_system() -> AlgebraicKinematicSystem {
+    system(&[(
+        "x",
+        &[
+            &["-2/x", "0", "2/(3*x)-1/(3*(1+x))", "-7/(4*x^2)+4/(7*x)"],
+            &["0", "-5/(3*x)", "0", "5/(3*x)"],
+            &["0", "0", "-1/(1+x)", "0"],
+            &["0", "0", "0", "0"],
+        ],
+    )])
+}
+
+/// The solution of [`pole_system`] with the coefficients `a` of `x^-2` and
+/// `b` of `x^-1` in `y`.
+fn pole_values(x: &C, a: &C, b: &C) -> Vec<C> {
+    let one = ratio(1, 1);
+    let u = P.div(&one, &P.add(&one, x));
+    let mut y = P.add(&ratio(2, 7), &P.scale(&u, 1, 3));
+    y = P.add(&y, &P.div(b, x));
+    y = P.add(&y, &P.div(a, &P.mul(x, x)));
+    vec![y, one.clone(), u, one]
+}
+
+/// G1: the constant term of the Laurent expansion at a regular singular point,
+/// for a double and a simple pole, matches the closed form; the pole
+/// coefficients are those in `s`, with `x = s x_source`. Values at the source
+/// without the term `b/x` (which the system fixes) are those of the solution
+/// with `a = -b x_source`: a double pole, with the same constant term. Without
+/// a pole the result is that of `regular_endpoint`, to the last bit.
+#[test]
+fn laurent_endpoint_matches_the_closed_form_of_double_and_simple_poles() {
+    let kernel = kernel(&pole_system());
+    let source = point(&[("x", "1/2-𝑖/4")]);
+    let origin = point(&[("x", "0")]);
+    let x0 = P.parse("0.5", "-0.25").unwrap();
+    let p = Precision { bits: 600 };
+    let expected = [ratio(13, 21), ratio(1, 1), ratio(1, 1), ratio(1, 1)];
+    let laurent = |values: Vec<C>, max_pole_order: usize| {
+        kernel.laurent_endpoint(
+            &source,
+            &origin,
+            &[values],
+            &[],
+            p,
+            480,
+            max_pole_order,
+            &RunContext::default(),
+        )
+    };
+    let (a, b) = (ratio(3, 5), ratio(-7, 4));
+    let zero = ratio(0, 1);
+    // (a, b) of the values at the source, (a, b) of the solution through them.
+    for (input, (a, b), pole_order) in [
+        ((a.clone(), b.clone()), (a.clone(), b.clone()), 2),
+        ((zero.clone(), b.clone()), (zero.clone(), b.clone()), 1),
+        (
+            (zero.clone(), zero.clone()),
+            (P.neg(&P.mul(&b, &x0)), b.clone()),
+            2,
+        ),
+    ] {
+        let result = laurent(pole_values(&x0, &input.0, &input.1), 4).unwrap();
+        // The pole order of each value: only y has a pole.
+        assert_eq!(result.pole_order, pole_order);
+        assert_eq!(result.pole_orders, vec![vec![pole_order, 0, 0, 0]]);
+        assert!(result.unconverged.is_empty());
+        for ((value, expected), error) in result.values[0]
+            .iter()
+            .zip(&expected)
+            .zip(&result.series_errors[0])
+        {
+            assert!(deviation(value, expected) < 1e-170, "{value} {expected}");
+            let actual = P.norm(&P.sub(value, expected)).to_f64();
+            assert!(actual <= *error, "{actual:e} > {error:e}");
+            assert!(*error < 1e-170, "{error:e}");
+        }
+        // Exact coefficients: the errors are those of the series.
+        assert_eq!(result.errors, result.series_errors);
+        assert!(result.tail_error_log2 <= -600.0);
+        assert!(result.midpoint_defect <= 2f64.powi(-600));
+        // In s: a/x0^2 s^-2 + b/x0 s^-1; the other components have no pole.
+        let in_s = [P.div(&b, &x0), P.div(&a, &P.mul(&x0, &x0))];
+        assert_eq!(result.poles.len(), pole_order);
+        for (i, pole) in result.poles.iter().enumerate() {
+            assert!(deviation(&pole[0][0], &in_s[i]) < 1e-170, "{}", pole[0][0]);
+            for value in &pole[0][1..] {
+                assert_eq!(P.norm(value).to_f64(), 0.0, "{value}");
+            }
+        }
+    }
+    // Without a pole (the system of the regular end point, whose homogeneous
+    // solution x^(1/3) does not grow), the result of regular_endpoint, to the
+    // last bit.
+    let regular_kernel =
+        AlgebraicKernel::new(&regular_system(), 1, 1, &RunContext::default()).unwrap();
+    let holomorphic = regular_values(&x0);
+    let regular = regular_kernel
+        .regular_endpoint(
+            &source,
+            &origin,
+            &[holomorphic.clone()],
+            p,
+            480,
+            &RunContext::default(),
+        )
+        .unwrap();
+    let laurent_regular = regular_kernel
+        .laurent_endpoint(
+            &source,
+            &origin,
+            &[holomorphic],
+            &[],
+            p,
+            480,
+            4,
+            &RunContext::default(),
+        )
+        .unwrap();
+    assert_eq!(laurent_regular.pole_orders, vec![vec![0, 0, 0]]);
+    for (a, b) in regular.values[0].iter().zip(&laurent_regular.values[0]) {
+        assert_eq!(P.norm(&P.sub(a, b)).to_f64(), 0.0);
+    }
+    assert_eq!(regular.errors, laurent_regular.errors);
+    assert_eq!(regular.tail_error_log2, laurent_regular.tail_error_log2);
+    // regular_endpoint refuses the double pole.
+    let refused = kernel.regular_endpoint(
+        &source,
+        &origin,
+        &[pole_values(&x0, &a, &b)],
+        p,
+        480,
+        &RunContext::default(),
+    );
+    assert!(matches!(refused, Err(Error::Accuracy(_))), "{refused:?}");
+}
+
+/// NC4 of the Laurent end point: a non-integer exponent, a pole of a higher
+/// order than allowed and a singular point nearer than the end point are
+/// refused, each next to an accepted input of the same kind.
+#[test]
+fn laurent_endpoint_refuses_non_integer_exponents_higher_poles_and_nearer_singular_points() {
+    let kernel = kernel(&pole_system());
+    let source = point(&[("x", "1/2-𝑖/4")]);
+    let origin = point(&[("x", "0")]);
+    let x0 = P.parse("0.5", "-0.25").unwrap();
+    let p = Precision { bits: 600 };
+    let laurent = |source: &BTreeMap<Symbol, Atom>, values: Vec<C>, max_pole_order: usize| {
+        kernel.laurent_endpoint(
+            source,
+            &origin,
+            &[values],
+            &[],
+            p,
+            480,
+            max_pole_order,
+            &RunContext::default(),
+        )
+    };
+    let (a, b) = (ratio(3, 5), ratio(-7, 4));
+    let valid = pole_values(&x0, &a, &b);
+    assert_eq!(laurent(&source, valid.clone(), 2).unwrap().pole_order, 2);
+    // x^(-5/3) in z: no pole order removes it. The partial call names z alone
+    // and keeps the constant term of y.
+    let mut singular = valid.clone();
+    singular[1] = P.add(&singular[1], &P.pow(&x0, &ratio(-5, 3)));
+    let refused = laurent(&source, singular.clone(), 8);
+    match &refused {
+        Err(Error::Accuracy(message)) => {
+            assert!(message.contains("1 of 4 values"), "{message}");
+            assert!(message.contains("component 1"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let partial = kernel
+        .laurent_endpoint_partial(
+            &source,
+            &origin,
+            &[singular],
+            &[],
+            p,
+            480,
+            8,
+            &RunContext::default(),
+        )
+        .unwrap();
+    assert_eq!(partial.unconverged, vec![(0, 1)]);
+    assert!(partial.errors[0][1].is_infinite());
+    assert!(partial.last_terms_log2_by_value[0][1] > -600.0);
+    assert_eq!(partial.pole_orders[0][0], 2);
+    assert!(deviation(&partial.values[0][0], &ratio(13, 21)) < 1e-170);
+    assert!(partial.errors[0][0] < 1e-170);
+    // The double pole with at most a simple one allowed.
+    let refused = laurent(&source, valid, 1);
+    assert!(matches!(refused, Err(Error::Accuracy(_))), "{refused:?}");
+    // x = -1 is nearer to the source than the end point.
+    let x1 = P.parse("-0.75", "0.125").unwrap();
+    let nearer = laurent(&point(&[("x", "-3/4+𝑖/8")]), pole_values(&x1, &a, &b), 4);
+    assert!(matches!(nearer, Err(Error::Accuracy(_))), "{nearer:?}");
+    // Pole orders beyond the largest supported one are invalid input.
+    let invalid = laurent(&source, pole_values(&x0, &a, &b), 9);
+    assert!(
+        matches!(invalid, Err(Error::InvalidInput(_))),
+        "{invalid:?}"
+    );
+}
