@@ -146,9 +146,20 @@ pub struct RustRedBackend {
     /// modulo every prime, and verifies at fresh primes. Anything the
     /// shared path cannot serve uses the per-sample finite-field path.
     pub ff_per_eps: bool,
+    /// With `ff_setup` and symbolic epsilon: `Some(n)` probes, at one prime,
+    /// how many epsilon samples the bivariate reconstruction of each
+    /// reduction needs, and fails with [`FF_AUTO_PER_EPSILON`] when that
+    /// exceeds `n` (the number of epsilon samples of a per-epsilon setup,
+    /// which then costs less). The search is shared with a following
+    /// `ff_per_eps` run of the same backend (`ff_shared`).
+    pub ff_auto: Option<usize>,
     /// Shared symbolic-epsilon searches of `ff_per_eps` (shared by clones).
     pub ff_shared: FfShared,
 }
+
+/// Prefix of the error of an `ff_auto` probe that prefers the per-epsilon
+/// setup.
+pub const FF_AUTO_PER_EPSILON: &str = "ff-auto: per-epsilon setup preferred";
 
 /// Completed symbolic-epsilon finite-field searches, keyed by family and
 /// targets, shared by all clones of a backend and all epsilon samples.
@@ -167,6 +178,10 @@ pub struct FfShared(
             >,
         >,
     >,
+    /// `ff_auto` probes: (epsilon samples, or None above the limit; inner
+    /// samples) per search key.
+    #[allow(clippy::type_complexity)]
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (Option<usize>, usize)>>>,
 );
 impl std::fmt::Debug for FfShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -192,6 +207,7 @@ impl Default for RustRedBackend {
             checkpoint_interval: std::time::Duration::from_secs(60),
             ff_setup: false,
             ff_per_eps: false,
+            ff_auto: None,
             ff_shared: FfShared::default(),
         }
     }
@@ -287,7 +303,39 @@ impl RustRedBackend {
         sample_free: &[Atom],
         context: &RunContext,
     ) -> Result<Reduction> {
-        let key = format!("{}:{family:?}:{targets:?}", self.identity());
+        let captured = self.ff_shared_capture(family, targets, sample_free, context)?;
+        context.cancellation.check()?;
+        let started = std::time::Instant::now();
+        let reduction = captured.finish(Some((&Atom::var(family.epsilon), epsilon)), context)?;
+        context.emit(Progress::Stage {
+            name: format!(
+                "ff-per-eps: epsilon = {epsilon}: {} rules reconstructed in {:.1}s",
+                reduction.rules.len(),
+                started.elapsed().as_secs_f64()
+            ),
+        })?;
+        Ok(reduction)
+    }
+
+    /// Key of a shared search: the backend identity without the
+    /// per-epsilon and auto choices, which share one search.
+    fn ff_shared_key(&self, family: &IntegralFamily, targets: &[Vec<i16>]) -> String {
+        let mut base = self.clone();
+        base.ff_per_eps = false;
+        base.ff_auto = None;
+        format!("{}:{family:?}:{targets:?}", base.identity())
+    }
+
+    /// The symbolic-epsilon finite-field search of (`family`, `targets`),
+    /// run once per backend (and clones) and shared.
+    fn ff_shared_capture(
+        &self,
+        family: &IntegralFamily,
+        targets: &[Vec<i16>],
+        sample_free: &[Atom],
+        context: &RunContext,
+    ) -> Result<std::sync::Arc<crate::native::ff::FfCaptured>> {
+        let key = self.ff_shared_key(family, targets);
         let cell = self
             .ff_shared
             .0
@@ -325,17 +373,68 @@ impl RustRedBackend {
             })
             .clone()
             .map_err(|e| Error::Unsupported(format!("shared search: {e}")))?;
-        context.cancellation.check()?;
-        let started = std::time::Instant::now();
-        let reduction = captured.finish(Some((&Atom::var(family.epsilon), epsilon)), context)?;
-        context.emit(Progress::Stage {
-            name: format!(
-                "ff-per-eps: epsilon = {epsilon}: {} rules reconstructed in {:.1}s",
-                reduction.rules.len(),
-                started.elapsed().as_secs_f64()
-            ),
-        })?;
-        Ok(reduction)
+        Ok(captured)
+    }
+
+    /// `ff_auto` with symbolic epsilon: the shared search, probed once per
+    /// key; the bivariate reduction when its epsilon sample count is within
+    /// the limit, else the [`FF_AUTO_PER_EPSILON`] error.
+    fn ff_auto_symbolic(
+        &self,
+        family: &IntegralFamily,
+        targets: &[Vec<i16>],
+        free: &[Atom],
+        limit: usize,
+        context: &RunContext,
+    ) -> Result<Reduction> {
+        let epsilon_atom = Atom::var(family.epsilon);
+        let sample_free = free
+            .iter()
+            .filter(|a| **a != epsilon_atom)
+            .cloned()
+            .collect::<Vec<_>>();
+        let captured = self.ff_shared_capture(family, targets, &sample_free, context)?;
+        let key = self.ff_shared_key(family, targets);
+        let memo = self
+            .ff_shared
+            .1
+            .lock()
+            .map_err(|_| Error::Reduction("ff-auto memo poisoned".into()))?
+            .get(&key)
+            .copied();
+        let (outer, inner) =
+            match memo {
+                Some(probe) => probe,
+                None => {
+                    let started = std::time::Instant::now();
+                    let probe = captured.probe_epsilon_samples(limit, context)?;
+                    context.emit(Progress::Stage {
+                    name: format!(
+                        "ff-auto: {} targets: epsilon samples {} (limit {limit}), eta samples {}, \
+                         probe {:.1}s: {}",
+                        targets.len(),
+                        probe.0.map_or_else(|| format!("> {limit}"), |n| n.to_string()),
+                        probe.1,
+                        started.elapsed().as_secs_f64(),
+                        if probe.0.is_some() { "bivariate" } else { "per-epsilon" }
+                    ),
+                })?;
+                    self.ff_shared
+                        .1
+                        .lock()
+                        .map_err(|_| Error::Reduction("ff-auto memo poisoned".into()))?
+                        .insert(key, probe);
+                    probe
+                }
+            };
+        match outer {
+            Some(_) => captured.finish(None, context),
+            None => Err(Error::Reduction(format!(
+                "{FF_AUTO_PER_EPSILON}: a reduction of {} targets needs more than {limit} \
+                 epsilon samples per prime (eta samples {inner})",
+                targets.len()
+            ))),
+        }
     }
     fn reduce_native(
         &self,
@@ -437,6 +536,19 @@ impl RustRedBackend {
                 }
                 free
             });
+            if let (Some(free), None, Some(limit)) = (&ff_free, epsilon, self.ff_auto)
+                && free.contains(&Atom::var(family.epsilon))
+            {
+                match self.ff_auto_symbolic(family, &targets, free, limit, context) {
+                    Ok(reduction) => return Ok(reduction),
+                    Err(error) if error.to_string().contains(FF_AUTO_PER_EPSILON) => {
+                        return Err(error);
+                    }
+                    Err(error) => context.emit(Progress::Stage {
+                        name: format!("ff-auto: {error}; finite-field setup"),
+                    })?,
+                }
+            }
             if let (Some(free), Some(epsilon)) = (&ff_free, epsilon)
                 && self.ff_per_eps
             {

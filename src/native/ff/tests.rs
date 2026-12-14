@@ -344,17 +344,46 @@ pub(super) fn record_compiled_parity(trace: &FfTrace, seed: u64) {
                 table: trace.store.reduce(f),
                 f,
             };
-            for _ in 0..8 {
+            let mut lanes = Vec::new();
+            for _ in 0..16 {
                 let point = [rng.element(p), rng.element(p)];
                 let Some(sparse) = trace.sparse_rules(&reduced, &point) else {
                     continue;
                 };
                 let powers = Powers::new(f, &point, &trace.store.degrees);
-                let (polynomials, inverses) = reduced.tables(&powers).unwrap();
-                let fast = compiled.run(trace, f, &polynomials, &inverses);
+                let tables = reduced.tables(&powers).unwrap();
+                let fast = compiled.run(trace, f, &tables.0, &tables.1);
                 compared += 1;
                 if fast.as_ref() != Some(&sparse) {
                     mismatches += 1;
+                }
+                lanes.push((tables, sparse));
+            }
+            // Batched replays: every lane against the sparse and the
+            // one-point compiled replay (bit for bit), at 8 and 16 lanes.
+            if lanes.len() >= 8 {
+                let batch8: [&(Vec<u64>, Vec<u64>); 8] = std::array::from_fn(|l| &lanes[l].0);
+                for (lane, out) in compiled
+                    .run_batch::<8>(trace, f, &batch8)
+                    .into_iter()
+                    .enumerate()
+                {
+                    compared += 1;
+                    if out.as_ref() != Some(&lanes[lane].1) {
+                        mismatches += 1;
+                    }
+                }
+                let batch16: [&(Vec<u64>, Vec<u64>); 16] =
+                    std::array::from_fn(|l| &lanes[l % lanes.len()].0);
+                for (lane, out) in compiled
+                    .run_batch::<16>(trace, f, &batch16)
+                    .into_iter()
+                    .enumerate()
+                {
+                    compared += 1;
+                    if out.as_ref() != Some(&lanes[lane % lanes.len()].1) {
+                        mismatches += 1;
+                    }
                 }
             }
         }
@@ -363,6 +392,140 @@ pub(super) fn record_compiled_parity(trace: &FfTrace, seed: u64) {
         c.borrow_mut()
             .push((trace.compiled.is_some(), compared, mismatches))
     });
+}
+
+thread_local! {
+    /// (lanes, compared lanes, mismatches) of every batched plan evaluation
+    /// checked by the reconstruction probe.
+    static BATCH_PARITY: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record_batch_parity(
+    width: usize,
+    batched: &[Option<Vec<Vec<u64>>>],
+    single: &[Option<Vec<Vec<u64>>>],
+) {
+    let n = batched.len().min(single.len());
+    let bad = (0..n).filter(|k| batched[*k] != single[*k]).count();
+    BATCH_PARITY.with(|c| c.borrow_mut().push((width, n, bad)));
+}
+
+#[test]
+fn batched_plan_evaluation_is_bit_exact_against_one_point_evaluations() {
+    BATCH_PARITY.with(|c| c.borrow_mut().clear());
+    COMPILED_PARITY.with(|c| c.borrow_mut().clear());
+    let family = massive_sunrise("batched");
+    let targets = sunrise_targets();
+    let exact = RustRedBackend::default()
+        .reduce(&family, &targets, &RunContext::default())
+        .unwrap();
+    let ff = RustRedBackend {
+        ff_setup: true,
+        ..RustRedBackend::default()
+    }
+    .reduce(&family, &targets, &RunContext::default())
+    .unwrap();
+    assert_parity(&exact, &ff, &targets);
+    let parity = BATCH_PARITY.with(|c| c.borrow().clone());
+    for width in [4, 8, 16] {
+        assert!(
+            parity
+                .iter()
+                .any(|(w, n, _)| *w == width && *n == width.min(16)),
+            "{parity:?}"
+        );
+    }
+    assert!(
+        parity.iter().all(|(_, n, bad)| *n > 0 && *bad == 0),
+        "{parity:?}"
+    );
+    // Trace level: batched lanes against the sparse replay (8 and 16 lanes).
+    let traces = COMPILED_PARITY.with(|c| c.borrow().clone());
+    assert!(
+        traces
+            .iter()
+            .all(|(_, n, bad)| *n >= 8 + 8 + 16 && *bad == 0),
+        "{traces:?}"
+    );
+}
+
+#[test]
+fn signed_montgomery_products_match_u128_remainders() {
+    let mut rng = Rng::new(17);
+    for p in primes(RECONSTRUCTION_PRIMES_FROM, 2)
+        .into_iter()
+        .chain(primes(PROBE_PRIMES_FROM, 1))
+    {
+        let m = Montgomery::new(p);
+        let edges = [0, 1, 2, p / 2, p - 2, p - 1];
+        let mut samples = (0..2000)
+            .map(|_| (rng.element(p), rng.element(p), rng.element(p)))
+            .collect::<Vec<_>>();
+        for a in edges {
+            for b in edges {
+                for x in edges {
+                    samples.push((a, b, x));
+                }
+            }
+        }
+        let r_inv = Fp::new(p).inv(((1u128 << 64) % p as u128) as u64);
+        for (a, b, x) in samples {
+            // x - a b R^-1 mod p.
+            let ab = ((a as u128 * b as u128) % p as u128) as u64;
+            let abr = ((ab as u128 * r_inv as u128) % p as u128) as u64;
+            let expected = ((x as u128 + p as u128 - abr as u128) % p as u128) as u64;
+            assert_eq!(m.sub_mul(x, a, b), expected, "{x} - {a} {b} / R mod {p}");
+            assert_eq!(m.mul(a, b), abr, "{a} {b} / R mod {p}");
+            if a != 0 {
+                // Montgomery inverse: (a R^-1)^-1 in Montgomery form.
+                assert_eq!(m.mul(m.inv(a), a), m.to(1), "inverse of {a} mod {p}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_common_denominator_hint_lowers_the_reconstruction_height() {
+    // Coefficients n_i / D with a 460-bit D and 30-bit numerators modulo 8
+    // primes (496 bits): plain reconstruction needs about 30 + 460 + 21 bits
+    // and fails; with D as the hint each needs only its numerator.
+    let d = Integer::from(3).pow(290) + Integer::from(7);
+    let modulus = primes(RECONSTRUCTION_PRIMES_FROM, 8)
+        .into_iter()
+        .fold(Integer::one(), |m, p| &m * &Integer::from(p as i64));
+    let entry = |numerators: &[i64]| {
+        let inverse = d.mod_inverse(&modulus);
+        let residues = numerators
+            .iter()
+            .map(|n| {
+                let v = (&Integer::from(*n) * &inverse) % &modulus;
+                if v < Integer::zero() {
+                    &v + &modulus
+                } else {
+                    v
+                }
+            })
+            .collect::<Vec<_>>();
+        let expected = numerators
+            .iter()
+            .map(|n| Rational::from((Integer::from(*n), d.clone())))
+            .collect::<Vec<_>>();
+        (residues, expected)
+    };
+    let (residues, expected) = entry(&[987_654_321, -876_543_211, 765_432_199]);
+    assert_eq!(
+        reconstruct_entry(&residues, &modulus, &Integer::one()),
+        None
+    );
+    assert_eq!(reconstruct_entry(&residues, &modulus, &d), Some(expected));
+    // Without an outside hint, a coefficient of the same entry that does
+    // reconstruct (a small numerator) supplies the denominator.
+    let (residues, expected) = entry(&[5, 987_654_321, -876_543_211]);
+    assert_eq!(
+        reconstruct_entry(&residues, &modulus, &Integer::one()),
+        Some(expected)
+    );
 }
 
 #[test]
@@ -388,7 +551,9 @@ fn compiled_trace_replay_is_bit_exact_against_the_sparse_replay() {
         "{parity:?}"
     );
     assert!(
-        parity.iter().all(|(_, n, bad)| *n >= 8 && *bad == 0),
+        parity
+            .iter()
+            .all(|(_, n, bad)| *n >= 8 + 8 + 16 && *bad == 0),
         "{parity:?}"
     );
     let stages = stages.lock().unwrap();

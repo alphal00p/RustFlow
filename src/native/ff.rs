@@ -49,6 +49,25 @@ const VERIFICATION_POINTS: usize = 4;
 /// candidate at two or more points.
 const VERIFICATION_PRIMES: usize = 2;
 
+/// Points per batched trace replay ([`Compiled::run_batch`]): 8 by
+/// default; the environment variable `RUSTFLOW_FF_LANES` selects 1 (one
+/// point at a time), 4, 8 or 16.
+fn lanes() -> usize {
+    static LANES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LANES.get_or_init(|| {
+        match std::env::var("RUSTFLOW_FF_LANES")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => 1,
+            Some("4") => 4,
+            Some("16") => 16,
+            _ => 8,
+        }
+    })
+}
+
 fn unsupported(message: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("{FF_UNSUPPORTED}: {message}"))
 }
@@ -127,13 +146,14 @@ impl Fp {
 }
 
 /// Montgomery arithmetic modulo p < 2^62 (R = 2^64), for the inner loops
-/// of the compiled trace replay: one 64 x 64 product and two 64-bit
-/// products per multiplication.
+/// of the compiled trace replay and plan composition: two full and one low
+/// 64 x 64 product per multiplication, and no 128-bit addition (the
+/// reduction is a difference of high words).
 #[derive(Clone, Copy, Debug)]
 struct Montgomery {
     p: u64,
-    /// -p^-1 mod 2^64.
-    neg_inv: u64,
+    /// p^-1 mod 2^64.
+    inv: u64,
     /// R^2 mod p.
     r2: u64,
 }
@@ -145,23 +165,48 @@ impl Montgomery {
         }
         let r = ((1u128 << 64) % p as u128) as u64;
         let r2 = ((r as u128 * r as u128) % p as u128) as u64;
-        Self {
-            p,
-            neg_inv: inv.wrapping_neg(),
-            r2,
-        }
+        Self { p, inv, r2 }
     }
-    /// a b R^-1 mod p.
+    /// x - a b R^-1 mod p for x < p: with m = lo(a b) p^-1 mod R,
+    /// a b R^-1 = hi(a b) - hi(m p) (mod p), both high words below p.
+    #[inline(always)]
+    fn sub_mul(self, x: u64, a: u64, b: u64) -> u64 {
+        let t = a as u128 * b as u128;
+        let m = (t as u64).wrapping_mul(self.inv);
+        let h = ((m as u128 * self.p as u128) >> 64) as u64;
+        // x - hi(t) + h with x, h < p and hi(t) < p: in (-p, 2p).
+        let s = (x + h).wrapping_sub((t >> 64) as u64) as i64;
+        let s = if s < 0 { s + self.p as i64 } else { s } as u64;
+        if s >= self.p { s - self.p } else { s }
+    }
+    /// a b R^-1 mod p (the same difference of high words).
     #[inline(always)]
     fn mul(self, a: u64, b: u64) -> u64 {
         let t = a as u128 * b as u128;
-        let m = (t as u64).wrapping_mul(self.neg_inv);
-        let u = ((t + m as u128 * self.p as u128) >> 64) as u64;
-        if u >= self.p { u - self.p } else { u }
+        let m = (t as u64).wrapping_mul(self.inv);
+        let h = ((m as u128 * self.p as u128) >> 64) as u64;
+        let (r, borrow) = ((t >> 64) as u64).overflowing_sub(h);
+        if borrow { r.wrapping_add(self.p) } else { r }
     }
     #[inline(always)]
     fn to(self, a: u64) -> u64 {
         self.mul(a, self.r2)
+    }
+    /// The Montgomery form of v^-1 from that of v != 0: (v R)^(p-2) in
+    /// Montgomery arithmetic is v^(p-2) R = v^-1 R.
+    fn inv(self, a: u64) -> u64 {
+        debug_assert!(a != 0);
+        let mut e = self.p - 2;
+        let mut x = a;
+        let mut r = self.to(1);
+        while e > 0 {
+            if e & 1 == 1 {
+                r = self.mul(r, x);
+            }
+            x = self.mul(x, x);
+            e >>= 1;
+        }
+        r
     }
     #[inline(always)]
     fn from(self, a: u64) -> u64 {
@@ -857,12 +902,191 @@ impl<'a> PrimePlan<'a> {
     /// Root expansions over the terminals (dense, one row per root), or None
     /// at an unusable point.
     fn evaluate(&self, point: &[u64; MAX_VARIABLES]) -> Option<Vec<Vec<u64>>> {
-        let f = self.f;
         let mut rows: HashMap<usize, Vec<Vec<u64>>> = HashMap::new();
         for (t, reduced) in &self.traces {
             let trace = &self.owner.traces[*t];
             rows.insert(*t, trace.evaluate_rules(reduced, point)?);
         }
+        self.compose(&rows, point)
+    }
+
+    /// [`Self::evaluate`] at up to `B` points: every compiled trace is
+    /// replayed once for all points ([`Compiled::run_batch`]). Bit-identical
+    /// to evaluating the points one by one.
+    fn evaluate_batch<const B: usize>(
+        &self,
+        points: &[[u64; MAX_VARIABLES]],
+    ) -> Vec<Option<Vec<Vec<u64>>>> {
+        let n = points.len();
+        assert!(n > 0 && n <= B, "batch of {n} points for {B} lanes");
+        let f = self.f;
+        let mut alive = vec![true; n];
+        let mut rows: Vec<HashMap<usize, Vec<Vec<u64>>>> = vec![HashMap::new(); n];
+        for (t, reduced) in &self.traces {
+            let trace = &self.owner.traces[*t];
+            let Some(compiled) = &trace.compiled else {
+                for (lane, point) in points.iter().enumerate() {
+                    if alive[lane] {
+                        match trace.sparse_rules(reduced, point) {
+                            Some(r) => {
+                                rows[lane].insert(*t, r);
+                            }
+                            None => alive[lane] = false,
+                        }
+                    }
+                }
+                continue;
+            };
+            let timer = std::time::Instant::now();
+            let tables = points
+                .iter()
+                .zip(&alive)
+                .map(|(point, alive)| {
+                    if !*alive {
+                        return None;
+                    }
+                    reduced.tables(&Powers::new(f, point, &trace.store.degrees))
+                })
+                .collect::<Vec<_>>();
+            let Some(fill) = tables.iter().flatten().next() else {
+                return vec![None; n];
+            };
+            // Unused and unusable lanes repeat a usable point.
+            let lanes: [&(Vec<u64>, Vec<u64>); B] = std::array::from_fn(|lane| {
+                tables.get(lane).and_then(Option::as_ref).unwrap_or(fill)
+            });
+            let tables_seconds = timer.elapsed().as_secs_f64();
+            let out = compiled.run_batch::<B>(trace, f, &lanes);
+            add_batch_time([
+                tables_seconds,
+                timer.elapsed().as_secs_f64() - tables_seconds,
+                0.0,
+            ]);
+            for (lane, value) in out.into_iter().enumerate().take(n) {
+                match (&tables[lane], value) {
+                    (Some(_), Some(r)) => {
+                        rows[lane].insert(*t, r);
+                    }
+                    _ => alive[lane] = false,
+                }
+            }
+        }
+        let timer = std::time::Instant::now();
+        let out = self.compose_batch::<B>(&rows, points, alive);
+        add_batch_time([0.0, 0.0, timer.elapsed().as_secs_f64()]);
+        out
+    }
+
+    /// [`Self::compose`] at up to `B` points (lanes with `alive`), with the
+    /// lanes of every slot adjacent; bit-identical to one point at a time.
+    fn compose_batch<const B: usize>(
+        &self,
+        rows: &[HashMap<usize, Vec<Vec<u64>>>],
+        points: &[[u64; MAX_VARIABLES]],
+        mut alive: Vec<bool>,
+    ) -> Vec<Option<Vec<Vec<u64>>>> {
+        let f = self.f;
+        let m = Montgomery::new(f.p);
+        let n = points.len();
+        let tables = points
+            .iter()
+            .zip(alive.iter_mut())
+            .map(|(point, alive)| {
+                if !*alive {
+                    return None;
+                }
+                let t = self
+                    .exact
+                    .tables(&Powers::new(f, point, &self.plan.exact.degrees));
+                *alive = t.is_some();
+                t
+            })
+            .collect::<Vec<_>>();
+        let Some(fill) = (0..n).find(|l| alive[*l]) else {
+            return vec![None; n];
+        };
+        // Unused and unusable lanes repeat a usable one.
+        let source: [usize; B] = std::array::from_fn(|l| if l < n && alive[l] { l } else { fill });
+        // Reverse (adjoint) accumulation: the coefficient of terminal k in
+        // root r is the sum over DAG paths from r to k of the products of the
+        // edge coefficients. Propagating root-indexed vectors from the
+        // parents to the children costs (edges x roots) instead of the
+        // forward (edges x terminals).
+        let roots = self.plan.roots.len();
+        let width = self.plan.terminals.len();
+        let mut adjoint: Vec<Vec<[u64; B]>> = vec![Vec::new(); self.plan.slots];
+        for (r, (_, slot)) in self.plan.roots.iter().enumerate() {
+            let a = &mut adjoint[*slot];
+            if a.is_empty() {
+                *a = vec![[0u64; B]; roots];
+            }
+            for lane in 0..B {
+                a[r][lane] = f.add(a[r][lane], 1);
+            }
+        }
+        for (slot, edges) in self.plan.nodes.iter().rev() {
+            let a = std::mem::take(&mut adjoint[*slot]);
+            if a.is_empty() {
+                continue;
+            }
+            for (child, coefficient) in edges {
+                // -c R: Montgomery form of minus the coefficient, so that
+                // sub_mul adds c a to a plain value.
+                let mut c = [0u64; B];
+                for (lane, c) in c.iter_mut().enumerate() {
+                    let l = source[lane];
+                    let value = match *coefficient {
+                        Coefficient::Exact(num, den) => {
+                            let (polynomials, inverses) = tables[l].as_ref().expect("live lane");
+                            f.mul(polynomials[num as usize], inverses[den as usize])
+                        }
+                        Coefficient::Deferred {
+                            trace,
+                            rule,
+                            position,
+                        } => f.neg(rows[l][&trace][rule][position as usize]),
+                    };
+                    *c = m.to(f.neg(value));
+                }
+                if c == [0; B] {
+                    continue;
+                }
+                let target = &mut adjoint[*child];
+                if target.is_empty() {
+                    *target = vec![[0u64; B]; roots];
+                }
+                for (t, v) in target.iter_mut().zip(&a) {
+                    if *v == [0; B] {
+                        continue;
+                    }
+                    for lane in 0..B {
+                        t[lane] = m.sub_mul(t[lane], c[lane], v[lane]);
+                    }
+                }
+            }
+        }
+        (0..n)
+            .map(|lane| {
+                alive[lane].then(|| {
+                    (0..roots)
+                        .map(|r| {
+                            (0..width)
+                                .map(|k| adjoint[k].get(r).map_or(0, |v| v[lane]))
+                                .collect()
+                        })
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    /// The root expansions from the rule rows of every trace at `point`.
+    fn compose(
+        &self,
+        rows: &HashMap<usize, Vec<Vec<u64>>>,
+        point: &[u64; MAX_VARIABLES],
+    ) -> Option<Vec<Vec<u64>>> {
+        let f = self.f;
         let powers = Powers::new(f, point, &self.plan.exact.degrees);
         let (polynomials, inverses) = self.exact.tables(&powers)?;
         let width = self.plan.terminals.len();
@@ -1026,6 +1250,68 @@ impl FfReduction {
                 .sum::<usize>();
             (sparse_seconds, compiled_seconds, with, operations)
         };
+        // Batched replays: bit-exact against one-point evaluations, and their
+        // cost per point (all supported widths with RUSTFLOW_FF_BENCH=1).
+        let batched = {
+            let points = (0..16)
+                .map(|_| {
+                    let mut point = [rng.element(probe), rng.element(probe)];
+                    at(probe_f, &mut point);
+                    point
+                })
+                .collect::<Vec<_>>();
+            // Tests compare every lane of every width.
+            let compared = if cfg!(test) { 16 } else { 2 };
+            let single = points[..compared]
+                .iter()
+                .map(|point| prime.evaluate(point))
+                .collect::<Vec<_>>();
+            let bench = std::env::var("RUSTFLOW_FF_BENCH").is_ok_and(|v| v == "1");
+            let widths: Vec<usize> = if bench || cfg!(test) {
+                vec![4, 8, 16]
+            } else {
+                vec![lanes()]
+            };
+            let mut report = Vec::new();
+            for width in widths {
+                if width == 1 {
+                    continue;
+                }
+                BATCH_TIMES.with(|c| c.set(Some([0.0; 3])));
+                let started = std::time::Instant::now();
+                let out = match width {
+                    4 => prime.evaluate_batch::<4>(&points[..4]),
+                    16 => prime.evaluate_batch::<16>(&points[..16]),
+                    _ => prime.evaluate_batch::<8>(&points[..8]),
+                };
+                let seconds = started.elapsed().as_secs_f64() / width as f64;
+                #[cfg(test)]
+                tests::record_batch_parity(width, &out, &single);
+                if out[..compared.min(width)] != single[..compared.min(width)] {
+                    return Err(failure(format!(
+                        "batched replay ({width} lanes) differs from the one-point replay"
+                    )));
+                }
+                let split = BATCH_TIMES.with(|c| c.replace(None)).unwrap_or_default();
+                report.push(format!(
+                    "{width} lanes {seconds:.4}s (tables {:.4}s, replays {:.4}s, composition {:.4}s)",
+                    split[0] / width as f64,
+                    split[1] / width as f64,
+                    split[2] / width as f64
+                ));
+            }
+            if bench {
+                let started = std::time::Instant::now();
+                for point in &points[2..8] {
+                    let _ = prime.evaluate(point);
+                }
+                report.push(format!(
+                    "1 lane {:.4}s",
+                    started.elapsed().as_secs_f64() / 6.0
+                ));
+            }
+            report.join(", ")
+        };
         let probe_started = std::time::Instant::now();
         for _ in 0..32 {
             if good == 2 {
@@ -1056,7 +1342,8 @@ impl FfReduction {
             name: format!(
                 "ff-progress: plan {} nodes, {} edges, {} terminals, {} traces ({} rows, {} \
                  polynomials), {} exact polynomials, {:.4}s per evaluation ({:.4}s trace \
-                 replays; sparse replays {:.4}s; {} of {} traces compiled, {} operations)",
+                 replays; sparse replays {:.4}s; {} of {} traces compiled, {} operations, {} U \
+                 entries; batched per point: {})",
                 plan.nodes.len(),
                 plan.nodes.iter().map(|n| n.1.len()).sum::<usize>(),
                 plan.terminals.len(),
@@ -1075,7 +1362,13 @@ impl FfReduction {
                 sparse_seconds,
                 compiled_traces,
                 plan.traces.len(),
-                operations
+                operations,
+                plan.traces
+                    .iter()
+                    .filter_map(|t| self.traces[*t].compiled.as_ref())
+                    .map(|c| c.u_columns.len())
+                    .sum::<usize>(),
+                batched
             ),
         })?;
         let entries = support
@@ -1099,6 +1392,7 @@ impl FfReduction {
             outer,
             inner,
             fixed: fixed.clone(),
+            lanes: lanes(),
         };
         let images = reconstruct(&black_box, context, self.seed(0xab5))?;
         let mut out = BTreeMap::new();
@@ -1141,6 +1435,73 @@ impl FfReduction {
         Ok((out, denominators))
     }
 
+    /// Outer samples (the first free variable, epsilon) that one prime of
+    /// the bivariate reconstruction of `roots` needs, or None when more than
+    /// `limit`; and the inner samples per outer value.
+    pub(crate) fn probe_outer_samples(
+        &self,
+        reduction: &Reduction,
+        roots: &[Integral],
+        limit: usize,
+        context: &RunContext,
+    ) -> Result<(Option<usize>, usize)> {
+        let plan = self.plan(reduction, roots, 0, context)?;
+        let probe = primes(PROBE_PRIMES_FROM, 3)[2];
+        let prime = PrimePlan::new(self, &plan, probe);
+        let mut rng = Rng::new(self.seed(0x5eed));
+        let mut support = vec![BTreeSet::new(); plan.roots.len()];
+        let mut good = 0;
+        for _ in 0..32 {
+            if good == 2 {
+                break;
+            }
+            let point = [rng.element(probe), rng.element(probe)];
+            if let Some(rows) = prime.evaluate(&point) {
+                good += 1;
+                for (s, row) in support.iter_mut().zip(rows) {
+                    s.extend(
+                        row.iter()
+                            .enumerate()
+                            .filter(|(_, v)| **v != 0)
+                            .map(|(k, _)| k),
+                    );
+                }
+            }
+        }
+        if good < 2 {
+            return Err(failure("no usable probe point for the epsilon probe"));
+        }
+        let entries = support
+            .iter()
+            .enumerate()
+            .flat_map(|(r, s)| s.iter().map(move |t| (r, *t)))
+            .collect::<Vec<_>>();
+        let used = self.used_variables(&plan);
+        if used.iter().filter(|u| **u).count() < 2 || entries.is_empty() {
+            // No bivariate reconstruction: one outer sample.
+            return Ok((Some(1), 1));
+        }
+        let black_box = BlackBox {
+            owner: self,
+            plan: &plan,
+            entries: &entries,
+            outer: Some(0),
+            inner: Some(1),
+            fixed: None,
+            lanes: lanes(),
+        };
+        let p = primes(RECONSTRUCTION_PRIMES_FROM, 1)[0];
+        let mut rng = Rng::new(self.seed(0xab5));
+        for _ in 0..4 {
+            if let Some((images, inner, outer, _)) =
+                prime_images(&black_box, p, None, &mut rng, context, Some(limit))?
+            {
+                return Ok(((!images.is_empty()).then_some(outer), inner));
+            }
+        }
+        Err(failure("no usable prime for the epsilon probe"))
+    }
+
     fn used_variables(&self, plan: &Plan) -> [bool; MAX_VARIABLES] {
         let mut used = [false; MAX_VARIABLES];
         let mut mark = |degrees: &[u16; MAX_VARIABLES]| {
@@ -1167,10 +1528,14 @@ struct BlackBox<'a> {
     inner: Option<usize>,
     /// A free variable held at an exact rational value.
     fixed: Option<(usize, Rational)>,
+    /// Points per batched replay.
+    lanes: usize,
 }
 /// Evaluations of all entries at (outer, inner) modulo one prime; None at
 /// unlucky points.
 type PrimeEval<'a> = Box<dyn Fn(u64, u64) -> Option<Vec<u64>> + Send + Sync + 'a>;
+/// [`PrimeEval`] at up to [`Oracle::lanes`] (outer, inner) points at once.
+type PrimeBatch<'a> = Box<dyn Fn(&[(u64, u64)]) -> Vec<Option<Vec<u64>>> + Send + Sync + 'a>;
 
 /// The black box reconstructed by [`reconstruct`].
 trait Oracle: Sync {
@@ -1178,6 +1543,29 @@ trait Oracle: Sync {
     fn has_outer(&self) -> bool;
     fn has_inner(&self) -> bool;
     fn at_prime(&self, p: u64) -> PrimeEval<'_>;
+    /// Points per call of [`Self::at_prime_batch`].
+    fn lanes(&self) -> usize {
+        1
+    }
+    fn at_prime_batch(&self, p: u64) -> PrimeBatch<'_> {
+        let eval = self.at_prime(p);
+        Box::new(move |points| points.iter().map(|(x, y)| eval(*x, *y)).collect())
+    }
+}
+
+/// Evaluate `points` in parallel batches of `lanes`, in order.
+fn evaluate_points(
+    batch: &PrimeBatch<'_>,
+    lanes: usize,
+    points: &[(u64, u64)],
+) -> Vec<Option<Vec<u64>>> {
+    points
+        .par_chunks(lanes.max(1))
+        .map(|chunk| batch(chunk))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect()
 }
 impl Oracle for BlackBox<'_> {
     fn entries(&self) -> usize {
@@ -1212,6 +1600,52 @@ impl Oracle for BlackBox<'_> {
             }
             let rows = prime.evaluate(&point)?;
             Some(self.entries.iter().map(|(r, t)| rows[*r][*t]).collect())
+        })
+    }
+    fn lanes(&self) -> usize {
+        self.lanes
+    }
+    fn at_prime_batch(&self, p: u64) -> PrimeBatch<'_> {
+        if self.lanes == 1 {
+            let eval = self.at_prime(p);
+            return Box::new(move |points| points.iter().map(|(x, y)| eval(*x, *y)).collect());
+        }
+        let prime = PrimePlan::new(self.owner, self.plan, p);
+        let fixed = match &self.fixed {
+            Some((i, value)) => match Fp::new(p).rational(value) {
+                Some(v) => Some((*i, v)),
+                None => return Box::new(|points| vec![None; points.len()]),
+            },
+            None => None,
+        };
+        Box::new(move |points| {
+            let points = points
+                .iter()
+                .map(|&(outer, inner)| {
+                    let mut point = [0u64; MAX_VARIABLES];
+                    if let Some((i, v)) = fixed {
+                        point[i] = v;
+                    }
+                    if let Some(o) = self.outer {
+                        point[o] = outer;
+                    }
+                    if let Some(i) = self.inner {
+                        point[i] = inner;
+                    }
+                    point
+                })
+                .collect::<Vec<_>>();
+            let rows = match self.lanes {
+                4 => prime.evaluate_batch::<4>(&points),
+                16 => prime.evaluate_batch::<16>(&points),
+                _ => prime.evaluate_batch::<8>(&points),
+            };
+            rows.into_iter()
+                .map(|rows| {
+                    let rows = rows?;
+                    Some(self.entries.iter().map(|(r, t)| rows[*r][*t]).collect())
+                })
+                .collect()
         })
     }
 }
@@ -1408,6 +1842,36 @@ struct ExactEntry {
     den: Vec<(Vec<Rational>, Vec<Rational>)>,
 }
 impl ExactEntry {
+    /// The flat coefficients (the layout of [`EntryImage::flat`]).
+    fn flat(&self) -> impl Iterator<Item = &Rational> {
+        self.num
+            .iter()
+            .chain(&self.den)
+            .flat_map(|(n, d)| n.iter().chain(d))
+    }
+    /// Whether this candidate reduces to `image` modulo `f`.
+    fn matches(&self, f: Fp, image: &[u64]) -> bool {
+        let mut n = 0;
+        for (q, v) in self.flat().zip(image) {
+            n += 1;
+            if f.rational(q) != Some(*v) {
+                return false;
+            }
+        }
+        n == image.len() && self.flat().count() == n
+    }
+    /// The least common multiple of `l` and the denominators of the
+    /// coefficients, kept below `modulus`.
+    fn denominators(&self, mut l: Integer, modulus: &Integer) -> Integer {
+        for q in self.flat() {
+            let next = l.lcm(&q.denominator());
+            if &next >= modulus {
+                break;
+            }
+            l = next;
+        }
+        l
+    }
     fn eval(&self, f: Fp, outer: u64, inner: u64) -> Option<u64> {
         let function = |(n, d): &(Vec<Rational>, Vec<Rational>)| -> Option<u64> {
             let n = n
@@ -1492,17 +1956,23 @@ impl ExactEntry {
 
 /// Reconstruct one prime's images of all entries. `known` gives the inner
 /// and outer point counts of an earlier prime (None: grow adaptively).
+/// With `max_outer`, an adaptive outer reconstruction that needs more than
+/// that many outer samples stops early and returns no images.
 fn prime_images(
     bb: &impl Oracle,
     p: u64,
     known: Option<(usize, usize)>,
     rng: &mut Rng,
     context: &RunContext,
+    max_outer: Option<usize>,
 ) -> Result<Option<(Vec<EntryImage>, usize, usize, usize)>> {
     let f = Fp::new(p);
     let eval = bb.at_prime(p);
+    let batch_eval = bb.at_prime_batch(p);
+    let lanes = bb.lanes().max(1);
     let entries = bb.entries();
-    let threads = rayon::current_num_threads().max(4);
+    // Whole batches: a partial batch costs as much as a full one.
+    let threads = rayon::current_num_threads().max(4).div_ceil(lanes) * lanes;
     let mut points = 0usize;
     // Inner images at one outer value. Returns None for an unlucky value.
     let inner_images = |outer: u64,
@@ -1540,10 +2010,11 @@ fn prime_images(
                 break;
             }
             let batch = (0..want.max(1)).map(|_| rng.element(p)).collect::<Vec<_>>();
-            let values = batch
-                .par_iter()
-                .map(|x| eval(outer, *x))
-                .collect::<Vec<_>>();
+            let values = evaluate_points(
+                &batch_eval,
+                lanes,
+                &batch.iter().map(|x| (outer, *x)).collect::<Vec<_>>(),
+            );
             *points += batch.len();
             for (x, v) in batch.into_iter().zip(values) {
                 match v {
@@ -1588,10 +2059,22 @@ fn prime_images(
             }
             done = found;
         }
-        Ok(Some((
-            done.into_iter().map(Option::unwrap).collect(),
-            xs.len(),
-        )))
+        let images = done.into_iter().map(Option::unwrap).collect::<Vec<Image>>();
+        // Points for later samples: a degree (a, b) function needs a + b + 3
+        // points (a + b + 2 for a maximal quotient of degree two, one held
+        // out), i.e. len(num) + len(den) + 1, plus one spare; in whole batches.
+        let used = match count {
+            Some(c) => c,
+            None => {
+                let need = images
+                    .iter()
+                    .map(|i| i.num.len() + i.den.len() + 2)
+                    .max()
+                    .unwrap_or(1);
+                (need.div_ceil(lanes) * lanes).min(xs.len()).max(1)
+            }
+        };
+        Ok(Some((images, used)))
     };
 
     let inner_count = known.map(|k| k.0);
@@ -1671,8 +2154,9 @@ fn prime_images(
                 continue;
             };
             if inner_points.is_none() {
-                // Fix the inner count for this prime: one spare point.
-                inner_points = Some(used + 1);
+                // Fix the inner count for this prime (spare point and whole
+                // batches included).
+                inner_points = Some(used);
             }
             let s = images
                 .iter()
@@ -1755,6 +2239,14 @@ fn prime_images(
         if outer_count.is_some() {
             return Ok(None);
         }
+        if max_outer.is_some_and(|m| outer_xs.len() > m) {
+            return Ok(Some((
+                Vec::new(),
+                inner_points.unwrap_or(1),
+                outer_xs.len(),
+                points,
+            )));
+        }
         if outer_xs.len() > MAX_POINTS {
             return Err(failure("outer reconstruction exceeds the point limit"));
         }
@@ -1779,10 +2271,12 @@ fn reconstruct(bb: &impl Oracle, context: &RunContext, seed: u64) -> Result<Imag
     let mut known = None;
     let mut used = 0;
     let mut points = 0;
-    let mut previous: Option<Vec<ExactEntry>> = None;
+    // Per entry: the rational candidate of the earlier primes.
+    let mut entry_candidates: Vec<Option<ExactEntry>> = Vec::new();
     let mut samples = (0, 0);
     for &p in &candidates {
-        let Some((images, inner, outer, n)) = prime_images(bb, p, known, &mut rng, context)? else {
+        let Some((images, inner, outer, n)) = prime_images(bb, p, known, &mut rng, context, None)?
+        else {
             // An unlucky prime, or point counts that no longer suffice.
             known = None;
             continue;
@@ -1803,7 +2297,7 @@ fn reconstruct(bb: &impl Oracle, context: &RunContext, seed: u64) -> Result<Imag
             }
             residues.clear();
             modulus = Integer::one();
-            previous = None;
+            entry_candidates.clear();
         }
         shape = Some(s);
         let flat = images.iter().map(EntryImage::flat).collect::<Vec<_>>();
@@ -1827,38 +2321,60 @@ fn reconstruct(bb: &impl Oracle, context: &RunContext, seed: u64) -> Result<Imag
         }
         modulus = &modulus * &prime;
         used += 1;
+        // An entry is stable when its candidate from the earlier primes
+        // reproduces this prime's image; only the others are reconstructed
+        // again (with the denominators of the stable ones as hints).
+        let f = Fp::new(p);
+        entry_candidates.resize(flat.len(), None);
+        let stable = entry_candidates
+            .par_iter()
+            .zip(&flat)
+            .map(|(c, image)| c.as_ref().is_some_and(|c| c.matches(f, image)))
+            .collect::<Vec<_>>();
+        let mut hint = Integer::one();
+        for (c, ok) in entry_candidates.iter().zip(&stable) {
+            if let (Some(c), true) = (c, ok) {
+                hint = c.denominators(hint, &modulus);
+            }
+        }
+        let fresh = residues
+            .par_iter()
+            .zip(&images)
+            .zip(&stable)
+            .map(|((entry, image), ok)| {
+                if *ok {
+                    return None;
+                }
+                reconstruct_entry(entry, &modulus, &hint).map(|values| unflatten(&values, image))
+            })
+            .collect::<Vec<_>>();
+        let mut open = 0;
+        for ((c, ok), new) in entry_candidates.iter_mut().zip(&stable).zip(fresh) {
+            if !*ok {
+                *c = new;
+                open += 1;
+            }
+        }
         if started.elapsed().as_secs() >= 10 {
             context.emit(Progress::Stage {
                 name: format!(
                     "ff-progress: {used} primes, {points} points (last prime: inner {inner}, \
-                     outer {outer}, {n} points), {:.1}s",
+                     outer {outer}, {n} points), {} of {} entries stable, {} bits, {:.1}s",
+                    flat.len() - open,
+                    flat.len(),
+                    modulus_bits(&modulus),
                     started.elapsed().as_secs_f64()
                 ),
             })?;
         }
-        // Rational reconstruction of every coefficient.
-        let rationals = residues
-            .par_iter()
-            .map(|entry| {
-                entry
-                    .iter()
-                    .map(|v| Rational::maximal_quotient_reconstruction(v, &modulus, None).ok())
-                    .collect::<Option<Vec<_>>>()
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(rationals) = rationals else {
-            continue;
-        };
-        let exact = rationals
-            .into_iter()
-            .zip(images.iter())
-            .map(|(values, image)| unflatten(&values, image))
-            .collect::<Vec<_>>();
-        if previous.as_ref() != Some(&exact) {
-            previous = Some(exact);
+        if open > 0 {
             continue;
         }
         // Stable under one more prime: verify against fresh replays.
+        let exact = entry_candidates
+            .iter()
+            .map(|c| c.clone().expect("stable candidate"))
+            .collect::<Vec<_>>();
         if verify(bb, &exact, &verification, &mut rng, context)? {
             return Ok(Images {
                 values: exact,
@@ -1868,7 +2384,8 @@ fn reconstruct(bb: &impl Oracle, context: &RunContext, seed: u64) -> Result<Imag
                 outer_samples: samples.1,
             });
         }
-        previous = Some(exact);
+        // Some candidate is wrong: reconstruct every entry again.
+        entry_candidates.iter_mut().for_each(|c| *c = None);
     }
     Err(failure(format!(
         "no verified reconstruction after {used} primes"
@@ -1889,6 +2406,56 @@ fn unflatten(values: &[Rational], image: &EntryImage) -> ExactEntry {
     ExactEntry { num, den }
 }
 
+/// Bits of a positive integer.
+fn modulus_bits(m: &Integer) -> u64 {
+    match m {
+        Integer::Single(n) => u64::BITS as u64 - (*n as u64).leading_zeros() as u64,
+        Integer::Double(n) => u128::BITS as u64 - (n.get() as u128).leading_zeros() as u64,
+        Integer::Large(n) => n.significant_bits().into(),
+    }
+}
+
+/// Rational reconstruction of the coefficients of one entry modulo
+/// `modulus`, or None. A coefficient that does not reconstruct on its own is
+/// tried again scaled by a common-denominator hint (below `modulus`): by
+/// `hint` (denominators of the stable entries) and by the denominators of the
+/// entry's coefficients that did reconstruct. A scaled value v L whose reconstruction a/b has
+/// small height gives v = a / (b L); the hint only lowers the height that
+/// has to fit into the modulus. The candidate is exact only after the
+/// stability and fresh-prime checks, as without hints.
+fn reconstruct_entry(
+    residues: &[Integer],
+    modulus: &Integer,
+    hint: &Integer,
+) -> Option<Vec<Rational>> {
+    let plain = |v: &Integer| Rational::maximal_quotient_reconstruction(v, modulus, None).ok();
+    let mut values = residues.iter().map(plain).collect::<Vec<_>>();
+    if values.iter().all(Option::is_some) {
+        return values.into_iter().collect();
+    }
+    let mut own = Integer::one();
+    for v in values.iter().flatten() {
+        own = own.lcm(&v.denominator());
+    }
+    let scaled = |v: &Integer, l: &Integer| -> Option<Rational> {
+        if l.is_one() || l >= modulus {
+            return None;
+        }
+        let r =
+            Rational::maximal_quotient_reconstruction(&((v * l) % modulus), modulus, None).ok()?;
+        Some(r / &Rational::from(l.clone()))
+    };
+    let both = own.lcm(hint);
+    for (value, v) in values.iter_mut().zip(residues) {
+        if value.is_none() {
+            *value = scaled(v, &own)
+                .or_else(|| scaled(v, hint))
+                .or_else(|| scaled(v, &both));
+        }
+    }
+    values.into_iter().collect()
+}
+
 fn verify(
     bb: &impl Oracle,
     exact: &[ExactEntry],
@@ -1900,14 +2467,11 @@ fn verify(
     for &p in primes {
         context.cancellation.check()?;
         let f = Fp::new(p);
-        let eval = bb.at_prime(p);
+        let eval = bb.at_prime_batch(p);
         let points = (0..VERIFICATION_POINTS)
             .map(|_| (rng.element(p), rng.element(p)))
             .collect::<Vec<_>>();
-        let replays = points
-            .par_iter()
-            .map(|(x, y)| eval(*x, *y))
-            .collect::<Vec<_>>();
+        let replays = evaluate_points(&eval, bb.lanes(), &points);
         let mut checked = 0;
         for ((x, y), replay) in points.iter().zip(replays) {
             let Some(replay) = replay else { continue };
@@ -1950,6 +2514,16 @@ pub(crate) struct FfCaptured {
 }
 
 impl FfCaptured {
+    /// See [`FfReduction::probe_outer_samples`].
+    pub(crate) fn probe_epsilon_samples(
+        &self,
+        limit: usize,
+        context: &RunContext,
+    ) -> Result<(Option<usize>, usize)> {
+        self.ff
+            .probe_outer_samples(&self.result, &self.roots, limit, context)
+    }
+
     pub(crate) fn finish(
         &self,
         fixed: Option<(&Atom, &Rational)>,
@@ -2055,6 +2629,12 @@ struct CompiledRow {
 thread_local! {
     /// Zeroed workspace and U values of [`Compiled::run`], reused per thread.
     static WORKSPACE: std::cell::RefCell<(Vec<u64>, Vec<u64>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// Seconds in (tables, compiled replays, composition) of
+    /// [`PrimePlan::evaluate_batch`] on this thread, when timing is on.
+    static BATCH_TIMES: std::cell::Cell<Option<[f64; 3]>> = const { std::cell::Cell::new(None) };
+    /// Lane-interleaved workspace and U values of [`Compiled::run_batch`].
+    static BATCH_WORKSPACE: std::cell::RefCell<(Vec<u64>, Vec<u64>)> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
@@ -2360,14 +2940,13 @@ impl Compiled {
                 let (start, end) = (pivot_row.u.0 as usize, pivot_row.u.1 as usize);
                 for (j, value) in self.u_columns[start..end].iter().zip(&u[start..end]) {
                     let x = &mut w[*j as usize];
-                    *x = f.sub(*x, m.mul(factor, *value));
+                    *x = m.sub_mul(*x, factor, *value);
                 }
             }
             let v = w[row.pivot as usize];
             let ok = v != 0;
             if ok {
-                // (v R)^-1 R^2 = v^-1 R: the inverse in Montgomery form.
-                let inverse = m.to(m.to(f.inv(v)));
+                let inverse = m.inv(v);
                 let (start, end) = (row.u.0 as usize, row.u.1 as usize);
                 for i in start..end {
                     u[i] = m.mul(w[self.u_columns[i] as usize], inverse);
@@ -2382,6 +2961,163 @@ impl Compiled {
         }
         true
     }
+
+    /// [`Self::run`] at `B` points of one prime in one pass over the
+    /// program: the `B` values of every workspace column and U entry are
+    /// adjacent, so each index is read once per batch and the lanes of one
+    /// operation share the modulus and form independent multiplications.
+    /// `tables` gives each lane's (polynomials, inverses). A lane whose pivot
+    /// vanishes gives None; the other lanes are unaffected and bit-identical
+    /// to [`Self::run`].
+    fn run_batch<const B: usize>(
+        &self,
+        trace: &FfTrace,
+        f: Fp,
+        tables: &[&(Vec<u64>, Vec<u64>); B],
+    ) -> Vec<Option<Vec<Vec<u64>>>> {
+        let m = Montgomery::new(f.p);
+        // Lane-interleaved source values: numerators as they are, inverses
+        // scaled by R^2 so one Montgomery product gives (n / d) R.
+        let polynomials = trace.store.ranges.len();
+        let mut numerators = vec![[0u64; B]; polynomials];
+        let mut inverses = vec![[0u64; B]; polynomials];
+        for (lane, (n, d)) in tables.iter().map(|t| (&t.0, &t.1)).enumerate() {
+            for id in 0..polynomials {
+                numerators[id][lane] = n[id];
+            }
+            for &id in &trace.store.denominators {
+                inverses[id as usize][lane] = m.to(m.to(d[id as usize]));
+            }
+        }
+        BATCH_WORKSPACE.with(|cell| {
+            let (w, u) = &mut *cell.borrow_mut();
+            if w.len() < self.columns * B {
+                w.resize(self.columns * B, 0);
+            }
+            if u.len() < self.u_columns.len() * B {
+                u.resize(self.u_columns.len() * B, 0);
+            }
+            let (w, _) = w.as_chunks_mut::<B>();
+            let (u, _) = u.as_chunks_mut::<B>();
+            let dead = self.eliminate_batch(trace, m, &numerators, &inverses, w, u);
+            (0..B)
+                .map(|lane| {
+                    (!dead[lane]).then(|| {
+                        self.outputs
+                            .iter()
+                            .map(|indices| {
+                                indices
+                                    .iter()
+                                    .map(|&i| {
+                                        if i == ABSENT {
+                                            0
+                                        } else {
+                                            m.from(u[i as usize][lane])
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .collect()
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Fill `u` at `B` lanes; `w` is zero on entry and on exit. Returns the
+    /// lanes at which a pivot vanished.
+    fn eliminate_batch<const B: usize>(
+        &self,
+        trace: &FfTrace,
+        m: Montgomery,
+        numerators: &[[u64; B]],
+        inverses: &[[u64; B]],
+        w: &mut [[u64; B]],
+        u: &mut [[u64; B]],
+    ) -> [bool; B] {
+        let p = m.p;
+        let one = m.to(1);
+        let mut dead = [false; B];
+        for row in &self.rows {
+            for &(column, numerator, denominator) in &trace.rows[row.source as usize] {
+                let a = &numerators[numerator as usize];
+                let b = &inverses[denominator as usize];
+                let x = &mut w[column as usize];
+                for lane in 0..B {
+                    x[lane] = add_mod(x[lane], m.mul(a[lane], b[lane]), p);
+                }
+            }
+            for &k in &self.steps[row.steps.0 as usize..row.steps.1 as usize] {
+                let pivot_row = &self.rows[k as usize];
+                let c = pivot_row.pivot as usize;
+                let factor = w[c];
+                if factor == [0; B] {
+                    continue;
+                }
+                w[c] = [0; B];
+                let (start, end) = (pivot_row.u.0 as usize, pivot_row.u.1 as usize);
+                for (j, value) in self.u_columns[start..end].iter().zip(&u[start..end]) {
+                    let x = &mut w[*j as usize];
+                    for lane in 0..B {
+                        x[lane] = m.sub_mul(x[lane], factor[lane], value[lane]);
+                    }
+                }
+            }
+            // One field inversion for all lanes (Montgomery's trick, in
+            // Montgomery form); a vanishing pivot kills its lane only.
+            let v = w[row.pivot as usize];
+            let mut prefix = [0u64; B];
+            let mut product = one;
+            for lane in 0..B {
+                prefix[lane] = product;
+                if v[lane] == 0 {
+                    dead[lane] = true;
+                } else {
+                    product = m.mul(product, v[lane]);
+                }
+            }
+            let mut inverse_product = m.inv(product);
+            let mut inverse = [0u64; B];
+            for lane in (0..B).rev() {
+                if v[lane] != 0 {
+                    inverse[lane] = m.mul(inverse_product, prefix[lane]);
+                    inverse_product = m.mul(inverse_product, v[lane]);
+                }
+            }
+            let (start, end) = (row.u.0 as usize, row.u.1 as usize);
+            for i in start..end {
+                let x = &w[self.u_columns[i] as usize];
+                let out = &mut u[i];
+                for lane in 0..B {
+                    out[lane] = m.mul(x[lane], inverse[lane]);
+                }
+            }
+            for &c in &self.clear[row.clear.0 as usize..row.clear.1 as usize] {
+                w[c as usize] = [0; B];
+            }
+            if dead.iter().all(|d| *d) {
+                break;
+            }
+        }
+        dead
+    }
+}
+
+fn add_batch_time(t: [f64; 3]) {
+    BATCH_TIMES.with(|c| {
+        if let Some(mut a) = c.get() {
+            for (a, t) in a.iter_mut().zip(t) {
+                *a += t;
+            }
+            c.set(Some(a));
+        }
+    });
+}
+
+#[inline(always)]
+fn add_mod(a: u64, b: u64, p: u64) -> u64 {
+    let s = a + b;
+    if s >= p { s - p } else { s }
 }
 
 #[cfg(test)]
