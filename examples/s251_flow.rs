@@ -8,7 +8,12 @@
 //! ```text
 //! s251_flow prepare SYSTEM CONNECTION [--workers N]
 //! s251_flow run SYSTEM CONNECTION ROUTES EPS ROUTE EPS_KEY DIGITS GUARD ORDER OUTPUT [--loops N] [--soft ORDER]
+//!     [--stop NAME] [--resume FILE] [--exact-boundary] [--dry]
 //! ```
+//!
+//! The boundary carries the error of its rounding to the working precision and
+//! of its stored 640-bit fixed point, and every transport inherits the errors
+//! of the previous one; `--exact-boundary` declares it exact instead.
 //!
 //! `prepare` builds the [`PreparedAlgebraicConnection`], writes its bytes (keyed by
 //! the SHA-256 of the system file) and reads them back. `run` transports the
@@ -248,9 +253,10 @@ impl Transport<'_> {
         via: &[Point],
         end: &Point,
         values: &[ComplexFloat],
-    ) -> Result<(Vec<ComplexFloat>, Value)> {
+        errors: &[Float],
+    ) -> Result<(Vec<ComplexFloat>, Vec<Float>, Value)> {
         let coefficients = vec![values.to_vec()];
-        let errors = vec![vec![Float::with_val(64, 0); values.len()]];
+        let errors = vec![errors.to_vec()];
         let request = KernelRequest::new(start, end, None, &coefficients, &errors, 300)
             .with_complete_errors(true);
         let (c0, w0) = (cpu_seconds(), Instant::now());
@@ -266,7 +272,7 @@ impl Transport<'_> {
             .collect::<serde_json::Map<_, _>>()
             .into();
         let d = &solution.diagnostics;
-        let worst = solution.transport_errors[0]
+        let worst = solution.errors[0]
             .iter()
             .zip(&solution.coefficients[0])
             .map(|(e, v)| {
@@ -285,6 +291,9 @@ impl Transport<'_> {
             "budget_digits": d.budget_digits,
             "series_order": d.series_order,
             "precision_escalations": d.precision_escalations,
+            "row_form_expansions": d.row_form_expansions,
+            "row_form_fallbacks": d.row_form_fallbacks,
+            "inherited_error": d.inherited_error,
             "budget_relaxations": d.budget_relaxations,
             "amplification": d.amplification,
             "truncation_error": d.truncation_error,
@@ -294,7 +303,12 @@ impl Transport<'_> {
             "stage_wall_s_calls": stages,
             "unattributed_wall_s": times.unattributed_seconds(),
         });
-        Ok((solution.coefficients.into_iter().next().unwrap(), record))
+        let errors = solution.errors.into_iter().next().unwrap();
+        Ok((
+            solution.coefficients.into_iter().next().unwrap(),
+            errors,
+            record,
+        ))
     }
 }
 
@@ -309,6 +323,7 @@ fn run(arguments: &[String]) -> Result<()> {
     let soft: Option<usize> = flag("--soft").map(|v| v.parse().unwrap());
     let stop: Option<String> = flag("--stop");
     let dry = arguments.iter().any(|a| a == "--dry");
+    let exact_boundary = arguments.iter().any(|a| a == "--exact-boundary");
     // Lines of an earlier, interrupted run of the same request: completed checkpoints
     // and loops are taken from there (a torn last line is ignored).
     let resumed: Vec<Value> = flag("--resume")
@@ -352,22 +367,30 @@ fn run(arguments: &[String]) -> Result<()> {
     let bytes = std::fs::read(connection_path).expect("connection file");
     let prepared = PreparedAlgebraicConnection::from_bytes(&bytes, &signature, &key)?;
     let kernel = AlgebraicKernel::from_prepared(&prepared);
-    emit(json!({"stage": "reload", "cpu_s": cpu_seconds() - c0, "wall_s": w0.elapsed().as_secs_f64(),
-        "connection_sha256": format!("{:x}", Sha256::digest(&bytes))}));
+    emit(
+        json!({"stage": "reload", "cpu_s": cpu_seconds() - c0, "wall_s": w0.elapsed().as_secs_f64(),
+        "connection_sha256": format!("{:x}", Sha256::digest(&bytes))}),
+    );
 
-    let routes: Value = serde_json::from_str(&std::fs::read_to_string(routes_path).unwrap()).unwrap();
+    let routes: Value =
+        serde_json::from_str(&std::fs::read_to_string(routes_path).unwrap()).unwrap();
     let route = &routes[route_name.as_str()];
     let eps_all: Value = serde_json::from_str(&std::fs::read_to_string(eps_path).unwrap()).unwrap();
     let eps = &eps_all[eps_key.as_str()];
     let e_value = gaussian(eps["re"].as_str().unwrap(), eps["im"].as_str().unwrap());
     let point = |xy: &Value| -> Point {
         BTreeMap::from([
-            (eta, gaussian(xy[0].as_str().unwrap(), xy[1].as_str().unwrap())),
+            (
+                eta,
+                gaussian(xy[0].as_str().unwrap(), xy[1].as_str().unwrap()),
+            ),
             (e, e_value.clone()),
         ])
     };
     let p = Precision::decimal(digits_requested + guard)?;
-    let reference_p = Precision { bits: p.bits.max(704) };
+    let reference_p = Precision {
+        bits: p.bits.max(704),
+    };
     let transport = Transport {
         kernel: &kernel,
         options: FlowOptions {
@@ -384,19 +407,37 @@ fn run(arguments: &[String]) -> Result<()> {
         v.as_array()
             .unwrap()
             .iter()
-            .map(|pair| p.parse(pair[0].as_str().unwrap(), pair[1].as_str().unwrap()).unwrap())
+            .map(|pair| {
+                p.parse(pair[0].as_str().unwrap(), pair[1].as_str().unwrap())
+                    .unwrap()
+            })
             .collect()
     };
     if dry {
-        emit(json!({"stage": "dry", "route": route_name, "eps": eps_key, "bits": p.bits,
+        emit(
+            json!({"stage": "dry", "route": route_name, "eps": eps_key, "bits": p.bits,
             "checkpoints": route["checkpoints"].as_array().map(Vec::len),
             "loop_nodes": route["loop"].as_array().map(Vec::len),
             "boundary_components": route["boundary_hex"].as_array().map(Vec::len),
-            "resumable_lines": resumed.len(), "dimension": kernel.dimension()}));
+            "resumable_lines": resumed.len(), "dimension": kernel.dimension()}),
+        );
         return Ok(());
     }
     let start = point(&route["start"]);
     let mut values = hex_vector(p, &route["boundary_hex"]);
+    // Rounding of the stored 640-bit fixed point and of its import to `p`.
+    let rounding = |values: &[ComplexFloat]| -> Vec<Float> {
+        values
+            .iter()
+            .map(|v| {
+                let size =
+                    v.re.as_raw().clone().abs().to_f64() + v.im.as_raw().clone().abs().to_f64();
+                let unit = 2f64.powi(-(p.bits as i32)) + 2f64.powi(-640);
+                Float::with_val(64, if exact_boundary { 0.0 } else { size * unit })
+            })
+            .collect()
+    };
+    let mut errors = rounding(&values);
     let mut at = start.clone();
     let reference = |name: &str| hex_vector(reference_p, &route["reference_hex"][name]);
     let mut record: BTreeMap<String, Vec<ComplexFloat>> = BTreeMap::new();
@@ -411,6 +452,7 @@ fn run(arguments: &[String]) -> Result<()> {
         let end = point(&checkpoint["at"]);
         if let Some(line) = done(name) {
             values = parse_vector(&line["values"]);
+            errors = rounding(&values);
             at = end;
             emit(line);
             if stop.as_deref() == Some(name) {
@@ -418,14 +460,17 @@ fn run(arguments: &[String]) -> Result<()> {
             }
             continue;
         }
-        let (next, stats) = transport.path(&at, &via, &end, &values)?;
+        let (next, next_errors, stats) = transport.path(&at, &via, &end, &values, &errors)?;
         let baseline = route["reference_hex"]
             .get(name)
             .map(|_| summary(&digits(reference_p, &next, &reference(name))));
-        emit(json!({"stage": "checkpoint", "name": name, "transport": stats,
-            "vs_baseline": baseline, "values": vector_json(&next)}));
+        emit(
+            json!({"stage": "checkpoint", "name": name, "transport": stats,
+            "vs_baseline": baseline, "values": vector_json(&next)}),
+        );
         record.insert(name.to_owned(), next.clone());
         values = next;
+        errors = next_errors;
         at = end;
         if stop.as_deref() == Some(name) {
             return Ok(());
@@ -440,7 +485,12 @@ fn run(arguments: &[String]) -> Result<()> {
         .map(|c| c.as_f64().unwrap() as i64)
         .collect::<Vec<_>>();
     let loops = loops.unwrap_or(classes.len());
-    let ring = route["loop"].as_array().unwrap().iter().map(&point).collect::<Vec<_>>();
+    let ring = route["loop"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(&point)
+        .collect::<Vec<_>>();
     let (closing, around) = ring.split_last().unwrap();
     let mut sequence = vec![values.clone()];
     for m in 1..=loops {
@@ -449,7 +499,8 @@ fn run(arguments: &[String]) -> Result<()> {
             emit(line);
             continue;
         }
-        let (next, stats) = transport.path(&at, around, closing, sequence.last().unwrap())?;
+        let (next, _, stats) =
+            transport.path(&at, around, closing, sequence.last().unwrap(), &errors)?;
         let name = format!("loop{m}");
         let agreement = digits(reference_p, &next, &reference(&name));
         emit(json!({"stage": "loop", "name": name, "transport": stats,
@@ -464,13 +515,20 @@ fn run(arguments: &[String]) -> Result<()> {
             let (num, den) = text.split_once("/2^").unwrap();
             let integer = rug::Integer::from_str_radix(num, 10).unwrap();
             let shift: u32 = den.parse().unwrap();
-            let mut value = rug::Float::with_val(p.bits.max(integer.significant_bits() + 8), &integer);
+            let mut value =
+                rug::Float::with_val(p.bits.max(integer.significant_bits() + 8), &integer);
             value >>= shift;
             Float::with_val(p.bits, &value)
         };
-        Complex::new(parse(eps["re"].as_str().unwrap()), parse(eps["im"].as_str().unwrap()))
+        Complex::new(
+            parse(eps["re"].as_str().unwrap()),
+            parse(eps["im"].as_str().unwrap()),
+        )
     };
-    let two_pi_i = Complex::new(p.real(0), Float::with_val(p.bits, rug::float::Constant::Pi) * 2i64);
+    let two_pi_i = Complex::new(
+        p.real(0),
+        Float::with_val(p.bits, rug::float::Constant::Pi) * 2i64,
+    );
     let mut w = vec![p.i(1)];
     for &c in &classes {
         w.push(p.exp(&p.mul(&p.scale(&two_pi_i, c, 1), &e_numeric)));
@@ -485,8 +543,10 @@ fn run(arguments: &[String]) -> Result<()> {
         regular.push(solve(p, matrix, rhs)?[0].clone());
     }
     let agreement = digits(reference_p, &regular, &reference("Ireg"));
-    emit(json!({"stage": "Ireg", "cpu_s": cpu_seconds() - c1, "wall_s": w1.elapsed().as_secs_f64(),
-        "vs_baseline": summary(&agreement), "values": vector_json(&regular)}));
+    emit(
+        json!({"stage": "Ireg", "cpu_s": cpu_seconds() - c1, "wall_s": w1.elapsed().as_secs_f64(),
+        "vs_baseline": summary(&agreement), "values": vector_json(&regular)}),
+    );
 
     let origin = BTreeMap::from([(eta, Atom::num(0)), (e, e_value.clone())]);
     if let Some(soft_order) = soft {
@@ -494,36 +554,59 @@ fn run(arguments: &[String]) -> Result<()> {
         match endpoint(&kernel, &at, &origin, &regular, p, soft_order) {
             Ok((values, report)) => {
                 let agreement = digits(reference_p, &values, &reference("I0"));
-                emit(json!({"stage": "I0", "cpu_s": cpu_seconds() - c2, "wall_s": w2.elapsed().as_secs_f64(),
-                    "endpoint": report, "vs_baseline": summary(&agreement), "values": vector_json(&values)}));
+                emit(
+                    json!({"stage": "I0", "cpu_s": cpu_seconds() - c2, "wall_s": w2.elapsed().as_secs_f64(),
+                    "endpoint": report, "vs_baseline": summary(&agreement), "values": vector_json(&values)}),
+                );
             }
             Err(error) => emit(json!({"stage": "I0", "error": error.to_string()})),
         }
     } else {
         // Stock RustFlow: ask the kernel itself to transport to the singular point.
-        let outcome = transport.path(&at, &[], &origin, &regular);
-        emit(json!({"stage": "I0_stock_kernel", "outcome": match outcome {
-            Ok((_, stats)) => json!({"ok": stats}),
-            Err(error) => json!({"error": error.to_string()}),
-        }}));
+        let outcome = transport.path(&at, &[], &origin, &regular, &errors);
+        emit(
+            json!({"stage": "I0_stock_kernel", "outcome": match outcome {
+                Ok((_, _, stats)) => json!({"ok": stats}),
+                Err(error) => json!({"error": error.to_string()}),
+            }}),
+        );
     }
-    emit(json!({"stage": "done", "cpu_s_total": cpu_seconds() - c0, "wall_s_total": w0.elapsed().as_secs_f64(),
-        "peak_rss_kb": peak_kb(), "bits": p.bits}));
+    emit(
+        json!({"stage": "done", "cpu_s_total": cpu_seconds() - c0, "wall_s_total": w0.elapsed().as_secs_f64(),
+        "peak_rss_kb": peak_kb(), "bits": p.bits}),
+    );
     Ok(())
 }
 
-/// The regular part continued to the singular end point.
+/// The regular part continued to the singular end point with
+/// [`AlgebraicKernel::regular_endpoint`].
 fn endpoint(
-    _kernel: &AlgebraicKernel,
-    _from: &Point,
-    _to: &Point,
-    _values: &[ComplexFloat],
-    _p: Precision,
-    _order: usize,
+    kernel: &AlgebraicKernel,
+    from: &Point,
+    to: &Point,
+    values: &[ComplexFloat],
+    p: Precision,
+    order: usize,
 ) -> Result<(Vec<ComplexFloat>, Value)> {
-    Err(symbolica_amflow::Error::InvalidInput(
-        "this RustFlow has no transport to a singular end point".into(),
-    ))
+    let (c0, w0) = (cpu_seconds(), Instant::now());
+    let result = kernel.regular_endpoint(
+        from,
+        to,
+        &[values.to_vec()],
+        p,
+        order,
+        &RunContext::default(),
+    )?;
+    let report = json!({
+        "cpu_s": cpu_seconds() - c0,
+        "wall_s": w0.elapsed().as_secs_f64(),
+        "order": result.order,
+        "working_bits": result.working_bits,
+        "tail_error": result.tail_error,
+        "convergence_ratio": result.convergence_ratio,
+        "midpoint_defect": result.midpoint_defect,
+    });
+    Ok((result.values.into_iter().next().unwrap(), report))
 }
 
 fn main() -> Result<()> {

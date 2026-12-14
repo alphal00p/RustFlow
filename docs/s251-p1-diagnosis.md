@@ -119,3 +119,36 @@ the reference values at `eta = 0` within the precision.
 
 No missing Symbolica primitive was found: the exact preparation took 34 CPU s, and both costs
 above are RustFlow's own integer and multiprecision arithmetic.
+
+## Implemented, and what it measured
+
+All three changes are in the library; the measurements are on the same host and system as above,
+one thread, release build.
+
+**Per-coordinate denominators** (`Segment::new_gaussian`). Every variable has its own denominator
+`q_v` and a polynomial is scaled by `prod_v q_v^(deg_v p)`; numerators carry a vector of scale
+exponents instead of one power of a common `q`. Real segments (`Segment::new`) keep one base and are
+unchanged. The reference step at 30 + 10 digits: `Pullback` 104.1 s → 16.2 s, the whole step
+128.0 → 35.8 CPU s, and the transported 109-vector is bit-identical to the one before the change
+(109 of 109 components, same charts, rejections and error accounts). The target of 10 s is not
+reached: the remaining cost is in the moving coordinate's powers and the conjugate products of complex
+factors.
+
+**Row-form recurrence** (`kernel/general/rows.rs`). Beyond 508 bits, for connections without roots,
+every chart forms its solution series from `D_i(m) Y_i' = sum_j P_ij(m) Y_j` with 64 guard bits and
+falls back to the dense recurrence when its sums cancel beyond them; `KernelDiagnostics` counts both.
+A small system matches the closed form to 160 digits and the dense recurrence of the fixed-size
+arithmetic to 110 digits. On this system the 641-bit step still does not finish in 300 s, nor a
+520-bit step at order 120 in 150 s: above 508 bits the cost is dominated by something other than the
+recurrence. Not yet located; the next step is a profile of one MPFR chart (`chart_series`, the error
+accounts and the row-form construction).
+
+**`AlgebraicKernel::regular_endpoint`**. One chart from the source with unit `destination - source`,
+the row-form series summed at the destination, a geometric tail test and the differential defect against
+the exact connection at the midpoint. It matches `y = k + sum (-1)^n x^(n+1)/(n+1-a)` at the regular
+singular point `x = 0` to 170 digits, and refuses a solution with an `x^a` component and a source nearer
+to another singular point than to the destination (`Error::Accuracy`). The tail bound continues the largest
+coefficient of the series' last quarter and overestimates the remainder by up to the decay over that
+quarter.
+
+The routes A and B to `I0` at 640 and 896 bits were not run (the multiprecision charts above).
