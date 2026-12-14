@@ -696,6 +696,16 @@ impl AlgebraicEndpointExpansion {
     /// from an x^epsilon sector return a divergence error. No small-mass
     /// substitution or achieved-accuracy certification is performed.
     pub fn coefficient_limits(&self) -> Result<Vec<Vec<C>>> {
+        self.coefficient_limits_with(&crate::endpoint_cert::rustflow::EndpointGate::standalone(
+            crate::endpoint_cert::rustflow::EndpointPolicy::from_environment(),
+            "algebraic coefficient limit",
+        ))
+    }
+    /// [`Self::coefficient_limits`] under an explicit endpoint gate.
+    pub fn coefficient_limits_with(
+        &self,
+        gate: &crate::endpoint_cert::rustflow::EndpointGate,
+    ) -> Result<Vec<Vec<C>>> {
         let n = self.basis.columns.len();
         let values = (0..self.size * self.count)
             .map(|component| {
@@ -709,6 +719,7 @@ impl AlgebraicEndpointExpansion {
                     symbol!("symbolica_amflow::algebraic_endpoint_epsilon"),
                     symbol!("symbolica_amflow::algebraic_endpoint_projection"),
                     &Default::default(),
+                    gate,
                 )
             })
             .collect::<Result<Vec<_>>>()?;

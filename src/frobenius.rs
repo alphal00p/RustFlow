@@ -828,7 +828,28 @@ impl FrobeniusBasis {
     }
     /// Select the constant Taylor coefficient in dimensional regularization.
     /// Nonconstant epsilon-dependent powers are discarded before epsilon fitting.
+    ///
+    /// The endpoint policy is the one named by `RUSTFLOW_ENDPOINT_CERT`
+    /// (unset: off); without flow options there is no requested accuracy, so
+    /// an enforcing policy needs an explicit tolerance
+    /// ([`Self::physical_limit_with`]).
     pub fn physical_limit(&self, constants: &[C], epsilon: Symbol) -> Result<Vec<C>> {
+        self.physical_limit_with(
+            constants,
+            epsilon,
+            &crate::endpoint_cert::rustflow::EndpointGate::standalone(
+                crate::endpoint_cert::rustflow::EndpointPolicy::from_environment(),
+                "physical_limit",
+            ),
+        )
+    }
+    /// [`Self::physical_limit`] under an explicit endpoint gate.
+    pub fn physical_limit_with(
+        &self,
+        constants: &[C],
+        epsilon: Symbol,
+        gate: &crate::endpoint_cert::rustflow::EndpointGate,
+    ) -> Result<Vec<C>> {
         self.validate()?;
         let n = self.columns.len();
         (0..n)
@@ -843,6 +864,7 @@ impl FrobeniusBasis {
                     epsilon,
                     symbol!("symbolica_amflow::endpoint_projection"),
                     &ahash::HashMap::default(),
+                    gate,
                 )
             })
             .collect()
@@ -856,11 +878,26 @@ pub(crate) fn project_limit(
     epsilon: Symbol,
     eta: Symbol,
     parameters: &ahash::HashMap<Atom, C>,
+    gate: &crate::endpoint_cert::rustflow::EndpointGate,
 ) -> Result<C> {
+    use crate::endpoint_cert::rustflow::CertMode;
     basis.validate()?;
     let p = basis.precision;
     if constants.len() != basis.columns.len() || weights.len() != basis.columns.len() {
         return Err(Error::InvalidInput("endpoint projection dimensions".into()));
+    }
+    // Endpoint certification (crate::endpoint_cert) decides before any
+    // legacy early return or accumulation. Report records the decision and
+    // keeps the legacy result; enforce never consults the legacy rule.
+    match gate.mode() {
+        CertMode::Off => {}
+        CertMode::Report => {
+            gate.decide(basis, constants, weights, epsilon, eta);
+        }
+        CertMode::Enforce => {
+            let decision = gate.decide(basis, constants, weights, epsilon, eta);
+            return gate.release(&decision, p);
+        }
     }
     let mut terms: BTreeMap<(Rational, usize), C> = BTreeMap::new();
     // Several endpoint columns share an exponent. A target's rational
@@ -952,12 +989,6 @@ pub(crate) fn project_limit(
                 }
             }
         }
-    }
-    // Endpoint certification (crate::endpoint_cert): off by default; when
-    // enforced, its three-outcome decision replaces the relative rule below.
-    if let Some(result) = crate::endpoint_cert::rustflow::gate(basis, weights, epsilon, eta, &terms)
-    {
-        return result;
     }
     for ((power, log), value) in &terms {
         if (*power < Rational::zero() || *log > 0) && p.norm(value) > p.tolerance(p.bits / 5) {

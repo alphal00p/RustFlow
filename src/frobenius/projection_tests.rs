@@ -41,6 +41,7 @@ fn weighted_endpoint_preserves_pole_cancellation_across_distinct_exponents() -> 
             epsilon,
             eta,
             &parameters,
+            &crate::endpoint_cert::rustflow::EndpointGate::off(),
         )?;
         assert!(p.close(&value, &p.i(28), digits));
     }

@@ -242,7 +242,10 @@ impl<'a> RecursiveBoundary<'a> {
         for target in targets {
             family.validate_integral(target)?;
             let problem = family.integral_key(target)?;
-            let value_key = format!("{problem}:{epsilon}:{}", p.bits);
+            let mut value_key = format!("{problem}:{epsilon}:{}", p.bits);
+            if let Some(tag) = self.options.endpoint.cache_tag(self.options.digits) {
+                value_key.push_str(&format!(":{tag}"));
+            }
             output_keys.push(value_key.clone());
             requests.insert(target.clone(), (problem, value_key));
         }
@@ -769,6 +772,8 @@ impl BoundaryProvider for RecursiveBoundary<'_> {
 /// precision `p`.
 fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     let mut options = parent.clone();
+    // Same policy and statistics; decisions are reported at the child's depth.
+    options.endpoint = parent.endpoint.child();
     // Extra arithmetic digits are not an accuracy target: children keep
     // the parent's targets and receive the same extra digits themselves.
     let working_digits = target_digits(parent, p);

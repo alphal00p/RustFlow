@@ -23,7 +23,7 @@ pub struct PyEvaluationOptions {
 #[pymethods]
 impl PyEvaluationOptions {
     #[new]
-    #[pyo3(signature = (*, digits=20, guard_digits=40, series_order=80, max_steps=1000, workers=1, dimension=4, recursion="auxiliary_mass", prescription="+i0", mass_mode=None, deformed_propagator_slots=None, refine_basis=false, skip_reduction=false, sampled_reduction=true, max_precision_attempts=3, max_boundary_attempts=8, cache_directory=None, local_coordinate="identity", sample_cache_directory=None, reuse_samples=true, pade_degree=None, residual_arithmetic="ball", boundary_error_strategy="automatic"))]
+    #[pyo3(signature = (*, digits=20, guard_digits=40, series_order=80, max_steps=1000, workers=1, dimension=4, recursion="auxiliary_mass", prescription="+i0", mass_mode=None, deformed_propagator_slots=None, refine_basis=false, skip_reduction=false, sampled_reduction=true, max_precision_attempts=3, max_boundary_attempts=8, cache_directory=None, local_coordinate="identity", sample_cache_directory=None, reuse_samples=true, pade_degree=None, residual_arithmetic="ball", boundary_error_strategy="automatic", endpoint_certification=None, endpoint_tolerance_digits=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         digits: u32,
@@ -48,7 +48,24 @@ impl PyEvaluationOptions {
         pade_degree: Option<usize>,
         residual_arithmetic: &str,
         boundary_error_strategy: &str,
+        endpoint_certification: Option<&str>,
+        endpoint_tolerance_digits: Option<u32>,
     ) -> PyResult<Self> {
+        use crate::endpoint_cert::rustflow::{CertMode, EndpointPolicy};
+        // Each options object owns its policy and statistics; None follows
+        // RUSTFLOW_ENDPOINT_CERT (unset: off).
+        let mut endpoint = match endpoint_certification {
+            None => EndpointPolicy::from_environment(),
+            Some("off") => EndpointPolicy::new(CertMode::Off),
+            Some("report") => EndpointPolicy::new(CertMode::Report),
+            Some("enforce") => EndpointPolicy::new(CertMode::Enforce),
+            Some(_) => {
+                return Err(InvalidInputError::new_err(
+                    "endpoint_certification must be off, report or enforce",
+                ));
+            }
+        };
+        endpoint.tolerance_digits = endpoint_tolerance_digits;
         let inner = crate::FlowOptions {
             digits,
             guard_digits,
@@ -99,6 +116,7 @@ impl PyEvaluationOptions {
             cache_directory,
             sample_cache_directory,
             reuse_samples,
+            endpoint,
             ..Default::default()
         };
         inner.validate().map_err(error)?;
@@ -107,6 +125,27 @@ impl PyEvaluationOptions {
     #[getter]
     fn digits(&self) -> u32 {
         self.inner.digits
+    }
+    /// Endpoint certification mode of flows using these options.
+    #[getter]
+    fn endpoint_certification(&self) -> &'static str {
+        self.inner.endpoint.mode.name()
+    }
+    /// Digits `d` of the exact endpoint tolerance `10^-d` (defaults to `digits`).
+    #[getter]
+    fn endpoint_tolerance_digits(&self) -> u32 {
+        self.inner
+            .endpoint
+            .effective_tolerance_digits(self.inner.digits)
+    }
+    /// Endpoint decisions of the flows that used these options:
+    /// `{label (reason): count}` plus `projections` and per-site counts.
+    fn endpoint_statistics(&self) -> BTreeMap<String, u64> {
+        let s = self.inner.endpoint.statistics.snapshot();
+        let mut out = BTreeMap::from([("projections".to_string(), s.projections)]);
+        out.extend(s.reasons);
+        out.extend(s.sites.into_iter().map(|(k, v)| (format!("site: {k}"), v)));
+        out
     }
     #[getter]
     fn guard_digits(&self) -> u32 {

@@ -93,6 +93,28 @@ pyo3::create_exception!(
     ResourceLimitError,
     EvaluationError
 );
+// Terminal endpoint-certification outcomes: deliberately not subclasses of
+// NumericalError, which callers may treat as retryable.
+pyo3::create_exception!(
+    symbolica.community.hep.integration,
+    EndpointCertificationError,
+    EvaluationError
+);
+pyo3::create_exception!(
+    symbolica.community.hep.integration,
+    CertifiedDivergenceError,
+    EndpointCertificationError
+);
+pyo3::create_exception!(
+    symbolica.community.hep.integration,
+    EndpointConflictError,
+    EndpointCertificationError
+);
+pyo3::create_exception!(
+    symbolica.community.hep.integration,
+    EndpointWithheldError,
+    EndpointCertificationError
+);
 pyo3::create_exception!(
     symbolica.community.hep.integration,
     CalculationCancelled,
@@ -141,6 +163,22 @@ mod exception_stubs {
     exception_stub!(PrecisionError, TypeInfo::unqualified("AccuracyError"));
     exception_stub!(ResourceLimitError, TypeInfo::unqualified("EvaluationError"));
     exception_stub!(
+        EndpointCertificationError,
+        TypeInfo::unqualified("EvaluationError")
+    );
+    exception_stub!(
+        CertifiedDivergenceError,
+        TypeInfo::unqualified("EndpointCertificationError")
+    );
+    exception_stub!(
+        EndpointConflictError,
+        TypeInfo::unqualified("EndpointCertificationError")
+    );
+    exception_stub!(
+        EndpointWithheldError,
+        TypeInfo::unqualified("EndpointCertificationError")
+    );
+    exception_stub!(
         CalculationCancelled,
         TypeInfo::unqualified("EvaluationError")
     );
@@ -157,9 +195,9 @@ fn error(e: crate::Error) -> PyErr {
         crate::Error::Numerical(_) => NumericalError::new_err(message),
         crate::Error::Accuracy(_) => AccuracyError::new_err(message),
         crate::Error::InsufficientPrecision { .. } => PrecisionError::new_err(message),
-        crate::Error::CertifiedDivergence { .. }
-        | crate::Error::EndpointConflict { .. }
-        | crate::Error::EndpointWithheld { .. } => NumericalError::new_err(message),
+        crate::Error::CertifiedDivergence { .. } => CertifiedDivergenceError::new_err(message),
+        crate::Error::EndpointConflict { .. } => EndpointConflictError::new_err(message),
+        crate::Error::EndpointWithheld { .. } => EndpointWithheldError::new_err(message),
         crate::Error::Limit(_) => ResourceLimitError::new_err(message),
         crate::Error::Cancelled => CalculationCancelled::new_err(message),
         crate::Error::Cache(_) => BoundaryCacheError::new_err(message),
@@ -280,7 +318,11 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         PrecisionError,
         ResourceLimitError,
         CalculationCancelled,
-        BoundaryCacheError
+        BoundaryCacheError,
+        EndpointCertificationError,
+        CertifiedDivergenceError,
+        EndpointConflictError,
+        EndpointWithheldError
     );
     module.add(
         "__all__",
@@ -322,6 +364,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
             "ResourceLimitError",
             "CalculationCancelled",
             "BoundaryCacheError",
+            "EndpointCertificationError",
+            "CertifiedDivergenceError",
+            "EndpointConflictError",
+            "EndpointWithheldError",
         ]
         .into_iter()
         .filter(|name| {
@@ -339,3 +385,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod endpoint_policy_tests;

@@ -51,7 +51,7 @@ pub(crate) fn evaluate(
     settings.reuse_samples = true;
     settings.workers = 1;
     let p = Precision::decimal(options.digits + options.guard_digits)?;
-    let identity = serde_json::json!([
+    let mut identity = serde_json::json!([
         "completed-integral-sample-v1",
         crate::cache::system_key(family, integrals, backend, options)?,
         format!("{settings:?}"),
@@ -59,6 +59,16 @@ pub(crate) fn evaluate(
         p.bits,
         source_identity,
     ]);
+    // Off-mode keys are those of earlier releases. A report or enforce
+    // sample is bound to its endpoint policy and certificate provenance, so
+    // a sample completed under another policy (or before policies existed)
+    // is never replayed for it.
+    if let (Some(tag), Some(list)) = (
+        options.endpoint.cache_tag(options.digits),
+        identity.as_array_mut(),
+    ) {
+        list.push(tag.into());
+    }
     let key =
         blake3::hash(&serde_json::to_vec(&identity).map_err(|e| Error::Cache(e.to_string()))?)
             .to_hex()

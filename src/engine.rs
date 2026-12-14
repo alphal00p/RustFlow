@@ -425,6 +425,17 @@ impl PreparedFlow {
         ensure_generic_indicial(&endpoint, &parameters)?;
         let constants = endpoint.match_values(&end, &transported.values, &parameters)?;
         stage("extracting the dimensionally regulated physical limit")?;
+        // A flow prepared at one regulator sample knows its endpoint
+        // exponents only there: lift_exponents inferred their epsilon
+        // dependence from that one sample, which the certificate refuses.
+        let gate = crate::endpoint_cert::rustflow::EndpointGate::for_flow(options)
+            .at_sample(eps)
+            .with_exponents(match &self.epsilon_sample {
+                Some(sample) => {
+                    crate::endpoint_cert::rustflow::ExponentProvenance::SampledAt(sample.clone())
+                }
+                None => crate::endpoint_cert::rustflow::ExponentProvenance::Exact,
+            });
         // Reduction coefficients are multiplied into endpoint series before
         // selecting the physical constant; poles in these coefficients matter.
         let values = self
@@ -445,6 +456,7 @@ impl PreparedFlow {
                     self.family.epsilon,
                     self.system.variable,
                     &parameters,
+                    &gate,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1283,5 +1295,53 @@ mod tests {
                 assert!(fits[0].comparison_errors[&power] < p.tolerance(20) * p.norm(&expected));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn terminal(kind: usize) -> Error {
+        match kind {
+            0 => Error::CertifiedDivergence {
+                key: "eta^-1 eps^0".into(),
+                proof: "test".into(),
+            },
+            1 => Error::EndpointConflict {
+                key: None,
+                reason: "test".into(),
+            },
+            _ => Error::EndpointWithheld {
+                cause: "test".into(),
+                reason: "test".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn terminal_endpoint_outcomes_are_evaluated_once_and_never_retried() {
+        let options = FlowOptions::default();
+        for kind in 0..3 {
+            let calls = AtomicUsize::new(0);
+            let result = fit_samples_refined_leading(1, -1, 0, &options, |_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err(terminal(kind))
+            });
+            assert!(
+                matches!(&result, Err(e) if e.is_terminal_endpoint()),
+                "{result:?}"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+        // Control: a retryable numerical failure is retried.
+        let calls = AtomicUsize::new(0);
+        let result = fit_samples_refined_leading(1, -1, 0, &options, |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(Error::Numerical("test".into()))
+        });
+        assert!(matches!(result, Err(Error::Numerical(_))));
+        assert!(calls.load(Ordering::Relaxed) > 1);
     }
 }

@@ -150,6 +150,9 @@ pub fn evaluate_bubble(
             family.epsilon,
             x,
             &params,
+            &crate::endpoint_cert::rustflow::EndpointGate::for_flow(options)
+                .at_sample(epsilon)
+                .with_site(format!("{} FT bubble endpoint", options.endpoint.site())),
         )?);
     }
     Ok(p.sub(&endpoints[1], &endpoints[0]))
@@ -212,10 +215,13 @@ impl<'a> FtEvaluator<'a> {
         let problem = family.integral_key(integral)?;
         // Equal working precision and series order can still request different
         // Taylor tolerances: digits contributes independently of guard_digits.
-        let value_key = format!(
+        let mut value_key = format!(
             "{problem}:{epsilon}:{}:{}:{}",
             p.bits, options.series_order, options.digits
         );
+        if let Some(tag) = options.endpoint.cache_tag(options.digits) {
+            value_key.push_str(&format!(":{tag}"));
+        }
         if let Some(value) = self
             .memo
             .lock()
@@ -460,6 +466,9 @@ impl<'a> FtEvaluator<'a> {
                     family.epsilon,
                     x,
                     &parameters,
+                    &crate::endpoint_cert::rustflow::EndpointGate::for_flow(options)
+                        .at_sample(epsilon)
+                        .with_site(format!("{} FT endpoint", options.endpoint.site())),
                 )?);
             }
             let [a, b] = system.powers.map(i64::from);

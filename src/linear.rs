@@ -389,6 +389,9 @@ impl PreparedLinearFlow {
                     eps_symbol,
                     self.system.variable,
                     &parameters,
+                    &crate::endpoint_cert::rustflow::EndpointGate::for_flow(options)
+                        .at_sample(epsilon)
+                        .with_site(format!("{} linear endpoint", options.endpoint.site())),
                 )
             })
             .collect::<Result<_>>()?;

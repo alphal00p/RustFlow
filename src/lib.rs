@@ -31,9 +31,10 @@ pub mod cuts;
 pub mod diffexp;
 #[cfg(feature = "native")]
 pub mod dispersive;
+pub mod endpoint_cert;
 #[cfg(feature = "native")]
 pub mod pflow;
-pub mod endpoint_cert;
+pub use endpoint_cert::rustflow::{CertMode, EndpointPolicy, GateStatistics};
 #[cfg(feature = "automatic")]
 pub mod engine;
 pub mod epsilon;

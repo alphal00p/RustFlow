@@ -190,7 +190,7 @@ impl Default for PadeOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FlowOptions {
     pub digits: u32,
     pub guard_digits: u32,
@@ -237,6 +237,48 @@ pub struct FlowOptions {
     /// every symbolic-epsilon reduction of a preparation, including boundary
     /// flows, is read from and written to this cache.
     pub plan_cache: Option<crate::plan_cache::PlanCache>,
+    /// Endpoint certification of this flow (mode, exact tolerance, decision
+    /// counter); immutable for the flow and inherited by its retries and
+    /// boundary sub-flows. The default follows `RUSTFLOW_ENDPOINT_CERT`
+    /// (unset: off). See [`crate::endpoint_cert::rustflow`].
+    pub endpoint: crate::endpoint_cert::rustflow::EndpointPolicy,
+}
+/// Field for field the derived format, so every key formed from it under the
+/// `off` endpoint policy is that of earlier releases. A `report` or
+/// `enforce` policy appends its cache tag (mode, exact tolerance, norm and
+/// certificate provenance); its statistics sink and depth are never printed.
+impl std::fmt::Debug for FlowOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("FlowOptions");
+        s.field("digits", &self.digits)
+            .field("guard_digits", &self.guard_digits)
+            .field("arithmetic_guard_digits", &self.arithmetic_guard_digits)
+            .field("series_order", &self.series_order)
+            .field("pade", &self.pade)
+            .field("residual_arithmetic", &self.residual_arithmetic)
+            .field("boundary_error_strategy", &self.boundary_error_strategy)
+            .field("local_coordinate", &self.local_coordinate)
+            .field("max_steps", &self.max_steps)
+            .field("step_size_strategy", &self.step_size_strategy)
+            .field("max_precision_attempts", &self.max_precision_attempts)
+            .field("max_boundary_attempts", &self.max_boundary_attempts)
+            .field("workers", &self.workers)
+            .field("dimension", &self.dimension)
+            .field("recursion", &self.recursion)
+            .field("mass_mode", &self.mass_mode)
+            .field("prescription", &self.prescription)
+            .field("refine_basis", &self.refine_basis)
+            .field("skip_reduction", &self.skip_reduction)
+            .field("sampled_reduction", &self.sampled_reduction)
+            .field("cache_directory", &self.cache_directory)
+            .field("sample_cache_directory", &self.sample_cache_directory)
+            .field("reuse_samples", &self.reuse_samples)
+            .field("plan_cache", &self.plan_cache);
+        if let Some(tag) = self.endpoint.cache_tag(self.digits) {
+            s.field("endpoint", &tag);
+        }
+        s.finish()
+    }
 }
 impl Default for FlowOptions {
     fn default() -> Self {
@@ -265,6 +307,7 @@ impl Default for FlowOptions {
             sample_cache_directory: None,
             reuse_samples: true,
             plan_cache: None,
+            endpoint: crate::endpoint_cert::rustflow::EndpointPolicy::from_environment(),
         }
     }
 }
