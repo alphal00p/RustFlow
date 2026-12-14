@@ -8,7 +8,8 @@
 //! ```text
 //! s251_flow prepare SYSTEM CONNECTION [--workers N]
 //! s251_flow run SYSTEM CONNECTION ROUTES EPS ROUTE EPS_KEY DIGITS GUARD ORDER OUTPUT [--loops N] [--soft ORDER]
-//!     [--stop NAME] [--resume FILE] [--exact-boundary] [--dry]
+//!     [--stop NAME] [--resume FILE] [--exact-boundary] [--dry] [--unprojected-endpoint]
+//! s251_flow endpoint SYSTEM CONNECTION ROUTES EPS ROUTE EPS_KEY BITS ORDER STAGE CHECKPOINT OUTPUT
 //! ```
 //!
 //! The boundary carries the error of its rounding to the working precision and
@@ -21,7 +22,13 @@
 //! the end point, projects the regular part with the Vandermonde system of the
 //! loop eigenvalues `exp(2 pi i c e)` and, with `--soft`, continues the regular
 //! part to the singular point `eta = 0` with
-//! [`AlgebraicKernel::regular_endpoint`]. Every line of the output is JSON.
+//! [`AlgebraicKernel::regular_endpoint_with_errors`]. Every line of the output is
+//! JSON, with the bounds of the errors of the values (`errors`): those of the
+//! transports, carried through the loops, the projection (with the first row
+//! of the inverse Vandermonde matrix) and the series to `eta = 0`.
+//! `--unprojected-endpoint` asks for the value at `eta = 0` of the solution
+//! itself, which is singular there, instead of its regular part: a negative
+//! control that must be refused.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -148,6 +155,10 @@ fn hex_vector(p: Precision, values: &Value) -> Vec<ComplexFloat> {
 
 fn decimal(value: &Float) -> String {
     value.as_raw().to_string_radix(10, None)
+}
+
+fn errors_json(errors: &[Float]) -> Value {
+    errors.iter().map(|e| json!(e.to_f64())).collect()
 }
 
 fn vector_json(values: &[ComplexFloat]) -> Value {
@@ -293,6 +304,7 @@ impl Transport<'_> {
             "precision_escalations": d.precision_escalations,
             "row_form_expansions": d.row_form_expansions,
             "row_form_fallbacks": d.row_form_fallbacks,
+            "row_form_widened": d.row_form_widened,
             "inherited_error": d.inherited_error,
             "budget_relaxations": d.budget_relaxations,
             "amplification": d.amplification,
@@ -324,6 +336,7 @@ fn run(arguments: &[String]) -> Result<()> {
     let stop: Option<String> = flag("--stop");
     let dry = arguments.iter().any(|a| a == "--dry");
     let exact_boundary = arguments.iter().any(|a| a == "--exact-boundary");
+    let unprojected = arguments.iter().any(|a| a == "--unprojected-endpoint");
     // Lines of an earlier, interrupted run of the same request: completed checkpoints
     // and loops are taken from there (a torn last line is ignored).
     let resumed: Vec<Value> = flag("--resume")
@@ -452,7 +465,13 @@ fn run(arguments: &[String]) -> Result<()> {
         let end = point(&checkpoint["at"]);
         if let Some(line) = done(name) {
             values = parse_vector(&line["values"]);
-            errors = rounding(&values);
+            errors = match line["errors"].as_array() {
+                Some(stored) => stored
+                    .iter()
+                    .map(|e| Float::with_val(64, e.as_f64().unwrap()))
+                    .collect(),
+                None => rounding(&values),
+            };
             at = end;
             emit(line);
             if stop.as_deref() == Some(name) {
@@ -466,7 +485,7 @@ fn run(arguments: &[String]) -> Result<()> {
             .map(|_| summary(&digits(reference_p, &next, &reference(name))));
         emit(
             json!({"stage": "checkpoint", "name": name, "transport": stats,
-            "vs_baseline": baseline, "values": vector_json(&next)}),
+            "vs_baseline": baseline, "values": vector_json(&next), "errors": errors_json(&next_errors)}),
         );
         record.insert(name.to_owned(), next.clone());
         values = next;
@@ -493,19 +512,34 @@ fn run(arguments: &[String]) -> Result<()> {
         .collect::<Vec<_>>();
     let (closing, around) = ring.split_last().unwrap();
     let mut sequence = vec![values.clone()];
+    let mut sequence_errors = vec![errors.clone()];
     for m in 1..=loops {
         if let Some(line) = done(&format!("loop{m}")) {
             sequence.push(parse_vector(&line["values"]));
+            let stored = line["errors"]
+                .as_array()
+                .expect("a resumed loop with its errors")
+                .iter()
+                .map(|e| Float::with_val(64, e.as_f64().unwrap()))
+                .collect::<Vec<_>>();
+            sequence_errors.push(stored);
             emit(line);
             continue;
         }
-        let (next, _, stats) =
-            transport.path(&at, around, closing, sequence.last().unwrap(), &errors)?;
+        let (next, next_errors, stats) = transport.path(
+            &at,
+            around,
+            closing,
+            sequence.last().unwrap(),
+            sequence_errors.last().unwrap(),
+        )?;
         let name = format!("loop{m}");
         let agreement = digits(reference_p, &next, &reference(&name));
         emit(json!({"stage": "loop", "name": name, "transport": stats,
-            "vs_baseline": summary(&agreement), "values": vector_json(&next)}));
+            "vs_baseline": summary(&agreement), "values": vector_json(&next),
+            "errors": errors_json(&next_errors)}));
         sequence.push(next);
+        sequence_errors.push(next_errors);
     }
 
     // Vandermonde projection: I^(m) = I_reg + sum_j w_j^m S_j, w_j = exp(2 pi i c_j e).
@@ -534,32 +568,77 @@ fn run(arguments: &[String]) -> Result<()> {
         w.push(p.exp(&p.mul(&p.scale(&two_pi_i, c, 1), &e_numeric)));
     }
     let r = loops.min(classes.len());
+    let matrix = (0..=r)
+        .map(|m| (0..=r).map(|j| p.powi(&w[j], m as i64)).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
     let mut regular = Vec::new();
     for i in 0..values.len() {
-        let matrix = (0..=r)
-            .map(|m| (0..=r).map(|j| p.powi(&w[j], m as i64)).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
         let rhs = (0..=r).map(|m| sequence[m][i].clone()).collect::<Vec<_>>();
-        regular.push(solve(p, matrix, rhs)?[0].clone());
+        regular.push(solve(p, matrix.clone(), rhs)?[0].clone());
     }
+    // I_reg = sum_m z_m I^(m) with z the first row of the inverse Vandermonde
+    // matrix (V^T z = e_0): its errors are at most sum_m |z_m| err^(m), and the
+    // rounding of the solve, a few units of p relative to the moduli of the terms.
+    let transposed = (0..=r)
+        .map(|j| (0..=r).map(|m| matrix[m][j].clone()).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let unit = (0..=r)
+        .map(|m| if m == 0 { p.i(1) } else { p.i(0) })
+        .collect::<Vec<_>>();
+    let z = solve(p, transposed, unit)?;
+    let z_moduli = z.iter().map(|z| p.norm(z).to_f64()).collect::<Vec<_>>();
+    let ulp = 2f64.powi(-(p.bits as i32));
+    let regular_errors = (0..values.len())
+        .map(|i| {
+            let mut bound = 0.0;
+            let mut size = 0.0;
+            for m in 0..=r {
+                let modulus = p.norm(&sequence[m][i]).to_f64();
+                bound += z_moduli[m] * sequence_errors[m][i].to_f64();
+                size += z_moduli[m] * modulus;
+            }
+            Float::with_val(
+                64,
+                (bound + 16.0 * (r as f64 + 1.0) * ulp * size) * (1.0 + 1e-12),
+            )
+        })
+        .collect::<Vec<_>>();
     let agreement = digits(reference_p, &regular, &reference("Ireg"));
     emit(
         json!({"stage": "Ireg", "cpu_s": cpu_seconds() - c1, "wall_s": w1.elapsed().as_secs_f64(),
-        "vs_baseline": summary(&agreement), "values": vector_json(&regular)}),
+        "inverse_vandermonde_first_row_moduli": z_moduli,
+        "vs_baseline": summary(&agreement), "values": vector_json(&regular),
+        "errors": errors_json(&regular_errors)}),
     );
 
     let origin = BTreeMap::from([(eta, Atom::num(0)), (e, e_value.clone())]);
     if let Some(soft_order) = soft {
         let (c2, w2) = (cpu_seconds(), Instant::now());
-        match endpoint(&kernel, &at, &origin, &regular, p, soft_order) {
-            Ok((values, report)) => {
+        let (source_values, source_errors) = if unprojected {
+            (&values, &errors)
+        } else {
+            (&regular, &regular_errors)
+        };
+        match endpoint(
+            &kernel,
+            &at,
+            &origin,
+            source_values,
+            source_errors,
+            p,
+            soft_order,
+        ) {
+            Ok((values, value_errors, report)) => {
                 let agreement = digits(reference_p, &values, &reference("I0"));
                 emit(
-                    json!({"stage": "I0", "cpu_s": cpu_seconds() - c2, "wall_s": w2.elapsed().as_secs_f64(),
-                    "endpoint": report, "vs_baseline": summary(&agreement), "values": vector_json(&values)}),
+                    json!({"stage": "I0", "unprojected": unprojected, "cpu_s": cpu_seconds() - c2, "wall_s": w2.elapsed().as_secs_f64(),
+                    "endpoint": report, "vs_baseline": summary(&agreement), "values": vector_json(&values),
+                    "errors": value_errors}),
                 );
             }
-            Err(error) => emit(json!({"stage": "I0", "error": error.to_string()})),
+            Err(error) => emit(
+                json!({"stage": "I0", "unprojected": unprojected, "cpu_s": cpu_seconds() - c2, "error": error.to_string()}),
+            ),
         }
     } else {
         // Stock RustFlow: ask the kernel itself to transport to the singular point.
@@ -578,21 +657,116 @@ fn run(arguments: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `endpoint`: the stored vector `STAGE` of a route (640-bit fixed point, so with
+/// an uncertainty of `2^-641` per part), taken at the end point of its checkpoint
+/// `CHECKPOINT`, continued to `eta = 0` with
+/// [`AlgebraicKernel::regular_endpoint_with_errors`] in `BITS` bits to Taylor order
+/// `ORDER`, and compared with the stored `I0` of the route.
+fn endpoint_command(arguments: &[String]) -> Result<()> {
+    let (c0, w0) = (cpu_seconds(), Instant::now());
+    let (system_path, connection_path, routes_path, eps_path) =
+        (&arguments[0], &arguments[1], &arguments[2], &arguments[3]);
+    let (route_name, eps_key) = (&arguments[4], &arguments[5]);
+    let bits: u32 = arguments[6].parse().unwrap();
+    let order: usize = arguments[7].parse().unwrap();
+    let (stage_name, checkpoint_name, output) = (&arguments[8], &arguments[9], &arguments[10]);
+    let mut out = std::fs::File::create(output).expect("output file");
+    let mut emit = |value: Value| {
+        use std::io::Write;
+        println!("{value}");
+        writeln!(out, "{value}").unwrap();
+    };
+    let system_bytes = std::fs::read(system_path).expect("system file");
+    let key = Sha256::digest(&system_bytes).to_vec();
+    drop(system_bytes);
+    let eta = symbol("eta");
+    let e = symbol("e");
+    let signature = ConnectionSignature {
+        epsilon: symbol("eps"),
+        variables: vec![eta, e],
+        roots: Vec::new(),
+        dimension: 109,
+        order: 0,
+    };
+    let bytes = std::fs::read(connection_path).expect("connection file");
+    let prepared = PreparedAlgebraicConnection::from_bytes(&bytes, &signature, &key)?;
+    let kernel = AlgebraicKernel::from_prepared(&prepared);
+    emit(
+        json!({"stage": "reload", "cpu_s": cpu_seconds() - c0, "wall_s": w0.elapsed().as_secs_f64(),
+        "connection_sha256": format!("{:x}", Sha256::digest(&bytes))}),
+    );
+    let routes: Value =
+        serde_json::from_str(&std::fs::read_to_string(routes_path).unwrap()).unwrap();
+    let route = &routes[route_name.as_str()];
+    let eps_all: Value = serde_json::from_str(&std::fs::read_to_string(eps_path).unwrap()).unwrap();
+    let eps = &eps_all[eps_key.as_str()];
+    let e_value = gaussian(eps["re"].as_str().unwrap(), eps["im"].as_str().unwrap());
+    let checkpoint = route["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == checkpoint_name.as_str())
+        .expect("the checkpoint");
+    let xy = &checkpoint["at"];
+    let from = BTreeMap::from([
+        (
+            eta,
+            gaussian(xy[0].as_str().unwrap(), xy[1].as_str().unwrap()),
+        ),
+        (e, e_value.clone()),
+    ]);
+    let origin = BTreeMap::from([(eta, Atom::num(0)), (e, e_value)]);
+    let p = Precision { bits };
+    let reference_p = Precision {
+        bits: bits.max(704),
+    };
+    let values = hex_vector(p, &route["reference_hex"][stage_name.as_str()]);
+    let unit = 2f64.powi(-641);
+    let errors = values
+        .iter()
+        .map(|_| Float::with_val(64, 2.0 * unit))
+        .collect::<Vec<_>>();
+    let (c1, w1) = (cpu_seconds(), Instant::now());
+    match endpoint(&kernel, &from, &origin, &values, &errors, p, order) {
+        Ok((result, result_errors, report)) => {
+            let agreement = digits(
+                reference_p,
+                &result,
+                &hex_vector(reference_p, &route["reference_hex"]["I0"]),
+            );
+            emit(
+                json!({"stage": "I0", "from": stage_name, "at": checkpoint_name, "bits": bits,
+                "cpu_s": cpu_seconds() - c1, "wall_s": w1.elapsed().as_secs_f64(), "endpoint": report,
+                "vs_baseline": summary(&agreement), "values": vector_json(&result), "errors": result_errors}),
+            );
+        }
+        Err(error) => emit(
+            json!({"stage": "I0", "from": stage_name, "at": checkpoint_name, "bits": bits,
+            "cpu_s": cpu_seconds() - c1, "error": error.to_string()}),
+        ),
+    }
+    emit(json!({"stage": "done", "cpu_s_total": cpu_seconds() - c0,
+        "wall_s_total": w0.elapsed().as_secs_f64(), "peak_rss_kb": peak_kb()}));
+    Ok(())
+}
+
 /// The regular part continued to the singular end point with
-/// [`AlgebraicKernel::regular_endpoint`].
+/// [`AlgebraicKernel::regular_endpoint_with_errors`].
 fn endpoint(
     kernel: &AlgebraicKernel,
     from: &Point,
     to: &Point,
     values: &[ComplexFloat],
+    errors: &[Float],
     p: Precision,
     order: usize,
-) -> Result<(Vec<ComplexFloat>, Value)> {
+) -> Result<(Vec<ComplexFloat>, Vec<f64>, Value)> {
     let (c0, w0) = (cpu_seconds(), Instant::now());
-    let result = kernel.regular_endpoint(
+    let result = kernel.regular_endpoint_with_errors(
         from,
         to,
         &[values.to_vec()],
+        &[errors.to_vec()],
         p,
         order,
         &RunContext::default(),
@@ -603,10 +777,16 @@ fn endpoint(
         "order": result.order,
         "working_bits": result.working_bits,
         "tail_error": result.tail_error,
+        "tail_error_log2": result.tail_error_log2,
+        "guard_bits": result.guard_bits,
         "convergence_ratio": result.convergence_ratio,
         "midpoint_defect": result.midpoint_defect,
     });
-    Ok((result.values.into_iter().next().unwrap(), report))
+    Ok((
+        result.values.into_iter().next().unwrap(),
+        result.errors.into_iter().next().unwrap(),
+        report,
+    ))
 }
 
 fn main() -> Result<()> {
@@ -614,6 +794,7 @@ fn main() -> Result<()> {
     match arguments.first().map(String::as_str) {
         Some("prepare") => prepare(&arguments[1..]),
         Some("run") => run(&arguments[1..]),
-        _ => panic!("usage: s251_flow prepare|run ..."),
+        Some("endpoint") => endpoint_command(&arguments[1..]),
+        _ => panic!("usage: s251_flow prepare|run|endpoint ..."),
     }
 }
