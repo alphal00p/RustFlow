@@ -1184,3 +1184,156 @@ mod flow_cache_tests {
         }
     }
 }
+
+/// Regression test for judging boundary-constraint consistency at the
+/// children's accuracy (`arithmetic_guard_digits`). It uses only interfaces
+/// that predate the fix, so it fails on the earlier code: there the check
+/// used the working precision, which includes the extra arithmetic digits.
+#[cfg(all(test, feature = "automatic"))]
+mod guard_tolerance_regression {
+    use super::*;
+
+    /// Every boundary child is the exact recursive value times
+    /// `1 + k 10^-digits`, with `k` in 1..=9 fixed by the child's key: data
+    /// accurate to `digits` digits whose errors differ between children.
+    struct Perturbed<'a> {
+        exact: RecursiveBoundary<'a>,
+        digits: u32,
+    }
+    impl TerminalProvider for Perturbed<'_> {
+        fn evaluate(
+            &self,
+            family: &IntegralFamily,
+            integral: &Integral,
+            epsilon: &Rational,
+            p: Precision,
+        ) -> Result<Option<ComplexFloat>> {
+            let exact = self.exact.evaluate(family, integral, epsilon, p)?;
+            let key = family.integral_key(integral)?;
+            let k = 1 + i64::from(blake3::hash(key.as_bytes()).as_bytes()[0] % 9);
+            let error = ComplexFloat::new(p.tolerance(self.digits) * p.real(k), p.real(0));
+            Ok(Some(p.mul(&exact, &p.add(&p.i(1), &error))))
+        }
+    }
+
+    /// AMFlow 2.0 sunrise: s = 1/2, m^2 = 1 on one line, two numerators.
+    /// Deforming only the massless line 1 gives an overdetermined boundary
+    /// system (260 equations for 4 constants), so independent errors of the
+    /// boundary children show up as constraint residuals of their size.
+    fn sunrise() -> IntegralFamily {
+        let gram = vec![vec![Atom::num((1, 2))]];
+        IntegralFamily {
+            name: "guard_regression_sunrise".into(),
+            loops: vec!["l1".into(), "l2".into()],
+            external: vec!["p".into()],
+            propagators: [
+                ([1, 0], [0], 1),
+                ([0, 1], [0], 0),
+                ([1, 1], [1], 0),
+                ([1, 0], [-1], 0),
+                ([0, 1], [-1], 0),
+            ]
+            .iter()
+            .map(|(l, e, m)| Propagator::quadratic(l, e, Atom::num(*m), &gram).unwrap())
+            .collect(),
+            external_gram: gram,
+            physical_propagators: 3,
+            epsilon: symbol!("guard_regression_sunrise_eps"),
+            dimension: 4,
+        }
+    }
+
+    /// The sunrise at epsilon = 1/97 with boundary children accurate to
+    /// `data_digits` (exact without), for 20 digits plus `guard_digits` and
+    /// `arithmetic_guard_digits` extra digits.
+    fn evaluate(
+        data_digits: Option<u32>,
+        guard_digits: u32,
+        arithmetic_guard_digits: u32,
+    ) -> Result<ComplexFloat> {
+        let backend = crate::RustRedBackend::default();
+        let context = RunContext::default();
+        let options = FlowOptions {
+            digits: 20,
+            guard_digits,
+            arithmetic_guard_digits,
+            max_steps: 20_000,
+            series_order: 80 + guard_digits as usize,
+            sampled_reduction: false,
+            mass_mode: MassMode::Propagators(vec![1]),
+            ..FlowOptions::default()
+        };
+        let family = sunrise();
+        let targets = [Integral(vec![1, 1, 1, 0, 0])];
+        let flow = PreparedFlow::new(
+            &family,
+            &targets,
+            &KinematicPoint::default(),
+            &backend,
+            &options,
+            &context,
+        )?;
+        let eps = Rational::from((1, 97));
+        let exact = RecursiveBoundary::new(&backend, &options, &context);
+        let values = match data_digits {
+            None => flow.evaluate(&eps, &options, &exact, &context)?,
+            Some(digits) => {
+                let perturbed = Perturbed { exact, digits };
+                let provider =
+                    RecursiveBoundary::new(&backend, &options, &context).with_terminal(&perturbed);
+                flow.evaluate(&eps, &options, &provider, &context)?
+            }
+        };
+        Ok(values[0].clone())
+    }
+
+    fn inconsistent(result: &Result<ComplexFloat>) -> bool {
+        matches!(result, Err(Error::Numerical(m)) if m.contains("inconsistent asymptotic boundary constraints"))
+    }
+
+    #[test]
+    fn boundary_data_accurate_beyond_the_targets_pass_with_a_200_digit_arithmetic_guard() {
+        let p = Precision::decimal(60).unwrap();
+        let reference = evaluate(None, 40, 0).unwrap();
+        // Targets 20 + 40 digits, 200 extra arithmetic digits, children
+        // accurate to 70 digits: consistent at the children's accuracy.
+        // Before the fix the check used 10^-(bits/5) of the 260-digit working
+        // precision (about 10^-176) and failed with "inconsistent asymptotic
+        // boundary constraints".
+        let guarded = evaluate(Some(70), 40, 200);
+        assert!(!inconsistent(&guarded), "{guarded:?}");
+        let guarded = guarded.unwrap();
+        assert!(
+            p.close(&guarded, &reference, 55),
+            "{guarded} != {reference}"
+        );
+        // Without extra digits the same data pass, as before the fix.
+        let plain = evaluate(Some(70), 40, 0).unwrap();
+        assert!(p.close(&plain, &reference, 55), "{plain} != {reference}");
+    }
+
+    #[test]
+    fn the_consistency_check_still_rejects_data_below_the_target_accuracy() {
+        // Negative control: children wrong in the tenth digit are rejected
+        // with and without extra arithmetic digits.
+        for arithmetic in [0, 200] {
+            let result = evaluate(Some(10), 40, arithmetic);
+            assert!(inconsistent(&result), "arithmetic {arithmetic}: {result:?}");
+        }
+        // The constraint residuals follow the data accuracy: 50-digit data
+        // pass at 60 target digits, also with 40 extra arithmetic digits,
+        // but are rejected when 100 digits are the target. The earlier code
+        // applied that 100-digit criterion to the 40-digit arithmetic guard.
+        let p = Precision::decimal(60).unwrap();
+        let reference = evaluate(None, 40, 0).unwrap();
+        for arithmetic in [0, 40] {
+            let value = evaluate(Some(50), 40, arithmetic).unwrap();
+            assert!(
+                p.close(&value, &reference, 45),
+                "arithmetic {arithmetic}: {value}"
+            );
+        }
+        let result = evaluate(Some(50), 80, 0);
+        assert!(inconsistent(&result), "{result:?}");
+    }
+}
