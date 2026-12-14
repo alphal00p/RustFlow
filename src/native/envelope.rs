@@ -434,6 +434,7 @@ pub(super) struct Routes<'a, const N: usize> {
 
 /// One symmetry route row at the modular point: `(k, 1)` first, then
 /// `(k_j, -c_j)`.
+#[derive(Clone)]
 struct RouteRow<const N: usize> {
     terms: Vec<([i16; N], u64)>,
 }
@@ -604,7 +605,7 @@ const CHUNK_ENTRIES: usize = 1 << 20;
 /// Monic pivot rows by lead, entries in increasing column, stored once in
 /// chunked arenas of columns and values: 12 bytes per entry, no allocation
 /// per pivot, and no chunk is ever reallocated.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct PivotTable {
     slots: Vec<Slot>,
     columns: Vec<Vec<u32>>,
@@ -1199,7 +1200,10 @@ struct Meta {
 /// a later call with the same sources may extend it by its new seeds only.
 /// The coordinator's hook is one opaque slot per family (`DagEntry`), e.g.
 /// `Option<Box<dyn Any + Send>>` holding an `IncrementalEnvelope<N>`, charged
-/// at [`IncrementalEnvelope::bytes`].
+/// at [`IncrementalEnvelope::bytes`]. A copy (`Clone`) carries the
+/// `per_sector` `masters` check's rank-1 seeds (D5b), so that the state kept
+/// for later calls never holds them.
+#[derive(Clone)]
 pub(super) struct IncrementalEnvelope<const N: usize> {
     parameters: Vec<u64>,
     /// Integrals by column: 0 is the hardest.
@@ -2644,6 +2648,10 @@ pub(super) mod kept {
     /// [`KEPT_BYTES`], or half a budget the request or environment set if
     /// that is less.
     pub(crate) fn cap(budget: Option<crate::MemoryBudget>) -> usize {
+        #[cfg(test)]
+        if let Some(cap) = CAP.get() {
+            return cap;
+        }
         match budget {
             Some(budget) if budget.source != crate::MemoryBudgetSource::Default && budget.bytes > 0 => {
                 KEPT_BYTES.min(budget.bytes / 2)
@@ -2677,6 +2685,23 @@ pub(super) mod kept {
     }
 
     static KEPT: Mutex<(u64, Vec<Entry>)> = Mutex::new((0, Vec::new()));
+
+    /// Test record of a box this thread kept: the largest numerator rank of
+    /// its seeds and of its held bounds, and its seed count.
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Stored {
+        pub seed_rank: usize,
+        pub held_rank: usize,
+        pub seeds: usize,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static STORED: std::cell::RefCell<Vec<Stored>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Test switch: the kept-box byte bound of calls on this thread.
+        pub(crate) static CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
 
     fn with<R>(f: impl FnOnce(&mut u64, &mut Vec<Entry>) -> R) -> R {
         let mut guard = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2765,6 +2790,14 @@ pub(super) mod kept {
         cap: usize,
     ) {
         let bytes = state.bytes();
+        #[cfg(test)]
+        STORED.with_borrow_mut(|stored| {
+            stored.push(Stored {
+                seed_rank: state.seeds.iter().map(|s| super::weight(s).2).max().unwrap_or(0),
+                held_rank: budgets.iter().map(|b| b.1).max().unwrap_or(0),
+                seeds: state.seeds.len(),
+            });
+        });
         if bytes > cap {
             return;
         }
@@ -2983,10 +3016,13 @@ pub(super) fn reduce<const N: usize>(
     // With `masters`: the leaves of the last box before its one-dot check.
     let mut checked: Option<HashSet<[i16; N]>> = None;
     // `per_sector` with `masters`: explicit new check seeds (one dot above each
-    // dots-face leaf, plus `(dots, rank = 1)` for scalar leaves whose sectors
-    // have never had numerator seeds), while `budgets` holds the bounds the
-    // leaves are classified by.
+    // dots-face leaf), while `budgets` holds the bounds the leaves are
+    // classified by.
     let mut check_seeds: Option<Vec<[i16; N]>> = None;
+    // The check's `(dots, rank = 1)` seeds for scalar leaves whose sectors
+    // have never had numerator seeds (D4b), eliminated on a copy of the
+    // state (D5b): see `rank1` below.
+    let mut rank1_seeds: Vec<[i16; N]> = Vec::new();
     let bounds = |budgets: &Budgets| {
         let dots = budgets.iter().map(|b| b.0).max().unwrap_or(0);
         let rank = budgets.iter().map(|b| b.1).max().unwrap_or(0);
@@ -3044,6 +3080,18 @@ pub(super) fn reduce<const N: usize>(
                 ))?;
             }
         }
+        // The `masters` check's rank-1 seeds (D4b) are eliminated on a copy of
+        // the state (D5b), never on the state itself, which is kept for later
+        // calls: there the check's rank-1 rows would let new targets reduce
+        // onto rank-1 integrals the order puts below dotted scalars, which lie
+        // outside every rank-0 box and widen it rank by rank (`D0247`,
+        // `D1631`, `D2302`: rank-2 and rank-3 boxes of 0.36-1.95 M
+        // equations). The copy's reduction is taken only if it reaches no
+        // leaf outside the box that the dot check alone does not reach (see
+        // `rank1_note` below). A state larger than a box the fit may keep is
+        // not copied, and its check is the dot check alone.
+        let mut rank1: Option<IncrementalEnvelope<N>> = None;
+        let mut rank1_note: Option<String> = None;
         if per_sector {
             let state = owned.get_or_insert_with(|| IncrementalEnvelope::new(parameters.clone()));
             if let Err(reason) = state.extend(&cx, seeds, &wanted)? {
@@ -3053,6 +3101,34 @@ pub(super) fn reduce<const N: usize>(
             // keeps holding the bounds before it (and more).
             if !is_check {
                 solved = Some(budgets.iter().map(|b| Some(*b)).collect());
+            }
+            if is_check && !rank1_seeds.is_empty() {
+                let extra = std::mem::take(&mut rank1_seeds);
+                let count = extra.len();
+                let bytes = state.bytes();
+                if bytes <= runtime.kept_bytes {
+                    let copying = Instant::now();
+                    let mut copy = state.clone();
+                    let copied = copying.elapsed();
+                    match copy.extend(&cx, extra, &wanted)? {
+                        Ok(()) => {
+                            rank1_note = Some(format!(
+                                "rank-1 check: {count} seeds on a copy of the box ({:.1} MB copied in {:.3} s)",
+                                bytes as f64 / 1e6,
+                                copied.as_secs_f64()
+                            ));
+                            rank1 = Some(copy);
+                        }
+                        Err(reason) => {
+                            rank1_note = Some(format!("rank-1 check declined ({reason}); the dot check stands"));
+                        }
+                    }
+                } else {
+                    rank1_note = Some(format!(
+                        "rank-1 check skipped: the box holds {bytes} bytes, above the kept-box bound {}; the dot check stands",
+                        runtime.kept_bytes
+                    ));
+                }
             }
         } else if let Some(reuse) = reuse {
             shared = Some(reuse);
@@ -3067,46 +3143,78 @@ pub(super) fn reduce<const N: usize>(
             unkept.push((budgets.clone(), Arc::clone(&state)));
             shared = Some(state);
         }
-        let modular: &IncrementalEnvelope<N> = match (&owned, &shared) {
+        let base: &IncrementalEnvelope<N> = match (&owned, &shared) {
             (Some(state), _) if per_sector => state,
             (_, Some(state)) => state,
             _ => unreachable!("a box was eliminated"),
         };
         let eliminated = started.elapsed();
-        let unknowns = modular.unknowns();
-        // The targets' expansions at the modular point.
-        let mut leaves: BTreeSet<u32> = BTreeSet::new();
-        {
-            let mut acc = Accumulator::new(unknowns);
+        // The targets' leaves (expansions at the modular point) in a state.
+        let leaves_of = |state: &IncrementalEnvelope<N>| -> Vec<[i16; N]> {
+            let mut leaves: BTreeSet<u32> = BTreeSet::new();
+            let mut acc = Accumulator::new(state.unknowns());
             for target in targets {
                 // A target in no row is its own leaf.
-                if let Some(&first) = modular.ids.get(target) {
-                    leaves.extend(modular.expand(&mut acc, first).into_iter().map(|e| e.0));
+                if let Some(&first) = state.ids.get(target) {
+                    leaves.extend(state.expand(&mut acc, first).into_iter().map(|e| e.0));
                 }
             }
-        }
-        let mut leaf_powers: Vec<[i16; N]> = leaves.iter().map(|&l| modular.keys[l as usize]).collect();
-        for target in targets {
-            if !modular.ids.contains_key(target) {
-                leaf_powers.push(*target);
+            let mut powers: Vec<[i16; N]> = leaves.iter().map(|&l| state.keys[l as usize]).collect();
+            for target in targets {
+                if !state.ids.contains_key(target) {
+                    powers.push(*target);
+                }
             }
-        }
+            powers
+        };
+        let mut leaf_powers = leaves_of(base);
         let budget_of = |p: &[i16; N]| budgets[index_of[&p.map(|n| n > 0)]];
         // A leaf of a routed sector has no route (it is no box bound's
         // fault): the level loop searches it, and it is never kept.
         let routed_leaf = |p: &[i16; N]| !seeded[index_of[&p.map(|n| n > 0)]];
+        let beyond = |p: &[i16; N]| {
+            let (_, dots, rank) = weight(p);
+            let (d, r) = budget_of(p);
+            dots > d || rank > r
+        };
+        // The rank-1 check's reduction is taken only if every leaf it reaches
+        // outside the box (in a routed sector too) is one the dot check
+        // reaches as well. A dotted scalar it reduces onto an unreduced
+        // rank-1 integral (which the order puts below it) would bring that
+        // integral to the level loop, and its derivatives to every later box
+        // (the five-loop banana's `[2, 2, 1, 1, 1, 1]` reaches
+        // `[1, 1, 1, 1, 1, 1, -1, ...]`: a change of basis, not a reduction).
+        if let Some(copy) = &rank1 {
+            let checked_leaves = leaves_of(copy);
+            let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
+            let escaped: Vec<[i16; N]> = checked_leaves
+                .iter()
+                .filter(|p| beyond(p) && !known.contains(*p))
+                .copied()
+                .collect();
+            let note = rank1_note.as_mut().expect("a rank-1 copy has its note");
+            if let Some(example) = escaped.first() {
+                let _ = write!(
+                    note,
+                    ", not taken: it reaches {} leaves outside the box the dot check does not, e.g. {example:?}; the dot check stands",
+                    escaped.len()
+                );
+                emit(format!("envelope: {note}"))?;
+                rank1 = None;
+            } else {
+                note.push_str(", taken");
+                leaf_powers = checked_leaves;
+            }
+        }
+        let modular: &IncrementalEnvelope<N> = rank1.as_ref().unwrap_or(base);
+        let unknowns = modular.unknowns();
         // Leaves that are no seed (a row reached them from inside the box),
         // in any sector, and leaves of a target's own sector (of any sector
         // with `per_sector`) on a nonzero face of the box, whose own rows
         // reach outside it.
         let outside: Vec<[i16; N]> = leaf_powers
             .iter()
-            .filter(|p| !routed_leaf(p))
-            .filter(|p| {
-                let (_, dots, rank) = weight(*p);
-                let (d, r) = budget_of(p);
-                dots > d || rank > r
-            })
+            .filter(|p| !routed_leaf(p) && beyond(p))
             .copied()
             .collect();
         let on_face = |p: &[i16; N]| {
@@ -3285,21 +3393,22 @@ pub(super) fn reduce<const N: usize>(
             checked = Some(HashSet::new());
             if chosen_rank1.is_some() || dot_equations <= max_eq {
                 let previous: Vec<Option<(usize, usize)>> = budgets.iter().map(|b| Some(*b)).collect();
-                let mut combined = self::seeds(sectors, &rectangles, Some(&previous), &seeded);
+                let mut dot_seeds = self::seeds(sectors, &rectangles, Some(&previous), &seeded);
+                let mut r1_seeds = Vec::new();
                 let mut rank1_sectors = 0usize;
                 if let Some((r1_rects, r1_count)) = chosen_rank1 {
                     rank1_sectors = r1_count;
-                    combined.extend(self::seeds(sectors, &r1_rects, Some(&previous), &seeded));
+                    r1_seeds = self::seeds(sectors, &r1_rects, Some(&previous), &seeded);
                 }
-                if let Some(state) = owned.as_ref() {
-                    if !state.seeds.is_empty() && !combined.is_empty() {
-                        let existing: HashSet<[i16; N]> = state.seeds.iter().copied().collect();
-                        combined.retain(|s| !existing.contains(s));
-                    }
-                }
-                let mut seen = HashSet::with_capacity(combined.len());
-                combined.retain(|s| seen.insert(*s));
-                let new = combined.len() as u128 * templates;
+                // Each seed once, and none the state has eliminated already
+                // (a kept box's, say): the dot check's first.
+                let mut seen: HashSet<[i16; N]> = owned
+                    .as_ref()
+                    .map(|state| state.seeds.iter().copied().collect())
+                    .unwrap_or_default();
+                dot_seeds.retain(|s| seen.insert(*s));
+                r1_seeds.retain(|s| seen.insert(*s));
+                let new = (dot_seeds.len() + r1_seeds.len()) as u128 * templates;
                 let equations = base_equations.saturating_add(new);
                 if equations <= max_eq {
                     emit(format!(
@@ -3314,7 +3423,8 @@ pub(super) fn reduce<const N: usize>(
                     ))?;
                     checked = Some(leaf_powers.iter().copied().collect());
                     budgets = next;
-                    check_seeds = Some(combined);
+                    check_seeds = Some(dot_seeds);
+                    rank1_seeds = r1_seeds;
                     continue;
                 }
             }
@@ -3442,6 +3552,9 @@ pub(super) fn reduce<const N: usize>(
             depths,
             formed.saturating_sub(eliminated).as_secs_f64(),
         );
+        if let Some(note) = &rank1_note {
+            let _ = write!(summary, "; {note}");
+        }
         if routes.is_some() {
             let _ = write!(
                 summary,
@@ -5167,6 +5280,264 @@ mod tests {
             assert!(passes.parallel_rows.contains(&largest), "workers={workers}: {passes:?}");
             assert_reduces_like(&reference, &mixed, &targets);
         }
+    }
+
+
+    /// The equal-mass `l`-loop vacuum banana ([`level_banana`] at five loops
+    /// with mass term `mass`; each mass is another family, whose kept boxes
+    /// are its own): lines `k_1 .. k_l` and `k_1 + ... + k_l`, and the
+    /// irreducible numerators `k_i.k_j` (`i < j`) but the last.
+    fn banana_family(l: usize, mass: i64) -> crate::IntegralFamily {
+        let line = |loops: Vec<i64>, mass: Atom| crate::Propagator::quadratic(&loops, &[], mass, &[]).unwrap();
+        let mut propagators: Vec<_> = (0..l)
+            .map(|i| line((0..l).map(|j| i64::from(i == j)).collect(), Atom::num(mass)))
+            .collect();
+        propagators.push(line(vec![1; l], Atom::num(mass)));
+        for (i, j) in (0..l).flat_map(|i| (i + 1..l).map(move |j| (i, j))) {
+            if (i, j) != (l - 2, l - 1) {
+                propagators.push(line((0..l).map(|k| i64::from(k == i || k == j)).collect(), Atom::new()));
+            }
+        }
+        crate::IntegralFamily {
+            name: format!("envelope_banana_{l}_{}", -mass),
+            loops: (1..=l).map(|i| format!("k{i}")).collect(),
+            external: vec![],
+            external_gram: vec![],
+            propagators,
+            physical_propagators: l + 1,
+            epsilon: symbol!("envelope_sector::banana_eps"),
+            dimension: 2,
+        }
+    }
+
+    fn banana_integral(l: usize, powers: &[i16]) -> crate::Integral {
+        let mut powers = powers.to_vec();
+        powers.resize(l * (l + 1) / 2, 0);
+        crate::Integral(powers)
+    }
+
+    /// One reduction call through the envelope: its envelope stages, the
+    /// boxes it kept and its reduction.
+    struct Round {
+        stages: Vec<String>,
+        stored: Vec<kept::Stored>,
+        reduction: crate::reduction::Reduction,
+    }
+
+    impl Round {
+        /// The last envelope call's summary.
+        fn summary(&self) -> &str {
+            self.stages.iter().rfind(|s| s.starts_with("envelope dots")).map_or("", String::as_str)
+        }
+
+        fn of(&self, target: &crate::Integral) -> BTreeMap<crate::Integral, Atom> {
+            self.reduction.expand(target).unwrap().into_iter().collect()
+        }
+
+        /// Its leaves of `targets` are scalar integrals.
+        fn scalar(&self, targets: &[crate::Integral]) -> bool {
+            targets.iter().all(|t| self.of(t).keys().all(|leaf| leaf.0.iter().all(|&n| n >= 0)))
+        }
+
+        /// Its leaves of `targets`, each one dot up on its first line: the
+        /// next derivative round's targets.
+        fn derivatives(&self, targets: &[crate::Integral]) -> Vec<crate::Integral> {
+            let mut next = BTreeSet::new();
+            for target in targets {
+                for mut leaf in self.of(target).into_keys() {
+                    let first = leaf.0.iter().position(|&n| n > 0).expect("a leaf has a line");
+                    leaf.0[first] += 1;
+                    next.insert(leaf);
+                }
+            }
+            next.into_iter().collect()
+        }
+
+        /// It stayed a scalar box throughout, whether it extended a box an
+        /// earlier call kept or (another test's calls having pushed that box
+        /// out of the process-wide store) started afresh: no numerator bound,
+        /// no rank-1 seed kept. `tests/native_envelope.rs` checks the
+        /// extension itself.
+        fn assert_stays_scalar(&self) {
+            assert!(
+                self.stages.iter().filter(|s| s.starts_with("envelope dots")).all(|s| s.contains(", rank <= 0 ")),
+                "{:?}",
+                self.stages
+            );
+            assert!(!self.stages.iter().any(|s| s.contains("rank <= 1")), "{:?}", self.stages);
+            self.assert_keeps_scalar_boxes();
+        }
+
+        fn assert_keeps_scalar_boxes(&self) {
+            assert!(!self.stored.is_empty(), "{:?}", self.stages);
+            assert!(self.stored.iter().all(|b| b.seed_rank == 0 && b.held_rank == 0), "{:?}", self.stored);
+        }
+    }
+
+    fn assert_same(a: &BTreeMap<crate::Integral, Atom>, b: &BTreeMap<crate::Integral, Atom>, target: &crate::Integral) {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
+        for (leaf, c) in a {
+            assert!((c - &b[leaf]).together().cancel().is_zero(), "{target:?} -> {leaf:?}");
+        }
+    }
+
+    /// A `per_sector` `masters` envelope call over `family` with `dots`
+    /// (`rank: 0`, `widenings: 2`, as production runs) requesting
+    /// `requested`.
+    fn envelope_round(family: &crate::IntegralFamily, requested: &[crate::Integral], dots: u8) -> Round {
+        use crate::reduction::ReductionBackend as _;
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&stages);
+        let context = crate::RunContext {
+            progress: Some(Arc::new(move |event| {
+                if let crate::Progress::Stage { name } = event
+                    && name.starts_with("envelope")
+                {
+                    record.lock().unwrap().push(name);
+                }
+            })),
+            ..Default::default()
+        };
+        let backend = crate::RustRedBackend {
+            envelope: Some(EnvelopeOptions {
+                dots,
+                rank: 0,
+                widenings: 2,
+                max_equations: 3_000_000,
+                masters: true,
+                per_sector: true,
+            }),
+            ..Default::default()
+        };
+        kept::STORED.with_borrow_mut(Vec::clear);
+        let reduction = backend.reduce_at_epsilon(family, requested, &Rational::from((1, 10)), &context).unwrap();
+        let stored = kept::STORED.take();
+        let stages = stages.lock().unwrap().clone();
+        Round {
+            stages,
+            stored,
+            reduction,
+        }
+    }
+
+    /// `envelope_round` over `targets` and the closure's leaves of them,
+    /// whose reductions of `targets` must equal the closure's composed with
+    /// its reductions of the closure's leaves.
+    fn rank1_round(family: &crate::IntegralFamily, targets: &[crate::Integral], dots: u8) -> Round {
+        use crate::reduction::ReductionBackend as _;
+        let closure = crate::RustRedBackend::default()
+            .reduce_at_epsilon(family, targets, &Rational::from((1, 10)), &crate::RunContext::default())
+            .unwrap();
+        let mut requested = targets.to_vec();
+        for target in targets {
+            for leaf in closure.expand(target).unwrap().into_keys() {
+                if !requested.contains(&leaf) {
+                    requested.push(leaf);
+                }
+            }
+        }
+        let round = envelope_round(family, &requested, dots);
+        assert_reduces_like(&closure, &round.reduction, targets);
+        round
+    }
+
+    /// D5b, taken: the `per_sector` `masters` check's rank-1 seeds (D4b),
+    /// eliminated on a copy of the box, reach no leaf outside it, so the
+    /// copy's reduction is taken, exactly as the closure reduces. On the
+    /// massive two-loop sunrise it reduces `[3, 1, 1, 0, 0]`, which the dot
+    /// check alone (`kept::CAP` 0: no copy) keeps as a master, onto the
+    /// sunrise's masters; on the three-loop banana it reduces as the dot
+    /// check alone. Either way the box kept for later calls holds no rank-1
+    /// seed and no numerator bound, and the derivative round stays a scalar
+    /// box with scalar leaves.
+    #[test]
+    fn rank1_masters_checks_keep_scalar_boxes_for_later_rounds() {
+        let mut sunrise = level_sunrise();
+        let gram = vec![vec![Atom::num(7)]];
+        sunrise.propagators[0] = crate::Propagator::quadratic(&[1, 0], &[0], Atom::num(5), &gram).unwrap();
+        let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
+        let cases = [
+            (sunrise, vec![crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()], Some(fake)),
+            (
+                banana_family(3, -2),
+                vec![banana_integral(3, &[2, 2, 1, 1]), banana_integral(3, &[2, 2, 1, 0])],
+                None,
+            ),
+        ];
+        for (family, first, reduced) in cases {
+            // The dot check alone keeps a master the closure reduces
+            // (the sunrise's), so its leaves need not be the closure's.
+            kept::CAP.set(Some(0));
+            let alone = envelope_round(&family, &first, 0);
+            kept::CAP.set(None);
+            assert!(alone.summary().contains("rank-1 check skipped: the box holds"), "{}", alone.summary());
+            let round = rank1_round(&family, &first, 0);
+            round.assert_keeps_scalar_boxes();
+            assert!(round.stages.iter().any(|s| s.contains("(+ rank-1 check in")), "{:?}", round.stages);
+            let summary = round.summary();
+            assert!(summary.contains("rank-1 check: ") && summary.contains(", taken"), "{summary}");
+            assert!(summary.contains(" MB copied in "), "{summary}");
+            for target in &first {
+                assert!(!round.of(target).contains_key(target), "{target:?}: {:?}", round.of(target));
+                match &reduced {
+                    Some(fake) => {
+                        assert!(alone.of(target).contains_key(fake), "{target:?}: {:?}", alone.of(target));
+                        assert!(!round.of(target).contains_key(fake), "{target:?}: {:?}", round.of(target));
+                    }
+                    None => assert_same(&alone.of(target), &round.of(target), target),
+                }
+            }
+            assert!(round.scalar(&first));
+            // The derivative round: the leaves one dot up, and the targets
+            // one dot up (which raise its box to the one kept).
+            let mut second = round.derivatives(&first);
+            second.extend(first.iter().map(|target| {
+                let mut up = target.clone();
+                up.0[0] += 1;
+                up
+            }));
+            let later = rank1_round(&family, &second, 0);
+            later.assert_stays_scalar();
+            assert!(later.scalar(&second));
+        }
+    }
+
+    /// D5b, not taken: on the five-loop banana (`dots: 0`, as production)
+    /// the rank-1 check reduces `[2, 2, 1, 1, 1, 1]` onto the unreduced
+    /// rank-1 integral `[1, 1, 1, 1, 1, 1, -1, 0, ...]`, which the order puts
+    /// below it and which lies outside the box: a change of basis, not a
+    /// reduction. The dot check stands: the call reduces exactly as the dot
+    /// check alone (a box above the kept-box bound is not copied:
+    /// `kept::CAP` 0), keeps `[2, 2, 1, 1, 1, 1]` as a master and keeps a
+    /// scalar box, and the derivative round (the leaves one dot up, alone,
+    /// as a fit requests them) stays a rank-0 box.
+    #[test]
+    fn rank1_masters_checks_reaching_rank1_leaves_or_too_large_keep_the_dot_check() {
+        let family = banana_family(5, -3);
+        let first = [banana_integral(5, &[2, 2, 1, 1, 1, 1]), banana_integral(5, &[2, 2, 1, 1, 1, 0])];
+        kept::CAP.set(Some(0));
+        let alone = rank1_round(&family, &first, 0);
+        kept::CAP.set(None);
+        assert!(alone.summary().contains("rank-1 check skipped: the box holds"), "{}", alone.summary());
+        let round = rank1_round(&family, &first, 0);
+        round.assert_keeps_scalar_boxes();
+        for target in &first {
+            assert_same(&alone.of(target), &round.of(target), target);
+        }
+        assert!(round.of(&first[0]).contains_key(&first[0]), "{:?}", round.of(&first[0]));
+        assert!(
+            round.summary().contains(
+                "not taken: it reaches 1 leaves outside the box the dot check does not, e.g. [1, 1, 1, 1, 1, 1, -1, 0"
+            ),
+            "{}",
+            round.summary()
+        );
+        assert!(round.stages.iter().any(|s| s.starts_with("envelope: rank-1 check: ")), "{:?}", round.stages);
+        assert!(round.scalar(&first));
+        let second = round.derivatives(&first);
+        let later = envelope_round(&family, &second, 0);
+        later.assert_stays_scalar();
+        assert!(later.scalar(&second));
     }
 
     // -----------------------------------------------------------------------

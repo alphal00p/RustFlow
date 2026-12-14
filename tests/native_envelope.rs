@@ -591,10 +591,9 @@ fn a_per_sector_box_widens_only_the_sectors_of_its_leaves() {
 }
 
 /// The per-sector `masters` check keeps the global check's masters with the
-/// same exact reductions on ranked families (`sunrise_with(11)`), and on pure
-/// scalar (`rank == 0`) families (`banana`) its rank-1 check reduces dotted
-/// scalar targets that the `rank == 0` global check leaves unreduced, matching
-/// the full closure identically.
+/// same exact reductions on ranked families (`sunrise_with(11)`) and on the
+/// pure-scalar (`rank == 0`) five-loop banana, where its rank-1 check (D4b)
+/// reaches a rank-1 integral outside the box and is not taken (D5b).
 #[test]
 fn per_sector_master_checks_keep_the_global_checks_masters() {
     let sunrise_targets = vec![
@@ -623,8 +622,11 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
     }
 
     // Pure-scalar five-loop banana targets (`rank == 0`): the global check
-    // (`rank == 0`) leaves `[2, 2, 1, 1, 1, 1]` unreduced as a fake master,
-    // while `per_sector`'s rank-1 check eliminates it and matches the closure.
+    // (`rank == 0`) keeps `[2, 2, 1, 1, 1, 1]` as a master. `per_sector`'s
+    // rank-1 check (D4b) reduces it only onto the rank-1 integral
+    // `[1, 1, 1, 1, 1, 1, -1, ...]` outside the box, which the order puts
+    // below it: a change of basis, not taken (D5b). Both checks keep the
+    // same masters with the same reductions, which match the closure.
     let mut raised = vec![1i16; 6];
     raised.extend([0; 9]);
     raised[0] = 2;
@@ -635,10 +637,22 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
     let (global_out, global_stages) = reductions(&banana(), &banana_targets, global);
     assert!(global_stages.iter().any(|s| s.contains("kept as masters")), "{global_stages:?}");
     assert_eq!(global_out[0].keys().collect::<Vec<_>>(), vec![&banana_targets[0]]);
-    let (ps_stages, reduced) = reduce_both(&banana(), &banana_targets, per_sector);
-    assert!(ps_stages.iter().any(|s| s.contains("rank-1 check")), "{ps_stages:?}");
+    let (ps_out, ps_stages) = reductions(&banana(), &banana_targets, per_sector.clone());
+    assert!(
+        ps_stages
+            .iter()
+            .any(|s| s.contains("rank-1 check: ") && s.contains("not taken: it reaches")),
+        "{ps_stages:?}"
+    );
     assert!(ps_stages.iter().any(|s| s.contains("kept as masters")), "{ps_stages:?}");
-    assert!(reduced >= 1);
+    for ((target, a), b) in banana_targets.iter().zip(&global_out).zip(&ps_out) {
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{target:?}");
+        for (master, c) in a {
+            assert!((c - &b[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+        }
+    }
+    let (_, reduced) = reduce_both(&banana(), &banana_targets, per_sector);
+    assert_eq!(reduced, 0);
 }
 
 /// A derivative round (the same family, targets with one more dot) extends
@@ -1231,6 +1245,132 @@ fn review_z_leaf_bounded_masters_check_across_kept_boxes() {
             assert!(!kept_stages.iter().any(|s| s.contains("declined")), "{kept_stages:?}");
             assert!(!fresh_stages.iter().any(|s| s.contains("declined")), "{fresh_stages:?}");
             assert_eq!(kept.len(), fresh.len(), "{kept:?} / {fresh:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D5b: the `per_sector` `masters` check's rank-1 seeds never leave its call.
+
+/// [`banana`] with the mass term `mass` on its six lines: another family,
+/// whose kept boxes are its own.
+fn banana_with(mass: i64) -> IntegralFamily {
+    let mut family = banana();
+    for (index, propagator) in family.propagators.iter_mut().take(6).enumerate() {
+        let loops = if index < 5 {
+            let mut loops = [0i64; 5];
+            loops[index] = 1;
+            loops
+        } else {
+            [1; 5]
+        };
+        *propagator = Propagator::quadratic(&loops, &[], Atom::num(mass), &[]).unwrap();
+    }
+    family.name = format!("native_envelope_banana_{}", -mass);
+    family
+}
+
+fn banana_integral(powers: &[i16]) -> Integral {
+    let mut powers = powers.to_vec();
+    powers.resize(15, 0);
+    Integral(powers)
+}
+
+/// The pure-scalar five-loop banana through `per_sector` `masters` rounds as
+/// a fit runs them (`dots: 0`, `widenings: 2`). The first round's rank-1
+/// check (D4b) reduces `[2, 2, 1, 1, 1, 1]` only onto the unreduced rank-1
+/// integral `[1, 1, 1, 1, 1, 1, -1, ...]`, so it is not taken (D5b) and the
+/// round keeps scalar masters; the derivative round (those masters one dot
+/// up, requested alone) extends the box it kept without widening it in rank
+/// and reduces onto scalar masters only. Each round reduces exactly: the
+/// first as the closure, the second as a fresh global box over its targets
+/// and masters.
+#[test]
+fn a_rank1_masters_check_leaks_no_rank_into_later_rounds() {
+    let family = banana_with(-7);
+    let options = EnvelopeOptions {
+        dots: 0,
+        rank: 0,
+        widenings: 2,
+        max_equations: 3_000_000,
+        masters: true,
+        per_sector: true,
+    };
+    let scalar_box = |stages: &[String]| {
+        stages
+            .iter()
+            .filter(|s| s.starts_with("envelope dots"))
+            .all(|s| s.contains(", rank <= 0 "))
+            && !stages.iter().any(|s| s.contains("rank <= 1"))
+    };
+    let scalar = |integral: &Integral| integral.0.iter().all(|&n| n >= 0);
+    let first = [banana_integral(&[2, 2, 1, 1, 1, 1]), banana_integral(&[2, 2, 1, 1, 1, 0])];
+    let (stages, _) = reduce_both(&family, &first, options.clone());
+    assert!(
+        stages
+            .iter()
+            .any(|s| s.contains("rank-1 check: ") && s.contains("not taken: it reaches")),
+        "{stages:?}"
+    );
+    assert!(scalar_box(&stages), "{stages:?}");
+    let (masters, stages) = reductions(&family, &first, options.clone());
+    assert!(scalar_box(&stages), "{stages:?}");
+    assert!(masters[0].contains_key(&first[0]), "{masters:?}");
+    assert!(masters.iter().flat_map(|m| m.keys()).all(scalar), "{masters:?}");
+    let second: Vec<Integral> = masters
+        .iter()
+        .flat_map(|m| m.keys())
+        .map(|master| {
+            let mut next = master.clone();
+            let line = next.0.iter().position(|&n| n > 0).unwrap();
+            next.0[line] += 1;
+            next
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (later, stages) = reductions(&family, &second, options);
+    assert!(
+        stages.iter().any(|s| s.starts_with("envelope: extending a box kept")),
+        "{stages:?}"
+    );
+    assert!(scalar_box(&stages), "a later round widened the rank: {stages:?}");
+    assert!(later.iter().flat_map(|m| m.keys()).all(scalar), "{later:?}");
+    let mut requested = second.clone();
+    for master in later.iter().flat_map(|m| m.keys()) {
+        if !requested.contains(master) {
+            requested.push(master.clone());
+        }
+    }
+    let fresh_box = EnvelopeOptions {
+        dots: 1,
+        rank: 0,
+        widenings: 0,
+        max_equations: 3_000_000,
+        masters: false,
+        per_sector: false,
+    };
+    let (fresh, _) = reductions(&family, &requested, fresh_box);
+    for (index, target) in second.iter().enumerate() {
+        let mut composed = std::collections::BTreeMap::<Integral, Atom>::new();
+        for (master, coefficient) in &later[index] {
+            let at = requested.iter().position(|r| r == master).unwrap();
+            for (leaf, c) in &fresh[at] {
+                let slot = composed.entry(leaf.clone()).or_insert_with(Atom::new);
+                *slot = (&*slot + coefficient * c).together().cancel();
+            }
+        }
+        composed.retain(|_, c| !c.is_zero());
+        assert_eq!(
+            fresh[index].keys().collect::<Vec<_>>(),
+            composed.keys().collect::<Vec<_>>(),
+            "{target:?}"
+        );
+        for (leaf, coefficient) in &fresh[index] {
+            assert!(
+                (coefficient - &composed[leaf]).together().cancel().is_zero(),
+                "{target:?} -> {leaf:?}"
+            );
         }
     }
 }
