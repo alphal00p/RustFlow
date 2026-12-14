@@ -2112,7 +2112,8 @@ impl Help {
 /// positions its formation uses, in formation order) on up to `workers` threads
 /// of `parallel`, each position as soon as the positions it uses are formed,
 /// the longest remaining chain of work first. A value is dropped after its
-/// last use unless `keep` holds for it. Returns the kept values by position,
+/// last use, or given to `finish` there if `keep` holds for it (on the worker
+/// that used it last, while others form). Returns the finished values by position,
 /// or the disagreement of least rank: the one a replay depth by depth meets
 /// first, since every position of a lesser rank is still formed after a
 /// disagreement. The values do not depend on the order of formation.
@@ -2120,16 +2121,28 @@ impl Help {
 /// `form` gets a `spread` that runs `f(0..n)` with the workers that wait for
 /// formable positions (the end of a replay is often one long chain of heavy
 /// formations), or on its own thread when none waits.
-fn replay<T: Send + Sync>(
+fn replay<T: Send + Sync, U: Send>(
     schedule: &Schedule,
     keep: &[bool],
     parallel: Parallel<'_>,
     workers: usize,
     form: &(dyn Fn(usize, &[&T], Parallel<'_>) -> Result<std::result::Result<T, String>> + Sync),
-) -> Result<std::result::Result<Vec<Option<T>>, String>> {
+    finish: &(dyn Fn(T) -> U + Sync),
+) -> Result<std::result::Result<Vec<Option<U>>, String>> {
     use std::cmp::Reverse;
     let n = schedule.leads.len();
     let values: Vec<Mutex<Option<Arc<T>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let finished: Vec<Mutex<Option<U>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    // The last use of `k` has finished (and dropped its handle): drop or
+    // finish its value.
+    let release = |k: usize| {
+        let value = values[k].lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if keep[k] {
+            let value = Arc::into_inner(value.expect("a kept value")).expect("no use of a released value is left");
+            let value = finish(value);
+            *finished[k].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
+        }
+    };
     let waiting: Vec<AtomicUsize> = schedule.uses.iter().map(|u| AtomicUsize::new(u.len())).collect();
     let left: Vec<AtomicUsize> = schedule.users.iter().map(|u| AtomicUsize::new(u.len())).collect();
     let lock = |m: &Mutex<Option<Arc<T>>>| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
@@ -2240,15 +2253,25 @@ fn replay<T: Send + Sync>(
             let outcome = match outcome {
                 Ok(Ok(value)) => {
                     *values[k].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(value));
-                    for &u in &schedule.uses[k] {
-                        if left[u as usize].fetch_sub(1, Atomic::AcqRel) == 1 && !keep[u as usize] {
-                            values[u as usize].lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
-                        }
-                    }
                     for &u in &schedule.users[k] {
                         if waiting[u as usize].fetch_sub(1, Atomic::AcqRel) == 1 {
                             ready.push(entry(u as usize));
                         }
+                    }
+                    if !ready.is_empty() {
+                        // Its users may start while this worker releases.
+                        let mut b = board_lock();
+                        b.ready.extend(ready.drain(..));
+                        drop(b);
+                        changed.notify_all();
+                    }
+                    for &u in &schedule.uses[k] {
+                        if left[u as usize].fetch_sub(1, Atomic::AcqRel) == 1 {
+                            release(u as usize);
+                        }
+                    }
+                    if schedule.users[k].is_empty() {
+                        release(k);
                     }
                     Ok(Ok(()))
                 }
@@ -2287,12 +2310,13 @@ fn replay<T: Send + Sync>(
         return Ok(Err(reason));
     }
     assert_eq!(b.formed, n, "every exact formation ran");
-    Ok(Ok(values
+    Ok(Ok(finished
         .into_iter()
         .enumerate()
         .map(|(k, value)| {
             let value = value.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-            keep[k].then(|| Arc::into_inner(value.expect("a kept value")).expect("no use of a kept value is left"))
+            assert_eq!(value.is_some(), keep[k], "a kept value is finished after its last use");
+            value
         })
         .collect()))
 }
@@ -2355,25 +2379,22 @@ fn exact_pivots<const N: usize>(
             Err(reason) => Ok(Err(reason)),
         }
     };
-    let formed = match replay(&schedule, &keep, cx.parallel, cx.workers, &form)? {
+    // A structural pivot becomes canonical rational functions once no later
+    // formation uses it, while the replay goes on.
+    let canonical = |row: Vec<(u32, Exact)>| -> Vec<(u32, Coefficient)> {
+        row.into_iter().map(|(column, c)| (column, exact_rational(&c))).collect()
+    };
+    let formed = match replay(&schedule, &keep, cx.parallel, cx.workers, &form, &canonical)? {
         Ok(formed) => formed,
         Err(reason) => return Ok(Err(reason)),
     };
-    // The structural pivots as canonical rational functions, in parallel.
-    let kept: Vec<(u32, Vec<(u32, Exact)>)> = schedule
-        .leads
-        .iter()
-        .zip(formed)
-        .filter_map(|(&lead, row)| row.map(|row| (lead, row)))
-        .collect();
-    let pivots = chunked(cx.parallel, kept.len(), 64, &|range| {
-        kept[range]
-            .iter()
-            .map(|(lead, row)| (*lead, row.iter().map(|(column, c)| (*column, exact_rational(c))).collect()))
-            .collect::<Vec<_>>()
-    });
     Ok(Ok(Replayed {
-        pivots: pivots.into_iter().flatten().collect(),
+        pivots: schedule
+            .leads
+            .iter()
+            .zip(formed)
+            .filter_map(|(&lead, row)| row.map(|row| (lead, row)))
+            .collect(),
         rows: schedule.leads.len(),
         depths: schedule.depths,
     }))
@@ -4796,7 +4817,20 @@ mod tests {
                     peak.fetch_max(alive.fetch_add(1, Atomic::SeqCst) + 1, Atomic::SeqCst);
                     Ok(Ok(Counted(row, alive.clone())))
                 };
-                let kept = replay(&schedule, &keep, parallel, workers, &form).unwrap().unwrap();
+                // A kept value is finished only after every formation using it.
+                let position: HashMap<u32, usize> = schedule.leads.iter().enumerate().map(|(k, &lead)| (lead, k)).collect();
+                let finished = AtomicUsize::new(0);
+                let finish = |value: Counted| {
+                    let k = position[&value.0[0].0];
+                    assert!(keep[k], "only kept values are finished");
+                    for &u in &schedule.users[k] {
+                        assert_eq!(formed[u as usize].load(Atomic::SeqCst), 1, "finished after its last use");
+                    }
+                    finished.fetch_add(1, Atomic::SeqCst);
+                    value
+                };
+                let kept = replay(&schedule, &keep, parallel, workers, &form, &finish).unwrap().unwrap();
+                assert_eq!(finished.load(Atomic::SeqCst), keep.iter().filter(|&&k| k).count());
                 assert!(formed.iter().all(|f| f.load(Atomic::SeqCst) == 1));
                 assert_eq!(alive.load(Atomic::SeqCst), keep.iter().filter(|&&k| k).count(), "helpers freed");
                 for (k, value) in kept.iter().enumerate() {
@@ -4841,7 +4875,7 @@ mod tests {
                     let lead = schedule.leads[k];
                     Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
                 };
-                let outcome = replay(&schedule, &keep, &four, workers, &form).unwrap();
+                let outcome = replay(&schedule, &keep, &four, workers, &form, &|v| v).unwrap();
                 match expected {
                     Some(k) => assert_eq!(outcome.err(), Some(format!("row {k}"))),
                     None => assert!(outcome.is_ok()),
@@ -4863,7 +4897,7 @@ mod tests {
         };
         for workers in [1, 4, 16] {
             cancelled.store(false, Atomic::SeqCst);
-            assert!(matches!(replay(&schedule, &keep, &four, workers, &form), Err(crate::Error::Cancelled)));
+            assert!(matches!(replay(&schedule, &keep, &four, workers, &form, &|v| v), Err(crate::Error::Cancelled)));
         }
         // A panic.
         let form = |k: usize, used: &[&Vec<(u32, u64)>], _: Parallel<'_>| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
@@ -4871,7 +4905,7 @@ mod tests {
             let lead = schedule.leads[k];
             Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
         };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form, &|v| v)));
         assert!(outcome.is_err());
     }
 
@@ -4906,7 +4940,7 @@ mod tests {
             Ok(Ok(used.first().map_or(0, |&&u| u) + k as u64))
         };
         for workers in [1, 4] {
-            let formed = replay(&schedule, &keep, &four, workers, &form).unwrap().unwrap();
+            let formed = replay(&schedule, &keep, &four, workers, &form, &|v| v).unwrap().unwrap();
             let expected: Vec<Option<u64>> = (0..n as u64).map(|k| Some(k * (k + 1) / 2)).collect();
             assert_eq!(formed, expected);
         }
@@ -4917,7 +4951,7 @@ mod tests {
             });
             Ok(Ok(k as u64))
         };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form, &|v| v)));
         assert!(outcome.is_err());
     }
 
@@ -5096,7 +5130,10 @@ mod tests {
                             spread,
                         )
                     };
-                    let outcome = replay(&schedule, &keep, &four, workers, &form).unwrap();
+                    let canonical = |row: Vec<(u32, Exact)>| -> Vec<(u32, Coefficient)> {
+                        row.into_iter().map(|(column, c)| (column, exact_rational(&c))).collect()
+                    };
+                    let outcome = replay(&schedule, &keep, &four, workers, &form, &canonical).unwrap();
                     match wrong {
                         Some(lead) => assert_eq!(
                             outcome.err(),
@@ -5108,8 +5145,6 @@ mod tests {
                                 let lead = schedule.leads[k];
                                 assert_eq!(value.is_some(), keep[k]);
                                 if let Some(value) = value {
-                                    let value: Vec<(u32, Coefficient)> =
-                                        value.iter().map(|(column, c)| (*column, exact_rational(c))).collect();
                                     assert_eq!(value, reference[&lead], "pivot {lead}");
                                 }
                             }
