@@ -33,6 +33,7 @@ pub mod diffexp;
 pub mod dispersive;
 #[cfg(feature = "native")]
 pub mod pflow;
+pub mod endpoint_cert;
 #[cfg(feature = "automatic")]
 pub mod engine;
 pub mod epsilon;

@@ -157,6 +157,9 @@ fn error(e: crate::Error) -> PyErr {
         crate::Error::Numerical(_) => NumericalError::new_err(message),
         crate::Error::Accuracy(_) => AccuracyError::new_err(message),
         crate::Error::InsufficientPrecision { .. } => PrecisionError::new_err(message),
+        crate::Error::CertifiedDivergence { .. }
+        | crate::Error::EndpointConflict { .. }
+        | crate::Error::EndpointWithheld { .. } => NumericalError::new_err(message),
         crate::Error::Limit(_) => ResourceLimitError::new_err(message),
         crate::Error::Cancelled => CalculationCancelled::new_err(message),
         crate::Error::Cache(_) => BoundaryCacheError::new_err(message),

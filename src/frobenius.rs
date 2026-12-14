@@ -953,6 +953,12 @@ pub(crate) fn project_limit(
             }
         }
     }
+    // Endpoint certification (crate::endpoint_cert): off by default; when
+    // enforced, its three-outcome decision replaces the relative rule below.
+    if let Some(result) = crate::endpoint_cert::rustflow::gate(basis, weights, epsilon, eta, &terms)
+    {
+        return result;
+    }
     for ((power, log), value) in &terms {
         if (*power < Rational::zero() || *log > 0) && p.norm(value) > p.tolerance(p.bits / 5) {
             return Err(Error::Numerical(

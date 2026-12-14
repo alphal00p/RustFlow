@@ -1,0 +1,425 @@
+{
+ "assumptions": {
+  "conditional_scalar_threshold": "smallest D with printed residual +- half print unit +- 10^-D excluding zero; conditional on negligible additional conversion, norm and upstream errors; never an achieved precision or a retry prescription",
+  "declared_budget_scenario": "HYPOTHETICAL control only: boundary radius 10^-(digits+guard_digits) absolute with zero other radii",
+  "failing_sample_epsilon": "the failing sample epsilon is not logged and workers run samples concurrently, so runs are not admissible as replicas of one exact quantity",
+  "hypothetical_witness": "control only: an identity c_dominant = 0 that is NOT present in any config, to show what the contract would require; never evidence",
+  "printed_values": "{:.3e} prints: each value is enclosed to half a unit in the 4th significant digit",
+  "unlogged_radii": "boundary, solve, transport and truncation radii are not computed by the engine or logged; they are unbounded in the primary replay",
+  "what_logs_cannot_show": "printed residual = printed largest only rules out strong suppression relative to that maximum at display precision; S, -S, S prints the same pair; the logs neither establish w != 0, identify a dominant constant, bound the term count nor give a complex box",
+  "withdrawn_v1_projection_radius": "the v1 bound N*S*2^(2-bits) is unsound for sequential accumulation (97-term counterexample at 236 bits); no projection-only radius is claimed"
+ },
+ "driver_sources": {
+  "fit_rs": {
+   "sha256": "c06ceaccff73e557df934f88e13c17372b6111648a62e13d84f676f1e2aa821f"
+  },
+  "main_rs": {
+   "sha256": "92cee54e422e8853993ff466fd261b8581982be73bfa6ffd873f2433dd5ad2a9"
+  },
+  "rustflow_numeric_rs_blob_sha256_at_6f6c1e66": "509baf3865aa54bb1f1bbae6ec29908ce689da1ce188d5bbec6ec0791a2abb95"
+ },
+ "fixture": "M8266/M4034 s01010111",
+ "graph_scope": "M8266e378bb F040..F043 (8 graphs) and M4034 F036..F039 (8 graphs; their missing masters are Symanzik-identical to M8266 s01010111, so the M8266 sector runs stand for both)",
+ "graphs_affected": 16,
+ "notes": [
+  "F043 FamBeamHeavy ps14g12 stopped before projection (no endpoint error); not replayed.",
+  "Branch mode (bs14g12) uses a different auxiliary-mass parametrization: its eta^-2 mode is a different quantity from the propagator-mode eta^-1 modes.",
+  "F040 ps14g12 (order 48) and ps14g12o64 (order 64) report 1.136e-43 and 3.607e-43; the failing sample is not logged, so this is not admitted as an error bound.",
+  "F040 ps14g12 (header order 48) and ps14g12o64 (header order 64): both run the fit profiles with orders 64 and 76, so the header order change need not change the effective projection order; not a convergence or replica comparison."
+ ],
+ "runs": [
+  {
+   "arithmetic_guard_digits": 12,
+   "coefficient": "1.260e-44",
+   "constraint_like_config_keys": [],
+   "digits": 14,
+   "effective": {
+    "bits_formula": "Precision::decimal(d).bits = (3322 d + 999) / 1000 + 16 (RustFlow numeric.rs 102-107)",
+    "dual_fit": true,
+    "dual_fit_source": "config key dual_fit = true (main.rs 407-411)",
+    "header_assumptions": {
+     "digits_plus_guard": 38,
+     "note": "header values; the fit profiles override guard and series order per evaluation",
+     "series_order": 48
+    },
+    "logged_bits_match_profile": 1,
+    "profile_bits": [
+     236,
+     272
+    ],
+    "profiles": [
+     {
+      "denominator": 2000,
+      "digits": 54,
+      "samples": 12,
+      "series_order": 64
+     },
+     {
+      "denominator": 15000,
+      "digits": 65,
+      "samples": 14,
+      "series_order": 76
+     }
+    ],
+    "recursive_provider": "one RecursiveBoundary shared by both profiles (fit.rs 21); nested settings and achieved bounds not logged"
+   },
+   "engine_binary_sha256": "5c54def2b75a70fdf419ae3d87d22cb839b08a44eef9cd1249445359b44d5fad",
+   "error_text": "Error: Numerical(\"uncancelled physical endpoint divergence (eta^-2 log(eta)^0: coefficient 1.260e-44, largest cancelling term 1.260e-44, relative tolerance 1.000e-47, 236 bits)\")",
+   "exact_constraints_in_config": false,
+   "expected": {
+    "conditional_scalar_threshold_digits": 44,
+    "hypothetical_controls": {
+     "identity_conditional_budget": "CertifiedZero",
+     "identity_print_radius_only": "ConflictFailClosed",
+     "label": "HYPOTHETICAL: synthetic w = 1 and identity c = 0 absent from every config; never evidence",
+     "unknown_budget": "Indeterminate"
+    },
+    "proof_evidence": {
+     "cancellation_ruled_out_by_logs": false,
+     "decision": "Indeterminate",
+     "first_action": "Withhold",
+     "indeterminate_reason": "InventoryUnavailable",
+     "nonzero_w_established_by_logs": false,
+     "old_rule_reproduced": true,
+     "printed_residual_equals_printed_largest": true,
+     "withhold_cause": "NotRetryable"
+    }
+   },
+   "guard_digits": 24,
+   "largest_cancelling_term": "1.260e-44",
+   "mass_mode": "Branch",
+   "mode": {
+    "exponent": "-2",
+    "log": 0
+   },
+   "prepared_basis_sizes_max": 21,
+   "run": "P3_F040_M8266e378bb_FamId_s01010111--bs14g12",
+   "series_order": 48,
+   "source": {
+    "config_sha256": "66f113ef968eada7bec4606d72ea1eddb82c4a60ab797a2a007de82129bbd861",
+    "log_error_line": 4360,
+    "log_sha256": "eda4d0523c8e3b3770ab3db0a3ecb5230bf130f14615405b3ad48319051d245a",
+    "status_sha256": "df398e73ca178b0744c01e4e129b32b3e0752da5f252fa31da8e8e421729960d"
+   },
+   "tolerance": "1.000e-47",
+   "workers": 8,
+   "working_bits": 236
+  },
+  {
+   "arithmetic_guard_digits": 12,
+   "coefficient": "1.136e-43",
+   "constraint_like_config_keys": [],
+   "digits": 14,
+   "effective": {
+    "bits_formula": "Precision::decimal(d).bits = (3322 d + 999) / 1000 + 16 (RustFlow numeric.rs 102-107)",
+    "dual_fit": true,
+    "dual_fit_source": "config key dual_fit = true (main.rs 407-411)",
+    "header_assumptions": {
+     "digits_plus_guard": 38,
+     "note": "header values; the fit profiles override guard and series order per evaluation",
+     "series_order": 48
+    },
+    "logged_bits_match_profile": 1,
+    "profile_bits": [
+     236,
+     272
+    ],
+    "profiles": [
+     {
+      "denominator": 2000,
+      "digits": 54,
+      "samples": 12,
+      "series_order": 64
+     },
+     {
+      "denominator": 15000,
+      "digits": 65,
+      "samples": 14,
+      "series_order": 76
+     }
+    ],
+    "recursive_provider": "one RecursiveBoundary shared by both profiles (fit.rs 21); nested settings and achieved bounds not logged"
+   },
+   "engine_binary_sha256": "5c54def2b75a70fdf419ae3d87d22cb839b08a44eef9cd1249445359b44d5fad",
+   "error_text": "Error: Numerical(\"uncancelled physical endpoint divergence (eta^-1 log(eta)^0: coefficient 1.136e-43, largest cancelling term 1.136e-43, relative tolerance 1.000e-47, 236 bits)\")",
+   "exact_constraints_in_config": false,
+   "expected": {
+    "conditional_scalar_threshold_digits": 43,
+    "hypothetical_controls": {
+     "identity_conditional_budget": "CertifiedZero",
+     "identity_print_radius_only": "ConflictFailClosed",
+     "label": "HYPOTHETICAL: synthetic w = 1 and identity c = 0 absent from every config; never evidence",
+     "unknown_budget": "Indeterminate"
+    },
+    "proof_evidence": {
+     "cancellation_ruled_out_by_logs": false,
+     "decision": "Indeterminate",
+     "first_action": "Withhold",
+     "indeterminate_reason": "InventoryUnavailable",
+     "nonzero_w_established_by_logs": false,
+     "old_rule_reproduced": true,
+     "printed_residual_equals_printed_largest": true,
+     "withhold_cause": "NotRetryable"
+    }
+   },
+   "guard_digits": 24,
+   "largest_cancelling_term": "1.136e-43",
+   "mass_mode": "Propagator",
+   "mode": {
+    "exponent": "-1",
+    "log": 0
+   },
+   "prepared_basis_sizes_max": 24,
+   "run": "P3_F040_M8266e378bb_FamId_s01010111--ps14g12",
+   "series_order": 48,
+   "source": {
+    "config_sha256": "65353b70295dd20c4fcd117f3671b91dbe06189a2fe47d74c9a80ca291ee79c6",
+    "log_error_line": 5984,
+    "log_sha256": "259703a686b0b239bf89064d1d02b93dd8ea32b76c68d150d5ae96928eadcd43",
+    "status_sha256": "da799a2344e131668ad324f8f84af9082f098013ee63eb0f1c66d5d62de532ad"
+   },
+   "tolerance": "1.000e-47",
+   "workers": 8,
+   "working_bits": 236
+  },
+  {
+   "arithmetic_guard_digits": 12,
+   "coefficient": "3.607e-43",
+   "constraint_like_config_keys": [],
+   "digits": 14,
+   "effective": {
+    "bits_formula": "Precision::decimal(d).bits = (3322 d + 999) / 1000 + 16 (RustFlow numeric.rs 102-107)",
+    "dual_fit": true,
+    "dual_fit_source": "config key dual_fit = true (main.rs 407-411)",
+    "header_assumptions": {
+     "digits_plus_guard": 38,
+     "note": "header values; the fit profiles override guard and series order per evaluation",
+     "series_order": 64
+    },
+    "logged_bits_match_profile": 1,
+    "profile_bits": [
+     236,
+     272
+    ],
+    "profiles": [
+     {
+      "denominator": 2000,
+      "digits": 54,
+      "samples": 12,
+      "series_order": 64
+     },
+     {
+      "denominator": 15000,
+      "digits": 65,
+      "samples": 14,
+      "series_order": 76
+     }
+    ],
+    "recursive_provider": "one RecursiveBoundary shared by both profiles (fit.rs 21); nested settings and achieved bounds not logged"
+   },
+   "engine_binary_sha256": "5c54def2b75a70fdf419ae3d87d22cb839b08a44eef9cd1249445359b44d5fad",
+   "error_text": "Error: Numerical(\"uncancelled physical endpoint divergence (eta^-1 log(eta)^0: coefficient 3.607e-43, largest cancelling term 3.607e-43, relative tolerance 1.000e-47, 236 bits)\")",
+   "exact_constraints_in_config": false,
+   "expected": {
+    "conditional_scalar_threshold_digits": 43,
+    "hypothetical_controls": {
+     "identity_conditional_budget": "CertifiedZero",
+     "identity_print_radius_only": "ConflictFailClosed",
+     "label": "HYPOTHETICAL: synthetic w = 1 and identity c = 0 absent from every config; never evidence",
+     "unknown_budget": "Indeterminate"
+    },
+    "proof_evidence": {
+     "cancellation_ruled_out_by_logs": false,
+     "decision": "Indeterminate",
+     "first_action": "Withhold",
+     "indeterminate_reason": "InventoryUnavailable",
+     "nonzero_w_established_by_logs": false,
+     "old_rule_reproduced": true,
+     "printed_residual_equals_printed_largest": true,
+     "withhold_cause": "NotRetryable"
+    }
+   },
+   "guard_digits": 24,
+   "largest_cancelling_term": "3.607e-43",
+   "mass_mode": "Propagator",
+   "mode": {
+    "exponent": "-1",
+    "log": 0
+   },
+   "prepared_basis_sizes_max": 24,
+   "run": "P3_F040_M8266e378bb_FamId_s01010111--ps14g12o64",
+   "series_order": 64,
+   "source": {
+    "config_sha256": "65353b70295dd20c4fcd117f3671b91dbe06189a2fe47d74c9a80ca291ee79c6",
+    "log_error_line": 5338,
+    "log_sha256": "23e73a9edca28ae31b64d59673e112bde55b42d7d348a88962360fbb63ff6cfd",
+    "status_sha256": "824e9d8ea85ad2ab8d30b75ba86269e7fecbfde94ba8e76b8a1f8f9ce2486a4d"
+   },
+   "tolerance": "1.000e-47",
+   "workers": 8,
+   "working_bits": 236
+  },
+  {
+   "arithmetic_guard_digits": 12,
+   "coefficient": "6.512e-44",
+   "constraint_like_config_keys": [],
+   "digits": 14,
+   "effective": {
+    "bits_formula": "Precision::decimal(d).bits = (3322 d + 999) / 1000 + 16 (RustFlow numeric.rs 102-107)",
+    "dual_fit": true,
+    "dual_fit_source": "config key dual_fit = true (main.rs 407-411)",
+    "header_assumptions": {
+     "digits_plus_guard": 38,
+     "note": "header values; the fit profiles override guard and series order per evaluation",
+     "series_order": 48
+    },
+    "logged_bits_match_profile": 1,
+    "profile_bits": [
+     236,
+     272
+    ],
+    "profiles": [
+     {
+      "denominator": 2000,
+      "digits": 54,
+      "samples": 12,
+      "series_order": 64
+     },
+     {
+      "denominator": 15000,
+      "digits": 65,
+      "samples": 14,
+      "series_order": 76
+     }
+    ],
+    "recursive_provider": "one RecursiveBoundary shared by both profiles (fit.rs 21); nested settings and achieved bounds not logged"
+   },
+   "engine_binary_sha256": "5c54def2b75a70fdf419ae3d87d22cb839b08a44eef9cd1249445359b44d5fad",
+   "error_text": "Error: Numerical(\"uncancelled physical endpoint divergence (eta^-1 log(eta)^0: coefficient 6.512e-44, largest cancelling term 6.512e-44, relative tolerance 1.000e-47, 236 bits)\")",
+   "exact_constraints_in_config": false,
+   "expected": {
+    "conditional_scalar_threshold_digits": 44,
+    "hypothetical_controls": {
+     "identity_conditional_budget": "CertifiedZero",
+     "identity_print_radius_only": "ConflictFailClosed",
+     "label": "HYPOTHETICAL: synthetic w = 1 and identity c = 0 absent from every config; never evidence",
+     "unknown_budget": "Indeterminate"
+    },
+    "proof_evidence": {
+     "cancellation_ruled_out_by_logs": false,
+     "decision": "Indeterminate",
+     "first_action": "Withhold",
+     "indeterminate_reason": "InventoryUnavailable",
+     "nonzero_w_established_by_logs": false,
+     "old_rule_reproduced": true,
+     "printed_residual_equals_printed_largest": true,
+     "withhold_cause": "NotRetryable"
+    }
+   },
+   "guard_digits": 24,
+   "largest_cancelling_term": "6.512e-44",
+   "mass_mode": "Propagator",
+   "mode": {
+    "exponent": "-1",
+    "log": 0
+   },
+   "prepared_basis_sizes_max": 24,
+   "run": "P3_F041_M8266e378bb_FamHeavy_s01010111--ps14g12",
+   "series_order": 48,
+   "source": {
+    "config_sha256": "b1dd6c97ec11ddab1a5e2eb36c3ebc8bc4aa766b2759ad8ed1681b080158829c",
+    "log_error_line": 5971,
+    "log_sha256": "87abbcec4fde0a73e39e902d573cd47f2ae77defa47aa359fa8d9c9c1ec15835",
+    "status_sha256": "b88386bae73312becc962eb0e93609469897a0138b48785d07211c7a38176f70"
+   },
+   "tolerance": "1.000e-47",
+   "workers": 8,
+   "working_bits": 236
+  },
+  {
+   "arithmetic_guard_digits": 12,
+   "coefficient": "6.439e-44",
+   "constraint_like_config_keys": [],
+   "digits": 14,
+   "effective": {
+    "bits_formula": "Precision::decimal(d).bits = (3322 d + 999) / 1000 + 16 (RustFlow numeric.rs 102-107)",
+    "dual_fit": true,
+    "dual_fit_source": "config key dual_fit = true (main.rs 407-411)",
+    "header_assumptions": {
+     "digits_plus_guard": 38,
+     "note": "header values; the fit profiles override guard and series order per evaluation",
+     "series_order": 48
+    },
+    "logged_bits_match_profile": 1,
+    "profile_bits": [
+     236,
+     272
+    ],
+    "profiles": [
+     {
+      "denominator": 2000,
+      "digits": 54,
+      "samples": 12,
+      "series_order": 64
+     },
+     {
+      "denominator": 15000,
+      "digits": 65,
+      "samples": 14,
+      "series_order": 76
+     }
+    ],
+    "recursive_provider": "one RecursiveBoundary shared by both profiles (fit.rs 21); nested settings and achieved bounds not logged"
+   },
+   "engine_binary_sha256": "5c54def2b75a70fdf419ae3d87d22cb839b08a44eef9cd1249445359b44d5fad",
+   "error_text": "Error: Numerical(\"uncancelled physical endpoint divergence (eta^-1 log(eta)^0: coefficient 6.439e-44, largest cancelling term 6.439e-44, relative tolerance 1.000e-47, 236 bits)\")",
+   "exact_constraints_in_config": false,
+   "expected": {
+    "conditional_scalar_threshold_digits": 44,
+    "hypothetical_controls": {
+     "identity_conditional_budget": "CertifiedZero",
+     "identity_print_radius_only": "ConflictFailClosed",
+     "label": "HYPOTHETICAL: synthetic w = 1 and identity c = 0 absent from every config; never evidence",
+     "unknown_budget": "Indeterminate"
+    },
+    "proof_evidence": {
+     "cancellation_ruled_out_by_logs": false,
+     "decision": "Indeterminate",
+     "first_action": "Withhold",
+     "indeterminate_reason": "InventoryUnavailable",
+     "nonzero_w_established_by_logs": false,
+     "old_rule_reproduced": true,
+     "printed_residual_equals_printed_largest": true,
+     "withhold_cause": "NotRetryable"
+    }
+   },
+   "guard_digits": 24,
+   "largest_cancelling_term": "6.439e-44",
+   "mass_mode": "Propagator",
+   "mode": {
+    "exponent": "-1",
+    "log": 0
+   },
+   "prepared_basis_sizes_max": 24,
+   "run": "P3_F042_M8266e378bb_FamBeam_s01010111--ps14g12",
+   "series_order": 48,
+   "source": {
+    "config_sha256": "f96648d121893c4e3732b9a26e80fceedb3e7071f40e535b08bc3c4dc24fc176",
+    "log_error_line": 5859,
+    "log_sha256": "dd5647a5163d781286dc49458bf0dfda980caf3ff562b90f4d60af205524b64f",
+    "status_sha256": "49af702b30afd0da8035144cb9d9c1edab27e8828c82033b1e2e01dfc92ad21a"
+   },
+   "tolerance": "1.000e-47",
+   "workers": 8,
+   "working_bits": 236
+  }
+ ],
+ "schema": "endpoint-witness-replay/v2",
+ "source_milestone": {
+  "sha256": "d035a9d8c4aa718a2ef0c3d844808900a3a90ec278a164839432e56035aba144"
+ },
+ "title": "Small-scale eta^-1 / eta^-2 residuals (cancellation not ruled out by the logs)",
+ "v1_fixture": {
+  "sha256": "691b29fc0eb31fd0688418a28800343aacecb991189a50ec8ec3a46bb02a3164"
+ }
+}

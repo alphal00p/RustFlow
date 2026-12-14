@@ -1043,6 +1043,8 @@ pub(crate) fn fit_samples_refined_leading(
                 previous = None;
                 continue;
             }
+            // Endpoint certification outcomes are terminal: never retried.
+            Err(e) if e.is_terminal_endpoint() => return Err(e),
             Err(Error::Accuracy(_) | Error::Numerical(_))
                 if attempt < options.max_precision_attempts =>
             {
@@ -1070,6 +1072,8 @@ pub(crate) fn fit_samples_refined_leading(
                 previous = None;
                 continue;
             }
+            // Endpoint certification outcomes are terminal: never retried.
+            Err(e) if e.is_terminal_endpoint() => return Err(e),
             Err(Error::Accuracy(_) | Error::Numerical(_))
                 if attempt < options.max_precision_attempts =>
             {
