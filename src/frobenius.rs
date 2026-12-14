@@ -856,19 +856,28 @@ pub(crate) const ENDPOINT_CANCELLATION_CONTEXT: &str =
     "indeterminate physical endpoint cancellation";
 
 /// Working bits at which a rounding residual `residual` observed at `bits`
-/// falls below the absolute endpoint tolerance 10^-(bits/5), assuming it
-/// shrinks with the working accuracy (one decimal digit per log2(10) bits),
-/// plus one digit of margin. At least 32 bits more, at most four times as
-/// many: a genuine divergence never meets the target and is rejected once the
-/// relative band 10^-(bits/5) * S no longer contains it.
-pub(crate) fn endpoint_cancellation_bits(bits: u32, residual: &Float) -> u32 {
+/// falls below the absolute endpoint ceiling, assuming it shrinks with the
+/// working accuracy (one decimal digit per log2(10) bits), plus one digit of
+/// margin. The ceiling is 10^-`ceiling_digits` when given, else the working
+/// tolerance 10^-(b'/5) at the new precision b'. At least 32 bits more, at
+/// most four times as many: a genuine divergence never meets the target and is
+/// rejected once the relative band 10^-(bits/5) * S no longer contains it.
+pub(crate) fn endpoint_cancellation_bits(
+    bits: u32,
+    residual: &Float,
+    ceiling_digits: Option<u32>,
+) -> u32 {
     let log10_residual = residual
         .as_raw()
         .get_exp()
         .map_or(0.0, |e| f64::from(e) * std::f64::consts::LOG10_2);
-    // log10 r(b') = log10 r(b) - (b' - b) log10(2) <= -b'/5 - 1
-    let target = (log10_residual + f64::from(bits) * std::f64::consts::LOG10_2 + 1.0)
-        / (std::f64::consts::LOG10_2 - 0.2);
+    let log10_2 = std::f64::consts::LOG10_2;
+    let target = match ceiling_digits {
+        // log10 r(b') = log10 r(b) - (b' - b) log10(2) <= -ceiling - 1
+        Some(ceiling) => f64::from(bits) + (log10_residual + f64::from(ceiling) + 1.0) / log10_2,
+        // log10 r(b') = log10 r(b) - (b' - b) log10(2) <= -b'/5 - 1
+        None => (log10_residual + f64::from(bits) * log10_2 + 1.0) / (log10_2 - 0.2),
+    };
     let floor = bits.saturating_add(32);
     let ceiling = bits.saturating_mul(4).max(floor);
     if target.is_finite() {
@@ -885,6 +894,27 @@ pub(crate) fn project_limit(
     epsilon: Symbol,
     eta: Symbol,
     parameters: &ahash::HashMap<Atom, C>,
+) -> Result<C> {
+    project_limit_with_ceiling(basis, constants, weights, epsilon, eta, parameters, None)
+}
+
+/// [`project_limit`] with an absolute ceiling 10^-`ceiling_digits` for
+/// divergent coefficients inside the relative cancellation band: such a
+/// coefficient is accepted when it is below the ceiling, and indeterminate
+/// (a precision hint) otherwise. Callers pass the digits they were asked for
+/// (without guard or arithmetic guard digits), so the ceiling does not
+/// tighten when only the arithmetic precision grows. Without a ceiling, a
+/// coefficient in the band is accepted only below the working tolerance
+/// 10^-(bits/5).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_limit_with_ceiling(
+    basis: &FrobeniusBasis,
+    constants: &[C],
+    weights: &[Atom],
+    epsilon: Symbol,
+    eta: Symbol,
+    parameters: &ahash::HashMap<Atom, C>,
+    ceiling_digits: Option<u32>,
 ) -> Result<C> {
     basis.validate()?;
     let p = basis.precision;
@@ -999,8 +1029,11 @@ pub(crate) fn project_limit(
     // where tolerance * S = 10). Such a coefficient is indeterminate: report
     // the precision at which rounding would fall below the absolute tolerance
     // instead of returning a finite part. A residual above tolerance * S is a
-    // genuine divergence at any precision.
+    // genuine divergence at any precision. With an absolute ceiling (see
+    // `project_limit_with_ceiling`), a residual inside the band is accepted
+    // below the ceiling: the requested accuracy, not the working tolerance.
     let tolerance = p.tolerance(p.bits / 5);
+    let ceiling = ceiling_digits.map(|digits| p.tolerance(digits));
     let one = p.real(1);
     let mut indeterminate: Option<(u32, String)> = None;
     for ((power, log), value) in &terms {
@@ -1013,7 +1046,10 @@ pub(crate) fn project_limit(
         }
         let scale = &scales[&(power.clone(), *log)];
         if *scale > one && residual <= tolerance.clone() * scale.clone() {
-            let minimum_bits = endpoint_cancellation_bits(p.bits, &residual);
+            if ceiling.as_ref().is_some_and(|ceiling| residual <= *ceiling) {
+                continue;
+            }
+            let minimum_bits = endpoint_cancellation_bits(p.bits, &residual, ceiling_digits);
             if indeterminate
                 .as_ref()
                 .is_none_or(|(bits, _)| minimum_bits > *bits)
@@ -1025,7 +1061,7 @@ pub(crate) fn project_limit(
                          {:.3e}, largest cancelling term {:.3e}, absolute tolerance {:.3e}, {} bits)",
                         residual.to_f64(),
                         scale.to_f64(),
-                        tolerance.to_f64(),
+                        ceiling.as_ref().unwrap_or(&tolerance).to_f64(),
                         p.bits
                     ),
                 ));

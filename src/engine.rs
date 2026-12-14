@@ -459,13 +459,17 @@ impl PreparedFlow {
                     .iter()
                     .map(|i| target.get(i).cloned().unwrap_or_default())
                     .collect::<Vec<_>>();
-                project_limit(
+                // Absolute ceiling: the requested digits (guard digits are a
+                // margin for losses, not a target). Endpoint retries raise
+                // only the arithmetic guard, so the ceiling stays fixed.
+                frobenius::project_limit_with_ceiling(
                     &endpoint,
                     &constants,
                     &weights,
                     self.family.epsilon,
                     self.system.variable,
                     &parameters,
+                    Some(options.digits),
                 )
             })
             .collect::<Result<Vec<_>>>()?;

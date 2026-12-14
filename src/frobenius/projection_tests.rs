@@ -51,6 +51,15 @@ fn weighted_endpoint_preserves_pole_cancellation_across_distinct_exponents() -> 
 /// residual - S: the log(eta) coefficient of the limit is `residual`, the
 /// finite part S.
 fn log_cancellation(p: Precision, s: &C, residual: &C) -> Result<C> {
+    log_cancellation_with_ceiling(p, s, residual, None)
+}
+
+fn log_cancellation_with_ceiling(
+    p: Precision,
+    s: &C,
+    residual: &C,
+    ceiling_digits: Option<u32>,
+) -> Result<C> {
     let epsilon = symbol!("projection_scale_tests::epsilon");
     let eta = symbol!("projection_scale_tests::eta");
     let column = |logs: [[i64; 2]; 2]| FrobeniusColumn {
@@ -65,19 +74,29 @@ fn log_cancellation(p: Precision, s: &C, residual: &C) -> Result<C> {
         columns: vec![column([[1, 0], [1, 0]]), column([[0, 0], [1, 0]])],
         precision: p,
     };
-    project_limit(
+    project_limit_with_ceiling(
         &basis,
         &[s.clone(), p.sub(residual, s)],
         &[Atom::num(1), Atom::new()],
         epsilon,
         eta,
         &ahash::HashMap::default(),
+        ceiling_digits,
     )
 }
 
 /// Columns y_A = 1/eta + 1 and y_B = 1/eta with constants `a` and `b`: the
 /// 1/eta coefficient of the limit is a + b, the finite part a.
 fn pole_cancellation(p: Precision, a: &C, b: &C) -> Result<C> {
+    pole_cancellation_with_ceiling(p, a, b, None)
+}
+
+fn pole_cancellation_with_ceiling(
+    p: Precision,
+    a: &C,
+    b: &C,
+    ceiling_digits: Option<u32>,
+) -> Result<C> {
     let epsilon = symbol!("projection_pole_tests::epsilon");
     let eta = symbol!("projection_pole_tests::eta");
     let column = |finite: i64| FrobeniusColumn {
@@ -88,13 +107,14 @@ fn pole_cancellation(p: Precision, a: &C, b: &C) -> Result<C> {
         columns: vec![column(1), column(0)],
         precision: p,
     };
-    project_limit(
+    project_limit_with_ceiling(
         &basis,
         &[a.clone(), b.clone()],
         &[Atom::num(1), Atom::new()],
         epsilon,
         eta,
         &ahash::HashMap::default(),
+        ceiling_digits,
     )
 }
 
@@ -245,5 +265,83 @@ fn genuine_or_small_scale_endpoint_divergences_are_still_rejected() -> Result<()
         let value = log_cancellation(p, &s, &p.zero())?;
         assert!(p.close(&value, &s, digits));
     }
+    Ok(())
+}
+
+/// M8266 FamBeam s01100111 (bank7 dual fit at digits 10): in a 19-master
+/// boundary flow requested at 30 digits (guard 24, 236 working bits), log(eta)
+/// residuals near 2e-43 of contributions near 1e6 lie in the relative band but
+/// above the working tolerance 1e-47. They are limited by the accuracy of the
+/// inputs: retried at 302 bits they only shrink to 1.1e-44, outside the
+/// narrower band, and the sample failed as a "genuine divergence". The
+/// absolute ceiling of the requested digits (10^-30) accepts them at the
+/// working precision, without a retry.
+#[test]
+fn input_limited_residual_in_the_band_is_accepted_below_the_requested_accuracy() -> Result<()> {
+    let p = Precision::decimal(66)?;
+    assert_eq!(p.bits, 236);
+    let s = p.mul(&p.i(1073), &p.powi(&p.i(10), 3));
+    let residual = p.mul(&p.i(19), &p.powi(&p.i(10), -44));
+    // Without a ceiling: indeterminate, then rejected at the retry precision
+    // where the input-limited residual is outside the band.
+    indeterminate_bits(log_cancellation(p, &s, &residual));
+    let q = Precision::decimal(86)?;
+    let retried = q.mul(&q.i(11), &q.powi(&q.i(10), -45));
+    let s_q = q.mul(&q.i(1073), &q.powi(&q.i(10), 3));
+    assert!(log_cancellation(q, &s_q, &retried).is_err_and(|e| matches!(e, Error::Numerical(_))));
+    // With the requested digits as ceiling: accepted at the working precision.
+    let value = log_cancellation_with_ceiling(p, &s, &residual, Some(30))?;
+    assert!(p.close(&value, &s, 40));
+    // A residual in the band above the ceiling still asks for more precision.
+    let above = p.powi(&p.i(10), -28);
+    let s_big = p.powi(&p.i(10), 20);
+    let minimum_bits =
+        indeterminate_bits(log_cancellation_with_ceiling(p, &s_big, &above, Some(30)));
+    assert!(minimum_bits > p.bits);
+    Ok(())
+}
+
+/// The ceiling never admits astra-v85's unit pole: it is indeterminate at 236
+/// bits, and following the precision hints ends in a genuine-divergence
+/// error, never a finite part.
+#[test]
+fn unit_pole_is_never_accepted_under_the_requested_accuracy_ceiling() -> Result<()> {
+    let base = Precision::decimal(66)?;
+    let case = |p: Precision| {
+        let big = p.powi(&p.i(10), 48);
+        (
+            pole_cancellation_with_ceiling(p, &big, &p.sub(&p.i(1), &big), Some(10)),
+            log_cancellation_with_ceiling(p, &big, &p.i(1), Some(10)),
+        )
+    };
+    let mut digits = 66;
+    let mut q = base;
+    let mut rejected = false;
+    for _ in 0..6 {
+        let (pole, log) = case(q);
+        assert!(
+            pole.is_err() && log.is_err(),
+            "unit pole accepted at {} bits",
+            q.bits
+        );
+        match pole {
+            Err(Error::InsufficientPrecision {
+                minimum_bits,
+                context,
+            }) => {
+                assert!(context.starts_with(ENDPOINT_CANCELLATION_CONTEXT));
+                assert!(minimum_bits > q.bits);
+                digits = Precision::refinement_digits(digits, minimum_bits)?;
+                q = Precision::decimal(digits)?;
+            }
+            Err(Error::Numerical(message)) => {
+                assert!(message.contains("uncancelled physical endpoint divergence"));
+                rejected = true;
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(rejected && q.bits > base.bits);
     Ok(())
 }
