@@ -859,6 +859,11 @@ fn bounded_closure<const N: usize>(
         workers,
         govern: &govern,
         kept_bytes: envelope::kept::cap(context.symbolic_dags().map(|d| d.governor().memory_budget())),
+        memory_budget: context
+            .symbolic_dags()
+            .map(|d| d.governor().memory_budget())
+            .filter(|b| b.source != crate::MemoryBudgetSource::Default)
+            .map_or(0, |b| b.bytes),
     };
     let outcome = envelope::reduce(
         sources,
@@ -2997,6 +3002,7 @@ fn solve<const N: usize>(
                                 workers: threads,
                                 govern: &govern,
                                 kept_bytes: 0,
+                                memory_budget: 0,
                             };
                             let powers = rustred_cases(cases);
                             let frozen: [bool; N] = std::array::from_fn(|axis| axis >= sources.active_arity());

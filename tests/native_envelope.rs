@@ -1539,3 +1539,114 @@ fn a_routed_widening_is_counted_with_its_routes_and_never_declines() {
     assert!(number_before(&exact, " route rows") > 0, "{exact:?}");
     assert!(number_before(&exact, " equations (") >= equations, "{exact:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Target rules by F_p reconstruction (E2b).
+
+const RECONSTRUCT: &str = "RUSTFLOW_ENVELOPE_RECONSTRUCT";
+
+/// E2b: `RUSTFLOW_ENVELOPE_RECONSTRUCT` reaches the envelope: `force`
+/// reconstructs the target rules in one parameter (the sunrise in ε) and in
+/// two (the paper family in ε and η, with its symmetry routes), `off` never
+/// does, and both reduce like the closure; any other value is an
+/// invalid-input error. Each value runs in a child process of this test
+/// binary, so the variable never reaches the other tests.
+#[test]
+fn the_reconstruction_switch_is_read_from_the_environment() {
+    let _kept = shared();
+    for value in ["force", "off", "bogus"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "reconstruction_switch_child", "--ignored", "--test-threads=1", "--nocapture"])
+            .env(RECONSTRUCT, value)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{RECONSTRUCT}={value}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "run by the_reconstruction_switch_is_read_from_the_environment"]
+fn reconstruction_switch_child() {
+    let _kept = shared();
+    let value = std::env::var(RECONSTRUCT).unwrap();
+    let options = EnvelopeOptions {
+        dots: 0,
+        rank: 0,
+        widenings: 2,
+        masters: true,
+        per_sector: true,
+        ..Default::default()
+    };
+    let cases = [
+        (
+            sunrise(),
+            vec![Integral(vec![3, 2, 1, 0, 0]), Integral(vec![2, 1, 1, -2, 0])],
+            "in 1 parameters",
+        ),
+        (
+            paper_bubble_family(45, symbol!("native_envelope::e2b_eta")),
+            vec![Integral(vec![0, 0, 2, 1, 1, 1, 1, 0, 0]), Integral(vec![0, 0, 1, 1, 1, 1, 1, -1, 0])],
+            "in 2 parameters",
+        ),
+    ];
+    for (family, targets, parameters) in cases {
+        let (context, stages) = staged();
+        let enveloped = RustRedBackend {
+            envelope: Some(options.clone()),
+            ..Default::default()
+        };
+        if value == "bogus" {
+            let error = enveloped.reduce(&family, &targets, &context).unwrap_err();
+            assert!(matches!(&error, Error::InvalidInput(m) if m.contains(RECONSTRUCT)), "{error}");
+            // Also when no box reaches the replay (Review E2b L4).
+            let tiny = RustRedBackend {
+                envelope: Some(EnvelopeOptions {
+                    max_equations: 1,
+                    ..options.clone()
+                }),
+                ..Default::default()
+            };
+            let error = tiny.reduce(&family, &targets, &RunContext::default()).unwrap_err();
+            assert!(matches!(&error, Error::InvalidInput(m) if m.contains(RECONSTRUCT)), "{error}");
+            continue;
+        }
+        // The closure in symbolic ε, and its leaves through the envelope.
+        let closure = RustRedBackend::default().reduce(&family, &targets, &RunContext::default()).unwrap();
+        let mut requested = targets.clone();
+        for target in &targets {
+            for leaf in closure.expand(target).unwrap().into_keys() {
+                if !requested.contains(&leaf) {
+                    requested.push(leaf);
+                }
+            }
+        }
+        let actual = enveloped.reduce(&family, &requested, &context).unwrap();
+        let stages = stages.lock().unwrap().clone();
+        let reconstructed = stages.iter().any(|s| s.contains("by F_p reconstruction in"));
+        assert_eq!(reconstructed, value == "force", "{stages:?}");
+        if value == "force" {
+            assert!(stages.iter().any(|s| s.contains(parameters)), "{stages:?}");
+            assert!(!stages.iter().any(|s| s.contains("reconstruction declined")), "{stages:?}");
+        }
+        for target in &targets {
+            let direct = actual.expand(target).unwrap();
+            let mut composed = std::collections::BTreeMap::<Integral, Atom>::new();
+            for (leaf, coefficient) in closure.expand(target).unwrap() {
+                for (master, c) in actual.expand(&leaf).unwrap() {
+                    let slot = composed.entry(master).or_insert_with(Atom::new);
+                    *slot = (&*slot + &coefficient * c).together().cancel();
+                }
+            }
+            composed.retain(|_, c| !c.is_zero());
+            assert_eq!(direct.keys().collect::<Vec<_>>(), composed.keys().collect::<Vec<_>>(), "{target:?}");
+            for (master, coefficient) in &direct {
+                assert!((coefficient - &composed[master]).together().cancel().is_zero(), "{target:?} -> {master:?}");
+            }
+        }
+    }
+}

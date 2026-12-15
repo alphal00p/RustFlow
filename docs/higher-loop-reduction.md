@@ -416,6 +416,187 @@ again (its line says `(rebuilt: ...)`) gives a coordinate a search of its
 own. That is sound: a flow's differential system comes from one reduction,
 and the fit combines the coordinates only through the targets' values.
 
+### Target rules by F_p reconstruction
+
+On the largest boxes, the exact replay of the structural pivots can cost more
+than the box's elimination. D0247's `part0` forms 95,935 structural pivots
+(6.6 M exact terms, 141 to 213 s and 6.6 GB, then about 16 s to insert them).
+D0434's `part0` would need an estimated 113.9 GB for them. The symbolic graph
+then replays every one of those rules at each ε sample. Yet a final box needs
+only its targets' rules, each onto its leaves (1,015 rules on D0247). These
+rational functions in the one or two parameters (ε, or ε and the auxiliary
+mass η) have low degrees.
+`envelope::reconstruct` therefore rebuilds those rules from samples rather
+than replaying every pivot exactly. It works as follows:
+
+* The modular formation is compiled once. The replay then runs at eight
+  points per pass in Montgomery arithmetic modulo 62-bit primes, the largest
+  primes below 2^62 in descending order. It forms each pivot after the pivots
+  its formation uses, one formation depth at a time. The rows of a depth run
+  in parallel on the caller's thread and helper threads of the fit's shared
+  bound (`with_helpers`, which the exact replays and the insertion of their
+  rules share, so that concurrent envelope calls do not oversubscribe the
+  fit's workers), never in a pool of its own. A call uses at most the workers
+  the reconstruction admitted, each with one dense lane accumulator. As many
+  helpers as are free start at once and more as threads come free while
+  work remains; a helper ends as soon as its queue is empty. Each target is then expanded onto the leaves its
+  pivot reaches through pivot tails. The cheap declines come first: the
+  parameter count, a box without target pivots and the memory bound are
+  checked before the program builds its exact route rows.
+* A discovery pass at eight random points finds the leaves each target reaches
+  with a nonzero value, including those zero at the box's modular point (for
+  the probe's targets first, see below). On
+  D0247's `part0` that is 1,015 of the 526,025 target-leaf pairs its pivots
+  reach structurally. A target that reaches any other leaf with a nonzero
+  value at a later point, the verification's included, declines.
+* Every target-leaf coefficient of that support is reconstructed. One
+  parameter uses one Thiele fraction. Two parameters
+  use a Thiele fraction in the inner parameter at every outer value, made
+  monic, then a fraction in the outer parameter for each coefficient, with
+  their common denominator and content removed. The outer parameter is the
+  one with the longer probed Thiele fraction; a single parameter is always
+  the outer one. An outer value whose inner fraction has fewer terms than
+  the generic one (a vanishing leading coefficient) is left out of the outer
+  fits. A point where a pivot's lead vanishes is skipped. A prime that
+  divides a route row's denominator, or at which most points fail, is
+  skipped too. A prime's grid grows by two inner values or an eighth of its
+  outer values (at least two) until every coefficient has an image, up to
+  40,000 points and 168 values in either parameter; beyond that the
+  reconstruction declines.
+* The images are combined by CRT and lifted by Wang's rational
+  reconstruction. A lift is taken once another prime agrees with it, and each
+  later prime samples only the targets of the coefficients still open,
+  forming only the pivots their expansions need. An
+  image with fewer terms, from an unlucky prime, is set aside; one with more
+  terms restarts the lift.
+* A small tail of open coefficients, at most 5% of them, skips the
+  confirming prime when each lift has at least 24 bits to spare: the
+  modulus' bits less one exceed every term's numerator and denominator bits
+  together by 24. Residues that look random leave a margin near zero under
+  Wang's bound. The verification below then confirms these lifts. On D0247's
+  `part0` the tail is 4 of 1,015 coefficients after two primes; confirming
+  them by a third prime formed every row for their targets, about a third of
+  the reconstruction.
+* Every coefficient is then checked against the replay at eight fresh points
+  modulo each of two fresh primes below 2^61. At least six of each prime's
+  eight points must replay. A vanishing denominator or any disagreement
+  declines. One exception: when every disagreeing coefficient is a lift that
+  the verification alone was to confirm, those lifts are reopened, another
+  sampling prime confirms or corrects them, and the verification runs again.
+* The lifts are then checked independently of the compiled replay they were
+  sampled from. At the box's modular point (modulo 2^61 - 1) each must equal
+  the modular elimination's own expansion of its target onto that leaf,
+  bit for bit. That expansion may not reach a leaf outside the support. A
+  mismatch declines.
+* The rules must descend strictly in the solvers' order. Their guards, and
+  so the reconstruction's `nonzero_conditions`, are the irreducible
+  nonconstant factors of the reduced target-to-leaf coefficients'
+  denominators. Each such denominator divides a product of the denominators
+  of the structural pivots' coefficients that compose it, so these factors
+  are a subset of the exact replay's guards: never others, often fewer.
+
+The resulting rules map the targets directly onto their leaves; the leaves,
+interior and kept boxes are unchanged. The pivots between targets and leaves
+get no rules of their own, so a later call that needs one of them reduces it in
+its own box.
+
+`RUSTFLOW_ENVELOPE_RECONSTRUCT` selects the path. Every envelope call checks
+it when it starts, whether or not a box reaches the replay. A value other than
+the three below is an invalid-input error.
+
+* `auto` (the default) tries the reconstruction only on a box with at least
+  5,000 structural pivots or 5 M formation work. Its decision is
+  deterministic. Every input is structural: the formation work, the
+  structural pivots and terms, the modular state's bytes counted by length
+  (not by the allocator's capacities), the targets' expansion work at the
+  discovery points, the support, the probed Thiele lengths, the fit's
+  workers and the memory ceiling it is configured with. No timing and no
+  reading of the process's current memory enters it, so repeated runs
+  decide alike and keep the same guards. Two safety nets act at run time
+  and are not deterministic: a taken reconstruction declines once it has
+  run `3F + 60 s` by the wall clock, and its workers and samples are
+  admitted against the process's resident memory (fewer workers, or a
+  decline at the memory bound). Either decline falls back to the exact
+  replay. With `c = 0.7 x workers` busy cores, formation work `W` over `D`
+  depths, `E` structural terms, `L` leaves and `S` target-leaf functions:
+  * the exact replay: `X = 16e-6 s x W / c + 2.5e-6 s x E`;
+  * the downstream replays it saves: the symbolic graph replays each
+    structural rule onto at most the box's leaves at each of 16 ε samples,
+    the reconstructed rules only their target-leaf terms,
+    `R = 16 x 1e-6 s x max(E x L - S, 0)`. The measured cost per term and
+    leaf ranges from 4e-8 s (D0247's `part0`, η degrees at most 2) through
+    2.6e-7 s (D0471's `f92f844431bd`) to 3e-6 to 1.5e-5 s (D0247's
+    `efdc98c98956`, 52 to 645 s a replay): it follows the exact rules' η
+    degrees, which only the exact replay knows. The 600 s cap below bounds
+    what a box with cheap replays can lose;
+  * one pass of eight points:
+    `p = (4.4e-8 s x W + 1.2e-7 s x X_t) / c' + 9.5e-3 s x D`, where `X_t`
+    is the targets' expansion work at the discovery points (the probe's,
+    scaled to all targets) and the last term starts and joins a heavy
+    depth's threads (fitted to D0247's `part0`, D0471's `f92f844431bd`
+    boxes and D2603's `part0` on 16 workers). `c' = 0.7 x w'` for the
+    structural workers `w'`: the most of the fit's workers whose lane
+    accumulators fit beside the reconstruction's fixed buffers within 90%
+    of the memory ceiling. The workers admitted against the resident memory
+    at run time, and the helpers free in the fit's shared bound, can be
+    fewer; the passes then run up to `w'` over those workers longer than
+    priced, an overrun the `3F + 60 s` budget bounds;
+  * the reconstruction: `F = ceil(N / 8) x p` for
+    `N = 2 (outer + 2)(inner + 1) + 16` points from the probed Thiele
+    lengths (`inner + 1` is 1 for one parameter);
+  * the limit: `X + min(R, 600 s)`, so that a box whose exact replay alone
+    takes longer than 600 s still counts its downstream savings, up to the
+    cap. When the exact replay's estimated peak (the modular state and 800
+    bytes per structural term) exceeds 85% of the memory ceiling, the limit
+    is 1,800 s instead.
+
+  It takes the reconstruction when `F` is at most the limit. The probe
+  first sends one line through the grid's corner in each parameter, which
+  gives the Thiele lengths. The probe covers at most 256 targets, evenly
+  spread (D2603's box has 1,135, and their expansion dominates its passes):
+  the discovery pass finds only their leaves (forming only the pivots they
+  need), and each probe pass expands only them. The probe passes still form
+  every pivot: a depth's wall time follows its heaviest rows, which the
+  probe's targets need too, so forming only theirs saved nothing on D2603.
+  The probe declines as soon as the estimate from its lengths so far exceeds
+  the limit. Once the probe takes the reconstruction, a second discovery
+  pass finds the other targets' leaves, and the first prime samples every
+  target again; when the probe covered every target, the first prime reuses
+  its points. A taken reconstruction declines once it has run `3F + 60 s`,
+  checked before every pass.
+* `force` tries it on every box with one or two parameters, without a limit
+  or a time budget.
+* `off` never tries it.
+
+A declined reconstruction prints `envelope: target rules by F_p
+reconstruction declined: <reason>; the exact replay forms the structural
+pivots`, and the exact replay runs as before. The reasons include degrees
+beyond the caps, more than 8 primes, a failed verification or check against
+the modular elimination, a rule that does not descend, the memory bound, the
+time budget, and a modular structure that is not generic. When the exact
+replay would not fit, a decline never falls back to it. The line then ends
+`; the exact replay would not fit (<estimate>), so the box declines`, and the
+box declines as when its exact replay declines: the closure reduces its
+targets, or a rank-1 copy's dot check stands.
+
+The reconstruction is admitted through the fit's memory governor. Its pass
+buffers and one dense lane accumulator per worker are admitted up front, the
+samples as the grid grows. It holds at most one prime's grid. The workers are
+capped so that this stays within 90% of the least of the fit's explicit
+memory budget, the process's cgroup limit and the machine's memory. It checks
+for cancellation in every chunk of rows, route rows, samples, reconstructed
+functions and factored denominators. A taken reconstruction prints:
+
+```text
+envelope: reconstructing target rules over F_p: T targets, the probe's u of them onto L leaves (S target-leaf functions nonzero at 8 points, t s) in 2 parameters (eps, eta); formation R rows over D depths, W work, a pass X_t expansion entries besides, estimated p s; the exact replay would form Q structural pivots (E terms), estimated X s and R s of downstream replays, M GB of a C GB ceiling; K workers
+envelope: F_p reconstruction probe: Thiele lengths a/b in eps/eta after n passes over u of T targets (t s; measured formation f s and expansion e s a pass); about N points, estimated F s against a limit of Y s, <why>: taken
+envelope: F_p reconstruction support: T targets onto L leaves, S target-leaf functions nonzero at 8 points (t s for the other T - u targets)
+envelope: T target rules (... terms; Z of S functions zero) by F_p reconstruction in t s: degrees ..., coefficients <= B bits; k primes (grids; functions by primes {...}, A confirmed by the verification alone, O reopened by it; K primes skipped), N points in n passes (...), reconstruction t s; V values verified at 2 x 8 fresh points modulo fresh primes (t s); M values equal to the modular elimination's (t s); G guard factors; assembly t s
+```
+
+The envelope's summary line then reads `T rules (... terms) by F_p
+reconstruction over R rows (k primes, N points)`.
+
 ### Symmetry-routed boxes
 
 With `per_sector` and symmetry rules both on, the box seeds IBP rows only in

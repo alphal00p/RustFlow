@@ -82,6 +82,8 @@ use super::parametric::memo::{RawBatch, RawRule};
 use crate::Result;
 use crate::reduction::EnvelopeOptions;
 
+mod reconstruct;
+
 const P: u64 = (1 << 61) - 1;
 
 fn reduce_wide(z: u128) -> u64 {
@@ -1318,6 +1320,12 @@ impl PivotTable {
             + self.values.iter().map(|v| v.capacity() * 8).sum::<usize>()
             + self.slots.len() * std::mem::size_of::<Slot>()
     }
+    /// [`Self::bytes`] by its pivots' lengths rather than the arena's
+    /// capacities: a function of the pivots alone, as the deterministic cost
+    /// decisions need (Review E2b-r2 L2).
+    fn live_bytes(&self) -> usize {
+        self.slots.iter().map(|s| s.len as usize).sum::<usize>() * 12 + self.slots.len() * std::mem::size_of::<Slot>()
+    }
     #[cfg(test)]
     fn rows(&self) -> Vec<Option<Vec<(u32, u64)>>> {
         (0..self.slots.len() as u32)
@@ -1961,6 +1969,26 @@ impl<const N: usize> IncrementalEnvelope<N> {
                 .map(|r| 24 + r.terms.capacity() * std::mem::size_of::<([i16; N], u64)>())
                 .sum::<usize>()
             + self.route_of.capacity() * (std::mem::size_of::<[i16; N]>() + 8)
+    }
+
+    /// [`Self::bytes`] by lengths instead of capacities: what the state
+    /// structurally holds, the same in every run that eliminates the same
+    /// rows, whatever the allocator did (Review E2b-r2 L2). The cost
+    /// decisions of the F_p reconstruction use it ([`reconstruct`]).
+    pub(super) fn structural_bytes(&self) -> usize {
+        self.table.live_bytes()
+            + self.keys.len() * std::mem::size_of::<[i16; N]>()
+            + self.ids.len() * (std::mem::size_of::<[i16; N]>() + 8)
+            + self.seeds.len() * std::mem::size_of::<[i16; N]>()
+            + self.origin.len() * 8
+            + self.row_of_pivot.len() * 4
+            + self.born.len() * 4
+            + self
+                .routes
+                .iter()
+                .map(|r| 24 + r.terms.len() * std::mem::size_of::<([i16; N], u64)>())
+                .sum::<usize>()
+            + self.route_of.len() * (std::mem::size_of::<[i16; N]>() + 8)
     }
 
     /// The integrals of routed sectors that have no route row.
@@ -3008,7 +3036,8 @@ impl GuardTable {
 
 /// The exact pivots of the structural columns, their interned factored
 /// denominator guards (when collected), and how many rows were replayed at
-/// how many formation depths.
+/// how many formation depths; or the targets' rules by F_p reconstruction
+/// (`reconstructed`: its primes and points).
 struct Replayed {
     pivots: BTreeMap<u32, (Vec<(u32, Coefficient)>, Vec<u32>)>,
     guard_bases: Vec<CoefficientPolynomial>,
@@ -3016,6 +3045,7 @@ struct Replayed {
     depths: usize,
     /// The helper threads the replay started beside its caller's.
     helpers: usize,
+    reconstructed: Option<String>,
 }
 
 /// The order in which the exact replay forms its pivots: every pivot after
@@ -3493,6 +3523,7 @@ fn exact_pivots<const N: usize>(
             .zip(formed)
             .filter_map(|(&lead, row)| row.map(|row| (lead, row)))
             .collect(),
+        reconstructed: None,
         guard_bases,
         rows: schedule.leads.len(),
         depths: schedule.depths,
@@ -3955,6 +3986,9 @@ pub(super) struct Runtime<'a> {
     /// Threads `parallel` runs on.
     pub workers: usize,
     pub govern: Govern<'a>,
+    /// The fit's explicit memory budget in bytes (0: none), which bounds
+    /// the reconstruction of target rules ([`reconstruct`]).
+    pub memory_budget: usize,
     /// See [`kept::cap`].
     pub kept_bytes: usize,
 }
@@ -4092,6 +4126,7 @@ pub(super) fn reduce<const N: usize>(
     runtime: &Runtime<'_>,
     emit: &(dyn Fn(String) -> Result<()> + Sync),
 ) -> Result<Outcome<N>> {
+    reconstruct::check_switch()?;
     if targets.is_empty() {
         return Ok(Outcome::Declined("no targets in nonzero sectors".into()));
     }
@@ -5076,7 +5111,7 @@ pub(super) fn reduce<const N: usize>(
             let (step, reason) = match formation {
                 Ok(formation) => {
                     let formed = started.elapsed();
-                    let mut replay = exact_pivots(&cx, modular, &formation, &structural, true)?;
+                    let mut replay = reconstruct::exact_or_reconstructed(&cx, modular, &formation, &structural, targets, runtime.memory_budget)?;
                     if replay.is_ok() && rank1.is_some() && rank1_fault(Rank1Fault::Exact) {
                         replay = Err("a test fault".into());
                     }
@@ -5127,6 +5162,7 @@ pub(super) fn reduce<const N: usize>(
             rows: replayed_rows,
             depths,
             helpers,
+            reconstructed,
         } = replayed_box;
         let replayed = started.elapsed();
         let base = owned.as_ref().or(shared.as_deref()).expect("a box was eliminated");
@@ -5184,7 +5220,7 @@ pub(super) fn reduce<const N: usize>(
         let mut summary = String::new();
         let _ = write!(
             summary,
-            "envelope dots <= {seed_dots}, rank <= {seed_rank}{}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) from {} exact rows; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s (route rows {:.1} s, row setup {:.1} s, pivots {:.1} s, {} row operations, {}% in parallel), exact rows {:.1} s",
+            "envelope dots <= {seed_dots}, rank <= {seed_rank}{}: {} targets, {} seeds over {} sectors, {} equations ({} entries), {} unknowns, {} pivots; {} rules ({} terms) {}; {} leaves with a nonzero coefficient, {} outside the box, {} on its face in the targets' sectors; elimination {:.1} s (route rows {:.1} s, row setup {:.1} s, pivots {:.1} s, {} row operations, {}% in parallel), {} {:.1} s",
             if per_sector { " per sector" } else { "" },
             targets.len(),
             base.seeds.len(),
@@ -5195,7 +5231,10 @@ pub(super) fn reduce<const N: usize>(
             base.table.count,
             rules.len(),
             rule_entries,
-            replayed_rows,
+            match &reconstructed {
+                Some(how) => format!("by F_p reconstruction over {replayed_rows} rows ({how})"),
+                None => format!("from {replayed_rows} exact rows"),
+            },
             leaf_powers.len(),
             outside.len(),
             boundary.len(),
@@ -5209,15 +5248,17 @@ pub(super) fn reduce<const N: usize>(
             base.pivoting.as_secs_f64(),
             operations,
             (100 * statistics.operations[0]).checked_div(operations).unwrap_or(0),
+            if reconstructed.is_some() { "F_p reconstruction" } else { "exact rows" },
             (replayed - eliminated).saturating_sub(rank_first_time).as_secs_f64(),
         );
         let _ = write!(
             summary,
-            " ({} rounds, {} pivot entries, {:.0} MB held; {} exact depths, formation {:.1} s, {} helper threads)",
+            " ({} rounds, {} pivot entries, {:.0} MB held; {} {} depths, formation {:.1} s, {} helper threads)",
             statistics.rounds,
             base.table.entries,
             base.bytes() as f64 / 1e6,
             depths,
+            if reconstructed.is_some() { "formation" } else { "exact" },
             formed.saturating_sub(eliminated).saturating_sub(rank_first_time).as_secs_f64(),
             helpers,
         );
@@ -6743,6 +6784,7 @@ mod tests {
             workers: 4,
             govern: &no_govern,
             kept_bytes: 0,
+            memory_budget: 0,
         };
         UNSTEPPED.with(|u| u.set(unstepped));
         let found = reduce_sector(sources, order, cases, seeds, depth, frozen, zero, has_rule, &runtime);
