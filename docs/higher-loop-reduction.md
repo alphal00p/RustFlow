@@ -614,7 +614,8 @@ column in the sector solver's order (bubble permutations included).
   grow with the rows. The row space of every seed holds that of every seed
   RustRed visits (its preconditioned basis rows are combinations of the
   source rows at the same seed), so a case this search does not reach with
-  every seed is not reached by RustRed's either. With no case reached the
+  the seeds of a ball is not reached by RustRed's search of that ball either.
+  With no case reached the search has taken every seed (below), and the
   outcome is RustRed's exactly: every case a residual, in RustRed's order, no
   exact work, and the session memo admits it as it would RustRed's batch.
 * The search steps by depth in one elimination: radius 0, 1, ...,
@@ -625,13 +626,20 @@ column in the sector solver's order (bubble permutations included).
   it was formed from, whatever rows come later. Each step drops the rows
   whose lead is easier than every case not yet reached; such a row, and every
   combination with it, stays easier than those cases, so it changes no lead
-  at them, and leads once formed stay. When cases are still unreached at
-  `max_depth`, the search takes the rest of the union of the balls before it
-  calls them residuals. RustRed's search shares one system across its cases,
-  so a case may be reached by another case's seeds; with every seed taken,
-  the residuals are exactly those of the search that takes every seed at
-  once. The screen (`envelope::SECTOR_ROWS`) still counts the whole union, so
-  which searches go to `reduce_sector` is unchanged.
+  at them, and leads once formed stay. A case still unreached at
+  `max_depth` has had every seed of its own ball of radius `max_depth`
+  taken, so RustRed's search of that case alone leaves it a residual too,
+  and the search stops there: it does not take the rest of the union, the
+  other cases' balls (Review E3 follow-up). RustRed's search shares one
+  system across its cases, so a case that only another case's seeds reach
+  is a residual here, where RustRed's search and the one-step search reach
+  it: an extra master unless a later search gives it a rule (a larger basis
+  of exact relations). On `D2603` (run `D2603-e3`) the 8 searches that took
+  the union after a case was left unreached spent 1,245.8 s eliminating,
+  809.9 s of it in one 25-case search of 285,400 rows, and reached no
+  further case. When no case is reached, every case's whole ball is taken,
+  which is every seed. The screen (`envelope::SECTOR_ROWS`) still counts the
+  whole union, so which searches go to `reduce_sector` is unchanged.
 * A pivot row is reduced only at its lead, so its tail may hold integrals
   that lead pivots of their own, and which ones depends on the rows taken
   (a stepped search takes fewer). The search therefore also emits the rules
@@ -666,8 +674,9 @@ Every such search reports `parallel sector search: C cases, S seeds, R rows
 (s seeds and r rows taken in k steps, every case reached at radius d of D, E
 eliminated, U unknowns, P pivots, O row operations, X% in parallel), H cases
 reached; elimination T s[, exact rows T s (n rows, d depths)]`, where S and R
-count the whole union; a search that took every seed says `every seed taken
-in k steps after u cases were unreached at radius D` instead. Its
+count the whole union; a search that left cases unreached says `s seeds and
+r rows taken in k steps, u cases unreached with their own balls of radius D
+taken` instead. Its
 `SectorReduced` event carries the union's seeds and rows (the extent RustRed's
 search could visit, which also sizes a fallback's memory estimate), the exact
 rows and the times, and the phase line counts `parallel_sectors=`. `RUSTFLOW_PARALLEL_SECTOR_ROWS`
