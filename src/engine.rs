@@ -369,6 +369,31 @@ impl PreparedFlow {
         )
     }
 
+    /// Lift each sampled indicial exponent at auxiliary-mass infinity to its
+    /// dimensional class `b + s eps` (`2b` an integer, `|s| <= 2 loops`), the
+    /// only classes the regions have, and return the columns no class lifts
+    /// (allowed with `allow_unmatched` alone, when the boundary matches every
+    /// region power). A complex or nonrational root, a root with several
+    /// lifts at this sample, and a root without one otherwise, fail.
+    ///
+    /// An unmatched root may be at an integer distance from another one, by
+    /// a generic resonance or an accident of the sample (`D0247`'s 105- and
+    /// 148-master children: `z^l`, a double `z^l` with a logarithm and
+    /// `z^(l+1)` for `l = 1/4 + 11/2 eps`). That is admitted. A physical
+    /// region's power is `hard (d/2 - eps) - scaling/2`
+    /// (`regions::region_eta_power`), in `Z/2 + Z eps`, as is every lifted
+    /// column's. An unmatched root `u` is in no such class at this sample:
+    /// `u - b - s eps` is not in `Z/2` for any lifted `(b, s)` (checked
+    /// below, an invariant of the lift), so its column shares its powers and
+    /// logarithms with no region and no lifted column, only with other
+    /// unmatched columns. The region match therefore constrains every
+    /// unmatched column to its own exact zero
+    /// (`boundary::match_regions_with_precision_hint`: a column whose class
+    /// no region has gets the row `c = 0`), whatever their integer spacings,
+    /// multiplicities or logarithms, and `check_unmatched_infinity_constants`
+    /// requires each of those constants to be exactly zero. The physical
+    /// solution lies in the lifted columns alone, which no resonance among
+    /// unmatched columns can reach.
     fn lift_sampled_exponents(
         basis: &mut frobenius::FrobeniusBasis,
         epsilon: &Rational,
@@ -378,6 +403,8 @@ impl PreparedFlow {
     ) -> Result<Vec<usize>> {
         let limit = 2 * loops as i64;
         let mut unmatched = Vec::new();
+        let mut unmatched_values: Vec<Rational> = Vec::new();
+        let mut lifted: Vec<(Rational, i64)> = Vec::new();
         for (index, column) in basis.columns.iter_mut().enumerate() {
             let value = if let AtomView::Num(n) = column.exponent.as_view() {
                 if let symbolica::coefficient::Coefficient::Complex(c) =
@@ -409,6 +436,7 @@ impl PreparedFlow {
                 // Preserve the exact rational exponent. Full region matching
                 // must subsequently prove its homogeneous constant is zero.
                 unmatched.push(index);
+                unmatched_values.push(value);
                 continue;
             }
             if candidates.len() != 1 {
@@ -419,23 +447,21 @@ impl PreparedFlow {
             }
             let (base, slope) = &candidates[0];
             column.exponent = Atom::num(base.clone()) + Atom::num(*slope) * Atom::var(regulator);
+            if !lifted.contains(&candidates[0]) {
+                lifted.push(candidates[0].clone());
+            }
         }
-        // Without an epsilon lift on either side, an integer difference
-        // between two sampled exponents could be an accidental resonance.
-        // Defer such cases to symbolic preparation.
-        for (i, &index) in unmatched.iter().enumerate() {
-            for &prior in &unmatched[..i] {
-                let delta = (&basis.columns[index].exponent - &basis.columns[prior].exponent)
-                    .together()
-                    .cancel();
-                if let AtomView::Num(value) = delta.as_view()
-                    && let symbolica::coefficient::Coefficient::Complex(c) =
-                        value.get_coeff_view().to_owned()
-                    && c.re.is_integer()
-                {
-                    return Err(Error::Unsupported(
-                        "resonant unmatched sampled exponents at auxiliary-mass infinity".into(),
-                    ));
+        // The invariant the admission of unmatched roots rests on (see
+        // above): no unmatched root lies in a lifted column's class, or in
+        // its half-integer shift, at this sample. The lift guarantees it
+        // (such a root would have had that lift); a violation is a bug.
+        for value in &unmatched_values {
+            for (base, slope) in &lifted {
+                let offset = &(value - base) - &(epsilon * &Rational::from(*slope));
+                if (&offset * &Rational::from(2)).is_integer() {
+                    return Err(Error::Numerical(format!(
+                        "internal invariant: unmatched sampled exponent {value} lies in the class of the lifted {base} + {slope}*eps at eps={epsilon}"
+                    )));
                 }
             }
         }

@@ -97,8 +97,13 @@ homogeneous solutions outside the physical hard/soft expansion. At multiloop
 auxiliary-mass infinity, the recursive provider matches the full inventory
 of region powers. A rational indicial root without a dimensional lift can
 pass this check only when its matched integration constant is exactly zero.
-Ambiguous lifts and unresolved resonances still fail. The physical endpoint
-retains the original dimensional-lift requirement.
+Such roots may lie at integer distances from one another (a generic
+resonance, or an accident of the sample, with logarithms): every region power,
+and every lifted root, is in `Z/2 + Z eps`, and an unmatched root is in none of
+those classes, so the region match sets each unmatched column's constant to
+exactly zero whatever their spacings. An ambiguous lift (several dimensional
+classes reaching the sampled root) still fails. The physical endpoint retains
+the original dimensional-lift requirement.
 
 For unrelated linear ODEs, construct `DifferentialSystem { variable, matrix }`,
 compile at a `Precision` and parameter map, then call `transport` with supplied
