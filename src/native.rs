@@ -1032,7 +1032,17 @@ fn family_stage_key(
     };
     match &options.envelope {
         Some(envelope) => {
-            let keyed = blake3::hash(format!("{}:{base}", envelope.identity_tag()).as_bytes());
+            let mut tag = envelope.identity_tag();
+            // A diagnostic rank-1 order other than the default reduces a
+            // `per_sector` `masters` box differently (Review E1 L4).
+            if envelope.per_sector
+                && envelope.masters
+                && let Some(order) = envelope::rank1_order_key()
+            {
+                tag.push(',');
+                tag.push_str(&order);
+            }
+            let keyed = blake3::hash(format!("{tag}:{base}").as_bytes());
             format!("family-v1-{keyed}")
         }
         None => base,
@@ -2460,7 +2470,12 @@ fn solve<const N: usize>(
                     sort_job_cases(&job_order(sector)?, cases);
                     Ok(())
                 },
-                |sector, cases| screen_cases(sector, cases).is_some(),
+                |sector, cases| {
+                    let crossed = screen_cases(sector, cases).is_some();
+                    #[cfg(test)]
+                    level_hooks::batch(sector, cases, Some(crossed));
+                    crossed
+                },
             )?;
             if options.parametric_rules && shared.parallel() {
                 let started = std::time::Instant::now();
@@ -2659,6 +2674,8 @@ fn solve<const N: usize>(
                 }
                 sort_job_cases(&job_order(&sector)?, &mut cases);
                 for cases in cases.chunks(options.max_sector_batch) {
+                    #[cfg(test)]
+                    level_hooks::batch(&sector, cases, None);
                     jobs.push((sector, cases.to_vec()));
                 }
             }
@@ -3496,6 +3513,37 @@ pub(crate) mod level_hooks {
         pub(crate) static REENTERED: Cell<usize> = const { Cell::new(0) };
         pub(crate) static SOLVERS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         pub(crate) static BANKS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static BATCHES: RefCell<Vec<Batch>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A batch of one sector's cases as a level cut it (Review E1 L3): one
+    /// the parametric skip screened (`parametric_skips`, with whether it
+    /// crosses into the parallel sector search) or one the job loop searches
+    /// (`crossed: None`), recorded at their call sites in the level loop.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Batch {
+        pub sector: Vec<bool>,
+        pub cases: Vec<Vec<i16>>,
+        pub crossed: Option<bool>,
+    }
+
+    pub(super) fn batch<const N: usize>(
+        sector: &[bool; N],
+        cases: &[rustred::solver::CoordinateCase<N>],
+        crossed: Option<bool>,
+    ) {
+        // In the order cut, not sorted as a batch key.
+        let cases = cases
+            .iter()
+            .map(|case| (0..N).map(|i| case.integral().powers()[i].value()).collect())
+            .collect();
+        BATCHES.with_borrow_mut(|batches| {
+            batches.push(Batch {
+                sector: sector.to_vec(),
+                cases,
+                crossed,
+            })
+        });
     }
 
     /// Everything one call recorded.
@@ -3506,6 +3554,7 @@ pub(crate) mod level_hooks {
         /// Line counts of the sectors whose solver or bank was constructed.
         pub solvers_built: Vec<usize>,
         pub banks_built: Vec<usize>,
+        pub batches: Vec<Batch>,
     }
 
     pub(super) fn built<const N: usize>(
@@ -3570,6 +3619,7 @@ pub(crate) mod level_hooks {
         TRACE.with_borrow_mut(Vec::clear);
         SOLVERS.with_borrow_mut(Vec::clear);
         BANKS.with_borrow_mut(Vec::clear);
+        BATCHES.with_borrow_mut(Vec::clear);
         REENTERED.set(0);
         let value = f();
         RETAIN.set(false);
@@ -3579,6 +3629,7 @@ pub(crate) mod level_hooks {
             reentered: REENTERED.replace(0),
             solvers_built: SOLVERS.take(),
             banks_built: BANKS.take(),
+            batches: BATCHES.take(),
         };
         (value, observed)
     }

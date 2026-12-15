@@ -393,12 +393,25 @@ sector search still activates for single-sector searches reaching
 Every elimination of at least 100,000 new rows first prints `envelope: R new
 route rows built in X s, N rows over U unknowns set up in Y s; eliminating`,
 and the stage line splits the elimination into `route rows`, `row setup` and
-`pivots` seconds, and the exact replay's `formation` seconds. Two
-environment switches serve diagnosis only:
+`pivots` seconds, and the exact replay's `formation` seconds. These times
+are the box's own: a `per_sector` `masters` check's rank-1 elimination
+(below) reports its rows, unknowns, pivots and its own `route rows`, `row
+setup` and `pivots` seconds in its `rank-1 check` note, and is not counted in
+the box's elimination, `formation` or exact rows. Three environment switches
+serve diagnosis only:
 `RUSTFLOW_ENVELOPE_ROUTING=off` turns the routing off (the unrouted
-`per_sector` box of the same request, for ablations), and
+`per_sector` box of the same request, for ablations),
 `RUSTFLOW_ENVELOPE_TRACE` (any value) adds a stage line per call listing the
-integrals that enter the level loop, those kept as masters starred.
+integrals that enter the level loop, those kept as masters starred, and
+`RUSTFLOW_ENVELOPE_RANK1` chooses how the `per_sector` `masters` check
+eliminates its rank-1 seeds (the `(dots, rank = 1)` seeds of scalar leaves in
+pure-scalar boxes): `rank-first` (the default, also when unset or empty) in a
+state where every integral with a numerator is harder than every scalar
+integral, so that every rule it emits is scalar; `standard` on a copy of the
+box in the solvers' order (D5b); `fallback` the copy first and the rank-first
+elimination when the copy is not taken. Any other value is an error. A value
+other than the default is part of the fit's stage-cache keys, so A/B runs do
+not share stages.
 
 The leaf-bounded `masters` check matters most for routed boxes (per_sector +
 `masters`, 600 s, 16 workers):
