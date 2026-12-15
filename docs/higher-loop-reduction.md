@@ -370,13 +370,23 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   extension is rolled back and the box before it stands. Only the first box
   declines the envelope;
 * every later box eliminates only its new seeds' rows on top of the pivots of
-  the box before, and a later call starts from a kept box inside its own box
-  (over a subset of its sectors, within its bounds: `envelope: extending a box
-  kept from an earlier call ...`), e.g. the derivative round of a family. A
-  larger kept box would raise the call's bounds to its own, and the `masters`
-  check another dot on top: on D2302, when larger boxes were taken, the
-  boundary family's boxes grew by a dot with every call, from 1,228,920 to
-  7,467,460 equations (217 s each).
+  the box before, and a later call starts from the largest kept box it may
+  extend (`envelope: extending a box kept from an earlier call ...`), e.g. the
+  derivative round of a family: one over a subset of its sectors that holds,
+  in each, bounds within the call's, or the call's rank bound with at most two
+  more dots (`kept::RAISED_DOTS`), and only if the call's box with the kept
+  box's bounds stays within `max_equations`. The call then holds those bounds
+  as its own (`; up to D more dots than this call's bounds in S sectors`). A
+  box of a higher rank bound is never taken: it would raise the call's rank
+  bound, and with it its seeds at every dot. Bounds do not creep from call to
+  call. The box kept after a call holds the larger of its own bounds and the
+  kept box's, and its widenings'. The `masters` check's seeds stay outside
+  the held bounds; when the check raised them, taking larger boxes grew
+  D2302's boundary family's boxes by a dot with every call, from 1,228,920 to
+  7,467,460 equations (217 s each). And a call never takes a box more than
+  two dots above its own bounds, which bounds what widenings add from call to
+  call. A larger box only enlarges the box a call reduces over: its
+  reductions are exact, its leaves those of that box.
 
 In any echelon form with distinct leads, the leads are the leading columns of
 the row space in the fixed column order, which are unique. So the leaves and
@@ -464,7 +474,17 @@ integral, so that every rule it emits is scalar; `standard` on a copy of the
 box in the solvers' order (D5b); `fallback` the copy first and the rank-first
 elimination when the copy is not taken. Any other value is an error. A value
 other than the default is part of the fit's stage-cache keys, so A/B runs do
-not share stages.
+not share stages. A taken rank-first state is kept beside its box, in the
+box's kept entry (`kept::store`): a later call that takes the box takes it
+too, and its rank-first elimination extends it by the box, rank-1 and check
+seeds it lacks (`; extending a rank-first state kept from an earlier call (R
+rows, P pivots)` in the `rank-1 check` note). It is never found or taken
+apart, so it never serves as a box in the solvers' order (its rank-1 rows
+would then leak into the scalar rules). The entry counts both states'
+bytes against `kept::cap`; when both do not fit, the box is kept alone. A
+call that takes a box but does not extend its rank-first state keeps it
+beside the box again. Keeping it in the box's entry leaves the 16 entries
+to boxes: concurrent fit parts would otherwise keep half as many.
 
 The leaf-bounded `masters` check matters most for routed boxes (per_sector +
 `masters`, 600 s, 16 workers):

@@ -79,6 +79,21 @@ fn staged() -> (RunContext, Arc<Mutex<Vec<String>>>) {
     (context, stages)
 }
 
+/// Envelope calls keep their boxes in one process-wide store of 16 entries,
+/// the least recently used going first. A test that asserts a later call
+/// extends or reuses an earlier call's box runs alone (`exclusive`), so that
+/// no other test's boxes push its own out between its calls; every other
+/// test holds the store `shared`, beside one another.
+static KEPT_STORE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    KEPT_STORE.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    KEPT_STORE.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The envelope's reduction agrees with the closure's, and the stages it
 /// reported. The closure at the default search depth can keep reducible
 /// integrals among its leaves (the sunrise's `[4, 1, 1, 0, 0]`), so its
@@ -152,6 +167,7 @@ fn solved(stages: &[String]) -> usize {
 
 #[test]
 fn a_bounded_closure_reduces_a_massive_sunrise_like_the_closure() {
+    let _kept = shared();
     let targets = [
         Integral(vec![2, 2, 1, 0, 0]),
         Integral(vec![1, 1, 1, -2, 0]),
@@ -166,6 +182,7 @@ fn a_bounded_closure_reduces_a_massive_sunrise_like_the_closure() {
 
 #[test]
 fn a_bounded_closure_reduces_a_five_loop_banana_like_the_closure() {
+    let _kept = shared();
     // The closure at the default depth keeps [2, 2, 1, 1, 1, 1] itself as a
     // leaf; the envelope reduces it onto the banana's masters.
     let mut raised = vec![1i16; 6];
@@ -186,6 +203,7 @@ fn a_bounded_closure_reduces_a_five_loop_banana_like_the_closure() {
 
 #[test]
 fn a_leaf_on_the_box_boundary_widens_the_envelope_once() {
+    let _kept = shared();
     let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
     // dots <= 1, rank <= 1: the sunrise's dotted top-sector masters lie on
     // the boundary; one more dot clears them.
@@ -208,6 +226,7 @@ fn a_leaf_on_the_box_boundary_widens_the_envelope_once() {
 
 #[test]
 fn a_box_above_the_equation_bound_is_declined_and_the_closure_reduces() {
+    let _kept = shared();
     let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
     let options = EnvelopeOptions {
         max_equations: 10,
@@ -225,6 +244,7 @@ fn a_box_above_the_equation_bound_is_declined_and_the_closure_reduces() {
 
 #[test]
 fn a_master_inside_the_box_does_not_widen_it() {
+    let _kept = shared();
     // dots <= 1, rank <= 0: the corner [1, 1, 1, 0, 0] is a leaf, but it lies
     // on no nonzero face of the box and nothing lies outside it.
     let options = EnvelopeOptions {
@@ -243,6 +263,7 @@ fn a_master_inside_the_box_does_not_widen_it() {
 
 #[test]
 fn a_box_is_not_widened_above_the_equation_bound() {
+    let _kept = shared();
     let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
     // The first box (288 equations) fits; the widened one (612) does not.
     let options = EnvelopeOptions {
@@ -267,6 +288,7 @@ fn a_box_is_not_widened_above_the_equation_bound() {
 
 #[test]
 fn leaves_inside_the_box_are_kept_as_masters_without_a_sector_search() {
+    let _kept = shared();
     let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
     let options = EnvelopeOptions {
         dots: 1,
@@ -294,6 +316,7 @@ fn leaves_inside_the_box_are_kept_as_masters_without_a_sector_search() {
 
 #[test]
 fn symmetric_sunrise_with_symmetry_rules_bubbles_and_masters_is_exact() {
+    let _kept = shared();
     let gram = vec![vec![Atom::num(7)]];
     let line = |loops: &[i64], external: &[i64], mass: i64| {
         Propagator::quadratic(loops, external, Atom::num(mass), &gram).unwrap()
@@ -388,6 +411,7 @@ fn symmetric_sunrise_with_symmetry_rules_bubbles_and_masters_is_exact() {
 
 #[test]
 fn zero_and_nonzero_targets_and_masters_bound_are_handled_cleanly() {
+    let _kept = shared();
     let family = sunrise();
     let mixed = [
         Integral(vec![1, 0, 0, 0, 0]),
@@ -428,6 +452,7 @@ fn zero_and_nonzero_targets_and_masters_bound_are_handled_cleanly() {
 
 #[test]
 fn envelope_checkpoints_and_identities_are_isolated_from_closure_and_bounds() {
+    let _kept = shared();
     let family = sunrise();
     let targets = vec![
         Integral(vec![2, 2, 1, 0, 0]),
@@ -533,6 +558,7 @@ fn reductions(
 
 #[test]
 fn per_sector_boxes_reduce_like_the_closure() {
+    let _kept = shared();
     let targets = [
         Integral(vec![2, 2, 1, 0, 0]),
         Integral(vec![1, 1, 1, -2, 0]),
@@ -572,6 +598,7 @@ fn per_sector_boxes_reduce_like_the_closure() {
 
 #[test]
 fn a_per_sector_box_widens_only_the_sectors_of_its_leaves() {
+    let _kept = shared();
     let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
     let options = EnvelopeOptions {
         dots: 0,
@@ -597,6 +624,7 @@ fn a_per_sector_box_widens_only_the_sectors_of_its_leaves() {
 /// solvers' order trades for a rank-1 integral outside the box (D5b).
 #[test]
 fn per_sector_master_checks_keep_the_global_checks_masters() {
+    let _kept = shared();
     let sunrise_targets = vec![
         Integral(vec![2, 2, 1, 0, 0]),
         Integral(vec![1, 2, 1, -1, 0]),
@@ -664,6 +692,7 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
 /// same box again is reused.
 #[test]
 fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
+    let _kept = exclusive();
     let family = sunrise_with(13);
     let first = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![2, 1, 1, 0, 0])];
     let second = [Integral(vec![3, 1, 1, 0, 0]), Integral(vec![2, 2, 1, -1, 0])];
@@ -677,8 +706,8 @@ fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
     let (stages, _) = reduce_both(&family, &second, options.clone());
     assert!(stages.iter().any(|s| s.starts_with("envelope: extending a box kept")), "{stages:?}");
     assert!(!stages.iter().any(|s| s.contains("declined")), "{stages:?}");
-    // A box larger than a call's own is not extended: with its bounds (and a
-    // `masters` check on top) kept boxes would grow with every call.
+    // A box of a higher rank bound than a call's own is not extended: it
+    // would raise the call's rank bound, and its seeds at every dot.
     let (stages, _) = reduce_both(&family, &first, options);
     assert!(!stages.iter().any(|s| s.starts_with("envelope: extending")), "{stages:?}");
     // Without `per_sector`, only the very same box is reused, as it is.
@@ -688,6 +717,59 @@ fn a_later_round_extends_or_reuses_the_box_of_an_earlier_call() {
     let (two, stages) = reductions(&family, &first, options);
     assert!(stages.iter().any(|s| s.starts_with("envelope: reusing the box")), "{stages:?}");
     assert_eq!(one, two);
+}
+
+/// The most dots and rank of the boxes a call's envelope summaries report
+/// (`envelope dots <= D, rank <= R ...`).
+fn summary_bounds(stages: &[String]) -> (usize, usize) {
+    let number = |s: &str, prefix: &str| -> usize {
+        let rest = &s[s.find(prefix).unwrap() + prefix.len()..];
+        rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    };
+    let summaries: Vec<&String> = stages.iter().filter(|s| s.starts_with("envelope dots <= ")).collect();
+    assert!(!summaries.is_empty(), "{stages:?}");
+    summaries.iter().fold((0, 0), |(d, r), s| (d.max(number(s, "dots <= ")), r.max(number(s, "rank <= "))))
+}
+
+/// Review E1 (E3): a smaller call extends the box a larger call kept when
+/// that box holds the same rank bound and at most two more dots
+/// (`kept::RAISED_DOTS`): `D0471`'s 157-target call eliminated afresh for
+/// 168 s because a 101-target call had kept a box with more dots. Five
+/// alternating `per_sector` + `masters` calls never creep: no box after the
+/// larger call's holds more dots, every box has rank 0, and the masters
+/// checks' rank-first states are kept and extended as well. Every call
+/// reduces as the closure.
+#[test]
+fn alternating_calls_extend_larger_kept_boxes_without_creeping() {
+    let _kept = exclusive();
+    let family = sunrise_with(23);
+    let small = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 2, 0, 0])];
+    let large = [Integral(vec![3, 2, 1, 0, 0]), Integral(vec![2, 2, 2, 0, 0])];
+    let options = EnvelopeOptions {
+        dots: 0,
+        rank: 0,
+        masters: true,
+        per_sector: true,
+        ..Default::default()
+    };
+    let mut calls = Vec::new();
+    for targets in [&small[..], &large, &small, &large, &small] {
+        let (stages, _) = reduce_both(&family, targets, options.clone());
+        assert!(!stages.iter().any(|s| s.contains("declined")), "{stages:?}");
+        let extended = stages.iter().any(|s| s.starts_with("envelope: extending a box kept"));
+        let rank_first = stages.iter().any(|s| s.contains("extending a rank-first state kept"));
+        calls.push((summary_bounds(&stages), extended, rank_first, stages));
+    }
+    let larger = calls[1].0 .0;
+    assert!(calls[0].0 .0 < larger, "{:?}", calls.iter().map(|c| c.0).collect::<Vec<_>>());
+    for (index, ((dots, rank), extended, _, stages)) in calls.iter().enumerate() {
+        assert_eq!(*rank, 0, "call {index}: {stages:?}");
+        if index >= 1 {
+            assert!(*extended, "call {index} extends the kept box: {stages:?}");
+            assert!(*dots <= larger, "call {index} crept to {dots} dots: {stages:?}");
+        }
+    }
+    assert!(calls.iter().any(|c| c.2), "no rank-first state was extended: {:?}", calls.iter().map(|c| &c.3).collect::<Vec<_>>());
 }
 
 // ---------------------------------------------------------------------------
@@ -736,6 +818,7 @@ fn review_w_targets_banana() -> Vec<Integral> {
 #[test]
 #[ignore = "review W: run alone"]
 fn review_w_fresh_bubble_off() {
+    let _kept = exclusive();
     for (name, family, targets) in [("sunrise", sunrise_with(23), review_w_targets_sunrise()), ("banana", banana(), review_w_targets_banana())] {
         let (digest, stages, _) = review_w_run(&family, &targets, false, EnvelopeOptions::default());
         eprintln!("REVIEWW fresh-off {name}: {digest}; reused={}", stages.iter().any(|s| s.contains("reusing the box")));
@@ -748,6 +831,7 @@ fn review_w_fresh_bubble_off() {
 #[test]
 #[ignore = "review W: run alone"]
 fn review_w_bubble_on_then_off() {
+    let _kept = exclusive();
     for (name, family, targets) in [("sunrise", sunrise_with(23), review_w_targets_sunrise()), ("banana", banana(), review_w_targets_banana())] {
         let (on, _, _) = review_w_run(&family, &targets, true, EnvelopeOptions::default());
         let (digest, stages, _) = review_w_run(&family, &targets, false, EnvelopeOptions::default());
@@ -788,6 +872,7 @@ fn review_w_bubble_targets() -> Vec<Integral> {
 #[test]
 #[ignore = "review W: run alone"]
 fn review_w_bubble_family_fresh() {
+    let _kept = exclusive();
     let f = review_w_bubble_family();
     for masters in [false, true] {
         for bubble in [false, true] {
@@ -802,6 +887,7 @@ fn review_w_bubble_family_fresh() {
 #[test]
 #[ignore = "review W: run alone"]
 fn review_w_bubble_family_on_then_off() {
+    let _kept = exclusive();
     let f = review_w_bubble_family();
     for masters in [false, true] {
         let options = EnvelopeOptions { masters, ..Default::default() };
@@ -875,6 +961,7 @@ fn paper_bubble_family(s: i64, eta: Symbol) -> IntegralFamily {
 /// closure's.
 #[test]
 fn a_box_kept_with_bubble_orders_is_not_reused_without_them() {
+    let _kept = exclusive();
     let targets = vec![
         Integral(vec![0, 0, 2, 1, 1, 1, 1, 0, 0]),
         Integral(vec![0, 0, 1, 1, 1, 2, 1, 0, 0]),
@@ -1052,6 +1139,7 @@ fn box_counts(stages: &[String]) -> (usize, usize, Option<usize>) {
 /// representatives by verified descending identities.
 #[test]
 fn symmetry_routed_boxes_reduce_like_the_closure_and_seed_only_representatives() {
+    let _kept = shared();
     let mut banana_raised = vec![1i16; 6];
     banana_raised.extend([0; 9]);
     banana_raised[0] = 2;
@@ -1155,6 +1243,7 @@ fn symmetry_routed_boxes_reduce_like_the_closure_and_seed_only_representatives()
 /// without them, nor the reverse; a routed call extends a routed box.
 #[test]
 fn routed_and_unrouted_kept_boxes_never_meet() {
+    let _kept = exclusive();
     let options = EnvelopeOptions { rank: 1, per_sector: true, ..Default::default() };
     let first = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![2, 1, 1, 0, 0])];
     let second = [Integral(vec![3, 1, 1, 0, 0]), Integral(vec![2, 2, 1, -1, 0])];
@@ -1199,6 +1288,7 @@ fn review_z_masters(
 /// derivative round equal those of the same round on a fresh twin family.
 #[test]
 fn review_z_leaf_bounded_masters_check_across_kept_boxes() {
+    let _kept = exclusive();
     let options = EnvelopeOptions {
         dots: 0,
         rank: 1,
@@ -1291,6 +1381,7 @@ fn banana_integral(powers: &[i16]) -> Integral {
 /// second as a fresh global box over its targets and masters.
 #[test]
 fn a_rank1_masters_check_leaks_no_rank_into_later_rounds() {
+    let _kept = exclusive();
     let family = banana_with(-7);
     let options = EnvelopeOptions {
         dots: 0,
@@ -1400,6 +1491,7 @@ fn next_box(stage: &str) -> u128 {
 /// L5).
 #[test]
 fn a_routed_widening_is_counted_with_its_routes_and_never_declines() {
+    let _kept = shared();
     // The equal-mass sunrise's dotted top-sector masters lie on the face of
     // these targets' box (`a_leaf_on_the_box_boundary_widens_the_envelope_once`).
     let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
