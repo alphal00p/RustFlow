@@ -8,7 +8,10 @@
 //! * `solve_numeric_cases` outcomes (`batch_lookup` / `batch_admit`): the
 //!   identical batch replays its stored RustRed-coordinate result, and a
 //!   subset of a batch whose complete search admitted no rule is again
-//!   rule-free (see `docs/native-reduction-graphs.md`).
+//!   rule-free (see `docs/native-reduction-graphs.md`). A hit is the stored
+//!   outcome: a fresh parallel sector search that left tail pivots to the
+//!   level loop's rules (`has_rule`) returns fewer rules and is never
+//!   stored; both outcomes are exact.
 //!
 //! Everything is stored in RustRed coordinates. Callers convert with their own
 //! typed `ConvertedFamily::reverse` map on every hit, so two families whose

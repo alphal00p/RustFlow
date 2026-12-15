@@ -1695,18 +1695,6 @@ fn echelon(
 /// without a pivot) at the modular point, by one sweep in increasing column:
 /// every pivot tail holds only easier integrals.
 fn expand(table: &PivotTable, acc: &mut Accumulator, first: u32) -> Vec<(u32, u64)> {
-    expand_where(table, acc, first, |_| true)
-}
-
-/// [`expand`] through the pivots of the columns `follow` marks only: every
-/// other column it reaches is a leaf (a sector search's structural pivots,
-/// [`reconstruct::sector_rules`]).
-fn expand_following(table: &PivotTable, acc: &mut Accumulator, first: u32, follow: &[bool]) -> Vec<(u32, u64)> {
-    expand_where(table, acc, first, |c| follow[c])
-}
-
-#[inline]
-fn expand_where(table: &PivotTable, acc: &mut Accumulator, first: u32, follow: impl Fn(usize) -> bool) -> Vec<(u32, u64)> {
     let mut out = Vec::new();
     acc.values[first as usize] = 1;
     acc.mark(first as usize);
@@ -1715,7 +1703,7 @@ fn expand_where(table: &PivotTable, acc: &mut Accumulator, first: u32, follow: i
         let value = std::mem::take(&mut acc.values[c]);
         acc.unmark(c);
         if value != 0 {
-            match table.get(c as u32).filter(|_| follow(c)) {
+            match table.get(c as u32) {
                 Some((columns, values)) => {
                     for (&child, &p) in columns[1..].iter().zip(&values[1..]) {
                         let slot = &mut acc.values[child as usize];
@@ -2461,10 +2449,6 @@ impl<const N: usize> IncrementalEnvelope<N> {
         expand(&self.table, acc, first)
     }
 
-    fn expand_following(&self, acc: &mut Accumulator, first: u32, follow: &[bool]) -> Vec<(u32, u64)> {
-        expand_following(&self.table, acc, first, follow)
-    }
-
     /// Test audit of a rank-first state ([`Self::rank_first`]) for scalar
     /// targets with `structural` pivots: its scalar pivots holding an
     /// integral with a numerator, its structural integrals (pivots and
@@ -3204,6 +3188,15 @@ const REPLAY_ROWS_PER_THREAD: usize = 16;
 /// the replay that formed it has waiting workers ([`exact_pivots`]).
 const CANONICAL_PART: usize = 256;
 
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the count of workers waiting for formable positions that
+    /// the next replay started on this thread keeps ([`replay_counted`]'s
+    /// `idle`), so that a test can wait until they wait instead of sleeping
+    /// (Review E4 M2).
+    static REPLAY_IDLE: std::cell::Cell<Option<&'static AtomicUsize>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`replay_counted`] without its count of helpers.
 #[cfg(test)]
 fn replay<T: Send + Sync, U: Send>(
@@ -3278,7 +3271,11 @@ fn replay_counted<T: Send + Sync, U: Send>(
     let changed = std::sync::Condvar::new();
     let board_lock = || board.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Workers waiting on `changed` for work.
-    let idle = AtomicUsize::new(0);
+    let own_idle = AtomicUsize::new(0);
+    #[cfg(test)]
+    let idle: &AtomicUsize = REPLAY_IDLE.get().unwrap_or(&own_idle);
+    #[cfg(not(test))]
+    let idle: &AtomicUsize = &own_idle;
     let spread = |len: usize, f: &(dyn Fn(usize) + Sync)| {
         if len < 2 || idle.load(Atomic::Acquire) == 0 {
             (0..len).for_each(f);
@@ -5339,14 +5336,17 @@ pub(super) fn reduce<const N: usize>(
         // kept beside the rank-first state of a taken check, rolled back to
         // before the check's dot seeds (Review E3 M2, L2), or beside the one
         // it was taken with if this call did not extend it.
+        // A rank-first state without its marks (none is made: the D5b copy
+        // is never rank-first) is not kept, rather than a panic (Review E4
+        // L9).
         let rank_first = rank1
             .take()
             .filter(|check| check.state.rank_first)
-            .map(|check| {
-                let (boxed, checked) = check.marks.expect("a rank-first state has its marks");
+            .and_then(|check| {
+                let (boxed, checked) = check.marks?;
                 let mut state = check.state;
                 state.rollback(checked);
-                kept::RankFirst { state, boxed }
+                Some(kept::RankFirst { state, boxed })
             })
             .or(kept_rank_first.take());
         if per_sector && let Some(state) = owned.take() {
@@ -5489,11 +5489,13 @@ pub(super) struct SectorSearch<const N: usize> {
     /// in the level loop (`has_rule`): their rules are not emitted again,
     /// so the batch depends on those rules (Review E3 M3).
     pub ruled: usize,
-    pub exact_trace_rows: usize,
-    /// Whether the cases' rules are reconstructed over F_p
-    /// ([`reconstruct::sector_rules`]): the cases' rules alone, direct.
+    /// Cases left unreached whose ball shares seeds with the ball of a case
+    /// the search did not take whole (Review E4 L6): the union of the balls,
+    /// which RustRed's search shares across its cases, might reach them, so
+    /// they may be extra masters.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub reconstructed: bool,
+    pub overlapping: usize,
+    pub exact_trace_rows: usize,
     pub elapsed: Duration,
     pub exact: Duration,
     pub summary: String,
@@ -5525,7 +5527,10 @@ pub(super) struct SectorSearch<const N: usize> {
 /// case that only another case's ball would reach is then left as a
 /// residual that the one-step search (and RustRed's, which shares one system
 /// across its cases) reaches: an extra master, which the level loop keeps
-/// (a larger basis, still exact). On `D2603` the 8 searches that took the
+/// (a larger basis, still exact). Unreached cases whose balls overlap the
+/// ball of a case not taken whole are counted
+/// ([`SectorSearch::overlapping`]) and the summary says so (Review E4 L6).
+/// On `D2603` the 8 searches that took the
 /// union after a case was left unreached spent 1,245.8 s eliminating and
 /// reached no further case. When no case is reached, every case's whole
 /// ball is taken, that is every seed, so the outcome is RustRed's (every
@@ -5544,18 +5549,9 @@ pub(super) struct SectorSearch<const N: usize> {
 /// followed: the level loop substitutes its own rule there, and emitting
 /// another would replace it (and clear its frontier cache) and replay that
 /// pivot's whole formation for nothing (Review E3 M3: a 117-depth, 106.8 s
-/// replay on `D2603`). Where the F_p reconstruction is taken
-/// ([`reconstruct::sector_rules`]: with `force`, or with `auto` when
-/// [`reconstruct::SECTOR_AUTO`] is set, on a formation whose exact replay
-/// is estimated at [`reconstruct::SECTOR_MIN_EXACT_SECS`] or more and whose
-/// estimate, with what its probe spent, is within the exact replay's),
-/// only the cases' rules are emitted, each direct onto the
-/// columns the structural pivots lead to (the exact rules substituted into
-/// one another, the same leaves), and no exact replay runs (E4: on `D2603`
-/// 39 such replays took 1,520 s, one of them 788 s). `Err` declines
-/// (a row leaves `sector`'s nonzero subsectors, the exact replay
-/// disagrees, or a reconstruction declined where the exact replay would not
-/// fit): the caller then runs RustRed's own search.
+/// replay on `D2603`). `Err` declines
+/// (a row leaves `sector`'s nonzero subsectors, or the exact replay
+/// disagrees): the caller then runs RustRed's own search.
 ///
 /// `cases` must be in RustRed's order (decreasing indices, no repeats) and
 /// in `sector`; `seeds` are their [`sector_seeds`] of radius `max_depth`
@@ -5573,7 +5569,6 @@ pub(super) fn reduce_sector<const N: usize>(
     runtime: &Runtime<'_>,
 ) -> Result<std::result::Result<SectorSearch<N>, String>> {
     let started = Instant::now();
-    reconstruct::check_switch()?;
     let numeric = cases
         .iter()
         .map(|c| NativeIntegral::numeric(*c).map(|i| (*c, i)))
@@ -5674,6 +5669,26 @@ pub(super) fn reduce_sector<const N: usize>(
     let left = unreached.iter().filter(|u| **u).count();
     debug_assert!(left < cases.len() || taken.len() == seed_count, "a search that reaches no case takes every seed");
     let (taken_seeds, taken_rows) = (taken.len(), taken.len() * templates);
+    // Review E4 L6: an unreached case whose ball shares seeds with the ball
+    // of a case not taken whole (here: the search reached some case and
+    // stopped before the union) is one the union might reach, as RustRed's
+    // search could, which shares one system across its cases; counted and
+    // reported, so that a run shows whether stopping before the union left
+    // a case only another case's ball reaches (an extra master, still
+    // exact). A search that reached no case took every seed.
+    let overlapping = if left > 0 && left < cases.len() && !unstepped() {
+        let balls: Vec<HashSet<[i16; N]>> = cases
+            .iter()
+            .map(|c| sector_seeds(&[*c], max_depth, frozen).into_iter().collect())
+            .collect();
+        let whole: Vec<bool> = balls.iter().map(|b| b.iter().all(|s| taken.contains(s))).collect();
+        (0..cases.len())
+            .filter(|&r| unreached[r])
+            .filter(|&r| (0..cases.len()).any(|c| c != r && !whole[c] && !balls[r].is_disjoint(&balls[c])))
+            .count()
+    } else {
+        0
+    };
     #[cfg(test)]
     let taken_set = taken.clone();
     drop(taken);
@@ -5704,7 +5719,13 @@ pub(super) fn reduce_sector<const N: usize>(
         hits,
         eliminated.as_secs_f64(),
     );
-    let searched = |batch: RawBatch<N>, ruled: usize, exact_trace_rows: usize, reconstructed: bool, exact: Duration, summary: String| SectorSearch {
+    if overlapping > 0 {
+        let _ = write!(
+            summary,
+            ", {overlapping} of the {left} unreached cases' balls overlap the ball of a case not taken whole (the union might reach them)"
+        );
+    }
+    let searched = |batch: RawBatch<N>, ruled: usize, exact_trace_rows: usize, exact: Duration, summary: String| SectorSearch {
         batch,
         seeds: seed_count,
         rows,
@@ -5715,8 +5736,8 @@ pub(super) fn reduce_sector<const N: usize>(
         depth,
         steps,
         ruled,
+        overlapping,
         exact_trace_rows,
-        reconstructed,
         elapsed: started.elapsed(),
         exact,
         summary,
@@ -5729,7 +5750,6 @@ pub(super) fn reduce_sector<const N: usize>(
             },
             0,
             0,
-            false,
             Duration::ZERO,
             summary,
         )));
@@ -5771,25 +5791,18 @@ pub(super) fn reduce_sector<const N: usize>(
         }
     }
     let ruled = ruled.iter().filter(|r| **r).count();
-    let reached: Vec<[i16; N]> = cases.iter().zip(&unreached).filter(|(_, u)| !**u).map(|(c, _)| *c).collect();
     let exact_started = Instant::now();
     let formation = match state.formation(&cx, &structural)? {
         Ok(formation) => formation,
         Err(reason) => return Ok(Err(reason)),
     };
-    // The cases' rules by F_p reconstruction where it is taken, otherwise
-    // every structural pivot's by the exact replay.
-    let (
-        Replayed {
-            pivots,
-            rows: replayed,
-            depths,
-            reconstructed,
-            ..
-        },
-        declined,
-    ) = match reconstruct::sector_rules(&cx, &state, &formation, &structural, &reached)? {
-        Ok(found) => found,
+    let Replayed {
+        pivots,
+        rows: replayed,
+        depths,
+        ..
+    } = match exact_pivots(&cx, &state, &formation, &structural, false)? {
+        Ok(replayed) => replayed,
         Err(reason) => return Ok(Err(reason)),
     };
     let exact = exact_started.elapsed();
@@ -5811,26 +5824,8 @@ pub(super) fn reduce_sector<const N: usize>(
     if ruled > 0 {
         let _ = write!(summary, ", {ruled} tail pivots left to the level loop's rules");
     }
-    match &reconstructed {
-        Some(detail) => {
-            let _ = write!(
-                summary,
-                ", F_p reconstruction {:.2} s ({replayed} rows, {depths} depths; {detail})",
-                exact.as_secs_f64()
-            );
-        }
-        None => {
-            // After a declined reconstruction, the exact replay's own time.
-            let mut own = exact.as_secs_f64();
-            if let Some((declined, secs)) = &declined {
-                let _ = write!(summary, ", {declined}");
-                own = (own - secs).max(0.0);
-            }
-            let _ = write!(summary, ", exact rows {own:.2} s ({replayed} rows, {depths} depths)");
-        }
-    }
-    let reconstructed = reconstructed.is_some();
-    Ok(Ok(searched(RawBatch { rules, residuals }, ruled, replayed, reconstructed, exact, summary)))
+    let _ = write!(summary, ", exact rows {:.2} s ({replayed} rows, {depths} depths)", exact.as_secs_f64());
+    Ok(Ok(searched(RawBatch { rules, residuals }, ruled, replayed, exact, summary)))
 }
 
 #[cfg(test)]
@@ -7211,6 +7206,14 @@ mod tests {
             found.taken_seeds, found.taken_rows, found.steps
         );
         assert!(found.summary.contains(&note), "{}", found.summary);
+        // The master's ball overlaps the other case's, which was reached
+        // before its ball was taken whole: reported (Review E4 L6).
+        assert_eq!(found.overlapping, 1, "{}", found.summary);
+        assert!(
+            found.summary.contains(", 1 of the 1 unreached cases' balls overlap the ball of a case not taken whole (the union might reach them)"),
+            "{}",
+            found.summary
+        );
         assert_sector_rules(&found, solver.ordering(), top, &[]);
         assert_eq!(sector_against_rustred(&sources, top, None, &ordered, 3, &[]), (1, 1));
         let family = level_banana().convert_at_epsilon(Some(&epsilon)).unwrap().family;
@@ -7223,6 +7226,8 @@ mod tests {
         assert_eq!((found.depth, found.taken_seeds), (None, found.seeds), "{}", found.summary);
         assert_eq!((found.batch.residuals, found.exact_trace_rows), (vec![corner], 0));
         assert!(found.summary.contains(", 1 cases unreached with their own balls of radius 2 taken, "), "{}", found.summary);
+        assert_eq!(found.overlapping, 0, "every seed taken: {}", found.summary);
+        assert!(!found.summary.contains("overlap"), "{}", found.summary);
         assert_eq!(sector_against_rustred(&sources, top, None, &[corner], 2, &[]), (0, 0));
     }
 
@@ -8898,9 +8903,41 @@ mod tests {
     /// the workers waiting for formable positions, and a value finished on
     /// its own gets their `spread`: D2603 part0's last formation used about
     /// 14,000 pivots, and its longest pivots have thousands of entries.
+    ///
+    /// Review E4 M2: deterministic under any host load. The formations that
+    /// precede a finish wait until the three other workers wait
+    /// ([`REPLAY_IDLE`]), instead of sleeping 20 ms; the first part of a
+    /// spread finish waits until another thread takes a part (each wait at
+    /// most a minute, then the test fails), instead of racing the waiting
+    /// workers' wake-up against 32 ms of spinning.
     #[test]
     fn the_values_a_formation_used_last_are_finished_on_the_waiting_workers() {
         let count = private_helpers(3);
+        let idle: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        REPLAY_IDLE.set(Some(idle));
+        let deadline = || Instant::now() + Duration::from_secs(60);
+        // Wait, at most a minute, until `done` holds.
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let until = deadline();
+            while !done() {
+                assert!(Instant::now() < until, "timed out waiting until {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // A spread's first thread waits until another one takes a part.
+        let rendezvous = |threads: &Mutex<HashSet<std::thread::ThreadId>>| {
+            let first = {
+                let mut seen = threads.lock().unwrap();
+                seen.insert(std::thread::current().id());
+                seen.len() == 1
+            };
+            if first {
+                let until = deadline();
+                while threads.lock().unwrap().len() < 2 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
         // `m` leaves, a centre using them all, then a chain of two.
         let m = 256u32;
         let formation: BTreeMap<u32, Vec<u32>> = (0..m + 3)
@@ -8917,9 +8954,11 @@ mod tests {
         let keep = vec![true; schedule.leads.len()];
         let form = |k: usize, used: &[&u64], _: Parallel<'_>| -> Result<std::result::Result<u64, String>> {
             let lead = schedule.leads[k];
-            if lead >= m {
-                // The other workers wait by the time it releases.
-                std::thread::sleep(Duration::from_millis(20));
+            if lead == m || lead == m + 1 {
+                // The centre releases the leaves, and the next one the
+                // centre, once the three other workers wait (nothing else is
+                // formable while it forms).
+                wait_until("the other workers wait", &|| idle.load(Atomic::SeqCst) == 3);
             }
             Ok(Ok(used.iter().map(|&&u| u).sum::<u64>() + u64::from(lead)))
         };
@@ -8930,13 +8969,9 @@ mod tests {
         let finish = |value: u64, spread: Parallel<'_>| {
             finished.fetch_add(1, Atomic::SeqCst);
             if value < u64::from(m) {
-                spin(Duration::from_micros(200));
-                leaves.lock().unwrap().insert(std::thread::current().id());
+                rendezvous(&leaves);
             } else if value == centre {
-                spread(64, &|_| {
-                    spin(Duration::from_micros(500));
-                    parts.lock().unwrap().insert(std::thread::current().id());
-                });
+                spread(64, &|_| rendezvous(&parts));
             }
             value
         };
@@ -8946,6 +8981,7 @@ mod tests {
         assert!(leaves.lock().unwrap().len() > 1, "the leaves were finished on one thread");
         assert!(parts.lock().unwrap().len() > 1, "the centre was finished on one thread");
         assert_eq!(count.load(Atomic::SeqCst), 0);
+        REPLAY_IDLE.set(None);
         HELPER_POOL.set(None);
     }
 
@@ -10075,233 +10111,5 @@ mod tests {
                 .unwrap_or_else(|| panic!("{order:?}: {:?}", untaken.stages));
             assert!(line.ends_with("; the check is undone, and 7 of the 8 leaves before it are kept as masters"), "{order:?}: {line}");
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // E4: the cases' rules of a sector search by F_p reconstruction.
-
-    /// [`sector_search_ruled`] with the reconstruction in `mode` (and a test
-    /// `fault`) on this thread.
-    #[allow(clippy::too_many_arguments)]
-    fn sector_search_in<const N: usize>(
-        sources: &SourceSystem<N>,
-        order: &IntegralOrder<N>,
-        cases: &[[i16; N]],
-        depth: u32,
-        mode: reconstruct::Mode,
-        fault: Option<reconstruct::Fault>,
-        has_rule: &dyn Fn(&[i16; N]) -> bool,
-    ) -> SectorSearch<N> {
-        reconstruct::TEST_MODE.set(Some(mode));
-        reconstruct::TEST_FAULT.set(fault);
-        let found = sector_search_ruled(sources, order, cases, depth, &[], false, has_rule);
-        reconstruct::TEST_MODE.set(None);
-        reconstruct::TEST_FAULT.set(None);
-        found
-    }
-
-    /// The level sunrise with a symbolic ε and, with `eta`, an auxiliary
-    /// mass: one or two parameters.
-    fn parametric_sunrise(eta: Option<Symbol>) -> SourceSystem<5> {
-        let family = match eta {
-            Some(eta) => level_sunrise().deform(eta, &crate::MassMode::Auto).unwrap().0,
-            None => level_sunrise(),
-        };
-        let family = family.convert_at_epsilon(None).unwrap().family;
-        SourceSystem::<5>::from_family_with_lorentz(&family, false).unwrap()
-    }
-
-    /// The rules of `found`'s batch by target, each with every other rule
-    /// of the batch substituted into it (recursively): the direct rules.
-    fn direct_rules<const N: usize>(found: &SectorSearch<N>) -> BTreeMap<[i16; N], BTreeMap<[i16; N], Coefficient>> {
-        fn direct<const N: usize>(
-            target: [i16; N],
-            rules: &HashMap<[i16; N], &Vec<([i16; N], Coefficient)>>,
-            memo: &mut HashMap<[i16; N], BTreeMap<[i16; N], Coefficient>>,
-        ) -> BTreeMap<[i16; N], Coefficient> {
-            if let Some(done) = memo.get(&target) {
-                return done.clone();
-            }
-            let mut out: BTreeMap<[i16; N], Coefficient> = BTreeMap::new();
-            let mut add = |leaf: [i16; N], c: Coefficient| match out.get_mut(&leaf) {
-                Some(sum) => *sum = &*sum + &c,
-                None => {
-                    out.insert(leaf, c);
-                }
-            };
-            for (term, c) in rules[&target] {
-                if rules.contains_key(term) {
-                    for (leaf, d) in direct(*term, rules, memo) {
-                        add(leaf, c * &d);
-                    }
-                } else {
-                    add(*term, c.clone());
-                }
-            }
-            out.retain(|_, c| !c.is_zero());
-            memo.insert(target, out.clone());
-            out
-        }
-        let rules: HashMap<[i16; N], &Vec<([i16; N], Coefficient)>> = found.batch.rules.iter().map(|r| (r.target, &r.rhs)).collect();
-        let mut memo = HashMap::new();
-        found.batch.rules.iter().map(|r| (r.target, direct(r.target, &rules, &mut memo))).collect()
-    }
-
-    /// `rebuilt`'s rules are `exact`'s cases' rules with the exact tail
-    /// rules substituted into them: the same cases, in the same order, onto
-    /// the same columns with equal coefficients.
-    fn assert_direct<const N: usize>(rebuilt: &SectorSearch<N>, exact: &SectorSearch<N>, cases: &[[i16; N]]) {
-        let reached: Vec<[i16; N]> = exact.batch.rules.iter().map(|r| r.target).filter(|t| cases.contains(t)).collect();
-        assert_eq!(rebuilt.batch.rules.iter().map(|r| r.target).collect::<Vec<_>>(), reached, "{}", rebuilt.summary);
-        assert_eq!(rebuilt.batch.residuals, exact.batch.residuals);
-        let direct = direct_rules(exact);
-        for rule in &rebuilt.batch.rules {
-            let want = &direct[&rule.target];
-            let got: BTreeMap<[i16; N], &Coefficient> = rule.rhs.iter().map(|(t, c)| (*t, c)).collect();
-            assert_eq!(got.len(), rule.rhs.len(), "{:?}: a term twice", rule.target);
-            assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "{:?}", rule.target);
-            for (term, c) in &got {
-                assert!((&want[term] - *c).is_zero(), "{:?} -> {term:?}", rule.target);
-            }
-        }
-    }
-
-    /// E4: a sector search whose reconstruction is taken (`force`) gives
-    /// each reached case its exact rule with the exact replay's tail rules
-    /// substituted into it, in one and two parameters, its passes several
-    /// at once; it emits no tail rule, and its terms include the subsectors'
-    /// integrals, at which its expansions stop (as the exact replay's
-    /// rules: subsector pivots stay leaves).
-    #[test]
-    fn a_reconstructed_sector_search_gives_the_cases_the_substituted_exact_rules() {
-        use reconstruct::Mode;
-        let top = [true, true, true, false, false];
-        let cases = rustred_order(&[[2, 2, 1, 0, 0], [1, 1, 1, -2, 0], [2, 1, 1, -1, -1], [1, 1, 1, 0, 0], [3, 1, 1, 0, 0]]);
-        let mut tails = 0;
-        for eta in [None, Some(symbol!("envelope_sector::reconstruct_eta"))] {
-            let sources = parametric_sunrise(eta);
-            let solver = sector_solver(&sources, top, None, &[]);
-            for depth in [2, 3] {
-                let exact = sector_search_in(&sources, solver.ordering(), &cases, depth, Mode::Off, None, &|_| false);
-                assert!(!exact.reconstructed && exact.summary.contains(", exact rows ") && !exact.summary.contains("F_p"), "{}", exact.summary);
-                let rebuilt = sector_search_in(&sources, solver.ordering(), &cases, depth, Mode::Force, None, &|_| false);
-                assert!(rebuilt.reconstructed && rebuilt.summary.contains(", F_p reconstruction "), "{}", rebuilt.summary);
-                assert!(rebuilt.summary.contains(" at once, "), "{}", rebuilt.summary);
-                assert!(!rebuilt.summary.contains("exact rows"), "{}", rebuilt.summary);
-                assert_direct(&rebuilt, &exact, &cases);
-                assert!(rebuilt.batch.rules.len() <= cases.len());
-                assert!(
-                    rebuilt.batch.rules.iter().any(|r| r.rhs.iter().any(|(t, _)| t.map(|n| n > 0) != top)),
-                    "no subsector term: {}",
-                    rebuilt.summary
-                );
-                assert_sector_rules(&rebuilt, solver.ordering(), top, &[]);
-                tails += exact.batch.rules.len() - rebuilt.batch.rules.len();
-            }
-        }
-        assert!(tails > 0, "no search had tail rules to substitute");
-    }
-
-    /// E4: the reconstruction's expansions stop at the tail pivots the level
-    /// loop has rules for (`has_rule`), as the exact replay does: with every
-    /// tail ruled, both give the cases the same rules, which hold the ruled
-    /// integrals as terms.
-    #[test]
-    fn a_reconstructed_sector_search_stops_at_the_level_loops_rules() {
-        use reconstruct::Mode;
-        let sources = parametric_sunrise(None);
-        let top = [true, true, true, false, false];
-        let solver = sector_solver(&sources, top, None, &[]);
-        let candidates: [&[[i16; 5]]; 3] = [
-            &[[2, 2, 1, 0, 0], [1, 1, 1, -2, 0], [2, 1, 1, -1, -1], [1, 1, 1, 0, 0], [3, 1, 1, 0, 0]],
-            &[[2, 1, 1, -1, -1], [1, 1, 1, 0, -1]],
-            &[[3, 1, 1, 0, 0], [2, 2, 1, 0, 0]],
-        ];
-        let mut tested = 0;
-        for cases in candidates {
-            let ordered = rustred_order(cases);
-            for depth in 2..=3 {
-                let plain = sector_search_in(&sources, solver.ordering(), &ordered, depth, Mode::Off, None, &|_| false);
-                let tails: Vec<[i16; 5]> = plain.batch.rules.iter().map(|r| r.target).filter(|t| !ordered.contains(t)).collect();
-                if tails.is_empty() {
-                    continue;
-                }
-                let ruled = |p: &[i16; 5]| tails.contains(p);
-                let exact = sector_search_in(&sources, solver.ordering(), &ordered, depth, Mode::Off, None, &ruled);
-                let rebuilt = sector_search_in(&sources, solver.ordering(), &ordered, depth, Mode::Force, None, &ruled);
-                assert!(rebuilt.reconstructed, "{}", rebuilt.summary);
-                assert!(exact.ruled > 0 && rebuilt.ruled == exact.ruled, "{}\n{}", exact.summary, rebuilt.summary);
-                assert!(exact.batch.rules.iter().all(|r| ordered.contains(&r.target)), "{}", exact.summary);
-                assert_direct(&rebuilt, &exact, &ordered);
-                assert!(
-                    rebuilt.batch.rules.iter().any(|r| r.rhs.iter().any(|(t, _)| tails.contains(t))),
-                    "no ruled tail among the terms: {}",
-                    rebuilt.summary
-                );
-                // Without the level loop's rules, the same cases' rules
-                // with those tails substituted.
-                let unruled = sector_search_in(&sources, solver.ordering(), &ordered, depth, Mode::Force, None, &|_| false);
-                assert_direct(&unruled, &plain, &ordered);
-                tested += 1;
-            }
-            if tested > 0 {
-                break;
-            }
-        }
-        assert!(tested > 0, "no candidate search has tail rules");
-    }
-
-    /// E4: a reconstruction that declines (here its check against the
-    /// modular elimination, or `auto`'s probe with the gate open) leaves
-    /// the search to the exact replay, which gives its rules as with `off`
-    /// and the summary says why; `auto` leaves the search to it without
-    /// trying (no note).
-    #[test]
-    fn a_declined_or_untried_sector_reconstruction_runs_the_exact_replay() {
-        use reconstruct::{Fault, Mode};
-        let sources = parametric_sunrise(Some(symbol!("envelope_sector::declined_eta")));
-        let top = [true, true, true, false, false];
-        let solver = sector_solver(&sources, top, None, &[]);
-        let cases = rustred_order(&[[2, 2, 1, 0, 0], [1, 1, 1, -2, 0], [2, 1, 1, -1, -1], [1, 1, 1, 0, 0], [3, 1, 1, 0, 0]]);
-        let exact = sector_search_in(&sources, solver.ordering(), &cases, 3, Mode::Off, None, &|_| false);
-        let same = |found: &SectorSearch<5>| {
-            assert_eq!(found.batch.residuals, exact.batch.residuals);
-            assert_eq!(found.batch.rules.len(), exact.batch.rules.len(), "{}", found.summary);
-            for (a, b) in found.batch.rules.iter().zip(&exact.batch.rules) {
-                assert_eq!(a.target, b.target);
-                assert_eq!(a.rhs.len(), b.rhs.len());
-                for ((t, c), (u, d)) in a.rhs.iter().zip(&b.rhs) {
-                    assert!(t == u && (c - d).is_zero(), "{:?} -> {t:?}", a.target);
-                }
-            }
-        };
-        reconstruct::EXACT_REPLAYS.set(0);
-        let declined = sector_search_in(&sources, solver.ordering(), &cases, 3, Mode::Force, Some(Fault::Modular), &|_| false);
-        assert!(!declined.reconstructed, "{}", declined.summary);
-        assert!(declined.summary.contains(", F_p reconstruction declined after "), "{}", declined.summary);
-        assert!(declined.summary.contains("the modular elimination"), "{}", declined.summary);
-        assert!(declined.summary.contains(", exact rows "), "{}", declined.summary);
-        assert_eq!(reconstruct::EXACT_REPLAYS.get(), 1);
-        same(&declined);
-        let auto = sector_search_in(&sources, solver.ordering(), &cases, 3, Mode::Auto, None, &|_| false);
-        assert!(!auto.reconstructed && !auto.summary.contains("F_p"), "{}", auto.summary);
-        // Its formation has at most as many depths as rows.
-        let rows = auto.exact_trace_rows;
-        assert!(reconstruct::sector_exact_secs(rows, rows) < reconstruct::SECTOR_MIN_EXACT_SECS, "{}", auto.summary);
-        same(&auto);
-        // With the gate open, `auto`'s probe weighs the rest's estimate and
-        // what it spent against the exact replay's and declines (Review of
-        // the E4 benchmarks: its probes cost more than D2603's exact
-        // replays); the exact replay gives the rules, its own time apart.
-        reconstruct::EXACT_REPLAYS.set(0);
-        reconstruct::TEST_SECTOR_GATE.set(Some((0.0, 0.0)));
-        let probed = sector_search_in(&sources, solver.ordering(), &cases, 3, Mode::Auto, None, &|_| false);
-        reconstruct::TEST_SECTOR_GATE.set(None);
-        assert!(!probed.reconstructed, "{}", probed.summary);
-        assert!(probed.summary.contains(", F_p reconstruction declined after "), "{}", probed.summary);
-        assert!(probed.summary.contains(" probe passes ("), "{}", probed.summary);
-        assert!(probed.summary.contains(", exact rows "), "{}", probed.summary);
-        assert_eq!(reconstruct::EXACT_REPLAYS.get(), 1);
-        same(&probed);
     }
 }

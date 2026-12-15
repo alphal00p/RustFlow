@@ -42,36 +42,16 @@
 //! each nonconstant denominator's irreducible factors are its guards, a
 //! subset of the exact replay's.
 //!
-//! The parallel sector search's cases reduce the same way ([`sector_rules`],
-//! E4): there the expansions follow only the structural pivots (the cases'
-//! sector's pivots in their tails that the level loop has no rule for), so
-//! that every case's rule is direct onto the columns the exact replay's
-//! rules would reach once substituted into each other: the sector's columns
-//! without a pivot, the subsectors' integrals and the integrals the level
-//! loop already has rules for. Its passes run several at once
-//! ([`Sampler::passes`]): a sector search's formation is deep and narrow, so
-//! one pass runs on the calling thread alone.
-//!
 //! When it runs ([`exact_or_reconstructed`], `RUSTFLOW_ENVELOPE_RECONSTRUCT`
 //! = `auto`, the default): on a box whose exact replay is expensive (at least
-//! [`MIN_STRUCTURAL`] structural pivots or [`MIN_WORK`] formation work), or
-//! on a sector search whose exact replay is estimated at
-//! [`SECTOR_MIN_EXACT_SECS`] or more when [`SECTOR_AUTO`] is set (it is
-//! not: no sector reconstruction has beaten the exact replay yet, E4), with
-//! one or two parameters. A probe
-//! samples one line in each parameter (points that become the first
-//! prime's grid), which gives the Thiele lengths; the reconstruction is
-//! taken when its estimate is within its limit ([`Cost`]): the exact
-//! replay's estimate (formation work and the insertion of its rules), plus
-//! the symbolic graph's replays of those rules that it saves up to a cap,
-//! or a larger cap when the exact replay's estimated memory exceeds what
-//! the process may hold. A sector search's estimate also prices
-//! [`SECTOR_PRIMES_ESTIMATE`] primes and the reconstruction of its
-//! functions, and counts the time the attempt has spent: its probe passes
-//! run one at a time on one thread, so its probe declines once that time
-//! and the rest's estimate exceed the limit, or once it has spent
-//! [`SECTOR_PROBE_SHARE`] of the limit (E4: on D2603 its probes cost 1 to
-//! 148 s against exact replays of 1 to 140 s). Every estimate is
+//! [`MIN_STRUCTURAL`] structural pivots or [`MIN_WORK`] formation work) with
+//! one or two parameters. A probe samples one line in each parameter
+//! (points that become the first prime's grid), which gives the Thiele
+//! lengths; the reconstruction is taken when its estimate is within its
+//! limit ([`Cost`]): the exact replay's estimate (formation work and the
+//! insertion of its rules), plus the symbolic graph's replays of those rules
+//! that it saves up to a cap, or a larger cap when the exact replay's
+//! estimated memory exceeds what the process may hold. Every estimate is
 //! structural, so runs decide alike; only the runtime safety nets (the
 //! wall-clock budget of a taken reconstruction and the admission of its
 //! workers and samples by the process's resident memory) are not, and they
@@ -97,28 +77,6 @@ const CHECK: usize = 2;
 /// it forms them in well under a second.
 pub(super) const MIN_STRUCTURAL: usize = 5_000;
 pub(super) const MIN_WORK: u64 = 5_000_000;
-/// Whether `auto` tries a sector search's reconstruction at all
-/// ([`Purpose::Sector`]; `force` always does). Not by default: on D2603
-/// (16 workers, widenings 2) the calibrated estimate below took two
-/// reconstructions, both slower than the exact replay (19 s against 5.5 s,
-/// 65 s against 54 s), and its ten probes that declined cost 5 to 34 s
-/// each; over the 169 searches the sector searches took 1,478 s against
-/// the exact replay's 1,289 s (runs `D2603-e4c5`, `D2603-e4ref`). The
-/// deepest formation (12,579 rows, 140 depths: a 670 s exact replay) has
-/// Thiele lengths of 147 and more in ε. On D0434 none of its three tries
-/// won either.
-pub(super) const SECTOR_AUTO: bool = false;
-/// With [`SECTOR_AUTO`], `auto` tries a sector search's reconstruction only
-/// where its exact replay is estimated ([`sector_exact_secs`]) at this many
-/// seconds or more: its fixed costs (the program, the prime data, the
-/// discovery and the probe's passes) took 1 to 30 s on D2603's formations
-/// of 36 to 85 depths, whose exact replays took 0.2 to 36 s, and every one
-/// of the eleven it took there cost more than the exact replay (E4: 266 s
-/// against an estimated 105 s).
-pub(super) const SECTOR_MIN_EXACT_SECS: f64 = 20.0;
-/// The share of its limit a sector search's probe may spend before it
-/// declines (`auto`): the time it would lose against the exact replay.
-pub(super) const SECTOR_PROBE_SHARE: f64 = 0.25;
 
 /// The longest Thiele fraction in either parameter.
 const MAX_THIELE: usize = 160;
@@ -142,10 +100,6 @@ const TAIL_MARGIN: u32 = 24;
 
 /// The share of the fit's workers either path keeps busy.
 const EFFICIENCY: f64 = 0.7;
-/// The share of the fit's workers a sector search's passes keep busy when
-/// several run at once, each on one thread (D2603: its passes ran 1.1 to 2
-/// times slower than [`EFFICIENCY`] priced them, E4).
-const CONCURRENT_EFFICIENCY: f64 = 0.5;
 /// The exact replay: CPU seconds per unit of formation work, and wall
 /// seconds per structural term of the insertion that follows it (D0247
 /// part0: 16 s for 6.62 M terms).
@@ -176,23 +130,8 @@ const REPLAY_PER_TERM_LEAF: f64 = 1e-6;
 const FORM_CPU_PER_ENTRY: f64 = 4.4e-8;
 const EXPAND_CPU_PER_ENTRY: f64 = 1.2e-7;
 const PASS_PER_DEPTH: f64 = 9.5e-3;
-/// A sector search's exact replay in wall seconds, `exp(a) rows^b depths^c`
-/// for its formation's rows and depths: its formations are chains whose
-/// rational functions grow with their depth, which the formation work does
-/// not see. Fitted to D2603's 168 searches on 16 workers (E3): from 0.01 s
-/// to 788 s (12,579 rows, 140 depths), within a factor of three above
-/// 10 s.
-const SECTOR_EXACT_LOG: f64 = -17.73;
-const SECTOR_EXACT_ROWS: f64 = 0.77;
-const SECTOR_EXACT_DEPTHS: f64 = 3.27;
-/// The primes a reconstruction is priced at; a sector search's, whose deep
-/// formations' rules have larger coefficients (D2603: 3 to 5 primes, E4).
+/// The primes a reconstruction is priced at.
 const PRIMES_ESTIMATE: usize = 2;
-const SECTOR_PRIMES_ESTIMATE: usize = 4;
-/// A sector search's reconstruction of its functions from their samples
-/// (Thiele, CRT and Wang's lifts) on 16 workers, in seconds per function
-/// and point: 0.7e-7 to 1.1e-7 on D2603's eleven (E4).
-const RECONSTRUCT_PER_FUNCTION_POINT: f64 = 1.1e-7;
 /// The reconstruction is taken when its estimate is at most the exact
 /// replay's; up to this many seconds when the downstream replays it saves
 /// make up the difference; and up to [`FORCED_SECS`] when the exact replay
@@ -203,17 +142,6 @@ const FORCED_SECS: f64 = 1_800.0;
 /// estimate and this many seconds longer (`auto`).
 const BUDGET_FACTOR: f64 = 3.0;
 const BUDGET_SLACK_SECS: f64 = 60.0;
-
-/// What a reconstruction rebuilds the rules of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Purpose {
-    /// An envelope's final box: its targets onto its leaves (columns
-    /// without a pivot), with their guards.
-    Envelope,
-    /// A parallel sector search's reached cases onto the columns its
-    /// structural pivots lead to ([`sector_rules`]).
-    Sector,
-}
 
 // ---------------------------------------------------------------------------
 // The switch.
@@ -238,9 +166,6 @@ thread_local! {
     pub(super) static TEST_TAIL_SHARE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     /// The exact replay counts as not fitting in memory on this thread.
     pub(super) static TEST_MEMORY_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The sector gate ([`SECTOR_MIN_EXACT_SECS`]) and probe share
-    /// ([`SECTOR_PROBE_SHARE`]) on this thread.
-    pub(super) static TEST_SECTOR_GATE: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
     /// Exact replays (`exact_pivots`) this thread's envelopes ran.
     pub(super) static EXACT_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -261,18 +186,6 @@ fn tail_share() -> f64 {
         return share;
     }
     TAIL_SHARE
-}
-
-/// The sector gate and probe share ([`SECTOR_MIN_EXACT_SECS`],
-/// [`SECTOR_PROBE_SHARE`]); without [`SECTOR_AUTO`] no estimate passes the
-/// gate.
-fn sector_gate() -> (f64, f64) {
-    #[cfg(test)]
-    if let Some(gate) = TEST_SECTOR_GATE.with(|c| c.get()) {
-        return gate;
-    }
-    let min_secs = if SECTOR_AUTO { SECTOR_MIN_EXACT_SECS } else { f64::INFINITY };
-    (min_secs, SECTOR_PROBE_SHARE)
 }
 
 /// Faults the tests inject on the calling thread.
@@ -718,14 +631,13 @@ impl Thiele {
     }
 }
 
-/// Thiele through `points` in order: the fraction, if it converged.
 /// Push `points` (abscissa and the values by slot), in order, onto every
 /// unconverged line of `lines`, line `i` taking slot `probe[i]`, the lines
 /// in chunks on up to `workers` threads ([`par_map`]): a push costs
 /// O(length) modular inversions, and a probe follows up to [`PROBE_SLOTS`]
-/// lines (E4: on one thread its passes took 4 to 7 s on D2603's sector
-/// formations of about 9,000 rows, most of it here). Each line sees the
-/// pushes a sequential loop gives it.
+/// lines (E4: on one thread its passes took 4 to 7 s on D2603's formations
+/// of about 9,000 rows, most of it here). Each line sees the pushes a
+/// sequential loop gives it.
 fn push_lines(
     lines: &mut [Thiele],
     probe: &[usize],
@@ -734,13 +646,32 @@ fn push_lines(
     workers: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
-    const CHUNK: usize = 128;
+    push_lines_observed(lines, probe, points, z, workers, check, &|_| {})
+}
+
+/// The lines [`push_lines`] pushes in one chunk.
+const PUSH_CHUNK: usize = 128;
+
+/// [`push_lines`], calling `taken(c)` on the thread that takes chunk `c`
+/// before it pushes that chunk's lines (the test of the threads observes
+/// it).
+fn push_lines_observed(
+    lines: &mut [Thiele],
+    probe: &[usize],
+    points: &[(u64, &[u64])],
+    z: Zp,
+    workers: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+    taken: &(dyn Fn(usize) + Sync),
+) -> Result<()> {
+    const CHUNK: usize = PUSH_CHUNK;
     let n = lines.len().min(probe.len());
     if n == 0 || points.is_empty() {
         return Ok(());
     }
     let shared = Shared::new(&mut lines[..n]);
     par_map(workers, n.div_ceil(CHUNK), check, &|c| {
+        taken(c);
         let range = c * CHUNK..((c + 1) * CHUNK).min(n);
         // SAFETY: each chunk of lines is pushed by the one thread that
         // took its index.
@@ -756,6 +687,7 @@ fn push_lines(
     Ok(())
 }
 
+/// Thiele through `points` in order: the fraction, if it converged.
 fn thiele(z: Zp, points: impl IntoIterator<Item = (u64, u64)>) -> Option<Thiele> {
     let mut t = Thiele::default();
     for (x, y) in points {
@@ -1325,10 +1257,8 @@ struct Program {
     /// Positions by depth (heaviest first) and each depth's work.
     levels: Vec<Vec<u32>>,
     level_work: Vec<u64>,
-    /// By column: its position when the targets' expansions follow its
-    /// pivot (`follow`), otherwise `u32::MAX` (no pivot in the formation,
-    /// or one they stop at: a leaf of the expansions).
-    expand_at: Vec<u32>,
+    /// By column: its position, or `u32::MAX`.
+    position: Vec<u32>,
     sources: Vec<Source>,
     /// By position (seed rows): the row's terms as (term of the template,
     /// column), `u32::MAX` for a term without a modular column.
@@ -1345,13 +1275,11 @@ struct Program {
 impl Program {
     /// The formation's structure, without its exact route rows: cheap next
     /// to them ([`Program::routes`]), so the cheap declines come first
-    /// (Review E2b M3). The targets' expansions follow the pivots of the
-    /// columns `follow` marks (by column) and stop at every other column.
+    /// (Review E2b M3).
     fn new<const N: usize>(
         cx: &Context<'_, N>,
         state: &IncrementalEnvelope<N>,
         formation: &BTreeMap<u32, Vec<u32>>,
-        follow: &[bool],
     ) -> std::result::Result<Self, String> {
         let mut leads: Vec<u32> = formation.keys().copied().collect();
         leads.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
@@ -1419,11 +1347,6 @@ impl Program {
             level.sort_unstable_by_key(|&k| std::cmp::Reverse(row_work[k as usize]));
             level_work.push(level.iter().map(|&k| row_work[k as usize]).sum());
         }
-        let expand_at = position
-            .iter()
-            .zip(follow)
-            .map(|(&k, &f)| if f { k } else { u32::MAX })
-            .collect();
         Ok(Program {
             leads,
             uses_start,
@@ -1432,7 +1355,7 @@ impl Program {
             cols,
             levels,
             level_work,
-            expand_at,
+            position,
             sources,
             terms_start,
             terms,
@@ -1481,13 +1404,13 @@ impl Program {
 
 impl Program {
     /// The positions the expansions of the targets at `columns` need: their
-    /// pivots, the pivots their tails reach (those the expansions follow)
-    /// and, recursively, every pivot those pivots' formations use.
+    /// pivots, the pivots their tails reach and, recursively, every pivot
+    /// those pivots' formations use.
     fn needed(&self, columns: impl IntoIterator<Item = u32>) -> Vec<bool> {
         let mut need = vec![false; self.leads.len()];
         let mut stack: Vec<u32> = columns
             .into_iter()
-            .map(|c| self.expand_at[c as usize])
+            .map(|c| self.position[c as usize])
             .filter(|&k| k != u32::MAX)
             .collect();
         while let Some(k) = stack.pop() {
@@ -1497,7 +1420,7 @@ impl Program {
             }
             stack.extend(self.uses[self.uses_start[k]..self.uses_start[k + 1]].iter().filter(|&&u| !need[u as usize]));
             for &c in &self.cols[self.starts[k] + 1..self.starts[k + 1]] {
-                let u = self.expand_at[c as usize];
+                let u = self.position[c as usize];
                 if u != u32::MAX && !need[u as usize] {
                     stack.push(u);
                 }
@@ -1785,8 +1708,7 @@ struct Buffers {
 
 /// Replays a program at eight points per pass on scoped worker threads:
 /// the formation depth by depth (the rows of one depth in parallel), then
-/// the targets' expansions in parallel; or, with `concurrent` above one,
-/// that many passes at once ([`Sampler::passes`]), each on one thread.
+/// the targets' expansions in parallel.
 struct Sampler<'a, const N: usize> {
     program: &'a Program,
     support: &'a Support,
@@ -1798,9 +1720,6 @@ struct Sampler<'a, const N: usize> {
     accs: Mutex<Vec<LaneAcc>>,
     /// The most helpers one parallel step of its passes started.
     helpers: &'a AtomicUsize,
-    /// Passes [`sample`] runs at once, and their buffers.
-    concurrent: usize,
-    spare: Mutex<Vec<Buffers>>,
 }
 
 /// A depth with less work than this is formed on the calling thread.
@@ -1854,8 +1773,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
 
     /// Form the pivots of the positions `needed` (all if none) at `points`
     /// (at most [`LANES`], parameters by index, canonical modulo the prime)
-    /// into `values`, a heavy depth on several threads when `wide`; what
-    /// went wrong at a lane is in `flags`.
+    /// into `values`; what went wrong at a lane is in `flags`.
     fn formation(
         &self,
         pd: &PrimeData,
@@ -1863,7 +1781,6 @@ impl<'a, const N: usize> Sampler<'a, N> {
         points: &[[u64; 2]],
         flags: &Flags,
         needed: Option<&[bool]>,
-        wide: bool,
     ) -> Result<()> {
         assert!(!points.is_empty() && points.len() <= LANES);
         let m = pd.m;
@@ -1882,7 +1799,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
         let program = self.program;
         let values = Shared::new(values);
         for (level, &work) in program.levels.iter().zip(&program.level_work) {
-            let threads = if !wide || work < INLINE_WORK {
+            let threads = if work < INLINE_WORK {
                 1
             } else {
                 self.workers.min(work.div_ceil(INLINE_WORK / 2) as usize)
@@ -1922,10 +1839,9 @@ impl<'a, const N: usize> Sampler<'a, N> {
     }
 
     /// Replay at `points`, forming the positions `needed` (all if none) and
-    /// expanding the targets of `expand` (all if none), on several threads
-    /// when `wide`, on the calling thread alone otherwise. A target reaching
-    /// a leaf outside its support makes the pass not generic unless
-    /// `lenient` (a test fault, so that only the verification catches it).
+    /// expanding the targets of `expand` (all if none). A target reaching a
+    /// leaf outside its support makes the pass not generic unless `lenient`
+    /// (a test fault, so that only the verification catches it).
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &self,
@@ -1935,11 +1851,10 @@ impl<'a, const N: usize> Sampler<'a, N> {
         expand: Option<&[bool]>,
         needed: Option<&[bool]>,
         lenient: bool,
-        wide: bool,
     ) -> Result<Pass> {
         let started = Instant::now();
         let flags = Flags::default();
-        self.formation(pd, &mut buffers.values, points, &flags, needed, wide)?;
+        self.formation(pd, &mut buffers.values, points, &flags, needed)?;
         let form_secs = started.elapsed().as_secs_f64();
         let good = Self::good(&flags, points.len());
         buffers.out.fill([0; LANES]);
@@ -1947,8 +1862,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
             let values = Shared::new(&mut buffers.values);
             let out = Shared::new(&mut buffers.out);
             let support = self.support;
-            let threads = if wide { self.workers } else { 1 };
-            self.run(support.targets.len(), threads, &flags, &|acc, t| {
+            self.run(support.targets.len(), self.workers, &flags, &|acc, t| {
                 if expand.is_none_or(|e| e[t]) {
                     let range = support.start[t]..support.start[t + 1];
                     let leaves = &support.leaves[range.clone()];
@@ -1983,34 +1897,6 @@ impl<'a, const N: usize> Sampler<'a, N> {
         })
     }
 
-    /// One pass at each of `points` (as [`Sampler::pass`]), up to
-    /// `concurrent` at once, each on one thread with buffers of its own
-    /// (kept for the next call); the passes in order. A deep and narrow
-    /// formation (a sector search's: most of its depths below
-    /// [`INLINE_WORK`]) runs on one thread in a pass, so its passes, not
-    /// its depths, are what spreads over the workers.
-    fn passes(
-        &self,
-        pd: &PrimeData,
-        points: &[Vec<[u64; 2]>],
-        expand: Option<&[bool]>,
-        needed: Option<&[bool]>,
-        lenient: bool,
-    ) -> Result<Vec<Pass>> {
-        let threads = self.concurrent.min(points.len()).max(1);
-        let passes = par_map(threads, points.len(), self.check, &|i| {
-            let spare = self.spare.lock().unwrap_or_else(|p| p.into_inner()).pop();
-            let mut buffers = spare.unwrap_or_else(|| Buffers {
-                values: vec![[0; LANES]; self.program.cols.len()],
-                out: vec![[0; LANES]; self.support.slots()],
-            });
-            let pass = self.pass(pd, &mut buffers, &points[i], expand, needed, lenient, false);
-            self.spare.lock().unwrap_or_else(|p| p.into_inner()).push(buffers);
-            pass
-        })?;
-        passes.into_iter().collect()
-    }
-
     /// The leaves each target reaches with a nonzero value at a good lane of
     /// `points` (by column), and the pivot entries its expansion met, or why
     /// the formation is not generic there; forming the positions `needed`
@@ -2023,7 +1909,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
         needed: Option<&[bool]>,
     ) -> Result<std::result::Result<Discovered, &'static str>> {
         let flags = Flags::default();
-        self.formation(pd, values, points, &flags, needed, true)?;
+        self.formation(pd, values, points, &flags, needed)?;
         let good = Self::good(&flags, points.len());
         if good == 0 {
             return Ok(Err("the discovery pass failed at every point"));
@@ -2195,10 +2081,9 @@ impl<'a, const N: usize> Sampler<'a, N> {
         }
     }
 
-    /// Target `t` expanded through the tails of the pivots it follows
-    /// ([`Program::expand_at`]): `leaf(column, values)` (Montgomery form) for
-    /// every other column it reaches with a nonzero value at some lane, in
-    /// column order. Returns the pivot entries it met (its
+    /// Target `t` expanded through the pivots' tails: `leaf(column, values)`
+    /// (Montgomery form) for every leaf it reaches with a nonzero value at
+    /// some lane, in column order. Returns the pivot entries it met (its
     /// work, structural at generic points).
     fn walk(
         &self,
@@ -2219,7 +2104,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
             let value = std::mem::replace(&mut acc.vals[c], zero);
             acc.marks.unmark(c);
             if value != zero {
-                let k = program.expand_at[c];
+                let k = program.position[c];
                 if k == u32::MAX {
                     leaf(c, value);
                 } else {
@@ -2333,7 +2218,6 @@ fn gb(bytes: f64) -> f64 {
 /// the exact replay then runs (Review E2b-r2 L2).
 #[derive(Clone, Copy, Debug)]
 struct Cost {
-    purpose: Purpose,
     /// [`EFFICIENCY`] of the workers a reconstruction may admit by its
     /// structural memory ([`structural_workers`]), which price its passes
     /// (Review E2b-r2 L3). The workers it admits by the process's resident
@@ -2343,8 +2227,7 @@ struct Cost {
     /// budget bounds the overrun.
     pass_cores: f64,
     /// The exact replay of the structural pivots (on [`EFFICIENCY`] of the
-    /// fit's workers) and the insertion of their rules; for a sector search
-    /// at least [`Cost::sector_exact`].
+    /// fit's workers) and the insertion of their rules.
     exact_build: f64,
     structural_terms: f64,
     /// The exact replay's estimated peak (the modular state and the
@@ -2356,27 +2239,12 @@ struct Cost {
 
 impl Cost {
     /// The exact replay runs on `workers` (the fit's), the passes on
-    /// `pass_workers` ([`structural_workers`]); `shape` is the formation's
-    /// rows and depths.
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        purpose: Purpose,
-        workers: usize,
-        pass_workers: usize,
-        work: u64,
-        shape: (usize, usize),
-        structural_terms: usize,
-        state_bytes: usize,
-        ceiling: usize,
-    ) -> Self {
+    /// `pass_workers` ([`structural_workers`]).
+    fn new(workers: usize, pass_workers: usize, work: u64, structural_terms: usize, state_bytes: usize, ceiling: usize) -> Self {
         let cores = |workers: usize| (workers.max(1) as f64 * EFFICIENCY).max(1.0);
-        let mut exact_build = work as f64 * EXACT_CPU_PER_WORK / cores(workers) + structural_terms as f64 * INSERT_PER_TERM;
-        if purpose == Purpose::Sector {
-            exact_build = exact_build.max(sector_exact_secs(shape.0, shape.1));
-        }
+        let exact_build = work as f64 * EXACT_CPU_PER_WORK / cores(workers) + structural_terms as f64 * INSERT_PER_TERM;
         let exact_bytes = state_bytes as f64 + structural_terms as f64 * EXACT_BYTES_PER_TERM;
         Cost {
-            purpose,
             pass_cores: cores(pass_workers.min(workers)),
             exact_build,
             structural_terms: structural_terms as f64,
@@ -2388,13 +2256,8 @@ impl Cost {
     /// The downstream replays the reconstruction saves: the symbolic graph
     /// replays the exact rules (`structural_terms`, onto at most `leaves`
     /// leaves each) at every ε sample, the reconstructed ones (`slots`
-    /// terms) instead. None for a sector search: the level loop
-    /// substitutes its exact rules into one another once, which is not
-    /// priced.
+    /// terms) instead.
     fn downstream(&self, leaves: usize, slots: f64) -> f64 {
-        if self.purpose == Purpose::Sector {
-            return 0.0;
-        }
         REPLAYS * REPLAY_PER_TERM_LEAF * (self.structural_terms * leaves as f64 - slots).max(0.0)
     }
 
@@ -2428,58 +2291,10 @@ impl Cost {
     }
 
     /// A pass meeting `form` pivot entries in its formation and `expand` in
-    /// its targets' expansion (eight points) over `depths` formation depths;
-    /// with `concurrent` passes at once (above one), each on one thread,
-    /// the wall time a pass adds: no depth starts threads, and
-    /// [`CONCURRENT_EFFICIENCY`] of the passes run.
-    fn pass(&self, form: f64, expand: f64, depths: usize, concurrent: usize) -> f64 {
-        let cpu = form * FORM_CPU_PER_ENTRY + expand * EXPAND_CPU_PER_ENTRY;
-        if concurrent > 1 {
-            cpu / (concurrent as f64 * CONCURRENT_EFFICIENCY).max(1.0)
-        } else {
-            cpu / self.pass_cores + depths as f64 * PASS_PER_DEPTH
-        }
+    /// its targets' expansion (eight points) over `depths` formation depths.
+    fn pass(&self, form: f64, expand: f64, depths: usize) -> f64 {
+        (form * FORM_CPU_PER_ENTRY + expand * EXPAND_CPU_PER_ENTRY) / self.pass_cores + depths as f64 * PASS_PER_DEPTH
     }
-
-    /// The primes the reconstruction is priced at.
-    fn primes(&self) -> usize {
-        match self.purpose {
-            Purpose::Envelope => PRIMES_ESTIMATE,
-            Purpose::Sector => SECTOR_PRIMES_ESTIMATE,
-        }
-    }
-
-    /// The reconstruction of `functions` functions from `points` samples
-    /// each: priced for a sector search ([`RECONSTRUCT_PER_FUNCTION_POINT`]);
-    /// an envelope's estimate keeps E2b's calibration, its passes alone.
-    fn reconstruction(&self, functions: f64, points: usize) -> f64 {
-        match self.purpose {
-            Purpose::Envelope => 0.0,
-            Purpose::Sector => functions * points as f64 * RECONSTRUCT_PER_FUNCTION_POINT,
-        }
-    }
-}
-
-/// A sector search's exact replay of a formation of `rows` rows over
-/// `depths` depths, in wall seconds ([`SECTOR_EXACT_LOG`]).
-pub(super) fn sector_exact_secs(rows: usize, depths: usize) -> f64 {
-    (SECTOR_EXACT_LOG + SECTOR_EXACT_ROWS * (rows.max(1) as f64).ln() + SECTOR_EXACT_DEPTHS * (depths.max(1) as f64).ln()).exp()
-}
-
-/// The rows and depths of a formation (its rows in modular row order, each
-/// one depth below the deepest pivot it uses), as [`Program::new`] counts
-/// them: cheap, for `auto`'s gate before anything is built.
-fn formation_shape<const N: usize>(state: &IncrementalEnvelope<N>, formation: &BTreeMap<u32, Vec<u32>>) -> (usize, usize) {
-    let mut leads: Vec<u32> = formation.keys().copied().collect();
-    leads.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
-    let mut depth: HashMap<u32, u32> = HashMap::with_capacity(leads.len());
-    let mut deepest = 0u32;
-    for lead in leads {
-        let d = formation[&lead].iter().map(|u| depth.get(u).map_or(0, |d| d + 1)).max().unwrap_or(0);
-        deepest = deepest.max(d);
-        depth.insert(lead, d);
-    }
-    (formation.len(), if formation.is_empty() { 0 } else { deepest as usize + 1 })
 }
 
 /// The most workers, at most `workers`, whose lane accumulators
@@ -2492,12 +2307,12 @@ fn structural_workers(workers: usize, fixed: usize, per_worker: usize, room: usi
 }
 
 /// The points a reconstruction whose probed Thiele lengths are `lengths`
-/// samples: `primes` primes' grids ([`grid_size`], [`Cost::primes`]) and
-/// the verification's.
-fn points_for(lengths: [usize; 2], univariate: bool, primes: usize) -> usize {
+/// samples: [`PRIMES_ESTIMATE`] primes' grids ([`grid_size`]) and the
+/// verification's.
+fn points_for(lengths: [usize; 2], univariate: bool) -> usize {
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let (no, ni) = grid_size(lengths[outer], lengths[1 - outer], univariate);
-    primes * no * ni + 2 * LANES
+    PRIMES_ESTIMATE * no * ni + 2 * LANES
 }
 
 #[cfg(test)]
@@ -2546,11 +2361,7 @@ pub(super) fn exact_or_reconstructed<const N: usize>(
     let mode = mode()?;
     if mode != Mode::Off {
         let mut too_large = None;
-        // The targets' expansions follow every pivot: their leaves are the
-        // columns without one.
-        let follow: Vec<bool> = (0..state.unknowns() as u32).map(|c| state.table.has(c)).collect();
-        let purpose = Purpose::Envelope;
-        match reconstruct(cx, state, formation, structural, &follow, targets, memory_budget, mode, purpose, &mut too_large)? {
+        match reconstruct(cx, state, formation, structural, targets, memory_budget, mode, &mut too_large)? {
             Attempt::Rules(replayed) => return Ok(Ok(replayed)),
             Attempt::Declined(reason) => {
                 if let Some(size) = too_large {
@@ -2573,48 +2384,6 @@ pub(super) fn exact_or_reconstructed<const N: usize>(
     exact_pivots(cx, state, formation, structural, true)
 }
 
-/// The rules of a parallel sector search's reached `cases`
-/// ([`reduce_sector`]): by reconstruction ([`reconstruct`],
-/// [`Purpose::Sector`]) where it is taken, each case's rule direct onto the
-/// columns its expansion through the `structural` pivots reaches (the
-/// sector's columns without a pivot, the subsectors' integrals and the
-/// integrals the level loop has rules for), the exact replay's rules
-/// substituted into each other; otherwise the exact replay of the
-/// structural pivots ([`exact_pivots`]), every structural pivot's rule. The
-/// note says why a tried reconstruction declined. When it declines and the
-/// exact replay would not fit in memory, the search declines (`Err`), as
-/// a box does.
-pub(super) fn sector_rules<const N: usize>(
-    cx: &Context<'_, N>,
-    state: &IncrementalEnvelope<N>,
-    formation: &BTreeMap<u32, Vec<u32>>,
-    structural: &[bool],
-    cases: &[[i16; N]],
-) -> Result<std::result::Result<(Replayed, Option<(String, f64)>), String>> {
-    let mode = mode()?;
-    let mut note = None;
-    if mode != Mode::Off {
-        let started = Instant::now();
-        let mut too_large = None;
-        match reconstruct(cx, state, formation, structural, structural, cases, 0, mode, Purpose::Sector, &mut too_large)? {
-            Attempt::Rules(replayed) => return Ok(Ok((replayed, None))),
-            Attempt::Declined(reason) => {
-                if let Some(size) = too_large {
-                    return Ok(Err(format!(
-                        "the F_p reconstruction declined ({reason}) and the exact replay would not fit ({size})"
-                    )));
-                }
-                let secs = started.elapsed().as_secs_f64();
-                note = Some((format!("F_p reconstruction declined after {secs:.2} s: {reason}"), secs));
-            }
-            Attempt::Skipped => {}
-        }
-    }
-    #[cfg(test)]
-    EXACT_REPLAYS.with(|c| c.set(c.get() + 1));
-    Ok(exact_pivots(cx, state, formation, structural, false)?.map(|replayed| (replayed, note)))
-}
-
 /// Where the time went, for the stage line.
 #[derive(Default)]
 struct Timing {
@@ -2632,16 +2401,6 @@ impl Timing {
         self.pass_secs += pass.form_secs + pass.expand_secs;
         self.form_secs += pass.form_secs;
         self.expand_secs += pass.expand_secs;
-    }
-
-    /// Passes run at once ([`Sampler::passes`]) in `wall` seconds.
-    fn add_concurrent(&mut self, passes: &[Pass], wall: f64) {
-        self.passes += passes.len();
-        self.pass_secs += wall;
-        for pass in passes {
-            self.form_secs += pass.form_secs;
-            self.expand_secs += pass.expand_secs;
-        }
     }
 }
 
@@ -2692,10 +2451,10 @@ impl Budget {
     }
 }
 
-/// Sample `keys` of `grid` modulo `pd`, eight points per pass (up to the
-/// sampler's `concurrent` passes at once), expanding `expand` (`lenient`:
-/// see [`Sampler::pass`]); `Err` when the modular structure is not generic,
-/// the samples would not fit, or the time budget is spent.
+/// Sample `keys` of `grid` modulo `pd`, eight points per pass, expanding
+/// `expand` (`lenient`: see [`Sampler::pass`]); `Err` when the modular
+/// structure is not generic, the samples would not fit, or the time budget
+/// is spent.
 #[allow(clippy::too_many_arguments)]
 fn sample<const N: usize>(
     sampler: &Sampler<'_, N>,
@@ -2710,39 +2469,27 @@ fn sample<const N: usize>(
     timing: &mut Timing,
     budget: &Budget,
 ) -> Result<std::result::Result<(), String>> {
-    let chunks: Vec<&[[u16; 2]]> = keys.chunks(LANES).collect();
-    for group in chunks.chunks(sampler.concurrent.max(1)) {
+    for chunk in keys.chunks(LANES) {
         if let Some(reason) = budget.over() {
             return Ok(Err(reason));
         }
-        let count: usize = group.iter().map(|chunk| chunk.len()).sum();
-        if let Err(reason) = held.admit(count * Grid::point_bytes(sampler.support.slots()))? {
+        if let Err(reason) = held.admit(chunk.len() * Grid::point_bytes(sampler.support.slots()))? {
             return Ok(Err(reason));
         }
-        let points: Vec<Vec<[u64; 2]>> = group.iter().map(|chunk| chunk.iter().map(|&k| grid.point(k)).collect()).collect();
-        let passes = if let [points] = &points[..] {
-            let pass = sampler.pass(pd, buffers, points, expand, needed, lenient, true)?;
-            timing.add(&pass);
-            vec![pass]
-        } else {
-            let started = Instant::now();
-            let passes = sampler.passes(pd, &points, expand, needed, lenient)?;
-            timing.add_concurrent(&passes, started.elapsed().as_secs_f64());
-            passes
-        };
-        timing.points += count;
-        for (chunk, pass) in group.iter().zip(passes) {
-            if let Some(reason) = pass.nongeneric {
-                return Ok(Err(reason.into()));
-            }
-            for (&key, lane) in chunk.iter().zip(pass.lanes) {
-                match lane {
-                    Some(values) => {
-                        grid.samples.insert(key, values);
-                    }
-                    None => {
-                        grid.failed.insert(key);
-                    }
+        let points: Vec<[u64; 2]> = chunk.iter().map(|&k| grid.point(k)).collect();
+        let pass = sampler.pass(pd, buffers, &points, expand, needed, lenient)?;
+        timing.points += chunk.len();
+        timing.add(&pass);
+        if let Some(reason) = pass.nongeneric {
+            return Ok(Err(reason.into()));
+        }
+        for (&key, lane) in chunk.iter().zip(pass.lanes) {
+            match lane {
+                Some(values) => {
+                    grid.samples.insert(key, values);
+                }
+                None => {
+                    grid.failed.insert(key);
                 }
             }
         }
@@ -2967,22 +2714,18 @@ fn rules_of(
     Ok((pivots, terms, zero))
 }
 
-/// Reconstruct the targets' rules of a final box or a sector search
-/// (`purpose`; module notes), or say why not: the targets' expansions follow
-/// the pivots of the columns `follow` marks. `too_large` says how large the
-/// exact replay (of the `structural` pivots) would be when it would not fit
-/// in memory.
+/// Reconstruct the targets' rules of a final box (module notes), or say why
+/// not; `too_large` says how large the exact replay would be when it would
+/// not fit in memory.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn reconstruct<const N: usize>(
     cx: &Context<'_, N>,
     state: &IncrementalEnvelope<N>,
     formation: &BTreeMap<u32, Vec<u32>>,
     structural: &[bool],
-    follow: &[bool],
     targets: &[[i16; N]],
     memory_budget: usize,
     mode: Mode,
-    purpose: Purpose,
     too_large: &mut Option<String>,
 ) -> Result<Attempt> {
     let started = Instant::now();
@@ -2999,13 +2742,7 @@ fn reconstruct<const N: usize>(
         .iter()
         .map(|(lead, used)| used.iter().map(|&u| length(u) as u64).sum::<u64>() + length(*lead) as u64)
         .sum();
-    let shape = formation_shape(state, formation);
-    let (sector_min_secs, sector_probe_share) = sector_gate();
-    let small = match purpose {
-        Purpose::Envelope => structural_pivots < MIN_STRUCTURAL && work < MIN_WORK,
-        Purpose::Sector => sector_exact_secs(shape.0, shape.1) < sector_min_secs,
-    };
-    if mode == Mode::Auto && small {
+    if mode == Mode::Auto && structural_pivots < MIN_STRUCTURAL && work < MIN_WORK {
         return Ok(Attempt::Skipped);
     }
     // ---- The cheap declines, before anything is built (Review E2b M3).
@@ -3025,11 +2762,9 @@ fn reconstruct<const N: usize>(
     let per_worker = LaneAcc::bytes(unknowns);
     let room = (0.9 * ceiling as f64) as usize;
     let cost = Cost::new(
-        purpose,
         cx.workers,
         structural_workers(cx.workers, fixed, per_worker, room),
         work,
-        shape,
         structural_terms,
         state.structural_bytes(),
         ceiling,
@@ -3072,7 +2807,7 @@ fn reconstruct<const N: usize>(
     }
     // ---- The compiled formation and its exact route rows.
     (cx.check)()?;
-    let mut program = match Program::new(cx, state, formation, follow) {
+    let mut program = match Program::new(cx, state, formation) {
         Ok(program) => program,
         Err(reason) => return Ok(Attempt::Declined(reason)),
     };
@@ -3141,8 +2876,6 @@ fn reconstruct<const N: usize>(
         check: cx.check,
         accs: Mutex::new(Vec::new()),
         helpers: &helpers,
-        concurrent: 1,
-        spare: Mutex::new(Vec::new()),
     };
     let found = match discovering.discover(&pd1, &mut values, &points, probe_needed.as_deref())? {
         Ok(found) => found,
@@ -3183,17 +2916,8 @@ fn reconstruct<const N: usize>(
     // replays onto the probe's leaves.
     let expand_scale = n_targets as f64 / probe_targets.len().max(1) as f64;
     let expand_entries = probe_work.iter().sum::<u64>() as f64 * expand_scale;
+    let pass_secs = cost.pass(program.work as f64, expand_entries, program.levels.len());
     let slots_estimate = probe_slots as f64 * expand_scale;
-    // A sector search's passes run several at once, each with its own
-    // buffers and accumulator, as many as fit (structurally) beside the
-    // reconstruction's fixed bytes.
-    let lane = std::mem::size_of::<Lane>();
-    let per_pass = program.cols.len() * lane + slots_estimate as usize * lane + per_worker;
-    let concurrent = match purpose {
-        Purpose::Envelope => 1,
-        Purpose::Sector => structural_workers(cx.workers, fixed, per_pass, room),
-    };
-    let pass_secs = cost.pass(program.work as f64, expand_entries, program.levels.len(), concurrent);
     let leaves = probe_support.distinct;
     let downstream = cost.downstream(leaves, slots_estimate);
     let limit_secs = cost.limit(leaves, slots_estimate);
@@ -3214,13 +2938,12 @@ fn reconstruct<const N: usize>(
         reservations: Vec::new(),
     };
     (cx.stage)(format!(
-        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s{}; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers",
+        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers",
         if partial { format!(", the probe's {} of them", probe_targets.len()) } else { String::new() },
         names.join(", "),
         program.leads.len(),
         program.levels.len(),
         program.work,
-        if concurrent > 1 { format!(" ({concurrent} passes at once)") } else { String::new() },
         cost.exact_build,
         gb(cost.exact_bytes),
         gb(ceiling as f64),
@@ -3236,8 +2959,6 @@ fn reconstruct<const N: usize>(
         check: cx.check,
         accs: Mutex::new(accs),
         helpers: &helpers,
-        concurrent: 1,
-        spare: Mutex::new(Vec::new()),
     };
     let mut buffers = Buffers {
         values,
@@ -3257,11 +2978,7 @@ fn reconstruct<const N: usize>(
     let mut lines: Vec<Vec<Thiele>> = (0..n_params).map(|_| vec![Thiele::default(); probe.len()]).collect();
     let mut converged = [false, univariate];
     let mut lengths = [0usize, if univariate { 1 } else { 0 }];
-    // The passes and the reconstruction of the points `lengths` take.
-    let estimate = |lengths: [usize; 2]| {
-        let points = points_for(lengths, univariate, cost.primes());
-        points.div_ceil(LANES) as f64 * pass_secs + cost.reconstruction(slots_estimate, points)
-    };
+    let estimate = |lengths: [usize; 2]| points_for(lengths, univariate).div_ceil(LANES) as f64 * pass_secs;
     let unbounded = Budget {
         started,
         secs: None,
@@ -3332,31 +3049,12 @@ fn reconstruct<const N: usize>(
                 cost.limit_reason(leaves, slots_estimate)
             )));
         }
-        // A sector search's probe runs on one thread: what it has spent
-        // counts against the exact replay (E4).
-        let spent = started.elapsed().as_secs_f64();
-        if mode != Mode::Force
-            && purpose == Purpose::Sector
-            && (spent + bound > limit_secs || spent > sector_probe_share * limit_secs)
-        {
-            return Ok(Attempt::Declined(format!(
-                "after {probe_passes} probe passes ({:.1} s, {spent:.1} s since it started) its Thiele lengths are at least {lengths:?} in {}, with at least {bound:.0} s to go, against its limit of {}",
-                probe_started.elapsed().as_secs_f64(),
-                names.join(", "),
-                cost.limit_reason(leaves, slots_estimate)
-            )));
-        }
     }
-    let fr_points = points_for(lengths, univariate, cost.primes());
+    let fr_points = points_for(lengths, univariate);
     let fr_secs = estimate(lengths);
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let probe_secs = probe_started.elapsed().as_secs_f64();
-    // A sector search's attempt so far counts (its probe declines alike).
-    let spent = match purpose {
-        Purpose::Envelope => 0.0,
-        Purpose::Sector => started.elapsed().as_secs_f64(),
-    };
-    let taken = mode == Mode::Force || spent + fr_secs <= limit_secs;
+    let taken = mode == Mode::Force || fr_secs <= limit_secs;
     (cx.stage)(format!(
         "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass); about {fr_points} points, estimated {fr_secs:.0} s against a limit of {}: {}",
         if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
@@ -3373,20 +3071,14 @@ fn reconstruct<const N: usize>(
     ))?;
     if !taken {
         return Ok(Attempt::Declined(format!(
-            "its estimate of {fr_secs:.0} s{} exceeds its limit of {}",
-            if spent > 0.0 { format!(" after {spent:.1} s") } else { String::new() },
+            "its estimate of {fr_secs:.0} s exceeds its limit of {}",
             cost.limit_reason(leaves, slots_estimate)
         )));
     }
-    // A safety net for an estimate the probe got badly wrong; a sector
-    // search's slack is at most its limit.
-    let slack = match purpose {
-        Purpose::Envelope => BUDGET_SLACK_SECS,
-        Purpose::Sector => BUDGET_SLACK_SECS.min(limit_secs),
-    };
+    // A safety net for an estimate the probe got badly wrong.
     let budget = Budget {
         started,
-        secs: (mode != Mode::Force).then_some(spent + BUDGET_FACTOR * fr_secs + slack),
+        secs: (mode != Mode::Force).then_some(BUDGET_FACTOR * fr_secs + BUDGET_SLACK_SECS),
     };
     let accs = prober.accs.into_inner().unwrap_or_else(|p| p.into_inner());
     // ---- The other targets' support.
@@ -3414,8 +3106,6 @@ fn reconstruct<const N: usize>(
             check: cx.check,
             accs: Mutex::new(accs),
             helpers: &helpers,
-            concurrent: 1,
-            spare: Mutex::new(Vec::new()),
         };
         let found_rest = match discovering.discover(&pd1, &mut buffers.values, &points, Some(&rest_needed))? {
             Ok(found) => found.leaves,
@@ -3457,16 +3147,6 @@ fn reconstruct<const N: usize>(
         (probe_support, None, accs)
     };
     let slots = support.slots();
-    // The passes run at once: at most the structural count, as many as the
-    // process's resident memory admits beside what is held (a safety net);
-    // their buffers are admitted by the governor.
-    let per_pass = program.cols.len() * lane + slots * lane;
-    let mut concurrent = concurrent.min(workers);
-    while concurrent > 1 && held.base + (concurrent - 1) * per_pass > room {
-        concurrent -= 1;
-    }
-    let _admitted_passes = (cx.govern)((concurrent - 1) * per_pass)?;
-    held.base += (concurrent - 1) * per_pass;
     let sampler = Sampler {
         program: &program,
         support: &support,
@@ -3477,8 +3157,6 @@ fn reconstruct<const N: usize>(
         check: cx.check,
         accs: Mutex::new(accs),
         helpers: &helpers,
-        concurrent,
-        spare: Mutex::new(Vec::new()),
     };
     // ---- The primes, and the verification of their lifts at fresh points
     // modulo fresh primes. A wrong lift that the verification alone was to
@@ -3650,7 +3328,7 @@ fn reconstruct<const N: usize>(
                     point
                 })
                 .collect();
-            let pass = sampler.pass(&pd, &mut buffers, &points, None, None, false, true)?;
+            let pass = sampler.pass(&pd, &mut buffers, &points, None, None, false)?;
             timing.points += LANES;
             timing.add(&pass);
             if let Some(reason) = pass.nongeneric {
@@ -3700,11 +3378,18 @@ fn reconstruct<const N: usize>(
         return Ok(Attempt::Declined(format!("verification: {reason}")));
     };
     // ---- The independent check against the modular elimination (H1).
+    // The passes are over: their lane accumulators (`unknowns` x 73 bytes
+    // each, one per admitted worker) and buffers go before the check takes
+    // its own accumulators (`unknowns` x 9 bytes each, at most one per
+    // worker), so the check stays within the bytes admitted for the passes
+    // (Review E4 L3).
+    drop(sampler);
+    drop(buffers);
     let modular_started = Instant::now();
     let point = [exact.point[0], exact.point.get(1).copied().unwrap_or(0)];
     let modular = match check_modular(
         unknowns,
-        &|acc, target| state.expand_following(acc, target, follow),
+        &|acc, target| state.expand(acc, target),
         &|column| format!("{:?}", state.keys[column as usize]),
         &support,
         &lifted,
@@ -3744,15 +3429,13 @@ fn reconstruct<const N: usize>(
             true,
         ))
     })?;
-    // Guards: the irreducible factors of every nonconstant denominator (an
-    // envelope's; a sector search's rules keep their denominators, which
-    // the level loop guards itself, as for its exact rules).
+    // Guards: the irreducible factors of every nonconstant denominator.
     let mut seen: HashSet<&CoefficientPolynomial> = HashSet::new();
     let denominators: Vec<&CoefficientPolynomial> = coefficients
         .iter()
         .flatten()
         .map(|c| &c.denominator)
-        .filter(|d| purpose == Purpose::Envelope && !d.is_constant() && seen.insert(d))
+        .filter(|d| !d.is_constant() && seen.insert(d))
         .collect();
     let factored = par_map(workers, denominators.len(), cx.check, &|i| denominators[i].factor())?;
     let mut guard_table = GuardTable::default();
@@ -3806,29 +3489,13 @@ fn reconstruct<const N: usize>(
         timing.reconstruct_secs,
         guard_table.bases.len(),
     ))?;
-    let reconstructed = match purpose {
-        Purpose::Envelope => format!("{} primes, {} points", used_primes.len(), timing.points),
-        Purpose::Sector => format!(
-            "{} rules onto {} leaves, {zero_slots} of {slots} functions zero, in {}; {} primes, {} points in {} passes ({concurrent} at once, {:.1} s; probe {probe_secs:.1} s, {probe_passes} passes, Thiele lengths {}), reconstruction {:.1} s, estimated {fr_secs:.0} s after {spent:.1} s against the exact replay's {:.0} s",
-            pivots.len(),
-            support.distinct,
-            names.join("/"),
-            used_primes.len(),
-            timing.points,
-            timing.passes,
-            timing.pass_secs,
-            if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
-            timing.reconstruct_secs,
-            cost.exact_build,
-        ),
-    };
     Ok(Attempt::Rules(Replayed {
         pivots,
         guard_bases: guard_table.bases,
         rows: program.leads.len(),
         depths: program.levels.len(),
         helpers: helpers.load(Atomic::Acquire),
-        reconstructed: Some(reconstructed),
+        reconstructed: Some(format!("{} primes, {} points", used_primes.len(), timing.points)),
     }))
 }
 
@@ -3931,12 +3598,21 @@ mod tests {
         assert_eq!((n, d), (vec![0, 1], vec![1, 1]));
     }
 
+    /// The probe's lines pushed on four threads take exactly the pushes of
+    /// the sequential loop, and more than one thread pushed them (Review E4
+    /// L7: on a private helper count, `HELPER_POOL`, so that no other test
+    /// holds its helpers; the first chunk's thread waits, at most a minute,
+    /// until another thread takes a chunk, so the check does not depend on
+    /// the host's load).
     #[test]
     fn the_probes_lines_on_several_threads_take_the_sequential_pushes() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        super::super::HELPER_POOL.set(Some((&COUNT, 8)));
         let z = Zp { q: q1() };
         let mut draw = Draw(11);
-        // Rational functions of degrees 0 to 5 over 3 to 4, by slot.
-        let slots = 600;
+        // Rational functions of degrees 0 to 5 over 3 to 4, by slot: 6
+        // chunks of probed lines.
+        let slots = 12 * PUSH_CHUNK;
         let coefficients: Vec<(Vec<u64>, Vec<u64>)> = (0..slots)
             .map(|s| {
                 let num = (0..=s % 6).map(|_| draw.fresh(z.q, &[])).collect();
@@ -3967,13 +3643,32 @@ mod tests {
                     }
                 }
             }
-            push_lines(&mut parallel, &probe, &points, z, 4, &|| Ok(())).unwrap();
+            let threads: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
+            let taken = |_: usize| {
+                let me = std::thread::current().id();
+                let first = {
+                    let mut seen = threads.lock().unwrap();
+                    seen.insert(me);
+                    seen.len() == 1
+                };
+                if first {
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while threads.lock().unwrap().len() < 2 && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            push_lines_observed(&mut parallel, &probe, &points, z, 4, &|| Ok(()), &taken).unwrap();
+            let threads = threads.into_inner().unwrap().len();
+            assert!(threads > 1, "the lines were pushed on {threads} thread");
+            assert_eq!(COUNT.load(Atomic::Acquire), 0, "every helper returned its thread");
         }
         for (a, b) in sequential.iter().zip(&parallel) {
             assert_eq!((&a.nodes, &a.a, a.agreed, a.skipped), (&b.nodes, &b.a, b.agreed, b.skipped));
         }
         assert!(sequential.iter().all(Thiele::converged));
         assert!(sequential.iter().any(|t| t.points() > 8));
+        super::super::HELPER_POOL.set(None);
     }
 
     #[test]
@@ -4671,7 +4366,7 @@ mod tests {
             cols: Vec::new(),
             levels: Vec::new(),
             level_work: Vec::new(),
-            expand_at: Vec::new(),
+            position: Vec::new(),
             sources: Vec::new(),
             terms_start: vec![0],
             terms: Vec::new(),
@@ -4729,8 +4424,6 @@ mod tests {
                 check: &|| Ok(()),
                 accs: Mutex::new(Vec::new()),
                 helpers: &helpers,
-                concurrent: 1,
-                spare: Mutex::new(Vec::new()),
             };
             let ran = AtomicUsize::new(0);
             sampler.run(3_000, 16, &Flags::default(), &|_, _| {
@@ -4807,7 +4500,7 @@ mod tests {
     #[test]
     fn the_cost_model_limits_by_the_exact_replay_its_downstream_replays_and_memory() {
         let cores = 16.0 * EFFICIENCY;
-        let small = Cost::new(Purpose::Envelope, 16, 16, 10_000_000, (10_000, 10), 1_000_000, 1_000_000_000, 28_000_000_000);
+        let small = Cost::new(16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert!((small.exact_build - (1e7 * EXACT_CPU_PER_WORK / cores + 1e6 * INSERT_PER_TERM)).abs() < 1e-9);
         assert!(!small.memory_forced);
         let saved = |leaves: f64| REPLAYS * REPLAY_PER_TERM_LEAF * (1e6 * leaves - 1e4);
@@ -4822,74 +4515,35 @@ mod tests {
         assert!(small.limit_reason(1, 1e9).ends_with("the exact replay's"));
         // An exact replay beyond the cap still has its downstream savings
         // counted, up to the cap (Review E2b-r2 M1).
-        let large = Cost::new(Purpose::Envelope, 16, 16, 1_000_000_000, (10_000, 10), 1_000_000, 1_000_000_000, 28_000_000_000);
+        let large = Cost::new(16, 16, 1_000_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert!(large.exact_build > SPECULATIVE_SECS);
         assert!((large.limit(100_000, 1e4) - (large.exact_build + SPECULATIVE_SECS)).abs() < 1e-9);
         assert!((large.limit(1, 1e4) - (large.exact_build + saved(1.0))).abs() < 1e-9);
         assert!(large.limit_reason(100_000, 1e4).contains("the cap for its downstream savings"));
         assert_eq!(large.limit(1, 1e9), large.exact_build);
         // Beyond 85% of the ceiling the exact replay would not fit.
-        let forced = Cost::new(Purpose::Envelope, 16, 16, 10_000_000, (10_000, 10), 40_000_000, 1_000_000_000, 28_000_000_000);
+        let forced = Cost::new(16, 16, 10_000_000, 40_000_000, 1_000_000_000, 28_000_000_000);
         assert!(forced.memory_forced);
         assert_eq!(forced.limit(1, 1.0), FORCED_SECS);
         assert!(forced.limit_reason(1, 1.0).contains("would not fit"));
         // A pass, and the points priced: two primes' grids and the
         // verification's.
         let pass = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / cores + 100.0 * PASS_PER_DEPTH;
-        assert!((small.pass(1e9, 1e8, 100, 1) - pass).abs() < 1e-9);
+        assert!((small.pass(1e9, 1e8, 100) - pass).abs() < 1e-9);
         // Passes on fewer structural workers cost more; the exact replay
         // keeps the fit's.
-        let narrow = Cost::new(Purpose::Envelope, 16, 4, 10_000_000, (10_000, 10), 1_000_000, 1_000_000_000, 28_000_000_000);
+        let narrow = Cost::new(16, 4, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert_eq!(narrow.exact_build, small.exact_build);
         let pass4 = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / (4.0 * EFFICIENCY) + 100.0 * PASS_PER_DEPTH;
-        assert!((narrow.pass(1e9, 1e8, 100, 1) - pass4).abs() < 1e-9);
-        // A sector search (E4): its exact replay is at least the depth
-        // model's, which a deep formation's work does not see; its passes
-        // run several at once without a depth's threads; its rules save no
-        // downstream replays.
-        let shape = (12_579, 140);
-        let sector = Cost::new(Purpose::Sector, 16, 16, 10_000_000, shape, 1_000_000, 1_000_000_000, 28_000_000_000);
-        assert!((sector_exact_secs(12_579, 140) - sector.exact_build).abs() < 1e-9);
-        let fitted = (SECTOR_EXACT_LOG + SECTOR_EXACT_ROWS * 12_579f64.ln() + SECTOR_EXACT_DEPTHS * 140f64.ln()).exp();
-        assert!((250.0..350.0).contains(&fitted), "{fitted}");
-        assert!((sector.exact_build - fitted).abs() < 1e-9 && fitted > small.exact_build);
-        let shallow = Cost::new(Purpose::Sector, 16, 16, 10_000_000, (2_000, 10), 1_000_000, 1_000_000_000, 28_000_000_000);
-        assert_eq!(shallow.exact_build, small.exact_build);
-        assert_eq!(sector.downstream(100_000, 1e4), 0.0);
-        assert_eq!(sector.limit(100_000, 1e4), sector.exact_build);
-        assert!(sector.limit_reason(100_000, 1e4).ends_with("the exact replay's"));
-        let at_once = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / (16.0 * CONCURRENT_EFFICIENCY);
-        assert!((sector.pass(1e9, 1e8, 100, 16) - at_once).abs() < 1e-9);
-        // On a deep formation the depths' threads cost more than the
-        // passes at once lose.
-        assert!(sector.pass(1e8, 1e7, 100, 16) < sector.pass(1e8, 1e7, 100, 1));
-        // A sector search prices more primes and its functions'
-        // reconstruction (E4); an envelope keeps E2b's estimate.
-        assert_eq!((small.primes(), sector.primes()), (PRIMES_ESTIMATE, SECTOR_PRIMES_ESTIMATE));
-        assert_eq!(small.reconstruction(1e4, 1_000), 0.0);
-        assert!((sector.reconstruction(1e4, 1_000) - 1e7 * RECONSTRUCT_PER_FUNCTION_POINT).abs() < 1e-12);
-        // The gate: D2603's deepest formation (12,579 rows, 140 depths:
-        // 788 s) passes its estimate, its 36-depth one (2,705 rows: 1.7 s)
-        // does not; without SECTOR_AUTO (the default) none does.
-        assert!(sector_exact_secs(12_579, 140) >= SECTOR_MIN_EXACT_SECS);
-        assert!(sector_exact_secs(2_705, 36) < SECTOR_MIN_EXACT_SECS);
-        TEST_SECTOR_GATE.set(None);
-        let (min_secs, share) = sector_gate();
-        assert_eq!(share, SECTOR_PROBE_SHARE);
-        if SECTOR_AUTO {
-            assert_eq!(min_secs, SECTOR_MIN_EXACT_SECS);
-        } else {
-            assert!(min_secs.is_infinite() && sector_exact_secs(1 << 20, 1 << 12) < min_secs);
-        }
+        assert!((narrow.pass(1e9, 1e8, 100) - pass4).abs() < 1e-9);
         // The structural workers: what fits beside the fixed bytes, at least
         // one, at most the fit's.
         assert_eq!(structural_workers(16, 100, 10, 1_000), 16);
         assert_eq!(structural_workers(16, 100, 100, 1_000), 9);
         assert_eq!(structural_workers(16, 2_000, 100, 1_000), 1);
-        assert_eq!(points_for([10, 4], false, 2), 2 * 12 * 5 + 2 * LANES);
-        assert_eq!(points_for([4, 10], false, 2), 2 * 12 * 5 + 2 * LANES);
-        assert_eq!(points_for([10, 1], true, 2), 2 * 12 + 2 * LANES);
-        assert_eq!(points_for([10, 4], false, 4), 4 * 12 * 5 + 2 * LANES);
+        assert_eq!(points_for([10, 4], false), 2 * 12 * 5 + 2 * LANES);
+        assert_eq!(points_for([4, 10], false), 2 * 12 * 5 + 2 * LANES);
+        assert_eq!(points_for([10, 1], true), 2 * 12 + 2 * LANES);
     }
 
     /// A target without a nonzero coefficient is the rule `target = 0`; a

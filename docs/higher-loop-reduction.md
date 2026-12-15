@@ -271,7 +271,9 @@ are free, and its threads start more as threads come free while they have
 work for them; a helper returns its thread when it ends.
 
 or `envelope declined, the closure reduces the targets: <reason>`, plus
-`envelope widened from ...`, `envelope not widened from ...` and
+`envelope widened from ...`, `envelope not widened from ...` (which ends with
+the outside leaves by (lines, dots, rank), e.g. `; outside by (lines, dots,
+rank): (8, 1, 0) x 22, (9, 1, 0) x 18, ...`) and
 `envelope: N leaves inside its box kept as masters without a sector search`
 where they apply. The reduction identity and native checkpoint stage keys carry
 `envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters][,per-sector][,outliers=<targets>,<per_mille>,<equations>]`
@@ -559,7 +561,10 @@ the three below is an invalid-input error.
   every pivot: a depth's wall time follows its heaviest rows, which the
   probe's targets need too, so forming only theirs saved nothing on D2603.
   The probe declines as soon as the estimate from its lengths so far exceeds
-  the limit. Once the probe takes the reconstruction, a second discovery
+  the limit. Its Thiele lines (up to 16,384, each push O(length) modular
+  inversions) are pushed on the admitted workers in chunks of 128
+  (`reconstruct::push_lines`), each line taking the pass's points in order,
+  so the probed lengths are a sequential loop's. Once the probe takes the reconstruction, a second discovery
   pass finds the other targets' leaves, and the first prime samples every
   target again; when the probe covered every target, the first prime reuses
   its points. A taken reconstruction declines once it has run `3F + 60 s`,
@@ -815,7 +820,10 @@ column in the sector solver's order (bubble permutations included).
   system across its cases, so a case that only another case's seeds reach
   is a residual here, where RustRed's search and the one-step search reach
   it: an extra master unless a later search gives it a rule (a larger basis
-  of exact relations). On `D2603` (run `D2603-e3`) the 8 searches that took
+  of exact relations). The summary then adds `, k of the n unreached cases'
+  balls overlap the ball of a case not taken whole (the union might reach
+  them)` for the unreached cases whose balls share seeds with such a ball
+  (Review E4 L6). On `D2603` (run `D2603-e3`) the 8 searches that took
   the union after a case was left unreached spent 1,245.8 s eliminating,
   809.9 s of it in one 25-case search of 285,400 rows, and reached no
   further case. When no case is reached, every case's whole ball is taken,
@@ -845,73 +853,18 @@ column in the sector solver's order (bubble permutations included).
   rules come first, in the order of the cases. These rules are exact
   identities of the family, but they may reach a case RustRed's search leaves
   as a residual (more rows), and their right-hand sides need not be RustRed's.
-* Where that exact replay is deep, the cases' rules are reconstructed over
-  F_p instead (E4; `envelope::reconstruct::sector_rules`, the envelope's
-  reconstruction below and its switch `RUSTFLOW_ENVELOPE_RECONSTRUCT`). The
-  formation is compiled and replayed modulo primes, each reached case
-  expanded through the structural pivots alone (the pivots of the previous
-  bullets: not the subsectors', nor those at integrals the level loop has
-  rules for), and each case's rule is rebuilt directly onto the columns that
-  expansion reaches: the sector's columns without a pivot, the subsectors'
-  integrals and the integrals the level loop has rules for. These are the
-  exact rules substituted into one another, onto the same columns; the
-  lifts are checked at fresh points and against the modular elimination's
-  own expansion (`IncrementalEnvelope::expand_following`). Only the cases'
-  rules are emitted, so the level loop has no tail rule to substitute and no
-  tail integral to search. The exact replay is priced at least
-  `exp(-17.73) x rows^0.77 x depths^3.27` s (`reconstruct::sector_exact_secs`),
-  fitted to D2603's 168 searches on 16 workers (run `D2603-e3fix`; their
-  formation work misses the growth of the rational functions down a chain);
-  no downstream replays are counted. `force` tries the reconstruction on
-  every search; `auto` does not try it (`SECTOR_AUTO`, see below), and
-  with `SECTOR_AUTO` set it tries it only where that estimate is at least
-  20 s (`SECTOR_MIN_EXACT_SECS`). A sector
-  formation's depths are mostly too light to spread over threads (below
-  200,000 pivot entries a depth runs on one thread), so its passes run
-  several at once instead, each on one thread with its own buffers
-  (`Sampler::passes`), as many as fit structurally beside the
-  reconstruction's fixed bytes (fewer when the process's resident memory
-  admits fewer), priced `(4.4e-8 s x W + 1.2e-7 s x X_t) / (0.5 x K)` a pass
-  for `K` at once. The estimate prices four primes and `1.1e-7` s per
-  function and point for the reconstruction proper, and counts what the
-  attempt has spent: the probe's passes run one at a time on one thread, so
-  the probe declines once that time and the rest's estimate exceed the
-  exact replay's, or once it has spent a quarter of it
-  (`SECTOR_PROBE_SHARE`). The probe's Thiele lines (up to 16,384, each push
-  O(length) modular inversions) are pushed on the workers
-  (`reconstruct::push_lines`): on one thread they made its passes 4 to 7 s
-  on D2603's formations of about 9,000 rows. A reconstruction that declines leaves the search
-  to the exact replay (the summary says `F_p reconstruction declined after
-  t s: ..., exact rows t' s`, `t'` the exact replay's own time), or
-  declines the search where that replay would not fit. Its rules carry no
-  guard factors: the level loop guards their denominators (`convert_raw`)
-  as it does the exact rules'.
-
-  On D2603 (16 workers, widenings 2, runs `D2603-e4` and the exact-only
-  `D2603-e4ref`) the first version, gated at 35 depths and 1,500 rows with
-  two primes priced and neither the probe nor the reconstruction counted,
-  lost: its eleven reconstructions took 266 s against estimates of 1 to
-  14 s (probes of 1 to 24 s, 3 to 5 primes, reconstructions of 0.2 to
-  18 s), and six declines cost 33 to 148 s before their exact replays, four
-  of them because the deepest formations' rules reach Thiele lengths beyond
-  160 in ε (117 and 119 depths). Over the 137 searches both runs share, the
-  sector searches took 1,246 s against the exact replay's 306 s. The
-  exact replays the reconstruction meets there are cheaper than the first
-  estimate's work suggests (0.2 to 84 s), and its passes must sample the
-  deepest chains' full ε degree, so the calibrated `auto` leaves most of
-  them to the exact replay.
-
-  With that calibration (and the probe's lines pushed on the workers) the
-  sector searches of D2603 took 1,478 s against the exact replay's 1,289 s
-  over the same 169 searches (runs `D2603-e4c5`, `D2603-e4ref`): ten
-  probes declined after 5 to 34 s each (110 s), and the two
-  reconstructions taken took 19 s and 65 s against exact replays of 5.5 s
-  and 54 s, whose estimates (22 s and 99 s) were too high. The 670 s
-  replay of the deepest formation (12,579 rows, 140 depths) declined after
-  34 s at Thiele lengths of at least 147 in ε. On D0434 none of the three
-  tried won either. No sector reconstruction has beaten the exact replay,
-  so `auto` leaves every sector search to it (`SECTOR_AUTO` is off) and the
-  reconstruction stays available with `force`.
+* Tried and rejected (E4, removed in E5b; tag `radical2/e4-sector-fp`):
+  reconstructing the cases' rules over F_p instead of this exact replay,
+  through the envelope's reconstruction below. On D2603 (16 workers,
+  widenings 2) its sector searches took 1,478 s against the exact replay's
+  1,289 s over the same 169 searches, even calibrated (runs `D2603-e4c5` and
+  `D2603-e4ref`; the first version 1,246 s against 306 s over 137 shared
+  searches); on D0434 three of eight attempts were taken and five declined
+  after 28 to 99 s each. The searches worth speeding up are deep, narrow
+  chains, and their rules reach Thiele lengths in ε of at least 147 on the
+  140-depth formation, against the cap of 160 (`MAX_THIELE`). The levers
+  there are fewer such searches (a larger envelope box) or shallower
+  formations.
 * Anything else declines: a row that leaves the sector's nonzero subsectors,
   an exact row that leaves its modular formation, or a disagreement with the
   modular image. RustRed's own search then runs, and the stage line says why
@@ -921,11 +874,8 @@ column in the sector solver's order (bubble permutations included).
 Every such search reports `parallel sector search: C cases, S seeds, R rows
 (s seeds and r rows taken in k steps, every case reached at radius d of D, E
 eliminated, U unknowns, P pivots, O row operations, X% in parallel), H cases
-reached; elimination T s[, exact rows T s (n rows, d depths)]`, or `, F_p
-reconstruction T s (n rows, d depths; c rules onto l leaves, z of f functions
-zero, in eps/eta; k primes, N points in p passes (K at once, t s; probe t s),
-reconstruction t s, estimated F s against the exact replay's X s)` for
-reconstructed rules, where S and R count the whole union; a search that left cases unreached says `s seeds and
+reached; elimination T s[, exact rows T s (n rows, d depths)]`, where S and R
+count the whole union; a search that left cases unreached says `s seeds and
 r rows taken in k steps, u cases unreached with their own balls of radius D
 taken` instead. Its
 `SectorReduced` event carries the union's seeds and rows (the extent RustRed's

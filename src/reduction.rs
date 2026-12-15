@@ -1101,9 +1101,13 @@ impl ReductionBackend for SampledBackend<'_> {
 /// in RustRed coordinates (successful fixed rays, four-line generic domains,
 /// and numeric batch outcomes, including proved rule-free subsets) under one
 /// per-session byte budget. Each caller converts them with its own family's
-/// parameter map, and every hit returns exactly what the replaced search
-/// would return. Flattened rules are keyed by the typed family, so families
-/// whose symbols print identically never share converted rules.
+/// parameter map, and every hit returns an exact outcome: what the search
+/// returned when its outcome was stored. A fresh parallel sector search
+/// leaves the tail pivots the level loop already has rules for to those
+/// rules (`has_rule`, Review E3 M3), so it can return fewer tail rules than
+/// a stored outcome; such a batch is never stored, and either outcome is
+/// exact (Review E4 L8). Flattened rules are keyed by the typed family, so
+/// families whose symbols print identically never share converted rules.
 pub struct ReductionSession<'a> {
     backend: &'a dyn ReductionBackend,
     families: std::sync::Mutex<BTreeMap<String, Vec<(IntegralFamily, Reduction)>>>,

@@ -603,7 +603,12 @@ fn proof_planning_declines_absurd_rows_at_once() {
     let started = std::time::Instant::now();
     let mut telemetry = proof::ProofTelemetry::default();
     let admitted = proof::admit(&case.program, &bounds, &mut telemetry, u128::MAX, &ok).unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_millis(5));
+    // Planning these rows (about 16 million primes each) would take minutes;
+    // declining at once takes microseconds in a release build and a few
+    // milliseconds in a dev build. A second leaves room for a loaded host
+    // (Review E4 M2: the former 5 ms bound failed in every dev-profile run).
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(1), "declined after {elapsed:?}");
     assert_eq!(admitted, Err(Decline::Proof));
     assert_eq!(telemetry.work, u128::MAX);
     for bits in [f64::INFINITY, f64::NAN, 4096.0 * 62.0] {
