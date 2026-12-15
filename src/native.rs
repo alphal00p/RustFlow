@@ -492,11 +492,15 @@ where
 /// cases the bank left uncovered (four-loop `D186`: no parallel sector
 /// search at all; screening its cases before the bank instead sent 93
 /// batches of up to 108,624 rows to `reduce_sector`, 33+ minutes instead of
-/// 50 s).
+/// 50 s). A sector with a case that `keeps` (a target the envelope left
+/// as a rank outlier, which no box reduced) is never skipped: its cases get
+/// the parametric search they would get without an envelope (Review E2a
+/// M3).
 fn parametric_skips<const N: usize>(
     enabled: bool,
     batch_size: usize,
     remaining: &[([bool; N], Vec<CoordinateCase<N>>)],
+    mut keeps: impl FnMut(&CoordinateCase<N>) -> bool,
     mut sort: impl FnMut(&[bool; N], &mut Vec<CoordinateCase<N>>) -> Result<()>,
     mut crosses: impl FnMut(&[bool; N], &[CoordinateCase<N>]) -> bool,
 ) -> Result<BTreeSet<[bool; N]>> {
@@ -506,7 +510,7 @@ fn parametric_skips<const N: usize>(
     }
     let batch_size = batch_size.max(1);
     for (sector, cases) in remaining {
-        let crossed = if cases.is_empty() {
+        let crossed = if cases.is_empty() || cases.iter().any(&mut keeps) {
             false
         } else if cases.len() <= batch_size {
             crosses(sector, cases)
@@ -703,9 +707,10 @@ fn envelope_pool(helpers: usize) -> Option<&'static rayon::ThreadPool> {
 /// cache, their integrals count as searched, and the leaves with a nonzero
 /// coefficient replace the targets as the level loop's first frontier. A
 /// declined envelope changes nothing: the closure reduces the targets.
-/// Returns whether the envelope reduced the targets (`false` when it
-/// declined), which decides whether the level loop sees only its leftover
-/// leaves ([`parametric_skips`]).
+/// Returns the targets it left to the level loop as rank outliers if the
+/// envelope reduced the targets (`None` when it declined), which decides
+/// whether the level loop sees only its leftover leaves and which of its
+/// sectors keep their parametric search ([`parametric_skips`]).
 ///
 /// An extension of an earlier graph (a raw restart, e.g. the derivatives of
 /// a graph's targets) keeps every rule and searched master it holds; the
@@ -731,7 +736,7 @@ fn bounded_closure<const N: usize>(
     workers: usize,
     bank: Option<&symmetry::Bank>,
     context: &RunContext,
-) -> Result<bool> {
+) -> Result<Option<BTreeSet<[i16; N]>>> {
     let started = std::time::Instant::now();
     let targets = pending
         .iter()
@@ -866,13 +871,14 @@ fn bounded_closure<const N: usize>(
         &runtime,
         &|name| context.emit(Progress::Stage { name }),
     )?;
-    match outcome {
+    let left = match outcome {
         envelope::Outcome::Reduced {
             batch,
             guard_bases,
             rule_guards,
             leaves,
             interior,
+            left,
             summary,
         } => {
             let mut batch = batch;
@@ -976,6 +982,7 @@ fn bounded_closure<const N: usize>(
                     started.elapsed().as_secs_f64()
                 ),
             })?;
+            left
         }
         envelope::Outcome::Declined(reason) => {
             context.emit(Progress::Stage {
@@ -984,10 +991,10 @@ fn bounded_closure<const N: usize>(
                     started.elapsed().as_secs_f64()
                 ),
             })?;
-            return Ok(false);
+            return Ok(None);
         }
-    }
-    Ok(true)
+    };
+    Ok(Some(left.into_iter().collect()))
 }
 /// The rule set of `symmetry_rules` in stage keys; `false` keeps the keys of
 /// runs without symmetry rules unchanged.
@@ -2084,14 +2091,16 @@ fn solve<const N: usize>(
     let phase = std::time::Instant::now();
     // Whether a bounded envelope reduced the targets first: the level search
     // below then sees only its leftover leaves. A declined envelope leaves
-    // the whole problem to the level loop, as without an envelope.
+    // the whole problem to the level loop, as without an envelope. The
+    // targets it left as rank outliers keep their sectors' parametric search.
     let mut envelope_ran = false;
+    let mut outliers: BTreeSet<[i16; N]> = BTreeSet::new();
     if let Some(envelope_options) = &options.envelope
         && cuts.is_none()
         && seed.is_none()
         && provider.is_none()
     {
-        envelope_ran = bounded_closure::<N>(
+        let ran = bounded_closure::<N>(
             envelope_options,
             &sources,
             original,
@@ -2123,6 +2132,8 @@ fn solve<const N: usize>(
             symmetry_bank.as_ref(),
             context,
         )?;
+        envelope_ran = ran.is_some();
+        outliers = ran.unwrap_or_default();
     }
     times.envelope_ms = phase.elapsed().as_millis();
     let mut provider_calls = 0usize;
@@ -2466,6 +2477,10 @@ fn solve<const N: usize>(
                 envelope_ran && options.parametric_rules && sector_rows > 0,
                 options.max_sector_batch,
                 &remaining,
+                |case| {
+                    let powers: [i16; N] = std::array::from_fn(|i| case.integral().powers()[i].value());
+                    outliers.contains(&powers)
+                },
                 |sector, cases| {
                     sort_job_cases(&job_order(sector)?, cases);
                     Ok(())

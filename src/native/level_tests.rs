@@ -631,29 +631,37 @@ fn parametric_skips_screen_job_ordered_batches_only_when_enabled() {
         cases.iter().map(|case| case.integral().powers()[0].value()).sum::<i16>() >= 5
     };
     // Disabled: nothing is sorted, screened or skipped.
-    let skipped = parametric_skips(false, 2, &remaining, sort, crosses).unwrap();
+    let skipped = parametric_skips(false, 2, &remaining, |_| false, sort, crosses).unwrap();
     assert!(skipped.is_empty());
     assert!(screened.borrow().is_empty() && sorted.borrow().is_empty());
     // Enabled.
-    let skipped = parametric_skips(true, 2, &remaining, sort, crosses).unwrap();
+    let skipped = parametric_skips(true, 2, &remaining, |_| false, sort, crosses).unwrap();
     assert_eq!(skipped, BTreeSet::from([a, c]));
     assert_eq!(*sorted.borrow(), vec![c, e]);
     assert!(screened.borrow().iter().all(|(sector, len)| *sector != d && *len <= 2));
     // Unsorted, the large sector `c` would not cross.
-    let unsorted = parametric_skips(true, 2, &remaining, |_, _| Ok(()), crosses).unwrap();
+    let unsorted = parametric_skips(true, 2, &remaining, |_| false, |_, _| Ok(()), crosses).unwrap();
     assert_eq!(unsorted, BTreeSet::from([a]));
     // A batch size of zero is one case per batch, as no batch is empty.
-    let single = parametric_skips(true, 0, &remaining, sort, crosses).unwrap();
+    let single = parametric_skips(true, 0, &remaining, |_| false, sort, crosses).unwrap();
     assert_eq!(single, BTreeSet::from([a]));
     // A failing job order is reported.
     let failing = parametric_skips(
         true,
         2,
         &remaining,
+        |_| false,
         |_, _| Err(Error::Reduction("order".into())),
         crosses,
     );
     assert!(matches!(failing, Err(Error::Reduction(_))));
+    // Review E2a M3: a sector holding a rank outlier the envelope left
+    // (here `c`'s [4, 1]) keeps its parametric search, unscreened.
+    screened.borrow_mut().clear();
+    let outlier = case(4, 1);
+    let kept = parametric_skips(true, 2, &remaining, |case| *case == outlier, sort, crosses).unwrap();
+    assert_eq!(kept, BTreeSet::from([a]));
+    assert!(screened.borrow().iter().all(|(sector, _)| *sector != c));
 }
 
 /// Review D5 L-4: the job loop and `parametric_skips` sort a sector's cases
@@ -693,6 +701,7 @@ fn the_screen_and_the_job_loop_cut_the_same_batches() {
         true,
         3,
         &[(sector, cases)],
+        |_| false,
         |_, cases| {
             sort_job_cases(&order, cases);
             Ok(())

@@ -1299,6 +1299,7 @@ fn a_rank1_masters_check_leaks_no_rank_into_later_rounds() {
         max_equations: 3_000_000,
         masters: true,
         per_sector: true,
+        ..Default::default()
     };
     let scalar_box = |stages: &[String]| {
         stages
@@ -1353,6 +1354,7 @@ fn a_rank1_masters_check_leaks_no_rank_into_later_rounds() {
         max_equations: 3_000_000,
         masters: false,
         per_sector: false,
+        ..Default::default()
     };
     let (fresh, _) = reductions(&family, &requested, fresh_box);
     for (index, target) in second.iter().enumerate() {
@@ -1377,4 +1379,71 @@ fn a_rank1_masters_check_leaks_no_rank_into_later_rounds() {
             );
         }
     }
+}
+
+/// The equations a widening stage reports for the next box
+/// (`... the next box has E equations`).
+fn next_box(stage: &str) -> u128 {
+    let at = stage.find("the next box has ").expect("a next box") + "the next box has ".len();
+    stage[at..].split(' ').next().unwrap().parse().unwrap()
+}
+
+/// E2a: a widening is counted as it will be eliminated, with its symmetry
+/// routes. A widened box exactly at `max_equations` is taken and eliminated
+/// without the envelope being declined (`D0434::part0` counted 2,574,125
+/// equations unrouted, took the box, and declined the whole envelope when it
+/// came to 3,568,250 routed); one equation lower, it is not taken, the box
+/// before it stands and the run reduces like the closure. The count is the
+/// widened box's seed rows exactly (its seeds times the source rows, as
+/// eliminated); its route rows come on top (`max_equations`), so the box at
+/// the bound eliminates route rows and still is not declined (Review E2a
+/// L5).
+#[test]
+fn a_routed_widening_is_counted_with_its_routes_and_never_declines() {
+    // The equal-mass sunrise's dotted top-sector masters lie on the face of
+    // these targets' box (`a_leaf_on_the_box_boundary_widens_the_envelope_once`).
+    let targets = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -1, 0])];
+    let backend = RustRedBackend { symmetry_rules: true, ..Default::default() };
+    let options = |max_equations: usize| EnvelopeOptions {
+        dots: 0,
+        rank: 0,
+        widenings: 1,
+        per_sector: true,
+        max_equations,
+        ..Default::default()
+    };
+    // Each run on its own family, so that none extends another's kept box.
+    let generous = assert_like_the_closure(&equal_sunrise(37), &targets, &backend, options(3_000_000));
+    assert!(generous.iter().any(|s| s.starts_with("envelope: symmetry routing")), "{generous:?}");
+    let widened = generous
+        .iter()
+        .find(|s| s.starts_with("envelope widened"))
+        .unwrap_or_else(|| panic!("no widening: {generous:?}"));
+    let equations = next_box(widened);
+    let exact = assert_like_the_closure(&equal_sunrise(41), &targets, &backend, options(equations as usize));
+    assert!(exact.iter().any(|s| s.starts_with("envelope widened")), "{exact:?}");
+    assert_eq!(box_counts(&exact), box_counts(&generous), "{exact:?}");
+    let below = assert_like_the_closure(&equal_sunrise(43), &targets, &backend, options(equations as usize - 1));
+    let refused = below
+        .iter()
+        .find(|s| s.starts_with("envelope not widened"))
+        .unwrap_or_else(|| panic!("widened: {below:?}"));
+    assert_eq!(next_box(refused), equations, "{below:?}");
+    assert!(box_counts(&below).0 < box_counts(&generous).0, "{below:?}");
+    let number_before = |stages: &[String], word: &str| -> u128 {
+        let line = stages.iter().rfind(|s| s.starts_with("envelope dots")).expect("a box");
+        let at = line.find(word).unwrap_or_else(|| panic!("{word} in {line}"));
+        line[..at].trim_end().rsplit(' ').next().unwrap().replace(',', "").parse().unwrap()
+    };
+    for stages in [&generous, &exact, &below] {
+        assert!(!stages.iter().any(|s| s.starts_with("envelope declined")), "{stages:?}");
+    }
+    // The widened box at the bound: its seed rows are the count, and its
+    // route rows come on top of `max_equations` without declining it.
+    let seeds = box_counts(&exact).0 as u128;
+    let per_seed = equations / seeds;
+    assert!(per_seed > 0 && per_seed * seeds == equations, "{equations} equations over {seeds} seeds: {exact:?}");
+    assert_eq!(next_box(widened) % (box_counts(&generous).0 as u128), 0, "{generous:?}");
+    assert!(number_before(&exact, " route rows") > 0, "{exact:?}");
+    assert!(number_before(&exact, " equations (") >= equations, "{exact:?}");
 }

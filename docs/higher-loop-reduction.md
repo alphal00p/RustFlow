@@ -262,7 +262,8 @@ or `envelope declined, the closure reduces the targets: <reason>`, plus
 `envelope widened from ...`, `envelope not widened from ...` and
 `envelope: N leaves inside its box kept as masters without a sector search`
 where they apply. The reduction identity and native checkpoint stage keys carry
-`envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters][,per-sector]`.
+`envelope-v1=<dots>,<rank>,<widenings>,<max_equations>[,masters][,per-sector][,outliers=<targets>,<per_mille>,<equations>]`
+(the outlier thresholds below only when they differ from their defaults).
 
 Eliminated boxes are kept between the calls of one process, up to 1 GiB of
 them (least recently used out first; a 2,057,880-row box of D2302 holds about
@@ -293,6 +294,27 @@ inside another governed wait. The exact replay checks for cancellation before
 every row and every 64 subtractions of a row.
 
 With `per_sector`, every sector has its own bounds on dots and rank:
+* the first box bounds each sector by the most dots and the most rank of the
+  targets in it and in its supersectors, plus `dots` and `rank`
+  (`tight_budgets`), raised along symmetry routes to the routed sectors'
+  representatives, instead of every target's bounds in every sector;
+* a few targets of a rank above the others would raise every sector below
+  them to their rank (`D0434` part0: one rank-4 target of 711 makes 724,325
+  equations, which the others need 264,225 of). Tier by tier from the top
+  rank (while it is at least 2), a tier is left to the level loop if it and
+  the tiers left before are at most `outlier_targets` targets (default 8), or
+  `outlier_per_mille` per mille of them (default 20) if that is more, some
+  target remains, and the box without it either fits `max_equations` where
+  the box with it does not, or has at most half the equations of a box of at
+  least `outlier_equations` (default 400,000); `outlier_targets` and
+  `outlier_per_mille` both 0 leave no target. The call prints `envelope: N of
+  M targets, of rank R and more, e.g. ..., are left to the level loop: the box
+  of the others has E equations, of all F, of these alone A`. A left target
+  gets no rule and stays pending; its sector keeps its parametric search,
+  which the envelope's leftover leaves skip on sectors whose batches go to
+  the parallel sector search (`parametric_skips`, below), so the level loop
+  reduces it as without an envelope (test
+  `a_rank_outlier_left_to_the_level_loop_keeps_its_parametric_search`);
 * a box is widened only in the sectors of the leaves outside it or on a
   nonzero face of it, in any sector, and in their subsectors, each as far as
   its leaves need (the leaf one dot or one rank inside). A sector's rows reach
@@ -313,11 +335,28 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   rectangles outside the box are eliminated, on top of the box's pivots; the
   check prints `envelope: checking its N leaves one dot above each, at its own
   rank (E equations, M new in S sectors) before keeping any as masters`.
+  A check that leaves more leaves outside its box than the box before it
+  left outside its own is not taken (`D2603` part0: 72 leaves outside before
+  the check and 104 after, most of them with two dots, which the level loop
+  would search with their derivatives in every later round): its extension
+  is rolled back (`IncrementalEnvelope::rollback`: its pivots, rows, seeds,
+  route rows and the columns it introduced go, and the capacity they grew is
+  released), the leaves before it are the call's leaves, and those of them
+  that the check's reduction leaves too, inside its box and off its faces,
+  are kept as masters; the box kept for later calls is the box before the
+  check (`envelope: masters check not taken: ...; the check is undone, and K
+  of the L leaves before it are kept as masters`);
   Rows of supersectors' seeds can reach a leaf too, so this check is a
   weaker, conservative filter, not equivalent to the global check: a leaf
   that the global check box would reduce through a supersector's rows may be
   kept as a master. That only enlarges the basis; reductions and flows stay
   exact;
+* a widening or check is counted as it will be eliminated: its bounds are
+  raised along the routes before its seed rows are counted, and one whose
+  seed rows exceed `max_equations`, or whose extension declines (rows
+  reaching outside the sectors, routes past `max_routes`), is not taken: its
+  extension is rolled back and the box before it stands. Only the first box
+  declines the envelope;
 * every later box eliminates only its new seeds' rows on top of the pivots of
   the box before, and a later call starts from a kept box inside its own box
   (over a subset of its sectors, within its bounds: `envelope: extending a box
@@ -359,8 +398,10 @@ where `k = T(k)` is the census's exact transport: every term of `T(k)` must
 lie strictly below `k` in the order of `k`'s sector, inside the box's nonzero
 sectors, with a coefficient whose denominator is a constant (the route rows
 are evaluated at the box's modular point like any row). The new terms are
-routed in turn, which ends because the order is well founded; more than
-`max_equations` route rows decline the envelope. An integral without such a
+routed in turn, which ends because the order is well founded. `max_equations`
+bounds a box's seed rows; its route rows come on top, at most `max_equations`
+more (`max_routes`): more decline the first box, and a widening or check
+whose routes outgrow them is not taken. An integral without such a
 route keeps no row: it is a leaf the level loop searches (with its own
 symmetry rules), and it is never kept as a master by the `masters` check, nor
 counted as a leaf outside or on the face of the box. A route row's lead is `k`
@@ -531,6 +572,14 @@ reached; elimination T s[, exact rows T s (n rows, d depths)]`, its
 `SectorReduced` event carries the same seeds, rows, exact rows and times, and
 the phase line counts `parallel_sectors=`. `RUSTFLOW_PARALLEL_SECTOR_ROWS`
 sets the threshold (`0` or `off`: never).
+
+When a bounded envelope reduced the targets, the level loop sees only its
+leftover leaves, and a sector whose job batches (cut as the job loop cuts
+them) would go to the parallel sector search skips RustRed's parametric
+search, whose sequential ray and generic-domain searches burn minutes per
+call on five-loop boundary sectors (`parametric_skips`). Without an
+envelope, or when it declined, nothing skips. A sector holding a target the
+envelope left as a rank outlier never skips: no box reduced that target.
 
 The four-loop graphs never reach the threshold (D186's and D187's largest
 searches have 12,656 and 15,456 rows), so their level loops are RustRed's.

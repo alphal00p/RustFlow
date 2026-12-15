@@ -180,6 +180,12 @@ pub struct EnvelopeOptions {
     /// sectors.
     pub widenings: u8,
     /// A box with more equations than this is declined (the closure runs).
+    /// Equations are seed rows (seeds times source rows); with symmetry
+    /// routes a box also holds one route row per routed integral it meets,
+    /// at most `max_equations` more, which decline the box only past that
+    /// (`per_sector`: a widening or check is then not taken). A widening or
+    /// check whose seed rows exceed it is not taken; only the first box
+    /// declines the envelope.
     pub max_equations: usize,
     /// Solve the final box once more with one more dot, and keep the leaves
     /// strictly inside it (on no nonzero face, in any sector) that were
@@ -198,6 +204,23 @@ pub struct EnvelopeOptions {
     /// (its intermediate pivots) may differ. Off by default; off, the
     /// identity is unchanged.
     pub per_sector: bool,
+    /// Rank outliers (`per_sector`): a tier of targets of the top rank (at
+    /// least 2) is left to the level loop, tier by tier, when the tiers
+    /// left are at most `outlier_targets` targets, or `outlier_per_mille`
+    /// per mille of the targets if that is more, some target remains, and
+    /// the box without the tier either fits `max_equations` where the box
+    /// with it does not, or has at most half the equations of a box of at
+    /// least `outlier_equations`. A few targets of a rank above the others
+    /// raise every sector below them to it (`D0434::part0`: 1 rank-4 target
+    /// of 711 raises its box from 264,200 equations to 724,325). The
+    /// defaults (8, 20 and 400,000) are E2a's; `outlier_targets` and
+    /// `outlier_per_mille` both 0 leave no target. Other values enter the
+    /// identity.
+    pub outlier_targets: usize,
+    /// See `outlier_targets`.
+    pub outlier_per_mille: usize,
+    /// See `outlier_targets`.
+    pub outlier_equations: usize,
 }
 impl Default for EnvelopeOptions {
     fn default() -> Self {
@@ -208,6 +231,9 @@ impl Default for EnvelopeOptions {
             max_equations: 8_000_000,
             masters: false,
             per_sector: false,
+            outlier_targets: 8,
+            outlier_per_mille: 20,
+            outlier_equations: 400_000,
         }
     }
 }
@@ -223,6 +249,11 @@ impl EnvelopeOptions {
         }
         if self.per_sector {
             tag.push_str(",per-sector");
+        }
+        let defaults = Self::default();
+        let outliers = (self.outlier_targets, self.outlier_per_mille, self.outlier_equations);
+        if outliers != (defaults.outlier_targets, defaults.outlier_per_mille, defaults.outlier_equations) {
+            tag.push_str(&format!(",outliers={},{},{}", outliers.0, outliers.1, outliers.2));
         }
         tag
     }
