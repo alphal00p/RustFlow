@@ -704,6 +704,43 @@ impl Thiele {
 }
 
 /// Thiele through `points` in order: the fraction, if it converged.
+/// Push `points` (abscissa and the values by slot), in order, onto every
+/// unconverged line of `lines`, line `i` taking slot `probe[i]`, the lines
+/// in chunks on up to `workers` threads ([`par_map`]): a push costs
+/// O(length) modular inversions, and a probe follows up to [`PROBE_SLOTS`]
+/// lines (E4: on one thread its passes took 4 to 7 s on D2603's sector
+/// formations of about 9,000 rows, most of it here). Each line sees the
+/// pushes a sequential loop gives it.
+fn push_lines(
+    lines: &mut [Thiele],
+    probe: &[usize],
+    points: &[(u64, &[u64])],
+    z: Zp,
+    workers: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<()> {
+    const CHUNK: usize = 128;
+    let n = lines.len().min(probe.len());
+    if n == 0 || points.is_empty() {
+        return Ok(());
+    }
+    let shared = Shared::new(&mut lines[..n]);
+    par_map(workers, n.div_ceil(CHUNK), check, &|c| {
+        let range = c * CHUNK..((c + 1) * CHUNK).min(n);
+        // SAFETY: each chunk of lines is pushed by the one thread that
+        // took its index.
+        let chunk = unsafe { shared.range_mut(range.clone()) };
+        for (line, &s) in chunk.iter_mut().zip(&probe[range]) {
+            for &(x, values) in points {
+                if !line.converged() {
+                    line.push(z, x, values[s]);
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
 fn thiele(z: Zp, points: impl IntoIterator<Item = (u64, u64)>) -> Option<Thiele> {
     let mut t = Thiele::default();
     for (x, y) in points {
@@ -3248,19 +3285,18 @@ fn reconstruct<const N: usize>(
         if probe_passes == 1 && grid.samples.is_empty() {
             return Ok(Attempt::Declined("the first probe pass failed at every point".into()));
         }
-        for &key in &keys {
-            let Some(values) = grid.samples.get(&key) else { continue };
-            for p in 0..n_params {
-                if key[1 - p] != 0 && !univariate {
-                    continue;
-                }
-                let x = grid.values[p][usize::from(key[p])];
-                for (line, &s) in lines[p].iter_mut().zip(&probe) {
-                    if !line.converged() {
-                        line.push(grid.z, x, values[s]);
-                    }
-                }
-            }
+        // Each line takes the pass's points on it in order, the lines on
+        // the workers ([`push_lines`]).
+        for p in 0..n_params {
+            let on_line: Vec<(u64, &[u64])> = keys
+                .iter()
+                .filter(|key| univariate || key[1 - p] == 0)
+                .filter_map(|key| {
+                    let values = grid.samples.get(key)?;
+                    Some((grid.values[p][usize::from(key[p])], values.as_slice()))
+                })
+                .collect();
+            push_lines(&mut lines[p], &probe, &on_line, grid.z, workers, cx.check)?;
         }
         for p in 0..n_params {
             converged[p] = lines[p].iter().all(Thiele::converged);
@@ -3878,6 +3914,51 @@ mod tests {
         // x^2 / (x^2 + x): the common factor x goes.
         let (n, d) = univariate(z, &[0, 0, 1], &[0, 1, 1], 1..).rational(z);
         assert_eq!((n, d), (vec![0, 1], vec![1, 1]));
+    }
+
+    #[test]
+    fn the_probes_lines_on_several_threads_take_the_sequential_pushes() {
+        let z = Zp { q: q1() };
+        let mut draw = Draw(11);
+        // Rational functions of degrees 0 to 5 over 3 to 4, by slot.
+        let slots = 600;
+        let coefficients: Vec<(Vec<u64>, Vec<u64>)> = (0..slots)
+            .map(|s| {
+                let num = (0..=s % 6).map(|_| draw.fresh(z.q, &[])).collect();
+                let den = (0..=3 + s % 2).map(|_| draw.fresh(z.q, &[])).collect();
+                (num, den)
+            })
+            .collect();
+        let eval = |c: &[u64], x: u64| c.iter().rev().fold(0, |acc, &a| z.add(z.mul(acc, x), a));
+        let probe: Vec<usize> = (0..slots).step_by(2).collect();
+        let mut sequential = vec![Thiele::default(); probe.len()];
+        let mut parallel = vec![Thiele::default(); probe.len()];
+        for _pass in 0..3 {
+            let xs: Vec<u64> = (0..LANES).map(|_| draw.fresh(z.q, &[])).collect();
+            let values: Vec<Vec<u64>> = xs
+                .iter()
+                .map(|&x| {
+                    coefficients
+                        .iter()
+                        .map(|(n, d)| z.mul(eval(n, x), z.inv(eval(d, x))))
+                        .collect()
+                })
+                .collect();
+            let points: Vec<(u64, &[u64])> = xs.iter().zip(&values).map(|(&x, v)| (x, v.as_slice())).collect();
+            for &(x, values) in &points {
+                for (line, &s) in sequential.iter_mut().zip(&probe) {
+                    if !line.converged() {
+                        line.push(z, x, values[s]);
+                    }
+                }
+            }
+            push_lines(&mut parallel, &probe, &points, z, 4, &|| Ok(())).unwrap();
+        }
+        for (a, b) in sequential.iter().zip(&parallel) {
+            assert_eq!((&a.nodes, &a.a, a.agreed, a.skipped), (&b.nodes, &b.a, b.agreed, b.skipped));
+        }
+        assert!(sequential.iter().all(Thiele::converged));
+        assert!(sequential.iter().any(|t| t.points() > 8));
     }
 
     #[test]

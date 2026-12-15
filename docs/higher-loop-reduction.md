@@ -875,7 +875,10 @@ column in the sector solver's order (bubble permutations included).
   attempt has spent: the probe's passes run one at a time on one thread, so
   the probe declines once that time and the rest's estimate exceed the
   exact replay's, or once it has spent a quarter of it
-  (`SECTOR_PROBE_SHARE`). A reconstruction that declines leaves the search
+  (`SECTOR_PROBE_SHARE`). The probe's Thiele lines (up to 16,384, each push
+  O(length) modular inversions) are pushed on the workers
+  (`reconstruct::push_lines`): on one thread they made its passes 4 to 7 s
+  on D2603's formations of about 9,000 rows. A reconstruction that declines leaves the search
   to the exact replay (the summary says `F_p reconstruction declined after
   t s: ..., exact rows t' s`, `t'` the exact replay's own time), or
   declines the search where that replay would not fit. Its rules carry no
