@@ -858,25 +858,43 @@ column in the sector solver's order (bubble permutations included).
   lifts are checked at fresh points and against the modular elimination's
   own expansion (`IncrementalEnvelope::expand_following`). Only the cases'
   rules are emitted, so the level loop has no tail rule to substitute and no
-  tail integral to search. `auto` tries it on a formation of at least 35
-  depths and 1,500 rows (`reconstruct::SECTOR_MIN_DEPTHS`,
-  `SECTOR_MIN_ROWS`): on D2603 (run `D2603-e3fix`) the 129 searches below
-  that replayed in 11.6 s in all, the 39 deeper ones (2,705 rows and more)
-  in 1,520 s, one of them (12,579 rows, 140 depths) in 788 s. The exact
-  replay is then priced at least `exp(-17.73) x rows^0.77 x depths^3.27` s,
-  fitted to those 168 searches on 16 workers (their formation work misses
-  the growth of the rational functions down a chain); no downstream replays
-  are counted. A sector formation's depths are mostly too light to spread
-  over threads (below 200,000 pivot entries a depth runs on one thread), so
-  its passes run several at once instead, each on one thread with its own
-  buffers (`Sampler::passes`), as many as fit structurally beside the
+  tail integral to search. The exact replay is priced at least
+  `exp(-17.73) x rows^0.77 x depths^3.27` s (`reconstruct::sector_exact_secs`),
+  fitted to D2603's 168 searches on 16 workers (run `D2603-e3fix`; their
+  formation work misses the growth of the rational functions down a chain);
+  no downstream replays are counted. `auto` tries the reconstruction only
+  where that estimate is at least 20 s (`SECTOR_MIN_EXACT_SECS`). A sector
+  formation's depths are mostly too light to spread over threads (below
+  200,000 pivot entries a depth runs on one thread), so its passes run
+  several at once instead, each on one thread with its own buffers
+  (`Sampler::passes`), as many as fit structurally beside the
   reconstruction's fixed bytes (fewer when the process's resident memory
-  admits fewer), priced `(4.4e-8 s x W + 1.2e-7 s x X_t) / (0.7 x K)` a pass
-  for `K` at once. A reconstruction that declines leaves the search to the
-  exact replay (the summary says `F_p reconstruction declined after t s:
-  ...`), or declines the search where that replay would not fit. Its rules
-  carry no guard factors: the level loop guards their denominators
-  (`convert_raw`) as it does the exact rules'.
+  admits fewer), priced `(4.4e-8 s x W + 1.2e-7 s x X_t) / (0.5 x K)` a pass
+  for `K` at once. The estimate prices four primes and `1.1e-7` s per
+  function and point for the reconstruction proper, and counts what the
+  attempt has spent: the probe's passes run one at a time on one thread, so
+  the probe declines once that time and the rest's estimate exceed the
+  exact replay's, or once it has spent a quarter of it
+  (`SECTOR_PROBE_SHARE`). A reconstruction that declines leaves the search
+  to the exact replay (the summary says `F_p reconstruction declined after
+  t s: ..., exact rows t' s`, `t'` the exact replay's own time), or
+  declines the search where that replay would not fit. Its rules carry no
+  guard factors: the level loop guards their denominators (`convert_raw`)
+  as it does the exact rules'.
+
+  On D2603 (16 workers, widenings 2, runs `D2603-e4` and the exact-only
+  `D2603-e4ref`) the first version, gated at 35 depths and 1,500 rows with
+  two primes priced and neither the probe nor the reconstruction counted,
+  lost: its eleven reconstructions took 266 s against estimates of 1 to
+  14 s (probes of 1 to 24 s, 3 to 5 primes, reconstructions of 0.2 to
+  18 s), and six declines cost 33 to 148 s before their exact replays, four
+  of them because the deepest formations' rules reach Thiele lengths beyond
+  160 in ε (117 and 119 depths). Over the 137 searches both runs share, the
+  sector searches took 1,246 s against the exact replay's 306 s. The
+  exact replays the reconstruction meets there are cheaper than the first
+  estimate's work suggests (0.2 to 84 s), and its passes must sample the
+  deepest chains' full ε degree, so the calibrated `auto` leaves most of
+  them to the exact replay.
 * Anything else declines: a row that leaves the sector's nonzero subsectors,
   an exact row that leaves its modular formation, or a disagreement with the
   modular image. RustRed's own search then runs, and the stage line says why

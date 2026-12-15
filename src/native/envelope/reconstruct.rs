@@ -55,15 +55,21 @@
 //! When it runs ([`exact_or_reconstructed`], `RUSTFLOW_ENVELOPE_RECONSTRUCT`
 //! = `auto`, the default): on a box whose exact replay is expensive (at least
 //! [`MIN_STRUCTURAL`] structural pivots or [`MIN_WORK`] formation work), or
-//! on a sector search whose formation is deep (at least
-//! [`SECTOR_MIN_DEPTHS`] depths and [`SECTOR_MIN_ROWS`] rows), with one or
-//! two parameters. A probe samples one line in each parameter
-//! (points that become the first prime's grid), which gives the Thiele
-//! lengths; the reconstruction is taken when its estimate is within its
-//! limit ([`Cost`]): the exact replay's estimate (formation work and the
-//! insertion of its rules), plus the symbolic graph's replays of those rules
-//! that it saves up to a cap, or a larger cap when the exact replay's
-//! estimated memory exceeds what the process may hold. Every estimate is
+//! on a sector search whose exact replay is estimated at
+//! [`SECTOR_MIN_EXACT_SECS`] or more, with one or two parameters. A probe
+//! samples one line in each parameter (points that become the first
+//! prime's grid), which gives the Thiele lengths; the reconstruction is
+//! taken when its estimate is within its limit ([`Cost`]): the exact
+//! replay's estimate (formation work and the insertion of its rules), plus
+//! the symbolic graph's replays of those rules that it saves up to a cap,
+//! or a larger cap when the exact replay's estimated memory exceeds what
+//! the process may hold. A sector search's estimate also prices
+//! [`SECTOR_PRIMES_ESTIMATE`] primes and the reconstruction of its
+//! functions, and counts the time the attempt has spent: its probe passes
+//! run one at a time on one thread, so its probe declines once that time
+//! and the rest's estimate exceed the limit, or once it has spent
+//! [`SECTOR_PROBE_SHARE`] of the limit (E4: on D2603 its probes cost 1 to
+//! 148 s against exact replays of 1 to 140 s). Every estimate is
 //! structural, so runs decide alike; only the runtime safety nets (the
 //! wall-clock budget of a taken reconstruction and the admission of its
 //! workers and samples by the process's resident memory) are not, and they
@@ -89,12 +95,17 @@ const CHECK: usize = 2;
 /// it forms them in well under a second.
 pub(super) const MIN_STRUCTURAL: usize = 5_000;
 pub(super) const MIN_WORK: u64 = 5_000_000;
-/// `auto` tries a sector search's reconstruction from this many formation
-/// depths and rows on ([`Purpose::Sector`]): below either its exact replay
-/// takes seconds at most (on D2603 the 129 searches of fewer than 35 depths
-/// took 11.6 s in all, the 39 deeper ones, of 2,705 rows and more, 1,520 s).
-pub(super) const SECTOR_MIN_DEPTHS: usize = 35;
-pub(super) const SECTOR_MIN_ROWS: usize = 1_500;
+/// `auto` tries a sector search's reconstruction ([`Purpose::Sector`]) only
+/// where its exact replay is estimated ([`sector_exact_secs`]) at this many
+/// seconds or more: its fixed costs (the program, the prime data, the
+/// discovery and the probe's passes) took 1 to 30 s on D2603's formations
+/// of 36 to 85 depths, whose exact replays took 0.2 to 36 s, and every one
+/// of the eleven it took there cost more than the exact replay (E4: 266 s
+/// against an estimated 105 s).
+pub(super) const SECTOR_MIN_EXACT_SECS: f64 = 20.0;
+/// The share of its limit a sector search's probe may spend before it
+/// declines (`auto`): the time it would lose against the exact replay.
+pub(super) const SECTOR_PROBE_SHARE: f64 = 0.25;
 
 /// The longest Thiele fraction in either parameter.
 const MAX_THIELE: usize = 160;
@@ -118,6 +129,10 @@ const TAIL_MARGIN: u32 = 24;
 
 /// The share of the fit's workers either path keeps busy.
 const EFFICIENCY: f64 = 0.7;
+/// The share of the fit's workers a sector search's passes keep busy when
+/// several run at once, each on one thread (D2603: its passes ran 1.1 to 2
+/// times slower than [`EFFICIENCY`] priced them, E4).
+const CONCURRENT_EFFICIENCY: f64 = 0.5;
 /// The exact replay: CPU seconds per unit of formation work, and wall
 /// seconds per structural term of the insertion that follows it (D0247
 /// part0: 16 s for 6.62 M terms).
@@ -157,8 +172,14 @@ const PASS_PER_DEPTH: f64 = 9.5e-3;
 const SECTOR_EXACT_LOG: f64 = -17.73;
 const SECTOR_EXACT_ROWS: f64 = 0.77;
 const SECTOR_EXACT_DEPTHS: f64 = 3.27;
-/// The primes a reconstruction is priced at.
+/// The primes a reconstruction is priced at; a sector search's, whose deep
+/// formations' rules have larger coefficients (D2603: 3 to 5 primes, E4).
 const PRIMES_ESTIMATE: usize = 2;
+const SECTOR_PRIMES_ESTIMATE: usize = 4;
+/// A sector search's reconstruction of its functions from their samples
+/// (Thiele, CRT and Wang's lifts) on 16 workers, in seconds per function
+/// and point: 0.7e-7 to 1.1e-7 on D2603's eleven (E4).
+const RECONSTRUCT_PER_FUNCTION_POINT: f64 = 1.1e-7;
 /// The reconstruction is taken when its estimate is at most the exact
 /// replay's; up to this many seconds when the downstream replays it saves
 /// make up the difference; and up to [`FORCED_SECS`] when the exact replay
@@ -204,6 +225,9 @@ thread_local! {
     pub(super) static TEST_TAIL_SHARE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     /// The exact replay counts as not fitting in memory on this thread.
     pub(super) static TEST_MEMORY_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The sector gate ([`SECTOR_MIN_EXACT_SECS`]) and probe share
+    /// ([`SECTOR_PROBE_SHARE`]) on this thread.
+    pub(super) static TEST_SECTOR_GATE: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
     /// Exact replays (`exact_pivots`) this thread's envelopes ran.
     pub(super) static EXACT_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -224,6 +248,16 @@ fn tail_share() -> f64 {
         return share;
     }
     TAIL_SHARE
+}
+
+/// The sector gate and probe share ([`SECTOR_MIN_EXACT_SECS`],
+/// [`SECTOR_PROBE_SHARE`]).
+fn sector_gate() -> (f64, f64) {
+    #[cfg(test)]
+    if let Some(gate) = TEST_SECTOR_GATE.with(|c| c.get()) {
+        return gate;
+    }
+    (SECTOR_MIN_EXACT_SECS, SECTOR_PROBE_SHARE)
 }
 
 /// Faults the tests inject on the calling thread.
@@ -2286,7 +2320,7 @@ impl Cost {
         let cores = |workers: usize| (workers.max(1) as f64 * EFFICIENCY).max(1.0);
         let mut exact_build = work as f64 * EXACT_CPU_PER_WORK / cores(workers) + structural_terms as f64 * INSERT_PER_TERM;
         if purpose == Purpose::Sector {
-            exact_build = exact_build.max(Self::sector_exact(shape.0, shape.1));
+            exact_build = exact_build.max(sector_exact_secs(shape.0, shape.1));
         }
         let exact_bytes = state_bytes as f64 + structural_terms as f64 * EXACT_BYTES_PER_TERM;
         Cost {
@@ -2297,13 +2331,6 @@ impl Cost {
             exact_bytes,
             memory_forced: exact_bytes > EXACT_MEMORY_SHARE * ceiling as f64 || test_memory_forced(),
         }
-    }
-
-    /// A sector search's exact replay of a formation of `rows` rows over
-    /// `depths` depths ([`SECTOR_EXACT_LOG`]).
-    fn sector_exact(rows: usize, depths: usize) -> f64 {
-        (SECTOR_EXACT_LOG + SECTOR_EXACT_ROWS * (rows.max(1) as f64).ln() + SECTOR_EXACT_DEPTHS * (depths.max(1) as f64).ln())
-            .exp()
     }
 
     /// The downstream replays the reconstruction saves: the symbolic graph
@@ -2352,15 +2379,39 @@ impl Cost {
     /// its targets' expansion (eight points) over `depths` formation depths;
     /// with `concurrent` passes at once (above one), each on one thread,
     /// the wall time a pass adds: no depth starts threads, and
-    /// [`EFFICIENCY`] of the passes run.
+    /// [`CONCURRENT_EFFICIENCY`] of the passes run.
     fn pass(&self, form: f64, expand: f64, depths: usize, concurrent: usize) -> f64 {
         let cpu = form * FORM_CPU_PER_ENTRY + expand * EXPAND_CPU_PER_ENTRY;
         if concurrent > 1 {
-            cpu / (concurrent as f64 * EFFICIENCY).max(1.0)
+            cpu / (concurrent as f64 * CONCURRENT_EFFICIENCY).max(1.0)
         } else {
             cpu / self.pass_cores + depths as f64 * PASS_PER_DEPTH
         }
     }
+
+    /// The primes the reconstruction is priced at.
+    fn primes(&self) -> usize {
+        match self.purpose {
+            Purpose::Envelope => PRIMES_ESTIMATE,
+            Purpose::Sector => SECTOR_PRIMES_ESTIMATE,
+        }
+    }
+
+    /// The reconstruction of `functions` functions from `points` samples
+    /// each: priced for a sector search ([`RECONSTRUCT_PER_FUNCTION_POINT`]);
+    /// an envelope's estimate keeps E2b's calibration, its passes alone.
+    fn reconstruction(&self, functions: f64, points: usize) -> f64 {
+        match self.purpose {
+            Purpose::Envelope => 0.0,
+            Purpose::Sector => functions * points as f64 * RECONSTRUCT_PER_FUNCTION_POINT,
+        }
+    }
+}
+
+/// A sector search's exact replay of a formation of `rows` rows over
+/// `depths` depths, in wall seconds ([`SECTOR_EXACT_LOG`]).
+pub(super) fn sector_exact_secs(rows: usize, depths: usize) -> f64 {
+    (SECTOR_EXACT_LOG + SECTOR_EXACT_ROWS * (rows.max(1) as f64).ln() + SECTOR_EXACT_DEPTHS * (depths.max(1) as f64).ln()).exp()
 }
 
 /// The rows and depths of a formation (its rows in modular row order, each
@@ -2389,12 +2440,12 @@ fn structural_workers(workers: usize, fixed: usize, per_worker: usize, room: usi
 }
 
 /// The points a reconstruction whose probed Thiele lengths are `lengths`
-/// samples: [`PRIMES_ESTIMATE`] primes' grids ([`grid_size`]) and the
-/// verification's.
-fn points_for(lengths: [usize; 2], univariate: bool) -> usize {
+/// samples: `primes` primes' grids ([`grid_size`], [`Cost::primes`]) and
+/// the verification's.
+fn points_for(lengths: [usize; 2], univariate: bool, primes: usize) -> usize {
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let (no, ni) = grid_size(lengths[outer], lengths[1 - outer], univariate);
-    PRIMES_ESTIMATE * no * ni + 2 * LANES
+    primes * no * ni + 2 * LANES
 }
 
 #[cfg(test)]
@@ -2487,7 +2538,7 @@ pub(super) fn sector_rules<const N: usize>(
     formation: &BTreeMap<u32, Vec<u32>>,
     structural: &[bool],
     cases: &[[i16; N]],
-) -> Result<std::result::Result<(Replayed, Option<String>), String>> {
+) -> Result<std::result::Result<(Replayed, Option<(String, f64)>), String>> {
     let mode = mode()?;
     let mut note = None;
     if mode != Mode::Off {
@@ -2501,7 +2552,8 @@ pub(super) fn sector_rules<const N: usize>(
                         "the F_p reconstruction declined ({reason}) and the exact replay would not fit ({size})"
                     )));
                 }
-                note = Some(format!("F_p reconstruction declined after {:.2} s: {reason}", started.elapsed().as_secs_f64()));
+                let secs = started.elapsed().as_secs_f64();
+                note = Some((format!("F_p reconstruction declined after {secs:.2} s: {reason}"), secs));
             }
             Attempt::Skipped => {}
         }
@@ -2896,9 +2948,10 @@ fn reconstruct<const N: usize>(
         .map(|(lead, used)| used.iter().map(|&u| length(u) as u64).sum::<u64>() + length(*lead) as u64)
         .sum();
     let shape = formation_shape(state, formation);
+    let (sector_min_secs, sector_probe_share) = sector_gate();
     let small = match purpose {
         Purpose::Envelope => structural_pivots < MIN_STRUCTURAL && work < MIN_WORK,
-        Purpose::Sector => shape.0 < SECTOR_MIN_ROWS || shape.1 < SECTOR_MIN_DEPTHS,
+        Purpose::Sector => sector_exact_secs(shape.0, shape.1) < sector_min_secs,
     };
     if mode == Mode::Auto && small {
         return Ok(Attempt::Skipped);
@@ -3152,7 +3205,11 @@ fn reconstruct<const N: usize>(
     let mut lines: Vec<Vec<Thiele>> = (0..n_params).map(|_| vec![Thiele::default(); probe.len()]).collect();
     let mut converged = [false, univariate];
     let mut lengths = [0usize, if univariate { 1 } else { 0 }];
-    let estimate = |lengths: [usize; 2]| points_for(lengths, univariate).div_ceil(LANES) as f64 * pass_secs;
+    // The passes and the reconstruction of the points `lengths` take.
+    let estimate = |lengths: [usize; 2]| {
+        let points = points_for(lengths, univariate, cost.primes());
+        points.div_ceil(LANES) as f64 * pass_secs + cost.reconstruction(slots_estimate, points)
+    };
     let unbounded = Budget {
         started,
         secs: None,
@@ -3224,12 +3281,31 @@ fn reconstruct<const N: usize>(
                 cost.limit_reason(leaves, slots_estimate)
             )));
         }
+        // A sector search's probe runs on one thread: what it has spent
+        // counts against the exact replay (E4).
+        let spent = started.elapsed().as_secs_f64();
+        if mode != Mode::Force
+            && purpose == Purpose::Sector
+            && (spent + bound > limit_secs || spent > sector_probe_share * limit_secs)
+        {
+            return Ok(Attempt::Declined(format!(
+                "after {probe_passes} probe passes ({:.1} s, {spent:.1} s since it started) its Thiele lengths are at least {lengths:?} in {}, with at least {bound:.0} s to go, against its limit of {}",
+                probe_started.elapsed().as_secs_f64(),
+                names.join(", "),
+                cost.limit_reason(leaves, slots_estimate)
+            )));
+        }
     }
-    let fr_points = points_for(lengths, univariate);
+    let fr_points = points_for(lengths, univariate, cost.primes());
     let fr_secs = estimate(lengths);
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let probe_secs = probe_started.elapsed().as_secs_f64();
-    let taken = mode == Mode::Force || fr_secs <= limit_secs;
+    // A sector search's attempt so far counts (its probe declines alike).
+    let spent = match purpose {
+        Purpose::Envelope => 0.0,
+        Purpose::Sector => started.elapsed().as_secs_f64(),
+    };
+    let taken = mode == Mode::Force || spent + fr_secs <= limit_secs;
     (cx.stage)(format!(
         "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass); about {fr_points} points, estimated {fr_secs:.0} s against a limit of {}: {}",
         if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
@@ -3246,14 +3322,20 @@ fn reconstruct<const N: usize>(
     ))?;
     if !taken {
         return Ok(Attempt::Declined(format!(
-            "its estimate of {fr_secs:.0} s exceeds its limit of {}",
+            "its estimate of {fr_secs:.0} s{} exceeds its limit of {}",
+            if spent > 0.0 { format!(" after {spent:.1} s") } else { String::new() },
             cost.limit_reason(leaves, slots_estimate)
         )));
     }
-    // A safety net for an estimate the probe got badly wrong.
+    // A safety net for an estimate the probe got badly wrong; a sector
+    // search's slack is at most its limit.
+    let slack = match purpose {
+        Purpose::Envelope => BUDGET_SLACK_SECS,
+        Purpose::Sector => BUDGET_SLACK_SECS.min(limit_secs),
+    };
     let budget = Budget {
         started,
-        secs: (mode != Mode::Force).then_some(BUDGET_FACTOR * fr_secs + BUDGET_SLACK_SECS),
+        secs: (mode != Mode::Force).then_some(spent + BUDGET_FACTOR * fr_secs + slack),
     };
     let accs = prober.accs.into_inner().unwrap_or_else(|p| p.into_inner());
     // ---- The other targets' support.
@@ -3676,7 +3758,7 @@ fn reconstruct<const N: usize>(
     let reconstructed = match purpose {
         Purpose::Envelope => format!("{} primes, {} points", used_primes.len(), timing.points),
         Purpose::Sector => format!(
-            "{} rules onto {} leaves, {zero_slots} of {slots} functions zero, in {}; {} primes, {} points in {} passes ({concurrent} at once, {:.1} s; probe {probe_secs:.1} s), reconstruction {:.1} s, estimated {fr_secs:.0} s against the exact replay's {:.0} s",
+            "{} rules onto {} leaves, {zero_slots} of {slots} functions zero, in {}; {} primes, {} points in {} passes ({concurrent} at once, {:.1} s; probe {probe_secs:.1} s, {probe_passes} passes, Thiele lengths {}), reconstruction {:.1} s, estimated {fr_secs:.0} s after {spent:.1} s against the exact replay's {:.0} s",
             pivots.len(),
             support.distinct,
             names.join("/"),
@@ -3684,6 +3766,7 @@ fn reconstruct<const N: usize>(
             timing.points,
             timing.passes,
             timing.pass_secs,
+            if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
             timing.reconstruct_secs,
             cost.exact_build,
         ),
@@ -4670,6 +4753,7 @@ mod tests {
         // downstream replays.
         let shape = (12_579, 140);
         let sector = Cost::new(Purpose::Sector, 16, 16, 10_000_000, shape, 1_000_000, 1_000_000_000, 28_000_000_000);
+        assert!((sector_exact_secs(12_579, 140) - sector.exact_build).abs() < 1e-9);
         let fitted = (SECTOR_EXACT_LOG + SECTOR_EXACT_ROWS * 12_579f64.ln() + SECTOR_EXACT_DEPTHS * 140f64.ln()).exp();
         assert!((250.0..350.0).contains(&fitted), "{fitted}");
         assert!((sector.exact_build - fitted).abs() < 1e-9 && fitted > small.exact_build);
@@ -4678,17 +4762,29 @@ mod tests {
         assert_eq!(sector.downstream(100_000, 1e4), 0.0);
         assert_eq!(sector.limit(100_000, 1e4), sector.exact_build);
         assert!(sector.limit_reason(100_000, 1e4).ends_with("the exact replay's"));
-        let at_once = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / (16.0 * EFFICIENCY);
+        let at_once = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / (16.0 * CONCURRENT_EFFICIENCY);
         assert!((sector.pass(1e9, 1e8, 100, 16) - at_once).abs() < 1e-9);
-        assert!(sector.pass(1e9, 1e8, 100, 16) < sector.pass(1e9, 1e8, 100, 1));
+        // On a deep formation the depths' threads cost more than the
+        // passes at once lose.
+        assert!(sector.pass(1e8, 1e7, 100, 16) < sector.pass(1e8, 1e7, 100, 1));
+        // A sector search prices more primes and its functions'
+        // reconstruction (E4); an envelope keeps E2b's estimate.
+        assert_eq!((small.primes(), sector.primes()), (PRIMES_ESTIMATE, SECTOR_PRIMES_ESTIMATE));
+        assert_eq!(small.reconstruction(1e4, 1_000), 0.0);
+        assert!((sector.reconstruction(1e4, 1_000) - 1e7 * RECONSTRUCT_PER_FUNCTION_POINT).abs() < 1e-12);
+        // The gate: D2603's deepest formation (12,579 rows, 140 depths:
+        // 788 s) is tried, its 36-depth one (2,705 rows: 1.7 s) is not.
+        assert!(sector_exact_secs(12_579, 140) >= SECTOR_MIN_EXACT_SECS);
+        assert!(sector_exact_secs(2_705, 36) < SECTOR_MIN_EXACT_SECS);
         // The structural workers: what fits beside the fixed bytes, at least
         // one, at most the fit's.
         assert_eq!(structural_workers(16, 100, 10, 1_000), 16);
         assert_eq!(structural_workers(16, 100, 100, 1_000), 9);
         assert_eq!(structural_workers(16, 2_000, 100, 1_000), 1);
-        assert_eq!(points_for([10, 4], false), 2 * 12 * 5 + 2 * LANES);
-        assert_eq!(points_for([4, 10], false), 2 * 12 * 5 + 2 * LANES);
-        assert_eq!(points_for([10, 1], true), 2 * 12 + 2 * LANES);
+        assert_eq!(points_for([10, 4], false, 2), 2 * 12 * 5 + 2 * LANES);
+        assert_eq!(points_for([4, 10], false, 2), 2 * 12 * 5 + 2 * LANES);
+        assert_eq!(points_for([10, 1], true, 2), 2 * 12 + 2 * LANES);
+        assert_eq!(points_for([10, 4], false, 4), 4 * 12 * 5 + 2 * LANES);
     }
 
     /// A target without a nonzero coefficient is the rule `target = 0`; a

@@ -5545,9 +5545,9 @@ pub(super) struct SectorSearch<const N: usize> {
 /// another would replace it (and clear its frontier cache) and replay that
 /// pivot's whole formation for nothing (Review E3 M3: a 117-depth, 106.8 s
 /// replay on `D2603`). Where the F_p reconstruction is taken
-/// ([`reconstruct::sector_rules`]: by default on a formation of at least
-/// [`reconstruct::SECTOR_MIN_DEPTHS`] depths and
-/// [`reconstruct::SECTOR_MIN_ROWS`] rows whose estimate is within the exact
+/// ([`reconstruct::sector_rules`]: by default on a formation whose exact
+/// replay is estimated at [`reconstruct::SECTOR_MIN_EXACT_SECS`] or more
+/// and whose estimate, with what its probe spent, is within the exact
 /// replay's), only the cases' rules are emitted, each direct onto the
 /// columns the structural pivots lead to (the exact rules substituted into
 /// one another, the same leaves), and no exact replay runs (E4: on `D2603`
@@ -5819,10 +5819,13 @@ pub(super) fn reduce_sector<const N: usize>(
             );
         }
         None => {
-            if let Some(declined) = &declined {
+            // After a declined reconstruction, the exact replay's own time.
+            let mut own = exact.as_secs_f64();
+            if let Some((declined, secs)) = &declined {
                 let _ = write!(summary, ", {declined}");
+                own = (own - secs).max(0.0);
             }
-            let _ = write!(summary, ", exact rows {:.2} s ({replayed} rows, {depths} depths)", exact.as_secs_f64());
+            let _ = write!(summary, ", exact rows {own:.2} s ({replayed} rows, {depths} depths)");
         }
     }
     let reconstructed = reconstructed.is_some();
@@ -10248,9 +10251,10 @@ mod tests {
     }
 
     /// E4: a reconstruction that declines (here its check against the
-    /// modular elimination) leaves the search to the exact replay, which
-    /// gives its rules as with `off` and the summary says why; `auto` leaves
-    /// a shallow search to the exact replay without trying (no note).
+    /// modular elimination, or `auto`'s probe) leaves the search to the
+    /// exact replay, which gives its rules as with `off` and the summary
+    /// says why; `auto` leaves a search whose exact replay is cheap to it
+    /// without trying (no note).
     #[test]
     fn a_declined_or_untried_sector_reconstruction_runs_the_exact_replay() {
         use reconstruct::{Fault, Mode};
@@ -10280,7 +10284,23 @@ mod tests {
         same(&declined);
         let auto = sector_search_in(&sources, solver.ordering(), &cases, 3, Mode::Auto, None, &|_| false);
         assert!(!auto.reconstructed && !auto.summary.contains("F_p"), "{}", auto.summary);
-        assert!(auto.exact_trace_rows < reconstruct::SECTOR_MIN_ROWS, "{}", auto.summary);
+        // Its formation has at most as many depths as rows.
+        let rows = auto.exact_trace_rows;
+        assert!(reconstruct::sector_exact_secs(rows, rows) < reconstruct::SECTOR_MIN_EXACT_SECS, "{}", auto.summary);
         same(&auto);
+        // With the gate open, `auto`'s probe weighs the rest's estimate and
+        // what it spent against the exact replay's and declines (Review of
+        // the E4 benchmarks: its probes cost more than D2603's exact
+        // replays); the exact replay gives the rules, its own time apart.
+        reconstruct::EXACT_REPLAYS.set(0);
+        reconstruct::TEST_SECTOR_GATE.set(Some((0.0, 0.0)));
+        let probed = sector_search_in(&sources, solver.ordering(), &cases, 3, Mode::Auto, None, &|_| false);
+        reconstruct::TEST_SECTOR_GATE.set(None);
+        assert!(!probed.reconstructed, "{}", probed.summary);
+        assert!(probed.summary.contains(", F_p reconstruction declined after "), "{}", probed.summary);
+        assert!(probed.summary.contains(" probe passes ("), "{}", probed.summary);
+        assert!(probed.summary.contains(", exact rows "), "{}", probed.summary);
+        assert_eq!(reconstruct::EXACT_REPLAYS.get(), 1);
+        same(&probed);
     }
 }
