@@ -6451,61 +6451,48 @@ mod tests {
     /// scalar and descend in the solvers' order, and it reduces as the
     /// closure. A new leaf in a routed sector (`Rank1Fault::EscapeRouted`)
     /// would go to a sector search: the rank-first reduction is then not
-    /// taken and the dot check stands. Of a few target sets, the first whose
-    /// rank-first check is taken and emits rules is tested (one must: the
-    /// banana's dotted masters `[2, 2, 1, 1, 1, 1]` and `[3, 1, 1, 1, 1, 1]`
-    /// alone emit none).
+    /// taken and the dot check stands. For `[2, 2, 1, 1, 1, 1]` and
+    /// `[2, 2, 1, 1, 1, 0]` the check is taken and emits rules (the dotted
+    /// masters `[2, 2, 1, 1, 1, 1]` and `[3, 1, 1, 1, 1, 1]` alone emit none,
+    /// and sets with `[3, 2, 1, 1, 1, 1]` take minutes in the dev profile).
     #[test]
     fn rank_first_checks_route_symmetric_sectors_in_their_own_order() {
         let numerator = |p: &Vec<i16>| p.iter().any(|&n| n < 0);
         let banana = banana_family(5, -1);
-        let candidates: [&[&[i16]]; 4] = [
-            &[&[2, 2, 1, 1, 1, 1], &[3, 1, 1, 1, 1, 1], &[3, 2, 1, 1, 1, 1]],
-            &[&[2, 2, 1, 1, 1, 1], &[2, 2, 1, 1, 1, 0]],
-            &[&[3, 2, 1, 1, 1, 1], &[2, 2, 2, 1, 1, 1]],
-            &[&[4, 1, 1, 1, 1, 1]],
-        ];
-        let mut tried = Vec::new();
-        let mut tested = 0;
-        for (n, candidate) in candidates.iter().enumerate() {
-            let targets: Vec<crate::Integral> = candidate.iter().map(|t| banana_integral(5, t)).collect();
-            RANK1_ORDER.set(Some(Rank1Order::RankFirst));
-            RULES.with_borrow_mut(Vec::clear);
-            RANK_FIRST_AUDIT.set([0; 5]);
-            let round = rank1_round_with(&banana, &targets, 0, &Rational::from((1, 97 + 8 * n as i64)), true);
-            let (rules, audit) = (RULES.take(), RANK_FIRST_AUDIT.get());
-            RANK1_ORDER.set(None);
-            let summary = round.summary();
-            assert!(summary.contains("; symmetry-routed: ") && summary.contains("rank-1 check: "), "{summary}");
-            if !summary.contains("), taken") || rules.is_empty() {
-                tried.push((candidate.to_vec(), rules.len(), summary.to_string()));
-                continue;
-            }
-            assert!(summary.contains("; the rank-first state: "), "{summary}");
-            assert!(audit[0] >= 1 && audit[4] > 0, "rank-first states and their route rows: {audit:?}");
-            assert_eq!(audit[1..4], [0; 3], "scalar pivots with a numerator, structural numerators, routes: {audit:?}");
-            for (target, rhs, descends) in &rules {
-                assert!(!numerator(target) && !rhs.iter().any(numerator), "{target:?} -> {rhs:?}");
-                assert!(descends, "{target:?} -> {rhs:?}");
-            }
-            assert!(round.scalar(&targets));
-            round.assert_keeps_scalar_boxes();
-            // A new routed leaf: not taken, the dot check stands.
-            RANK1_ORDER.set(Some(Rank1Order::RankFirst));
-            RANK1_FAULT.set(Some(Rank1Fault::EscapeRouted));
-            let escaped = rank1_round_with(&banana, &targets, 0, &Rational::from((1, 101 + 8 * n as i64)), true);
-            RANK1_FAULT.set(None);
-            RANK1_ORDER.set(None);
-            assert!(
-                escaped.summary().contains(", not taken: 1 leaves the dot check does not reach would go to a sector search"),
-                "{}",
-                escaped.summary()
-            );
-            escaped.assert_keeps_scalar_boxes();
-            tested += 1;
-            break;
+        // A dotted target set whose closure the dev profile reduces in
+        // seconds (sets with a target of three dots on a line take minutes).
+        let targets: Vec<crate::Integral> =
+            [&[2, 2, 1, 1, 1, 1][..], &[2, 2, 1, 1, 1, 0]].iter().map(|t| banana_integral(5, t)).collect();
+        RANK1_ORDER.set(Some(Rank1Order::RankFirst));
+        RULES.with_borrow_mut(Vec::clear);
+        RANK_FIRST_AUDIT.set([0; 5]);
+        let round = rank1_round_with(&banana, &targets, 0, &Rational::from((1, 105)), true);
+        let (rules, audit) = (RULES.take(), RANK_FIRST_AUDIT.get());
+        RANK1_ORDER.set(None);
+        let summary = round.summary();
+        assert!(summary.contains("; symmetry-routed: ") && summary.contains("rank-1 check: "), "{summary}");
+        assert!(summary.contains("), taken") && !rules.is_empty(), "{summary}");
+        assert!(summary.contains("; the rank-first state: "), "{summary}");
+        assert!(audit[0] >= 1 && audit[4] > 0, "rank-first states and their route rows: {audit:?}");
+        assert_eq!(audit[1..4], [0; 3], "scalar pivots with a numerator, structural numerators, routes: {audit:?}");
+        for (target, rhs, descends) in &rules {
+            assert!(!numerator(target) && !rhs.iter().any(numerator), "{target:?} -> {rhs:?}");
+            assert!(descends, "{target:?} -> {rhs:?}");
         }
-        assert_eq!(tested, 1, "no candidate's rank-first check is taken with rules (targets, rules, summary): {tried:?}");
+        assert!(round.scalar(&targets));
+        round.assert_keeps_scalar_boxes();
+        // A new routed leaf: not taken, the dot check stands.
+        RANK1_ORDER.set(Some(Rank1Order::RankFirst));
+        RANK1_FAULT.set(Some(Rank1Fault::EscapeRouted));
+        let escaped = rank1_round_with(&banana, &targets, 0, &Rational::from((1, 109)), true);
+        RANK1_FAULT.set(None);
+        RANK1_ORDER.set(None);
+        assert!(
+            escaped.summary().contains(", not taken: 1 leaves the dot check does not reach would go to a sector search"),
+            "{}",
+            escaped.summary()
+        );
+        escaped.assert_keeps_scalar_boxes();
     }
 
     /// Review E1 L4: `RUSTFLOW_ENVELOPE_RANK1` takes `rank-first` (also
