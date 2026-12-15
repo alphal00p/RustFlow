@@ -862,8 +862,10 @@ column in the sector solver's order (bubble permutations included).
   `exp(-17.73) x rows^0.77 x depths^3.27` s (`reconstruct::sector_exact_secs`),
   fitted to D2603's 168 searches on 16 workers (run `D2603-e3fix`; their
   formation work misses the growth of the rational functions down a chain);
-  no downstream replays are counted. `auto` tries the reconstruction only
-  where that estimate is at least 20 s (`SECTOR_MIN_EXACT_SECS`). A sector
+  no downstream replays are counted. `force` tries the reconstruction on
+  every search; `auto` does not try it (`SECTOR_AUTO`, see below), and
+  with `SECTOR_AUTO` set it tries it only where that estimate is at least
+  20 s (`SECTOR_MIN_EXACT_SECS`). A sector
   formation's depths are mostly too light to spread over threads (below
   200,000 pivot entries a depth runs on one thread), so its passes run
   several at once instead, each on one thread with its own buffers
@@ -898,6 +900,18 @@ column in the sector solver's order (bubble permutations included).
   estimate's work suggests (0.2 to 84 s), and its passes must sample the
   deepest chains' full ε degree, so the calibrated `auto` leaves most of
   them to the exact replay.
+
+  With that calibration (and the probe's lines pushed on the workers) the
+  sector searches of D2603 took 1,478 s against the exact replay's 1,289 s
+  over the same 169 searches (runs `D2603-e4c5`, `D2603-e4ref`): ten
+  probes declined after 5 to 34 s each (110 s), and the two
+  reconstructions taken took 19 s and 65 s against exact replays of 5.5 s
+  and 54 s, whose estimates (22 s and 99 s) were too high. The 670 s
+  replay of the deepest formation (12,579 rows, 140 depths) declined after
+  34 s at Thiele lengths of at least 147 in ε. On D0434 none of the three
+  tried won either. No sector reconstruction has beaten the exact replay,
+  so `auto` leaves every sector search to it (`SECTOR_AUTO` is off) and the
+  reconstruction stays available with `force`.
 * Anything else declines: a row that leaves the sector's nonzero subsectors,
   an exact row that leaves its modular formation, or a disagreement with the
   modular image. RustRed's own search then runs, and the stage line says why

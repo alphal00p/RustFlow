@@ -56,7 +56,9 @@
 //! = `auto`, the default): on a box whose exact replay is expensive (at least
 //! [`MIN_STRUCTURAL`] structural pivots or [`MIN_WORK`] formation work), or
 //! on a sector search whose exact replay is estimated at
-//! [`SECTOR_MIN_EXACT_SECS`] or more, with one or two parameters. A probe
+//! [`SECTOR_MIN_EXACT_SECS`] or more when [`SECTOR_AUTO`] is set (it is
+//! not: no sector reconstruction has beaten the exact replay yet, E4), with
+//! one or two parameters. A probe
 //! samples one line in each parameter (points that become the first
 //! prime's grid), which gives the Thiele lengths; the reconstruction is
 //! taken when its estimate is within its limit ([`Cost`]): the exact
@@ -95,7 +97,18 @@ const CHECK: usize = 2;
 /// it forms them in well under a second.
 pub(super) const MIN_STRUCTURAL: usize = 5_000;
 pub(super) const MIN_WORK: u64 = 5_000_000;
-/// `auto` tries a sector search's reconstruction ([`Purpose::Sector`]) only
+/// Whether `auto` tries a sector search's reconstruction at all
+/// ([`Purpose::Sector`]; `force` always does). Not by default: on D2603
+/// (16 workers, widenings 2) the calibrated estimate below took two
+/// reconstructions, both slower than the exact replay (19 s against 5.5 s,
+/// 65 s against 54 s), and its ten probes that declined cost 5 to 34 s
+/// each; over the 169 searches the sector searches took 1,478 s against
+/// the exact replay's 1,289 s (runs `D2603-e4c5`, `D2603-e4ref`). The
+/// deepest formation (12,579 rows, 140 depths: a 670 s exact replay) has
+/// Thiele lengths of 147 and more in ε. On D0434 none of its three tries
+/// won either.
+pub(super) const SECTOR_AUTO: bool = false;
+/// With [`SECTOR_AUTO`], `auto` tries a sector search's reconstruction only
 /// where its exact replay is estimated ([`sector_exact_secs`]) at this many
 /// seconds or more: its fixed costs (the program, the prime data, the
 /// discovery and the probe's passes) took 1 to 30 s on D2603's formations
@@ -251,13 +264,15 @@ fn tail_share() -> f64 {
 }
 
 /// The sector gate and probe share ([`SECTOR_MIN_EXACT_SECS`],
-/// [`SECTOR_PROBE_SHARE`]).
+/// [`SECTOR_PROBE_SHARE`]); without [`SECTOR_AUTO`] no estimate passes the
+/// gate.
 fn sector_gate() -> (f64, f64) {
     #[cfg(test)]
     if let Some(gate) = TEST_SECTOR_GATE.with(|c| c.get()) {
         return gate;
     }
-    (SECTOR_MIN_EXACT_SECS, SECTOR_PROBE_SHARE)
+    let min_secs = if SECTOR_AUTO { SECTOR_MIN_EXACT_SECS } else { f64::INFINITY };
+    (min_secs, SECTOR_PROBE_SHARE)
 }
 
 /// Faults the tests inject on the calling thread.
@@ -4854,9 +4869,18 @@ mod tests {
         assert_eq!(small.reconstruction(1e4, 1_000), 0.0);
         assert!((sector.reconstruction(1e4, 1_000) - 1e7 * RECONSTRUCT_PER_FUNCTION_POINT).abs() < 1e-12);
         // The gate: D2603's deepest formation (12,579 rows, 140 depths:
-        // 788 s) is tried, its 36-depth one (2,705 rows: 1.7 s) is not.
+        // 788 s) passes its estimate, its 36-depth one (2,705 rows: 1.7 s)
+        // does not; without SECTOR_AUTO (the default) none does.
         assert!(sector_exact_secs(12_579, 140) >= SECTOR_MIN_EXACT_SECS);
         assert!(sector_exact_secs(2_705, 36) < SECTOR_MIN_EXACT_SECS);
+        TEST_SECTOR_GATE.set(None);
+        let (min_secs, share) = sector_gate();
+        assert_eq!(share, SECTOR_PROBE_SHARE);
+        if SECTOR_AUTO {
+            assert_eq!(min_secs, SECTOR_MIN_EXACT_SECS);
+        } else {
+            assert!(min_secs.is_infinite() && sector_exact_secs(1 << 20, 1 << 12) < min_secs);
+        }
         // The structural workers: what fits beside the fixed bytes, at least
         // one, at most the fit's.
         assert_eq!(structural_workers(16, 100, 10, 1_000), 16);

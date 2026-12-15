@@ -5545,10 +5545,11 @@ pub(super) struct SectorSearch<const N: usize> {
 /// another would replace it (and clear its frontier cache) and replay that
 /// pivot's whole formation for nothing (Review E3 M3: a 117-depth, 106.8 s
 /// replay on `D2603`). Where the F_p reconstruction is taken
-/// ([`reconstruct::sector_rules`]: by default on a formation whose exact
-/// replay is estimated at [`reconstruct::SECTOR_MIN_EXACT_SECS`] or more
-/// and whose estimate, with what its probe spent, is within the exact
-/// replay's), only the cases' rules are emitted, each direct onto the
+/// ([`reconstruct::sector_rules`]: with `force`, or with `auto` when
+/// [`reconstruct::SECTOR_AUTO`] is set, on a formation whose exact replay
+/// is estimated at [`reconstruct::SECTOR_MIN_EXACT_SECS`] or more and whose
+/// estimate, with what its probe spent, is within the exact replay's),
+/// only the cases' rules are emitted, each direct onto the
 /// columns the structural pivots lead to (the exact rules substituted into
 /// one another, the same leaves), and no exact replay runs (E4: on `D2603`
 /// 39 such replays took 1,520 s, one of them 788 s). `Err` declines
@@ -10251,10 +10252,10 @@ mod tests {
     }
 
     /// E4: a reconstruction that declines (here its check against the
-    /// modular elimination, or `auto`'s probe) leaves the search to the
-    /// exact replay, which gives its rules as with `off` and the summary
-    /// says why; `auto` leaves a search whose exact replay is cheap to it
-    /// without trying (no note).
+    /// modular elimination, or `auto`'s probe with the gate open) leaves
+    /// the search to the exact replay, which gives its rules as with `off`
+    /// and the summary says why; `auto` leaves the search to it without
+    /// trying (no note).
     #[test]
     fn a_declined_or_untried_sector_reconstruction_runs_the_exact_replay() {
         use reconstruct::{Fault, Mode};
