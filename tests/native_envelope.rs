@@ -592,8 +592,9 @@ fn a_per_sector_box_widens_only_the_sectors_of_its_leaves() {
 
 /// The per-sector `masters` check keeps the global check's masters with the
 /// same exact reductions on ranked families (`sunrise_with(11)`) and on the
-/// pure-scalar (`rank == 0`) five-loop banana, where its rank-1 check (D4b)
-/// reaches a rank-1 integral outside the box and is not taken (D5b).
+/// pure-scalar (`rank == 0`) five-loop banana, where its rank-1 check (D4b),
+/// eliminated in the rank-first order (E1), keeps the scalar master that the
+/// solvers' order trades for a rank-1 integral outside the box (D5b).
 #[test]
 fn per_sector_master_checks_keep_the_global_checks_masters() {
     let sunrise_targets = vec![
@@ -623,10 +624,12 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
 
     // Pure-scalar five-loop banana targets (`rank == 0`): the global check
     // (`rank == 0`) keeps `[2, 2, 1, 1, 1, 1]` as a master. `per_sector`'s
-    // rank-1 check (D4b) reduces it only onto the rank-1 integral
-    // `[1, 1, 1, 1, 1, 1, -1, ...]` outside the box, which the order puts
-    // below it: a change of basis, not taken (D5b). Both checks keep the
-    // same masters with the same reductions, which match the closure.
+    // rank-1 check (D4b) would reduce it, in the solvers' order, only onto
+    // the rank-1 integral `[1, 1, 1, 1, 1, 1, -1, ...]` outside the box: a
+    // change of basis (D5b). In the rank-first order (E1) its rank-1 rows
+    // reduce it onto no scalar integral, so it stays a master and the check
+    // is taken. Both checks keep the same masters with the same reductions,
+    // which match the closure.
     let mut raised = vec![1i16; 6];
     raised.extend([0; 9]);
     raised[0] = 2;
@@ -641,7 +644,7 @@ fn per_sector_master_checks_keep_the_global_checks_masters() {
     assert!(
         ps_stages
             .iter()
-            .any(|s| s.contains("rank-1 check: ") && s.contains("not taken: it reaches")),
+            .any(|s| s.contains("rank-1 check: ") && s.contains("; rank-first: ") && s.contains("), taken")),
         "{ps_stages:?}"
     );
     assert!(ps_stages.iter().any(|s| s.contains("kept as masters")), "{ps_stages:?}");
@@ -1278,13 +1281,14 @@ fn banana_integral(powers: &[i16]) -> Integral {
 
 /// The pure-scalar five-loop banana through `per_sector` `masters` rounds as
 /// a fit runs them (`dots: 0`, `widenings: 2`). The first round's rank-1
-/// check (D4b) reduces `[2, 2, 1, 1, 1, 1]` only onto the unreduced rank-1
-/// integral `[1, 1, 1, 1, 1, 1, -1, ...]`, so it is not taken (D5b) and the
-/// round keeps scalar masters; the derivative round (those masters one dot
-/// up, requested alone) extends the box it kept without widening it in rank
-/// and reduces onto scalar masters only. Each round reduces exactly: the
-/// first as the closure, the second as a fresh global box over its targets
-/// and masters.
+/// check (D4b) eliminates in the rank-first order (E1): its rank-1 rows
+/// reduce `[2, 2, 1, 1, 1, 1]` onto no scalar integral (the solvers' order
+/// would trade it for the unreduced rank-1 integral
+/// `[1, 1, 1, 1, 1, 1, -1, ...]`, D5b), so the round keeps scalar masters;
+/// the derivative round (those masters one dot up, requested alone) extends
+/// the box it kept without widening it in rank and reduces onto scalar
+/// masters only. Each round reduces exactly: the first as the closure, the
+/// second as a fresh global box over its targets and masters.
 #[test]
 fn a_rank1_masters_check_leaks_no_rank_into_later_rounds() {
     let family = banana_with(-7);
@@ -1309,7 +1313,7 @@ fn a_rank1_masters_check_leaks_no_rank_into_later_rounds() {
     assert!(
         stages
             .iter()
-            .any(|s| s.contains("rank-1 check: ") && s.contains("not taken: it reaches")),
+            .any(|s| s.contains("rank-1 check: ") && s.contains("; rank-first: ") && s.contains("), taken")),
         "{stages:?}"
     );
     assert!(scalar_box(&stages), "{stages:?}");

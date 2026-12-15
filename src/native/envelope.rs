@@ -432,24 +432,86 @@ fn rank1_escapes<const N: usize>(
         .collect()
 }
 
+/// The leaves that make the `masters` check's rank-first elimination (E1)
+/// not taken: those the dot check does not reach (`known`) that would not be
+/// kept as masters without a sector search (`settled`: inside the box, off
+/// its faces, in a seeded sector, and not reduced by the check). Taking such
+/// a leaf would send a new integral to a sector search, which reduces in the
+/// solvers' order: a dotted scalar there goes to a rank-1 integral below it,
+/// which comes back as a master with its derivatives (on the five-loop
+/// `D1688`, eight dotted scalars the dot check keeps went to 17 scalar leaves,
+/// four on the box's face, and the next round's boxes to rank 3 and 1.6 M
+/// equations).
+fn rank_first_escapes<const N: usize>(
+    leaves: &[[i16; N]],
+    known: &HashSet<[i16; N]>,
+    settled: impl Fn(&[i16; N]) -> bool,
+) -> Vec<[i16; N]> {
+    leaves.iter().filter(|p| !known.contains(*p) && !settled(p)).copied().collect()
+}
+
 /// The `per_sector` `masters` check's rank-1 seeds eliminated on a copy of
-/// the box (D5b), with the governor's reservation for the copy, held for as
-/// long as the copy lives (through its formation and exact replay, Review D5
-/// L-1).
+/// the box (D5b) or with the box's seeds in the rank-first order (E1), with
+/// the governor's reservation for that state, held for as long as it lives
+/// (through its formation and exact replay, Review D5 L-1).
 struct Rank1Check<const N: usize> {
     state: IncrementalEnvelope<N>,
     _reservation: Option<crate::governor::Reservation>,
 }
 
+/// How the `masters` check eliminates its rank-1 seeds (E1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rank1Order {
+    /// On a copy of the box in the solvers' order only (D5b).
+    Standard,
+    /// On a copy of the box in the solvers' order first; when that copy is
+    /// not taken, again in the rank-first order.
+    Fallback,
+    /// In the rank-first order only ([`IncrementalEnvelope::rank_first`]):
+    /// every rule the check emits is scalar.
+    RankFirst,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RANK1_ORDER: std::cell::Cell<Option<Rank1Order>> = const { std::cell::Cell::new(None) };
+    /// Test record of the envelope rules this thread emitted (cleared by the
+    /// tests): each rule's target, the integrals of its right-hand side, and
+    /// whether every one of them is strictly easier than the target in the
+    /// solvers' order.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static RULES: std::cell::RefCell<Vec<(Vec<i16>, Vec<Vec<i16>>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test record of the rank-first states this thread formed rules from:
+    /// how many, and the sums of their [`IncrementalEnvelope::rank_first_audit`].
+    pub(crate) static RANK_FIRST_AUDIT: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// The rank-1 check's order: `RUSTFLOW_ENVELOPE_RANK1` = `rank-first` (the
+/// default), `fallback` or `standard` (D5b), for comparisons.
+fn rank1_order() -> Rank1Order {
+    #[cfg(test)]
+    if let Some(order) = RANK1_ORDER.get() {
+        return order;
+    }
+    match std::env::var("RUSTFLOW_ENVELOPE_RANK1").as_deref().map(str::trim) {
+        Ok("standard") => Rank1Order::Standard,
+        Ok("fallback") => Rank1Order::Fallback,
+        _ => Rank1Order::RankFirst,
+    }
+}
+
 /// A step at which the test switch [`RANK1_FAULT`] makes the rank-1 check's
 /// copy decline (Review D5 L-2), as a coincidence of the modular point or
-/// the routes would.
+/// the routes would, or (`Escape`) gives the rank-first elimination (E1) a
+/// leaf beyond the box that the dot check does not reach, as the five-loop
+/// `D1688`'s boxes do and the small families of the tests do not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Rank1Fault {
     Extend,
     Formation,
     Exact,
+    Escape,
 }
 
 #[cfg(test)]
@@ -1233,12 +1295,21 @@ impl<const N: usize> Rows<N> {
 
 /// Integrals in the solvers' order: `Less` is harder. Integrals of
 /// different sectors compare by sector-independent aggregates, so each
-/// integral's own sector order gives one consistent total order.
+/// integral's own sector order gives one consistent total order. With
+/// `rank_first` (the rank-1 check's elimination,
+/// [`IncrementalEnvelope::rank_first`]) every integral with a numerator is
+/// harder than every scalar integral, and the solvers' order ranks the
+/// integrals within each of the two classes.
 fn compare<const N: usize>(
     orders: &HashMap<[bool; N], IntegralOrder<N>>,
+    rank_first: bool,
     a: &([i16; N], NativeIntegral<N>),
     b: &([i16; N], NativeIntegral<N>),
 ) -> Ordering {
+    let numerator = |p: &[i16; N]| p.iter().any(|&n| n < 0);
+    if rank_first && numerator(&a.0) != numerator(&b.0) {
+        return if numerator(&a.0) { Ordering::Less } else { Ordering::Greater };
+    }
     orders[&a.0.map(|n| n > 0)].compare(&a.1, &b.1).then_with(|| a.0.cmp(&b.0))
 }
 
@@ -1295,6 +1366,16 @@ pub(super) struct IncrementalEnvelope<const N: usize> {
     /// Every routed-sector integral met so far: its route row, or none
     /// (no verified descending route; it stays a leaf).
     route_of: ahash::HashMap<[i16; N], Option<u32>>,
+    /// Columns in the rank-first order ([`compare`]): every integral with a
+    /// numerator before (harder than) every scalar one, the solvers' order
+    /// within each class. A pivot leads with its hardest column, so the
+    /// pivot of a scalar integral holds scalar integrals only: the scalar
+    /// pivots span every scalar relation of the rows (their elimination
+    /// ideal), scalar targets reduce onto scalar leaves only, and their
+    /// rules descend in the solvers' order. The rows with a numerator only
+    /// help to form them. Only the `masters` check's rank-1 elimination runs
+    /// in this order (E1); such a state is never kept ([`kept::store`]).
+    rank_first: bool,
     /// Force the parallel rounds below `PARALLEL_ROWS` (tests).
     #[cfg(test)]
     force_window: Option<usize>,
@@ -1319,8 +1400,17 @@ impl<const N: usize> IncrementalEnvelope<N> {
             statistics: Statistics::default(),
             routes: Vec::new(),
             route_of: ahash::HashMap::default(),
+            rank_first: false,
             #[cfg(test)]
             force_window: None,
+        }
+    }
+
+    /// An empty state whose columns are in the rank-first order.
+    fn new_rank_first(parameters: Vec<u64>) -> Self {
+        Self {
+            rank_first: true,
+            ..Self::new(parameters)
         }
     }
 
@@ -1430,14 +1520,14 @@ impl<const N: usize> IncrementalEnvelope<N> {
         if !new.is_empty() {
             let numeric = |p: [i16; N]| NativeIntegral::numeric(p).map(|i| (p, i)).map_err(super::native_error);
             let mut new = new.into_iter().map(numeric).collect::<Result<Vec<_>>>()?;
-            new.sort_unstable_by(|a, b| compare(&self.orders, a, b));
+            new.sort_unstable_by(|a, b| compare(&self.orders, self.rank_first, a, b));
             let old = std::mem::take(&mut self.keys);
             let mut keys = Vec::with_capacity(old.len() + new.len());
             let mut map = vec![0u32; old.len()];
             let mut new = new.into_iter().peekable();
             for (index, key) in old.iter().enumerate() {
                 let key = numeric(*key)?;
-                while let Some(next) = new.next_if(|n| compare(&self.orders, n, &key) == Ordering::Less) {
+                while let Some(next) = new.next_if(|n| compare(&self.orders, self.rank_first, n, &key) == Ordering::Less) {
                     keys.push(next.0);
                 }
                 map[index] = keys.len() as u32;
@@ -1505,7 +1595,7 @@ impl<const N: usize> IncrementalEnvelope<N> {
             let cutoff = numeric(cutoff)?;
             let mut failed = None;
             let threshold = self.keys.partition_point(|key| match numeric(*key) {
-                Ok(key) => compare(&self.orders, &key, &cutoff) != Ordering::Greater,
+                Ok(key) => compare(&self.orders, self.rank_first, &key, &cutoff) != Ordering::Greater,
                 Err(error) => {
                     failed.get_or_insert(error);
                     false
@@ -1638,6 +1728,11 @@ impl<const N: usize> IncrementalEnvelope<N> {
             .collect();
         frontier.sort_unstable();
         let orders = &self.orders;
+        // A route descends in the state's own column order: in the rank-first
+        // order a scalar integral's route with a numerator term would not
+        // lead with it, and the integral stays without a route (a leaf the
+        // level loop searches).
+        let rank_first = self.rank_first;
         let one_route = |key: &[i16; N]| -> Option<Vec<([i16; N], u64)>> {
             let order = orders.get(&key.map(|n| n > 0))?;
             let lhs = (*key, NativeIntegral::numeric(*key).ok()?);
@@ -1649,7 +1744,7 @@ impl<const N: usize> IncrementalEnvelope<N> {
                     continue;
                 }
                 let rhs = (powers, NativeIntegral::numeric(powers).ok()?);
-                if !rows.sectors.contains(&sector) || compare(orders, &lhs, &rhs) != Ordering::Less {
+                if !rows.sectors.contains(&sector) || compare(orders, rank_first, &lhs, &rhs) != Ordering::Less {
                     return None;
                 }
                 let value = exact.value_of(&exact.adopt(&coefficient)?)?;
@@ -1693,6 +1788,34 @@ impl<const N: usize> IncrementalEnvelope<N> {
 
     fn expand(&self, acc: &mut Accumulator, first: u32) -> Vec<(u32, u64)> {
         expand(&self.table, acc, first)
+    }
+
+    /// Test audit of a rank-first state ([`Self::rank_first`]) for scalar
+    /// targets with `structural` pivots: its scalar pivots holding an
+    /// integral with a numerator, its structural integrals (pivots and
+    /// leaves) with a numerator, and its routes of scalar integrals with a
+    /// numerator term. The rank-first order makes all three zero.
+    #[cfg(test)]
+    fn rank_first_audit(&self, structural: &[bool]) -> [usize; 3] {
+        let numerator = |p: &[i16; N]| p.iter().any(|&n| n < 0);
+        let mut audit = [0; 3];
+        for (column, key) in self.keys.iter().enumerate() {
+            if let Some((columns, _)) = self.table.get(column as u32)
+                && !numerator(key)
+                && columns.iter().any(|&c| numerator(&self.keys[c as usize]))
+            {
+                audit[0] += 1;
+            }
+            if structural[column] && numerator(key) {
+                audit[1] += 1;
+            }
+        }
+        audit[2] = self
+            .routes
+            .iter()
+            .filter(|route| !numerator(&route.key()) && route.terms.iter().any(|(p, _)| numerator(p)))
+            .count();
+        audit
     }
 
     /// Every pivot in the targets' pivot tails, whatever the values.
@@ -2857,6 +2980,7 @@ pub(super) mod kept {
         state: Arc<IncrementalEnvelope<N>>,
         cap: usize,
     ) {
+        assert!(!state.rank_first, "a rank-first state is never kept");
         let bytes = state.bytes();
         #[cfg(test)]
         STORED.with_borrow_mut(|stored| {
@@ -3160,8 +3284,13 @@ pub(super) fn reduce<const N: usize>(
         // not copied, and its check is the dot check alone.
         let mut rank1: Option<Rank1Check<N>> = None;
         let mut rank1_note: Option<String> = None;
+        // The rank-1 seeds for the rank-first elimination (E1), and where the
+        // check's dot seeds start among the state's seeds.
+        let mut rank_first_seeds: Option<Vec<[i16; N]>> = None;
+        let mut check_from = 0usize;
         if per_sector {
             let state = owned.get_or_insert_with(|| IncrementalEnvelope::new(parameters.clone()));
+            check_from = state.seeds.len();
             if let Err(reason) = state.extend(&cx, seeds, &wanted)? {
                 return Ok(Outcome::Declined(reason));
             }
@@ -3174,7 +3303,13 @@ pub(super) fn reduce<const N: usize>(
                 let extra = std::mem::take(&mut rank1_seeds);
                 let count = extra.len();
                 let bytes = state.bytes();
-                if bytes <= runtime.kept_bytes {
+                let order = rank1_order();
+                if order != Rank1Order::Standard {
+                    rank_first_seeds = Some(extra.clone());
+                }
+                if bytes <= runtime.kept_bytes && order == Rank1Order::RankFirst {
+                    rank1_note = Some(format!("rank-1 check: {count} seeds"));
+                } else if bytes <= runtime.kept_bytes {
                     // The copy is admitted for as long as it lives: its
                     // elimination, formation and exact replay admit their own
                     // working sets on top (nested, at once).
@@ -3200,9 +3335,11 @@ pub(super) fn reduce<const N: usize>(
                         }
                         Err(reason) => {
                             rank1_note = Some(format!("rank-1 check declined ({reason}); the dot check stands"));
+                            rank_first_seeds = None;
                         }
                     }
                 } else {
+                    rank_first_seeds = None;
                     rank1_note = Some(format!(
                         "rank-1 check skipped: the box holds {bytes} bytes, above the kept-box bound {}; the dot check stands",
                         runtime.kept_bytes
@@ -3256,6 +3393,19 @@ pub(super) fn reduce<const N: usize>(
             let (d, r) = budget_of(p);
             dots > d || rank > r
         };
+        // A leaf kept as a master without a sector search ([`interior`]
+        // below): inside the box, off its faces, in a seeded sector, and a
+        // leaf before the check (`checked`, when the call is a check) too.
+        let settled = |p: &[i16; N], checked: Option<&HashSet<[i16; N]>>| {
+            let (_, dots, rank) = weight(p);
+            let (d, r) = budget_of(p);
+            !routed_leaf(p)
+                && dots <= d
+                && rank <= r
+                && !(d > 0 && dots == d)
+                && !(r > 0 && rank == r)
+                && checked.is_none_or(|leaves| leaves.contains(p))
+        };
         // The rank-1 check's reduction is taken only if every leaf it reaches
         // outside the box (in a routed sector too) is one the dot check
         // reaches as well. A dotted scalar it reduces onto an unreduced
@@ -3274,14 +3424,98 @@ pub(super) fn reduce<const N: usize>(
             if let Some(example) = escaped.first() {
                 let _ = write!(
                     note,
-                    ", not taken: it reaches {} leaves outside the box the dot check does not, e.g. {example:?}; the dot check stands",
+                    ", not taken: it reaches {} leaves outside the box the dot check does not, e.g. {example:?}",
                     escaped.len()
                 );
+                if rank_first_seeds.is_none() {
+                    note.push_str("; the dot check stands");
+                }
                 emit(format!("envelope: {note}"))?;
                 rank1 = None;
             } else {
                 note.push_str(", taken");
+                rank_first_seeds = None;
                 dot_leaves = Some(std::mem::replace(&mut leaf_powers, checked_leaves));
+            }
+        }
+        // The rank-first elimination of the check (E1): the box before its
+        // check with the rank-1 seeds, then the check's dot seeds, in the
+        // rank-first order, where every integral with a numerator is harder
+        // than every scalar one. The scalar pivots then span every scalar
+        // relation the rows hold, and the scalar targets reduce onto scalar
+        // leaves only: a dotted scalar the rank-1 rows reduce is reduced, and
+        // one they only trade for a rank-1 integral (which the solvers' order
+        // puts below it) stays a leaf. It is taken only if every leaf it
+        // reaches that the dot check does not is kept as a master without a
+        // sector search ([`rank_first_escapes`]), so that it sends no new
+        // integral to a sector search; a leaf is checked if it was a leaf
+        // before the check's dot seeds in either order. The state it extends
+        // is never touched, and the rank-first state is never kept.
+        let mut rank1_checked: Option<HashSet<[i16; N]>> = None;
+        if let Some(extra) = rank_first_seeds.take() {
+            let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
+            // The box's bytes per row, over its rows and the rank-1 rows.
+            let rows = base.rows + extra.len() * cx.rows.templates.len();
+            let estimate = base.bytes().saturating_mul(rows) / base.rows.max(1);
+            let reservation = (cx.govern)(estimate)?;
+            let building = Instant::now();
+            let mut state = IncrementalEnvelope::new_rank_first(parameters.clone());
+            let first: Vec<[i16; N]> = base.seeds[..check_from].iter().chain(&extra).copied().collect();
+            let mut extended = state.extend(&cx, first, &wanted)?;
+            let mut before = HashSet::new();
+            if extended.is_ok() {
+                before = leaves_of(&state).into_iter().collect();
+                extended = state.extend(&cx, base.seeds[check_from..].to_vec(), &wanted)?;
+            }
+            if extended.is_ok() && rank1_fault(Rank1Fault::Extend) {
+                extended = Err("a test fault".into());
+            }
+            let note = rank1_note.as_mut().expect("a rank-1 check has its note");
+            match extended {
+                Err(reason) => {
+                    let _ = write!(note, "; rank-first elimination declined ({reason}); the dot check stands");
+                }
+                Ok(()) => {
+                    let mut checked_leaves = leaves_of(&state);
+                    if rank1_fault(Rank1Fault::Escape)
+                        && let Some(&leaf) = checked_leaves.first()
+                    {
+                        let mut escape = leaf;
+                        escape[0] += 64;
+                        checked_leaves.push(escape);
+                    }
+                    let mut before = before;
+                    before.extend(checked.iter().flatten().copied());
+                    let escaped = rank_first_escapes(&checked_leaves, &known, |p| settled(p, Some(&before)));
+                    let _ = write!(
+                        note,
+                        "; rank-first: {} rows over {} unknowns in {:.1} s, {} leaves (the dot check's {})",
+                        state.rows,
+                        state.unknowns(),
+                        building.elapsed().as_secs_f64(),
+                        checked_leaves.len(),
+                        leaf_powers.len(),
+                    );
+                    if let Some(example) = escaped.first() {
+                        let _ = write!(
+                            note,
+                            ", not taken: {} leaves the dot check does not reach would go to a sector search, e.g. {example:?}; the dot check stands",
+                            escaped.len()
+                        );
+                    } else {
+                        note.push_str(", taken");
+                        let mut reservation = reservation;
+                        if let Some(reservation) = reservation.as_mut() {
+                            reservation.resize(state.bytes());
+                        }
+                        rank1_checked = Some(before);
+                        dot_leaves = Some(std::mem::replace(&mut leaf_powers, checked_leaves));
+                        rank1 = Some(Rank1Check {
+                            state,
+                            _reservation: reservation,
+                        });
+                    }
+                }
             }
         }
         // Leaves that are no seed (a row reached them from inside the box),
@@ -3549,6 +3783,12 @@ pub(super) fn reduce<const N: usize>(
         let (replayed_box, formed) = loop {
             let modular: &IncrementalEnvelope<N> = rank1.as_ref().map_or(base, |copy| &copy.state);
             let structural = modular.structural(targets);
+            #[cfg(test)]
+            if modular.rank_first {
+                let [mixed, ranked, routed] = modular.rank_first_audit(&structural);
+                let [states, a, b, c] = RANK_FIRST_AUDIT.get();
+                RANK_FIRST_AUDIT.set([states + 1, a + mixed, b + ranked, c + routed]);
+            }
             let mut formation = modular.formation(&cx, &structural)?;
             if formation.is_ok() && rank1.is_some() && rank1_fault(Rank1Fault::Formation) {
                 formation = Err("a test fault".into());
@@ -3574,6 +3814,7 @@ pub(super) fn reduce<const N: usize>(
             let _ = write!(note, ", but its {step} declined ({reason}); the dot check stands");
             emit(format!("envelope: {note}"))?;
             leaf_powers = dot_leaves.take().expect("a taken rank-1 copy kept the dot check's leaves");
+            rank1_checked = None;
             outside = outside_of(&leaf_powers);
             boundary = boundary_of(&leaf_powers);
         };
@@ -3604,20 +3845,22 @@ pub(super) fn reduce<const N: usize>(
         }
         keyed_rules.sort_unstable_by_key(|(r, _)| r.target);
         let (rules, rule_guards): (Vec<_>, Vec<_>) = keyed_rules.into_iter().unzip();
+        #[cfg(test)]
+        RULES.with_borrow_mut(|record| {
+            for rule in &rules {
+                let lhs = (rule.target, NativeIntegral::numeric(rule.target).expect("a concrete target"));
+                let descends = rule.rhs.iter().all(|(p, _)| {
+                    let rhs = (*p, NativeIntegral::numeric(*p).expect("a concrete integral"));
+                    compare(orders, false, &lhs, &rhs) == Ordering::Less
+                });
+                record.push((rule.target.to_vec(), rule.rhs.iter().map(|(p, _)| p.to_vec()).collect(), descends));
+            }
+        });
         // Inside this box, and with `masters` a leaf of the box before its
         // check as well.
         let interior: Vec<[i16; N]> = leaf_powers
             .iter()
-            .filter(|p| !routed_leaf(p))
-            .filter(|p| {
-                let (_, dots, rank) = weight(*p);
-                let (d, r) = budget_of(p);
-                dots <= d
-                    && rank <= r
-                    && !(d > 0 && dots == d)
-                    && !(r > 0 && rank == r)
-                    && checked.as_ref().is_none_or(|leaves| leaves.contains(*p))
-            })
+            .filter(|p| settled(p, rank1_checked.as_ref().or(checked.as_ref())))
             .copied()
             .collect();
         let statistics = modular.statistics;
@@ -5651,6 +5894,8 @@ mod tests {
     /// box with scalar leaves.
     #[test]
     fn rank1_masters_checks_keep_scalar_boxes_for_later_rounds() {
+        // D5b's copy in the solvers' order (E1 adds the rank-first order).
+        RANK1_ORDER.set(Some(Rank1Order::Standard));
         let sunrise = rank1_sunrise();
         let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
         let cases = [
@@ -5710,6 +5955,8 @@ mod tests {
     /// as a fit requests them) stays a rank-0 box.
     #[test]
     fn rank1_masters_checks_reaching_rank1_leaves_or_too_large_keep_the_dot_check() {
+        // D5b's copy in the solvers' order (E1 adds the rank-first order).
+        RANK1_ORDER.set(Some(Rank1Order::Standard));
         let family = banana_family(5, -3);
         let first = [banana_integral(5, &[2, 2, 1, 1, 1, 1]), banana_integral(5, &[2, 2, 1, 1, 1, 0])];
         kept::CAP.set(Some(0));
@@ -5749,6 +5996,8 @@ mod tests {
     /// `kept::CAP` 0).
     #[test]
     fn a_declined_rank1_copy_leaves_the_dot_check_standing() {
+        // D5b's copy in the solvers' order (E1 adds the rank-first order).
+        RANK1_ORDER.set(Some(Rank1Order::Standard));
         let sunrise = rank1_sunrise();
         let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
         let first = [crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()];
@@ -5776,6 +6025,110 @@ mod tests {
             let reference = reference.get_or_insert_with(|| leaves(&round));
             assert_eq!(&leaves(&round), reference, "{fault:?}: {:?}", round.stages);
         }
+    }
+
+    /// E1: the `masters` check's rank-first elimination (every integral with
+    /// a numerator harder than every scalar one) reduces the scalar targets
+    /// through scalar pivots and routes only, onto scalar leaves, with
+    /// scalar rules that descend in the solvers' order, and keeps the scalar
+    /// box. On the massive sunrise it reduces `[3, 1, 1, 0, 0]` as the
+    /// standard copy does, but the standard copy's rules run through rank-1
+    /// integrals and the rank-first ones do not; on the four-loop banana,
+    /// whose standard copy swaps the master `[2, 2, 1, 1, 1]` onto
+    /// `[1, 1, 1, 1, 1, -1, ...]` and is not taken, the rank-first
+    /// elimination after it (`Fallback`) or alone (`RankFirst`) is taken, with
+    /// the closure's leaves.
+    #[test]
+    fn rank_first_checks_reduce_with_scalar_pivots_rules_and_boxes() {
+        let run = |order: Rank1Order, family: &crate::IntegralFamily, targets: &[crate::Integral], denominator: i64| {
+            RANK1_ORDER.set(Some(order));
+            RULES.with_borrow_mut(Vec::clear);
+            RANK_FIRST_AUDIT.set([0; 4]);
+            let round = rank1_round_at(family, targets, 0, &Rational::from((1, denominator)));
+            RANK1_ORDER.set(None);
+            round.assert_keeps_scalar_boxes();
+            (round, RULES.take(), RANK_FIRST_AUDIT.get())
+        };
+        let numerator = |p: &Vec<i16>| p.iter().any(|&n| n < 0);
+        let sunrise = rank1_sunrise();
+        let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
+        let first = vec![crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()];
+        let (standard, rules, audit) = run(Rank1Order::Standard, &sunrise, &first, 37);
+        assert!(standard.summary().contains("on a copy of the box (") && standard.summary().contains(", taken"), "{}", standard.summary());
+        assert_eq!(audit, [0; 4]);
+        assert!(rules.iter().any(|(t, rhs, _)| numerator(t) || rhs.iter().any(numerator)), "{rules:?}");
+        let banana = banana_family(4, -3);
+        let targets = vec![
+            banana_integral(4, &[2, 2, 1, 1, 1]),
+            banana_integral(4, &[2, 2, 1, 1, 0]),
+            banana_integral(4, &[3, 1, 1, 1, 1]),
+        ];
+        let cases = [
+            (Rank1Order::RankFirst, &sunrise, &first, 41, "rank-1 check: 74 seeds; rank-first: "),
+            (Rank1Order::Fallback, &banana, &targets, 43, "not taken: it reaches 1 leaves outside the box the dot check does not, e.g. [1, 1, 1, 1, 1, -1, 0, 0, 0, 0]; rank-first: "),
+            (Rank1Order::RankFirst, &banana, &targets, 47, "rank-1 check: 555 seeds; rank-first: "),
+        ];
+        for (order, family, targets, denominator, note) in cases {
+            let (round, rules, audit) = run(order, family, targets, denominator);
+            let summary = round.summary();
+            assert!(summary.contains(note) && summary.contains("), taken"), "{order:?}: {summary}");
+            assert!(audit[0] >= 1, "{order:?}: {audit:?}");
+            assert_eq!(audit[1..], [0; 3], "{order:?}: scalar pivots with a numerator, structural numerators, routes");
+            assert!(!rules.is_empty());
+            for (target, rhs, descends) in &rules {
+                assert!(!numerator(target) && !rhs.iter().any(numerator), "{order:?}: {target:?} -> {rhs:?}");
+                assert!(descends, "{order:?}: {target:?} -> {rhs:?}");
+            }
+            assert!(round.scalar(targets), "{order:?}");
+        }
+        let (round, _, _) = run(Rank1Order::RankFirst, &sunrise, &first, 53);
+        assert!(!round.of(&fake).contains_key(&fake), "{:?}", round.of(&fake));
+    }
+
+    /// E1 and Review D5 L-2: a rank-first elimination that declines (its
+    /// extension, or the formation or exact replay of a taken one) or that
+    /// reaches a leaf beyond the box the dot check does not (`Escape`, so not
+    /// taken) leaves the dot check standing, as the standard copy does: the
+    /// call says why, keeps its scalar box and keeps the sunrise's
+    /// `[3, 1, 1, 0, 0]`.
+    #[test]
+    fn a_declined_rank_first_check_leaves_the_dot_check_standing() {
+        let sunrise = rank1_sunrise();
+        let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
+        let first = [crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()];
+        let faults = [
+            (Rank1Fault::Extend, 59, "; rank-first elimination declined (a test fault); the dot check stands"),
+            (Rank1Fault::Formation, 61, "), taken, but its formation declined (a test fault); the dot check stands"),
+            (Rank1Fault::Exact, 67, "), taken, but its exact replay declined (a test fault); the dot check stands"),
+            (Rank1Fault::Escape, 71, ", not taken: 1 leaves the dot check does not reach would go to a sector search, e.g. [6"),
+        ];
+        let mut reference = None;
+        for (fault, denominator, note) in faults {
+            RANK1_ORDER.set(Some(Rank1Order::RankFirst));
+            RANK1_FAULT.set(Some(fault));
+            let round = envelope_round_at(&sunrise, &first, 0, &Rational::from((1, denominator)));
+            RANK1_FAULT.set(None);
+            RANK1_ORDER.set(None);
+            assert!(round.summary().contains(note), "{fault:?}: {}", round.summary());
+            round.assert_keeps_scalar_boxes();
+            assert!(round.of(&fake).contains_key(&fake), "{fault:?}: {:?}", round.stages);
+            let leaves: Vec<BTreeSet<crate::Integral>> = first.iter().map(|t| round.of(t).into_keys().collect()).collect();
+            assert_eq!(&leaves, reference.get_or_insert_with(|| leaves.clone()), "{fault:?}");
+        }
+    }
+
+    /// E1: the rank-first elimination is not taken for a leaf the dot check
+    /// does not reach unless that leaf would be kept as a master without a
+    /// sector search; a leaf the dot check reaches never counts.
+    #[test]
+    fn rank_first_escapes_are_new_leaves_a_sector_search_would_take() {
+        let known: HashSet<[i16; 3]> = [[2, 1, 1], [1, 1, 3]].into();
+        // Settled: [1, 1, 1] and [2, 1, 1] only (inside, off the faces, checked).
+        let settled = |p: &[i16; 3]| [[1, 1, 1], [2, 1, 1]].contains(p);
+        let leaves = [[1, 1, 1], [2, 1, 1], [1, 1, 3], [1, 2, 2], [3, 1, 1]];
+        assert_eq!(rank_first_escapes(&leaves, &known, settled), vec![[1, 2, 2], [3, 1, 1]]);
+        assert!(rank_first_escapes(&leaves[..3], &known, settled).is_empty());
+        assert!(rank_first_escapes(&leaves, &leaves.into_iter().collect(), |_| false).is_empty());
     }
 
     /// Review D5 M-1: the copy's leaves that make it not taken. A new leaf
