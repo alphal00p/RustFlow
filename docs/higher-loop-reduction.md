@@ -354,8 +354,12 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   is rolled back (`IncrementalEnvelope::rollback`: its pivots, rows, seeds,
   route rows and the columns it introduced go, and the capacity they grew is
   released), the leaves before it are the call's leaves, and those of them
-  that the check's reduction leaves too, inside its box and off its faces,
-  are kept as masters; the box kept for later calls is the box before the
+  that the check's reduction leaves too (the dot check's, and a taken rank-1
+  check's: when the dot check adds no seed to the box, only the rank-1
+  check tells its leaves from those before it), inside its box and off its
+  faces, are kept as masters; the others go to the level loop, which
+  searches them without the leaves kept beside them, so it may leave one
+  that the undone check's rows reduce as a residual; the box kept for later calls is the box before the
   check (`envelope: masters check not taken: ...; the check is undone, and K
   of the L leaves before it are kept as masters`);
   Rows of supersectors' seeds can reach a leaf too, so this check is a

@@ -4598,7 +4598,8 @@ pub(super) fn reduce<const N: usize>(
         // leaves of the box before it stand, and those of them that are
         // leaves of the check's own reduction too, inside the check's box
         // and off its faces, are its masters, as when it is taken
-        // (`verified`). The rank-1 check refines the dot check
+        // (`verified`), and so are only those a taken rank-1 check leaves
+        // too. The rank-1 check refines the dot check
         // and reaches no new leaf outside the box, so it is judged with it;
         // if it declines in its formation, the dot check is judged alone
         // (below).
@@ -4609,12 +4610,18 @@ pub(super) fn reduce<const N: usize>(
         {
             let before: HashSet<[i16; N]> = pre.leaves.iter().copied().collect();
             // Verified by the dot check (whose leaves a taken rank-1 check
-            // holds aside).
+            // holds aside) and by a taken rank-1 check, whose own leaves
+            // `leaf_powers` then are: the rows of either are exact, so a leaf
+            // either reduces is no master, though the check is undone. (When
+            // the dot check adds no seed to the box, its leaves are those
+            // before it, and only the rank-1 check tells them apart.)
+            let rank1_leaves: Option<HashSet<[i16; N]>> = dot_leaves.is_some().then(|| leaf_powers.iter().copied().collect());
             let masters: HashSet<[i16; N]> = dot_leaves
                 .as_deref()
                 .unwrap_or(&leaf_powers)
                 .iter()
                 .filter(|p| is_settled(p, Some(&before)))
+                .filter(|p| rank1_leaves.as_ref().is_none_or(|leaves| leaves.contains(*p)))
                 .copied()
                 .collect();
             let example = outside
@@ -9299,6 +9306,41 @@ mod tests {
             }
         }
         assert_eq!(tested, 1, "no candidate's check adds seeds (family, targets, seeds with and without): {tried:?}");
+    }
+
+    /// An untaken `masters` check keeps as masters only leaves before it
+    /// that its dot check and a taken rank-1 check both leave. On the rank-1
+    /// sunrise, the dot check of `[2, 2, 1, 0, 0]` and `[3, 1, 1, 0, 0]` adds
+    /// no seed to the box (its seeds lie in it), so its leaves are the 8
+    /// before it, and the rank-1 check reduces `[3, 1, 1, 0, 0]` (the taken
+    /// call reduces onto the 7 masters). Not taken (`UNTAKEN`), the call
+    /// kept all 8 as masters, `[3, 1, 1, 0, 0]` among them; it now keeps the
+    /// 7 and leaves `[3, 1, 1, 0, 0]` to the level loop. (Searched alone
+    /// there at the default depth, as the closure searches it, it stays a
+    /// residual, so this call does not reduce as the closure does.)
+    #[test]
+    fn an_untaken_check_keeps_no_leaf_its_rank1_check_reduces() {
+        let targets = [crate::Integral(vec![2, 2, 1, 0, 0]), crate::Integral(vec![3, 1, 1, 0, 0])];
+        let taken = closure_round(&rank1_sunrise(), &targets, true, &Rational::from((1, 3301)));
+        let plain = closure_round(&rank1_sunrise(), &targets, false, &Rational::from((1, 3303)));
+        let seeds = |round: &Round| round.stored.last().expect("a kept box").seeds;
+        assert_eq!(seeds(&taken), seeds(&plain), "the dot check adds no seed: {:?}", taken.stages);
+        assert!(taken.summary().contains("; 7 leaves with a nonzero coefficient"), "{}", taken.summary());
+        assert!(plain.summary().contains("; 8 leaves with a nonzero coefficient"), "{}", plain.summary());
+        // The closure's leaves too, as `closure_round` requests them.
+        let requested: Vec<crate::Integral> = [vec![2, 2, 1, 0, 0], vec![3, 1, 1, 0, 0], vec![1, 0, 1, 0, 0], vec![1, 1, 0, 0, 0], vec![1, 1, 1, 0, 0], vec![1, 1, 2, 0, 0], vec![1, 2, 1, 0, 0], vec![2, 1, 1, 0, 0]]
+            .into_iter()
+            .map(crate::Integral)
+            .collect();
+        UNTAKEN.set(Some(Untaken::Check));
+        let untaken = envelope_round_with(&rank1_sunrise(), &requested, 0, &Rational::from((1, 3305)), true, false);
+        UNTAKEN.set(None);
+        let line = untaken
+            .stages
+            .iter()
+            .find(|s| s.starts_with("envelope: masters check not taken"))
+            .unwrap_or_else(|| panic!("{:?}", untaken.stages));
+        assert!(line.ends_with("; the check is undone, and 7 of the 8 leaves before it are kept as masters"), "{line}");
     }
 
     /// E2a: when a taken rank-1 check declines in its formation, the dot
