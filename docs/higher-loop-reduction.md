@@ -387,10 +387,12 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   kept box's, and its widenings'. The `masters` check's seeds stay outside
   the held bounds; when the check raised them, taking larger boxes grew
   D2302's boundary family's boxes by a dot with every call, from 1,228,920 to
-  7,467,460 equations (217 s each). And a call never takes a box more than
-  two dots above its own bounds, which bounds what widenings add from call to
-  call. A larger box only enlarges the box a call reduces over: its
-  reductions are exact, its leaves those of that box.
+  7,467,460 equations (217 s each). A box kept after a call holds at most the
+  call's own dots plus `RAISED_DOTS` plus what its widenings add (taken two
+  dots up, then widened), and a later call takes it only within two dots of
+  its own bounds, so the bounds do not grow from call to call. A larger box
+  only enlarges the box a call reduces over: its reductions are exact, its
+  leaves those of that box.
 
 In any echelon form with distinct leads, the leads are the leading columns of
 the row space in the fixed column order, which are unique. So the leaves and
@@ -401,8 +403,18 @@ renumbered, which keeps every pivot sorted. A kept leaf that a larger box would
 reduce stays a master, exactly as with the global check: the reductions and the
 flow stay exact. Which kept box a call extends depends on what earlier calls of
 the process left in the cache, so with `per_sector` the intermediate rules of
-one call can differ between runs (with cache state); its leaves and final
-target reductions do not.
+one call can differ between runs (with cache state). Since a call may take a
+box with up to `RAISED_DOTS` more dots than its own, which only some runs
+still hold (concurrent fit parts evict boxes in their own order), its box,
+and with it its leaves and masters, can differ between runs too (Review E3
+M4: two D1688 runs of one build made 357 and 351 envelope calls). Within a
+fit the ε samples still share one set of masters per family: every
+coordinate replays the family's one shared graph, built once by one search
+(`reduction::symbolic_dag`). Only a degenerate fiber, a graph past its
+extensions, a probe-overridden search or a graph the table evicted and built
+again (its line says `(rebuilt: ...)`) gives a coordinate a search of its
+own. That is sound: a flow's differential system comes from one reduction,
+and the fit combines the coordinates only through the targets' values.
 
 ### Symmetry-routed boxes
 
@@ -479,16 +491,32 @@ box in the solvers' order (D5b); `fallback` the copy first and the rank-first
 elimination when the copy is not taken. Any other value is an error. A value
 other than the default is part of the fit's stage-cache keys, so A/B runs do
 not share stages. A taken rank-first state is kept beside its box, in the
-box's kept entry (`kept::store`): a later call that takes the box takes it
-too, and its rank-first elimination extends it by the box, rank-1 and check
-seeds it lacks (`; extending a rank-first state kept from an earlier call (R
-rows, P pivots)` in the `rank-1 check` note). It is never found or taken
-apart, so it never serves as a box in the solvers' order (its rank-1 rows
-would then leak into the scalar rules). The entry counts both states'
-bytes against `kept::cap`; when both do not fit, the box is kept alone. A
-call that takes a box but does not extend its rank-first state keeps it
-beside the box again. Keeping it in the box's entry leaves the 16 entries
-to boxes: concurrent fit parts would otherwise keep half as many.
+box's kept entry (`kept::store`), rolled back to before its check's dot
+seeds: it holds the rows of its call's box and rank-1 seeds, and where the
+box's end (`kept::RankFirst::boxed`). A later call that takes the box takes
+it too. Its rank-first elimination extends the state whole if every seed the
+state holds is one the call eliminates before its dot seeds anyway (its
+box's or its rank-1 seeds), and otherwise first rolls it back to its box
+(`; extending a rank-first state kept from an earlier call (R rows, P
+pivots[, rolled back to its box's B rows: ...])` in the `rank-1 check`
+note). So the state before the dot seeds holds exactly the call's box and
+rank-1 rows, as a new one would, and which leaves are leaves before the
+check does not depend on earlier calls; and a kept state never holds more
+than one call's rows (it grew by every call's rank-1 and dot seeds until it
+no longer fit, Review E3 M2 and L2). Its memory estimate is the kept
+state's bytes plus the box's bytes per row for the rows it lacks, if that is
+more than the new state's estimate. It is never found or taken apart, so it
+never serves as a box in the solvers' order (its rank-1 rows would then leak
+into the scalar rules). The entry counts both states' bytes against
+`kept::cap`; when both do not fit, the box is kept alone, and past the cap
+the rank-first states leave the store, least recently used first, before any
+box does (Review E3 M1: a rank-first state of a million rows pushed other fit
+parts' boxes out). A call that takes a box but does not extend its
+rank-first state keeps it beside the box again. Keeping it in the box's
+entry leaves the 16 entries to boxes: concurrent fit parts would otherwise
+keep half as many. A call chooses the box it takes outside the store's lock
+(`admit`, Review E3 L4), and never one that would raise a rank bound of the
+call, in release builds too (Review E3 L3).
 
 The leaf-bounded `masters` check matters most for routed boxes (per_sector +
 `masters`, 600 s, 16 workers):
@@ -613,6 +641,13 @@ column in the sector solver's order (bubble permutations included).
   search such an integral around itself, where its own ball may not reach
   it, and keep it as a spurious master. Subsector pivots stay leaves: they
   are searched in their own sector's order, which may differ from this one.
+  A tail pivot at an integral the level loop already has a rule for (as of
+  the wave the search runs in) is not followed (`has_rule`, Review E3 M3):
+  the level loop substitutes its own rule, and another one would replace it,
+  clear its frontier cache and replay that pivot's whole formation exactly
+  (a 117-depth, 106.8 s replay on `D2603`). The summary then adds `, N tail
+  pivots left to the level loop's rules`, and the batch, which depends on
+  those rules, is not offered to the session's batch memo.
 * The pivots of reached cases and of their tails, and the pivots their
   formation used, are eliminated again exactly over rational functions of
   the parameters along their modular formation, depth by depth in parallel

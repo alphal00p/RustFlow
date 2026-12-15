@@ -45,7 +45,12 @@ impl<P: ReductionBackend, F: ReductionBackend> FallbackBackend<P, F> {
 
     fn slot(&self, family: &IntegralFamily) -> Result<Arc<Mutex<Option<Choice>>>> {
         // The complete family declaration identifies the family; epsilon
-        // samples of one family share its choice (and its master basis).
+        // samples of one family share its choice, so that the samples of a
+        // fit reduce with one backend. (Within a fit they share the family's
+        // master basis too, through its one shared graph, but for the paths
+        // `symbolic_dag`'s documentation lists; a flow's system always comes
+        // from one reduction, and the fit combines samples only through the
+        // targets' values: Review E3 M4.)
         let key = blake3::hash(format!("{family:?}").as_bytes())
             .to_hex()
             .to_string();

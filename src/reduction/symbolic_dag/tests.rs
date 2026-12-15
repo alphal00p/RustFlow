@@ -2467,6 +2467,25 @@ fn evicting_a_graph_clears_its_family_cache() {
     assert!(first.current().unwrap().is_none(), "the first graph is evicted");
     assert_eq!(first.family.len(), 0);
     assert!(first.family.envelope_state().lock().unwrap().is_none());
+    // Built again, its line says it is a rebuild (Review E3 M4: coordinates
+    // that replayed the evicted graph may hold other masters).
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&stages);
+    let recording = RunContext {
+        progress: Some(Arc::new(move |event| {
+            if let crate::Progress::Stage { name } = event
+                && name.starts_with("built the shared symbolic reduction graph")
+            {
+                record.lock().unwrap().push(name);
+            }
+        })),
+        ..Default::default()
+    }
+    .with_symbolic_dags(&dags);
+    prepare(&sunset(), &[Integral(vec![2, 1, 1])], &Rational::from((1, 7)), &recording);
+    let built = stages.lock().unwrap().clone();
+    let note = " (rebuilt: the table evicted the family's earlier graph, whose replays may hold other masters): ";
+    assert!(built.iter().any(|s| s.contains(&first.label) && s.contains(note)), "{built:#?}");
 }
 
 /// A budget set below 4 GiB scales the retained-graph budget and the

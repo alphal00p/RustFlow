@@ -503,6 +503,10 @@ fn dot_layer<const N: usize>(like: &[i16; N], dots: usize) -> Vec<[i16; N]> {
 /// (through its formation and exact replay, Review D5 L-1).
 struct Rank1Check<const N: usize> {
     state: IncrementalEnvelope<N>,
+    /// A rank-first state's marks: where its box's seeds end, and where its
+    /// rank-1 seeds end (before the check's dot seeds), to which it is
+    /// rolled back to be kept beside the box (Review E3 M2, L2).
+    marks: Option<(Mark, Mark)>,
     _reservation: Option<crate::governor::Reservation>,
 }
 
@@ -3514,7 +3518,7 @@ fn exact_pivots<const N: usize>(
 /// gives it: a box eliminated in another order (another `bubble_subloops`
 /// setting) has pivots that need not descend in this call's solvers' order.
 pub(super) mod kept {
-    use super::{Budgets, IncrementalEnvelope};
+    use super::{Budgets, IncrementalEnvelope, Mark};
     use rustred::solver::IntegralOrder;
     use std::any::Any;
     use std::collections::HashMap;
@@ -3558,15 +3562,37 @@ pub(super) mod kept {
         /// need not be those of one elimination of the box.
         incremental: bool,
         state: Arc<IncrementalEnvelope<N>>,
-        /// The rank-first state of the box's `masters` check (`per_sector`),
-        /// kept in the box's entry: taken only with the box, never found.
-        rank_first: Option<IncrementalEnvelope<N>>,
+    }
+
+    /// The rank-first state of a box's `masters` check (`per_sector`), kept
+    /// in the box's entry ([`Entry::rank_first`]): taken only with the box,
+    /// never found. It holds the rows of the call's box and of its rank-1
+    /// seeds, rolled back to before the check's dot seeds (Review E3 M2,
+    /// L2); `boxed` marks where the box's seeds end, so that a later call
+    /// can roll it back to the box alone.
+    pub(super) struct RankFirst<const N: usize> {
+        pub(super) state: IncrementalEnvelope<N>,
+        pub(super) boxed: Mark,
     }
 
     struct Entry {
+        /// Unique among the entries ever kept: a box is found again by it
+        /// once [`take`] has chosen it outside the lock.
+        id: u64,
         used: u64,
+        /// The box's bytes.
         bytes: usize,
         kept: Box<dyn Any + Send + Sync>,
+        /// The rank-first state kept beside the box ([`RankFirst`]) and its
+        /// bytes. Rank-first states leave the store before any box does
+        /// ([`trim`], Review E3 M1).
+        rank_first: Option<(Box<dyn Any + Send + Sync>, usize)>,
+    }
+
+    impl Entry {
+        fn held(&self) -> usize {
+            self.bytes + self.rank_first.as_ref().map_or(0, |(_, bytes)| *bytes)
+        }
     }
 
     static KEPT: Mutex<(u64, Vec<Entry>)> = Mutex::new((0, Vec::new()));
@@ -3592,9 +3618,36 @@ pub(super) mod kept {
         pub(crate) static STORED: std::cell::RefCell<Vec<Stored>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Test switch: the kept-box byte bound of calls on this thread.
         pub(crate) static CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        /// Test switch: a store of this thread's own instead of the
+        /// process-wide one, which concurrent tests churn, so that a test can
+        /// rely on a later call taking what an earlier one kept.
+        static PRIVATE: std::cell::RefCell<Option<(u64, Vec<Entry>)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Test switch: run `f` with a store of this thread's own, empty at
+    /// first.
+    #[cfg(test)]
+    pub(crate) fn private<R>(f: impl FnOnce() -> R) -> R {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PRIVATE.set(None);
+            }
+        }
+        PRIVATE.set(Some((0, Vec::new())));
+        let _restore = Restore;
+        f()
     }
 
     fn with<R>(f: impl FnOnce(&mut u64, &mut Vec<Entry>) -> R) -> R {
+        #[cfg(test)]
+        if let Some(mut store) = PRIVATE.take() {
+            store.0 += 1;
+            let (clock, entries) = &mut store;
+            let result = f(clock, entries);
+            PRIVATE.set(Some(store));
+            return result;
+        }
         let mut guard = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (clock, entries) = &mut *guard;
         *clock += 1;
@@ -3638,14 +3691,17 @@ pub(super) mod kept {
     /// same rank bound with up to [`RAISED_DOTS`] more dots, which the call
     /// then holds as its own. A box of a higher rank bound is never taken: it
     /// would raise the call's rank bound, and with it its seeds at every dot.
-    /// Bounds do not creep from call to call: a call holds the larger of its
-    /// own bounds and the box's (and its widenings'), and a `masters` check
-    /// adds seeds without raising them (they stay outside the held bounds).
-    /// The box comes with the rank-first state it was kept with (the
-    /// `masters` check's rank-1 elimination,
-    /// [`IncrementalEnvelope::new_rank_first`]), if any. `admit` may refuse a
-    /// box by its sectors and bounds (one that would raise the call's box
-    /// above `max_equations`, say).
+    /// A call holds the larger of its own bounds and the box's, and its
+    /// widenings'; a `masters` check adds seeds without raising them (they
+    /// stay outside the held bounds). So the bounds kept after a call are at
+    /// most the call's own dots plus [`RAISED_DOTS`] plus what its widenings
+    /// add (Review E3 L5), and a box is taken again only by a call within
+    /// [`RAISED_DOTS`] of it: bounds do not creep from call to call.
+    /// The box comes with the rank-first state it was kept with
+    /// ([`RankFirst`]), if any. `admit` may refuse a box by its sectors and
+    /// bounds (one that would raise the call's box above `max_equations` or
+    /// raise a rank bound, say); it runs outside the store's lock (Review E3
+    /// L4), largest box first, and a refused box stays kept.
     #[allow(clippy::type_complexity)]
     pub(super) fn take<const N: usize>(
         family: &[u8; 32],
@@ -3653,61 +3709,72 @@ pub(super) mod kept {
         budgets: &Budgets,
         orders: &HashMap<[bool; N], IntegralOrder<N>>,
         admit: impl Fn(&[[bool; N]], &Budgets) -> bool,
-    ) -> Option<(IncrementalEnvelope<N>, Vec<[bool; N]>, Budgets, Option<IncrementalEnvelope<N>>)> {
-        with(|_, entries| {
-            let fits = |kept: &Kept<N>| {
-                kept.sectors.iter().zip(&kept.budgets).all(|(sector, bound)| {
-                    sectors
-                        .iter()
-                        .position(|s| s == sector)
-                        .is_some_and(|index| takes(*bound, budgets[index]))
-                })
-            };
-            let best = entries
+    ) -> Option<(IncrementalEnvelope<N>, Vec<[bool; N]>, Budgets, Option<RankFirst<N>>)> {
+        let fits = |kept: &Kept<N>| {
+            kept.sectors.iter().zip(&kept.budgets).all(|(sector, bound)| {
+                sectors
+                    .iter()
+                    .position(|s| s == sector)
+                    .is_some_and(|index| takes(*bound, budgets[index]))
+            })
+        };
+        let free = |kept: &Kept<N>| Arc::strong_count(&kept.state) == 1;
+        // The boxes the call may take by their family, sectors, bounds and
+        // orders, largest first: the cheap tests, under the lock.
+        let mut candidates: Vec<(usize, u64, Vec<[bool; N]>, Budgets)> = with(|_, entries| {
+            entries
                 .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| {
+                .filter_map(|entry| {
                     let kept = entry.kept.downcast_ref::<Kept<N>>()?;
-                    (&kept.family == family
-                        && Arc::strong_count(&kept.state) == 1
-                        && fits(kept)
-                        && same_orders(&kept.state, orders)
-                        && admit(&kept.sectors, &kept.budgets))
-                    .then_some((kept.state.rows, index))
+                    (&kept.family == family && free(kept) && fits(kept) && same_orders(&kept.state, orders))
+                        .then(|| (kept.state.rows, entry.id, kept.sectors.clone(), kept.budgets.clone()))
                 })
-                .max()?
-                .1;
-            let entry = entries.swap_remove(best);
+                .collect()
+        });
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        for (_, id, old_sectors, old_budgets) in candidates {
+            if !admit(&old_sectors, &old_budgets) {
+                continue;
+            }
+            // Taken if no other call took it meanwhile.
+            let taken = with(|_, entries| {
+                let index = entries.iter().position(|entry| {
+                    entry.id == id && entry.kept.downcast_ref::<Kept<N>>().is_some_and(free)
+                })?;
+                Some(entries.swap_remove(index))
+            });
+            let Some(entry) = taken else { continue };
             let kept = entry.kept.downcast::<Kept<N>>().ok()?;
+            let rank_first = entry.rank_first.and_then(|(state, _)| state.downcast::<RankFirst<N>>().ok()).map(|r| *r);
             let Kept {
                 state,
                 sectors,
                 budgets,
-                rank_first,
                 ..
             } = *kept;
-            Arc::try_unwrap(state).ok().map(|state| (state, sectors, budgets, rank_first))
-        })
+            return Arc::try_unwrap(state).ok().map(|state| (state, sectors, budgets, rank_first));
+        }
+        None
     }
 
     /// Keep a box, with the rank-first state of its `masters` check if
-    /// both fit under `cap` (else the box alone), in one entry; the least
-    /// recently used go first past the bounds (at most 16 entries and `cap`
-    /// bytes).
+    /// both fit under `cap` (else the box alone), in one entry; past the
+    /// bounds (at most 16 entries and `cap` bytes) rank-first states go
+    /// first, then whole entries, least recently used first ([`trim`]).
     pub(super) fn store<const N: usize>(
         family: [u8; 32],
         sectors: Vec<[bool; N]>,
         budgets: Budgets,
         incremental: bool,
         state: Arc<IncrementalEnvelope<N>>,
-        rank_first: Option<IncrementalEnvelope<N>>,
+        rank_first: Option<RankFirst<N>>,
         cap: usize,
     ) {
         assert!(!state.rank_first, "a rank-first state is kept only beside its box");
-        assert!(rank_first.as_ref().is_none_or(|r| r.rank_first), "only a rank-first state is kept beside a box");
+        assert!(rank_first.as_ref().is_none_or(|r| r.state.rank_first), "only a rank-first state is kept beside a box");
         #[cfg(test)]
         STORED.with_borrow_mut(|stored| {
-            for state in std::iter::once(&*state).chain(&rank_first) {
+            for state in std::iter::once(&*state).chain(rank_first.as_ref().map(|r| &r.state)) {
                 stored.push(Stored {
                     seed_rank: state.seeds.iter().map(|s| super::weight(s).2).max().unwrap_or(0),
                     held_rank: budgets.iter().map(|b| b.1).max().unwrap_or(0),
@@ -3721,10 +3788,10 @@ pub(super) mod kept {
         if bytes > cap {
             return;
         }
-        let rank_first = rank_first.filter(|r| bytes.saturating_add(r.bytes()) <= cap);
-        let bytes = bytes + rank_first.as_ref().map_or(0, IncrementalEnvelope::bytes);
+        let rank_first = rank_first.map(|r| (r.state.bytes(), r)).filter(|(more, _)| bytes.saturating_add(*more) <= cap);
         with(|clock, entries| {
             entries.push(Entry {
+                id: *clock,
                 used: *clock,
                 bytes,
                 kept: Box::new(Kept {
@@ -3733,19 +3800,31 @@ pub(super) mod kept {
                     budgets,
                     incremental,
                     state,
-                    rank_first,
                 }),
+                rank_first: rank_first.map(|(more, r)| (Box::new(r) as Box<dyn Any + Send + Sync>, more)),
             });
             trim(entries, cap);
         });
     }
 
-    /// Drop the least recently used entries while there are more than
-    /// [`KEPT_ENTRIES`] or they hold more than `cap` bytes.
+    /// Bring the entries within the bounds: while they hold more than `cap`
+    /// bytes, drop the rank-first states beside the boxes, least recently
+    /// used first, before any box (Review E3 M1: one large rank-first state
+    /// would otherwise push up to 15 boxes of other fit parts out); then
+    /// drop the least recently used entries while there are more than
+    /// [`KEPT_ENTRIES`] or they still hold more than `cap` bytes.
     fn trim(entries: &mut Vec<Entry>, cap: usize) {
-        while entries.len() > KEPT_ENTRIES || entries.iter().map(|e| e.bytes).sum::<usize>() > cap {
+        let mut held: usize = entries.iter().map(Entry::held).sum();
+        while held > cap {
+            let Some(oldest) = (0..entries.len()).filter(|&i| entries[i].rank_first.is_some()).min_by_key(|&i| entries[i].used)
+            else {
+                break;
+            };
+            held -= entries[oldest].rank_first.take().expect("a rank-first state").1;
+        }
+        while entries.len() > KEPT_ENTRIES || held > cap {
             let oldest = (0..entries.len()).min_by_key(|&i| entries[i].used).expect("an entry");
-            entries.swap_remove(oldest);
+            held -= entries.swap_remove(oldest).held();
         }
     }
 
@@ -3756,9 +3835,11 @@ pub(super) mod kept {
         #[test]
         fn kept_boxes_are_bounded_by_count_and_bytes_least_recent_first() {
             let entry = |used: u64, bytes: usize| Entry {
+                id: used,
                 used,
                 bytes,
                 kept: Box::new(()),
+                rank_first: None,
             };
             let mut entries: Vec<Entry> = (0..20).map(|i| entry(i, 1)).collect();
             trim(&mut entries, usize::MAX);
@@ -3771,6 +3852,50 @@ pub(super) mod kept {
             assert_eq!(left, vec![5, 9]);
             trim(&mut entries, 100);
             assert!(entries.is_empty());
+        }
+
+        /// Review E3 M1: past the byte bound, the rank-first states beside
+        /// the boxes go first, least recently used first, and whole entries
+        /// only when the boxes alone are still above it: one large
+        /// rank-first state no longer pushes the other boxes out.
+        #[test]
+        fn rank_first_states_leave_the_store_before_any_box() {
+            let entry = |used: u64, bytes: usize, rank_first: Option<usize>| Entry {
+                id: used,
+                used,
+                bytes,
+                kept: Box::new(()),
+                rank_first: rank_first.map(|more| (Box::new(()) as Box<dyn Any + Send + Sync>, more)),
+            };
+            let state = |entries: &[Entry]| {
+                let mut left: Vec<(u64, Option<usize>)> =
+                    entries.iter().map(|e| (e.used, e.rank_first.as_ref().map(|r| r.1))).collect();
+                left.sort_unstable();
+                left
+            };
+            // Fifteen boxes of 10 bytes, then one with a 400-byte rank-first
+            // state: 560 bytes. Within 600 everything stays; within 200 the
+            // rank-first state goes and all 16 boxes stay (evicting whole
+            // entries least recently used first emptied the store).
+            let mut entries: Vec<Entry> = (0..15).map(|i| entry(i, 10, None)).collect();
+            entries.push(entry(15, 10, Some(400)));
+            trim(&mut entries, 600);
+            assert_eq!(state(&entries).len(), 16);
+            assert_eq!(state(&entries)[15], (15, Some(400)));
+            trim(&mut entries, 200);
+            assert_eq!(state(&entries), (0..16).map(|i| (i, None)).collect::<Vec<_>>());
+            // The oldest rank-first state goes first; the newer one stays
+            // once the bytes fit, and every box stays.
+            let mut entries = vec![entry(1, 100, Some(300)), entry(2, 100, Some(300)), entry(3, 100, None)];
+            trim(&mut entries, 700);
+            assert_eq!(state(&entries), vec![(1, None), (2, Some(300)), (3, None)]);
+            // With every rank-first state gone, whole boxes go, oldest first.
+            trim(&mut entries, 250);
+            assert_eq!(state(&entries), vec![(2, None), (3, None)]);
+            // Past the entry count, whole entries go, rank-first or not.
+            let mut entries: Vec<Entry> = (0..17).map(|i| entry(i, 1, Some(1))).collect();
+            trim(&mut entries, usize::MAX);
+            assert_eq!(state(&entries), (1..17).map(|i| (i, Some(1))).collect::<Vec<_>>());
         }
 
         #[test]
@@ -4062,7 +4187,7 @@ pub(super) fn reduce<const N: usize>(
     let mut owned: Option<IncrementalEnvelope<N>> = None;
     let mut shared: Option<Arc<IncrementalEnvelope<N>>> = None;
     // `per_sector`: the rank-first state kept beside a taken box.
-    let mut kept_rank_first: Option<IncrementalEnvelope<N>> = None;
+    let mut kept_rank_first: Option<kept::RankFirst<N>> = None;
     // The bounds of this call with those of a kept box over `old_sectors`.
     let raise = |budgets: &Budgets, old_sectors: &[[bool; N]], old_budgets: &Budgets| -> Budgets {
         let mut raised = budgets.clone();
@@ -4076,9 +4201,14 @@ pub(super) fn reduce<const N: usize>(
         raised
     };
     // A kept box is taken only if this call's box with its bounds stays
-    // within `max_equations`.
+    // within `max_equations`, and only if it raises no rank bound of the
+    // call (along the routes too): [`kept::takes`] admits no higher rank
+    // bound, and this checks it in release builds as well (Review E3 L3),
+    // leaving such a box kept rather than building rank boxes from it.
     let fits = |old_sectors: &[[bool; N]], old_budgets: &Budgets| {
-        seed_count(sectors, &raise(&budgets, old_sectors, old_budgets), &seeded) * templates <= options.max_equations as u128
+        let raised = raise(&budgets, old_sectors, old_budgets);
+        raised.iter().zip(&budgets).all(|(raised, own)| raised.1 == own.1)
+            && seed_count(sectors, &raised, &seeded) * templates <= options.max_equations as u128
     };
     if per_sector && let Some((state, old_sectors, old_budgets, rank_first)) = kept::take::<N>(&family, sectors, &budgets, orders, fits) {
         let mut held = vec![None; sectors.len()];
@@ -4089,7 +4219,7 @@ pub(super) fn reduce<const N: usize>(
                 more += 1;
                 most = most.max(raised.0 - own.0);
             }
-            debug_assert_eq!(raised.1, own.1, "a kept box never raises a rank bound");
+            debug_assert_eq!(raised.1, own.1, "a kept box is admitted only if it raises no rank bound (`fits`)");
         }
         for (sector, budget) in old_sectors.iter().zip(&old_budgets) {
             held[index_of[sector]] = Some(*budget);
@@ -4268,9 +4398,19 @@ pub(super) fn reduce<const N: usize>(
                 let bytes = state.bytes();
                 // The rank-first state holds the box's rows and the rank-1
                 // rows: the box's bytes per row over both (Review E1 L2). It
-                // is bounded like a box the fit may keep, as the copy is.
-                let rows = state.rows + count * cx.rows.templates.len();
+                // is bounded like a box the fit may keep, as the copy is. A
+                // kept rank-first state it extends holds bytes of its own:
+                // it is counted at those, with the box's bytes per row for
+                // the rows it lacks (Review E3 M2).
+                let templates = cx.rows.templates.len();
+                let rows = state.rows + count * templates;
                 rank_first_estimate = bytes.saturating_mul(rows) / state.rows.max(1);
+                if let Some(kept) = &kept_rank_first {
+                    let have: HashSet<&[i16; N]> = kept.state.seeds.iter().collect();
+                    let lacked = state.seeds.iter().chain(&extra).filter(|s| !have.contains(s)).count() * templates;
+                    let per_row = bytes / state.rows.max(1);
+                    rank_first_estimate = rank_first_estimate.max(kept.state.bytes().saturating_add(lacked.saturating_mul(per_row)));
+                }
                 let order = rank1_order()?;
                 copy_settled = order == Rank1Order::Fallback;
                 if order != Rank1Order::Standard && rank_first_estimate <= runtime.kept_bytes {
@@ -4311,6 +4451,7 @@ pub(super) fn reduce<const N: usize>(
                             let reservation = govern_measured(cx.govern, reservation, copy.bytes())?;
                             rank1 = Some(Rank1Check {
                                 state: copy,
+                                marks: None,
                                 _reservation: reservation,
                             });
                         }
@@ -4442,7 +4583,15 @@ pub(super) fn reduce<const N: usize>(
         // sector search ([`rank_first_escapes`]), so that it sends no new
         // integral to a sector search; a leaf is checked if it was a leaf
         // before the check's dot seeds in either order. The state it extends
-        // is never touched, and the rank-first state is never kept.
+        // is never touched. A taken rank-first state is kept beside the box
+        // (E3), rolled back to before the check's dot seeds, so that it
+        // holds the rows of one call's box and rank-1 seeds, and no more
+        // (Review E3 M2, L2); a later call extends it whole only if every
+        // seed it holds is one that call eliminates before its dot seeds too
+        // (its box's or its rank-1 seeds), else it rolls it back to its box.
+        // The state before the dot seeds then holds exactly the call's box
+        // and rank-1 rows, as a new one would: which leaves are leaves
+        // before the check (`before`) does not depend on earlier calls.
         let mut rank1_checked: Option<HashSet<[i16; N]>> = None;
         if let Some(extra) = rank_first_seeds.take() {
             let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
@@ -4455,15 +4604,41 @@ pub(super) fn reduce<const N: usize>(
             let building = Instant::now();
             // The rank-first state kept beside the box this call took
             // (`per_sector`), extended by the seeds it lacks; else a new one.
-            let kept_state = kept_rank_first.take();
-            let reused = kept_state.as_ref().map(|state| (state.rows, state.table.count));
-            let mut state = kept_state.unwrap_or_else(|| IncrementalEnvelope::new_rank_first(parameters.clone()));
+            // `boxed`: the state up to the end of the box's seeds, if known
+            // (a whole kept state keeps its own mark).
+            let box_seeds = &base.seeds[..check_from];
+            let mut reused = None;
+            let (mut state, boxed) = match kept_rank_first.take() {
+                Some(kept::RankFirst { mut state, boxed }) => {
+                    let (rows, pivots) = (state.rows, state.table.count);
+                    let first: HashSet<&[i16; N]> = box_seeds.iter().chain(&extra).collect();
+                    if state.seeds.iter().all(|s| first.contains(s)) {
+                        reused = Some(format!("{rows} rows, {pivots} pivots"));
+                        (state, Some(boxed))
+                    } else if state.seeds[..boxed.seeds].iter().all(|s| first.contains(s)) {
+                        state.rollback(boxed);
+                        reused = Some(format!(
+                            "{rows} rows, {pivots} pivots, rolled back to its box's {} rows: it held rank-1 seeds this call does not",
+                            state.rows
+                        ));
+                        (state, None)
+                    } else {
+                        (IncrementalEnvelope::new_rank_first(parameters.clone()), None)
+                    }
+                }
+                None => (IncrementalEnvelope::new_rank_first(parameters.clone()), None),
+            };
             let have: HashSet<[i16; N]> = state.seeds.iter().copied().collect();
             let lacks = |seeds: &[[i16; N]]| -> Vec<[i16; N]> { seeds.iter().filter(|s| !have.contains(*s)).copied().collect() };
-            let first: Vec<[i16; N]> = lacks(&base.seeds[..check_from]).into_iter().chain(lacks(&extra)).collect();
-            let mut extended = state.extend(&cx, first, &wanted)?;
-            let mut before = HashSet::new();
+            let mut extended = state.extend(&cx, lacks(box_seeds), &wanted)?;
+            let boxed = boxed.unwrap_or_else(|| state.mark());
             if extended.is_ok() {
+                extended = state.extend(&cx, lacks(&extra), &wanted)?;
+            }
+            let mut before = HashSet::new();
+            let mut checked_mark = None;
+            if extended.is_ok() {
+                checked_mark = Some(state.mark());
                 before = leaves_of(&state).into_iter().collect();
                 extended = state.extend(&cx, lacks(&base.seeds[check_from..]), &wanted)?;
             }
@@ -4471,8 +4646,8 @@ pub(super) fn reduce<const N: usize>(
                 extended = Err("a test fault".into());
             }
             let note = rank1_note.as_mut().expect("a rank-1 check has its note");
-            if let Some((rows, pivots)) = reused {
-                let _ = write!(note, "; extending a rank-first state kept from an earlier call ({rows} rows, {pivots} pivots)");
+            if let Some(reused) = reused {
+                let _ = write!(note, "; extending a rank-first state kept from an earlier call ({reused})");
             }
             match extended {
                 Err(reason) => {
@@ -4555,6 +4730,7 @@ pub(super) fn reduce<const N: usize>(
                         dot_leaves = Some(std::mem::replace(&mut leaf_powers, checked_leaves));
                         rank1 = Some(Rank1Check {
                             state,
+                            marks: checked_mark.map(|checked| (boxed, checked)),
                             _reservation: reservation,
                         });
                     }
@@ -5086,9 +5262,19 @@ pub(super) fn reduce<const N: usize>(
             }
         }
         // The copy and its reservation go before the box is kept. The box is
-        // kept beside the rank-first state of a taken check, or beside the
-        // one it was taken with if this call did not extend it.
-        let rank_first = rank1.take().map(|check| check.state).filter(|state| state.rank_first).or(kept_rank_first.take());
+        // kept beside the rank-first state of a taken check, rolled back to
+        // before the check's dot seeds (Review E3 M2, L2), or beside the one
+        // it was taken with if this call did not extend it.
+        let rank_first = rank1
+            .take()
+            .filter(|check| check.state.rank_first)
+            .map(|check| {
+                let (boxed, checked) = check.marks.expect("a rank-first state has its marks");
+                let mut state = check.state;
+                state.rollback(checked);
+                kept::RankFirst { state, boxed }
+            })
+            .or(kept_rank_first.take());
         if per_sector && let Some(state) = owned.take() {
             // The bounds the state holds whole (a leaf check adds seeds
             // outside them, which a later extension may meet again).
@@ -5220,6 +5406,10 @@ pub(super) struct SectorSearch<const N: usize> {
     /// The extensions of its elimination.
     #[cfg_attr(not(test), allow(dead_code))]
     pub steps: usize,
+    /// Pivots in the reached cases' tails whose columns already have a rule
+    /// in the level loop (`has_rule`): their rules are not emitted again,
+    /// so the batch depends on those rules (Review E3 M3).
+    pub ruled: usize,
     pub exact_trace_rows: usize,
     pub elapsed: Duration,
     pub exact: Duration,
@@ -5254,10 +5444,16 @@ pub(super) struct SectorSearch<const N: usize> {
 /// stay easier than those cases, so the leads at those cases or harder are
 /// those of the other rows, and leads once formed stay.
 ///
-/// The pivots of the reached cases, and every pivot their formation used,
-/// are then eliminated exactly along their modular formation (as an
+/// The pivots of the reached cases, and of the pivots of the cases' sector
+/// in their tails (recursively, see below), and every pivot their formation
+/// used, are then eliminated exactly along their modular formation (as an
 /// envelope's), and each must match its modular image; the rule of a case
-/// is its exact monic pivot row, which descends in `order`. `Err` declines
+/// is its exact monic pivot row, which descends in `order`. A tail pivot at
+/// a column that already has a rule in the level loop (`has_rule`) is not
+/// followed: the level loop substitutes its own rule there, and emitting
+/// another would replace it (and clear its frontier cache) and replay that
+/// pivot's whole formation for nothing (Review E3 M3: a 117-depth, 106.8 s
+/// replay on `D2603`). `Err` declines
 /// (a row leaves `sector`'s nonzero subsectors, or the exact replay
 /// disagrees): the caller then runs RustRed's own search.
 ///
@@ -5273,6 +5469,7 @@ pub(super) fn reduce_sector<const N: usize>(
     max_depth: u32,
     frozen: [bool; N],
     zero: &[[bool; N]],
+    has_rule: &dyn Fn(&[i16; N]) -> bool,
     runtime: &Runtime<'_>,
 ) -> Result<std::result::Result<SectorSearch<N>, String>> {
     let started = Instant::now();
@@ -5402,7 +5599,7 @@ pub(super) fn reduce_sector<const N: usize>(
         hits,
         eliminated.as_secs_f64(),
     );
-    let searched = |batch: RawBatch<N>, exact_trace_rows: usize, exact: Duration, summary: String| SectorSearch {
+    let searched = |batch: RawBatch<N>, ruled: usize, exact_trace_rows: usize, exact: Duration, summary: String| SectorSearch {
         batch,
         seeds: seed_count,
         rows,
@@ -5410,6 +5607,7 @@ pub(super) fn reduce_sector<const N: usize>(
         taken_rows,
         depth,
         steps,
+        ruled,
         exact_trace_rows,
         elapsed: started.elapsed(),
         exact,
@@ -5422,6 +5620,7 @@ pub(super) fn reduce_sector<const N: usize>(
                 residuals,
             },
             0,
+            0,
             Duration::ZERO,
             summary,
         )));
@@ -5432,9 +5631,12 @@ pub(super) fn reduce_sector<const N: usize>(
     // ones depends on the rows taken), and the rules of those pivots make
     // the leaves of every case the columns without a pivot, as RustRed's
     // back-substituted rules. Subsector pivots stay leaves (searched with
-    // their own sector's order): this order is the cases' sector's.
+    // their own sector's order): this order is the cases' sector's. A tail
+    // column that already has a rule in the level loop is no leaf either:
+    // its pivot is not followed (`ruled`, Review E3 M3).
     let sector = cases[0].map(|n| n > 0);
     let mut structural = vec![false; state.unknowns()];
+    let mut ruled = vec![false; state.unknowns()];
     let mut stack: Vec<u32> = cases
         .iter()
         .zip(&unreached)
@@ -5446,11 +5648,20 @@ pub(super) fn reduce_sector<const N: usize>(
             continue;
         }
         if let Some((columns, _)) = state.table.get(node) {
-            stack.extend(columns[1..].iter().copied().filter(|&c| {
-                !structural[c as usize] && state.table.has(c) && state.keys[c as usize].map(|n| n > 0) == sector
-            }));
+            for &c in &columns[1..] {
+                let column = c as usize;
+                if structural[column] || ruled[column] || !state.table.has(c) || state.keys[column].map(|n| n > 0) != sector {
+                    continue;
+                }
+                if has_rule(&state.keys[column]) {
+                    ruled[column] = true;
+                } else {
+                    stack.push(c);
+                }
+            }
         }
     }
+    let ruled = ruled.iter().filter(|r| **r).count();
     let exact_started = Instant::now();
     let formation = match state.formation(&cx, &structural)? {
         Ok(formation) => formation,
@@ -5481,8 +5692,11 @@ pub(super) fn reduce_sector<const N: usize>(
     // order.
     let position: HashMap<[i16; N], usize> = cases.iter().enumerate().map(|(i, c)| (*c, i)).collect();
     rules.sort_by_key(|r| position.get(&r.target).copied().unwrap_or(usize::MAX));
+    if ruled > 0 {
+        let _ = write!(summary, ", {ruled} tail pivots left to the level loop's rules");
+    }
     let _ = write!(summary, ", exact rows {:.2} s ({replayed} rows, {depths} depths)", exact.as_secs_f64());
-    Ok(Ok(searched(RawBatch { rules, residuals }, replayed, exact, summary)))
+    Ok(Ok(searched(RawBatch { rules, residuals }, ruled, replayed, exact, summary)))
 }
 
 #[cfg(test)]
@@ -6278,7 +6492,8 @@ mod tests {
             let mut e = IncrementalEnvelope::<3>::new_rank_first(vec![1, 2, 3]);
             e.rows = rows;
             e.orders = [s1, s2].map(|s| (s, plain(s))).into();
-            e
+            let boxed = e.mark();
+            kept::RankFirst { state: e, boxed }
         };
         kept::store(fam(204), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(30), Some(rank_first(40)), cap);
         kept::store(fam(205), vec![s1, s2], vec![(1, 0), (1, 0)], false, mk(50), Some(rank_first(60)), cap);
@@ -6286,7 +6501,7 @@ mod tests {
         assert_eq!((found.rows, found.rank_first), (50, false));
         let (state, _, _, beside) = kept::take::<3>(&fam(204), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).expect("the box");
         assert_eq!((state.rows, state.rank_first), (30, false));
-        assert_eq!(beside.map(|b| (b.rows, b.rank_first)), Some((40, true)));
+        assert_eq!(beside.map(|b| (b.state.rows, b.state.rank_first)), Some((40, true)));
         assert!(kept::take::<3>(&fam(204), &[s1, s2], &vec![(3, 0), (1, 0)], &orders, any).is_none());
         // At most `RAISED_DOTS` more dots, and never a higher rank bound.
         kept::store(fam(206), vec![s1], vec![(3, 0)], true, mk(60), None, cap);
@@ -6296,6 +6511,20 @@ mod tests {
         assert_eq!(kept::take::<3>(&fam(206), &[s1, s2], &vec![(1, 0), (0, 1)], &orders, any).map(|t| t.0.rows), Some(60));
         assert!(kept::takes((3, 0), (1, 0)) && !kept::takes((4, 0), (1, 0)));
         assert!(kept::takes((1, 0), (2, 1)) && !kept::takes((3, 0), (2, 1)) && !kept::takes((1, 1), (2, 0)));
+        // Review E3 L4: the call's `admit` (run outside the store's lock)
+        // sees the boxes largest first; one it refuses stays kept, and the
+        // next is taken.
+        kept::store(fam(207), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(90), None, cap);
+        kept::store(fam(207), vec![s1, s2], vec![(0, 0), (1, 0)], true, mk(80), None, cap);
+        let seen = Mutex::new(Vec::new());
+        let refuse_larger = |_: &[[bool; 3]], b: &Budgets| {
+            seen.lock().unwrap().push(b.clone());
+            b[0] != (1, 0)
+        };
+        let taken = kept::take::<3>(&fam(207), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, refuse_larger);
+        assert_eq!(taken.map(|t| t.0.rows), Some(80));
+        assert_eq!(*seen.lock().unwrap(), vec![vec![(1, 0), (1, 0)], vec![(0, 0), (1, 0)]]);
+        assert_eq!(kept::take::<3>(&fam(207), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).map(|t| t.0.rows), Some(90));
     }
 
     /// Review E1 (E3): five alternating `per_sector` + `masters` calls on
@@ -6458,7 +6687,8 @@ mod tests {
     }
 
     /// `reduce_sector` on `cases` (in RustRed's order) at `depth` on four
-    /// threads, stepped by depth or (`unstepped`) taking every seed at once.
+    /// threads, stepped by depth or (`unstepped`) taking every seed at once,
+    /// with no rule in the level loop.
     fn sector_search<const N: usize>(
         sources: &SourceSystem<N>,
         order: &IntegralOrder<N>,
@@ -6466,6 +6696,20 @@ mod tests {
         depth: u32,
         zero: &[[bool; N]],
         unstepped: bool,
+    ) -> SectorSearch<N> {
+        sector_search_ruled(sources, order, cases, depth, zero, unstepped, &|_| false)
+    }
+
+    /// [`sector_search`] with the level loop's rules at the integrals
+    /// `has_rule` names.
+    fn sector_search_ruled<const N: usize>(
+        sources: &SourceSystem<N>,
+        order: &IntegralOrder<N>,
+        cases: &[[i16; N]],
+        depth: u32,
+        zero: &[[bool; N]],
+        unstepped: bool,
+        has_rule: &dyn Fn(&[i16; N]) -> bool,
     ) -> SectorSearch<N> {
         let frozen: [bool; N] = std::array::from_fn(|a| a >= sources.active_arity());
         let seeds = sector_seeds(cases, depth, frozen);
@@ -6482,7 +6726,7 @@ mod tests {
             kept_bytes: 0,
         };
         UNSTEPPED.with(|u| u.set(unstepped));
-        let found = reduce_sector(sources, order, cases, seeds, depth, frozen, zero, &runtime);
+        let found = reduce_sector(sources, order, cases, seeds, depth, frozen, zero, has_rule, &runtime);
         UNSTEPPED.with(|u| u.set(false));
         found.unwrap().unwrap_or_else(|reason| panic!("declined: {reason}"))
     }
@@ -9438,5 +9682,226 @@ mod tests {
             }
         }
         assert!(widenings > 0 && checks > 0, "{widenings} widenings and {checks} checks faulted");
+    }
+
+    /// Review E3 M2, L2: the escape faults on a rank-first state a call took
+    /// with its box. In a store of the test's own (so that the second call
+    /// takes what the first kept, whatever other tests do), a call keeps the
+    /// sunrise's box and rank-first state; the same call again extends that
+    /// state, and a new leaf the dot check does not reach (`Escape`, a
+    /// face leaf, an unchecked inside leaf) is not taken: the dot check
+    /// stands and keeps `[3, 1, 1, 0, 0]`, as on a new state.
+    #[test]
+    fn escapes_on_a_kept_rank_first_state_leave_the_dot_check_standing() {
+        let sunrise = rank1_sunrise();
+        let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
+        let first = [crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()];
+        let not_taken = ", not taken: 1 leaves the dot check does not reach would go to a sector search, e.g. [";
+        for (fault, denominator) in [(Rank1Fault::Escape, 307), (Rank1Fault::EscapeFace, 311), (Rank1Fault::EscapeUnchecked, 313)] {
+            let epsilon = Rational::from((1, denominator));
+            RANK1_ORDER.set(Some(Rank1Order::RankFirst));
+            let (plain, faulted) = kept::private(|| {
+                let plain = envelope_round_at(&sunrise, &first, 0, &epsilon);
+                RANK1_FAULT.set(Some(fault));
+                let faulted = envelope_round_at(&sunrise, &first, 0, &epsilon);
+                RANK1_FAULT.set(None);
+                (plain, faulted)
+            });
+            RANK1_ORDER.set(None);
+            assert!(plain.summary().contains("), taken"), "{fault:?}: {}", plain.summary());
+            let reused = faulted
+                .stages
+                .iter()
+                .filter(|s| s.contains("; extending a rank-first state kept from an earlier call ("))
+                .collect::<Vec<_>>();
+            assert!(!reused.is_empty(), "{fault:?}: {:?}", faulted.stages);
+            assert!(reused.iter().all(|s| s.contains(not_taken)), "{fault:?}: {reused:?}");
+            faulted.assert_keeps_scalar_boxes();
+            assert!(faulted.of(&fake).contains_key(&fake), "{fault:?}: {:?}", faulted.stages);
+            assert_eq!(faulted.rank_first_stored, 0, "{fault:?}: a rank-first state not taken is not kept");
+        }
+    }
+
+    /// Review E3 M2, L2: a rank-first state is kept rolled back to before
+    /// its check's dot seeds, so that it holds one call's box and rank-1
+    /// seeds and no more, whatever earlier calls added. Five alternating
+    /// calls (as `alternating_master_checks_never_creep_the_kept_bounds`) in
+    /// a store of the test's own: every rank-first state offered for
+    /// keeping holds at most the seeds of its box and its call's rank-1
+    /// seeds, and a later call extends a kept state whole or, when it holds
+    /// rank-1 seeds the call does not, rolled back to its box.
+    #[test]
+    fn kept_rank_first_states_hold_one_calls_box_and_rank1_seeds() {
+        use crate::reduction::ReductionBackend as _;
+        use crate::Integral;
+        let gram = vec![vec![Atom::num(7)]];
+        let mut family = level_sunrise();
+        family.propagators[2] = crate::Propagator::quadratic(&[1, 1], &[-1], Atom::num(19), &gram).unwrap();
+        family.name = "envelope_rank_first_growth_sunrise".into();
+        let small = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 2, 0, 0])];
+        let large = [Integral(vec![3, 2, 1, 0, 0]), Integral(vec![2, 2, 2, 0, 0])];
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&stages);
+        let context = crate::RunContext {
+            progress: Some(Arc::new(move |event| {
+                if let crate::Progress::Stage { name } = event
+                    && name.starts_with("envelope dots")
+                {
+                    record.lock().unwrap().push(name);
+                }
+            })),
+            ..Default::default()
+        };
+        let backend = crate::RustRedBackend {
+            envelope: Some(EnvelopeOptions {
+                dots: 0,
+                rank: 0,
+                masters: true,
+                per_sector: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let epsilon = Rational::from((1, 10));
+        RANK1_ORDER.set(Some(Rank1Order::RankFirst));
+        kept::STORED.with_borrow_mut(Vec::clear);
+        let (mut offered, mut whole, mut rolled) = (Vec::new(), 0, 0);
+        kept::private(|| {
+            for (call, targets) in [&small[..], &large, &small, &large, &small].into_iter().enumerate() {
+                backend.reduce_at_epsilon(&family, targets, &epsilon, &context).unwrap();
+                let stored = kept::STORED.with_borrow_mut(std::mem::take);
+                let summaries = std::mem::take(&mut *stages.lock().unwrap());
+                // Each kept box's summary, in order, with the rank-first state
+                // offered beside it.
+                let boxes: Vec<(kept::Stored, Option<kept::Stored>)> = {
+                    let mut out: Vec<(kept::Stored, Option<kept::Stored>)> = Vec::new();
+                    for s in stored {
+                        if s.rank_first {
+                            out.last_mut().expect("a box before its rank-first state").1 = Some(s);
+                        } else {
+                            out.push((s, None));
+                        }
+                    }
+                    out
+                };
+                assert_eq!(boxes.len(), summaries.len(), "call {call}");
+                for ((kept_box, rank_first), summary) in boxes.iter().zip(&summaries) {
+                    if summary.contains("; extending a rank-first state kept from an earlier call (") {
+                        if summary.contains("rolled back to its box's") {
+                            rolled += 1;
+                        } else {
+                            whole += 1;
+                        }
+                    }
+                    let Some(rank_first) = rank_first else { continue };
+                    offered.push(rank_first.seeds);
+                    let rank1: usize = summary
+                        .split_once("rank-1 check: ")
+                        .and_then(|(_, rest)| rest.split_once(" seeds"))
+                        .and_then(|(count, _)| count.parse().ok())
+                        .unwrap_or_else(|| panic!("call {call}: {summary}"));
+                    assert!(rank_first.seeds <= kept_box.seeds + rank1, "call {call}: {rank_first:?} beside {kept_box:?}: {summary}");
+                }
+            }
+        });
+        RANK1_ORDER.set(None);
+        // The larger call extends the smaller call's state whole; the
+        // smaller one rolls the larger one's back to its box. Kept states
+        // alternate with the calls and do not grow (they grew by every
+        // call's rank-1 and dot seeds).
+        assert!(whole > 0 && rolled > 0, "offered {offered:?}, whole {whole}, rolled back {rolled}");
+        assert_eq!(offered.len(), 5, "{offered:?}");
+        assert_eq!((offered[1], offered[2]), (offered[3], offered[4]), "{offered:?}");
+    }
+
+    /// Review E3 M3: a tail pivot whose column already has a rule in the
+    /// level loop is not followed: its rule is not emitted again, nor are the
+    /// pivots only it leads to, and the cases' rules stay the same. Of a few
+    /// searches, the first whose reached cases have tail rules is tested.
+    #[test]
+    fn a_sector_search_leaves_tail_pivots_the_level_loop_has_rules_for() {
+        let epsilon = Rational::from((1, 2700));
+        let family = level_sunrise().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<5>::from_family_with_lorentz(&family, false).unwrap();
+        let top = [true, true, true, false, false];
+        let solver = sector_solver(&sources, top, None, &[]);
+        let candidates: [&[[i16; 5]]; 3] = [
+            &[[2, 2, 1, 0, 0], [1, 1, 1, -2, 0], [2, 1, 1, -1, -1], [1, 1, 1, 0, 0], [3, 1, 1, 0, 0]],
+            &[[2, 1, 1, -1, -1], [1, 1, 1, 0, -1]],
+            &[[3, 1, 1, 0, 0], [2, 2, 1, 0, 0]],
+        ];
+        let mut tested = 0;
+        for cases in candidates {
+            let ordered = rustred_order(cases);
+            for depth in 2..=3 {
+                let plain = sector_search(&sources, solver.ordering(), &ordered, depth, &[], false);
+                let tails: Vec<[i16; 5]> =
+                    plain.batch.rules.iter().map(|r| r.target).filter(|t| !ordered.contains(t)).collect();
+                if tails.is_empty() {
+                    continue;
+                }
+                assert_eq!(plain.ruled, 0);
+                let own = |found: &SectorSearch<5>| -> Vec<([i16; 5], Vec<([i16; 5], rustred::algebra::Coefficient)>)> {
+                    found.batch.rules.iter().filter(|r| ordered.contains(&r.target)).map(|r| (r.target, r.rhs.clone())).collect()
+                };
+                // Every tail ruled: no tail rule, the same cases' rules.
+                let all = sector_search_ruled(&sources, solver.ordering(), &ordered, depth, &[], false, &|p| tails.contains(p));
+                assert!(all.batch.rules.iter().all(|r| ordered.contains(&r.target)), "{}", all.summary);
+                assert!(all.ruled > 0 && all.ruled <= tails.len(), "{}", all.summary);
+                // Fewer rows replayed exactly: the ruled pivots' formations
+                // are needed only as far as the cases' own need them.
+                assert!(all.summary.contains(&format!(", {} tail pivots left to the level loop's rules", all.ruled)), "{}", all.summary);
+                assert!(own(&all) == own(&plain), "{}\n{}", all.summary, plain.summary);
+                assert!(all.exact_trace_rows <= plain.exact_trace_rows, "{}\n{}", all.summary, plain.summary);
+                assert_eq!(all.batch.residuals, plain.batch.residuals);
+                // One tail ruled: it alone is not emitted again.
+                let first = tails[0];
+                let one = sector_search_ruled(&sources, solver.ordering(), &ordered, depth, &[], false, &|p| *p == first);
+                assert_eq!(one.ruled, 1, "{}", one.summary);
+                assert!(one.batch.rules.iter().all(|r| r.target != first), "{}", one.summary);
+                assert!(own(&one) == own(&plain), "{}", one.summary);
+                for rule in &one.batch.rules {
+                    assert!(tails.contains(&rule.target) || ordered.contains(&rule.target), "{:?}", rule.target);
+                }
+                tested += 1;
+            }
+            if tested > 0 {
+                break;
+            }
+        }
+        assert!(tested > 0, "no candidate search has tail rules");
+    }
+
+    /// Review E3 L6: an untaken `masters` check with the rank-1 check on a
+    /// copy of the box in the solvers' order (`standard`, D5b, and
+    /// `fallback`) keeps as masters only leaves before it that a taken copy
+    /// leaves too, as `an_untaken_check_keeps_no_leaf_its_rank1_check_reduces`
+    /// checks for the rank-first order.
+    #[test]
+    fn an_untaken_check_with_a_rank1_copy_keeps_no_leaf_the_copy_reduces() {
+        let requested: Vec<crate::Integral> = [vec![2, 2, 1, 0, 0], vec![3, 1, 1, 0, 0], vec![1, 0, 1, 0, 0], vec![1, 1, 0, 0, 0], vec![1, 1, 1, 0, 0], vec![1, 1, 2, 0, 0], vec![1, 2, 1, 0, 0], vec![2, 1, 1, 0, 0]]
+            .into_iter()
+            .map(crate::Integral)
+            .collect();
+        let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
+        for (order, denominator) in [(Rank1Order::Standard, 3307), (Rank1Order::Fallback, 3309)] {
+            RANK1_ORDER.set(Some(order));
+            let taken = envelope_round_with(&rank1_sunrise(), &requested, 0, &Rational::from((1, denominator)), true, false);
+            UNTAKEN.set(Some(Untaken::Check));
+            let untaken = envelope_round_with(&rank1_sunrise(), &requested, 0, &Rational::from((1, denominator + 100)), true, false);
+            UNTAKEN.set(None);
+            RANK1_ORDER.set(None);
+            // The copy is taken and reduces `[3, 1, 1, 0, 0]` (the dot
+            // check's 8 leaves include it).
+            assert!(taken.summary().contains(" on a copy of the box (") && taken.summary().contains("), taken; "), "{order:?}: {}", taken.summary());
+            assert!(!taken.of(&fake).contains_key(&fake), "{order:?}: {:?}", taken.of(&fake));
+            assert!(untaken.summary().contains("), taken; not taken with the dot check; "), "{order:?}: {}", untaken.summary());
+            let line = untaken
+                .stages
+                .iter()
+                .find(|s| s.starts_with("envelope: masters check not taken"))
+                .unwrap_or_else(|| panic!("{order:?}: {:?}", untaken.stages));
+            assert!(line.ends_with("; the check is undone, and 7 of the 8 leaves before it are kept as masters"), "{order:?}: {line}");
+        }
     }
 }

@@ -31,6 +31,23 @@
 //! family wait for it instead of repeating the search. A build is a leaf
 //! operation: it never touches another family's entry or the sample workers'
 //! pool, so waiting cannot deadlock.
+//!
+//! Master bases (Review E3 M4): every coordinate of a fit replays the one
+//! graph of a family, and an extension starts from that graph's rules and
+//! only adds rules for integrals it had not searched; so the coordinates
+//! reduce onto one set of masters, whatever the envelope's kept boxes (which
+//! only the build sees) held. Three paths give one coordinate a search of
+//! its own: a degenerate fiber or more than `MAX_EXTENSIONS` extensions
+//! redo its whole preparation with a fresh sampled search ("falling back to
+//! a fresh sampled reduction"), a search that observed the probe-point
+//! override is used once and never published, and a graph the table evicted
+//! is built again ("... (rebuilt: the table evicted the family's earlier
+//! graph ...)"). Such a search may keep other boxes, and so other masters.
+//! That is sound: a flow's differential system comes from one reduction
+//! (the last closure round's, `build_differential_system`), and the fit
+//! combines its coordinates only through the targets' values
+//! (`fit_epsilon`), each coordinate evaluated on its own. Between runs the
+//! graphs themselves can differ, with the kept boxes a process left.
 use super::*;
 use crate::native::{
     EpsilonFiber, ExactSubstitution, FamilyCost, PreparedReplay, RawGraph, RawReplay, RawRestart,
@@ -176,6 +193,10 @@ struct DagEntry {
     family: Arc<crate::native::FamilyCache>,
     // A fresh search of this family whose RHS closure outgrew `max_targets`.
     closure_limit: Mutex<Option<ClosureLimit>>,
+    // Whether the table evicted a graph of this family: the next build is a
+    // rebuild, whose masters coordinates that replayed the earlier graph may
+    // not share (see the module documentation).
+    evicted: AtomicBool,
 }
 
 /// The targets and error of a fresh raw search that outgrew `max_targets`.
@@ -869,6 +890,9 @@ impl SymbolicDags {
             }
             if let Ok(_building) = entry.build.try_lock() {
                 let had = entry.snapshot.lock().map_err(poisoned)?.take().is_some();
+                if had {
+                    entry.evicted.store(true, Ordering::Relaxed);
+                }
                 entry.forget_predictions()?;
                 entry.forget_memo()?;
                 entry.family.clear();
@@ -1257,6 +1281,7 @@ impl<'a> DagBackend<'a> {
         });
         let times = entry.family.take_times();
         let phases = times.map_or_else(|| "unrecorded".to_owned(), |times| times.summary());
+        let rebuilt = !extending && entry.evicted.swap(false, Ordering::Relaxed);
         let (graphs, total) = self.dags.evict(entry)?;
         // Also after a build whose sector searches held a large elimination,
         // even when it kept few rules: those pages are free now.
@@ -1265,10 +1290,15 @@ impl<'a> DagBackend<'a> {
         }
         context.emit(Progress::Stage {
             name: format!(
-                "{} the shared symbolic reduction graph {} at epsilon={}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}{}; phases {}",
+                "{} the shared symbolic reduction graph {} at epsilon={}{}: {} targets, {} rules (+{added}), {} terms, {} guards, {} searched, {:.1} MB, {searched_seconds:.3} s; table {graphs} graphs, {:.1} MB; {} distinct coefficients; search memo {}{}; phases {}",
                 if extending { "extended" } else { "built" },
                 entry.label,
                 fiber.value,
+                if rebuilt {
+                    " (rebuilt: the table evicted the family's earlier graph, whose replays may hold other masters)"
+                } else {
+                    ""
+                },
                 missing.len(),
                 dag.graph.rules(),
                 dag.graph.terms(),

@@ -3000,6 +3000,15 @@ fn solve<const N: usize>(
                             };
                             let powers = rustred_cases(cases);
                             let frozen: [bool; N] = std::array::from_fn(|axis| axis >= sources.active_arity());
+                            // The level loop's rules as of this wave (Review
+                            // E3 M3): the search leaves their columns to them.
+                            let has_rule = |powers: &[i16; N]| {
+                                let integral = Integral(powers.to_vec());
+                                match &frontier_cache.index {
+                                    Some(index) => index.has_rule(&integral),
+                                    None => result.rules.contains_key(&integral),
+                                }
+                            };
                             match envelope::reduce_sector(
                                 &sources,
                                 solver.ordering(),
@@ -3008,6 +3017,7 @@ fn solve<const N: usize>(
                                 options.max_depth,
                                 frozen,
                                 &zero,
+                                &has_rule,
                                 &runtime,
                             )? {
                                 Ok(found) => {
@@ -3025,9 +3035,14 @@ fn solve<const N: usize>(
                                         exact_ms: found.exact.as_millis(),
                                     };
                                     let batch = convert_raw(&found.batch, family, &zero_set);
-                                    let fresh = key.zip(before.and(after)).map(|(key, permit)| {
-                                        (key, found.batch, found.elapsed, permit)
-                                    });
+                                    // A batch that left tail pivots to the
+                                    // level loop's rules depends on them: it
+                                    // is not offered to the memo, whose
+                                    // replay may meet them unruled.
+                                    let fresh = key
+                                        .zip(before.and(after))
+                                        .filter(|_| found.ruled == 0)
+                                        .map(|(key, permit)| (key, found.batch, found.elapsed, permit));
                                     return Ok((batch, completed, fresh, Some(found.summary), true, false));
                                 }
                                 Err(reason) => {
