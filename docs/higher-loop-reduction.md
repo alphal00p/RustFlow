@@ -559,17 +559,42 @@ column in the sector solver's order (bubble permutations included).
 
 * A case is reached when it leads a pivot. Leads of an echelon form are the
   leading columns of its row space in the fixed column order, so they only
-  grow with the rows. This row space holds that of every seed RustRed visits
-  (its preconditioned basis rows are combinations of the source rows at the
-  same seed), so a case this search does not reach is not reached by
-  RustRed's either. With no case reached the outcome is RustRed's exactly:
-  every case a residual, in RustRed's order, no exact work, and the session
-  memo admits it as it would RustRed's batch.
-* The pivots of reached cases, and the pivots their formation used, are
-  eliminated again exactly over rational functions of the parameters along
-  their modular formation, depth by depth in parallel (the envelope's replay);
-  each must match its modular image. The rule of a case is its exact monic
-  pivot row, which descends in the sector's order. These rules are exact
+  grow with the rows. The row space of every seed holds that of every seed
+  RustRed visits (its preconditioned basis rows are combinations of the
+  source rows at the same seed), so a case this search does not reach with
+  every seed is not reached by RustRed's either. With no case reached the
+  outcome is RustRed's exactly: every case a residual, in RustRed's order, no
+  exact work, and the session memo admits it as it would RustRed's batch.
+* The search steps by depth in one elimination: radius 0, 1, ...,
+  `max_depth` around the cases not reached yet, each case's new seeds in the
+  order of the cases, in steps of at least 16,384 rows and at least as many
+  rows as it eliminated before (and at the end of each radius). It stops as
+  soon as every case leads a pivot: a pivot is an exact relation of the rows
+  it was formed from, whatever rows come later. Each step drops the rows
+  whose lead is easier than every case not yet reached; such a row, and every
+  combination with it, stays easier than those cases, so it changes no lead
+  at them, and leads once formed stay. When cases are still unreached at
+  `max_depth`, the search takes the rest of the union of the balls before it
+  calls them residuals. RustRed's search shares one system across its cases,
+  so a case may be reached by another case's seeds; with every seed taken,
+  the residuals are exactly those of the search that takes every seed at
+  once. The screen (`envelope::SECTOR_ROWS`) still counts the whole union, so
+  which searches go to `reduce_sector` is unchanged.
+* A pivot row is reduced only at its lead, so its tail may hold integrals
+  that lead pivots of their own, and which ones depends on the rows taken
+  (a stepped search takes fewer). The search therefore also emits the rules
+  of every pivot of the cases' sector in the reached cases' tails,
+  recursively, so that the leaves of each case are columns without a pivot,
+  as with RustRed's back-substituted rules. Otherwise the level loop would
+  search such an integral around itself, where its own ball may not reach
+  it, and keep it as a spurious master. Subsector pivots stay leaves: they
+  are searched in their own sector's order, which may differ from this one.
+* The pivots of reached cases and of their tails, and the pivots their
+  formation used, are eliminated again exactly over rational functions of
+  the parameters along their modular formation, depth by depth in parallel
+  (the envelope's replay); each must match its modular image. A rule is its
+  pivot's exact monic row, which descends in the sector's order; the cases'
+  rules come first, in the order of the cases. These rules are exact
   identities of the family, but they may reach a case RustRed's search leaves
   as a residual (more rows), and their right-hand sides need not be RustRed's.
 * Anything else declines: a row that leaves the sector's nonzero subsectors,
@@ -579,10 +604,14 @@ column in the sector solver's order (bubble permutations included).
   families and sectors with two-sided axes always keep RustRed's search.
 
 Every such search reports `parallel sector search: C cases, S seeds, R rows
-(E eliminated, U unknowns, P pivots, O row operations, X% in parallel), H cases
-reached; elimination T s[, exact rows T s (n rows, d depths)]`, its
-`SectorReduced` event carries the same seeds, rows, exact rows and times, and
-the phase line counts `parallel_sectors=`. `RUSTFLOW_PARALLEL_SECTOR_ROWS`
+(s seeds and r rows taken in k steps, every case reached at radius d of D, E
+eliminated, U unknowns, P pivots, O row operations, X% in parallel), H cases
+reached; elimination T s[, exact rows T s (n rows, d depths)]`, where S and R
+count the whole union; a search that took every seed says `every seed taken
+in k steps after u cases were unreached at radius D` instead. Its
+`SectorReduced` event carries the union's seeds and rows (the extent RustRed's
+search could visit, which also sizes a fallback's memory estimate), the exact
+rows and the times, and the phase line counts `parallel_sectors=`. `RUSTFLOW_PARALLEL_SECTOR_ROWS`
 sets the threshold (`0` or `off`: never).
 
 When a bounded envelope reduced the targets, the level loop sees only its

@@ -5083,13 +5083,50 @@ pub(super) const SECTOR_ROWS: usize = 16_384;
 /// A single-sector search eliminates in parallel rounds from this many rows.
 const SECTOR_PARALLEL_ROWS: usize = 4_096;
 
+/// A stepped sector search eliminates its seeds in steps of at least this
+/// many rows, and of at least as many rows as it eliminated before.
+const SECTOR_STEP_ROWS: usize = 16_384;
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: [`reduce_sector`] eliminates every seed in one step, as
+    /// before it stepped by depth.
+    pub(super) static UNSTEPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn unstepped() -> bool {
+    UNSTEPPED.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn unstepped() -> bool {
+    false
+}
+
 /// What [`reduce_sector`] found: the rules of the cases it reached and the
 /// others as residuals (in the order of the cases), and the statistics of a
 /// `SectorReduced` event.
 pub(super) struct SectorSearch<const N: usize> {
     pub batch: RawBatch<N>,
+    /// The seeds and rows of the whole search, the union of the cases' balls
+    /// of radius `max_depth`, as the level loop screened it.
     pub seeds: usize,
     pub rows: usize,
+    /// The seeds and rows it took (instantiated): fewer when every case was
+    /// reached before the last ball. The summary reports them; tests read
+    /// them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub taken_seeds: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub taken_rows: usize,
+    /// The radius at which every case was reached; `None` when cases were
+    /// unreached at `max_depth` and the search took every seed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub depth: Option<u32>,
+    /// The extensions of its elimination.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub steps: usize,
     pub exact_trace_rows: usize,
     pub elapsed: Duration,
     pub exact: Duration,
@@ -5097,17 +5134,32 @@ pub(super) struct SectorSearch<const N: usize> {
 }
 
 /// One search of the level loop over a single sector, in parallel: the rows
-/// of every source row at every seed of [`sector_seeds`] (seeds only in
+/// of every source row at the seeds of [`sector_seeds`] (seeds only in
 /// `sector`, so its subsectors' integrals stay unknowns of lower order) are
 /// eliminated modulo a prime at a fixed point, harder integrals first in the
 /// sector solver's `order`, which orders every column. A case is reached
 /// when it is the lead of a pivot. In the fixed column order the leads of an
 /// echelon form are the leading columns of the row space, so they grow with
-/// the rows: this row space holds that of every seed RustRed's search visits
-/// (its preconditioned basis rows are combinations of the source rows at the
-/// same seed), and a case not reached here is not reached by that search
-/// either. When no case is reached the outcome is therefore RustRed's: every
-/// case a residual, with no exact work at all.
+/// the rows: the row space of every seed holds that of every seed RustRed's
+/// search visits (its preconditioned basis rows are combinations of the
+/// source rows at the same seed), and a case not reached with every seed is
+/// not reached by that search either. When no case is reached the outcome is
+/// therefore RustRed's: every case a residual, with no exact work at all.
+///
+/// The search steps by depth, in one elimination: radius `0, 1, ...,
+/// max_depth` around the cases not reached yet, each case's new seeds in the
+/// order of the cases, in steps of at least [`SECTOR_STEP_ROWS`] rows and at
+/// least as many rows as it eliminated before (and at the end of each
+/// radius). It stops as soon as every case is reached: a pivot is an exact
+/// relation of the rows it was formed from, whatever rows come later. When
+/// cases remain unreached at `max_depth`, it takes the rest of `seeds` (the
+/// union of every case's ball) before it calls them residuals, so the
+/// residuals are exactly those of the search that takes every seed at once:
+/// its rows hold the stepped search's, and the stepped search ends with all
+/// of them. Each step drops the rows whose lead is easier than every case not
+/// yet reached (RustRed's cutoff): such a row and every combination with it
+/// stay easier than those cases, so the leads at those cases or harder are
+/// those of the other rows, and leads once formed stay.
 ///
 /// The pivots of the reached cases, and every pivot their formation used,
 /// are then eliminated exactly along their modular formation (as an
@@ -5117,31 +5169,43 @@ pub(super) struct SectorSearch<const N: usize> {
 /// disagrees): the caller then runs RustRed's own search.
 ///
 /// `cases` must be in RustRed's order (decreasing indices, no repeats) and
-/// in `sector`; `seeds` are their [`sector_seeds`].
+/// in `sector`; `seeds` are their [`sector_seeds`] of radius `max_depth`
+/// with the `frozen` axes left alone.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reduce_sector<const N: usize>(
     sources: &SourceSystem<N>,
     order: &IntegralOrder<N>,
     cases: &[[i16; N]],
     seeds: Vec<[i16; N]>,
+    max_depth: u32,
+    frozen: [bool; N],
     zero: &[[bool; N]],
     runtime: &Runtime<'_>,
 ) -> Result<std::result::Result<SectorSearch<N>, String>> {
     let started = Instant::now();
-    let Some(easiest) = cases
+    let numeric = cases
         .iter()
         .map(|c| NativeIntegral::numeric(*c).map(|i| (*c, i)))
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(super::native_error)?
-        .into_iter()
-        .max_by(|a, b| order.compare(&a.1, &b.1))
-        .map(|(c, _)| c)
-    else {
+        .map_err(super::native_error)?;
+    // The easiest case not reached yet: the cutoff of the next step.
+    let easiest = |unreached: &[bool]| {
+        numeric
+            .iter()
+            .zip(unreached)
+            .filter(|(_, u)| **u)
+            .map(|(c, _)| c)
+            .max_by(|a, b| order.compare(&a.1, &b.1))
+            .map(|(c, _)| *c)
+    };
+    let mut unreached = vec![true; cases.len()];
+    let Some(cutoff) = easiest(&unreached) else {
         return Ok(Err("no cases".into()));
     };
     let sectors = sectors(cases, zero);
     // One order for every column: that of the sector's solver.
     let orders: HashMap<[bool; N], IntegralOrder<N>> = sectors.iter().map(|s| (*s, order.clone())).collect();
-    let cx = Context {
+    let mut cx = Context {
         sources,
         rows: Rows {
             templates: templates(sources),
@@ -5156,27 +5220,84 @@ pub(super) fn reduce_sector<const N: usize>(
         govern: runtime.govern,
         routes: None,
         max_routes: 0,
-        cutoff: Some(easiest),
+        cutoff: Some(cutoff),
         parallel_rows: SECTOR_PARALLEL_ROWS,
         stage: &|_| Ok(()),
     };
+    let templates = cx.rows.templates.len();
     let seed_count = seeds.len();
-    let rows = seed_count * cx.rows.templates.len();
+    let rows = seed_count * templates;
     let mut state = IncrementalEnvelope::new(point(sources));
-    if let Err(reason) = state.extend(&cx, seeds, &[])? {
-        return Ok(Err(reason));
+    let mut taken: HashSet<[i16; N]> = HashSet::new();
+    let mut steps = 0usize;
+    // Eliminate `batch` with the cutoff of the cases not reached yet; then
+    // mark the cases it reached. `Ok(Ok(true))`: every case is reached.
+    let mut step = |state: &mut IncrementalEnvelope<N>,
+                    unreached: &mut Vec<bool>,
+                    batch: Vec<[i16; N]>|
+     -> Result<std::result::Result<bool, String>> {
+        cx.cutoff = easiest(unreached);
+        steps += 1;
+        if let Err(reason) = state.extend(&cx, batch, &[])? {
+            return Ok(Err(reason));
+        }
+        for (case, unreached) in cases.iter().zip(unreached.iter_mut()) {
+            *unreached &= !state.ids.get(case).is_some_and(|&lead| state.table.has(lead));
+        }
+        Ok(Ok(!unreached.contains(&true)))
+    };
+    let mut depth = None;
+    if !unstepped() {
+        'radii: for radius in 0..=max_depth {
+            let mut batch = Vec::new();
+            for (index, case) in cases.iter().enumerate() {
+                if !unreached[index] {
+                    continue;
+                }
+                batch.extend(sector_seeds(&[*case], radius, frozen).into_iter().filter(|s| taken.insert(*s)));
+                let last = !unreached[index + 1..].contains(&true);
+                if batch.is_empty() || (!last && batch.len() * templates < SECTOR_STEP_ROWS.max(state.rows)) {
+                    continue;
+                }
+                match step(&mut state, &mut unreached, std::mem::take(&mut batch))? {
+                    Ok(true) => {
+                        depth = Some(radius);
+                        break 'radii;
+                    }
+                    Ok(false) => {}
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            }
+        }
     }
+    // Cases unreached at `max_depth` (or no stepping): every other seed.
+    let left = unreached.iter().filter(|u| **u).count();
+    if depth.is_none() {
+        let rest: Vec<[i16; N]> = seeds.iter().filter(|s| taken.insert(**s)).copied().collect();
+        if !rest.is_empty()
+            && let Err(reason) = step(&mut state, &mut unreached, rest)?
+        {
+            return Ok(Err(reason));
+        }
+    }
+    let (taken_seeds, taken_rows) = (taken.len(), taken.len() * templates);
+    drop(taken);
     let eliminated = started.elapsed();
-    let reached: Vec<bool> = cases
-        .iter()
-        .map(|c| state.ids.get(c).is_some_and(|&lead| state.table.has(lead)))
-        .collect();
-    let residuals: Vec<[i16; N]> = cases.iter().zip(&reached).filter(|(_, r)| !**r).map(|(c, _)| *c).collect();
+    let residuals: Vec<[i16; N]> = cases.iter().zip(&unreached).filter(|(_, u)| **u).map(|(c, _)| *c).collect();
     let hits = cases.len() - residuals.len();
     let statistics = state.statistics;
     let operations = statistics.operations[0] + statistics.operations[1];
+    let stepped = match depth {
+        Some(radius) => format!(
+            "{taken_seeds} seeds and {taken_rows} rows taken in {steps} steps, every case reached at radius {radius} of {max_depth}, "
+        ),
+        None if !unstepped() => {
+            format!("every seed taken in {steps} steps after {left} cases were unreached at radius {max_depth}, ")
+        }
+        None => String::new(),
+    };
     let mut summary = format!(
-        "parallel sector search: {} cases, {} seeds, {} rows ({} eliminated, {} unknowns, {} pivots, {} row operations, {}% in parallel), {} cases reached; elimination {:.2} s",
+        "parallel sector search: {} cases, {} seeds, {} rows ({stepped}{} eliminated, {} unknowns, {} pivots, {} row operations, {}% in parallel), {} cases reached; elimination {:.2} s",
         cases.len(),
         seed_count,
         rows,
@@ -5188,24 +5309,53 @@ pub(super) fn reduce_sector<const N: usize>(
         hits,
         eliminated.as_secs_f64(),
     );
+    let searched = |batch: RawBatch<N>, exact_trace_rows: usize, exact: Duration, summary: String| SectorSearch {
+        batch,
+        seeds: seed_count,
+        rows,
+        taken_seeds,
+        taken_rows,
+        depth,
+        steps,
+        exact_trace_rows,
+        elapsed: started.elapsed(),
+        exact,
+        summary,
+    };
     if hits == 0 {
-        return Ok(Ok(SectorSearch {
-            batch: RawBatch {
+        return Ok(Ok(searched(
+            RawBatch {
                 rules: Vec::new(),
                 residuals,
             },
-            seeds: seed_count,
-            rows,
-            exact_trace_rows: 0,
-            elapsed: started.elapsed(),
-            exact: Duration::ZERO,
+            0,
+            Duration::ZERO,
             summary,
-        }));
+        )));
     }
+    // The reached cases and, through their pivot tails, every pivot of the
+    // cases' sector they lead to: a pivot row is reduced only at its lead,
+    // so its tail may hold integrals the elimination has pivots for (which
+    // ones depends on the rows taken), and the rules of those pivots make
+    // the leaves of every case the columns without a pivot, as RustRed's
+    // back-substituted rules. Subsector pivots stay leaves (searched with
+    // their own sector's order): this order is the cases' sector's.
+    let sector = cases[0].map(|n| n > 0);
     let mut structural = vec![false; state.unknowns()];
-    for (case, reached) in cases.iter().zip(&reached) {
-        if *reached {
-            structural[state.ids[case] as usize] = true;
+    let mut stack: Vec<u32> = cases
+        .iter()
+        .zip(&unreached)
+        .filter(|(_, u)| !**u)
+        .map(|(case, _)| state.ids[case])
+        .collect();
+    while let Some(node) = stack.pop() {
+        if std::mem::replace(&mut structural[node as usize], true) {
+            continue;
+        }
+        if let Some((columns, _)) = state.table.get(node) {
+            stack.extend(columns[1..].iter().copied().filter(|&c| {
+                !structural[c as usize] && state.table.has(c) && state.keys[c as usize].map(|n| n > 0) == sector
+            }));
         }
     }
     let exact_started = Instant::now();
@@ -5234,19 +5384,12 @@ pub(super) fn reduce_sector<const N: usize>(
                 .collect(),
         })
         .collect();
-    // In the order of the cases.
+    // The cases' in their order, then the pivots of their tails in column
+    // order.
     let position: HashMap<[i16; N], usize> = cases.iter().enumerate().map(|(i, c)| (*c, i)).collect();
-    rules.sort_unstable_by_key(|r| position[&r.target]);
+    rules.sort_by_key(|r| position.get(&r.target).copied().unwrap_or(usize::MAX));
     let _ = write!(summary, ", exact rows {:.2} s ({replayed} rows, {depths} depths)", exact.as_secs_f64());
-    Ok(Ok(SectorSearch {
-        batch: RawBatch { rules, residuals },
-        seeds: seed_count,
-        rows,
-        exact_trace_rows: replayed,
-        elapsed: started.elapsed(),
-        exact,
-        summary,
-    }))
+    Ok(Ok(searched(RawBatch { rules, residuals }, replayed, exact, summary)))
 }
 
 #[cfg(test)]
@@ -6133,39 +6276,27 @@ mod tests {
         Ok(None)
     }
 
-    /// `reduce_sector` against `SectorSolver::solve_numeric_cases` on the
-    /// same cases, depth, order and zero sectors: every case RustRed solves
-    /// is reached, every rule descends in the order and lies in the sector's
-    /// subsectors outside the zero sectors, and with no rule from RustRed the
-    /// outcome is RustRed's (the same residuals in the same order, the same
-    /// seeds). Returns (RustRed's rules, ours).
-    fn sector_against_rustred<const N: usize>(
-        sources: &SourceSystem<N>,
-        sector: [bool; N],
-        permutation: Option<[usize; N]>,
-        cases: &[[i16; N]],
-        depth: u32,
-        zero: &[[bool; N]],
-    ) -> (usize, usize) {
-        use rustred::solver::{CoordinateCase, SearchOptions, SectorConfig, SectorSolver};
-        let config = SectorConfig {
-            zero_sectors: Arc::from(zero.to_vec()),
-            permutation,
-            ..Default::default()
-        };
-        let solver = SectorSolver::new(sources, sector, config).unwrap();
-        let coordinates: Vec<CoordinateCase<N>> =
-            cases.iter().map(|c| CoordinateCase::new(c.map(Some)).unwrap()).collect();
-        let reference = solver
-            .solve_numeric_cases(coordinates, SearchOptions { max_depth: Some(depth), ..Default::default() })
-            .unwrap();
-        let powers = |i: &NativeIntegral<N>| -> [i16; N] { std::array::from_fn(|a| i.powers()[a].value()) };
+    /// `cases` in RustRed's order: decreasing indices, no repeats.
+    fn rustred_order<const N: usize>(cases: &[[i16; N]]) -> Vec<[i16; N]> {
         let mut ordered = cases.to_vec();
         ordered.sort_unstable();
         ordered.dedup();
         ordered.reverse();
+        ordered
+    }
+
+    /// `reduce_sector` on `cases` (in RustRed's order) at `depth` on four
+    /// threads, stepped by depth or (`unstepped`) taking every seed at once.
+    fn sector_search<const N: usize>(
+        sources: &SourceSystem<N>,
+        order: &IntegralOrder<N>,
+        cases: &[[i16; N]],
+        depth: u32,
+        zero: &[[bool; N]],
+        unstepped: bool,
+    ) -> SectorSearch<N> {
         let frozen: [bool; N] = std::array::from_fn(|a| a >= sources.active_arity());
-        let seeds = sector_seeds(&ordered, depth, frozen);
+        let seeds = sector_seeds(cases, depth, frozen);
         let pool = pool4();
         let threads = |n: usize, f: &(dyn Fn(usize) + Sync)| {
             use rayon::prelude::*;
@@ -6178,22 +6309,30 @@ mod tests {
             govern: &no_govern,
             kept_bytes: 0,
         };
-        let found = reduce_sector(sources, solver.ordering(), &ordered, seeds, zero, &runtime)
-            .unwrap()
-            .unwrap_or_else(|reason| panic!("declined: {reason}"));
-        let solved: BTreeSet<[i16; N]> = reference.rules.iter().map(|r| powers(&r.target)).collect();
-        let reached: BTreeSet<[i16; N]> = found.batch.rules.iter().map(|r| r.target).collect();
-        assert!(solved.is_subset(&reached), "RustRed solved {solved:?}, reached {reached:?}");
-        let residuals: Vec<[i16; N]> = reference.residuals.iter().map(|c| powers(&c.integral())).collect();
-        for case in &found.batch.residuals {
-            assert!(residuals.contains(case), "{case:?} is no RustRed residual");
-        }
-        assert_eq!(found.batch.residuals.len() + found.batch.rules.len(), ordered.len());
-        if reference.rules.is_empty() {
-            assert_eq!(found.batch.residuals, residuals);
-            assert_eq!(found.seeds, reference.stats.seeds);
-            assert_eq!(found.exact_trace_rows, 0);
-        }
+        UNSTEPPED.with(|u| u.set(unstepped));
+        let found = reduce_sector(sources, order, cases, seeds, depth, frozen, zero, &runtime);
+        UNSTEPPED.with(|u| u.set(false));
+        found.unwrap().unwrap_or_else(|reason| panic!("declined: {reason}"))
+    }
+
+    /// The sector solver of `sector` with a `permutation` and `zero` sectors.
+    fn sector_solver<'a, const N: usize>(
+        sources: &'a SourceSystem<N>,
+        sector: [bool; N],
+        permutation: Option<[usize; N]>,
+        zero: &[[bool; N]],
+    ) -> rustred::solver::SectorSolver<'a, N> {
+        let config = rustred::solver::SectorConfig {
+            zero_sectors: Arc::from(zero.to_vec()),
+            permutation,
+            ..Default::default()
+        };
+        rustred::solver::SectorSolver::new(sources, sector, config).unwrap()
+    }
+
+    /// Every rule of a sector search descends strictly in `order` and lies
+    /// in `sector`'s subsectors outside the `zero` sectors.
+    fn assert_sector_rules<const N: usize>(found: &SectorSearch<N>, order: &IntegralOrder<N>, sector: [bool; N], zero: &[[bool; N]]) {
         let zero: HashSet<[bool; N]> = zero.iter().copied().collect();
         for rule in &found.batch.rules {
             let target = NativeIntegral::numeric(rule.target).unwrap();
@@ -6202,9 +6341,75 @@ mod tests {
                 let s = term.map(|n| n > 0);
                 assert!((0..N).all(|a| !s[a] || sector[a]) && !zero.contains(&s), "{term:?}");
                 let term = NativeIntegral::numeric(*term).unwrap();
-                assert_eq!(solver.ordering().compare(&target, &term), Ordering::Less);
+                assert_eq!(order.compare(&target, &term), Ordering::Less);
             }
         }
+    }
+
+    /// `reduce_sector` against `SectorSolver::solve_numeric_cases` on the
+    /// same cases, depth, order and zero sectors: every case RustRed solves
+    /// is reached, every rule descends in the order and lies in the sector's
+    /// subsectors outside the zero sectors, and with no rule from RustRed the
+    /// outcome is RustRed's (the same residuals in the same order, the same
+    /// seeds). Stepped by depth, it has exactly the residuals of the search
+    /// that takes every seed at once, takes no more seeds, and takes every
+    /// seed unless it reached every case. Returns (RustRed's rules, ours).
+    fn sector_against_rustred<const N: usize>(
+        sources: &SourceSystem<N>,
+        sector: [bool; N],
+        permutation: Option<[usize; N]>,
+        cases: &[[i16; N]],
+        depth: u32,
+        zero: &[[bool; N]],
+    ) -> (usize, usize) {
+        use rustred::solver::{CoordinateCase, SearchOptions};
+        let solver = sector_solver(sources, sector, permutation, zero);
+        let coordinates: Vec<CoordinateCase<N>> =
+            cases.iter().map(|c| CoordinateCase::new(c.map(Some)).unwrap()).collect();
+        let reference = solver
+            .solve_numeric_cases(coordinates, SearchOptions { max_depth: Some(depth), ..Default::default() })
+            .unwrap();
+        let powers = |i: &NativeIntegral<N>| -> [i16; N] { std::array::from_fn(|a| i.powers()[a].value()) };
+        let ordered = rustred_order(cases);
+        let found = sector_search(sources, solver.ordering(), &ordered, depth, zero, false);
+        let whole = sector_search(sources, solver.ordering(), &ordered, depth, zero, true);
+        assert_eq!(found.batch.residuals, whole.batch.residuals, "{}\n{}", found.summary, whole.summary);
+        assert_eq!((whole.taken_seeds, whole.depth, whole.steps), (whole.seeds, None, 1));
+        assert!(found.taken_seeds <= found.seeds && found.taken_rows <= found.rows, "{}", found.summary);
+        match found.depth {
+            Some(radius) => assert!(found.batch.residuals.is_empty() && radius <= depth, "{}", found.summary),
+            None => assert!(found.taken_seeds == found.seeds, "{}", found.summary),
+        }
+        assert_sector_rules(&whole, solver.ordering(), sector, zero);
+        let solved: BTreeSet<[i16; N]> = reference.rules.iter().map(|r| powers(&r.target)).collect();
+        // The cases' rules first, then those of pivots in their tails: in
+        // the sector, once each, each in the tail of another rule.
+        let reached: BTreeSet<[i16; N]> =
+            found.batch.rules.iter().map(|r| r.target).filter(|t| ordered.contains(t)).collect();
+        let (own, tails) = found.batch.rules.split_at(reached.len());
+        assert!(own.iter().all(|r| reached.contains(&r.target)), "{}", found.summary);
+        let targets: BTreeSet<[i16; N]> = found.batch.rules.iter().map(|r| r.target).collect();
+        assert_eq!(targets.len(), found.batch.rules.len(), "{}", found.summary);
+        for rule in tails {
+            assert!(!ordered.contains(&rule.target) && rule.target.map(|n| n > 0) == sector, "{:?}", rule.target);
+            assert!(
+                found.batch.rules.iter().any(|r| r.target != rule.target && r.rhs.iter().any(|(t, _)| *t == rule.target)),
+                "{:?}",
+                rule.target
+            );
+        }
+        assert!(solved.is_subset(&reached), "RustRed solved {solved:?}, reached {reached:?}");
+        let residuals: Vec<[i16; N]> = reference.residuals.iter().map(|c| powers(&c.integral())).collect();
+        for case in &found.batch.residuals {
+            assert!(residuals.contains(case), "{case:?} is no RustRed residual");
+        }
+        assert_eq!(found.batch.residuals.len() + reached.len(), ordered.len());
+        if reference.rules.is_empty() {
+            assert_eq!(found.batch.residuals, residuals);
+            assert_eq!(found.seeds, reference.stats.seeds);
+            assert_eq!(found.exact_trace_rows, 0);
+        }
+        assert_sector_rules(&found, solver.ordering(), sector, zero);
         (solved.len(), reached.len())
     }
 
@@ -6337,6 +6542,100 @@ mod tests {
         }
         eprintln!("parallel sector search: {with_rules} searches with rules, {without} without");
         assert!(with_rules > 0 && without > 0);
+    }
+
+    /// A stepped sector search stops at the radius where every case is
+    /// reached, having taken only the balls of that radius, far fewer seeds
+    /// than the union of radius `max_depth`. Its rules descend in the
+    /// sector's order, and it reaches exactly the cases of the one-step
+    /// search (none left as residuals by either): the sunrise's
+    /// `[1, 1, 1, 0, -1]` at depth 3 (7 of 71 seeds) and the five-loop
+    /// banana's `[1, 1, 1, 1, 1, 2, 0, ...]` at depth 2 (17 of 151), both at
+    /// radius 1. A case reached at radius 0 drops out of the next radius:
+    /// `[2, 1, 1, -1, -1]` is reached by the rows at itself and at
+    /// `[1, 1, 1, 0, -1]`, so only the second case's radius-1 ball is taken
+    /// (8 of 51 seeds). No set of these families' small cases is reached
+    /// whole at radius 0 (a case's own rows hold harder integrals; no pair or
+    /// triple of 21 sunrise cases, no pair of 36 banana cases).
+    #[test]
+    fn a_stepped_sector_search_stops_at_the_radius_that_reaches_every_case() {
+        let epsilon = Rational::from((1, 2700));
+        fn stops_at<const N: usize>(sources: &SourceSystem<N>, sector: [bool; N], cases: &[[i16; N]], depth: u32, radius: u32) {
+            let solver = sector_solver(sources, sector, None, &[]);
+            let ordered = rustred_order(cases);
+            let found = sector_search(sources, solver.ordering(), &ordered, depth, &[], false);
+            let whole = sector_search(sources, solver.ordering(), &ordered, depth, &[], true);
+            assert_eq!(found.depth, Some(radius), "{}", found.summary);
+            assert!(found.batch.residuals.is_empty() && whole.batch.residuals.is_empty(), "{}\n{}", found.summary, whole.summary);
+            let frozen: [bool; N] = std::array::from_fn(|a| a >= sources.active_arity());
+            let ball = sector_seeds(&ordered, radius, frozen).len();
+            assert!(found.taken_seeds <= ball && 2 * found.taken_seeds < found.seeds, "{} (ball {ball})", found.summary);
+            assert_eq!(found.taken_rows, found.taken_seeds * templates(sources).len());
+            assert_eq!((found.seeds, found.rows), (whole.seeds, whole.rows));
+            assert!(found.summary.contains(&format!("every case reached at radius {radius} of {depth}")), "{}", found.summary);
+            // The same cases' rules (the pivots of their tails depend on the
+            // rows taken).
+            let targets = |s: &SectorSearch<N>| {
+                s.batch.rules.iter().map(|r| r.target).filter(|t| ordered.contains(t)).collect::<Vec<_>>()
+            };
+            assert_eq!(targets(&found), ordered);
+            assert_eq!(targets(&whole), ordered);
+            assert_sector_rules(&found, solver.ordering(), sector, &[]);
+        }
+        let family = level_sunrise().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<5>::from_family_with_lorentz(&family, false).unwrap();
+        let top = [true, true, true, false, false];
+        let pair = rustred_order(&[[2, 1, 1, -1, -1], [1, 1, 1, 0, -1]]);
+        stops_at(&sources, top, &pair, 2, 1);
+        let solver = sector_solver(&sources, top, None, &[]);
+        let found = sector_search(&sources, solver.ordering(), &pair, 2, &[], false);
+        let frozen: [bool; 5] = std::array::from_fn(|a| a >= sources.active_arity());
+        let second = sector_seeds(&[[1, 1, 1, 0, -1]], 1, frozen);
+        assert_eq!(found.taken_seeds, second.len() + 1, "{}", found.summary);
+        assert!(found.taken_seeds < sector_seeds(&pair, 1, frozen).len(), "{}", found.summary);
+        stops_at(&sources, top, &[[1, 1, 1, 0, -1]], 3, 1);
+        stops_at(&sources, top, &[[2, 1, 1, -1, 0], [1, 1, 1, -1, 0]], 2, 1);
+        let family = level_banana().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<15>::from_family_with_lorentz(&family, false).unwrap();
+        let mut top = [false; 15];
+        top[..6].iter_mut().for_each(|a| *a = true);
+        let mut dotted = top.map(i16::from);
+        dotted[5] = 2;
+        stops_at(&sources, top, &[dotted], 2, 1);
+    }
+
+    /// A case still unreached at `max_depth` is a residual only once every
+    /// seed of the union is taken: the master `[1, 1, 1, 0, 0]` beside a case
+    /// reached at radius 1 (the search goes on past it), and the banana's
+    /// master corner alone. The residuals are those of the one-step search
+    /// and of RustRed's, in RustRed's order, and the summary says so.
+    #[test]
+    fn a_stepped_sector_search_takes_every_seed_before_it_leaves_a_residual() {
+        let epsilon = Rational::from((1, 2700));
+        let family = level_sunrise().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<5>::from_family_with_lorentz(&family, false).unwrap();
+        let top = [true, true, true, false, false];
+        let solver = sector_solver(&sources, top, None, &[]);
+        let ordered = rustred_order(&[[1, 1, 1, 0, 0], [1, 1, 1, 0, -1]]);
+        let found = sector_search(&sources, solver.ordering(), &ordered, 3, &[], false);
+        assert_eq!((found.depth, found.taken_seeds, found.taken_rows), (None, found.seeds, found.rows), "{}", found.summary);
+        assert_eq!(found.batch.residuals, vec![[1, 1, 1, 0, 0]], "{}", found.summary);
+        assert_eq!(found.batch.rules[0].target, [1, 1, 1, 0, -1], "{}", found.summary);
+        assert!(found.batch.rules.iter().all(|r| r.target != [1, 1, 1, 0, 0]), "{}", found.summary);
+        assert!(found.summary.contains("after 1 cases were unreached at radius 3"), "{}", found.summary);
+        assert_sector_rules(&found, solver.ordering(), top, &[]);
+        assert_eq!(sector_against_rustred(&sources, top, None, &ordered, 3, &[]), (1, 1));
+        let family = level_banana().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<15>::from_family_with_lorentz(&family, false).unwrap();
+        let mut top = [false; 15];
+        top[..6].iter_mut().for_each(|a| *a = true);
+        let corner = top.map(i16::from);
+        let solver = sector_solver(&sources, top, None, &[]);
+        let found = sector_search(&sources, solver.ordering(), &[corner], 2, &[], false);
+        assert_eq!((found.depth, found.taken_seeds), (None, found.seeds), "{}", found.summary);
+        assert_eq!((found.batch.residuals, found.exact_trace_rows), (vec![corner], 0));
+        assert!(found.summary.contains("after 1 cases were unreached at radius 2"), "{}", found.summary);
+        assert_eq!(sector_against_rustred(&sources, top, None, &[corner], 2, &[]), (0, 0));
     }
 
     #[test]

@@ -2999,11 +2999,14 @@ fn solve<const N: usize>(
                                 kept_bytes: 0,
                             };
                             let powers = rustred_cases(cases);
+                            let frozen: [bool; N] = std::array::from_fn(|axis| axis >= sources.active_arity());
                             match envelope::reduce_sector(
                                 &sources,
                                 solver.ordering(),
                                 &powers,
                                 seeds,
+                                options.max_depth,
+                                frozen,
                                 &zero,
                                 &runtime,
                             )? {
