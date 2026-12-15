@@ -942,18 +942,7 @@ fn bounded_closure<const N: usize>(
             };
             guards.sort_unstable();
             guards.dedup();
-            insert_raw_batch(
-                &mut batch,
-                false,
-                family,
-                zero_set,
-                result,
-                cache,
-                visited,
-                parallel,
-                workers,
-                context,
-            )?;
+            insert_raw_batch(&mut batch, false, family, zero_set, result, cache, visited, workers, context)?;
             result.nonzero_conditions.extend(guards);
             pending.retain(|t| !visited.contains(t));
             pending.extend(leaves.into_iter().filter(|l| !visited.contains(l)));
@@ -1220,80 +1209,197 @@ fn convert_raw<const N: usize>(
     result
 }
 
-/// Convert a subchunk of owned raw rules into solver coordinates, deduplicating
-/// repeated coefficients within the subchunk (bounded cache) and ordering each
-/// rule's RHS in ascending integral order with duplicate powers combined and
-/// zeros dropped, matching [`convert_raw`]. Returns `None` if cancelled.
-#[allow(clippy::type_complexity)]
-fn convert_raw_subchunk<const N: usize>(
+/// A segment of one of [`insert_raw_batch`]'s rules: some of its terms, in
+/// order; a long rule is split across pieces.
+struct Segment<const N: usize> {
+    /// The rule's place in ascending target order.
+    rule: usize,
+    begins: bool,
+    ends: bool,
+    terms: Vec<([i16; N], rustred::algebra::Coefficient)>,
+}
+
+/// A converted segment: a whole rule's terms in ascending integral order,
+/// duplicates combined and zeros dropped, or a part's terms as they came.
+enum Converted<const N: usize> {
+    Whole(Vec<(Integral, Atom)>),
+    Part(Vec<([i16; N], Atom)>),
+}
+
+/// A converted piece: its segments in order, with the guards they collected.
+type ConvertedPiece<const N: usize> = (Vec<(usize, bool, Converted<N>)>, Vec<Atom>);
+
+/// The work of one piece of [`insert_raw_batch`], in coefficient monomials:
+/// about 20 ms of conversion on D0247.
+const PIECE_WEIGHT: usize = 1 << 14;
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the piece weight of [`insert_raw_batch`] calls on this
+    /// thread (small, to split rules across pieces).
+    static PIECE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn piece_weight() -> usize {
+    #[cfg(test)]
+    if let Some(weight) = PIECE.get() {
+        return weight;
+    }
+    PIECE_WEIGHT
+}
+
+/// A term's share of a piece's work: its coefficient's monomials.
+fn term_weight(coefficient: &rustred::algebra::Coefficient) -> usize {
+    1 + coefficient.numerator.nterms() + coefficient.denominator.nterms()
+}
+
+/// Rules in ascending target order cut into pieces of about
+/// [`piece_weight`] each: short rules share a piece, a long one spans
+/// several.
+fn cut_pieces<const N: usize>(
     rules: Vec<parametric::memo::RawRule<N>>,
+) -> (Vec<[i16; N]>, Vec<Vec<Segment<N>>>) {
+    let weight = piece_weight();
+    let mut targets = Vec::with_capacity(rules.len());
+    let mut pieces = Vec::new();
+    let mut piece = Vec::new();
+    let mut filled = 0usize;
+    for (rule, raw) in rules.into_iter().enumerate() {
+        targets.push(raw.target);
+        let mut terms = raw.rhs.into_iter().peekable();
+        let mut begins = true;
+        loop {
+            let mut segment = Vec::new();
+            while filled < weight {
+                let Some(term) = terms.next() else { break };
+                filled += term_weight(&term.1);
+                segment.push(term);
+            }
+            let ends = terms.peek().is_none();
+            piece.push(Segment {
+                rule,
+                begins,
+                ends,
+                terms: segment,
+            });
+            begins = false;
+            if filled >= weight {
+                pieces.push(std::mem::take(&mut piece));
+                filled = 0;
+            }
+            if ends {
+                break;
+            }
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    (targets, pieces)
+}
+
+/// A rule's converted terms in ascending integral order, duplicate powers
+/// combined left to right and zeros dropped, as [`convert_raw`] has them.
+fn ordered_terms<const N: usize>(mut entries: Vec<([i16; N], Atom)>) -> Vec<(Integral, Atom)> {
+    // A stable sort keeps duplicates in their order, as `convert_raw`'s
+    // `BTreeMap` combines them.
+    entries.sort_by_key(|(powers, _)| *powers);
+    let mut terms: Vec<(Integral, Atom)> = Vec::with_capacity(entries.len());
+    for (powers, atom) in entries {
+        if let Some((last, sum)) = terms.last_mut()
+            && last.0.as_slice() == &powers[..]
+        {
+            *sum = (&*sum + atom).together().cancel();
+        } else {
+            terms.push((Integral(powers.to_vec()), atom));
+        }
+    }
+    terms.retain(|(_, c)| !c.is_zero());
+    terms
+}
+
+/// Convert a piece's segments to solver coordinates, omitting terms in
+/// `zero` sectors (whose nonconstant denominators still guard when
+/// `collect_guards`), repeated coefficients converted once. Returns `None`
+/// if cancelled.
+fn convert_piece<const N: usize>(
+    piece: Vec<Segment<N>>,
     family: &ConvertedFamily,
     zero: &ahash::HashSet<[bool; N]>,
     collect_guards: bool,
     cancellation: &crate::CancellationToken,
-) -> Option<(Vec<([i16; N], Vec<(Integral, Atom)>)>, Vec<Atom>)> {
-    const SUBCHUNK_CACHE_LIMIT: usize = 4096;
+) -> Option<ConvertedPiece<N>> {
+    const CACHE_LIMIT: usize = 4096;
     let mut converted_cache = ahash::HashMap::<rustred::algebra::Coefficient, Atom>::default();
     let mut guard_cache = ahash::HashSet::<rustred::algebra::CoefficientPolynomial>::default();
     let mut guards = Vec::new();
-    let mut out = Vec::with_capacity(rules.len());
-    for (idx, rule) in rules.into_iter().enumerate() {
-        if idx & 15 == 15 && cancellation.is_cancelled() {
-            return None;
-        }
-        let mut entries: Vec<([i16; N], Atom)> = Vec::with_capacity(rule.rhs.len());
-        for (powers, coefficient) in rule.rhs {
+    let mut out = Vec::with_capacity(piece.len());
+    let mut done = 0usize;
+    for segment in piece {
+        let mut entries: Vec<([i16; N], Atom)> = Vec::with_capacity(segment.terms.len());
+        for (powers, coefficient) in segment.terms {
+            done += 1;
+            if done & 255 == 0 && cancellation.is_cancelled() {
+                return None;
+            }
             if collect_guards
                 && !coefficient.denominator.is_constant()
                 && guard_cache.insert(coefficient.denominator.clone())
             {
-                guards.push(substitute(
-                    &coefficient.denominator.to_expression(),
-                    &family.reverse,
-                ));
+                guards.push(substitute(&coefficient.denominator.to_expression(), &family.reverse));
             }
             if zero.contains(&powers.map(|n| n > 0)) {
                 continue;
             }
-            let converted = match converted_cache.get(&coefficient) {
+            let atom = match converted_cache.get(&coefficient) {
                 Some(atom) => atom.clone(),
                 None => {
                     let atom = substitute(&coefficient.to_expression(), &family.reverse);
-                    if converted_cache.len() < SUBCHUNK_CACHE_LIMIT {
+                    if converted_cache.len() < CACHE_LIMIT {
                         converted_cache.insert(coefficient, atom.clone());
                     }
                     atom
                 }
             };
-            entries.push((powers, converted));
+            entries.push((powers, atom));
         }
-        // Stable sort preserves left-to-right combination order on duplicate
-        // powers, matching `convert_raw`'s `BTreeMap`.
-        entries.sort_by_key(|(powers, _)| *powers);
-        let mut terms: Vec<(Integral, Atom)> = Vec::with_capacity(entries.len());
-        for (powers, atom) in entries {
-            if let Some((last_int, last_atom)) = terms.last_mut()
-                && last_int.0.as_slice() == &powers[..]
-            {
-                *last_atom = (&*last_atom + atom).together().cancel();
-            } else {
-                terms.push((Integral(powers.to_vec()), atom));
-            }
-        }
-        terms.retain(|(_, c)| !c.is_zero());
-        out.push((rule.target, terms));
+        let converted = if segment.begins && segment.ends {
+            Converted::Whole(ordered_terms(entries))
+        } else {
+            Converted::Part(entries)
+        };
+        out.push((segment.rule, segment.ends, converted));
     }
     Some((out, guards))
 }
 
-/// Stream a raw native batch directly into `cache` (and `visited` / `result`)
-/// in parallel chunks, freeing each chunk's RustRed rules before converting
-/// the next so large envelope batches never coexist with an intermediate
-/// `BTreeMap<Integral, LinearCombination>`.
+/// The pieces of one [`insert_raw_batch`] call: taken by its converters
+/// in order, converted at most a window ahead of their insertion.
+struct Line<const N: usize> {
+    next: usize,
+    inserted: usize,
+    ready: std::collections::BTreeMap<usize, ConvertedPiece<N>>,
+    stop: bool,
+}
+
+/// Stream a raw native batch into `cache` (and `visited` / `result`):
+/// the batch is cut into pieces of about equal work ([`cut_pieces`]: short
+/// rules share a piece, a long one spans several), which up to `workers`
+/// threads convert, each taking the next piece as it finishes its last,
+/// while this thread inserts the converted pieces in order, converting
+/// pieces itself while the next is not ready. At most a window of pieces is
+/// converted ahead of the insertion, so converted rules never pile up.
 ///
-/// Rules are inserted in ascending `target` order and each rule's children in
-/// ascending integral order, numbering [`rule_index::RuleIndex`] identically
-/// to `convert_raw` followed by `FrontierCache::insert_rules`.
+/// Rules are inserted in ascending `target` order and each rule's children
+/// in ascending integral order, numbering [`rule_index::RuleIndex`]
+/// identically to `convert_raw` followed by `FrontierCache::insert_rules`.
+///
+/// E2a: the chunked conversion before it (2048 rules a chunk, 64-rule
+/// subchunks, the chunk's insertion after all its subchunks) ran D0247's
+/// 6.6 million terms at about 2.4 cores. Per-thread samples show seconds on
+/// end with one thread converting and fifteen asleep, with no context
+/// switches: one subchunk of long rules held each chunk, and the insertion
+/// waited for the chunk.
 #[allow(clippy::too_many_arguments)]
 fn insert_raw_batch<const N: usize>(
     batch: &mut parametric::memo::RawBatch<N>,
@@ -1303,13 +1409,14 @@ fn insert_raw_batch<const N: usize>(
     result: &mut Reduction,
     cache: &mut FrontierCache,
     visited: &mut BTreeSet<[i16; N]>,
-    parallel: envelope::Parallel<'_>,
     workers: usize,
     context: &RunContext,
 ) -> Result<()> {
-    const CONVERT_CHUNK: usize = 2048;
-    const SUBCHUNK_MAX: usize = 64;
     const TRIM_CONVERTED_RULES: usize = 20_000;
+    /// Pieces converted ahead of the insertion, per thread.
+    const AHEAD: usize = 4;
+    /// Batches of at least this many rules report their insertion.
+    const REPORTED_RULES: usize = 4096;
 
     // Envelope batches carry no residuals, but forwarding preserves `convert_raw`
     // semantics for any caller passing a general `RawBatch`.
@@ -1321,90 +1428,190 @@ fn insert_raw_batch<const N: usize>(
     if total_rules == 0 {
         return Ok(());
     }
-    // Sort stably by target and reverse so the last writer for any duplicate
-    // target comes first, deduplicate to keep only that last writer (matching
-    // `convert_raw`'s BTreeMap rules and `RuleIndex` numbering; when
-    // `collect_guards` is true, guards from superseded duplicate rules are not
-    // emitted, unlike `convert_raw`; envelope batches have unique pivot leads
-    // and pass `collect_guards = false`), then pop chunks in ascending target
-    // order while freeing consumed rules immediately.
+    context.cancellation.check()?;
+    // Keep only the last writer of a duplicate target (matching
+    // `convert_raw`'s `BTreeMap` rules and `RuleIndex` numbering; when
+    // `collect_guards` is true, guards from superseded duplicate rules are
+    // not emitted, unlike `convert_raw`; envelope batches have unique pivot
+    // leads and pass `collect_guards = false`), in ascending target order.
     rules.sort_by_key(|rule| rule.target);
     rules.reverse();
     rules.dedup_by_key(|rule| rule.target);
-
-    while !rules.is_empty() {
-        context.cancellation.check()?;
-        let cut = rules.len().saturating_sub(CONVERT_CHUNK);
-        let mut chunk = rules.split_off(cut);
-        chunk.reverse();
-        let converted = if workers > 1 && chunk.len() >= 16 {
-            let subchunk_len = chunk.len().div_ceil(workers).clamp(1, SUBCHUNK_MAX);
-            let mut inputs: Vec<std::sync::Mutex<Option<Vec<parametric::memo::RawRule<N>>>>> =
-                Vec::with_capacity(chunk.len().div_ceil(subchunk_len));
-            chunk.reverse();
-            while !chunk.is_empty() {
-                let sub_cut = chunk.len().saturating_sub(subchunk_len);
-                let mut sub = chunk.split_off(sub_cut);
-                sub.reverse();
-                inputs.push(std::sync::Mutex::new(Some(sub)));
+    rules.reverse();
+    let started = std::time::Instant::now();
+    let terms: usize = rules.iter().map(|rule| rule.rhs.len()).sum();
+    let (targets, pieces) = cut_pieces(rules);
+    let count = pieces.len();
+    // Nanoseconds converting, and inserting, in all.
+    let converting = std::sync::atomic::AtomicU64::new(0);
+    let mut inserting = std::time::Duration::ZERO;
+    let pieces: Vec<std::sync::Mutex<Option<Vec<Segment<N>>>>> = pieces.into_iter().map(|p| std::sync::Mutex::new(Some(p))).collect();
+    let line = std::sync::Mutex::new(Line {
+        next: 0,
+        inserted: 0,
+        ready: BTreeMap::new(),
+        stop: false,
+    });
+    let moved = std::sync::Condvar::new();
+    let lock = || line.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let threads = workers.clamp(1, count);
+    // Convert piece `k` and offer it; false if cancelled.
+    let convert = |k: usize| -> bool {
+        let piece = pieces[k]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .expect("each piece is taken once");
+        let begun = std::time::Instant::now();
+        let converted = convert_piece(piece, family, zero, collect_guards, &context.cancellation);
+        converting.fetch_add(begun.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut l = lock();
+        let offered = match converted {
+            Some(converted) => {
+                l.ready.insert(k, converted);
+                true
             }
-            drop(chunk);
-            let outputs: Vec<std::sync::Mutex<Option<(Vec<([i16; N], Vec<(Integral, Atom)>)>, Vec<Atom>)>>> =
-                (0..inputs.len()).map(|_| std::sync::Mutex::new(None)).collect();
-            parallel(inputs.len(), &|item| {
-                let sub = inputs[item]
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-                    .expect("each subchunk is taken once");
-                if let Some(done) =
-                    convert_raw_subchunk(sub, family, zero, collect_guards, &context.cancellation)
-                {
-                    *outputs[item]
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(done);
-                }
-            });
-            context.cancellation.check()?;
-            let mut all_rules = Vec::new();
-            let mut all_guards = Vec::new();
-            for slot in outputs {
-                let Some((sub_rules, sub_guards)) = slot
-                    .into_inner()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                else {
-                    return Err(Error::Cancelled);
-                };
-                all_rules.extend(sub_rules);
-                all_guards.extend(sub_guards);
+            None => {
+                l.stop = true;
+                false
             }
-            (all_rules, all_guards)
-        } else {
-            let Some(done) =
-                convert_raw_subchunk(chunk, family, zero, collect_guards, &context.cancellation)
-            else {
-                return Err(Error::Cancelled);
-            };
-            done
         };
-        context.cancellation.check()?;
-        let (chunk_rules, chunk_guards) = converted;
-        let mut owned = Vec::with_capacity(chunk_rules.len());
-        for (target, terms) in chunk_rules {
-            visited.insert(target);
-            owned.push((Integral(target.to_vec()), terms));
-        }
-        cache.insert_owned_rules(result, owned);
-        if !chunk_guards.is_empty() {
-            result.nonzero_conditions.extend(chunk_guards);
+        drop(l);
+        moved.notify_all();
+        offered
+    };
+    // The next piece to convert, if one is within the window of `AHEAD`
+    // pieces per thread started (the inserting thread and the helpers it
+    // has, Review E2a L6); `None` once every piece is taken or the call
+    // stops.
+    let claim = |l: &mut Line<N>, top: &dyn envelope::TopUp| -> Option<usize> {
+        let window = AHEAD * (1 + top.started());
+        (!l.stop && l.next < count && l.next < l.inserted + window).then(|| {
+            l.next += 1;
+            l.next - 1
+        })
+    };
+    // Stops the call when the thread holding it leaves: the inserting thread
+    // whenever it leaves (the converters must not convert on), a converter
+    // only when it unwinds (the inserting thread must not wait for its
+    // piece; converters leave normally once every piece is taken, while
+    // others may still convert theirs).
+    struct Stop<'a, const N: usize> {
+        line: &'a std::sync::Mutex<Line<N>>,
+        moved: &'a std::sync::Condvar,
+        unwinding: bool,
+    }
+    impl<const N: usize> Drop for Stop<'_, N> {
+        fn drop(&mut self) {
+            if !self.unwinding || std::thread::panicking() {
+                self.line.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stop = true;
+                self.moved.notify_all();
+            }
         }
     }
-    drop(rules);
+    // Helpers convert while pieces are left to convert, and start more as
+    // threads come free (Review E2a M1).
+    let converter = |_: usize, top: &dyn envelope::TopUp| {
+        let _stop = Stop {
+            line: &line,
+            moved: &moved,
+            unwinding: true,
+        };
+        loop {
+            let mut l = lock();
+            let k = loop {
+                if l.stop || l.next >= count {
+                    return;
+                }
+                if let Some(k) = claim(&mut l, top) {
+                    break k;
+                }
+                l = moved.wait(l).unwrap_or_else(|poisoned| poisoned.into_inner());
+            };
+            let more = l.next < count;
+            drop(l);
+            if more {
+                top.top_up();
+            }
+            if !convert(k) {
+                return;
+            }
+        }
+    };
+    let mut rule_terms: Vec<([i16; N], Atom)> = Vec::new();
+    let (inserted, helpers) = envelope::with_helpers(threads - 1, workers, "envelope-insert", &converter, |top| -> Result<()> {
+        let _stop = Stop {
+            line: &line,
+            moved: &moved,
+            unwinding: false,
+        };
+        for k in 0..count {
+            if lock().next < count {
+                top.top_up();
+            }
+            let (segments, guards) = loop {
+                let mut l = lock();
+                if let Some(piece) = l.ready.remove(&k) {
+                    break piece;
+                }
+                if l.stop {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(j) = claim(&mut l, top) {
+                    drop(l);
+                    if !convert(j) {
+                        return Err(Error::Cancelled);
+                    }
+                    continue;
+                }
+                drop(moved.wait(l).unwrap_or_else(|poisoned| poisoned.into_inner()));
+            };
+            let begun = std::time::Instant::now();
+            let mut owned = Vec::new();
+            for (rule, ends, converted) in segments {
+                let terms = match converted {
+                    Converted::Whole(terms) => terms,
+                    Converted::Part(entries) => {
+                        rule_terms.extend(entries);
+                        if !ends {
+                            continue;
+                        }
+                        ordered_terms(std::mem::take(&mut rule_terms))
+                    }
+                };
+                let target = targets[rule];
+                visited.insert(target);
+                owned.push((Integral(target.to_vec()), terms));
+            }
+            cache.insert_owned_rules(result, owned);
+            result.nonzero_conditions.extend(guards);
+            inserting += begun.elapsed();
+            lock().inserted = k + 1;
+            moved.notify_all();
+            context.cancellation.check()?;
+        }
+        Ok(())
+    });
+    inserted?;
     if total_rules >= TRIM_CONVERTED_RULES {
         let _ = crate::allocator::trim();
     }
+    if total_rules >= REPORTED_RULES {
+        let converting = std::time::Duration::from_nanos(converting.into_inner());
+        context.emit(Progress::Stage {
+            name: format!(
+                "native insert: {total_rules} rules of {terms} terms in {count} pieces on its thread and {helpers} helpers \
+                 (at most {} at once), {:.1} s ({:.1} s converting, summed over threads, {:.1} s inserting)",
+                threads - 1,
+                started.elapsed().as_secs_f64(),
+                converting.as_secs_f64(),
+                inserting.as_secs_f64(),
+            ),
+        })?;
+    }
     Ok(())
 }
+
 /// A freshly searched batch offered to the session: key, outcome, search time
 /// and the provenance of its modular probe.
 type FreshBatch<const N: usize> = (
@@ -1899,14 +2106,15 @@ fn solve<const N: usize>(
     // Independent pure jobs of this solve (census shards, envelope boxes):
     // the native pool where there is one. Within a fit the other samples
     // wait for this build without running offered work, so these get one
-    // process-wide pool of the fit's size instead.
+    // process-wide pool of the fit's size instead. Either way only as many
+    // pool threads as the envelope's helper count has free work beside the
+    // caller's (Review E2a M2: concurrent replays and insertions take their
+    // helpers from the same count).
     let run_parallel = |n: usize, f: &(dyn Fn(usize) + Sync)| match (
         &pool,
         envelope_pool(dags.as_ref().map_or(0, |d| d.helpers())),
     ) {
-        (Some(pool), _) | (None, Some(pool)) => {
-            pool.install(|| (0..n).into_par_iter().for_each(f));
-        }
+        (Some(pool), _) | (None, Some(pool)) => envelope::install_bounded(pool, n, f),
         (None, None) => (0..n).for_each(f),
     };
     let phase = std::time::Instant::now();
@@ -2118,12 +2326,7 @@ fn solve<const N: usize>(
             // The native pool where there is one. Within a fit the other
             // samples wait for this build without running offered work, so a
             // large box gets one process-wide pool of the fit's size instead.
-            &|n, f| match (&pool, envelope_pool(dags.as_ref().map_or(0, |d| d.helpers()))) {
-                (Some(pool), _) | (None, Some(pool)) => {
-                    pool.install(|| (0..n).into_par_iter().for_each(f));
-                }
-                (None, None) => (0..n).for_each(f),
-            },
+            &run_parallel,
             match (&pool, dags.as_ref().map_or(0, |d| d.helpers())) {
                 (Some(pool), _) => pool.current_num_threads(),
                 (None, helpers) if envelope_pool(helpers).is_some() => helpers + 1,
@@ -7339,11 +7542,26 @@ mod tests {
         // Unsorted targets, duplicate targets (testing last-writer semantics and
         // identical `RuleIndex` numbering; earlier duplicates use constant `c4`
         // so `collect_guards = true` agrees with `convert_raw`), unsorted RHS,
-        // duplicate RHS powers (some cancelling to zero), zero-sector term whose
-        // denominator still guards, and >2048 rules so chunk boundaries exercise
-        // in both serial and multi-worker modes.
+        // duplicate RHS powers (some cancelling to zero, also across pieces),
+        // zero-sector term whose denominator still guards, and long rules that
+        // span pieces.
         let mut raw_rules = Vec::new();
         for k in (2i16..2102).rev() {
+            if k % 300 == 7 {
+                // A long rule: duplicate powers far apart, one pair cancelling.
+                raw_rules.push(parametric::memo::RawRule {
+                    target: [k],
+                    rhs: (0..400i16)
+                        .map(|i| match i % 4 {
+                            0 => ([k - 1 - i % 50], c1.clone()),
+                            1 => ([k - 1 - i % 70], c3.clone()),
+                            2 => ([k - 1 - i % 50], c2.clone()),
+                            _ => ([i % 3], c4.clone()),
+                        })
+                        .collect(),
+                });
+                continue;
+            }
             if k % 250 == 0 {
                 raw_rules.push(parametric::memo::RawRule {
                     target: [k],
@@ -7381,17 +7599,14 @@ mod tests {
         ref_guards.sort_unstable();
         ref_guards.dedup();
 
-        // Streaming serial (1 worker) and parallel (4 workers) via rayon pool.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        let run_par = |n: usize, f: &(dyn Fn(usize) + Sync)| {
-            pool.install(|| (0..n).into_par_iter().for_each(f));
-        };
-        let run_ser = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
-
-        for (workers, par) in [
-            (1usize, &run_ser as envelope::Parallel<'_>),
-            (4usize, &run_par as envelope::Parallel<'_>),
-        ] {
+        // Streaming on 1 and 4 workers (helpers of a private count), the
+        // rules in pieces of the production weight (many rules a piece) and
+        // of small weights (a rule spanning pieces).
+        let helpers: &'static std::sync::atomic::AtomicUsize =
+            Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0)));
+        envelope::HELPER_POOL.set(Some((helpers, 3)));
+        for (workers, piece) in [(1usize, None), (4, None), (1, Some(8)), (4, Some(8)), (4, Some(64)), (4, Some(1000))] {
+            PIECE.set(piece);
             let mut copy = parametric::memo::RawBatch {
                 rules: batch
                     .rules
@@ -7417,11 +7632,11 @@ mod tests {
                 &mut res,
                 &mut cache,
                 &mut visited,
-                par,
                 workers,
                 &RunContext::default(),
             )
             .unwrap();
+            assert_eq!(helpers.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert!(copy.rules.is_empty());
             assert_eq!(visited, ref_visited);
             assert_eq!(res.residuals, ref_result.residuals);
@@ -7431,18 +7646,18 @@ mod tests {
             assert!(cache.index.as_ref().unwrap().same(ref_cache.index.as_ref().unwrap()));
         }
 
-        // Pre-cancelled context exits at the top-of-chunk cancellation check.
+        PIECE.set(None);
+
+        // A cancelled context stops the call and returns its helpers.
         let cancelled = RunContext::default();
         cancelled.cancellation.cancel();
-        for (workers, par) in [
-            (1usize, &run_ser as envelope::Parallel<'_>),
-            (4usize, &run_par as envelope::Parallel<'_>),
-        ] {
+        for (workers, take) in [(1usize, 32), (4, 32), (4, usize::MAX)] {
+            PIECE.set(Some(8));
             let mut copy = parametric::memo::RawBatch {
                 rules: batch
                     .rules
                     .iter()
-                    .take(32)
+                    .take(take)
                     .map(|r| parametric::memo::RawRule {
                         target: r.target,
                         rhs: r.rhs.clone(),
@@ -7464,13 +7679,14 @@ mod tests {
                 &mut res,
                 &mut cache,
                 &mut visited,
-                par,
                 workers,
                 &cancelled,
             )
             .unwrap_err();
             assert!(matches!(err, Error::Cancelled), "expected Cancelled, got {err:?}");
+            assert_eq!(helpers.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
+        PIECE.set(None);
 
         // Also check non-indexed (`index: None`) mode produces identical BTreeMaps.
         let mut copy = parametric::memo::RawBatch {
@@ -7495,7 +7711,6 @@ mod tests {
             &mut res,
             &mut cache,
             &mut visited,
-            &run_par,
             4,
             &RunContext::default(),
         )
@@ -7503,5 +7718,6 @@ mod tests {
         assert_eq!(visited, ref_visited);
         assert_eq!(res.rules, ref_cache.index.as_ref().unwrap().to_rules());
         let _ = ref_visited.len();
+        envelope::HELPER_POOL.set(None);
     }
 }

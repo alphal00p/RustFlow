@@ -59,7 +59,7 @@
 //! it for the pivots it needs by reducing the row again against the final
 //! table up to its own lead, which meets the same pivots in the same order
 //! because pivots are written once. The replay then forms each exact pivot
-//! as soon as the pivots its formation uses are formed ([`replay`]: no depth
+//! as soon as the pivots its formation uses are formed ([`replay_counted`]: no depth
 //! barrier; the longest remaining chain of work first), and frees every exact
 //! helper row after its last use. It eliminates over rational functions with
 //! factorized denominators ([`form_exact`]) and gives the structural pivots
@@ -890,6 +890,261 @@ const PARALLEL_CHUNK: usize = 32;
 
 /// Run `f(0..n)`, in parallel where the caller has workers.
 pub(super) type Parallel<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// Threads working for envelope calls in this process beside their callers'
+/// own: helper threads ([`with_helpers`]: the exact replays and the
+/// conversion of their rules work on their callers' threads and start
+/// threads of their own beside them) and the envelope pool's threads that a
+/// call's parallel work occupies beyond its caller's ([`install_bounded`]).
+/// A call reserves only as many as keep this count within its bound
+/// ([`Reserved::take`]). None waits for a thread: a call that finds none
+/// free works on its caller's thread alone, and starts helpers as threads
+/// come free ([`TopUp`]).
+///
+/// E2a: they ran on the fit's shared rayon pool (`envelope_pool`), whose
+/// threads a replay's idle workers held parked on its board (Review D2 L4),
+/// so concurrent envelopes waited for one another's replays, and a replay's
+/// work could never use the pool itself.
+static HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the count and bound that reservations on this thread
+    /// ([`with_helpers`], [`install_bounded`]) use, instead of [`HELPERS`]
+    /// and [`helper_cap`].
+    pub(super) static HELPER_POOL: std::cell::Cell<Option<(&'static AtomicUsize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The bound on [`HELPERS`]: one fewer than the threads this process may
+/// run on at once (its CPU affinity and quota).
+fn helper_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).saturating_sub(1))
+}
+
+/// Threads reserved in a count, returned when dropped (also when
+/// unwinding).
+struct Reserved {
+    count: &'static AtomicUsize,
+    /// The most the count may hold when this reservation grows.
+    cap: usize,
+    threads: usize,
+}
+
+impl Reserved {
+    /// Up to `wanted` threads for a call with `workers` workers, as many as
+    /// are free now. The count stays within [`helper_cap`] and `workers - 1`,
+    /// so that the calls of a fit with `W` workers share `W - 1` threads
+    /// beside their callers however many CPUs the machine has (Review E2a
+    /// M2: before, an unpinned 16-worker fit on a 384-CPU host could start
+    /// up to 383 helpers, beside the fit's own pool of 16).
+    fn take(wanted: usize, workers: usize) -> Self {
+        let (count, cap) = {
+            #[cfg(test)]
+            let pool = HELPER_POOL.get();
+            #[cfg(not(test))]
+            let pool: Option<(&'static AtomicUsize, usize)> = None;
+            pool.unwrap_or_else(|| (&HELPERS, helper_cap()))
+        };
+        let mut reserved = Self {
+            count,
+            cap: cap.min(workers.saturating_sub(1)),
+            threads: 0,
+        };
+        reserved.grow(wanted);
+        reserved
+    }
+
+    /// Up to `more` threads beyond those held, as many as are free now;
+    /// returns how many it added.
+    fn grow(&mut self, more: usize) -> usize {
+        let mut current = self.count.load(Atomic::Acquire);
+        loop {
+            let threads = more.min(self.cap.saturating_sub(current));
+            if threads == 0 {
+                return 0;
+            }
+            match self.count.compare_exchange_weak(current, current + threads, Atomic::AcqRel, Atomic::Acquire) {
+                Ok(_) => {
+                    self.threads += threads;
+                    return threads;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Whether a thread looks free now (no reservation: a hint).
+    fn free(&self) -> bool {
+        self.count.load(Atomic::Relaxed) < self.cap
+    }
+
+    /// Return the threads beyond the first `kept`.
+    fn keep(&mut self, kept: usize) {
+        if kept < self.threads {
+            self.count.fetch_sub(self.threads - kept, Atomic::AcqRel);
+            self.threads = kept;
+        }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.count.fetch_sub(self.threads, Atomic::AcqRel);
+    }
+}
+
+/// Starts more helpers of a [`with_helpers`] call while it runs (Review
+/// E2a M1): its caller and its helpers top it up when they have work for
+/// more threads than are working, so that a call that started while other
+/// calls held every thread gets them as they come free, instead of keeping
+/// the threads it found to its end.
+pub(super) trait TopUp: Sync {
+    /// Start as many more helpers as are free now, up to the call's
+    /// `wanted` alive at once; returns how many it has started in all.
+    fn top_up(&self) -> usize;
+    /// The helpers the call has started so far.
+    fn started(&self) -> usize;
+}
+
+/// What the threads of one [`with_helpers`] call share.
+struct HelperCall<'env> {
+    name: &'env str,
+    helper: &'env (dyn Fn(usize, &dyn TopUp) + Sync),
+    wanted: usize,
+    /// The count and bound of `reserved`, read without its lock.
+    count: &'static AtomicUsize,
+    cap: usize,
+    /// The helpers alive (each returns its thread when it ends).
+    reserved: Mutex<Reserved>,
+    /// The helpers started, alive or ended.
+    started: AtomicUsize,
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+/// A [`with_helpers`] call's [`TopUp`] on one of its threads.
+#[derive(Clone, Copy)]
+struct Topper<'scope, 'env> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    call: &'env HelperCall<'env>,
+}
+
+impl TopUp for Topper<'_, '_> {
+    fn top_up(&self) -> usize {
+        let call = self.call;
+        // No thread free (the usual case under load): no lock.
+        if call.count.load(Atomic::Relaxed) >= call.cap {
+            return call.started.load(Atomic::Acquire);
+        }
+        let mut reserved = call.reserved.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let alive = reserved.threads;
+        if alive >= call.wanted || !reserved.free() {
+            return call.started.load(Atomic::Acquire);
+        }
+        let got = reserved.grow(call.wanted - alive);
+        let mut spawned = 0;
+        for _ in 0..got {
+            let k = call.started.load(Atomic::Acquire) + 1;
+            let topper = *self;
+            let started = std::thread::Builder::new().name(format!("{}-{k}", call.name)).spawn_scoped(self.scope, move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (topper.call.helper)(k, &topper)));
+                let mut reserved = topper.call.reserved.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let alive = reserved.threads - 1;
+                reserved.keep(alive);
+                drop(reserved);
+                if let Err(payload) = outcome {
+                    topper.call.panic.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert(payload);
+                }
+            });
+            if started.is_err() {
+                break;
+            }
+            call.started.fetch_add(1, Atomic::AcqRel);
+            spawned += 1;
+        }
+        reserved.keep(alive + spawned);
+        call.started.load(Atomic::Acquire)
+    }
+
+    fn started(&self) -> usize {
+        self.call.started.load(Atomic::Acquire)
+    }
+}
+
+/// Run `main` on this thread while `helper(k, top)` runs on scoped threads
+/// named `name`, numbered from 1 as they start, at most `wanted` alive at
+/// once and only as many as [`HELPERS`] has free for a call with `workers`
+/// workers ([`Reserved::take`]). As many as are free start first; `main`
+/// and the helpers start more as threads come free ([`TopUp::top_up`]),
+/// and a helper returns its thread when it ends. Returns `main`'s result
+/// and the helpers started, once every helper has finished. A helper's
+/// panic resumes here, its payload intact, once all have finished;
+/// `main`'s own panic, once the helpers have. The helpers must end once
+/// `main` has returned or unwound, waiting for nothing only `main` provides
+/// after that.
+pub(super) fn with_helpers<R>(
+    wanted: usize,
+    workers: usize,
+    name: &str,
+    helper: &(dyn Fn(usize, &dyn TopUp) + Sync),
+    main: impl FnOnce(&dyn TopUp) -> R,
+) -> (R, usize) {
+    let reserved = Reserved::take(0, workers);
+    let call = HelperCall {
+        name,
+        helper,
+        wanted,
+        count: reserved.count,
+        cap: reserved.cap,
+        reserved: Mutex::new(reserved),
+        started: AtomicUsize::new(0),
+        panic: Mutex::new(None),
+    };
+    let result = std::thread::scope(|scope| {
+        let topper = Topper { scope, call: &call };
+        topper.top_up();
+        main(&topper)
+    });
+    let HelperCall {
+        reserved, started, panic, ..
+    } = call;
+    drop(reserved);
+    if let Some(payload) = panic.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+        std::panic::resume_unwind(payload);
+    }
+    (result, started.into_inner())
+}
+
+/// Run `f(0..n)` on `pool` with as many of its threads as the call may use
+/// (Review E2a M2): one, plus as many as [`HELPERS`] has free for a call
+/// with the pool's threads as its workers, reserved while `f` runs. The
+/// caller waits for the pool, so the threads working for it are one pool
+/// thread in its stead and the reserved ones: the envelope pool and the
+/// helper threads together stay within a fit's workers, beside the callers'
+/// own threads. Each pool thread takes the next item until none is left.
+pub(super) fn install_bounded(pool: &rayon::ThreadPool, n: usize, f: &(dyn Fn(usize) + Sync)) {
+    use rayon::prelude::*;
+    if n == 0 {
+        return;
+    }
+    let threads = pool.current_num_threads();
+    let reserved = Reserved::take(n.min(threads) - 1, threads);
+    let tasks = reserved.threads + 1;
+    let next = AtomicUsize::new(0);
+    pool.install(|| {
+        (0..tasks).into_par_iter().for_each(|_| {
+            loop {
+                let item = next.fetch_add(1, Atomic::Relaxed);
+                if item >= n {
+                    break;
+                }
+                f(item);
+            }
+        })
+    });
+    drop(reserved);
+}
 
 /// `f` over `0..n` in ranges of `chunk`, in parallel where `parallel` has
 /// workers; the outputs in order.
@@ -2488,6 +2743,56 @@ fn total_degree(p: &CoefficientPolynomial) -> usize {
         .unwrap_or(0)
 }
 
+/// A formed exact row as canonical rational functions, its entry 0 (the
+/// monic lead) without guards and, when `collect_guards` is set, the others
+/// recording their factored nonconstant denominator bases. A row longer than
+/// [`CANONICAL_PART`] (the last pivots of D2603 part0 have thousands of
+/// entries) is converted in parts of that many entries spread by `spread`;
+/// the entries and guards do not depend on it.
+fn canonical_row(
+    row: Vec<(u32, Exact)>,
+    collect_guards: bool,
+    spread: Parallel<'_>,
+) -> (Vec<(u32, Coefficient)>, ahash::HashSet<CoefficientPolynomial>) {
+    // Entries `first..` of the row, with the guards they record.
+    let convert = |part: Vec<(u32, Exact)>, first: usize| {
+        let mut local = ahash::HashSet::default();
+        let entries: Vec<(u32, Coefficient)> = part
+            .into_iter()
+            .enumerate()
+            .map(|(i, (column, c))| {
+                let rational = if !collect_guards || first + i == 0 {
+                    exact_rational(&c)
+                } else {
+                    exact_rational_with_guards(&c, &mut local)
+                };
+                (column, rational)
+            })
+            .collect();
+        (entries, local)
+    };
+    if row.len() <= CANONICAL_PART {
+        return convert(row, 0);
+    }
+    let len = row.len();
+    let mut rest = row.into_iter();
+    let parts: Vec<Mutex<Vec<(u32, Exact)>>> = (0..len.div_ceil(CANONICAL_PART))
+        .map(|_| Mutex::new(rest.by_ref().take(CANONICAL_PART).collect()))
+        .collect();
+    drop(rest);
+    let done = chunked(spread, parts.len(), 1, &|range| {
+        let part = std::mem::take(&mut *parts[range.start].lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        convert(part, range.start * CANONICAL_PART)
+    });
+    let mut entries = Vec::with_capacity(len);
+    let mut local = ahash::HashSet::default();
+    for (part, guards) in done {
+        entries.extend(part);
+        local.extend(guards);
+    }
+    (entries, local)
+}
+
 /// `c` with its denominator expanded, in lowest terms: the canonical
 /// rational function the rules carry.
 fn exact_rational(c: &Exact) -> Coefficient {
@@ -2541,7 +2846,7 @@ fn exact_rational_with_guards(
 }
 
 /// When a formation spreads a subtraction over the replay's idle workers
-/// (`run`, [`replay`]'s `spread`): after a subtraction of at least `after`,
+/// (`run`, [`replay_counted`]'s `spread`): after a subtraction of at least `after`,
 /// for a pivot of at least `entries` entries past its lead.
 #[derive(Clone, Copy)]
 struct Spread<'a> {
@@ -2704,6 +3009,8 @@ struct Replayed {
     guard_bases: Vec<CoefficientPolynomial>,
     rows: usize,
     depths: usize,
+    /// The helper threads the replay started beside its caller's.
+    helpers: usize,
 }
 
 /// The order in which the exact replay forms its pivots: every pivot after
@@ -2783,7 +3090,7 @@ struct ReplayBoard {
 }
 
 /// The independent items of one step of a running formation, offered to the
-/// replay's idle workers ([`replay`]'s `spread`). Every item is claimed once,
+/// replay's idle workers ([`replay_counted`]'s `spread`). Every item is claimed once,
 /// by the formation's own worker or a helper, and the formation waits until
 /// every claimed item has finished before its step (which `job` borrows)
 /// ends; a late helper claims past `len` and never calls `job`.
@@ -2822,26 +3129,56 @@ impl Help {
     }
 }
 
-/// Form every position of `schedule` with `form` (given the values of the
-/// positions its formation uses, in formation order) on up to `workers` threads
-/// of `parallel`, each position as soon as the positions it uses are formed,
-/// the longest remaining chain of work first. A value is dropped after its
-/// last use, or given to `finish` there if `keep` holds for it (on the worker
-/// that used it last, while others form). Returns the finished values by position,
-/// or the disagreement of least rank: the one a replay depth by depth meets
-/// first, since every position of a lesser rank is still formed after a
-/// disagreement. The values do not depend on the order of formation.
-///
-/// `form` gets a `spread` that runs `f(0..n)` with the workers that wait for
-/// formable positions (the end of a replay is often one long chain of heavy
-/// formations), or on its own thread when none waits.
+/// Positions a replay forms per thread at least ([`replay_counted`]): a small
+/// replay starts fewer threads.
+const REPLAY_ROWS_PER_THREAD: usize = 16;
+
+/// Entries of a structural pivot one worker makes canonical at a time, when
+/// the replay that formed it has waiting workers ([`exact_pivots`]).
+const CANONICAL_PART: usize = 256;
+
+/// [`replay_counted`] without its count of helpers.
+#[cfg(test)]
 fn replay<T: Send + Sync, U: Send>(
     schedule: &Schedule,
     keep: &[bool],
-    parallel: Parallel<'_>,
     workers: usize,
     form: &(dyn Fn(usize, &[&T], Parallel<'_>) -> Result<std::result::Result<T, String>> + Sync),
-    finish: &(dyn Fn(T) -> U + Sync),
+    finish: &(dyn Fn(T, Parallel<'_>) -> U + Sync),
+) -> Result<std::result::Result<Vec<Option<U>>, String>> {
+    replay_counted(schedule, keep, workers, form, finish, &AtomicUsize::new(0))
+}
+
+/// Form every position of `schedule` with `form` (given the values of the
+/// positions its formation uses, in formation order) on up to `workers`
+/// threads, the caller's and helpers of its own ([`with_helpers`]: as many
+/// as the process has free for `workers`, and more as threads come free
+/// while more positions are formable than workers wait), each position as
+/// soon as the positions it uses are formed, the longest remaining chain of
+/// work first. A value is
+/// dropped after its last use, or given to `finish` there if `keep` holds
+/// for it (on the worker that used it last, while others form; the values a
+/// formation used last are finished together, spread over the waiting
+/// workers). Returns the finished values by position, or the disagreement of
+/// least rank: the one a replay depth by depth meets first, since every
+/// position of a lesser rank is still formed after a disagreement. The
+/// values do not depend on the order of formation.
+///
+/// `form` and `finish` get a `spread` that runs `f(0..n)` with the workers
+/// that wait for formable positions (the end of a replay is often one long
+/// chain of heavy formations, and D2603 part0's last formation used about
+/// 14,000 pivots, which its worker finished alone), or on their own thread
+/// when none waits.
+///
+/// Stores in `helpers` the helper threads it started beside the caller's
+/// (reported in the envelope's summary).
+fn replay_counted<T: Send + Sync, U: Send>(
+    schedule: &Schedule,
+    keep: &[bool],
+    workers: usize,
+    form: &(dyn Fn(usize, &[&T], Parallel<'_>) -> Result<std::result::Result<T, String>> + Sync),
+    finish: &(dyn Fn(T, Parallel<'_>) -> U + Sync),
+    helpers: &AtomicUsize,
 ) -> Result<std::result::Result<Vec<Option<U>>, String>> {
     use std::cmp::Reverse;
     let n = schedule.leads.len();
@@ -2849,14 +3186,15 @@ fn replay<T: Send + Sync, U: Send>(
     let finished: Vec<Mutex<Option<U>>> = (0..n).map(|_| Mutex::new(None)).collect();
     // The last use of `k` has finished (and dropped its handle): drop or
     // finish its value.
-    let release = |k: usize| {
+    let release = |k: usize, spread: Parallel<'_>| {
         let value = values[k].lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if keep[k] {
             let value = Arc::into_inner(value.expect("a kept value")).expect("no use of a released value is left");
-            let value = finish(value);
+            let value = finish(value, spread);
             *finished[k].lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
         }
     };
+    let alone = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
     let waiting: Vec<AtomicUsize> = schedule.uses.iter().map(|u| AtomicUsize::new(u.len())).collect();
     let left: Vec<AtomicUsize> = schedule.users.iter().map(|u| AtomicUsize::new(u.len())).collect();
     let lock = |m: &Mutex<Option<Arc<T>>>| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
@@ -2918,12 +3256,11 @@ fn replay<T: Send + Sync, U: Send>(
             }
         }
     }
-    // Note (Review D2 L4): idle replay workers park on `changed` inside
-    // `parallel`'s thread pool (in production, the shared static
-    // `envelope_pool`). `form`, `finish` and `routes.route` must therefore
-    // never re-enter that rayon pool (`join`/`par_iter`), or rayon work
-    // stealing could nest another `work` loop on top of a suspended formation.
-    let work = |_: usize| {
+    // The workers are the caller's thread and scoped helpers of this replay
+    // ([`with_helpers`]), not a shared pool: an idle worker parks on
+    // `changed` without holding a pool thread another replay or a nested
+    // `join` could need (Review D2 L4), and a panic reaches the caller.
+    let work = |_: usize, top: &dyn TopUp| {
         let mut b = board_lock();
         loop {
             if b.failed.is_some() || b.panicked {
@@ -2955,7 +3292,13 @@ fn replay<T: Send + Sync, U: Send>(
                 continue;
             };
             b.running += 1;
+            // More formable positions than workers waiting for them: start
+            // helpers as threads come free (Review E2a M1).
+            let more = !b.ready.is_empty() && idle.load(Atomic::Acquire) == 0;
             drop(b);
+            if more {
+                top.top_up();
+            }
             let unwind = Unwind(&board, &changed);
             let outcome = {
                 let used: Vec<Arc<T>> = schedule.uses[k]
@@ -2984,13 +3327,20 @@ fn replay<T: Send + Sync, U: Send>(
                         drop(b);
                         changed.notify_all();
                     }
-                    for &u in &schedule.uses[k] {
-                        if left[u as usize].fetch_sub(1, Atomic::AcqRel) == 1 {
-                            release(u as usize);
-                        }
-                    }
+                    let mut last: Vec<usize> = schedule.uses[k]
+                        .iter()
+                        .map(|&u| u as usize)
+                        .filter(|&u| left[u].fetch_sub(1, Atomic::AcqRel) == 1)
+                        .collect();
                     if schedule.users[k].is_empty() {
-                        release(k);
+                        last.push(k);
+                    }
+                    // One value is finished with the waiting workers, several
+                    // are spread over them.
+                    match *last {
+                        [] => {}
+                        [u] => release(u, &spread),
+                        _ => spread(last.len(), &|i| release(last[i], &alone)),
                     }
                     Ok(Ok(()))
                 }
@@ -3020,7 +3370,9 @@ fn replay<T: Send + Sync, U: Send>(
         drop(b);
         changed.notify_all();
     };
-    parallel(workers.clamp(1, n.max(1)), &work);
+    let threads = workers.clamp(1, n.div_ceil(REPLAY_ROWS_PER_THREAD).max(1));
+    let ((), started) = with_helpers(threads - 1, workers, "envelope-replay", &work, |top| work(0, top));
+    helpers.store(started, Atomic::Relaxed);
     let b = board.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(!b.panicked, "an exact formation panicked without unwinding to its caller");
     if let Some(error) = b.failed {
@@ -3043,7 +3395,7 @@ fn replay<T: Send + Sync, U: Send>(
 
 /// The exact pivots of the `structural` columns and every pivot forming them
 /// needs, eliminated over rational functions of the parameters (factorized
-/// denominators, [`form_exact`]) along their modular formation ([`replay`]:
+/// denominators, [`form_exact`]) along their modular formation ([`replay_counted`]:
 /// each pivot as soon as the pivots its formation uses are formed, in
 /// parallel). A helper pivot is freed after its last use. `Err` names the
 /// first disagreement with the modular rows, the one a replay depth by depth
@@ -3105,28 +3457,8 @@ fn exact_pivots<const N: usize>(
     // formation uses it, while the replay goes on. When `collect_guards` is
     // set, each pivot also records its unique factored nonconstant denominator
     // bases so callers need not expand and deduplicate composite denominators.
-    let canonical = |row: Vec<(u32, Exact)>| -> (Vec<(u32, Coefficient)>, Vec<u32>) {
-        if !collect_guards {
-            let entries = row
-                .into_iter()
-                .map(|(column, c)| (column, exact_rational(&c)))
-                .collect();
-            return (entries, Vec::new());
-        }
-        let mut local = ahash::HashSet::default();
-        let entries: Vec<(u32, Coefficient)> = row
-            .into_iter()
-            .enumerate()
-            .map(|(i, (column, c))| {
-                // Index 0 is the monic lead (coefficient 1).
-                let rational = if i == 0 {
-                    exact_rational(&c)
-                } else {
-                    exact_rational_with_guards(&c, &mut local)
-                };
-                (column, rational)
-            })
-            .collect();
+    let canonical = |row: Vec<(u32, Exact)>, spread: Parallel<'_>| -> (Vec<(u32, Coefficient)>, Vec<u32>) {
+        let (entries, local) = canonical_row(row, collect_guards, spread);
         let ids = if local.is_empty() {
             Vec::new()
         } else {
@@ -3137,7 +3469,8 @@ fn exact_pivots<const N: usize>(
         };
         (entries, ids)
     };
-    let formed = match replay(&schedule, &keep, cx.parallel, cx.workers, &form, &canonical)? {
+    let helpers = AtomicUsize::new(0);
+    let formed = match replay_counted(&schedule, &keep, cx.workers, &form, &canonical, &helpers)? {
         Ok(formed) => formed,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -3158,6 +3491,7 @@ fn exact_pivots<const N: usize>(
         guard_bases,
         rows: schedule.leads.len(),
         depths: schedule.depths,
+        helpers: helpers.into_inner(),
     }))
 }
 
@@ -4525,6 +4859,7 @@ pub(super) fn reduce<const N: usize>(
             guard_bases,
             rows: replayed_rows,
             depths,
+            helpers,
         } = replayed_box;
         let replayed = started.elapsed();
         let base = owned.as_ref().or(shared.as_deref()).expect("a box was eliminated");
@@ -4611,12 +4946,13 @@ pub(super) fn reduce<const N: usize>(
         );
         let _ = write!(
             summary,
-            " ({} rounds, {} pivot entries, {:.0} MB held; {} exact depths, formation {:.1} s)",
+            " ({} rounds, {} pivot entries, {:.0} MB held; {} exact depths, formation {:.1} s, {} helper threads)",
             statistics.rounds,
             base.table.entries,
             base.bytes() as f64 / 1e6,
             depths,
             formed.saturating_sub(eliminated).saturating_sub(rank_first_time).as_secs_f64(),
+            helpers,
         );
         if let Some(note) = &rank1_note {
             let _ = write!(summary, "; {note}");
@@ -7267,9 +7603,7 @@ mod tests {
     /// last use; its depths are those of a replay depth by depth.
     #[test]
     fn a_scheduled_replay_forms_every_pivot_after_its_uses_and_frees_its_helpers() {
-        let pool = pool4();
-        let one = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
-        let four = threads(&pool);
+        let helpers = private_helpers(8);
         let mut next = random(0x5eed_da9_0001);
         for (unknowns, rows, width) in [(1usize, 1usize, 1u64), (40, 60, 4), (400, 700, 6), (3000, 4000, 5)] {
             let (all, formation, pivots, row_of) = formed_system(&mut next, unknowns, rows, width);
@@ -7284,7 +7618,7 @@ mod tests {
             }
             assert_eq!(schedule.depths, depth.values().max().map_or(0, |d| d + 1));
             let keep: Vec<bool> = schedule.leads.iter().map(|&lead| lead % 7 == 0).collect();
-            for (parallel, workers) in [(&one as Parallel<'_>, 1usize), (&one, 3), (&four, 1), (&four, 4), (&four, 9)] {
+            for workers in [1usize, 3, 4, 9] {
                 let alive = Arc::new(AtomicUsize::new(0));
                 let peak = AtomicUsize::new(0);
                 let formed: Vec<AtomicUsize> = (0..schedule.leads.len()).map(|_| AtomicUsize::new(0)).collect();
@@ -7303,7 +7637,7 @@ mod tests {
                 // A kept value is finished only after every formation using it.
                 let position: HashMap<u32, usize> = schedule.leads.iter().enumerate().map(|(k, &lead)| (lead, k)).collect();
                 let finished = AtomicUsize::new(0);
-                let finish = |value: Counted| {
+                let finish = |value: Counted, _: Parallel<'_>| {
                     let k = position[&value.0[0].0];
                     assert!(keep[k], "only kept values are finished");
                     for &u in &schedule.users[k] {
@@ -7312,7 +7646,8 @@ mod tests {
                     finished.fetch_add(1, Atomic::SeqCst);
                     value
                 };
-                let kept = replay(&schedule, &keep, parallel, workers, &form, &finish).unwrap().unwrap();
+                let kept = replay(&schedule, &keep, workers, &form, &finish).unwrap().unwrap();
+                assert_eq!(helpers.load(Atomic::SeqCst), 0, "every helper returned");
                 assert_eq!(finished.load(Atomic::SeqCst), keep.iter().filter(|&&k| k).count());
                 assert!(formed.iter().all(|f| f.load(Atomic::SeqCst) == 1));
                 assert_eq!(alive.load(Atomic::SeqCst), keep.iter().filter(|&&k| k).count(), "helpers freed");
@@ -7335,8 +7670,7 @@ mod tests {
     /// formation resumes on the caller without leaving a worker waiting.
     #[test]
     fn a_scheduled_replay_reports_the_first_disagreement_by_depth_and_stops_on_errors() {
-        let pool = pool4();
-        let four = threads(&pool);
+        let helpers = private_helpers(8);
         let mut next = random(0x5eed_da9_0002);
         let (all, formation, _, row_of) = formed_system(&mut next, 600, 900, 5);
         let mut leads: Vec<u32> = formation.keys().copied().collect();
@@ -7358,7 +7692,7 @@ mod tests {
                     let lead = schedule.leads[k];
                     Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
                 };
-                let outcome = replay(&schedule, &keep, &four, workers, &form, &|v| v).unwrap();
+                let outcome = replay(&schedule, &keep, workers, &form, &|v, _| v).unwrap();
                 match expected {
                     Some(k) => assert_eq!(outcome.err(), Some(format!("row {k}"))),
                     None => assert!(outcome.is_ok()),
@@ -7380,7 +7714,7 @@ mod tests {
         };
         for workers in [1, 4, 16] {
             cancelled.store(false, Atomic::SeqCst);
-            assert!(matches!(replay(&schedule, &keep, &four, workers, &form, &|v| v), Err(crate::Error::Cancelled)));
+            assert!(matches!(replay(&schedule, &keep, workers, &form, &|v, _| v), Err(crate::Error::Cancelled)));
         }
         // A panic inside `form`.
         let form = |k: usize, used: &[&Vec<(u32, u64)>], _: Parallel<'_>| -> Result<std::result::Result<Vec<(u32, u64)>, String>> {
@@ -7388,7 +7722,7 @@ mod tests {
             let lead = schedule.leads[k];
             Ok(Ok(modular_form(all[row_of[lead as usize] as usize].clone(), used)))
         };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form, &|v| v)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, 4, &form, &|v, _| v)));
         assert!(outcome.is_err());
         // Review D2 M1: a panic inside `finish` (called from `release` after
         // `form` succeeds) must unwind cleanly to the caller on 4 workers
@@ -7399,12 +7733,13 @@ mod tests {
         };
         let finish_count = AtomicUsize::new(0);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay(&schedule, &keep, &four, 4, &form_ok, &|v| {
+            replay(&schedule, &keep, 4, &form_ok, &|v, _| {
                 assert!(finish_count.fetch_add(1, Atomic::SeqCst) != 1, "finish panics");
                 v
             })
         }));
         assert!(outcome.is_err());
+        assert_eq!(helpers.load(Atomic::SeqCst), 0, "every helper returned");
     }
 
     /// A formation's `spread` runs every item exactly once, on the waiting
@@ -7412,8 +7747,7 @@ mod tests {
     /// a panic in an item, on whichever thread, resumes on the caller.
     #[test]
     fn a_formation_spreads_its_items_over_the_waiting_workers() {
-        let pool = pool4();
-        let four = threads(&pool);
+        let helpers = private_helpers(8);
         let n = 40u32;
         // A chain: every pivot uses the one before it.
         let formation: BTreeMap<u32, Vec<u32>> = (0..n).map(|c| (c, (c > 0).then(|| c - 1).into_iter().collect())).collect();
@@ -7438,7 +7772,7 @@ mod tests {
             Ok(Ok(used.first().map_or(0, |&&u| u) + k as u64))
         };
         for workers in [1, 4] {
-            let formed = replay(&schedule, &keep, &four, workers, &form, &|v| v).unwrap().unwrap();
+            let formed = replay(&schedule, &keep, workers, &form, &|v, _| v).unwrap().unwrap();
             let expected: Vec<Option<u64>> = (0..n as u64).map(|k| Some(k * (k + 1) / 2)).collect();
             assert_eq!(formed, expected);
         }
@@ -7449,8 +7783,279 @@ mod tests {
             });
             Ok(Ok(k as u64))
         };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, &four, 4, &form, &|v| v)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&schedule, &keep, 4, &form, &|v, _| v)));
         assert!(outcome.is_err());
+        assert_eq!(helpers.load(Atomic::SeqCst), 0, "every helper returned");
+    }
+
+    /// A helper count of `cap` threads, leaked, that [`with_helpers`] calls
+    /// on this thread reserve against (`HELPER_POOL`), so that tests running
+    /// at once neither share nor exhaust the process's helpers.
+    fn private_helpers(cap: usize) -> &'static AtomicUsize {
+        let count: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        HELPER_POOL.set(Some((count, cap)));
+        count
+    }
+
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|m| m.to_string()))
+            .unwrap_or_default()
+    }
+
+    fn spin(time: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < time {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Concurrent replays start no more helpers between them than their
+    /// bound, each forming on its caller's thread with the helpers free (none
+    /// at all when the bound is used up), and return every helper; a panic
+    /// on a helper or on the caller resumes on the caller with its message
+    /// and returns the helpers too.
+    #[test]
+    fn concurrent_replays_share_a_bounded_set_of_helpers() {
+        let cap = 5;
+        let count = private_helpers(cap);
+        // 400 independent positions, then 40 using 10 of them each.
+        let n = 440u32;
+        let formation: BTreeMap<u32, Vec<u32>> = (0..n)
+            .map(|c| (c, if c < 400 { Vec::new() } else { ((c - 400) * 10..(c - 400) * 10 + 10).collect() }))
+            .collect();
+        let schedule = Schedule::new((0..n).collect(), &formation, |_| 1);
+        let keep = vec![true; n as usize];
+        let expected: Vec<Option<u64>> = (0..n as usize)
+            .map(|k| {
+                let lead = schedule.leads[k];
+                Some(formation[&lead].iter().map(|&u| u64::from(u)).sum::<u64>() + u64::from(lead))
+            })
+            .collect();
+        let forming = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let form = |k: usize, used: &[&u64], _: Parallel<'_>| -> Result<std::result::Result<u64, String>> {
+            peak.fetch_max(forming.fetch_add(1, Atomic::SeqCst) + 1, Atomic::SeqCst);
+            most.fetch_max(count.load(Atomic::SeqCst), Atomic::SeqCst);
+            spin(Duration::from_micros(50));
+            forming.fetch_sub(1, Atomic::SeqCst);
+            Ok(Ok(used.iter().map(|&&u| u).sum::<u64>() + u64::from(schedule.leads[k])))
+        };
+        let callers = 4;
+        std::thread::scope(|scope| {
+            for _ in 0..callers {
+                scope.spawn(|| {
+                    HELPER_POOL.set(Some((count, cap)));
+                    assert_eq!(replay(&schedule, &keep, 16, &form, &|v, _| v).unwrap().unwrap(), expected);
+                });
+            }
+        });
+        assert!(most.load(Atomic::SeqCst) <= cap, "at most {cap} helpers at once");
+        assert!(peak.load(Atomic::SeqCst) <= callers + cap, "{} formations at once", peak.load(Atomic::SeqCst));
+        assert_eq!(count.load(Atomic::SeqCst), 0, "every helper returned");
+        // No helper free: the caller forms alone.
+        count.store(cap, Atomic::SeqCst);
+        let caller = std::thread::current().id();
+        let alone = |k: usize, used: &[&u64], spread: Parallel<'_>| {
+            assert_eq!(std::thread::current().id(), caller);
+            form(k, used, spread)
+        };
+        assert_eq!(replay(&schedule, &keep, 16, &alone, &|v, _| v).unwrap().unwrap(), expected);
+        assert_eq!(count.load(Atomic::SeqCst), cap);
+        count.store(0, Atomic::SeqCst);
+        // Panics keep their message.
+        let outcome = std::panic::catch_unwind(|| {
+            with_helpers(3, 16, "envelope-test", &|k, _| assert!(k != 2, "helper two panics"), |top| top.started())
+        });
+        assert_eq!(panic_message(&*outcome.unwrap_err()), "helper two panics");
+        assert_eq!(count.load(Atomic::SeqCst), 0);
+        let outcome = std::panic::catch_unwind(|| {
+            with_helpers(3, 16, "envelope-test", &|_, _| (), |top| assert!(top.started() > 3, "the caller panics"))
+        });
+        assert_eq!(panic_message(&*outcome.unwrap_err()), "the caller panics");
+        assert_eq!(count.load(Atomic::SeqCst), 0);
+        // A formation's panic on a helper reaches the caller of the replay.
+        let failing = |k: usize, used: &[&u64], spread: Parallel<'_>| {
+            assert!(k != 300, "position 300 panics");
+            form(k, used, spread)
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            replay(&schedule, &keep, 16, &failing, &|v, _| v)
+        }));
+        assert_eq!(panic_message(&*outcome.unwrap_err()), "position 300 panics");
+        assert_eq!(count.load(Atomic::SeqCst), 0);
+        HELPER_POOL.set(None);
+    }
+
+    /// Review E2a M2: a call reserves threads only within one fewer than its
+    /// workers, so that the calls of a fit with `W` workers share `W - 1`
+    /// threads beside their callers on a machine with more CPUs; the
+    /// envelope pool's parallel work (`install_bounded`) takes its threads
+    /// beyond the caller's from the same count, and runs on one pool thread
+    /// when none is free.
+    #[test]
+    fn helpers_and_the_envelope_pool_stay_within_the_calls_workers() {
+        let count = private_helpers(8);
+        let release = std::sync::atomic::AtomicBool::new(false);
+        let most = AtomicUsize::new(0);
+        let wait = |_: usize, _: &dyn TopUp| {
+            most.fetch_max(count.load(Atomic::SeqCst), Atomic::SeqCst);
+            while !release.load(Atomic::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // Three workers: two helpers beside the caller, of eight free.
+        let ((), started) = with_helpers(8, 3, "envelope-test", &wait, |top| {
+            assert_eq!(top.started(), 2);
+            assert_eq!(top.top_up(), 2, "no third helper for three workers");
+            release.store(true, Atomic::SeqCst);
+        });
+        assert_eq!((started, most.load(Atomic::SeqCst), count.load(Atomic::SeqCst)), (2, 2, 0));
+        // The pool's threads beyond the caller's are reserved alike.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let (at_once, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let item = |_: usize| {
+            peak.fetch_max(at_once.fetch_add(1, Atomic::SeqCst) + 1, Atomic::SeqCst);
+            most.fetch_max(count.load(Atomic::SeqCst), Atomic::SeqCst);
+            spin(Duration::from_micros(300));
+            at_once.fetch_sub(1, Atomic::SeqCst);
+        };
+        // Held elsewhere, of the three the pool's four threads may reserve.
+        for (held, threads) in [(0, 4), (2, 2), (3, 1), (8, 1)] {
+            count.store(held, Atomic::SeqCst);
+            peak.store(0, Atomic::SeqCst);
+            most.store(0, Atomic::SeqCst);
+            install_bounded(&pool, 200, &item);
+            assert!(peak.load(Atomic::SeqCst) <= threads, "{held} held: {} at once", peak.load(Atomic::SeqCst));
+            assert!(most.load(Atomic::SeqCst) <= 8, "{held} held: {} reserved", most.load(Atomic::SeqCst));
+            assert_eq!(count.load(Atomic::SeqCst), held, "the pool's threads are returned");
+        }
+        // Four pool threads: three reserved beside the caller's.
+        count.store(0, Atomic::SeqCst);
+        most.store(0, Atomic::SeqCst);
+        install_bounded(&pool, 200, &item);
+        assert!(most.load(Atomic::SeqCst) <= 3, "{} reserved", most.load(Atomic::SeqCst));
+        assert_eq!(count.load(Atomic::SeqCst), 0);
+        HELPER_POOL.set(None);
+    }
+
+    /// Review E2a M1: a call that found no thread free starts helpers once
+    /// threads come free (`TopUp::top_up`, by its caller or its helpers),
+    /// up to its `wanted` alive at once, and a helper returns its thread
+    /// when it ends. A replay that starts while others hold every thread
+    /// gets helpers as soon as they are returned.
+    #[test]
+    fn calls_top_up_their_helpers_as_threads_come_free() {
+        let count = private_helpers(3);
+        count.store(3, Atomic::SeqCst);
+        let release = std::sync::atomic::AtomicBool::new(false);
+        let ran = Mutex::new(Vec::new());
+        let wait = |k: usize, _: &dyn TopUp| {
+            ran.lock().unwrap().push(k);
+            while !release.load(Atomic::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let ((), started) = with_helpers(3, 16, "envelope-test", &wait, |top| {
+            assert_eq!(top.started(), 0, "every thread is held elsewhere");
+            assert_eq!(top.top_up(), 0);
+            // Two are returned elsewhere: both start.
+            count.store(1, Atomic::SeqCst);
+            assert_eq!(top.top_up(), 2);
+            assert_eq!(count.load(Atomic::SeqCst), 3);
+            assert_eq!(top.top_up(), 2, "none free");
+            release.store(true, Atomic::SeqCst);
+        });
+        let mut ran = ran.into_inner().unwrap();
+        ran.sort_unstable();
+        assert_eq!((started, ran), (2, vec![1, 2]));
+        assert_eq!(count.load(Atomic::SeqCst), 1, "both helpers returned their threads");
+        // A replay of 400 independent positions starts with none free; its
+        // tenth formation returns every thread, and the workers start
+        // helpers for the formable positions left.
+        count.store(3, Atomic::SeqCst);
+        let n = 400u32;
+        let formation: BTreeMap<u32, Vec<u32>> = (0..n).map(|c| (c, Vec::new())).collect();
+        let schedule = Schedule::new((0..n).collect(), &formation, |_| 1);
+        let keep = vec![true; n as usize];
+        let formed = AtomicUsize::new(0);
+        let caller = std::thread::current().id();
+        let elsewhere = AtomicUsize::new(0);
+        let form = |k: usize, _: &[&u64], _: Parallel<'_>| -> Result<std::result::Result<u64, String>> {
+            if formed.fetch_add(1, Atomic::SeqCst) == 9 {
+                count.store(0, Atomic::SeqCst);
+            }
+            if std::thread::current().id() != caller {
+                elsewhere.fetch_add(1, Atomic::SeqCst);
+            }
+            spin(Duration::from_micros(200));
+            Ok(Ok(k as u64))
+        };
+        let helpers = AtomicUsize::new(0);
+        let values = replay_counted(&schedule, &keep, 4, &form, &|v, _| v, &helpers).unwrap().unwrap();
+        assert_eq!(values, (0..n as u64).map(Some).collect::<Vec<_>>());
+        assert!((1..=3).contains(&helpers.load(Atomic::SeqCst)), "{} helpers", helpers.load(Atomic::SeqCst));
+        assert!(elsewhere.load(Atomic::SeqCst) > 0, "the helpers formed");
+        assert_eq!(count.load(Atomic::SeqCst), 0, "every helper returned");
+        HELPER_POOL.set(None);
+    }
+
+    /// The values a formation used last are finished together, spread over
+    /// the workers waiting for formable positions, and a value finished on
+    /// its own gets their `spread`: D2603 part0's last formation used about
+    /// 14,000 pivots, and its longest pivots have thousands of entries.
+    #[test]
+    fn the_values_a_formation_used_last_are_finished_on_the_waiting_workers() {
+        let count = private_helpers(3);
+        // `m` leaves, a centre using them all, then a chain of two.
+        let m = 256u32;
+        let formation: BTreeMap<u32, Vec<u32>> = (0..m + 3)
+            .map(|c| {
+                let used = match c {
+                    c if c < m => Vec::new(),
+                    c if c == m => (0..m).collect(),
+                    c => vec![c - 1],
+                };
+                (c, used)
+            })
+            .collect();
+        let schedule = Schedule::new((0..m + 3).collect(), &formation, |_| 1);
+        let keep = vec![true; schedule.leads.len()];
+        let form = |k: usize, used: &[&u64], _: Parallel<'_>| -> Result<std::result::Result<u64, String>> {
+            let lead = schedule.leads[k];
+            if lead >= m {
+                // The other workers wait by the time it releases.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(Ok(used.iter().map(|&&u| u).sum::<u64>() + u64::from(lead)))
+        };
+        let centre = u64::from(m) * u64::from(m - 1) / 2 + u64::from(m);
+        let leaves = Mutex::new(HashSet::new());
+        let parts = Mutex::new(HashSet::new());
+        let finished = AtomicUsize::new(0);
+        let finish = |value: u64, spread: Parallel<'_>| {
+            finished.fetch_add(1, Atomic::SeqCst);
+            if value < u64::from(m) {
+                spin(Duration::from_micros(200));
+                leaves.lock().unwrap().insert(std::thread::current().id());
+            } else if value == centre {
+                spread(64, &|_| {
+                    spin(Duration::from_micros(500));
+                    parts.lock().unwrap().insert(std::thread::current().id());
+                });
+            }
+            value
+        };
+        let formed = replay(&schedule, &keep, 4, &form, &finish).unwrap().unwrap();
+        assert!(formed.iter().all(Option::is_some));
+        assert_eq!(finished.load(Atomic::SeqCst), schedule.leads.len());
+        assert!(leaves.lock().unwrap().len() > 1, "the leaves were finished on one thread");
+        assert!(parts.lock().unwrap().len() > 1, "the centre was finished on one thread");
+        assert_eq!(count.load(Atomic::SeqCst), 0);
+        HELPER_POOL.set(None);
     }
 
     /// Two parameters, `x` and `y`, of exact test rows.
@@ -7573,8 +8178,7 @@ mod tests {
     /// long formation within 64 subtractions.
     #[test]
     fn the_exact_replay_forms_the_sequential_exact_pivots_and_checks_their_modular_images() {
-        let pool = pool4();
-        let four = threads(&pool);
+        let helpers = private_helpers(8);
         let mut next = random(0x5eed_da9_0003);
         let point = [12_345_678_901u64, 987_654_321_123];
         let never = || Ok(());
@@ -7628,10 +8232,11 @@ mod tests {
                             spread,
                         )
                     };
-                    let canonical = |row: Vec<(u32, Exact)>| -> Vec<(u32, Coefficient)> {
+                    let canonical = |row: Vec<(u32, Exact)>, _: Parallel<'_>| -> Vec<(u32, Coefficient)> {
                         row.into_iter().map(|(column, c)| (column, exact_rational(&c))).collect()
                     };
-                    let outcome = replay(&schedule, &keep, &four, workers, &form, &canonical).unwrap();
+                    let outcome = replay(&schedule, &keep, workers, &form, &canonical).unwrap();
+                    assert_eq!(helpers.load(Atomic::SeqCst), 0, "every helper returned");
                     match wrong {
                         Some(lead) => assert_eq!(
                             outcome.err(),
@@ -7729,6 +8334,60 @@ mod tests {
         let cancelled = Exact::from_num_den(poly("(d - 4) * (x + 2)"), poly("(d - 4) * (x + 1)"));
         let _ = exact_rational_with_guards(&cancelled, &mut cancelled_guards);
         assert_eq!(cancelled_guards, [poly("x + 1")].into_iter().collect());
+    }
+
+    /// A long row is made canonical in parts spread over the workers, with
+    /// the entries and guards of a conversion entry by entry, the monic lead
+    /// recording none.
+    #[test]
+    fn a_long_row_is_made_canonical_in_parts_as_entry_by_entry() {
+        let pool = pool4();
+        let four = threads(&pool);
+        let serial = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).for_each(f);
+        let variables = Arc::new(vec![
+            PolyVariable::Symbol(symbol!("envelope_guard_test::d")),
+            PolyVariable::Symbol(symbol!("envelope_guard_test::x")),
+        ]);
+        let poly = |text: &str| -> CoefficientPolynomial {
+            Atom::parse(text, "envelope_guard_test", Default::default())
+                .unwrap()
+                .try_to_rational_polynomial(&Q, &Z, Some(variables.clone()))
+                .unwrap()
+                .numerator
+        };
+        for len in [1, CANONICAL_PART, CANONICAL_PART + 1, 3 * CANONICAL_PART + 17] {
+            let row = || -> Vec<(u32, Exact)> {
+                (0..len)
+                    .map(|i| {
+                        let (numerator, denominator) = match i {
+                            0 => (poly("1"), poly("d - 999")),
+                            i if i % 5 == 0 => (poly(&format!("d + {i}")), poly(&format!("{}", 1 + i % 7))),
+                            i => (
+                                poly(&format!("d*x - {}", i % 11)),
+                                poly(&format!("(d - {}) * (x + {})^2", i % 13, i % 17)),
+                            ),
+                        };
+                        (3 * i as u32, Exact::from_num_den(numerator, denominator))
+                    })
+                    .collect()
+            };
+            let reference = row();
+            let mut guards = ahash::HashSet::default();
+            let entries: Vec<(u32, Coefficient)> = reference
+                .iter()
+                .enumerate()
+                .map(|(i, (column, c))| {
+                    (*column, if i == 0 { exact_rational(c) } else { exact_rational_with_guards(c, &mut guards) })
+                })
+                .collect();
+            assert!(!guards.contains(&poly("d - 999")) || len == 1);
+            for spread in [&serial as Parallel<'_>, &four] {
+                assert_eq!(canonical_row(row(), true, spread), (entries.clone(), guards.clone()), "{len} entries");
+                let (plain, none) = canonical_row(row(), false, spread);
+                assert!(none.is_empty());
+                assert_eq!(plain, reference.iter().map(|(column, c)| (*column, exact_rational(c))).collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]

@@ -256,7 +256,19 @@ level loop, 31.3 s in all
 
 (D2302's `masters` check box; the parenthesis counts the elimination's
 parallel rounds, the pivot entries and bytes it held, and the formation depths
-of the exact replay)
+of the exact replay; later versions add the formation's seconds and the
+helper threads the replay started beside its caller's, `formation T s, H
+helper threads`)
+
+The exact replay runs on its caller's thread and helper threads of its own,
+and so does the conversion of its rules into the frontier cache
+(`native insert: ...`). A call reserves its helpers from one process-wide
+count of threads working beside the envelopes' callers, which also counts
+the envelope pool's threads a call's parallel elimination occupies; the
+count stays within one fewer than the call's workers (in a fit, the fit's
+workers) and the CPUs the process may use. A call starts as many helpers as
+are free, and its threads start more as threads come free while they have
+work for them; a helper returns its thread when it ends.
 
 or `envelope declined, the closure reduces the targets: <reason>`, plus
 `envelope widened from ...`, `envelope not widened from ...` and
