@@ -1275,14 +1275,16 @@ impl RecursiveBoundary<'_> {
             .chain(&requests[..start])
             .collect::<Vec<_>>();
         let dags = self.context.symbolic_dags();
-        // Workers that finished their own coordinate may evaluate siblings
-        // of each pass. A failure stops the pass from starting later
-        // siblings; siblings before it still run.
+        // Other sample workers may evaluate siblings of each pass, at this
+        // depth of the recursion as at every other. A failure stops the
+        // pass from starting later siblings; siblings before it still run.
+        let depth = self.ancestry.len();
         let walked = walk_siblings(
             queue,
             |queue| {
                 crate::reduction::map_until_failure(
                     dags.as_deref().map(|dags| dags.siblings()),
+                    depth,
                     queue,
                     |request| evaluate(request, true),
                     |outcome| {
@@ -1293,6 +1295,12 @@ impl RecursiveBoundary<'_> {
                 )
             },
             |request| evaluate(request, false),
+            // While every remaining sibling waits for another worker's
+            // graph, run an offered sibling of this depth or deeper.
+            || {
+                dags.as_deref()
+                    .is_some_and(|dags| dags.siblings().help_blocked(depth))
+            },
         )?;
         for evaluated in walked {
             values.extend(evaluated);
@@ -1322,13 +1330,16 @@ impl RecursiveBoundary<'_> {
 /// (each sibling may be deferred because another worker builds its shared
 /// graph) and `wait` one sibling, waiting for (and helping) such a build.
 /// Deferred siblings run in later passes; when every remaining one is
-/// deferred, the first is waited for. The first failure in walk order is
+/// deferred, `help` runs one sibling offered by another walk if it can
+/// (returning whether it did) and the queue is looked at again, and only
+/// otherwise the first is waited for. The first failure in walk order is
 /// returned whichever siblings were busy: before a failure is returned,
 /// every sibling deferred ahead of it is waited for, and its failure wins.
 fn walk_siblings<'r, R, T>(
     mut queue: Vec<&'r R>,
     pass: impl Fn(&[&'r R]) -> Vec<Option<Result<T>>>,
     wait: impl Fn(&'r R) -> Result<T>,
+    help: impl Fn() -> bool,
 ) -> Result<Vec<T>> {
     let mut out = Vec::new();
     while !queue.is_empty() {
@@ -1360,9 +1371,12 @@ fn walk_siblings<'r, R, T>(
             return Err(error);
         }
         if !progressed && let Some(first) = deferred.first() {
-            // Every remaining sibling waits for another worker's build.
-            out.push(wait(first)?);
-            deferred.remove(0);
+            // Every remaining sibling waits for another worker's build:
+            // help another walk meanwhile, or wait for the first.
+            if !help() {
+                out.push(wait(first)?);
+                deferred.remove(0);
+            }
         }
         queue = deferred;
     }
@@ -2007,6 +2021,7 @@ mod arithmetic_guard_tests {
                 vec![Some(Err(Error::Accuracy("a failed".into()))), None, None]
             },
             wait,
+            || false,
         );
         assert_eq!(failure(free), "a failed");
         // `a` was busy and `b` failed first: `a` is waited for and wins.
@@ -2020,6 +2035,7 @@ mod arithmetic_guard_tests {
                 ]
             },
             wait,
+            || false,
         );
         assert_eq!(failure(deferred), "a failed");
         // A deferred sibling that succeeds lets the later failure through.
@@ -2034,6 +2050,7 @@ mod arithmetic_guard_tests {
                 ]
             },
             passing,
+            || false,
         );
         assert_eq!(failure(later), "b failed");
         // Without failures, deferred siblings run in later passes and the
@@ -2052,9 +2069,61 @@ mod arithmetic_guard_tests {
                     .collect()
             },
             passing,
+            || false,
         )
         .unwrap();
         assert_eq!(values, ["b", "a", "c"]);
+    }
+
+    /// A walk whose remaining siblings all wait for busy graphs helps other
+    /// walks first, looking at its own queue again after each helped
+    /// sibling; it waits for its first sibling only once nothing is offered,
+    /// and its values and failures are those of a walk without help.
+    #[test]
+    fn a_blocked_walk_helps_other_walks_before_it_waits() {
+        let busy = || Error::Reduction(format!("{}: test", crate::reduction::BUSY_SHARED_GRAPH));
+        let siblings = ["a", "b", "c"];
+        let queue = siblings.iter().collect::<Vec<_>>();
+        let passing = |name: &&'static str| -> Result<&'static str> { Ok(*name) };
+        // Busy in the first three passes; two helped siblings come between.
+        let passes = std::cell::Cell::new(0);
+        let helped = std::cell::Cell::new(0);
+        let waited = std::cell::Cell::new(0);
+        let values = walk_siblings(
+            queue.clone(),
+            |queue| {
+                passes.set(passes.get() + 1);
+                queue
+                    .iter()
+                    .map(|name| match passes.get() {
+                        1..=3 => Some(Err(busy())),
+                        _ => Some(Ok(**name)),
+                    })
+                    .collect()
+            },
+            |name: &&'static str| {
+                waited.set(waited.get() + 1);
+                passing(name)
+            },
+            || {
+                let more = helped.get() < 2;
+                helped.set(helped.get() + usize::from(more));
+                more
+            },
+        )
+        .unwrap();
+        assert_eq!(helped.get(), 2);
+        // The third busy pass found nothing to help: `a` was waited for.
+        assert_eq!(waited.get(), 1);
+        assert_eq!(values, ["a", "b", "c"]);
+        // A failure still wins over the helping.
+        let failed = walk_siblings(
+            queue,
+            |_| vec![Some(Err(busy())), Some(Err(Error::Accuracy("b failed".into()))), None],
+            passing,
+            || panic!("a walk with a failure returns it without helping"),
+        );
+        assert!(matches!(failed, Err(Error::Accuracy(message)) if message == "b failed"));
     }
 
     #[test]

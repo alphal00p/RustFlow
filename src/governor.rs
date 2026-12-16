@@ -249,6 +249,14 @@ fn nested() -> bool {
     HELD.with(Cell::get) > 0 || HELPING.with(Cell::get) > 0
 }
 
+/// Whether this thread holds an admission, or helps with offered work
+/// while it waits for one: its admissions are then immediate, so it must
+/// not run work whose phases take ordinary admissions (another worker's
+/// sibling families, `reduction::sibling_help`). Charges do not count.
+pub(crate) fn holds_admission() -> bool {
+    nested()
+}
+
 /// The bytes of the [`Phase::Transport`] admissions this thread holds: the
 /// working set its transports were admitted with, their recurrence
 /// certificates' storage included (`CompiledSystem::transport_workspace_bytes`).
