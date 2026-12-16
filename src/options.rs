@@ -251,7 +251,8 @@ pub enum MemoryBudgetSource {
     Request,
     /// The environment variable `RUSTFLOW_MEMORY_BUDGET`.
     Environment,
-    /// Neither: 2 GiB.
+    /// Neither: half the memory the process may use, at least 2 GiB and at
+    /// most 20 GiB (2 GiB where it cannot be read; `docs/usage.md`).
     Default,
 }
 impl MemoryBudgetSource {
@@ -371,8 +372,9 @@ pub struct FlowOptions {
     pub reuse_samples: bool,
     /// Memory budget in bytes of the heavy phases the sample workers of a
     /// sampled fit share (`docs/usage.md`); `Some(0)` admits every phase at
-    /// once. `None` takes `RUSTFLOW_MEMORY_BUDGET`, or 2 GiB without it;
-    /// a budget set here wins over the variable. It decides only when a
+    /// once. `None` takes `RUSTFLOW_MEMORY_BUDGET`, or without it half the
+    /// memory the process may use, at least 2 GiB and at most 20 GiB; a
+    /// budget set here wins over the variable. It decides only when a
     /// phase runs, never a value, and it is left out of the debug form,
     /// which identifies archived samples. A fit's record names the budget
     /// it used ([`crate::EpsilonFitRecord::memory_budget`]).

@@ -132,7 +132,8 @@ impl PyEvaluationOptions {
         self.inner.epsilon_fit.as_str()
     }
     /// Memory budget in bytes of a sampled fit's heavy phases (0: none);
-    /// None takes RUSTFLOW_MEMORY_BUDGET, or 2 GiB without it.
+    /// None takes RUSTFLOW_MEMORY_BUDGET, or without it half the memory the
+    /// process may use, at least 2 GiB and at most 20 GiB.
     #[getter]
     fn memory_budget(&self) -> Option<usize> {
         self.inner.memory_budget

@@ -145,12 +145,13 @@ parts agree to 62 digits (beyond the 20 verified digits).
 ## Memory budget, shared graph table and front-end cache
 
 A fit's memory budget (the request's `memory_budget`, else
-`RUSTFLOW_MEMORY_BUDGET`, else 2 GiB) admits its heavy phases, and when the
-request or the environment sets it below 4 GiB it also sizes the fit's table
-of shared symbolic graphs (`symbolic_dag::table_limits`): one concurrent raw
-search per 512 MiB of the budget (at least one, at most four) and a
-retained-graph budget equal to the budget, clamped to 256 MiB to 4 GiB. With
-the default budget, with `off`/`0`, or with 4 GiB or more, the table keeps
+`RUSTFLOW_MEMORY_BUDGET`, else half the memory the process may use, at least
+2 GiB and at most 20 GiB) admits its heavy phases, and when the request or the
+environment sets it below 4 GiB it also sizes the fit's table of shared
+symbolic graphs (`symbolic_dag::table_limits`): one concurrent raw search per
+512 MiB of the budget (at least one, at most four) and a retained-graph budget
+equal to the budget, clamped to 256 MiB to 4 GiB. With the default budget,
+whatever its size, with `off`/`0`, or with 4 GiB or more, the table keeps
 four searches and 4 GiB. Only scheduling and eviction change; every graph
 computes the same values.
 
@@ -282,7 +283,8 @@ where they apply. The reduction identity and native checkpoint stage keys carry
 Eliminated boxes are kept between the calls of one process, up to 1 GiB of
 them (least recently used out first; a 2,057,880-row box of D2302 holds about
 0.3 GB), or half the fit's memory budget when the request or
-`RUSTFLOW_MEMORY_BUDGET` sets one below 2 GiB; every kept box is dropped when
+`RUSTFLOW_MEMORY_BUDGET` sets one below 2 GiB (the default budget never
+bounds them, whatever its size); every kept box is dropped when
 the fit's table of symbolic graphs sheds memory (idle search memos or graphs).
 A later call on the same family (the same source rows and zero sectors, hashed
 by streaming the rows' debug form; that form numbers the parameters instead of
