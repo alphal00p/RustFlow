@@ -304,7 +304,9 @@ phases: replays of shared reduction graphs of at least 4,096 retained nodes,
 Frobenius bases held whole, the retained stream of an infinity basis,
 compiles of the auxiliary-mass equation and Taylor transport (with the
 storage of its charts' recurrence certificates, up to 512 MiB, which its
-charts build instead of the complete residual). Each such phase reserves
+charts build instead of the complete residual; a chart builds a certificate
+above 64 MiB only within its transport's admission, so transports outside a
+fit keep that limit and build the complete residual beyond it). Each such phase reserves
 an estimate of its working set before it allocates and returns it when it
 ends. A phase whose estimate does not fit next to the running ones waits,
 in arrival order, and helps with leaf searches other workers offer meanwhile;
@@ -349,7 +351,11 @@ estimate of each phase.
 The budget bounds the working sets of these phases, and what a flow keeps
 of them across waits: the retained stream of an infinity basis stays charged
 until its boundary match ends, and a full endpoint basis stays admitted
-until it is dropped. The exact preparations and other state a flow keeps
+until it is dropped. The streamed physical endpoint expansion, each of its
+passes at a retreated point, and the streams of further match candidates and
+of check points are admitted as Frobenius streams, and the prefix and digest
+they keep stay charged until the flow drops them; so does the refined
+endpoint basis of a divergent power until the projection ends. The exact preparations and other state a flow keeps
 while its recursive boundary children run, the fit's retained graphs and the
 search memos of graph builds stay outside it, and so does memory C libraries
 allocate (MPFR limbs are counted in the estimates of the phases that make

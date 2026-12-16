@@ -237,6 +237,9 @@ thread_local! {
 thread_local! {
     /// Admissions this thread holds.
     static HELD: Cell<usize> = const { Cell::new(0) };
+    /// The bytes of the [`Phase::Transport`] admissions among them
+    /// ([`admitted_transport_bytes`]).
+    static TRANSPORT: Cell<usize> = const { Cell::new(0) };
     /// Whether this thread is helping with offered work while it waits.
     static HELPING: Cell<usize> = const { Cell::new(0) };
 }
@@ -244,6 +247,31 @@ thread_local! {
 /// Whether an admission on this thread is granted at once.
 fn nested() -> bool {
     HELD.with(Cell::get) > 0 || HELPING.with(Cell::get) > 0
+}
+
+/// The bytes of the [`Phase::Transport`] admissions this thread holds: the
+/// working set its transports were admitted with, their recurrence
+/// certificates' storage included (`CompiledSystem::transport_workspace_bytes`).
+/// A certificate is built above the ungoverned size only within it
+/// (`ode::recurrence::storage_limits::cap`), so a transport that no
+/// admission covers (outside a fit, or a caller that admits none) keeps the
+/// ungoverned limit. Zero without a governor.
+pub(crate) fn admitted_transport_bytes() -> usize {
+    TRANSPORT.with(Cell::get)
+}
+
+/// Count `bytes` of a held admission of `phase` on this thread in or out of
+/// [`admitted_transport_bytes`].
+fn track_transport(phase: Phase, bytes: usize, held: bool) {
+    if phase == Phase::Transport {
+        TRANSPORT.with(|total| {
+            total.set(if held {
+                total.get().saturating_add(bytes)
+            } else {
+                total.get().saturating_sub(bytes)
+            })
+        });
+    }
 }
 
 /// Counts of a governor's decisions, for reports and tests.
@@ -608,6 +636,7 @@ impl Reservation {
     ) -> Self {
         if held {
             HELD.with(|count| count.set(count.get() + 1));
+            track_transport(phase, bytes, true);
         }
         Self {
             governor,
@@ -653,6 +682,7 @@ impl Reservation {
         self.charged = true;
         if self.held {
             HELD.with(|held| held.set(held.get() - 1));
+            track_transport(self.phase, self.bytes, false);
         }
         self.running = false;
         self.held = false;
@@ -672,6 +702,10 @@ impl Reservation {
         state.note_largest(self.phase, bytes);
         state.note_peak();
         drop(state);
+        if self.held {
+            track_transport(self.phase, self.bytes, false);
+            track_transport(self.phase, bytes, true);
+        }
         let shrunk = bytes < self.bytes;
         self.bytes = bytes;
         if shrunk {
@@ -684,6 +718,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if self.held {
             HELD.with(|held| held.set(held.get() - 1));
+            track_transport(self.phase, self.bytes, false);
         }
         self.governor.release(self.bytes, self.running, self.charged);
     }

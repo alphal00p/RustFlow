@@ -686,10 +686,83 @@ fn transport_fixture(system: &CompiledSystem, order: usize, context: &crate::Run
     Ok(system.transport(&boundary, &waypoints, &certified(order), context)?.values)
 }
 
+/// `f` within a [`crate::governor::Phase::Transport`] admission of `bytes`,
+/// as the engine runs its transports (`CompiledSystem::transport_workspace_bytes`).
+fn within_transport_admission<T>(bytes: u128, f: impl FnOnce() -> T) -> Result<T> {
+    use crate::governor::{Governor, Phase};
+    let governor = Arc::new(Governor::new(0, None));
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    let _admitted = governor.admit(Phase::Transport, || bytes, &CancellationToken::default())?;
+    Ok(f())
+}
+
+/// A certificate above the ungoverned size is built only within the
+/// admission of its transport, up to what that admission holds on the
+/// building thread (Review E6 M2): the transports of the spectral arm, the
+/// FT and differential-expansion flows and the Python interface admit no
+/// certificate storage and keep the ungoverned 64 MiB. Admissions of other
+/// phases, charges and other threads' admissions do not count.
+#[test]
+fn certificates_above_the_ungoverned_size_need_their_transports_admission() -> Result<()> {
+    use crate::governor::{Governor, Phase};
+    std::thread::spawn(|| -> Result<()> {
+        let token = CancellationToken::default();
+        let governor = Arc::new(Governor::new(0, None));
+        assert_eq!(storage_limits::admitted(), UNGOVERNED_CERTIFICATE_BYTES);
+        {
+            let mut held = governor.admit(Phase::Transport, || 200 << 20, &token)?;
+            assert_eq!(storage_limits::admitted(), 200 << 20);
+            let nested = governor.admit(Phase::Transport, || 400 << 20, &token)?;
+            assert_eq!(storage_limits::admitted(), MAX_CERTIFICATE_BYTES);
+            drop(nested);
+            held.resize(150 << 20);
+            assert_eq!(storage_limits::admitted(), 150 << 20);
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| assert_eq!(storage_limits::admitted(), UNGOVERNED_CERTIFICATE_BYTES))
+                    .join()
+                    .unwrap()
+            });
+            let charge = held.into_charge();
+            assert_eq!(storage_limits::admitted(), UNGOVERNED_CERTIFICATE_BYTES);
+            drop(charge);
+        }
+        let basis = governor.admit(Phase::FrobeniusBasis, || 300 << 20, &token)?;
+        assert_eq!(storage_limits::admitted(), UNGOVERNED_CERTIFICATE_BYTES);
+        drop(basis);
+        let small = governor.admit(Phase::Transport, || 1 << 20, &token)?;
+        assert_eq!(storage_limits::admitted(), UNGOVERNED_CERTIFICATE_BYTES);
+        drop(small);
+        assert_eq!(crate::governor::admitted_transport_bytes(), 0);
+        assert_eq!(governor.reserved(), 0);
+
+        // A chart's certificate priced above the ungoverned size (lowered
+        // to zero here) is declined outside an admission and built within
+        // one; the declined chart builds the complete residual.
+        let system = long_fixture(Precision { bits: 192 }, 9)?;
+        let center = system.p.zero();
+        let values = [system.p.i(1), system.p.complex(0, 1)];
+        storage_limits::UNGOVERNED.with(|limit| limit.set(Some(0)));
+        let outside = certificate(&system, &center, &values, 24).map(|(_, c)| c.is_some());
+        let inside = within_transport_admission(
+            system.transport_workspace_bytes(&certified(24)),
+            || certificate(&system, &center, &values, 24).map(|(_, c)| c.is_some()),
+        );
+        storage_limits::UNGOVERNED.with(|limit| limit.set(None));
+        release_governed_balls();
+        assert!(!outside?, "declined outside an admission");
+        assert!(inside??, "built within the transport's admission");
+        Ok(())
+    })
+    .join()
+    .unwrap()
+}
+
 /// The exact conversions of a governed certificate (one priced above
-/// `UNGOVERNED_CERTIFICATE_BYTES`, here lowered to zero) are released when
-/// its transport ends; an ungoverned certificate's stay cached for the next
-/// transport of the source, as before. Either way the values are the same.
+/// `UNGOVERNED_CERTIFICATE_BYTES`, here lowered to zero, and built within
+/// its transport's admission) are released when its transport ends; an
+/// ungoverned certificate's stay cached for the next transport of the
+/// source, as before. Either way the values are the same.
 #[test]
 fn governed_certificates_release_their_conversions_with_the_transport() -> Result<()> {
     std::thread::spawn(|| -> Result<()> {
@@ -699,8 +772,12 @@ fn governed_certificates_release_their_conversions_with_the_transport() -> Resul
         let kept = transport_fixture(&system, 24, &context)?;
         assert_eq!(cached_balls(), Some(false), "an ungoverned certificate keeps its conversions");
         storage_limits::UNGOVERNED.with(|limit| limit.set(Some(0)));
-        let released = transport_fixture(&system, 24, &context);
+        let released = within_transport_admission(
+            system.transport_workspace_bytes(&certified(24)),
+            || transport_fixture(&system, 24, &context),
+        );
         storage_limits::UNGOVERNED.with(|limit| limit.set(None));
+        let released = released?;
         assert_eq!(cached_balls(), None, "a governed certificate's conversions are released");
         let released = released?;
         assert_eq!(kept.len(), released.len());
@@ -855,7 +932,11 @@ fn certificate_and_residual_transports_agree_on_cached_systems() -> Result<()> {
             };
             storage_limits::CAP.with(|c| c.set(cap));
             let clock = std::time::Instant::now();
-            let result = system.transport(&boundary, &waypoints, &options, &context);
+            // Within the transport's admission, as the engine runs it.
+            let result = within_transport_admission(system.transport_workspace_bytes(&options), || {
+                system.transport(&boundary, &waypoints, &options, &context)
+            })
+            .and_then(|result| result);
             let seconds = clock.elapsed().as_secs_f64();
             storage_limits::CAP.with(|c| c.set(None));
             Ok((result?.values, seconds, steps.load(std::sync::atomic::Ordering::SeqCst)))

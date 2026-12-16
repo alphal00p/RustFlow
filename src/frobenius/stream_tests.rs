@@ -538,3 +538,205 @@ fn stream_profile_on_a_cached_system() -> Result<()> {
     }
     Ok(())
 }
+
+/// Offline profile of a cached system's physical endpoint basis (at the
+/// origin, as a flow's endpoint expansion evaluates it): the exact
+/// preparation, then each run of `RUSTFLOW_ENDPOINT_PROFILE_RUNS`
+/// (`stream:BITS:ORDER` streams the basis into a sink that only records
+/// arrivals, `full:BITS:ORDER` evaluates the whole basis with fixed-width
+/// sums, as the refinement of a divergent power does), with its time, the
+/// stages that took longer than a fifth of a second, and the peak resident
+/// growth over the run (Linux).
+#[test]
+#[ignore = "offline timing; set RUSTFLOW_ENDPOINT_PROFILE"]
+fn endpoint_profile_on_a_cached_system() -> Result<()> {
+    let Some(file) = std::env::var_os("RUSTFLOW_ENDPOINT_PROFILE") else {
+        return Ok(());
+    };
+    struct Arrivals(usize);
+    impl stream::BasisSink for Arrivals {
+        fn order(&mut self, _: usize, _: usize, _: &[Vec<C>]) -> Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+        #[cfg(feature = "native")]
+        fn real_order(&mut self, _: usize, _: usize, _: &stream::RealRows<'_>) -> Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+    let status = |field: &str| -> f64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find(|l| l.starts_with(field)).and_then(|l| {
+                    l.split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.parse::<f64>().ok())
+                })
+            })
+            .unwrap_or(f64::NAN)
+            / 1024.0
+    };
+    let reset_peak = || {
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+    };
+    let file = std::path::PathBuf::from(file);
+    let key = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("system-")?.strip_suffix(".json"))
+        .unwrap()
+        .to_owned();
+    let system = super::super::prep_bench::load_cached_system(&file, &key).unwrap();
+    let stages = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, std::time::Instant)>::new()));
+    let log = stages.clone();
+    let context = RunContext {
+        progress: Some(std::sync::Arc::new(move |progress| {
+            if let crate::Progress::Stage { name } = progress {
+                log.lock()
+                    .unwrap()
+                    .push((name.chars().take(140).collect(), std::time::Instant::now()));
+            }
+        })),
+        ..Default::default()
+    };
+    let report = |started: std::time::Instant, ended: std::time::Instant| {
+        let stages = std::mem::take(&mut *stages.lock().unwrap());
+        for (index, (name, at)) in stages.iter().enumerate() {
+            let next = stages.get(index + 1).map_or(ended, |(_, at)| *at);
+            let seconds = next.duration_since(*at).as_secs_f64();
+            if seconds >= 0.2 {
+                println!(
+                    "    stage at {:.2} s for {seconds:.2} s: {name}",
+                    at.duration_since(started).as_secs_f64()
+                );
+            }
+        }
+    };
+    let values = ahash::HashMap::default();
+    reset_peak();
+    let base = status("VmRSS:");
+    let clock = std::time::Instant::now();
+    // `RUSTFLOW_ENDPOINT_PROFILE_SIDE=infinity` profiles the infinity basis.
+    let infinity = std::env::var("RUSTFLOW_ENDPOINT_PROFILE_SIDE").is_ok_and(|side| side == "infinity");
+    let prepared = if infinity {
+        system
+            .invert_variable(symbol!("symbolica_amflow::z"))
+            .prepare_frobenius(&context)?
+    } else {
+        system.prepare_frobenius(&context)?
+    };
+    let ended = std::time::Instant::now();
+    println!(
+        "{:.12}: {} masters at {}, prepared in {:.2} s (peak +{:.0} MB); {} eigenspaces, {} columns, widest {}; {} blocks, largest {}",
+        key,
+        system.matrix.len(),
+        if infinity { "infinity" } else { "the origin" },
+        ended.duration_since(clock).as_secs_f64(),
+        status("VmHWM:") - base,
+        prepared.eigenspaces.len(),
+        prepared.eigenspaces.iter().map(|s| s.leading.len()).sum::<usize>(),
+        prepared.eigenspaces.iter().map(|s| s.leading.len()).max().unwrap_or(0),
+        prepared.blocks.len(),
+        prepared.blocks.iter().map(Vec::len).max().unwrap_or(0),
+    );
+    report(clock, ended);
+    // Exponent classes (exponents a whole number apart, or within 1/1024
+    // of it) and the eigenspaces with a resonant order up to 128.
+    {
+        use super::super::recurrence::{RationalDifference, RationalExponent};
+        let exponents = prepared
+            .eigenspaces
+            .iter()
+            .map(|space| RationalExponent::read(&space.exponent))
+            .collect::<Vec<_>>();
+        let count = exponents.len();
+        let mut class = (0..count).collect::<Vec<_>>();
+        let mut resonant = vec![false; count];
+        for i in 0..count {
+            for j in 0..count {
+                let (near, ahead) = match (&exponents[i], &exponents[j]) {
+                    (Some(a), Some(b)) => (
+                        (0..=128).any(|k| {
+                            a.shifted_difference(k, b) != RationalDifference::Far
+                                || b.shifted_difference(k, a) != RationalDifference::Far
+                        }),
+                        (1..=128).any(|k| a.shifted_difference(k, b) != RationalDifference::Far),
+                    ),
+                    _ => (true, true),
+                };
+                if near {
+                    let (a, b) = (class[i], class[j]);
+                    for c in class.iter_mut() {
+                        if *c == b {
+                            *c = a;
+                        }
+                    }
+                }
+                resonant[i] |= ahead;
+            }
+        }
+        let mut sizes = std::collections::BTreeMap::<usize, usize>::new();
+        for (i, c) in class.iter().enumerate() {
+            *sizes.entry(*c).or_default() += prepared.eigenspaces[i].leading.len();
+        }
+        let mut columns = sizes.values().copied().collect::<Vec<_>>();
+        columns.sort_unstable_by(|a, b| b.cmp(a));
+        println!(
+            "  {} exponent classes, columns per class (largest first) {:?}; {} of {count} eigenspaces resonant up to order 128 ({} columns)",
+            columns.len(),
+            &columns[..columns.len().min(24)],
+            resonant.iter().filter(|r| **r).count(),
+            resonant
+                .iter()
+                .zip(&prepared.eigenspaces)
+                .filter(|(r, _)| **r)
+                .map(|(_, s)| s.leading.len())
+                .sum::<usize>(),
+        );
+    }
+    let runs = std::env::var("RUSTFLOW_ENDPOINT_PROFILE_RUNS")
+        .unwrap_or_else(|_| "stream:884:112,stream:884:81,full:1326:9".into());
+    for run in runs.split(',') {
+        let fields = run.split(':').collect::<Vec<_>>();
+        let (kind, bits, order) = (fields[0], fields[1].parse::<u32>().unwrap(), fields[2].parse::<usize>().unwrap());
+        let p = Precision { bits };
+        reset_peak();
+        let base = status("VmRSS:");
+        let clock = std::time::Instant::now();
+        let detail = match kind {
+            "stream" => {
+                let Some(stream) = prepared.stream(p, &values, order, &context)? else {
+                    println!("{run}: the stream was declined");
+                    continue;
+                };
+                let setup = clock.elapsed().as_secs_f64();
+                let mut sink = Arrivals(0);
+                stream.run(&mut sink)?;
+                format!("set-up {setup:.2} s, {} orders received", sink.0)
+            }
+            "full" => {
+                let basis = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
+                let values = basis
+                    .columns
+                    .iter()
+                    .flat_map(|c| &c.coefficients)
+                    .flatten()
+                    .map(Vec::len)
+                    .sum::<usize>();
+                format!("{} columns, {values} complex values", basis.columns.len())
+            }
+            other => panic!("unknown run kind {other}"),
+        };
+        let ended = std::time::Instant::now();
+        println!(
+            "{run}: {:.2} s ({detail}); peak +{:.0} MB over {:.0} MB",
+            ended.duration_since(clock).as_secs_f64(),
+            status("VmHWM:") - base,
+            base
+        );
+        report(clock, ended);
+    }
+    Ok(())
+}

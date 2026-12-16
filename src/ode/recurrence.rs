@@ -44,12 +44,17 @@ const MAX_WORD_WORK: usize = 4_000_000;
 /// charts (`CompiledSystem::transport_workspace_bytes`, from
 /// [`certificate_bytes`]), so the fit's budget decides when it runs, never
 /// whether a chart is certified (admission never changes what is computed).
+/// A chart builds a certificate above [`UNGOVERNED_CERTIFICATE_BYTES`] only
+/// within such an admission ([`storage_limits::admitted`]).
 pub(super) const MAX_CERTIFICATE_BYTES: usize = 512 * 1024 * 1024;
 /// The certificates priced up to this were admitted, ungoverned, before
 /// the storage of a certificate was part of its transport's admission;
 /// their exact source conversions stay cached on the thread across
 /// transports ([`exact_balls`]). Larger ones are released when their
-/// transport ends ([`release_governed_balls`]).
+/// transport ends ([`release_governed_balls`]). A transport that no
+/// admission covers (the spectral arm's before it was admitted, the FT,
+/// differential-expansion and physical transports, the Python interface)
+/// keeps this limit, as before E6.1 raised the cap.
 const UNGOVERNED_CERTIFICATE_BYTES: usize = 64 * 1024 * 1024;
 /// The most source coefficients of one row (denominator, its factors and
 /// entries): a tail sum receives at most one product per source coefficient
@@ -649,6 +654,20 @@ pub(super) mod storage_limits {
         super::MAX_CERTIFICATE_BYTES
     }
 
+    /// What a certificate built on this thread may hold: up to [`cap`]
+    /// within the transport admission that priced it
+    /// ([`crate::governor::admitted_transport_bytes`], which holds
+    /// `CompiledSystem::transport_workspace_bytes`), and the ungoverned
+    /// limit where no admission covers it (a transport outside a fit, or
+    /// one whose caller admits none). An admission of a transport always
+    /// holds the same estimate, so neither the budget nor how long it waited
+    /// changes which of its charts are certified.
+    pub(super) fn admitted() -> usize {
+        crate::governor::admitted_transport_bytes()
+            .min(cap())
+            .max(ungoverned())
+    }
+
     pub(super) fn ungoverned() -> usize {
         #[cfg(test)]
         if let Some(limit) = UNGOVERNED.with(std::cell::Cell::get) {
@@ -763,6 +782,10 @@ fn admitted(
     let price = Pricing::new(p, exact, generated);
     if let Err(reason) = price.within_limits(p) {
         return Ok(Err(reason));
+    }
+    // Above the ungoverned size only within the transport's admission.
+    if price.bytes > storage_limits::admitted() {
+        return Ok(Err("ungoverned"));
     }
     if source::validate_inputs(p, exact, center, &generated.coefficients, 1).is_err() {
         return Ok(Err("validate_inputs"));

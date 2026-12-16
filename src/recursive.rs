@@ -61,6 +61,11 @@ pub struct RecursiveBoundary<'a> {
     /// while it runs. A standalone provider keeps its sampled flows for a
     /// refinement at another precision.
     releases_sampled_flows: bool,
+    /// The series order `options` would have under the per-digit law alone
+    /// ([`child_numerical_options`]): what this provider's Feynman-parameter
+    /// evaluations take, while its child flows take the matched order of
+    /// [`matched_child_options`].
+    law_series_order: usize,
 }
 impl<'a> RecursiveBoundary<'a> {
     pub fn new(
@@ -81,6 +86,7 @@ impl<'a> RecursiveBoundary<'a> {
             coordinate: None,
             planning_order: Some(PLANNING_ORDER),
             releases_sampled_flows: false,
+            law_series_order: options.series_order,
         }
     }
     pub fn with_terminal(mut self, terminal: &'a dyn TerminalProvider) -> Self {
@@ -136,6 +142,7 @@ impl<'a> RecursiveBoundary<'a> {
             terminal: self.terminal,
             vacuum_ft: self.vacuum_ft.clone(),
             planning_order: self.planning_order,
+            law_series_order: self.law_series_order,
         }
     }
 
@@ -147,8 +154,17 @@ impl<'a> RecursiveBoundary<'a> {
         self
     }
 
+    /// Options of this provider's Feynman-parameter evaluations: the
+    /// per-digit law of [`child_numerical_options`] from
+    /// [`Self::law_series_order`].
     fn numerical_options(&self, p: Precision) -> FlowOptions {
-        child_numerical_options(self.options, p)
+        child_numerical_options_from(self.options, self.law_series_order, p)
+    }
+    /// Options of this provider's child flows, which match their infinity
+    /// boundary by complete regions ([`matched_child_options`]), and the
+    /// series order the per-digit law gives them.
+    fn matched_flow_options(&self, p: Precision) -> (FlowOptions, usize) {
+        matched_child_options(self.options, self.law_series_order, p)
     }
     fn child(&self, keys: BTreeSet<String>) -> Self {
         let mut ancestry = self.ancestry.clone();
@@ -166,6 +182,7 @@ impl<'a> RecursiveBoundary<'a> {
             coordinate: self.coordinate,
             planning_order: self.planning_order,
             releases_sampled_flows: self.releases_sampled_flows,
+            law_series_order: self.law_series_order,
         }
     }
     pub fn evaluate(
@@ -303,7 +320,7 @@ impl<'a> RecursiveBoundary<'a> {
         }
         for (placement, requests) in groups {
             self.context.cancellation.check()?;
-            let mut options = self.numerical_options(p);
+            let (mut options, law_series_order) = self.matched_flow_options(p);
             let sampled = options.sampled_reduction
                 && !options.refine_basis
                 && family.loops.len() > 1
@@ -385,6 +402,7 @@ impl<'a> RecursiveBoundary<'a> {
                 );
                 let provider = RecursiveBoundary {
                     options: &options,
+                    law_series_order,
                     ..child
                 };
                 // Only the preparation above may be deferred for a busy
@@ -1415,6 +1433,12 @@ fn boundary_constraint_digits(parent: &FlowOptions, p: Precision) -> Result<u32>
 
 /// Options for boundary children that are evaluated in the parent's working precision.
 fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
+    child_numerical_options_from(parent, parent.series_order, p)
+}
+
+/// [`child_numerical_options`] with the per-digit law adding its orders to
+/// `order` rather than to the parent's series order.
+fn child_numerical_options_from(parent: &FlowOptions, order: usize, p: Precision) -> FlowOptions {
     let mut options = parent.clone();
     // Extra arithmetic digits are not an accuracy target: children keep
     // the parent's targets and receive the same extra digits themselves.
@@ -1423,9 +1447,37 @@ fn child_numerical_options(parent: &FlowOptions, p: Precision) -> FlowOptions {
     options.guard_digits = options
         .guard_digits
         .max(working_digits.saturating_sub(options.digits));
-    options.series_order += extra as usize * 4 / 5;
+    options.series_order = order + extra as usize * 4 / 5;
     options.refine_rational_order(extra.div_ceil(20) as usize);
     options
+}
+
+/// Options for a child flow whose infinity boundary is matched by complete
+/// regions (every flow of a [`RecursiveBoundary`]), and the series order the
+/// per-digit law of [`child_numerical_options`] gives it from `law_order`
+/// (what the child's own Feynman-parameter evaluations then take).
+///
+/// The per-digit law adds 4/5 of an order per extra working digit, as if
+/// the series ran at a fixed matching ratio. A matched flow instead sizes
+/// its match from the order it runs at (`infinity_match::matching_ratio`):
+/// at 91 check digits order 112 sits below the smallest ratio, 8, which
+/// order 108 already reaches. The order buys only the matching radius
+/// (about 1.5 transport charts from ratio 16 to 8), while the streams cost
+/// linearly in it; the match's defect and nearer checks hold its accuracy
+/// at any order. So the extra orders stop at
+/// [`crate::engine::match_radius_order`] of the child's check digits (81 at
+/// 91 digits, ratio 16): never above the law, never below the parent's own
+/// order. Targets, guards, checks and tolerances are those of the law.
+fn matched_child_options(
+    parent: &FlowOptions,
+    law_order: usize,
+    p: Precision,
+) -> (FlowOptions, usize) {
+    let law = child_numerical_options_from(parent, law_order, p).series_order;
+    let mut options = child_numerical_options(parent, p);
+    let radius = crate::engine::match_radius_order(crate::ode::transport_check_digits(p, &options));
+    options.series_order = options.series_order.min(radius).max(parent.series_order);
+    (options, law)
 }
 
 #[cfg(all(test, feature = "automatic"))]
@@ -1741,10 +1793,11 @@ fn sampled_flows_return_their_preparations_and_prepare_them_again_identically() 
     }
     // The options and provider the coordinate evaluates the flow with: its
     // one massive line is the first.
-    let mut options = first.numerical_options(high);
+    let (mut options, law_series_order) = first.matched_flow_options(high);
     options.mass_mode = MassMode::Propagators(vec![0]);
     let provider = RecursiveBoundary {
         options: &options,
+        law_series_order,
         ..first.child(BTreeSet::new())
     };
     let reused = sampled.evaluate(&epsilon, &options, &provider, &context)?;
@@ -2055,6 +2108,57 @@ mod arithmetic_guard_tests {
                 assert_eq!(grandchild.arithmetic_guard_digits, arithmetic);
             }
         }
+    }
+
+    #[test]
+    fn matched_children_stop_the_per_digit_orders_at_the_match_radius() {
+        // The production narrow grids: digits 20 and guard 40, evaluated at
+        // 884 and 890 bits with 160 arithmetic guard digits, i.e. 41 and 43
+        // extra working digits, 91 and 93 check digits.
+        let parent = FlowOptions {
+            digits: 20,
+            guard_digits: 40,
+            arithmetic_guard_digits: 160,
+            ..FlowOptions::default()
+        };
+        for (bits, law, matched, check) in [(884, 112, 81, 91), (890, 114, 83, 93)] {
+            let p = Precision { bits };
+            let (child, law_order) = matched_child_options(&parent, parent.series_order, p);
+            let reference = child_numerical_options(&parent, p);
+            assert_eq!((reference.series_order, law_order), (law, law));
+            assert_eq!(child.series_order, matched);
+            assert_eq!(crate::ode::transport_check_digits(p, &child), check);
+            // Only the order differs from the per-digit law's options.
+            assert_eq!(
+                format!("{:?}", FlowOptions { series_order: law, ..child.clone() }),
+                format!("{reference:?}")
+            );
+            // Deeper children keep the matched order, and every provider's
+            // Feynman-parameter evaluations keep the law's.
+            let q = Precision::decimal(child.digits + child.guard_digits + child.arithmetic_guard_digits)
+                .unwrap();
+            let (grandchild, grandchild_law) = matched_child_options(&child, law_order, q);
+            assert_eq!((grandchild.series_order, grandchild_law), (matched, law));
+            assert_eq!(child_numerical_options_from(&child, law_order, q).series_order, law);
+            assert_eq!(child_numerical_options_from(&parent, parent.series_order, p).series_order, law);
+        }
+        // Without extra digits the law adds nothing and nothing changes.
+        let plain = FlowOptions {
+            digits: 20,
+            guard_digits: 40,
+            ..FlowOptions::default()
+        };
+        let p = Precision::decimal(60).unwrap();
+        let (child, law) = matched_child_options(&plain, plain.series_order, p);
+        assert_eq!((child.series_order, law), (plain.series_order, plain.series_order));
+        assert_eq!(format!("{child:?}"), format!("{:?}", child_numerical_options(&plain, p)));
+        // A requested order above the match-radius order is never lowered.
+        let high = FlowOptions {
+            series_order: 120,
+            ..parent.clone()
+        };
+        let (child, law) = matched_child_options(&high, high.series_order, Precision { bits: 884 });
+        assert_eq!((child.series_order, law), (120, 152));
     }
 }
 

@@ -360,14 +360,20 @@ impl<'a> SpectralPrepared<'a> {
         context: &RunContext,
     ) -> Result<SpectralArmValues> {
         let mut segments = Vec::new();
-        let arm = crate::ode::transport_series(
-            compiled,
-            &self.arm_start,
-            self.request.arm_path,
-            options,
-            context,
-            Some(&mut segments),
-        )?;
+        let arm = {
+            // Admitted as the flow's transport is, its certificates included.
+            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::Transport, || {
+                usize::try_from(compiled.transport_workspace_bytes(options)).unwrap_or(usize::MAX)
+            })?;
+            crate::ode::transport_series(
+                compiled,
+                &self.arm_start,
+                self.request.arm_path,
+                options,
+                context,
+                Some(&mut segments),
+            )?
+        };
         let mut node_values = Vec::with_capacity(self.request.nodes.len());
         for node in self.request.nodes {
             let masters = spectral_node_masters(p, &segments, node)?;

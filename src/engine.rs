@@ -12,6 +12,7 @@ mod euclidean;
 mod first_attempt_review_tests;
 mod frobenius_cache;
 mod infinity_match;
+pub(crate) use infinity_match::match_radius_order;
 mod streamed_bases;
 #[cfg(test)]
 mod sampled_infinity_tests;
@@ -1444,6 +1445,10 @@ impl PreparedFlow {
         // fails at `pt`: an analytically zero basis entry shrinks with the
         // precision, a genuine pole does not.
         let refined_endpoint = std::cell::OnceCell::new();
+        // The refined basis is read until the projection ends, after its
+        // evaluation's admission: what it holds stays charged until then
+        // (Review E6 H1: 93 MB a 142-master flow, uncounted).
+        let refined_charge = std::cell::RefCell::new(None);
         let refine = || -> Result<&frobenius::FrobeniusBasis> {
             if let Some(basis) = refined_endpoint.get() {
                 return Ok(basis);
@@ -1473,12 +1478,17 @@ impl PreparedFlow {
             // since then: the flow's cache may have returned its copy
             // meanwhile (a flow evaluated on two threads at once), and an
             // admitted phase does not wait for another thread to rebuild it.
-            let _admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+            let admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
                 crate::governor::estimate::basis(n, n, order + 1, fine)
             })?;
             let mut basis =
                 endpoint_preparation.evaluate_with_fixed_sums(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
+            *refined_charge.borrow_mut() = admitted.map(|mut reservation| {
+                let held = streamed_bases::held_values(&basis);
+                reservation.resize(crate::governor::estimate::retained(held, fine));
+                reservation.into_charge()
+            });
             Ok(refined_endpoint.get_or_init(|| basis))
         };
         let values = if ordinary {
@@ -1553,6 +1563,7 @@ impl PreparedFlow {
         };
         // The spectral arm needs neither endpoint basis.
         drop(refined_endpoint);
+        drop(refined_charge);
         drop(streamed);
         drop(full_endpoint);
         drop(endpoint_admitted);

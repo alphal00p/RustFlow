@@ -96,6 +96,31 @@ pub(super) fn matching_ratio(local_digits: u32, order: usize) -> i64 {
     }
 }
 
+/// The matching ratio the series order of a recursive child flow is sized
+/// for ([`match_radius_order`]).
+pub(crate) const ORDER_LAW_RATIO: f64 = 16.0;
+
+/// The series order at which [`matching_ratio`] places a nearer match of
+/// `local_digits` check digits at about [`ORDER_LAW_RATIO`] times the outer
+/// source radius: `ceil((local_digits + SIZING_MARGIN_DIGITS) /
+/// log10(ORDER_LAW_RATIO))`, 81 at 91 check digits (ratio 16).
+///
+/// The order of a matched infinity series buys only the matching radius:
+/// [`matching_ratio`] sizes the match from whatever order the flow runs at,
+/// and the match's defect and nearer checks hold its accuracy at any order.
+/// A higher order moves the match nearer (ratio 8 from order 108 on at 91
+/// digits), which saves the transport the charts in between, about 1.5
+/// charts from ratio 16 to 8, while the streams cost linearly in the order.
+pub(crate) fn match_radius_order(local_digits: u32) -> usize {
+    let order =
+        ((f64::from(local_digits) + SIZING_MARGIN_DIGITS) / ORDER_LAW_RATIO.log10()).ceil();
+    if order.is_finite() && order >= 1.0 && order < 1e15 {
+        order as usize
+    } else {
+        usize::MAX
+    }
+}
+
 /// Cut the original contour at the first crossing of the matching plane at
 /// `radius`. Every skipped point stays in a half-plane at least `radius` from
 /// the origin, so the infinity series stays on its original log branch.
@@ -687,6 +712,23 @@ mod tests {
         assert_eq!(skip, 1);
         assert_eq!(on_vertex, p.complex(3, -64));
         Ok(())
+    }
+    #[test]
+    fn the_match_radius_order_sizes_the_match_at_the_law_ratio() {
+        // The production narrow grids: 91 and 93 check digits.
+        assert_eq!(match_radius_order(91), 81);
+        assert_eq!(matching_ratio(91, 81), 16);
+        assert_eq!(match_radius_order(93), 83);
+        assert_eq!(matching_ratio(93, 83), 16);
+        // The per-digit law's order 112 sits at the smallest ratio.
+        assert_eq!(matching_ratio(91, 112), MINIMUM_RATIO);
+        for digits in 1..=2000 {
+            let order = match_radius_order(digits);
+            // At most the law ratio, and one order fewer would exceed it.
+            assert!(matching_ratio(digits, order) <= ORDER_LAW_RATIO as i64, "{digits}");
+            assert!(order == 1 || matching_ratio(digits, order - 1) > ORDER_LAW_RATIO as i64);
+            assert!(order >= match_radius_order(digits.saturating_sub(1)));
+        }
     }
     #[test]
     fn the_matching_ratio_follows_the_local_tolerance_and_order() {

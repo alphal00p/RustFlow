@@ -34,11 +34,72 @@ pub(super) fn skeleton(exponents: Vec<Atom>, precision: Precision) -> FrobeniusB
     }
 }
 
+/// The coefficient values a basis holds: every column's every order and
+/// logarithm power.
+pub(super) fn held_values(basis: &FrobeniusBasis) -> u128 {
+    basis
+        .columns
+        .iter()
+        .flat_map(|column| column.coefficients.iter().flatten())
+        .map(|components| components.len() as u128)
+        .sum()
+}
+
+/// The coefficient values a digest of `columns` columns of as many
+/// components keeps (one logarithm power each, as
+/// [`crate::governor::estimate::basis`] counts them): its `prefix` orders,
+/// and per column the state of each of its `points` point requests and of
+/// its `defects` defect requests with `top` retained orders
+/// ([`Digest::held_values`]).
+fn digest_values(columns: usize, prefix: usize, points: usize, defects: usize, top: usize) -> u128 {
+    let n = columns as u128;
+    let prefix = n * n * prefix as u128;
+    let points = points as u128 * n * (2 * n + 1);
+    let defects = defects as u128 * n * (4 * n + 6 + top as u128 * n);
+    prefix + points + defects
+}
+
+/// Admit a stream of `columns` columns over `orders` orders whose digest
+/// keeps [`digest_values`] in the fit's governor
+/// ([`crate::governor::Phase::FrobeniusStream`]).
+fn admit_stream(
+    context: &RunContext,
+    columns: usize,
+    orders: usize,
+    values: u128,
+    precision: Precision,
+) -> Result<Option<crate::governor::Reservation>> {
+    crate::governor::admit_in(context, crate::governor::Phase::FrobeniusStream, || {
+        crate::governor::estimate::stream(values, columns, orders, precision)
+    })
+}
+
+/// The admission of a finished stream kept as a charge of what its digest
+/// holds, for as long as the digest is read.
+fn charge_digest(
+    admitted: Option<crate::governor::Reservation>,
+    digest: &Digest,
+    precision: Precision,
+) -> Option<crate::governor::Reservation> {
+    admitted.map(|mut reservation| {
+        reservation.resize(crate::governor::estimate::retained(digest.held_values(), precision));
+        reservation.into_charge()
+    })
+}
+
 /// The physical endpoint basis streamed at each matching point of a checked
 /// match: the values there split at the match's cut, the per-column parts of
 /// its source defect, and (from the first pass) the orders the projection
 /// reads. A retreat to a nearer point streams the basis again, with the same
 /// recurrence and so the same coefficients.
+///
+/// Each pass is admitted in the fit's governor as the infinity stream is
+/// ([`crate::governor::Phase::FrobeniusStream`]: its running column, resonant
+/// eliminations and digest), and what the endpoint keeps between passes (the
+/// prefix and the latest digest) stays charged until it is dropped. D0471's
+/// sixteen 142-master endpoint streams ran ungoverned, each holding up to a
+/// 217 MiB resonant cache and a 71 MB prefix and digest outside every
+/// admission (Review E6 H1).
 pub(super) struct StreamedEndpoint<'a> {
     preparation: &'a PreparedFrobenius,
     precision: Precision,
@@ -52,6 +113,10 @@ pub(super) struct StreamedEndpoint<'a> {
     latest: RefCell<(C, usize, Digest)>,
     /// The orders a projection reads, from the first pass.
     pub(super) prefix: FrobeniusBasis,
+    /// The values `prefix` holds.
+    prefix_values: u128,
+    /// The charge of the prefix and the latest digest.
+    charge: RefCell<Option<crate::governor::Reservation>>,
 }
 
 impl<'a> StreamedEndpoint<'a> {
@@ -93,9 +158,14 @@ impl<'a> StreamedEndpoint<'a> {
             .map(|c| c.exponent)
             .collect::<Vec<_>>();
         let cut = truncated_powers(orders);
+        let columns = exponents.len();
+        let admitted = admit_stream(context, columns, orders, digest_values(columns, prefix, 1, 1, top), precision)?;
         let Some(digest) = Self::pass(&exponents, precision, parameters, top, point, cut, prefix, stream)? else {
             return Ok(None);
         };
+        // The prefix and the digest are held while the match and the
+        // projection read them: charge what they hold (prefix included).
+        let charge = charge_digest(admitted, &digest, precision);
         let mut endpoint = Self {
             preparation,
             precision,
@@ -107,8 +177,11 @@ impl<'a> StreamedEndpoint<'a> {
             top,
             latest: RefCell::new((point.clone(), cut, digest)),
             prefix: skeleton(Vec::new(), precision),
+            prefix_values: 0,
+            charge: RefCell::new(charge),
         };
         endpoint.prefix = endpoint.latest.get_mut().2.prefix(precision);
+        endpoint.prefix_values = held_values(&endpoint.prefix);
         Ok(Some(endpoint))
     }
 
@@ -161,6 +234,16 @@ impl<'a> StreamedEndpoint<'a> {
             if stream.exponents().len() != self.exponents.len() || stream.len() != self.orders {
                 return Err(Error::Numerical("the endpoint basis changed between passes".into()));
             }
+            let columns = self.exponents.len();
+            // Admitted next to the charge of the latest pass, which it
+            // replaces once it has finished.
+            let admitted = admit_stream(
+                self.context,
+                columns,
+                self.orders,
+                digest_values(columns, 0, 1, 1, self.top),
+                self.precision,
+            )?;
             let digest = Self::pass(
                 &self.exponents,
                 self.precision,
@@ -174,7 +257,12 @@ impl<'a> StreamedEndpoint<'a> {
             .ok_or_else(|| {
                 Error::Numerical("a real endpoint coordinate needs the full basis".into())
             })?;
+            let held = self.prefix_values.saturating_add(digest.held_values());
             *self.latest.borrow_mut() = (point.clone(), cut, digest);
+            if let Some(charge) = self.charge.borrow_mut().as_mut() {
+                charge.resize(crate::governor::estimate::retained(held, self.precision));
+            }
+            drop(admitted);
         }
         Ok(std::cell::Ref::map(self.latest.borrow(), |(_, _, digest)| digest))
     }
@@ -223,6 +311,8 @@ pub(super) enum CheckBasis {
     Points {
         exponents: Vec<Atom>,
         digest: Digest,
+        /// The charge of the digest (see [`admit_stream`]).
+        _charge: Option<crate::governor::Reservation>,
     },
 }
 
@@ -252,7 +342,8 @@ impl CheckBasis {
 /// Stream the basis [`PreparedFrobenius::evaluate`] gives at `precision`
 /// and `order` to the points `z` (evaluated at `w` with `w_parameters`).
 /// `lift` lifts and checks the exponents of a basis without coefficients.
-/// `Ok(None)` when the full basis must be evaluated instead.
+/// `Ok(None)` when the full basis must be evaluated instead. The stream is
+/// admitted in the fit's governor and its digest charged while it is held.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_points(
     preparation: &PreparedFrobenius,
@@ -286,9 +377,26 @@ pub(super) fn stream_points(
         .into_iter()
         .map(|c| c.exponent)
         .collect::<Vec<_>>();
+    let columns = exponents.len();
+    // The points' states are held at `w`.
+    let widest = Precision {
+        bits: precision.bits.max(w.bits),
+    };
+    let admitted = admit_stream(
+        context,
+        columns,
+        stream.len(),
+        digest_values(columns, 0, requests.len(), 0, 0),
+        widest,
+    )?;
     let mut digest = Digest::new(exponents.clone(), 0, requests, Vec::new());
     stream.run(&mut digest)?;
-    Ok(Some(CheckBasis::Points { exponents, digest }))
+    let _charge = charge_digest(admitted, &digest, widest);
+    Ok(Some(CheckBasis::Points {
+        exponents,
+        digest,
+        _charge,
+    }))
 }
 
 /// The complete infinity basis streamed past a boundary match: its lifted
@@ -302,6 +410,9 @@ pub(super) struct StreamedInfinity {
     pub(super) candidates: std::ops::Range<usize>,
     /// Whether requests 0 are the outer start's; the candidates' follow.
     start: bool,
+    /// The charge of the digest of a further candidates' stream
+    /// ([`stream_candidates`]); the flow charges the first stream's itself.
+    _charge: Option<crate::governor::Reservation>,
 }
 
 impl StreamedInfinity {
@@ -367,6 +478,7 @@ pub(super) fn stream_infinity(
         Some(retention),
         points,
         lift,
+        false,
     )?;
     Ok(streamed.and_then(|(kept, outer)| Some((kept?, outer))))
 }
@@ -375,7 +487,9 @@ pub(super) fn stream_infinity(
 /// candidates `points.streamed` (without an outer start), streamed again
 /// with the same recurrence and so the same coefficients. `exponents` are
 /// the lifted exponents of the first stream. `Ok(None)` when the full basis
-/// must be evaluated instead.
+/// must be evaluated instead. The stream is admitted in the fit's governor
+/// and its digest charged while it is held (the first stream is admitted by
+/// its caller, with the coefficients it retains).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_candidates(
     preparation: &PreparedFrobenius,
@@ -397,6 +511,7 @@ pub(super) fn stream_candidates(
         None,
         points,
         lift,
+        true,
     )?;
     Ok(streamed.map(|(_, outer)| outer))
 }
@@ -412,6 +527,7 @@ fn stream_outer(
     retention: Option<&Retention>,
     points: &InfinityPoints<'_>,
     lift: impl FnOnce(&mut FrobeniusBasis) -> Result<()>,
+    govern: bool,
 ) -> Result<Option<(Option<RetainedBasis>, StreamedInfinity)>> {
     let at = |p: Precision, point: &C| p.div(&p.i(1), point);
     let mut requests = Vec::new();
@@ -468,6 +584,24 @@ fn stream_outer(
     if exponents != expected {
         return Ok(None);
     }
+    let columns = exponents.len();
+    // The candidates' states are held at their check precision.
+    let widest = Precision {
+        bits: precision
+            .bits
+            .max(points.check.as_ref().map_or(0, |(w, _)| w.bits)),
+    };
+    let admitted = if govern {
+        admit_stream(
+            context,
+            columns,
+            stream.len(),
+            digest_values(columns, 0, requests.len(), defects.len(), points.top),
+            widest,
+        )?
+    } else {
+        None
+    };
     let mut digest = Digest::new(exponents.clone(), 0, requests, defects);
     if let Some(retention) = retention {
         digest = digest.with_retention(retention.clone());
@@ -476,6 +610,7 @@ fn stream_outer(
     if digest.validate().is_err() {
         return Ok(None);
     }
+    let _charge = charge_digest(admitted, &digest, widest);
     let kept = match retention {
         Some(_) => match digest.retained(precision) {
             Some(kept) => Some(kept),
@@ -491,6 +626,7 @@ fn stream_outer(
             digest,
             candidates,
             start: points.start.is_some(),
+            _charge,
         },
     )))
 }

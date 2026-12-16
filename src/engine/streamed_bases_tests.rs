@@ -211,3 +211,92 @@ fn check_points(fixed: bool) -> Result<()> {
     assert!(compared > 40);
     Ok(())
 }
+
+/// Review E6 H1: every pass of a streamed endpoint and the stream of check
+/// points are admitted as Frobenius streams, and what they keep (the
+/// endpoint's prefix and latest digest, the points' digest) stays charged
+/// for what it holds until it is dropped. Governed streams give the same
+/// values as ungoverned ones.
+#[test]
+fn endpoint_and_check_streams_are_admitted_and_their_digests_charged() -> Result<()> {
+    use crate::governor::{Phase, estimate};
+    let dags = crate::reduction::SymbolicDags::for_workers(
+        2,
+        crate::MemoryBudget {
+            bytes: 1 << 30,
+            source: crate::MemoryBudgetSource::Request,
+        },
+    );
+    let ungoverned = RunContext::default();
+    let context = ungoverned.with_symbolic_dags(&dags);
+    let governor = dags.governor();
+    let streams = || governor.stats().admissions[Phase::FrobeniusStream as usize];
+    let (system, parameter) = systems().into_iter().next().expect("a system");
+    let prepared = system.prepare_frobenius(&ungoverned)?;
+    let (digits, order) = (50, 20);
+    let p = Precision::decimal(digits)?;
+    let values = samples(parameter, p).into_iter().next().expect("a sample");
+    let compiled = system.compile(p, &values)?;
+    let top = DefectRows::top_orders_at_origin(&compiled.polynomial_rows);
+    let point = C::new(p.real(1) / 7, p.real(1) / 11);
+    let nearer = C::new(p.real(1) / 13, p.real(-1) / 17);
+    let endpoint = |context| {
+        StreamedEndpoint::new(&prepared, p, &values, order, context, top, &point, |_| Ok(()), |_| 2)
+            .map(|s| s.expect("a complex point streams"))
+    };
+    let reference = endpoint(&ungoverned)?;
+    assert_eq!((streams(), governor.reserved()), (0, 0));
+    let streamed = endpoint(&context)?;
+    let held = |s: &StreamedEndpoint<'_>| {
+        estimate::retained(s.prefix_values + s.latest.borrow().2.held_values(), p)
+    };
+    assert_eq!(streamed.prefix_values, held_values(&streamed.prefix));
+    assert!(streamed.prefix_values > 0);
+    assert_eq!(streams(), 1);
+    assert_eq!(governor.reserved(), held(&streamed), "the prefix and digest are charged");
+    assert_eq!(governor.stats().charges, 1);
+    let orders = reference.orders()?;
+    for (pass, (at, cut)) in [
+        (&nearer, truncated_powers(orders) / 2),
+        (&point, truncated_powers(orders)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (a, b) = streamed.split(at, &values, cut)?;
+        let (c, d) = reference.split(at, &values, cut)?;
+        assert!(same_matrix(&a, &c) && same_matrix(&b, &d), "pass {pass}");
+        // Each retreat is admitted and replaces the charge of the latest
+        // digest; the charge stays one.
+        assert_eq!(streams(), 2 + pass);
+        assert_eq!(governor.reserved(), held(&streamed), "pass {pass}");
+        assert_eq!(governor.stats().charges, 1);
+    }
+    drop(streamed);
+    assert_eq!(governor.reserved(), 0, "the endpoint's charge ends with it");
+    // Check points are held at their wider precision.
+    let w = Precision { bits: p.bits + 96 };
+    let wide = values
+        .iter()
+        .map(|(k, v)| (k.clone(), C::new(w.real(0) + &v.re, w.real(0) + &v.im)))
+        .collect::<ahash::HashMap<_, _>>();
+    let z = [(1, 7, 1, 11), (-1, 5, 1, 9)].map(|(a, b, c, d)| C::new(w.real(a) / b, w.real(c) / d));
+    let check = |context| {
+        stream_points(&prepared, p, &values, order, context, &z, w, &wide, |_| Ok(()))
+            .map(|s| s.expect("complex points stream"))
+    };
+    let reference = check(&ungoverned)?;
+    let checked = check(&context)?;
+    assert_eq!(streams(), 4);
+    let CheckBasis::Points { digest, .. } = &checked else {
+        panic!("a streamed check basis");
+    };
+    assert_eq!(governor.reserved(), estimate::retained(digest.held_values(), w));
+    for (i, z) in z.iter().enumerate() {
+        assert!(same_matrix(&checked.matrix(i, z, &wide)?, &reference.matrix(i, z, &wide)?));
+    }
+    drop(checked);
+    assert_eq!(governor.reserved(), 0, "the points' charge ends with them");
+    assert_eq!(governor.stats().charges, 2);
+    Ok(())
+}
