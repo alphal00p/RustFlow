@@ -476,16 +476,21 @@ than replaying every pivot exactly. It works as follows:
   formation depths and its expansion are steps of that one gang. The
   calling thread opens a step once every row of the step before is formed,
   and the helpers wait between steps, spinning for 50 µs and then asleep
-  on a condition variable. A depth below 200,000 formation work runs on the
-  calling thread alone while the helpers wait. A helper that finds no seat
+  on a condition variable. A depth below 20,000 formation work runs on the
+  calling thread alone while the helpers wait (200,000 while each heavy
+  depth started threads of its own). A helper that finds no seat
   in the pass's last step with seats stays until that step is done, so a
   top-up never replaces it by one that finds no seat either. The helpers
   end with the pass, so they are never parked across the serial work
   between passes
   (Thiele pushes, CRT, the verification's bookkeeping). Before, each heavy
-  depth started and joined threads of its own, about 9.5 ms a depth on the
-  loaded host (Diag E6), most of a pass on the boxes with 30 to 66 depths of
-  little work (D0247's `efdc98c98956`, D0471's `f92f844431bd`).
+  depth started and joined threads of its own; Diag E6 put the 9.5 ms a
+  depth of the boxes with 30 to 66 depths of little work (D0247's
+  `efdc98c98956`, D0471's `f92f844431bd`) on that. But D0471's three
+  `f92f844431bd` boxes formed in 0.26, 0.22 and 0.31 s a pass on the gang
+  (16 workers, beside the fit's other reconstructions), against 0.25 to
+  0.26, 0.22 to 0.33 and 0.21 to 0.39 s before it (E4, E5a): their depths'
+  heaviest rows bound those passes, not thread start-up.
   Cancellation, an error at a lane and a helper's panic stop the steps
   between chunks of rows; the panic resumes on the calling thread. The cheap declines come first: the
   parameter count, a box without target pivots and the memory bound are
@@ -620,9 +625,12 @@ the three below is an invalid-input error.
   * one pass of eight points:
     `p = (4.4e-8 s x W + 1.2e-7 s x X_t) / c' + 9.5e-3 s x D`, where `X_t`
     is the targets' expansion work at the discovery points (the probe's,
-    scaled to all targets) and the last term starts and joins a heavy
-    depth's threads (fitted to D0247's `part0`, D0471's `f92f844431bd`
-    boxes and D2603's `part0` on 16 workers). `c' = 0.7 x w'` for the
+    scaled to all targets) and the last term is a depth's heaviest rows and
+    imbalance (fitted to D0247's `part0`, D0471's `f92f844431bd` boxes and
+    D2603's `part0` on 16 workers when each heavy depth started threads of
+    its own; on the pass's gang D0471's boxes, priced 0.31, 0.48 and
+    0.68 s, took 0.27, 0.29 and 0.49 s a pass, so the term stays).
+    `c' = 0.7 x w'` for the
     structural workers `w'`: the most of the fit's workers whose lane
     accumulators fit beside the reconstruction's fixed buffers within 90%
     of the memory ceiling. The workers admitted against the resident memory

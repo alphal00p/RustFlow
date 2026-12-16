@@ -127,10 +127,13 @@ const REPLAYS: f64 = 16.0;
 const REPLAY_PER_TERM_LEAF: f64 = 1e-6;
 /// A reconstruction pass of eight points: CPU seconds per pivot entry of its
 /// formation and of its targets' expansion, and wall seconds per formation
-/// depth (starting and joining a heavy depth's threads, and its imbalance).
-/// Fitted to the probe passes of D0247 part0 (0.82 s a pass), D0471's three
-/// `f92f844431bd` boxes (0.28 to 0.56 s, 26 to 30 depths) and D2603 part0
-/// (4.2 s, priced 5.4 s) on 16 workers.
+/// depth (its heaviest rows and its imbalance). Fitted to the probe passes
+/// of D0247 part0 (0.82 s a pass), D0471's three `f92f844431bd` boxes (0.28
+/// to 0.56 s, 26 to 30 depths) and D2603 part0 (4.2 s, priced 5.4 s) on 16
+/// workers, when each heavy depth started threads of its own. The pass's
+/// gang ([`Steps`]) left those boxes' passes where they were (E6.2: priced
+/// 0.31, 0.48 and 0.68 s, measured 0.27, 0.29 and 0.49 s), so the depth's
+/// term was not thread start-up and stays.
 const FORM_CPU_PER_ENTRY: f64 = 4.4e-8;
 const EXPAND_CPU_PER_ENTRY: f64 = 1.2e-7;
 const PASS_PER_DEPTH: f64 = 9.5e-3;
@@ -1740,9 +1743,10 @@ const SPIN: Duration = Duration::from_micros(50);
 /// The steps of one pass on one gang of threads (E6.2): its formation
 /// depths and its targets' expansion, in order, on the calling thread (the
 /// leader) and on helpers of the shared bound started once for the whole
-/// pass ([`on_gang`]), instead of a `std::thread::scope` per depth (Diag E6:
-/// about 9.5 ms a depth on the loaded host, most of an `efdc` or `f92f` pass
-/// of 30 to 66 depths, against about 0.05 s of CPU). Step `s` has `items[s]`
+/// pass ([`on_gang`]), instead of a `std::thread::scope` per depth (Diag E6
+/// put the 9.5 ms a depth of [`PASS_PER_DEPTH`] on those; D0471's
+/// `f92f844431bd` passes took as long on the gang, so the depths' own rows
+/// bound them). Step `s` has `items[s]`
 /// items and takes at most `threads[s]` threads (`threads[s] - 1` helper
 /// seats); the leader opens a step once every item of the one before is
 /// done, so a step reads what the steps before it wrote. Helpers wait
@@ -2460,8 +2464,17 @@ struct Sampler<'a, const N: usize> {
     helpers: &'a AtomicUsize,
 }
 
-/// A depth with less work than this is formed on the calling thread.
-const INLINE_WORK: u64 = 200_000;
+/// A depth with less work than this is formed on the calling thread; a
+/// heavier one takes a thread per half of it, up to the admitted workers.
+/// It was 200,000 while every parallel depth started threads of its own; on
+/// the gang ([`Steps`]) a step costs a wake-up instead. D0471's three
+/// `f92f844431bd` boxes (5.7 M to 19 M work over 27 to 32 depths) formed in
+/// 0.26, 0.22 and 0.31 s a pass on 16 workers with this bound and in 0.27,
+/// 0.27 and 0.20 s with the old one on the gang, against 0.25 to 0.26, 0.22
+/// to 0.33 and 0.21 to 0.39 s before the gang, beside the fit's other
+/// reconstructions: their depths' heaviest rows, not thread start-up,
+/// bound those passes ([`PASS_PER_DEPTH`]).
+const INLINE_WORK: u64 = 20_000;
 
 /// [`INLINE_WORK`], or the tests' bound on this thread.
 fn inline_work() -> u64 {
