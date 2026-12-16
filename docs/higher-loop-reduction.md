@@ -340,7 +340,11 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   106.9 GB, would not fit the 28 GB ceiling, nor its F_p reconstruction
   (Thiele lengths at least [23, 10], at least 1,839 s) the limit. It declined
   10 min after the box's rules at a 21.2 GB peak, and the level loop then ran
-  the reference's searches and cascade 10 min later);
+  the reference's searches and cascade 10 min later. Revived in E6b beside
+  the numerator fits, preserved at the tag `radical2/e6b-outlier-extension`:
+  the extension then took the target's F_p reconstruction, whose formation
+  of 706,437 rows over 75 depths (6.4e9 work) measured 49.6 s a pass against
+  25.9 s priced, so the run timed out in it, 34 min after the box's rules);
 * a box is widened only in the sectors of the leaves outside it or on a
   nonzero face of it, in any sector, and in their subsectors, each as far as
   its leaves need (the leaf one dot or one rank inside). A sector's rows reach
