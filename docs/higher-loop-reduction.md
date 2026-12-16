@@ -328,7 +328,17 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   which the envelope's leftover leaves skip on sectors whose batches go to
   the parallel sector search (`parametric_skips`, below), so the level loop
   reduces it as without an envelope (test
-  `a_rank_outlier_left_to_the_level_loop_keeps_its_parametric_search`);
+  `a_rank_outlier_left_to_the_level_loop_keeps_its_parametric_search`).
+  (Tried and rejected in E5b, preserved at the tag
+  `radical2/e5b-outlier-extension`: reducing the left targets over an
+  extension of the box's own state by their own bounds once its rules are
+  made. On `D0434` part0 the extension eliminated 718,631 rows in about
+  295 s, and its one rank-4 target then reached 40 leaves through a
+  formation of 698,272 rows over 75 depths, whose exact replay, estimated at
+  106.9 GB, would not fit the 28 GB ceiling, nor its F_p reconstruction
+  (Thiele lengths at least [23, 10], at least 1,839 s) the limit. It declined
+  10 min after the box's rules at a 21.2 GB peak, and the level loop then ran
+  the reference's searches and cascade 10 min later);
 * a box is widened only in the sectors of the leaves outside it or on a
   nonzero face of it, in any sector, and in their subsectors, each as far as
   its leaves need (the leaf one dot or one rank inside). A sector's rows reach
@@ -375,8 +385,25 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   reaching outside the sectors, routes past `max_routes`), is not taken: its
   extension is rolled back and the box before it stands. Only the first box
   declines the envelope;
+* a `per_sector` box whose widening is above `max_equations` stands, and its
+  leaves outside it or on its face go to the level loop. (Tried and rejected
+  in E5b, preserved at the tag `radical2/e5b-leaf-rectangles`: leaf
+  rectangles beside such a box, each leaf's sector and their subsectors one
+  dot beyond the leaf at one rank above its own, its bounds kept. On
+  `D2603` part0, whose widening needs 9,238,175 equations, they were taken
+  with 79,618 seeds in 751 sectors, 2,244,175 equations, and left 5 of the
+  72 outside leaves to the level loop. But their 2,434,498 rows took 1,417 s
+  to eliminate, against 38.6 s for the box's 414,683, and the box's targets
+  then formed 729,044 rows over 49 depths, whose exact replay, estimated at
+  32.4 GB, would not fit the 28 GB ceiling, nor its F_p reconstruction
+  (Thiele lengths at least [27, 15], at least 2,165 s) the limit, so the
+  envelope declined after 1,535 s: the leaves' reduction moved from the
+  level loop into the box's formation without getting cheaper.)
 * every later box eliminates only its new seeds' rows on top of the pivots of
-  the box before, and a later call starts from the largest kept box it may
+  the box before (and no seed the state holds beside its bounds already, a
+  taken check's, of this call or of the call that kept the box: their rows
+  would only reduce to zero; test
+  `a_kept_state_is_extended_by_the_seeds_it_lacks_only`), and a later call starts from the largest kept box it may
   extend (`envelope: extending a box kept from an earlier call ...`), e.g. the
   derivative round of a family: one over a subset of its sectors that holds,
   in each, bounds within the call's, or the call's rank bound with at most two

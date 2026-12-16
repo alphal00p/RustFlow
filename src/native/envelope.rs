@@ -677,6 +677,13 @@ fn extend_fault(_: usize) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test record: the seeds of `per_sector` boxes on this thread left out
+    /// because the state they extend holds them already.
+    pub(crate) static HELD_SEEDS_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where the test switch [`UNTAKEN`] makes the `per_sector` masters check
 /// not taken, as when it leaves more leaves outside its box than the box
 /// before it (`D2603::part0`), which no small family of the tests does:
@@ -3670,6 +3677,8 @@ pub(super) mod kept {
         pub held_rank: usize,
         pub held_dots: usize,
         pub seeds: usize,
+        /// Its distinct seeds: a seed the state holds is never added again.
+        pub distinct: usize,
         pub rank_first: bool,
     }
 
@@ -3840,6 +3849,7 @@ pub(super) mod kept {
                     held_rank: budgets.iter().map(|b| b.1).max().unwrap_or(0),
                     held_dots: budgets.iter().map(|b| b.0).max().unwrap_or(0),
                     seeds: state.seeds.len(),
+                    distinct: state.seeds.iter().collect::<std::collections::HashSet<_>>().len(),
                     rank_first: state.rank_first,
                 });
             }
@@ -4350,7 +4360,7 @@ pub(super) fn reduce<const N: usize>(
         }
         let previous = if per_sector { solved.as_deref() } else { None };
         let reuse = if per_sector { None } else { kept::find::<N>(&family, sectors, &budgets, orders) };
-        let seeds = if reuse.is_some() {
+        let mut seeds = if reuse.is_some() {
             check_seeds = None;
             Vec::new()
         } else if let Some(extra) = check_seeds.take() {
@@ -4358,6 +4368,22 @@ pub(super) fn reduce<const N: usize>(
         } else {
             seeds(sectors, &budgets, previous, &seeded)
         };
+        // None the state has eliminated already: `previous` leaves out only
+        // the bounds it holds whole, not the seeds beside them (a `masters`
+        // check's, of this call or of the call that kept the box), whose rows
+        // a second time would only reduce to zero (E5b).
+        if per_sector
+            && let Some(state) = owned.as_ref()
+            && !state.seeds.is_empty()
+            && !seeds.is_empty()
+        {
+            let have: HashSet<&[i16; N]> = state.seeds.iter().collect();
+            #[cfg(test)]
+            let offered = seeds.len();
+            seeds.retain(|s| !have.contains(s));
+            #[cfg(test)]
+            HELD_SEEDS_SKIPPED.set(HELD_SEEDS_SKIPPED.get() + offered - seeds.len());
+        }
         let new_equations = seeds.len() as u128 * templates;
         if reuse.is_some() {
             emit(format!(
@@ -7923,6 +7949,26 @@ mod tests {
         masters: bool,
         symmetry_rules: bool,
     ) -> Round {
+        let options = EnvelopeOptions {
+            dots,
+            rank: 0,
+            widenings: 2,
+            max_equations: 3_000_000,
+            masters,
+            per_sector: true,
+            ..Default::default()
+        };
+        envelope_round_options(family, requested, epsilon, options, symmetry_rules)
+    }
+
+    /// [`envelope_round_with`] with the envelope's options given whole.
+    fn envelope_round_options(
+        family: &crate::IntegralFamily,
+        requested: &[crate::Integral],
+        epsilon: &Rational,
+        options: EnvelopeOptions,
+        symmetry_rules: bool,
+    ) -> Round {
         use crate::reduction::ReductionBackend as _;
         let stages = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&stages);
@@ -7937,15 +7983,7 @@ mod tests {
             ..Default::default()
         };
         let backend = crate::RustRedBackend {
-            envelope: Some(EnvelopeOptions {
-                dots,
-                rank: 0,
-                widenings: 2,
-                max_equations: 3_000_000,
-                masters,
-                per_sector: true,
-                ..Default::default()
-            }),
+            envelope: Some(options),
             symmetry_rules,
             ..Default::default()
         };
@@ -9491,6 +9529,52 @@ mod tests {
         assert_eq!(ranked, vec![(1, 2), (1, 2), (1, 2), (1, 2), (0, 1)]);
     }
 
+    /// E5b: a `per_sector` box extending a state that holds seeds beside its
+    /// bounds (a taken `masters` check's, kept with the box) adds only the
+    /// seeds it lacks. In a store of the test's own, a smaller call keeps its
+    /// box with its check's seeds and a larger call extends it: some of the
+    /// larger box's seeds are held already (`HELD_SEEDS_SKIPPED`), no state
+    /// offered for keeping holds a seed twice, and both reduce as the
+    /// closure does.
+    #[test]
+    fn a_kept_state_is_extended_by_the_seeds_it_lacks_only() {
+        use crate::Integral;
+        let gram = vec![vec![Atom::num(7)]];
+        let mut family = level_sunrise();
+        family.propagators[2] = crate::Propagator::quadratic(&[1, 1], &[-1], Atom::num(23), &gram).unwrap();
+        family.name = "envelope_held_seeds_sunrise".into();
+        let small = [Integral(vec![2, 1, 1, 0, 0]), Integral(vec![1, 1, 2, 0, 0])];
+        let large = [Integral(vec![3, 2, 1, 0, 0]), Integral(vec![2, 2, 2, 0, 0])];
+        // Unwidened, the smaller box keeps its dotted masters on its face,
+        // and its check's seeds (one dot above them) beside it.
+        let options = EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings: 0,
+            max_equations: 3_000_000,
+            masters: true,
+            per_sector: true,
+            ..Default::default()
+        };
+        let epsilon = Rational::from((1, 3701));
+        let (first, second, skipped) = kept::private(|| {
+            HELD_SEEDS_SKIPPED.set(0);
+            let first = closure_round_options(&family, &small, &epsilon, options.clone());
+            let skipped = HELD_SEEDS_SKIPPED.get();
+            let second = closure_round_options(&family, &large, &epsilon, options.clone());
+            (first, second, HELD_SEEDS_SKIPPED.get() - skipped)
+        });
+        assert!(
+            second.stages.iter().any(|s| s.starts_with("envelope: extending a box kept from an earlier call (")),
+            "{:?}",
+            second.stages
+        );
+        assert!(skipped > 0, "the larger box met none of the seeds the kept state holds: {:?} then {:?}", first.stages, second.stages);
+        for round in [&first, &second] {
+            assert!(round.stored.iter().all(|s| s.seeds == s.distinct), "{:?}", round.stored);
+        }
+    }
+
     /// `D0434::part0`'s rank outlier: one rank-4 target of 711 raises its
     /// box from 264,200 equations to 724,325, and is left to the level loop.
     /// A top-rank tier is left only if it (with the tiers left before) is a
@@ -9677,6 +9761,20 @@ mod tests {
     /// A `per_sector` `masters` round at `epsilon` over the targets and the
     /// closure's leaves of them, which must reduce as the closure does.
     fn closure_round(family: &crate::IntegralFamily, targets: &[crate::Integral], masters: bool, epsilon: &Rational) -> Round {
+        let options = EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings: 2,
+            max_equations: 3_000_000,
+            masters,
+            per_sector: true,
+            ..Default::default()
+        };
+        closure_round_options(family, targets, epsilon, options)
+    }
+
+    /// [`closure_round`] with the envelope's options given whole.
+    fn closure_round_options(family: &crate::IntegralFamily, targets: &[crate::Integral], epsilon: &Rational, options: EnvelopeOptions) -> Round {
         use crate::reduction::ReductionBackend as _;
         let closure = crate::RustRedBackend::default()
             .reduce_at_epsilon(family, targets, epsilon, &crate::RunContext::default())
@@ -9689,7 +9787,7 @@ mod tests {
                 }
             }
         }
-        let round = envelope_round_with(family, &requested, 0, epsilon, masters, false);
+        let round = envelope_round_options(family, &requested, epsilon, options, false);
         assert_reduces_like(&closure, &round.reduction, targets);
         round
     }
