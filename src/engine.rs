@@ -383,11 +383,12 @@ impl PreparedFlow {
     /// region's power is `hard (d/2 - eps) - scaling/2`
     /// (`regions::region_eta_power`), in `Z/2 + Z eps`, as is every lifted
     /// column's. An unmatched root `u` is in no such class at this sample:
-    /// `u - b - s eps` is not in `Z/2` for any lifted `(b, s)` (checked
-    /// below, an invariant of the lift), so its column shares its powers and
-    /// logarithms with no region and no lifted column, only with other
-    /// unmatched columns. The region match therefore constrains every
-    /// unmatched column to its own exact zero
+    /// `u - b - s eps` is not in `Z/2` for any lifted `(b, s)` (else
+    /// `(u - s eps, s)` would be a lift of `u`, which has none; debug builds
+    /// assert it), so its column shares its powers and logarithms with no
+    /// region and no lifted column, only with other unmatched columns. The
+    /// region match therefore constrains every unmatched column to its own
+    /// exact zero
     /// (`boundary::match_regions_with_precision_hint`: a column whose class
     /// no region has gets the row `c = 0`), whatever their integer spacings,
     /// multiplicities or logarithms, and `check_unmatched_infinity_constants`
@@ -453,16 +454,18 @@ impl PreparedFlow {
         }
         // The invariant the admission of unmatched roots rests on (see
         // above): no unmatched root lies in a lifted column's class, or in
-        // its half-integer shift, at this sample. The lift guarantees it
-        // (such a root would have had that lift); a violation is a bug.
+        // its half-integer shift, at this sample. It holds by construction:
+        // `value - base - slope eps` in `Z/2` would make `(value - slope eps,
+        // slope)` a candidate of `value`, which had none. Debug builds check
+        // it; it cannot fail at run time.
+        #[cfg(debug_assertions)]
         for value in &unmatched_values {
             for (base, slope) in &lifted {
                 let offset = &(value - base) - &(epsilon * &Rational::from(*slope));
-                if (&offset * &Rational::from(2)).is_integer() {
-                    return Err(Error::Numerical(format!(
-                        "internal invariant: unmatched sampled exponent {value} lies in the class of the lifted {base} + {slope}*eps at eps={epsilon}"
-                    )));
-                }
+                debug_assert!(
+                    !(&offset * &Rational::from(2)).is_integer(),
+                    "unmatched sampled exponent {value} lies in the class of the lifted {base} + {slope}*eps at eps={epsilon}"
+                );
             }
         }
         Ok(unmatched)

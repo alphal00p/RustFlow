@@ -92,7 +92,7 @@ impl PreparedFlow {
                 "seconds": started.elapsed().as_secs_f64(),
                 "weights_seconds": parts[0],
                 "preparation_seconds": parts[1],
-                "skeleton_seconds": parts[2],
+                "exponents_seconds": parts[2],
                 "order_seconds": parts[3],
                 "basis_seconds": parts[4],
                 "sums_seconds": parts[5],
@@ -113,11 +113,8 @@ impl PreparedFlow {
     /// The largest divergent-bucket factor digits of the targets at `eps`
     /// ([`frobenius::divergent_factor_digits`]), the projection order they
     /// were read at, and for the trace the seconds of the weights, the
-    /// preparation, the order-one basis, the projection order, the basis at
-    /// that order and the factor sums.
-    ///
-    /// The endpoint basis is evaluated at the working precision and only to
-    /// the order the projection reads ([`frobenius::limit_projection_order`]).
+    /// preparation, the column exponents, the projection order, the basis
+    /// at that order and the factor sums ([`projected_factor_digits`]).
     fn divergent_factor_estimate(
         &self,
         eps: &Rational,
@@ -125,52 +122,93 @@ impl PreparedFlow {
         context: &RunContext,
     ) -> Result<(Option<f64>, usize, [f64; 6])> {
         let mut parts = [0.0; 6];
-        let mut started = std::time::Instant::now();
-        let mut lap = |part: usize| {
-            parts[part] = started.elapsed().as_secs_f64();
-            started = std::time::Instant::now();
-        };
+        let started = std::time::Instant::now();
         let weights = self.target_weights();
-        lap(0);
+        parts[0] = started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
         let working = transport_profile::working_precision(options)?;
         let parameters =
             ahash::HashMap::from_iter([(Atom::var(self.family.epsilon), working.rational(eps))]);
         let preparation = self
             .frobenius_preparations
             .get(&self.system, false, context)?;
-        lap(1);
-        let mut skeleton =
-            preparation.evaluate_with_fixed_sums(working, &parameters, 1, context)?;
-        self.lift_exponents(&mut skeleton, false)?;
-        lap(2);
-        let order = frobenius::limit_projection_order(
-            &skeleton,
+        parts[1] = started.elapsed().as_secs_f64();
+        let (factor_digits, order, laps) = projected_factor_digits(
+            &preparation,
             &weights,
             self.family.epsilon,
             self.system.variable,
-            options.series_order,
-        );
-        lap(3);
-        let basis = if order <= 1 {
-            skeleton
-        } else {
-            drop(skeleton);
-            let mut basis =
-                preparation.evaluate_with_fixed_sums(working, &parameters, order, context)?;
-            self.lift_exponents(&mut basis, false)?;
-            basis
-        };
-        lap(4);
-        let factor_digits = frobenius::divergent_factor_digits(
-            &basis,
-            &weights,
-            self.family.epsilon,
-            self.system.variable,
+            working,
             &parameters,
+            options.series_order,
+            &|basis| self.lift_exponents(basis, false).map(drop),
+            context,
         )?;
-        lap(5);
+        parts[2..].copy_from_slice(&laps);
         Ok((factor_digits, order, parts))
     }
+}
+
+/// [`frobenius::divergent_factor_digits`] of `weights` on the basis of
+/// `preparation` at `parameters` and the working precision `p`, with its
+/// exponents lifted by `lift`; the projection order it was read at
+/// ([`frobenius::limit_projection_order`], at most `maximum`); and the
+/// seconds of the column exponents, the order, the basis and the sums.
+///
+/// The order reads only the column exponents, which are exact and the same
+/// at every order and sample ([`frobenius::PreparedFrobenius::basis_exponents`]),
+/// so the basis is evaluated once, to that order and at least to order one,
+/// admitted by the fit's memory governor like every basis held whole. The
+/// order, the basis and so the digits are those of the estimate that read
+/// the order from an evaluation to order one and evaluated again to it.
+#[allow(clippy::too_many_arguments)]
+fn projected_factor_digits(
+    preparation: &frobenius::PreparedFrobenius,
+    weights: &[Vec<Atom>],
+    epsilon: Symbol,
+    eta: Symbol,
+    p: Precision,
+    parameters: &ahash::HashMap<Atom, ComplexFloat>,
+    maximum: usize,
+    lift: &dyn Fn(&mut frobenius::FrobeniusBasis) -> Result<()>,
+    context: &RunContext,
+) -> Result<(Option<f64>, usize, [f64; 4])> {
+    let mut laps = [0.0; 4];
+    let mut started = std::time::Instant::now();
+    let mut lap = |part: usize| {
+        laps[part] = started.elapsed().as_secs_f64();
+        started = std::time::Instant::now();
+    };
+    let mut exponents = frobenius::FrobeniusBasis {
+        columns: preparation
+            .basis_exponents(1, context)?
+            .into_iter()
+            .map(|exponent| frobenius::FrobeniusColumn {
+                exponent,
+                coefficients: Vec::new(),
+            })
+            .collect(),
+        precision: p,
+    };
+    lift(&mut exponents)?;
+    lap(0);
+    let order = frobenius::limit_projection_order(&exponents, weights, epsilon, eta, maximum);
+    lap(1);
+    let evaluated = order.max(1);
+    let n = preparation.system().matrix.len();
+    let mut basis = {
+        let _admitted =
+            crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+                crate::governor::estimate::basis(n, n, evaluated + 1, p)
+            })?;
+        preparation.evaluate_with_fixed_sums(p, parameters, evaluated, context)?
+    };
+    lift(&mut basis)?;
+    lap(2);
+    let factor_digits =
+        frobenius::divergent_factor_digits(&basis, weights, epsilon, eta, parameters)?;
+    lap(3);
+    Ok((factor_digits, order, laps))
 }
 
 #[cfg(test)]
@@ -245,6 +283,82 @@ mod tests {
         .unwrap();
         assert!((found - 50.0).abs() < 1e-9, "{found}");
         assert_eq!(digits(vec![vec!["3 + eta", "1/eta"]])?, None);
+        Ok(())
+    }
+
+    /// A shearing basis transformation (a double pole: the `eta^-1` column
+    /// has a logarithm) beside a regulated sector. The estimate reads the
+    /// projection order from the exact exponents and evaluates the basis
+    /// once, to that order and at least to order one, admitted by the fit's
+    /// governor: the digits and order of an order-one evaluation that read
+    /// the order followed by a second one to it.
+    #[test]
+    fn the_estimate_evaluates_once_at_the_order_the_exact_exponents_read() -> Result<()> {
+        let context = RunContext::default();
+        let p = Precision::decimal(60)?;
+        let parameters =
+            ahash::HashMap::from_iter([(Atom::var(eps()), p.rational(&Rational::from((1, 1000))))]);
+        let system = DifferentialSystem {
+            variable: eta(),
+            matrix: vec![
+                vec![atom("0"), atom("eta^-2 + eta^-1"), atom("0")],
+                vec![atom("0"), atom("0"), atom("0")],
+                vec![atom("0"), atom("0"), atom("-eps/eta")],
+            ],
+        };
+        let preparation = system.prepare_frobenius(&context)?;
+        let reference = |weights: &[Vec<Atom>]| -> Result<(Option<f64>, usize)> {
+            let skeleton = preparation.evaluate_with_fixed_sums(p, &parameters, 1, &context)?;
+            let order = frobenius::limit_projection_order(&skeleton, weights, eps(), eta(), 40);
+            let basis = if order <= 1 {
+                skeleton
+            } else {
+                preparation.evaluate_with_fixed_sums(p, &parameters, order, &context)?
+            };
+            Ok((
+                divergent_factor_digits(&basis, weights, eps(), eta(), &parameters)?,
+                order,
+            ))
+        };
+        let dags = crate::reduction::SymbolicDags::for_workers(
+            2,
+            crate::MemoryBudget {
+                bytes: 1 << 30,
+                source: crate::MemoryBudgetSource::Request,
+            },
+        );
+        let governed = context.with_symbolic_dags(&dags);
+        let mut orders = Vec::new();
+        for (index, weights) in [
+            vec![vec!["10^30/eta^2 + 2", "1", "eta"]],
+            vec![vec!["3", "10^12/eta + 1", "0"], vec!["1", "0", "1"]],
+            vec![vec!["eta^5", "eta^6", "eta^5"]],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let weights = weights
+                .into_iter()
+                .map(|w| w.into_iter().map(atom).collect())
+                .collect::<Vec<Vec<Atom>>>();
+            let (digits, order, _) = projected_factor_digits(
+                &preparation,
+                &weights,
+                eps(),
+                eta(),
+                p,
+                &parameters,
+                40,
+                &|_| Ok(()),
+                &governed,
+            )?;
+            assert_eq!((digits, order), reference(&weights)?, "weights {index}");
+            let admitted = dags.governor().stats().admissions.iter().sum::<usize>();
+            assert_eq!(admitted, index + 1, "one admitted evaluation per estimate");
+            orders.push(order);
+        }
+        // Orders that take the second evaluation, and one that never did.
+        assert!(orders[0] > 1 && orders[2] <= 1, "{orders:?}");
         Ok(())
     }
 

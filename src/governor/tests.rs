@@ -69,13 +69,80 @@ fn a_set_but_invalid_budget_is_an_error() {
 fn a_requested_budget_wins_over_the_variable() {
     use crate::{MemoryBudget, MemoryBudgetSource as Source};
     let budget = |bytes, source| MemoryBudget { bytes, source };
-    assert_eq!(choose_budget(Some(0), Some(2 << 30)), budget(0, Source::Request));
-    assert_eq!(choose_budget(Some(1 << 30), None), budget(1 << 30, Source::Request));
-    assert_eq!(choose_budget(None, Some(0)), budget(0, Source::Environment));
-    assert_eq!(choose_budget(None, None), budget(DEFAULT_BUDGET, Source::Default));
+    let unread = || -> usize { panic!("the default is read only when nothing sets a budget") };
+    assert_eq!(choose_budget(Some(0), Some(2 << 30), unread), budget(0, Source::Request));
+    assert_eq!(choose_budget(Some(1 << 30), None, unread), budget(1 << 30, Source::Request));
+    assert_eq!(choose_budget(None, Some(0), unread), budget(0, Source::Environment));
+    assert_eq!(choose_budget(None, None, || DEFAULT_BUDGET), budget(DEFAULT_BUDGET, Source::Default));
+    // A default sized from the memory ceiling is still the default.
+    assert_eq!(choose_budget(None, None, || 12 << 30), budget(12 << 30, Source::Default));
     let dags = crate::reduction::SymbolicDags::for_workers(4, budget(3 << 20, Source::Request));
     assert_eq!(dags.governor().memory_budget(), budget(3 << 20, Source::Request));
     assert_eq!(dags.governor().budget(), 3 << 20);
+}
+
+/// The default is half the memory ceiling, between 2 GiB and 20 GiB; 2 GiB
+/// when the ceiling is unknown.
+#[test]
+fn the_default_budget_is_half_the_memory_ceiling() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(default_budget(None), DEFAULT_BUDGET);
+    assert_eq!(default_budget(Some(0)), DEFAULT_BUDGET);
+    assert_eq!(default_budget(Some(3 * GIB)), DEFAULT_BUDGET);
+    assert_eq!(default_budget(Some(4 * GIB)), 2 << 30);
+    assert_eq!(default_budget(Some(20_000_000_000)), 10_000_000_000);
+    assert_eq!(default_budget(Some(24 * GIB)), 12 << 30);
+    assert_eq!(default_budget(Some(28 * GIB)), 14 << 30);
+    assert_eq!(default_budget(Some(40 * GIB)), MAX_DEFAULT_BUDGET);
+    assert_eq!(default_budget(Some(512 * GIB)), MAX_DEFAULT_BUDGET);
+    assert_eq!(default_budget(Some(u64::MAX)), MAX_DEFAULT_BUDGET);
+}
+
+/// The ceiling is the least of `MemTotal` and the limits of the process's
+/// cgroup and its ancestors; `max` and unreadable files set none.
+#[test]
+fn the_memory_ceiling_is_the_tightest_cgroup_limit() {
+    use std::collections::HashMap;
+    const GIB: u64 = 1 << 30;
+    let meminfo = format!("MemTotal:       {} kB\nMemFree:         1024 kB\n", 64 * GIB / 1024);
+    let files = |entries: &[(&str, String)]| -> HashMap<String, String> {
+        entries.iter().map(|(path, text)| ((*path).to_owned(), text.clone())).collect()
+    };
+    let ceiling = |cgroup: &str, meminfo: Option<&str>, files: &HashMap<String, String>| {
+        ceiling_from(Some(cgroup), meminfo, &|path: &str| files.get(path).cloned())
+    };
+    let none = HashMap::new();
+    // No cgroup limit: the machine's memory.
+    assert_eq!(ceiling("0::/user.slice/run.scope\n", Some(&meminfo), &none), Some(64 * GIB));
+    // The scope's own limit, below an unlimited parent and the machine.
+    let scope = files(&[
+        ("/sys/fs/cgroup/user.slice/run.scope/memory.max", format!("{}\n", 20 * GIB)),
+        ("/sys/fs/cgroup/user.slice/memory.max", "max\n".to_owned()),
+    ]);
+    assert_eq!(ceiling("0::/user.slice/run.scope\n", Some(&meminfo), &scope), Some(20 * GIB));
+    // An ancestor's tighter limit wins over the scope's.
+    let ancestor = files(&[
+        ("/sys/fs/cgroup/user.slice/run.scope/memory.max", format!("{}\n", 20 * GIB)),
+        ("/sys/fs/cgroup/user.slice/memory.max", format!("{}\n", 8 * GIB)),
+    ]);
+    assert_eq!(ceiling("0::/user.slice/run.scope/\n", Some(&meminfo), &ancestor), Some(8 * GIB));
+    // A limit above the machine's memory leaves the machine's.
+    let loose = files(&[("/sys/fs/cgroup/a/memory.max", format!("{}", 128 * GIB))]);
+    assert_eq!(ceiling("0::/a\n", Some(&meminfo), &loose), Some(64 * GIB));
+    // Without `/proc/meminfo` the cgroup limit alone.
+    assert_eq!(ceiling("0::/user.slice/run.scope\n", None, &scope), Some(20 * GIB));
+    // cgroup v1: the memory controller's limit; its "unlimited" is a huge
+    // number that the machine's memory bounds.
+    let v1 = files(&[
+        ("/sys/fs/cgroup/memory/job/memory.limit_in_bytes", format!("{}\n", 6 * GIB)),
+        ("/sys/fs/cgroup/memory/free/memory.limit_in_bytes", "9223372036854771712\n".to_owned()),
+    ]);
+    let cgroup_v1 = "12:cpu,cpuacct:/job\n4:memory:/job\n1:name=systemd:/job\n";
+    assert_eq!(ceiling(cgroup_v1, Some(&meminfo), &v1), Some(6 * GIB));
+    assert_eq!(ceiling("4:memory:/free\n", Some(&meminfo), &v1), Some(64 * GIB));
+    // Nothing readable: unknown.
+    assert_eq!(ceiling("", None, &none), None);
+    assert_eq!(ceiling_from(None, Some("MemTotal: lots kB\n"), &|_: &str| None), None);
 }
 
 #[test]

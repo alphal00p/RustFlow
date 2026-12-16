@@ -169,3 +169,129 @@ fn sampled_infinity_refuses_ambiguous_or_unmatched_without_regions() -> Result<(
     assert!(PreparedFlow::lift_sampled_exponents(&mut basis, &nongeneric, eps, 4, true).is_err());
     Ok(())
 }
+
+/// The basis truncated after its first `length` orders.
+fn prefix(basis: &frobenius::FrobeniusBasis, length: usize) -> frobenius::FrobeniusBasis {
+    frobenius::FrobeniusBasis {
+        columns: basis
+            .columns
+            .iter()
+            .map(|column| frobenius::FrobeniusColumn {
+                exponent: column.exponent.clone(),
+                coefficients: column.coefficients[..length].to_vec(),
+            })
+            .collect(),
+        precision: basis.precision,
+    }
+}
+
+/// Resonant unmatched columns through the whole boundary planner: a
+/// physical mode `x^a (1, 1, 1, 1)` in the half-integer, regulator-sloped
+/// class `a = 1/2 - 2 eps` of every component's region, beside the
+/// spurious `z^l`, double `z^l` and logarithmic `z^(l+1)` of
+/// `l = 1/4 + 11/2 eps`. The planner fixes the three unmatched constants to
+/// zero before any candidate and reads one region coefficient, every
+/// prefix of the basis certifies that plan, and the match it plans
+/// reproduces the physical mode with exact zero unmatched constants.
+#[test]
+fn sampled_infinity_plans_resonant_unmatched_classes_beside_a_sloped_half_integer_region()
+-> Result<()> {
+    let eps = symbol!("sampled_infinity_tests::eps");
+    let x = symbol!("sampled_infinity_tests::x");
+    let sample = Rational::from((-3, 100000));
+    let p = Precision::decimal(50)?;
+    let (base, slope) = (Rational::from((1, 2)), -2_i64);
+    let a = Atom::num(&base + &(&sample * &Rational::from(slope)));
+    let l = Atom::num(&Rational::from((1, 4)) + &(&sample * &Rational::from((11, 2))));
+    let one = Atom::one();
+    let over = |c: &Atom| c.clone() / Atom::var(x);
+    let zero = Atom::new();
+    // The resonant system of the test above, with `a/x` added to the first
+    // column: every row then sums to `a/x`, so `x^a (1, 1, 1, 1)` solves it.
+    let l1 = l.clone() + one.clone();
+    let matrix = vec![
+        vec![over(&a), zero.clone(), zero.clone(), zero.clone()],
+        vec![over(&a) - over(&l1), over(&l), over(&one), zero.clone()],
+        vec![over(&a) - over(&l), zero.clone(), over(&l), zero.clone()],
+        vec![
+            over(&a) - over(&l1) - one.clone(),
+            one.clone(),
+            zero.clone(),
+            over(&l1),
+        ],
+    ];
+    let mut basis = DifferentialSystem {
+        variable: x,
+        matrix,
+    }
+    .frobenius(p, &Default::default(), 6)?;
+    assert_eq!(basis.columns.len(), 4);
+    let unmatched = PreparedFlow::lift_sampled_exponents(&mut basis, &sample, eps, 5, true)?;
+    assert_eq!(unmatched.len(), 3);
+    assert!(
+        basis
+            .columns
+            .iter()
+            .any(|c| c.coefficients.iter().any(|k| k.len() > 1)),
+        "a logarithmic column"
+    );
+    let power = Atom::num(base) + Atom::num(slope) * Atom::var(eps);
+    let physical = (0..4).find(|j| !unmatched.contains(j)).unwrap();
+    assert_eq!(basis.columns[physical].exponent, power);
+    let powers = vec![vec![power.clone()]; 4];
+    let digits = p.bits / 5;
+    let max_half_order = 4;
+    let complete = basis.region_orders_at_digits(&powers, max_half_order, digits)?;
+    // The unmatched classes are in no region: only the physical constant
+    // needs a region coefficient, the lowest one of one component.
+    assert_eq!(
+        complete
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![0],
+        "{complete:?}"
+    );
+    // Higher orders of the physical column cost more, and the unmatched
+    // classes are unrelated to every region: every prefix certifies.
+    for length in 1..=basis.columns[0].coefficients.len() {
+        let planned = prefix(&basis, length).prefix_region_orders_at_digits(
+            &powers,
+            max_half_order,
+            digits,
+        )?;
+        assert_eq!(
+            planned.as_ref(),
+            Some(&complete),
+            "prefix of {length} orders"
+        );
+    }
+    // The planned match: the physical mode, exact zero unmatched constants.
+    let regions = vec![
+        vec![RegionBoundary {
+            exponent: power,
+            coefficients: vec![p.i(5)],
+        }];
+        4
+    ];
+    let mut constants = basis.match_regions(&regions)?;
+    check_unmatched_infinity_constants(&basis, &constants, &unmatched)?;
+    for &index in &unmatched {
+        assert_eq!(constants[index], p.zero(), "column {index}");
+    }
+    for component in 0..4 {
+        let leading = basis.columns[physical].coefficients[0][0][component].clone();
+        assert!(
+            p.close(&p.mul(&leading, &constants[physical]), &p.i(5), 40),
+            "component {component}"
+        );
+    }
+    for &index in &unmatched {
+        let kept = std::mem::replace(&mut constants[index], p.parse("1e-70", "0")?);
+        assert!(check_unmatched_infinity_constants(&basis, &constants, &unmatched).is_err());
+        constants[index] = kept;
+    }
+    Ok(())
+}

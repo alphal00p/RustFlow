@@ -1643,6 +1643,42 @@ impl PreparedFrobenius {
         Ok(TransformTerms { terms, low, high })
     }
 
+    /// The column exponents of an evaluation of this preparation to
+    /// `order`, in column order: each eigenspace's exponent shifted by the
+    /// lowest power of the basis transformation ([`transformed_exponent`]),
+    /// once per leading vector. Exact, without an evaluation: the lowest
+    /// power is that [`Self::transform_terms`] finds, from the same series
+    /// of the transformation's entries, and it is the same at every order
+    /// (an entry's negative powers are all below any truncation), sample
+    /// and precision.
+    pub(crate) fn basis_exponents(&self, order: usize, context: &RunContext) -> Result<Vec<Atom>> {
+        let mut low = 0_i64;
+        for row in &self.transformation {
+            context.cancellation.check()?;
+            for entry in row.iter().filter(|entry| !entry.is_zero()) {
+                let series = entry
+                    .series(self.source.variable, 0, order as i64 + 1)
+                    .map_err(|e| Error::Unsupported(e.to_string()))?;
+                for (power, _) in series.terms() {
+                    let shift = power.to_string().parse::<i64>().map_err(|_| {
+                        Error::Unsupported("noninteger basis transformation power".into())
+                    })?;
+                    low = low.min(shift);
+                }
+            }
+        }
+        Ok(self
+            .eigenspaces
+            .iter()
+            .flat_map(|space| {
+                std::iter::repeat_n(
+                    transformed_exponent(&space.exponent, low),
+                    space.leading.len(),
+                )
+            })
+            .collect())
+    }
+
     pub(super) fn transform_recurrence<D: CoefficientDomain>(
         &self,
         domain: &D,

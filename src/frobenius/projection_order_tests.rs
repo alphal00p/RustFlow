@@ -147,6 +147,108 @@ fn system() -> DifferentialSystem {
     }
 }
 
+/// The exact column exponents are those of every evaluation: at every
+/// order, sample, precision and policy, through a kernel balance that
+/// shifts them, a diagonal shearing (nonnegative powers) that does not,
+/// and without a transformation.
+#[test]
+fn exact_basis_exponents_are_those_of_every_evaluation() -> Result<()> {
+    let context = RunContext::default();
+    let exponents = |basis: &FrobeniusBasis| {
+        basis
+            .columns
+            .iter()
+            .map(|c| c.exponent.clone())
+            .collect::<Vec<_>>()
+    };
+    let unshifted = |prepared: &PreparedFrobenius| {
+        prepared
+            .eigenspaces
+            .iter()
+            .flat_map(|space| std::iter::repeat_n(space.exponent.clone(), space.leading.len()))
+            .collect::<Vec<_>>()
+    };
+    let sheared = system().prepare_frobenius(&context)?;
+    assert!(!sheared.identity_transformation());
+    let z = Atom::var(eta());
+    let identity = DifferentialSystem {
+        variable: eta(),
+        matrix: vec![
+            vec![
+                Atom::num(-3) / (Atom::num(2) * &z),
+                Atom::num(1) / (&z - Atom::num(2)),
+            ],
+            vec![Atom::new(), -Atom::var(eps()) / &z],
+        ],
+    }
+    .prepare_frobenius(&context)?;
+    assert!(identity.identity_transformation());
+    // `diag(1/3, -eps) / eta` in the basis of the balance `B = I - P + P/eta`
+    // of the projector `P = [[1, 1], [1, 1]] / 2`: `B R B^-1 / eta + B' B^-1`,
+    // with the nilpotent double pole `P R (I - P) / eta^2`. No diagonal
+    // shearing removes it; a kernel balance does, and its `1/eta` lowers
+    // the exponents of the source columns.
+    let half = Atom::num(1) / Atom::num(2);
+    let unit = |i: usize, j: usize| Atom::num(i64::from(i == j));
+    let balance = |i: usize, j: usize| unit(i, j) - &half + &half / &z;
+    let inverse = |i: usize, j: usize| unit(i, j) - &half + &half * &z;
+    let residue = [Atom::num(1) / Atom::num(3), -Atom::var(eps())];
+    let balanced = DifferentialSystem {
+        variable: eta(),
+        matrix: (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        (0..2)
+                            .fold(-(&half / &z), |sum, k| {
+                                sum + balance(i, k) * &residue[k] * inverse(k, j) / &z
+                            })
+                            .together()
+                            .cancel()
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
+    .prepare_frobenius(&context)?;
+    assert!(!balanced.identity_transformation());
+    for prepared in [&balanced, &sheared, &identity] {
+        let exact = prepared.basis_exponents(1, &context)?;
+        for order in [0, 1, 2, 7, 30] {
+            assert_eq!(
+                prepared.basis_exponents(order, &context)?,
+                exact,
+                "order {order}"
+            );
+            for (digits, sample) in [(30, (1, 7)), (60, (-2, 9))] {
+                let p = Precision::decimal(digits)?;
+                let values = ahash::HashMap::from_iter([(
+                    Atom::var(eps()),
+                    p.rational(&Rational::from(sample)),
+                )]);
+                let evaluated = [
+                    prepared.evaluate(p, &values, order, &context)?,
+                    prepared.evaluate_with_fixed_sums(p, &values, order, &context)?,
+                    prepared.evaluate_endpoint(p, &values, order, &context)?,
+                ];
+                for basis in &evaluated {
+                    assert_eq!(exponents(basis), exact, "order {order}, {digits} digits");
+                }
+            }
+        }
+    }
+    // The kernel balance shifts the exponents; the diagonal shearing, whose
+    // powers are nonnegative, does not.
+    assert_ne!(
+        balanced.basis_exponents(1, &context)?,
+        unshifted(&balanced),
+        "transformation {:?}",
+        balanced.transformation
+    );
+    assert_eq!(sheared.basis_exponents(1, &context)?, unshifted(&sheared));
+    Ok(())
+}
+
 fn bit_identical(a: &C, b: &C) -> bool {
     a == b && a.re.prec() == b.re.prec() && a.im.prec() == b.im.prec()
 }

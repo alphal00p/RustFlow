@@ -56,8 +56,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The budget of a fit whose request and environment set none. At 16
-/// workers a five-loop fit holds more than 512 MiB in governed phases: on
+/// The smallest default budget: that of a fit whose request and environment
+/// set none and whose memory ceiling is unknown or below 4 GiB
+/// ([`default_budget`]). At 16 workers a five-loop fit holds more than
+/// 512 MiB in governed phases: on
 /// D1725 the finished infinity streams alone are charged 610 to 777 MiB, so
 /// under 512 MiB every phase ran alone (1,176 of 4,528 admissions waited,
 /// 1,183 s against 350 s at 4 GiB); at 2 GiB none waits (at most 1,805 MiB
@@ -67,8 +69,101 @@ use std::time::{Duration, Instant};
 /// 512 MiB, 2 GiB and 4 GiB. It still
 /// bounds how many heavy working sets overlap. A default budget does not size
 /// the graph table or the kept envelope boxes (see
-/// `symbolic_dag::table_limits`). See [`configured_budget`].
+/// `symbolic_dag::table_limits`). See [`budget_for`].
 pub(crate) const DEFAULT_BUDGET: usize = 2 << 30;
+
+/// The largest budget a fit takes by default, whatever its memory ceiling
+/// ([`default_budget`]).
+pub(crate) const MAX_DEFAULT_BUDGET: usize = 20 << 30;
+
+/// The budget of a fit whose request and environment set none, in a process
+/// whose memory ceiling is `ceiling` bytes ([`memory_ceiling`]): half the
+/// ceiling, at least [`DEFAULT_BUDGET`] and at most [`MAX_DEFAULT_BUDGET`];
+/// [`DEFAULT_BUDGET`] when the ceiling is unknown. The other half is left to
+/// what no phase reserves: the retained graphs and envelope boxes, the
+/// exact preparations, the allocator's slack.
+///
+/// A fixed 2 GiB serialised the large Frobenius bases of a fit with room
+/// for them: D0247's 148-master evaluations reserve about 0.55 GB each, so
+/// at most three ran at once and from 1,250 s to 2,400 s of its 16-worker
+/// fit only 1 to 2.5 threads were busy in a 24 GB cgroup. Half the ceiling
+/// is 10 GiB in a 20 GB cgroup, 12 GiB in 24 GB, 14 GiB in 28 GB and
+/// 20 GiB from 40 GB on. Below a 4 GiB ceiling the budget stays 2 GiB, as
+/// before.
+pub(crate) fn default_budget(ceiling: Option<u64>) -> usize {
+    match ceiling.and_then(|bytes| usize::try_from(bytes / 2).ok()) {
+        Some(half) => half.clamp(DEFAULT_BUDGET, MAX_DEFAULT_BUDGET),
+        None => DEFAULT_BUDGET,
+    }
+}
+
+/// The memory this process may use: the least of the `memory.max` of its
+/// cgroup v2 and of every ancestor cgroup (or the cgroup v1 memory
+/// controller's `memory.limit_in_bytes`) and the machine's `MemTotal`;
+/// `None` where none of these can be read. Read once per process.
+pub(crate) fn memory_ceiling() -> Option<u64> {
+    static CEILING: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CEILING.get_or_init(|| {
+        let read = |path: &str| std::fs::read_to_string(path).ok();
+        ceiling_from(
+            read("/proc/self/cgroup").as_deref(),
+            read("/proc/meminfo").as_deref(),
+            &read,
+        )
+    })
+}
+
+/// [`memory_ceiling`] from the text of `/proc/self/cgroup` and
+/// `/proc/meminfo`, reading the cgroup files through `read`.
+fn ceiling_from(
+    cgroup: Option<&str>,
+    meminfo: Option<&str>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<u64> {
+    let total = meminfo.and_then(|text| {
+        text.lines().find_map(|line| {
+            let kib = line.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?;
+            kib.trim().parse::<u64>().ok()?.checked_mul(1024)
+        })
+    });
+    // `max` (v2) is no limit; v1 writes a huge number instead, which
+    // `MemTotal` bounds.
+    let limit = |text: Option<String>| text.and_then(|t| t.trim().parse::<u64>().ok());
+    let mut ceiling = total;
+    let mut take = |value: Option<u64>| {
+        if let Some(value) = value {
+            ceiling = Some(ceiling.map_or(value, |c| c.min(value)));
+        }
+    };
+    for line in cgroup.unwrap_or_default().lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if controllers.is_empty() {
+            // cgroup v2: the process's cgroup and every ancestor up to the
+            // root of the mount (a container's own limit sits there).
+            let mut directory = path.trim_end_matches('/').to_owned();
+            loop {
+                take(limit(read(&format!(
+                    "/sys/fs/cgroup{directory}/memory.max"
+                ))));
+                match directory.rfind('/') {
+                    Some(parent) => directory.truncate(parent),
+                    None => break,
+                }
+            }
+        } else if controllers.split(',').any(|c| c == "memory") {
+            let directory = path.trim_end_matches('/');
+            take(limit(read(&format!(
+                "/sys/fs/cgroup/memory{directory}/memory.limit_in_bytes"
+            ))));
+        }
+    }
+    ceiling
+}
 
 /// The environment variable that sets the budget of a request without
 /// [`crate::FlowOptions::memory_budget`]: bytes, or a number with a `K`, `M`
@@ -780,11 +875,11 @@ pub(crate) fn admit_in(
 
 /// The budget a fit of `options` uses: [`crate::FlowOptions::memory_budget`]
 /// if the request sets it, otherwise [`BUDGET_VARIABLE`] if that is set,
-/// otherwise [`DEFAULT_BUDGET`]. It is read when the fit starts. The
-/// variable is checked even when the request sets the budget, so a
-/// malformed value never goes unnoticed. The budget decides only when a
-/// heavy phase runs, so it is left out of the options' debug form, which
-/// identifies archived samples.
+/// otherwise [`default_budget`] of the process's [`memory_ceiling`]. It is
+/// read when the fit starts. The variable is checked even when the request
+/// sets the budget, so a malformed value never goes unnoticed. The budget
+/// decides only when a heavy phase runs, so it is left out of the options'
+/// debug form, which identifies archived samples.
 pub(crate) fn budget_for(options: &crate::FlowOptions) -> Result<crate::MemoryBudget> {
     #[cfg(test)]
     if let Some(budget) = TEST_BUDGET.with(Cell::get) {
@@ -794,16 +889,25 @@ pub(crate) fn budget_for(options: &crate::FlowOptions) -> Result<crate::MemoryBu
         });
     }
     let environment = budget_from(std::env::var_os(BUDGET_VARIABLE).as_deref())?;
-    Ok(choose_budget(options.memory_budget, environment))
+    Ok(choose_budget(options.memory_budget, environment, || {
+        default_budget(memory_ceiling())
+    }))
 }
 
-/// The request's budget wins over the environment's (see [`budget_for`]).
-fn choose_budget(requested: Option<usize>, environment: Option<usize>) -> crate::MemoryBudget {
+/// The request's budget wins over the environment's, which wins over
+/// `default` (see [`budget_for`]). A default budget keeps
+/// [`crate::MemoryBudgetSource::Default`] whatever its size, so it never
+/// sizes the graph table or the kept envelope boxes.
+fn choose_budget(
+    requested: Option<usize>,
+    environment: Option<usize>,
+    default: impl FnOnce() -> usize,
+) -> crate::MemoryBudget {
     use crate::MemoryBudgetSource as Source;
     let (bytes, source) = match (requested, environment) {
         (Some(bytes), _) => (bytes, Source::Request),
         (None, Some(bytes)) => (bytes, Source::Environment),
-        (None, None) => (DEFAULT_BUDGET, Source::Default),
+        (None, None) => (default(), Source::Default),
     };
     crate::MemoryBudget { bytes, source }
 }
