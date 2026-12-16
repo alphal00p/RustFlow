@@ -387,24 +387,56 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   reaching outside the sectors, routes past `max_routes`), is not taken: its
   extension is rolled back and the box before it stands. Only the first box
   declines the envelope;
-* a `per_sector` box whose widening is above `max_equations` stands, and its
-  leaves outside it or on its face go to the level loop. (Tried and rejected
-  in E5b, preserved at the tag `radical2/e5b-leaf-rectangles`: leaf
-  rectangles beside such a box, each leaf's sector and their subsectors one
-  dot beyond the leaf at one rank above its own, its bounds kept. On
-  `D2603` part0, whose widening needs 9,238,175 equations, they were taken
-  with 79,618 seeds in 751 sectors, 2,244,175 equations, and left 5 of the
-  72 outside leaves to the level loop. But their 2,434,498 rows took 1,417 s
-  to eliminate, against 38.6 s for the box's 414,683, and the box's targets
-  then formed 729,044 rows over 49 depths, whose exact replay, estimated at
-  32.4 GB, would not fit the 28 GB ceiling, nor its F_p reconstruction
-  (Thiele lengths at least [27, 15], at least 2,165 s) the limit, so the
-  envelope declined after 1,535 s: the leaves' reduction moved from the
-  level loop into the box's formation without getting cheaper.)
+* a `per_sector` box whose widening is above `max_equations` takes leaf
+  rectangles beside it instead (E6.4a, `leaf_rectangles`), its bounds kept.
+  Each leaf outside the box or on its face gets a rectangle in its sector
+  and their subsectors that reaches one dot (rank) beyond the leaf on an
+  axis where it lies outside or on a face, as the widening does, and on the
+  other axis the leaf's own value, instead of the sector's whole bound:
+  `(dots + 1, rank)` for a leaf outside the dots bound; leaves of a sector
+  share the most of each axis, and a routed sector's rectangle goes to its
+  representative and the representative's subsectors. The widening grows
+  every sector below a leaf to the leaf's dots at the sector's whole rank:
+  `D2603` part0's 72 outside leaves, each with one dot and rank 0 or 1 in
+  sectors of rank bound 3, need 9,238,175 equations that way. E5b's
+  rectangles (`radical2/e5b-leaf-rectangles`) also went one rank above the
+  leaf: 79,618 new seeds and 2,244,175 equations, whose 2,434,498 rows took
+  1,417 s to eliminate, and the box's targets then formed 729,044 rows over
+  49 depths, too large for the exact replay (32.4 GB) and for the F_p
+  reconstruction's limit. At the leaf's own rank they take 15,030 new seeds
+  and 629,475 equations (456,857 rows in 137 s) and settle the same leaves,
+  72 -> 5 for the level loop, with a formation of 332,755 rows over 45
+  depths (Diag E6). Only the rectangles' seeds outside the box that the
+  state does not hold already are eliminated, on top of the box's pivots.
+  Every leaf is still judged by the box's bounds. A leaf outside the box or
+  on its face that was a leaf before the rectangles, still is one after
+  them, and lies inside its sector's rectangle and off its faces has the
+  check a leaf inside the box gets from the `masters`
+  check (one dot above it at its own rank, in its sector and their
+  subsectors): with `masters` it is kept as a master without a sector
+  search; every other leaf outside the box or on its face, and every leaf
+  the rectangles bring, goes to the level loop. (On the sunrises the leaves
+  outside a box below their dots are the family's dotted masters, which no
+  rectangle reduces: checked, they are kept as masters.) The rectangles are
+  taken only if fewer leaves then go to the level loop than before, and are
+  otherwise rolled back. A leaf on its rectangle's rank face (a leaf of rank
+  `r > 0` at its own rank) is not off its faces, so it is not checked and
+  goes to the level loop: a rank above it could reduce it. The call prints
+  `envelope widened by leaf rectangles from dots <= D, rank <= R, its bounds
+  kept: at the leaves' own rank: S seeds in K sectors, E equations; B -> A
+  leaves outside the box, F -> G on its face, C of them checked by their
+  rectangles; O -> P go to the level loop (T s)` or `envelope: leaf rectangles not taken from dots
+  <= D, rank <= R: ...; the box stands`, and its summary adds `; widened by
+  leaf rectangles (S seeds, O -> P leaves outside the box or on its face for
+  the level loop, C checked by their rectangles)`. Taken rectangles count as
+  one of `widenings`, and a round whose leaves outside the box or on its face
+  are all checked widens no further (tests
+  `leaf_rectangles_reach_one_dot_beyond_each_leaf_at_its_own_rank`,
+  `leaf_rectangles_widen_a_box_the_equation_bound_holds_or_are_undone`);
 * every later box eliminates only its new seeds' rows on top of the pivots of
   the box before (and no seed the state holds beside its bounds already, a
-  taken check's, of this call or of the call that kept the box: their rows
-  would only reduce to zero; test
+  taken check's or leaf rectangles' of this call or of the call that kept
+  the box: their rows would only reduce to zero; test
   `a_kept_state_is_extended_by_the_seeds_it_lacks_only`), and a later call starts from the largest kept box it may
   extend (`envelope: extending a box kept from an earlier call ...`), e.g. the
   derivative round of a family: one over a subset of its sectors that holds,

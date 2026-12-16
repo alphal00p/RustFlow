@@ -679,10 +679,25 @@ fn extend_fault(_: usize) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// Test switch: the `per_sector` leaf rectangles ([`leaf_rectangles`])
+    /// of a [`reduce`] call are judged no better than the box, as when they
+    /// leave as many leaves outside it or on its face, and are undone.
+    pub(crate) static LEAF_RECTANGLES_UNTAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test record: the seeds of `per_sector` boxes on this thread left out
     /// because the state they extend holds them already.
     pub(crate) static HELD_SEEDS_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+fn leaf_rectangles_untaken() -> bool {
+    LEAF_RECTANGLES_UNTAKEN.get()
+}
+
+#[cfg(not(test))]
+fn leaf_rectangles_untaken() -> bool {
+    false
+}
+
 
 /// Where the test switch [`UNTAKEN`] makes the `per_sector` masters check
 /// not taken, as when it leaves more leaves outside its box than the box
@@ -829,6 +844,73 @@ fn widened_by_leaves<'a, const N: usize>(
         propagate(sectors, &mut next, &routes.representative);
     }
     next
+}
+
+/// The L-shaped widening of a `per_sector` box for `leaves` outside it or on
+/// its faces (E5b, E6.4a): a rectangle of each leaf's own in its sector and
+/// their subsectors, seeded beside the box (extra seeds, as the `masters`
+/// check's) without raising its bounds. On an axis where the leaf lies
+/// outside its sector's bounds or on their face, the rectangle reaches one
+/// dot (rank) beyond the leaf, as [`widened_by_leaves`] grows the box; on
+/// the other axis it stays at the leaf's own value, instead of the sector's
+/// whole bound. [`widened_by_leaves`] grows every sector below a leaf to the
+/// leaf's dots at the sector's full rank: on `D2603::part0` its 72 outside
+/// leaves, every one with one dot and rank 0 or 1 in sectors of rank bound
+/// 3, need 9,238,175 equations that way. E5b's rectangles went one rank
+/// above the leaf as well (79,618 new seeds, 2,244,175 equations, 1,417 s to
+/// eliminate); at the leaf's own rank they take 15,030 new seeds and 629,475
+/// equations, and settle the same leaves (Diag E6: 137 s, 72 -> 5 leaves).
+/// Leaves of one sector share its rectangle, the most of each axis; a
+/// routed sector's rectangle goes to its representative and the
+/// representative's subsectors, as its bounds do ([`propagate`]). Returns
+/// the rectangle by sector, `None` where none grows.
+fn leaf_rectangles<'a, const N: usize>(
+    sectors: &[[bool; N]],
+    budgets: &Budgets,
+    index_of: &HashMap<[bool; N], usize>,
+    leaves: impl Iterator<Item = &'a [i16; N]>,
+    routes: Option<&Routes<'_, N>>,
+) -> Vec<Option<(usize, usize)>> {
+    // Grow `rectangle` to hold `need`; whether it changed.
+    fn grow(rectangle: &mut Option<(usize, usize)>, need: (usize, usize)) -> bool {
+        let next = match *rectangle {
+            Some((d, r)) => (d.max(need.0), r.max(need.1)),
+            None => need,
+        };
+        std::mem::replace(rectangle, Some(next)) != Some(next)
+    }
+    let mut rectangles: Vec<Option<(usize, usize)>> = vec![None; sectors.len()];
+    for p in leaves {
+        let (_, dots, rank) = weight(p);
+        let leaf = p.map(|n| n > 0);
+        let (d, r) = budgets[index_of[&leaf]];
+        let need_dots = if dots > d || (d > 0 && dots == d) { dots + 1 } else { dots };
+        let need_rank = if rank > r || (r > 0 && rank == r) { rank + 1 } else { rank };
+        for (index, sector) in sectors.iter().enumerate() {
+            if (0..N).all(|a| !sector[a] || leaf[a]) {
+                grow(&mut rectangles[index], (need_dots, need_rank));
+            }
+        }
+    }
+    if let Some(routes) = routes {
+        loop {
+            let mut changed = false;
+            for index in 0..sectors.len() {
+                let (Some(rep), Some(bound)) = (routes.representative.get(&sectors[index]), rectangles[index]) else {
+                    continue;
+                };
+                for (other, sector) in sectors.iter().enumerate() {
+                    if (0..N).all(|a| !sector[a] || rep[a]) {
+                        changed |= grow(&mut rectangles[other], bound);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    rectangles
 }
 
 /// Raise the representative of every routed sector, and its subsectors, to
@@ -4337,7 +4419,15 @@ pub(super) fn reduce<const N: usize>(
         (dots, rank)
     };
     let mut started_all = None;
-    loop {
+    // `per_sector`: the leaf rectangles taken ([`leaf_rectangles`]): their
+    // seeds, and the leaves outside the box (or on its face) before and
+    // after each.
+    let mut leaf_widened: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // With `masters`: the leaves outside the box or on its face that taken
+    // leaf rectangles checked ([`leaf_rectangles`]): kept as masters if they
+    // are leaves at the end, as the `masters` check's leaves inside the box.
+    let mut rect_masters: HashSet<[i16; N]> = HashSet::new();
+    'boxes: loop {
         let started = Instant::now();
         let started_all = *started_all.get_or_insert(started);
         if let Some(routes) = routes {
@@ -4370,8 +4460,8 @@ pub(super) fn reduce<const N: usize>(
         };
         // None the state has eliminated already: `previous` leaves out only
         // the bounds it holds whole, not the seeds beside them (a `masters`
-        // check's, of this call or of the call that kept the box), whose rows
-        // a second time would only reduce to zero (E5b).
+        // check's or leaf rectangles' of this call, or of the call that kept
+        // the box), whose rows a second time would only reduce to zero (E5b).
         if per_sector
             && let Some(state) = owned.as_ref()
             && !state.seeds.is_empty()
@@ -4882,11 +4972,13 @@ pub(super) fn reduce<const N: usize>(
             // the dot check adds no seed to the box, its leaves are those
             // before it, and only the rank-1 check tells them apart.)
             let rank1_leaves: Option<HashSet<[i16; N]>> = dot_leaves.is_some().then(|| leaf_powers.iter().copied().collect());
+            // Leaves leaf rectangles checked (outside the box) too, if the
+            // check leaves them as well.
             let masters: HashSet<[i16; N]> = dot_leaves
                 .as_deref()
                 .unwrap_or(&leaf_powers)
                 .iter()
-                .filter(|p| is_settled(p, Some(&before)))
+                .filter(|p| is_settled(p, Some(&before)) || (rect_masters.contains(*p) && before.contains(*p)))
                 .filter(|p| rank1_leaves.as_ref().is_none_or(|leaves| leaves.contains(*p)))
                 .copied()
                 .collect();
@@ -4917,7 +5009,11 @@ pub(super) fn reduce<const N: usize>(
             boundary = boundary_in(&pre.budgets, &leaf_powers);
             verified = Some(masters);
         }
-        if checked.is_none() && !(outside.is_empty() && boundary.is_empty()) && widenings < options.widenings {
+        while checked.is_none() && !(outside.is_empty() && boundary.is_empty()) && widenings < options.widenings {
+            // Leaves leaf rectangles checked need no widening (below).
+            if per_sector && outside.iter().chain(&boundary).all(|p| rect_masters.contains(p)) {
+                break;
+            }
             // Counted as it will be eliminated, with its routes
             // ([`widened_by_leaves`]).
             let next = if per_sector {
@@ -4950,7 +5046,9 @@ pub(super) fn reduce<const N: usize>(
                 ))?;
                 widenings += 1;
                 budgets = next;
-                continue;
+                // The leaves are judged by the widened box again.
+                rect_masters.clear();
+                continue 'boxes;
             }
             emit(format!(
                 "envelope not widened from dots <= {seed_dots}, rank <= {seed_rank}: the next box has {equations} equations, above max_equations = {}; {} leaves outside the box and {} on its face go to the level loop{}",
@@ -4959,6 +5057,133 @@ pub(super) fn reduce<const N: usize>(
                 boundary.len(),
                 weight_histogram(&outside),
             ))?;
+            if !per_sector {
+                break;
+            }
+            // E5b, E6.4a: the L-shaped widening ([`leaf_rectangles`]): each
+            // leaf outside the box or on its face, and not checked by an
+            // earlier round, gets a rectangle of its own in its sector and
+            // their subsectors, one dot (rank) beyond it where it lies
+            // outside or on a face, at its own rank (dots) otherwise, seeded
+            // beside the box. The box's
+            // bounds stay: every leaf is still judged by them. A leaf outside
+            // the box or on its face that was a leaf before the rectangles,
+            // still is one after them, and lies inside its sector's
+            // rectangle and off its faces (`settled` by the rectangle) has
+            // its check as a leaf inside the box has the `masters` check's
+            // (one dot above it at its own rank, in its sector and their
+            // subsectors): with `masters` it may be kept as a master; every
+            // other leaf outside the box or on its face goes to the level
+            // loop. (On the sunrises, the leaves outside a box below their
+            // dots are the family's dotted masters, which no rectangle
+            // reduces.) Taken only if fewer leaves then go to the level loop
+            // than before, new ones counted too (the `masters` check's rows
+            // traded 72 outside leaves of `D2603::part0` for 104); otherwise
+            // its rows are undone ([`IncrementalEnvelope::rollback`]) and the
+            // box stands. Seeds the state holds already are not added again.
+            let state = owned.as_mut().expect("a per_sector box extends its state");
+            // A leaf may lie both outside the box and on its face.
+            let open: Vec<[i16; N]> = outside
+                .iter()
+                .chain(&boundary)
+                .filter(|p| !rect_masters.contains(*p))
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let before = open.len();
+            let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
+            let have: HashSet<[i16; N]> = state.seeds.iter().copied().collect();
+            let previous: Vec<Option<(usize, usize)>> = budgets.iter().map(|b| Some(*b)).collect();
+            let mut note: Option<String> = None;
+            let mut taken: Option<(String, Vec<[i16; N]>, HashSet<[i16; N]>, usize)> = None;
+            'rectangles: {
+                let rectangles = leaf_rectangles(sectors, &budgets, &index_of, open.iter(), routes);
+                let bounds: Budgets = rectangles.iter().zip(&budgets).map(|(r, b)| r.unwrap_or(*b)).collect();
+                let extra: Vec<[i16; N]> = self::seeds(sectors, &bounds, Some(previous.as_slice()), &seeded)
+                    .into_iter()
+                    .filter(|s| !have.contains(s))
+                    .collect();
+                if extra.is_empty() {
+                    break 'rectangles;
+                }
+                let count = extra.len();
+                let grown = rectangles
+                    .iter()
+                    .zip(&budgets)
+                    .filter(|(r, b)| r.is_some_and(|r| r.0 > b.0 || r.1 > b.1))
+                    .count();
+                let equations = (state.seeds.len() + count) as u128 * templates;
+                if equations > options.max_equations as u128 {
+                    note = Some(format!("{count} seeds in {grown} sectors, {equations} equations, above max_equations"));
+                    break 'rectangles;
+                }
+                let mark = state.mark();
+                let begun = Instant::now();
+                let extended = state.extend(&cx, extra, &wanted)?;
+                extensions += 1;
+                if let Err(reason) = extended {
+                    state.rollback(mark);
+                    note = Some(format!("{count} seeds in {grown} sectors declined ({reason})"));
+                    break 'rectangles;
+                }
+                let leaves = leaves_of(state);
+                let (out, face) = (outside_of(&leaves), boundary_of(&leaves));
+                // Checked by the rectangles: by this round's, or kept from an
+                // earlier round's and still a leaf.
+                let checked_here: HashSet<[i16; N]> = if options.masters {
+                    out.iter()
+                        .chain(&face)
+                        .filter(|p| {
+                            rect_masters.contains(*p)
+                                || (known.contains(*p)
+                                    && rectangles[index_of[&p.map(|n| n > 0)]].is_some_and(|rectangle| {
+                                        settled(p, rectangle, routed_leaf(p), None)
+                                    }))
+                        })
+                        .copied()
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                let after = out.iter().chain(&face).filter(|p| !checked_here.contains(*p)).collect::<HashSet<_>>().len();
+                let text = format!(
+                    "at the leaves' own rank: {count} seeds in {grown} sectors, {equations} equations; {} -> {} leaves outside the box, {} -> {} on its face, {} of them checked by their rectangles; {before} -> {after} go to the level loop ({:.1} s)",
+                    outside.len(),
+                    out.len(),
+                    boundary.len(),
+                    face.len(),
+                    checked_here.len(),
+                    begun.elapsed().as_secs_f64()
+                );
+                if after < before && !leaf_rectangles_untaken() {
+                    taken = Some((text, leaves, checked_here, count));
+                    break 'rectangles;
+                }
+                state.rollback(mark);
+                note = Some(format!("{text}, undone"));
+            }
+            let Some((text, leaves, checked_here, count)) = taken else {
+                if let Some(note) = note {
+                    emit(format!(
+                        "envelope: leaf rectangles not taken from dots <= {seed_dots}, rank <= {seed_rank}: {note}; the box stands"
+                    ))?;
+                }
+                break;
+            };
+            leaf_powers = leaves;
+            outside = outside_of(&leaf_powers);
+            boundary = boundary_of(&leaf_powers);
+            rect_masters = checked_here;
+            let open_after = outside.iter().chain(&boundary).filter(|p| !rect_masters.contains(*p)).collect::<HashSet<_>>().len();
+            leaf_widened.push((count, before, open_after, rect_masters.len()));
+            emit(format!(
+                "envelope widened by leaf rectangles from dots <= {seed_dots}, rank <= {seed_rank}, its bounds kept: {text}"
+            ))?;
+            widenings += 1;
         }
         // A leaf is kept as a master only if one more dot does not reduce it
         // either: derivatives add dots, and a leaf a larger box reduces would
@@ -4978,7 +5203,8 @@ pub(super) fn reduce<const N: usize>(
             // dots than its sector's bound already has its check rectangle
             // in the box; one on the dots face (which is kept only if this
             // check passes) adds the seeds of its sector one dot up, at no
-            // more than its own rank. Leaves outside the box are never kept.
+            // more than its own rank. Leaves outside the box are kept only if
+            // leaf rectangles checked them (above).
             let mut next = budgets.clone();
             let mut rectangles = budgets.clone();
             let mut grown = HashSet::new();
@@ -5193,8 +5419,11 @@ pub(super) fn reduce<const N: usize>(
                 && untaken(outside.len(), pre.outside, true)
             {
                 let before: HashSet<[i16; N]> = pre.leaves.iter().copied().collect();
-                let masters: HashSet<[i16; N]> =
-                    leaf_powers.iter().filter(|p| is_settled(p, Some(&before))).copied().collect();
+                let masters: HashSet<[i16; N]> = leaf_powers
+                    .iter()
+                    .filter(|p| is_settled(p, Some(&before)) || (rect_masters.contains(*p) && before.contains(*p)))
+                    .copied()
+                    .collect();
                 emit(format!(
                     "envelope: masters check not taken: {} leaves lie outside its box, {} lay outside the box before it; the check is undone, and {} of the {} leaves before it are kept as masters",
                     outside.len(),
@@ -5259,7 +5488,7 @@ pub(super) fn reduce<const N: usize>(
             Some(masters) => leaf_powers.iter().filter(|p| masters.contains(*p)).copied().collect(),
             None => leaf_powers
                 .iter()
-                .filter(|p| is_settled(p, rank1_checked.as_ref().or(checked.as_ref())))
+                .filter(|p| is_settled(p, rank1_checked.as_ref().or(checked.as_ref())) || rect_masters.contains(*p))
                 .copied()
                 .collect(),
         };
@@ -5320,6 +5549,15 @@ pub(super) fn reduce<const N: usize>(
         );
         if let Some(note) = &rank1_note {
             let _ = write!(summary, "; {note}");
+        }
+        if !leaf_widened.is_empty() {
+            let rounds: Vec<String> = leaf_widened
+                .iter()
+                .map(|(seeds, before, after, checked)| {
+                    format!("{seeds} seeds, {before} -> {after} leaves outside the box or on its face for the level loop, {checked} checked by their rectangles")
+                })
+                .collect();
+            let _ = write!(summary, "; widened by leaf rectangles ({})", rounds.join("; "));
         }
         if let (Some(masters), Some(pre)) = (&verified, &pre_check) {
             let _ = write!(
@@ -9573,6 +9811,197 @@ mod tests {
         let ranked = widened_by_leaves(&sectors, &budgets, &index_of, [[1i16, 1, 0, -1]].iter(), Some(&routes));
         assert_eq!(ranked, vec![(1, 2), (1, 2), (1, 2), (1, 2), (0, 1)]);
     }
+
+    /// E5b, E6.4a: the L-shaped widening's rectangles ([`leaf_rectangles`]).
+    /// A leaf on the dots face of its sector takes one dot beyond it at its
+    /// own rank (not one rank above it), in its sector and their subsectors,
+    /// inside the box [`widened_by_leaves`] grows them to (at the sectors'
+    /// whole rank); a leaf on the rank face takes one rank beyond it at its
+    /// own dots, and one beyond the rank bound one rank beyond it; leaves of
+    /// one sector share the
+    /// most of each axis; a sector above no leaf takes none; and a routed
+    /// sector's rectangle goes to its representative and the
+    /// representative's subsectors, as [`propagate`] carries bounds.
+    #[test]
+    fn leaf_rectangles_reach_one_dot_beyond_each_leaf_at_its_own_rank() {
+        let leaf_sector = [true, true, false, false];
+        let (left, routed, representative, above) =
+            ([true, false, false, false], [false, true, false, false], [false, false, true, false], [false, false, true, true]);
+        let sectors = vec![leaf_sector, left, routed, representative, above];
+        let index_of: HashMap<[bool; 4], usize> = sectors.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+        let budgets: Budgets = vec![(1, 3), (1, 3), (1, 3), (0, 3), (0, 1)];
+        let below = |r: (usize, usize)| vec![Some(r), Some(r), Some(r), None, None];
+        let rectangles = |leaves: &[[i16; 4]], routes: Option<&Routes<'_, 4>>| {
+            leaf_rectangles(&sectors, &budgets, &index_of, leaves.iter(), routes)
+        };
+        // On the dots face of its sector, at rank 0: one dot beyond, rank 0.
+        let dotted = [2i16, 1, 0, 0];
+        assert_eq!(rectangles(&[dotted], None), below((2, 0)));
+        let full = widened_by_leaves(&sectors, &budgets, &index_of, [dotted].iter(), None);
+        assert_eq!(full, vec![(2, 3), (2, 3), (2, 3), (0, 3), (0, 1)]);
+        // On the rank face, inside the dots: one rank beyond, at its dots.
+        let ranked = [1i16, 1, -2, -1];
+        assert_eq!(rectangles(&[ranked], None), below((0, 4)));
+        // Both leaves: the most of each axis.
+        assert_eq!(rectangles(&[dotted, ranked], None), below((2, 4)));
+        // Beyond the rank bound.
+        assert_eq!(rectangles(&[[1i16, 1, -4, 0]], None), below((0, 5)));
+        // Inside the rank bound at rank 1: its own rank, not one above.
+        assert_eq!(rectangles(&[[2i16, 1, -1, 0]], None), below((2, 1)));
+        // `routed` onto `representative`: the representative takes the
+        // routed sector's rectangle; `above` lies below neither.
+        let route = |_: &[i16; 4], _: &IntegralOrder<4>| -> Option<Vec<([i16; 4], Coefficient)>> { None };
+        let routes = Routes {
+            representative: HashMap::from([(routed, representative)]),
+            route: &route,
+            identity: [3; 32],
+        };
+        assert_eq!(
+            rectangles(&[dotted], Some(&routes)),
+            vec![Some((2, 0)), Some((2, 0)), Some((2, 0)), Some((2, 0)), None]
+        );
+        // The rectangles' seeds beside the box lie inside the widened box.
+        let seeded = vec![true; sectors.len()];
+        let previous: Vec<Option<(usize, usize)>> = budgets.iter().map(|b| Some(*b)).collect();
+        let bounds: Budgets = rectangles(&[dotted], None).iter().zip(&budgets).map(|(r, b)| r.unwrap_or(*b)).collect();
+        let beside: HashSet<[i16; 4]> = seeds(&sectors, &bounds, Some(previous.as_slice()), &seeded).into_iter().collect();
+        let widened: HashSet<[i16; 4]> = seeds(&sectors, &full, Some(previous.as_slice()), &seeded).into_iter().collect();
+        assert!(!beside.is_empty() && beside.is_subset(&widened) && beside.len() < widened.len(), "{beside:?}");
+        assert!(beside.iter().all(|s| weight(s).1 == 2 && weight(s).2 == 0), "{beside:?}");
+    }
+
+    /// E5b: a `per_sector` box whose widening (every sector below a leaf to
+    /// the leaf's dots at the sector's whole rank, [`widened_by_leaves`]) is
+    /// above `max_equations` takes leaf rectangles beside it
+    /// ([`leaf_rectangles`]), its bounds kept, if fewer leaves then go to the
+    /// level loop. On the sunrises the leaves outside a box below their dots
+    /// are the family's dotted masters, which no rectangle reduces: with
+    /// `masters` the rectangles check them (one dot above each, at its own
+    /// rank), so they are kept as masters and none goes to the
+    /// level loop. The call reduces as the closure does (so it keeps no
+    /// reducible leaf as a master), keeps more masters than the call that
+    /// never widens, and keeps the box with that call's held bounds, the
+    /// rectangles' seeds beside them and no seed twice. Without `masters`
+    /// as many leaves go to the level loop, and the rectangles are undone;
+    /// so are rectangles judged no better (the test switch
+    /// [`LEAF_RECTANGLES_UNTAKEN`]). Undone, the call reports and keeps the
+    /// box (seeds, rows, entries, unknowns, pivots, rules and leaves) as the
+    /// call that never widens does. Each call requests its targets only (so
+    /// that the dotted masters lie outside its box, not on its face, where
+    /// the `masters` check would check them) and is compared with the
+    /// closure. Each run is at its own epsilon; of target sets on the two
+    /// massive sunrises, the first whose rectangles are taken is tested (one
+    /// must).
+    #[test]
+    fn leaf_rectangles_widen_a_box_the_equation_bound_holds_or_are_undone() {
+        use crate::Integral;
+        let options = |max_equations: usize, widenings: u8, masters: bool| EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings,
+            max_equations,
+            masters,
+            per_sector: true,
+            ..Default::default()
+        };
+        let number_after = |line: &str, prefix: &str| -> usize {
+            let rest = &line[line.find(prefix).unwrap_or_else(|| panic!("{prefix:?} in {line}")) + prefix.len()..];
+            rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        };
+        let number_before = |line: &str, suffix: &str| -> usize {
+            let head = &line[..line.find(suffix).unwrap_or_else(|| panic!("{suffix:?} in {line}"))];
+            head.rsplit(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        };
+        // The summary up to its timings: the box, its rules and its leaves.
+        let shape = |round: &Round| round.summary().split("; elimination").next().unwrap_or_default().to_string();
+        let kept = |round: &Round| {
+            round
+                .stages
+                .iter()
+                .filter_map(|s| s.strip_prefix("envelope: ")?.split_once(" leaves inside its box kept as masters")?.0.parse::<usize>().ok())
+                .sum::<usize>()
+        };
+        let undone = |round: &Round| {
+            round.stages.iter().any(|s| {
+                s.starts_with("envelope: leaf rectangles not taken from ") && s.contains(", undone") && s.ends_with("; the box stands")
+            })
+        };
+        let mut tested = 0;
+        'families: for (f, family) in [level_sunrise(), rank1_sunrise()].iter().enumerate() {
+            for (c, targets) in LEAF_RECTANGLE_CANDIDATES.iter().enumerate() {
+                let targets: Vec<Integral> = targets.iter().map(|t| Integral(t.to_vec())).collect();
+                let at = |k: i64| Rational::from((1, 3501 + 80 * f as i64 + 8 * c as i64 + k));
+                let plain = targets_round(family, &targets, &at(0), options(3_000_000, 2, true));
+                let Some(line) = plain.stages.iter().find(|s| s.starts_with("envelope widened from")) else {
+                    continue;
+                };
+                let bound = number_after(line, "the next box has ") - 1;
+                let taken = targets_round(family, &targets, &at(1), options(bound, 2, true));
+                let Some(widened) = taken.stages.iter().find(|s| s.starts_with("envelope widened by leaf rectangles from ")) else {
+                    continue;
+                };
+                assert!(
+                    taken.stages.iter().any(|s| s.starts_with("envelope not widened from ")
+                        && s.contains(&format!("above max_equations = {bound}"))),
+                    "{:?}",
+                    taken.stages
+                );
+                assert!(widened.contains(", its bounds kept: at "), "{widened}");
+                let note = widened.split(" (after ").next().unwrap_or_default();
+                let (before, after) = (number_before(note, " -> "), number_after(note, " -> "));
+                let note_tail = &note[note.find(" of them checked by their rectangles; ").expect("the checked leaves")..];
+                let (open, left) = (number_before(note_tail, " -> "), number_after(note_tail, " -> "));
+                assert!(left < open, "{widened}");
+                assert!(number_before(note, " of them checked by their rectangles") > 0 && before >= after, "{widened}");
+                assert!(taken.summary().contains("; widened by leaf rectangles ("), "{}", taken.summary());
+                let unwidened = targets_round(family, &targets, &at(2), options(bound, 0, true));
+                assert!(kept(&taken) > kept(&unwidened), "{:?} against {:?}", taken.stages, unwidened.stages);
+                let kept_box = taken.stored.last().expect("a kept box");
+                let alone = unwidened.stored.last().expect("a kept box");
+                assert_eq!((kept_box.held_dots, kept_box.held_rank), (alone.held_dots, alone.held_rank), "{kept_box:?} {alone:?}");
+                assert!(kept_box.seeds > alone.seeds, "{kept_box:?} {alone:?}");
+                assert!(taken.stored.iter().all(|s| s.seeds == s.distinct), "{:?}", taken.stored);
+                // Judged no better: undone.
+                LEAF_RECTANGLES_UNTAKEN.set(true);
+                let faulted = targets_round(family, &targets, &at(3), options(bound, 2, true));
+                LEAF_RECTANGLES_UNTAKEN.set(false);
+                assert!(undone(&faulted), "{:?}", faulted.stages);
+                assert!(!faulted.summary().contains("widened by leaf rectangles"), "{}", faulted.summary());
+                assert_eq!(shape(&faulted), shape(&unwidened));
+                assert_eq!(faulted.stored, unwidened.stored);
+                assert_eq!(kept(&faulted), kept(&unwidened));
+                // Without `masters` no leaf is checked: undone.
+                let bare = targets_round(family, &targets, &at(4), options(bound, 2, false));
+                let bare_alone = targets_round(family, &targets, &at(5), options(bound, 0, false));
+                assert!(undone(&bare), "{:?}", bare.stages);
+                assert_eq!(shape(&bare), shape(&bare_alone));
+                assert_eq!(bare.stored, bare_alone.stored);
+                tested += 1;
+                break 'families;
+            }
+        }
+        assert_eq!(tested, 1, "no target set takes leaf rectangles");
+    }
+
+    /// A `per_sector` round at `epsilon` requesting `targets` only, which
+    /// must reduce them as the closure does.
+    fn targets_round(family: &crate::IntegralFamily, targets: &[crate::Integral], epsilon: &Rational, options: EnvelopeOptions) -> Round {
+        use crate::reduction::ReductionBackend as _;
+        let closure = crate::RustRedBackend::default()
+            .reduce_at_epsilon(family, targets, epsilon, &crate::RunContext::default())
+            .unwrap();
+        let round = envelope_round_options(family, targets, epsilon, options, false);
+        assert_reduces_like(&closure, &round.reduction, targets);
+        round
+    }
+
+    /// Target sets of [`leaf_rectangles_widen_a_box_the_equation_bound_holds_or_are_undone`].
+    const LEAF_RECTANGLE_CANDIDATES: &[&[[i16; 5]]] = &[
+        &[[1, 1, 1, -2, 0]],
+        &[[1, 1, 1, -1, -1]],
+        &[[1, 1, 1, -2, -1]],
+        &[[1, 1, 1, -1, 0]],
+    ];
 
     /// E5b: a `per_sector` box extending a state that holds seeds beside its
     /// bounds (a taken `masters` check's, kept with the box) adds only the
