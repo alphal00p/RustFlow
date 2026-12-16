@@ -468,10 +468,26 @@ than replaying every pivot exactly. It works as follows:
   bound (`with_helpers`, which the exact replays and the insertion of their
   rules share, so that concurrent envelope calls do not oversubscribe the
   fit's workers), never in a pool of its own. A call uses at most the workers
-  the reconstruction admitted, each with one dense lane accumulator. As many
-  helpers as are free start at once and more as threads come free while
-  work remains; a helper ends as soon as its queue is empty. Each target is then expanded onto the leaves its
-  pivot reaches through pivot tails. The cheap declines come first: the
+  the reconstruction admitted, each with one dense lane accumulator. Each
+  target is then expanded onto the leaves its pivot reaches through pivot
+  tails. A pass starts its helpers once (`reconstruct::Steps`): as many as
+  are free when it starts and more as threads come free while a heavy step
+  has work left, never more than the admitted workers less one. Its
+  formation depths and its expansion are steps of that one gang. The
+  calling thread opens a step once every row of the step before is formed,
+  and the helpers wait between steps, spinning for 50 µs and then asleep
+  on a condition variable. A depth below 200,000 formation work runs on the
+  calling thread alone while the helpers wait. A helper that finds no seat
+  in the pass's last step with seats stays until that step is done, so a
+  top-up never replaces it by one that finds no seat either. The helpers
+  end with the pass, so they are never parked across the serial work
+  between passes
+  (Thiele pushes, CRT, the verification's bookkeeping). Before, each heavy
+  depth started and joined threads of its own, about 9.5 ms a depth on the
+  loaded host (Diag E6), most of a pass on the boxes with 30 to 66 depths of
+  little work (D0247's `efdc98c98956`, D0471's `f92f844431bd`).
+  Cancellation, an error at a lane and a helper's panic stop the steps
+  between chunks of rows; the panic resumes on the calling thread. The cheap declines come first: the
   parameter count, a box without target pivots and the memory bound are
   checked before the program builds its exact route rows.
 * A discovery pass at eight random points finds the leaves each target reaches
@@ -852,7 +868,10 @@ column in the sector solver's order (bubble permutations included).
   of exact relations). The summary then adds `, k of the n unreached cases'
   balls overlap the ball of a case not taken whole (the union might reach
   them)` for the unreached cases whose balls share seeds with such a ball
-  (Review E4 L6). On `D2603` (run `D2603-e3`) the 8 searches that took
+  (Review E4 L6). That count compares every pair of cases' balls, so it is
+  taken only for searches of at most 64 cases (Review E5 L4); a larger
+  search says `, the overlaps of the k unreached cases' balls not counted
+  (more than 64 cases)` instead. On `D2603` (run `D2603-e3`) the 8 searches that took
   the union after a case was left unreached spent 1,245.8 s eliminating,
   809.9 s of it in one 25-case search of 285,400 rows, and reached no
   further case. When no case is reached, every case's whole ball is taken,

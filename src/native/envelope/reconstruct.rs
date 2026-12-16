@@ -10,8 +10,9 @@
 //! and their source rows) and replayed at many parameter points modulo
 //! 62-bit primes, eight points per pass in Montgomery arithmetic
 //! ([`Sampler`]: one pass runs the formation level by level on the caller's
-//! thread and helpers of the fit's shared bound, [`on_threads`], then
-//! expands every target onto its leaves). The [`Support`] is
+//! thread and helpers of the fit's shared bound, then expands every target
+//! onto its leaves, as the steps of one gang of threads started once per
+//! pass, [`Steps`] on [`on_gang`]). The [`Support`] is
 //! the leaves each target reaches with a nonzero value at eight random points
 //! (a discovery pass); a target reaching another leaf with a nonzero value at
 //! any later point, the verification's included, declines. Each
@@ -168,6 +169,21 @@ thread_local! {
     pub(super) static TEST_MEMORY_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Exact replays (`exact_pivots`) this thread's envelopes ran.
     pub(super) static EXACT_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The formation's inline bound ([`INLINE_WORK`]) on this thread.
+    pub(super) static TEST_INLINE_WORK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// A digest of every pass's lanes on this thread (the passes' leader).
+    pub(super) static PASS_DIGEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The fit's workers a reconstruction on this thread takes.
+    pub(super) static TEST_WORKERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The fit's workers of `cx`, or the tests' count on this thread.
+fn fit_workers<const N: usize>(cx: &Context<'_, N>) -> usize {
+    #[cfg(test)]
+    if let Some(workers) = TEST_WORKERS.with(|c| c.get()) {
+        return workers;
+    }
+    cx.workers
 }
 
 /// The most targets a probe pass expands.
@@ -1147,13 +1163,186 @@ impl TopUp for Alone {
 /// returns as soon as its queue is empty, so a helper never parks. A
 /// helper's panic is resumed here. Returns the helpers started.
 fn on_threads(threads: usize, workers: usize, body: &(dyn Fn(&dyn TopUp) + Sync)) -> usize {
+    let ((), started) = on_gang(threads, workers, body, |top| body(top));
+    started
+}
+
+/// [`on_threads`] with the calling thread's own body: `main` on the calling
+/// thread, `helper` on each helper; `main`'s result and the helpers started.
+/// The helpers must end once `main` has returned or unwound
+/// ([`with_helpers`]).
+fn on_gang<R>(
+    threads: usize,
+    workers: usize,
+    helper: &(dyn Fn(&dyn TopUp) + Sync),
+    main: impl FnOnce(&dyn TopUp) -> R,
+) -> (R, usize) {
     let threads = threads.min(workers.max(1));
     if threads <= 1 {
-        body(&Alone);
-        return 0;
+        return (main(&Alone), 0);
     }
-    let ((), started) = with_helpers(threads - 1, workers, "envelope-fp", &|_, top| body(top), |top| body(top));
-    started
+    with_helpers(threads - 1, workers, "envelope-fp", &|_, top| helper(top), main)
+}
+
+/// How long a thread waiting in [`Steps`] spins before it sleeps on a
+/// condition variable: a step's wake-up then costs a futex call.
+const SPIN: Duration = Duration::from_micros(50);
+
+/// The steps of one pass on one gang of threads (E6.2): its formation
+/// depths and its targets' expansion, in order, on the calling thread (the
+/// leader) and on helpers of the shared bound started once for the whole
+/// pass ([`on_gang`]), instead of a `std::thread::scope` per depth (Diag E6:
+/// about 9.5 ms a depth on the loaded host, most of an `efdc` or `f92f` pass
+/// of 30 to 66 depths, against about 0.05 s of CPU). Step `s` has `items[s]`
+/// items and takes at most `threads[s]` threads (`threads[s] - 1` helper
+/// seats); the leader opens a step once every item of the one before is
+/// done, so a step reads what the steps before it wrote. Helpers wait
+/// between steps (spinning for [`SPIN`], then asleep) and end with the
+/// pass: they are never parked across anything but the pass's own steps.
+/// Cancellation or an error (`Flags::stop`) and a helper's panic stop the
+/// steps; the leader ends them as it returns or unwinds.
+struct Steps<'s> {
+    items: &'s [usize],
+    threads: &'s [usize],
+    chunks: Vec<usize>,
+    next: Vec<AtomicUsize>,
+    done: Vec<AtomicUsize>,
+    seats: Vec<AtomicUsize>,
+    /// Steps opened so far.
+    opened: AtomicUsize,
+    /// No step opens any more.
+    ended: AtomicBool,
+    /// A helper panicked.
+    poisoned: AtomicBool,
+    lock: Mutex<()>,
+    /// Helpers sleep here until a step with seats opens or the steps end.
+    wake: std::sync::Condvar,
+    /// The leader sleeps here until a step's last item is done.
+    finished: std::sync::Condvar,
+}
+
+impl<'s> Steps<'s> {
+    fn new(items: &'s [usize], threads: &'s [usize]) -> Self {
+        let n = items.len();
+        Steps {
+            items,
+            threads,
+            chunks: items
+                .iter()
+                .zip(threads)
+                .map(|(&n, &t)| if t <= 1 { 256 } else { (n / (t * 16)).max(1) })
+                .collect(),
+            next: (0..n).map(|_| AtomicUsize::new(0)).collect(),
+            done: (0..n).map(|_| AtomicUsize::new(0)).collect(),
+            seats: threads.iter().map(|&t| AtomicUsize::new(t.saturating_sub(1))).collect(),
+            opened: AtomicUsize::new(0),
+            ended: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            wake: std::sync::Condvar::new(),
+            finished: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Wait until `ready`: spin for [`SPIN`], then sleep on `cv` (`ready`
+    /// is checked under the lock its notifiers take, so no wake-up is lost).
+    fn wait(&self, ready: &dyn Fn() -> bool, cv: &std::sync::Condvar) {
+        let started = Instant::now();
+        let mut spins = 0u32;
+        while !ready() {
+            spins = spins.wrapping_add(1);
+            if spins % 64 != 0 || started.elapsed() < SPIN {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+            while !ready() {
+                guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+            }
+            return;
+        }
+    }
+
+    fn notify(&self, cv: &std::sync::Condvar) {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        cv.notify_all();
+    }
+
+    fn stopped(&self, flags: &Flags) -> bool {
+        flags.stop.load(Atomic::Acquire) || self.poisoned.load(Atomic::Acquire) || self.ended.load(Atomic::Acquire)
+    }
+
+    /// Take one of step `s`'s helper seats.
+    fn seat(&self, s: usize) -> bool {
+        self.seats[s].fetch_update(Atomic::AcqRel, Atomic::Acquire, |left| left.checked_sub(1)).is_ok()
+    }
+
+    /// Items of step `s` until none is left or the steps stop, a chunk at a
+    /// time, checking for cancellation before each (`acc` taken from the
+    /// sampler at the first chunk).
+    fn work<const N: usize>(
+        &self,
+        s: usize,
+        acc: &mut Option<LaneAcc>,
+        top: &dyn TopUp,
+        flags: &Flags,
+        sampler: &Sampler<'_, N>,
+        f: &(dyn Fn(&mut LaneAcc, usize, usize) + Sync),
+    ) {
+        let (n, chunk) = (self.items[s], self.chunks[s]);
+        while !self.stopped(flags) {
+            let start = self.next[s].fetch_add(chunk, Atomic::Relaxed);
+            if start >= n {
+                break;
+            }
+            if start + chunk < n && self.threads[s] > 1 {
+                top.top_up();
+            }
+            if let Err(error) = (sampler.check)() {
+                flags.fail(error);
+                self.notify(&self.finished);
+                break;
+            }
+            let end = (start + chunk).min(n);
+            let acc = acc.get_or_insert_with(|| sampler.take());
+            for i in start..end {
+                f(acc, s, i);
+            }
+            if self.done[s].fetch_add(end - start, Atomic::AcqRel) + (end - start) == n {
+                self.notify(&self.finished);
+            }
+        }
+        // Stopped by whatever set the flag: the leader stops waiting for the
+        // step's items left undone.
+        if flags.stop.load(Atomic::Acquire) {
+            self.notify(&self.finished);
+        }
+    }
+}
+
+/// Ends a [`Steps`] when its leader returns or unwinds.
+struct EndSteps<'a, 's>(&'a Steps<'s>);
+
+impl Drop for EndSteps<'_, '_> {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Atomic::Release);
+        self.0.notify(&self.0.wake);
+        self.0.notify(&self.0.finished);
+    }
+}
+
+/// Stops a [`Steps`] when a helper unwinds, so that its leader stops
+/// waiting for the helper's items (the panic then resumes in the leader's
+/// [`with_helpers`]).
+struct PoisonSteps<'a, 's>(&'a Steps<'s>);
+
+impl Drop for PoisonSteps<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.poisoned.store(true, Atomic::Release);
+            self.0.notify(&self.0.finished);
+        }
+    }
 }
 
 /// `f(i)` for `i in 0..n` on up to `workers` threads ([`on_threads`]),
@@ -1706,9 +1895,9 @@ struct Buffers {
     out: Vec<Lane>,
 }
 
-/// Replays a program at eight points per pass on scoped worker threads:
-/// the formation depth by depth (the rows of one depth in parallel), then
-/// the targets' expansions in parallel.
+/// Replays a program at eight points per pass on one gang of scoped worker
+/// threads ([`Steps`]): the formation depth by depth (the rows of one depth
+/// in parallel), then the targets' expansions in parallel.
 struct Sampler<'a, const N: usize> {
     program: &'a Program,
     support: &'a Support,
@@ -1725,6 +1914,15 @@ struct Sampler<'a, const N: usize> {
 /// A depth with less work than this is formed on the calling thread.
 const INLINE_WORK: u64 = 200_000;
 
+/// [`INLINE_WORK`], or the tests' bound on this thread.
+fn inline_work() -> u64 {
+    #[cfg(test)]
+    if let Some(work) = TEST_INLINE_WORK.with(|c| c.get()) {
+        return work;
+    }
+    INLINE_WORK
+}
+
 impl<'a, const N: usize> Sampler<'a, N> {
     fn take(&self) -> LaneAcc {
         self.accs
@@ -1737,55 +1935,126 @@ impl<'a, const N: usize> Sampler<'a, N> {
         self.accs.lock().unwrap_or_else(|p| p.into_inner()).push(acc);
     }
 
-    /// `f(acc, i)` for `i in 0..n` on up to `threads` threads
-    /// ([`on_threads`], within the admitted workers: the calling thread
-    /// alone for one), checking for cancellation before every chunk, until
-    /// `flags` stop. Each thread holds one lane accumulator while it works.
+    /// `f(acc, i)` for `i in 0..n` on up to `threads` threads: one step
+    /// ([`Sampler::steps`]).
+    #[cfg(test)]
     fn run(&self, n: usize, threads: usize, flags: &Flags, f: &(dyn Fn(&mut LaneAcc, usize) + Sync)) {
-        let threads = threads.clamp(1, n.max(1));
-        let chunk = if threads == 1 { 256 } else { (n / (threads * 16)).max(1) };
-        let next = AtomicUsize::new(0);
-        let started = on_threads(threads, self.workers, &|top| {
-            if next.load(Atomic::Relaxed) >= n {
-                return;
-            }
-            let mut acc = self.take();
-            while !flags.stop.load(Atomic::Acquire) {
-                let start = next.fetch_add(chunk, Atomic::Relaxed);
-                if start >= n {
-                    break;
-                }
-                if start + chunk < n {
-                    top.top_up();
-                }
-                if let Err(error) = (self.check)() {
-                    flags.fail(error);
-                    break;
-                }
-                for i in start..(start + chunk).min(n) {
-                    f(&mut acc, i);
-                }
-            }
-            self.put(acc);
-        });
-        self.helpers.fetch_max(started, Atomic::AcqRel);
+        self.steps(&[n], &[threads], flags, &|acc, _, i| f(acc, i));
     }
 
-    /// Form the pivots of the positions `needed` (all if none) at `points`
-    /// (at most [`LANES`], parameters by index, canonical modulo the prime)
-    /// into `values`; what went wrong at a lane is in `flags`.
-    fn formation(
+    /// `f(acc, s, i)` for every item `i < items[s]` of every step `s`, in
+    /// order, step `s` on at most `threads[s]` threads (within the admitted
+    /// workers), every item of a step done before the next step starts
+    /// ([`Steps`]: one gang of threads for all of them), checking for
+    /// cancellation before every chunk, until `flags` stop. Each thread holds
+    /// at most one lane accumulator. Returns when each step that opened did.
+    fn steps(
         &self,
-        pd: &PrimeData,
-        values: &mut [Lane],
-        points: &[[u64; 2]],
+        items: &[usize],
+        threads: &[usize],
         flags: &Flags,
-        needed: Option<&[bool]>,
-    ) -> Result<()> {
+        f: &(dyn Fn(&mut LaneAcc, usize, usize) + Sync),
+    ) -> Vec<Instant> {
+        let workers = self.workers.max(1);
+        let threads: Vec<usize> = threads.iter().zip(items).map(|(&t, &n)| t.clamp(1, n.max(1)).min(workers)).collect();
+        let steps = Steps::new(items, &threads);
+        let most = threads.iter().copied().max().unwrap_or(1);
+        let helper = |top: &dyn TopUp| {
+            let _poison = PoisonSteps(&steps);
+            let mut acc = None;
+            let mut from = steps.opened.load(Atomic::Acquire).saturating_sub(1);
+            // The last step this helper found no seat in, if it worked none
+            // after it.
+            let mut seatless = None;
+            while let Some(next) = (from..items.len()).find(|&s| threads[s] > 1) {
+                steps.wait(
+                    &|| steps.opened.load(Atomic::Acquire) > next || steps.ended.load(Atomic::Acquire),
+                    &steps.wake,
+                );
+                let opened = steps.opened.load(Atomic::Acquire);
+                if opened <= next {
+                    seatless = None;
+                    break;
+                }
+                // The steps before the current one are done.
+                let s = opened - 1;
+                if threads[s] > 1 && steps.seat(s) {
+                    steps.work(s, &mut acc, top, flags, self, f);
+                    seatless = None;
+                } else {
+                    seatless = Some(s);
+                }
+                from = s + 1;
+            }
+            // No seat in the last step with seats: stay until it is done, so
+            // that a top-up while it runs finds this helper alive rather than
+            // replacing it with one that finds no seat either.
+            if let Some(s) = seatless {
+                steps.wait(&|| steps.done[s].load(Atomic::Acquire) >= items[s] || steps.stopped(flags), &steps.finished);
+            }
+            if let Some(acc) = acc {
+                self.put(acc);
+            }
+        };
+        let (opened_at, started) = on_gang(most, workers, &helper, |top| {
+            let end = EndSteps(&steps);
+            let mut opened_at = Vec::with_capacity(items.len());
+            let mut acc = None;
+            for s in 0..items.len() {
+                if flags.stop.load(Atomic::Acquire) || steps.poisoned.load(Atomic::Acquire) {
+                    break;
+                }
+                steps.opened.store(s + 1, Atomic::Release);
+                opened_at.push(Instant::now());
+                if threads[s] > 1 {
+                    steps.notify(&steps.wake);
+                    top.top_up();
+                }
+                steps.work(s, &mut acc, top, flags, self, f);
+                steps.wait(
+                    &|| {
+                        steps.done[s].load(Atomic::Acquire) >= items[s]
+                            || flags.stop.load(Atomic::Acquire)
+                            || steps.poisoned.load(Atomic::Acquire)
+                    },
+                    &steps.finished,
+                );
+            }
+            drop(end);
+            if let Some(acc) = acc {
+                self.put(acc);
+            }
+            opened_at
+        });
+        self.helpers.fetch_max(started, Atomic::AcqRel);
+        opened_at
+    }
+
+    /// The formation's steps: by depth, its rows and the threads it takes
+    /// (the calling thread alone below [`INLINE_WORK`]).
+    fn formation_steps(&self) -> (Vec<usize>, Vec<usize>) {
+        let program = self.program;
+        let items = program.levels.iter().map(Vec::len).collect();
+        let threads = program
+            .level_work
+            .iter()
+            .map(|&work| {
+                if work < inline_work() {
+                    1
+                } else {
+                    self.workers.min(work.div_ceil((inline_work() / 2).max(1)) as usize)
+                }
+            })
+            .collect();
+        (items, threads)
+    }
+
+    /// The parameter powers by lane at `points` (at most [`LANES`],
+    /// parameters by index, canonical modulo the prime), Montgomery form.
+    fn powers(&self, pd: &PrimeData, points: &[[u64; 2]]) -> Vec<Vec<Lane>> {
         assert!(!points.is_empty() && points.len() <= LANES);
         let m = pd.m;
-        // Parameter powers by lane.
-        let pw: Vec<Vec<Lane>> = (0..self.n_params)
+        (0..self.n_params)
             .map(|p| {
                 let base: Lane = std::array::from_fn(|lane| m.to(points[lane.min(points.len() - 1)][p]));
                 let mut table = vec![[m.one; LANES]];
@@ -1795,29 +2064,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
                 }
                 table
             })
-            .collect();
-        let program = self.program;
-        let values = Shared::new(values);
-        for (level, &work) in program.levels.iter().zip(&program.level_work) {
-            let threads = if work < INLINE_WORK {
-                1
-            } else {
-                self.workers.min(work.div_ceil(INLINE_WORK / 2) as usize)
-            };
-            self.run(level.len(), threads, flags, &|acc, i| {
-                let k = level[i] as usize;
-                if needed.is_none_or(|n| n[k]) {
-                    self.form(pd, &pw, k, acc, &values, flags);
-                }
-            });
-            if flags.stop.load(Atomic::Acquire) {
-                break;
-            }
-        }
-        match flags.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+            .collect()
     }
 
     /// The lanes of `points` whose formation did not fail.
@@ -1839,9 +2086,11 @@ impl<'a, const N: usize> Sampler<'a, N> {
     }
 
     /// Replay at `points`, forming the positions `needed` (all if none) and
-    /// expanding the targets of `expand` (all if none). A target reaching a
-    /// leaf outside its support makes the pass not generic unless `lenient`
-    /// (a test fault, so that only the verification catches it).
+    /// expanding the targets of `expand` (all if none): the formation's
+    /// depths, then the expansion, as the steps of one gang
+    /// ([`Sampler::steps`]). A target reaching a leaf outside its support
+    /// makes the pass not generic unless `lenient` (a test fault, so that
+    /// only the verification catches it).
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &self,
@@ -1854,41 +2103,69 @@ impl<'a, const N: usize> Sampler<'a, N> {
     ) -> Result<Pass> {
         let started = Instant::now();
         let flags = Flags::default();
-        self.formation(pd, &mut buffers.values, points, &flags, needed)?;
-        let form_secs = started.elapsed().as_secs_f64();
-        let good = Self::good(&flags, points.len());
+        let pw = self.powers(pd, points);
+        let (mut items, mut threads) = self.formation_steps();
+        let depths = items.len();
+        let support = self.support;
+        items.push(support.targets.len());
+        threads.push(self.workers);
         buffers.out.fill([0; LANES]);
-        {
+        let opened = {
             let values = Shared::new(&mut buffers.values);
             let out = Shared::new(&mut buffers.out);
-            let support = self.support;
-            self.run(support.targets.len(), self.workers, &flags, &|acc, t| {
-                if expand.is_none_or(|e| e[t]) {
-                    let range = support.start[t]..support.start[t + 1];
-                    let leaves = &support.leaves[range.clone()];
-                    // SAFETY: only target `t` writes its slots.
-                    let slots = unsafe { out.range_mut(range) };
-                    let mut cursor = 0usize;
-                    self.walk(pd, t, acc, &values, &mut |c, value| {
-                        while cursor < leaves.len() && (leaves[cursor] as usize) < c {
-                            cursor += 1;
-                        }
-                        if cursor < leaves.len() && leaves[cursor] as usize == c {
-                            slots[cursor] = value.map(|v| pd.m.from(v));
-                        } else if !lenient && (0..LANES).any(|lane| good & (1 << lane) != 0 && value[lane] != 0) {
-                            flags.off_support.store(true, Atomic::Release);
-                        }
-                    });
+            let program = self.program;
+            self.steps(&items, &threads, &flags, &|acc, s, i| {
+                if s < depths {
+                    let k = program.levels[s][i] as usize;
+                    if needed.is_none_or(|n| n[k]) {
+                        self.form(pd, &pw, k, acc, &values, &flags);
+                    }
+                    return;
                 }
-            });
-        }
+                let t = i;
+                if expand.is_some_and(|e| !e[t]) {
+                    return;
+                }
+                // Every depth is done: the failed lanes are final.
+                let good = Self::good(&flags, points.len());
+                let range = support.start[t]..support.start[t + 1];
+                let leaves = &support.leaves[range.clone()];
+                // SAFETY: only target `t` writes its slots.
+                let slots = unsafe { out.range_mut(range) };
+                let mut cursor = 0usize;
+                self.walk(pd, t, acc, &values, &mut |c, value| {
+                    while cursor < leaves.len() && (leaves[cursor] as usize) < c {
+                        cursor += 1;
+                    }
+                    if cursor < leaves.len() && leaves[cursor] as usize == c {
+                        slots[cursor] = value.map(|v| pd.m.from(v));
+                    } else if !lenient && (0..LANES).any(|lane| good & (1 << lane) != 0 && value[lane] != 0) {
+                        flags.off_support.store(true, Atomic::Release);
+                    }
+                });
+            })
+        };
         if let Some(error) = flags.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
             return Err(error);
         }
+        let form_secs = opened.get(depths).map_or_else(|| started.elapsed(), |at| at.duration_since(started)).as_secs_f64();
+        let good = Self::good(&flags, points.len());
         let nongeneric = Self::nongeneric(&flags, good);
         let lanes = (0..points.len())
             .map(|lane| (good & (1 << lane) != 0).then(|| buffers.out.iter().map(|v| v[lane]).collect()))
             .collect();
+        #[cfg(test)]
+        PASS_DIGEST.with(|d| {
+            let mut digest = d.get();
+            for lane in &lanes {
+                let lane: &Option<Vec<u64>> = lane;
+                for &v in lane.iter().flatten() {
+                    digest = (digest ^ v).wrapping_mul(0x0100_0000_01b3);
+                }
+                digest = digest.rotate_left(7) ^ u64::from(lane.is_none());
+            }
+            d.set(digest);
+        });
         Ok(Pass {
             lanes,
             nongeneric,
@@ -1900,7 +2177,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
     /// The leaves each target reaches with a nonzero value at a good lane of
     /// `points` (by column), and the pivot entries its expansion met, or why
     /// the formation is not generic there; forming the positions `needed`
-    /// (all if none).
+    /// (all if none). One gang, as [`Sampler::pass`].
     fn discover(
         &self,
         pd: &PrimeData,
@@ -1909,19 +2186,32 @@ impl<'a, const N: usize> Sampler<'a, N> {
         needed: Option<&[bool]>,
     ) -> Result<std::result::Result<Discovered, &'static str>> {
         let flags = Flags::default();
-        self.formation(pd, values, points, &flags, needed)?;
-        let good = Self::good(&flags, points.len());
-        if good == 0 {
-            return Ok(Err("the discovery pass failed at every point"));
-        }
+        let pw = self.powers(pd, points);
+        let (mut items, mut threads) = self.formation_steps();
+        let depths = items.len();
         let n = self.support.targets.len();
+        items.push(n);
+        threads.push(self.workers);
         let mut found: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut work = vec![0u64; n];
         {
             let values = Shared::new(values);
             let out = Shared::new(&mut found);
             let met = Shared::new(&mut work);
-            self.run(n, self.workers, &flags, &|acc, t| {
+            let program = self.program;
+            self.steps(&items, &threads, &flags, &|acc, s, i| {
+                if s < depths {
+                    let k = program.levels[s][i] as usize;
+                    if needed.is_none_or(|n| n[k]) {
+                        self.form(pd, &pw, k, acc, &values, &flags);
+                    }
+                    return;
+                }
+                let t = i;
+                let good = Self::good(&flags, points.len());
+                if good == 0 {
+                    return;
+                }
                 // SAFETY: only target `t` writes its list and its work.
                 let leaves = unsafe { &mut out.range_mut(t..t + 1)[0] };
                 let entries = self.walk(pd, t, acc, &values, &mut |c, value| {
@@ -1934,6 +2224,10 @@ impl<'a, const N: usize> Sampler<'a, N> {
         }
         if let Some(error) = flags.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
             return Err(error);
+        }
+        let good = Self::good(&flags, points.len());
+        if good == 0 {
+            return Ok(Err("the discovery pass failed at every point"));
         }
         Ok(match Self::nongeneric(&flags, good) {
             Some(reason) => Err(reason),
@@ -2017,8 +2311,8 @@ impl<'a, const N: usize> Sampler<'a, N> {
                 continue;
             }
             // SAFETY: position `u` is of a smaller depth: formed (written) by
-            // an earlier depth, whose threads have all been joined, and
-            // nothing writes it at this depth.
+            // an earlier step, every item of which was done before this one
+            // opened ([`Steps`]), and nothing writes it at this depth.
             let pivot = unsafe { values.range(s + 1..e) };
             for (&c, p) in program.cols[s + 1..e].iter().zip(pivot) {
                 let slot = &mut acc.vals[c as usize];
@@ -2110,8 +2404,9 @@ impl<'a, const N: usize> Sampler<'a, N> {
                 } else {
                     let (s, e) = (program.starts[k as usize], program.starts[k as usize + 1]);
                     met += (e - s - 1) as u64;
-                    // SAFETY: every depth has been formed and joined; no
-                    // thread writes the pivots' values while targets expand.
+                    // SAFETY: every depth's step is done before the targets'
+                    // step opens ([`Steps`]); no thread writes the pivots'
+                    // values while targets expand.
                     let pivot = unsafe { values.range(s + 1..e) };
                     for (&child, p) in program.cols[s + 1..e].iter().zip(pivot) {
                         let slot = &mut acc.vals[child as usize];
@@ -2761,9 +3056,10 @@ fn reconstruct<const N: usize>(
     let fixed = cols * (std::mem::size_of::<Lane>() + 4) + source_terms * 8;
     let per_worker = LaneAcc::bytes(unknowns);
     let room = (0.9 * ceiling as f64) as usize;
+    let fit = fit_workers(cx);
     let cost = Cost::new(
-        cx.workers,
-        structural_workers(cx.workers, fixed, per_worker, room),
+        fit,
+        structural_workers(fit, fixed, per_worker, room),
         work,
         structural_terms,
         state.structural_bytes(),
@@ -2794,7 +3090,7 @@ fn reconstruct<const N: usize>(
     // The workers admitted beside the process's resident memory: a runtime
     // safety net, at most the structural workers the passes are priced at.
     let rss = rss_bytes();
-    let mut workers = cx.workers.max(1);
+    let mut workers = fit.max(1);
     while workers > 1 && rss + fixed + workers * per_worker > room {
         workers -= 1;
     }
@@ -4441,6 +4737,202 @@ mod tests {
         }
         COUNT.store(0, Atomic::Release);
         super::super::HELPER_POOL.set(None);
+    }
+
+    /// A sampler over no program on `admitted` workers checking `check`.
+    fn bare_sampler<'a>(
+        program: &'a Program,
+        support: &'a Support,
+        admitted: usize,
+        check: &'a (dyn Fn() -> Result<()> + Sync),
+        helpers: &'a AtomicUsize,
+    ) -> Sampler<'a, 1> {
+        Sampler::<1> {
+            program,
+            support,
+            seeds: &[],
+            unknowns: 4,
+            workers: admitted,
+            n_params: 1,
+            check,
+            accs: Mutex::new(Vec::new()),
+            helpers,
+        }
+    }
+
+    /// E6.2: a pass's steps run on one gang of threads. Every item of a step
+    /// is done before any item of the next starts, a one-thread step runs on
+    /// the leader alone, the helpers (of a private count) start once for all
+    /// the steps, within the admitted workers, each holding at most one lane
+    /// accumulator, and every helper returns its thread.
+    #[test]
+    fn a_passes_steps_run_in_order_on_one_gang_within_the_admitted_workers() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        super::super::HELPER_POOL.set(Some((&COUNT, 64)));
+        let items = [700usize, 3, 1_500, 1, 40, 2_000, 0, 900];
+        let threads = [4usize, 1, 16, 1, 16, 16, 16, 3];
+        let leader = std::thread::current().id();
+        for admitted in [1usize, 2, 5] {
+            let (program, support) = (no_program(), Support::with_leaves(Vec::new(), Vec::new()));
+            let helpers = AtomicUsize::new(0);
+            let sampler = bare_sampler(&program, &support, admitted, &|| Ok(()), &helpers);
+            let done: Vec<AtomicUsize> = items.iter().map(|_| AtomicUsize::new(0)).collect();
+            let early = AtomicUsize::new(0);
+            let off_leader = AtomicUsize::new(0);
+            let sum = AtomicUsize::new(0);
+            let flags = Flags::default();
+            let opened = sampler.steps(&items, &threads, &flags, &|_, s, i| {
+                if s > 0 && done[s - 1].load(Atomic::Acquire) != items[s - 1] {
+                    early.fetch_add(1, Atomic::Relaxed);
+                }
+                if threads[s] == 1 && std::thread::current().id() != leader {
+                    off_leader.fetch_add(1, Atomic::Relaxed);
+                }
+                let until = Instant::now() + Duration::from_micros(5);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                sum.fetch_add(s * 10_000 + i, Atomic::Relaxed);
+                done[s].fetch_add(1, Atomic::AcqRel);
+            });
+            assert_eq!(opened.len(), items.len());
+            let want: usize = items.iter().enumerate().map(|(s, &n)| (0..n).map(|i| s * 10_000 + i).sum::<usize>()).sum();
+            assert_eq!(sum.load(Atomic::Acquire), want, "{admitted} admitted");
+            for (s, d) in done.iter().enumerate() {
+                assert_eq!(d.load(Atomic::Acquire), items[s], "step {s}, {admitted} admitted");
+            }
+            assert_eq!(early.load(Atomic::Acquire), 0, "an item started before the step before it was done");
+            assert_eq!(off_leader.load(Atomic::Acquire), 0, "a one-thread step ran off the leader");
+            // One gang: helpers started once for every step, within the
+            // admitted workers (a scope per depth would start them per step).
+            let started = helpers.load(Atomic::Acquire);
+            assert!(started < admitted, "{started} helpers started on {admitted} admitted workers");
+            let accs = sampler.accs.lock().unwrap().len();
+            assert!((1..=admitted).contains(&accs), "{accs} accumulators on {admitted} admitted workers");
+            assert_eq!(COUNT.load(Atomic::Acquire), 0, "every helper returned its thread");
+        }
+        super::super::HELPER_POOL.set(None);
+    }
+
+    /// E6.2: a cancellation between the gang's steps stops them: no later
+    /// step runs, the error is the cancellation, and every helper returns.
+    #[test]
+    fn a_cancelled_gang_stops_its_steps_and_returns_its_helpers() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        super::super::HELPER_POOL.set(Some((&COUNT, 64)));
+        let items = [400usize, 400, 400, 400];
+        let threads = [4usize, 4, 1, 4];
+        let (program, support) = (no_program(), Support::with_leaves(Vec::new(), Vec::new()));
+        let helpers = AtomicUsize::new(0);
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            // Cancelled from the second step's chunks on.
+            if checks.fetch_add(1, Atomic::AcqRel) >= 70 { Err(crate::Error::Cancelled) } else { Ok(()) }
+        };
+        let sampler = bare_sampler(&program, &support, 4, &check, &helpers);
+        let ran: Vec<AtomicUsize> = items.iter().map(|_| AtomicUsize::new(0)).collect();
+        let flags = Flags::default();
+        let opened = sampler.steps(&items, &threads, &flags, &|_, s, _| {
+            ran[s].fetch_add(1, Atomic::Relaxed);
+        });
+        assert!(flags.stop.load(Atomic::Acquire));
+        assert!(matches!(flags.error.lock().unwrap().take(), Some(crate::Error::Cancelled)));
+        assert!(opened.len() < items.len(), "{} steps opened", opened.len());
+        let last = opened.len() - 1;
+        assert!(ran[last].load(Atomic::Acquire) < items[last]);
+        for r in &ran[last + 1..] {
+            assert_eq!(r.load(Atomic::Acquire), 0, "a step after the cancellation ran");
+        }
+        assert_eq!(COUNT.load(Atomic::Acquire), 0, "every helper returned its thread");
+        super::super::HELPER_POOL.set(None);
+    }
+
+    /// E6.2: a panic in one of the gang's helpers, or in its leader, stops
+    /// the steps and resumes in the caller with its payload, every helper
+    /// returning its thread (nothing waits for the panicked thread's items).
+    #[test]
+    fn a_panic_in_the_gang_resumes_in_the_caller_with_every_helper_returned() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        super::super::HELPER_POOL.set(Some((&COUNT, 64)));
+        let items = [64usize, 5_000, 64];
+        let threads = [4usize, 4, 4];
+        for in_helper in [true, false] {
+            let (program, support) = (no_program(), Support::with_leaves(Vec::new(), Vec::new()));
+            let helpers = AtomicUsize::new(0);
+            let sampler = bare_sampler(&program, &support, 4, &|| Ok(()), &helpers);
+            let helper_took = AtomicBool::new(false);
+            let leader_took = AtomicBool::new(false);
+            let later = AtomicUsize::new(0);
+            let flags = Flags::default();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sampler.steps(&items, &threads, &flags, &|_, s, i| {
+                    let on_helper = std::thread::current().name().is_some_and(|n| n.starts_with("envelope-fp"));
+                    if s == 2 {
+                        later.fetch_add(1, Atomic::Relaxed);
+                    }
+                    if s != 1 {
+                        return;
+                    }
+                    if on_helper {
+                        helper_took.store(true, Atomic::Release);
+                        if in_helper {
+                            panic!("a helper's item {i} panics");
+                        }
+                    } else if !leader_took.swap(true, Atomic::AcqRel) {
+                        // The leader's first item of this step (a helper may
+                        // take item 0) waits, at most a minute, until a
+                        // helper takes an item of this step.
+                        let deadline = Instant::now() + Duration::from_secs(60);
+                        while !helper_took.load(Atomic::Acquire) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if !in_helper {
+                            panic!("the leader's item panics");
+                        }
+                    }
+                });
+            }));
+            assert!(helper_took.load(Atomic::Acquire), "no helper took an item");
+            let payload = outcome.expect_err("the panic resumes in the caller");
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            let want = if in_helper { "a helper's item" } else { "the leader's item panics" };
+            assert!(message.contains(want), "{message}");
+            assert_eq!(later.load(Atomic::Acquire), 0, "a step after the panic ran");
+            assert_eq!(COUNT.load(Atomic::Acquire), 0, "every helper returned its thread");
+        }
+        super::super::HELPER_POOL.set(None);
+    }
+
+    /// E6.2: the passes on a gang of four workers, every depth a parallel
+    /// step, give bit for bit the values of the passes on the calling thread
+    /// alone (a digest of every pass's lanes), and the same rules.
+    #[test]
+    fn passes_on_a_gang_of_workers_are_bit_identical_to_the_passes_on_one_thread() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        let mut digests = Vec::new();
+        for (workers, inline) in [(1usize, None), (4, Some(0u64)), (4, None)] {
+            super::super::HELPER_POOL.set(Some((&COUNT, 8)));
+            TEST_WORKERS.set(Some(workers));
+            TEST_INLINE_WORK.set(inline);
+            PASS_DIGEST.set(0);
+            let forced = run(&family, Mode::Force, None, None);
+            digests.push(PASS_DIGEST.get());
+            TEST_WORKERS.set(None);
+            TEST_INLINE_WORK.set(None);
+            super::super::HELPER_POOL.set(None);
+            assert!(reconstructed(&forced.stages), "{workers} workers: {:?}", forced.stages);
+            assert!(forced.stages.iter().any(|s| s.contains(&format!("; {workers} workers"))), "{:?}", forced.stages);
+            assert_alike(&exact, &forced.reduction.unwrap());
+            assert_eq!(COUNT.load(Atomic::Acquire), 0, "every helper returned its thread");
+        }
+        assert_ne!(digests[0], 0);
+        assert!(digests.iter().all(|d| *d == digests[0]), "{digests:?}");
     }
 
     /// A prime dividing a route row's denominator (`RoutePrime`) and a

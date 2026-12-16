@@ -5466,11 +5466,28 @@ const SECTOR_PARALLEL_ROWS: usize = 4_096;
 /// many rows, and of at least as many rows as it eliminated before.
 const SECTOR_STEP_ROWS: usize = 16_384;
 
+/// A sector search counts the overlaps of its unreached cases' balls
+/// ([`SectorSearch::overlapping`]) only for at most this many cases (Review
+/// E5 L4): the count takes every case's ball of radius `max_depth` and
+/// compares them pairwise, which on a large batch would take longer than
+/// the search.
+const OVERLAP_CASES: usize = 64;
+
 #[cfg(test)]
 thread_local! {
     /// Test switch: [`reduce_sector`] eliminates every seed in one step, as
     /// before it stepped by depth.
     pub(super) static UNSTEPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test switch: [`OVERLAP_CASES`] on this thread.
+    pub(super) static TEST_OVERLAP_CASES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn overlap_cases() -> usize {
+    #[cfg(test)]
+    if let Some(cases) = TEST_OVERLAP_CASES.with(std::cell::Cell::get) {
+        return cases;
+    }
+    OVERLAP_CASES
 }
 
 #[cfg(test)]
@@ -5518,9 +5535,10 @@ pub(super) struct SectorSearch<const N: usize> {
     /// Cases left unreached whose ball shares seeds with the ball of a case
     /// the search did not take whole (Review E4 L6): the union of the balls,
     /// which RustRed's search shares across its cases, might reach them, so
-    /// they may be extra masters.
+    /// they may be extra masters. None when not counted: more than
+    /// [`OVERLAP_CASES`] cases (Review E5 L4).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub overlapping: usize,
+    pub overlapping: Option<usize>,
     pub exact_trace_rows: usize,
     pub elapsed: Duration,
     pub exact: Duration,
@@ -5555,7 +5573,8 @@ pub(super) struct SectorSearch<const N: usize> {
 /// across its cases) reaches: an extra master, which the level loop keeps
 /// (a larger basis, still exact). Unreached cases whose balls overlap the
 /// ball of a case not taken whole are counted
-/// ([`SectorSearch::overlapping`]) and the summary says so (Review E4 L6).
+/// ([`SectorSearch::overlapping`], for at most [`OVERLAP_CASES`] cases) and
+/// the summary says so (Review E4 L6, E5 L4).
 /// On `D2603` the 8 searches that took the
 /// union after a case was left unreached spent 1,245.8 s eliminating and
 /// reached no further case. When no case is reached, every case's whole
@@ -5701,19 +5720,23 @@ pub(super) fn reduce_sector<const N: usize>(
     // search could, which shares one system across its cases; counted and
     // reported, so that a run shows whether stopping before the union left
     // a case only another case's ball reaches (an extra master, still
-    // exact). A search that reached no case took every seed.
+    // exact). A search that reached no case took every seed. Not counted
+    // for more than OVERLAP_CASES cases (Review E5 L4: every case's ball,
+    // compared pairwise).
     let overlapping = if left > 0 && left < cases.len() && !unstepped() {
-        let balls: Vec<HashSet<[i16; N]>> = cases
-            .iter()
-            .map(|c| sector_seeds(&[*c], max_depth, frozen).into_iter().collect())
-            .collect();
-        let whole: Vec<bool> = balls.iter().map(|b| b.iter().all(|s| taken.contains(s))).collect();
-        (0..cases.len())
-            .filter(|&r| unreached[r])
-            .filter(|&r| (0..cases.len()).any(|c| c != r && !whole[c] && !balls[r].is_disjoint(&balls[c])))
-            .count()
+        (cases.len() <= overlap_cases()).then(|| {
+            let balls: Vec<HashSet<[i16; N]>> = cases
+                .iter()
+                .map(|c| sector_seeds(&[*c], max_depth, frozen).into_iter().collect())
+                .collect();
+            let whole: Vec<bool> = balls.iter().map(|b| b.iter().all(|s| taken.contains(s))).collect();
+            (0..cases.len())
+                .filter(|&r| unreached[r])
+                .filter(|&r| (0..cases.len()).any(|c| c != r && !whole[c] && !balls[r].is_disjoint(&balls[c])))
+                .count()
+        })
     } else {
-        0
+        Some(0)
     };
     #[cfg(test)]
     let taken_set = taken.clone();
@@ -5745,11 +5768,21 @@ pub(super) fn reduce_sector<const N: usize>(
         hits,
         eliminated.as_secs_f64(),
     );
-    if overlapping > 0 {
-        let _ = write!(
-            summary,
-            ", {overlapping} of the {left} unreached cases' balls overlap the ball of a case not taken whole (the union might reach them)"
-        );
+    match overlapping {
+        Some(0) => {}
+        Some(overlapping) => {
+            let _ = write!(
+                summary,
+                ", {overlapping} of the {left} unreached cases' balls overlap the ball of a case not taken whole (the union might reach them)"
+            );
+        }
+        None => {
+            let _ = write!(
+                summary,
+                ", the overlaps of the {left} unreached cases' balls not counted (more than {} cases)",
+                overlap_cases()
+            );
+        }
     }
     let searched = |batch: RawBatch<N>, ruled: usize, exact_trace_rows: usize, exact: Duration, summary: String| SectorSearch {
         batch,
@@ -7234,12 +7267,24 @@ mod tests {
         assert!(found.summary.contains(&note), "{}", found.summary);
         // The master's ball overlaps the other case's, which was reached
         // before its ball was taken whole: reported (Review E4 L6).
-        assert_eq!(found.overlapping, 1, "{}", found.summary);
+        assert_eq!(found.overlapping, Some(1), "{}", found.summary);
         assert!(
             found.summary.contains(", 1 of the 1 unreached cases' balls overlap the ball of a case not taken whole (the union might reach them)"),
             "{}",
             found.summary
         );
+        // Above the cap the overlaps are not counted (Review E5 L4), and the
+        // search is otherwise the same.
+        TEST_OVERLAP_CASES.set(Some(1));
+        let capped = sector_search(&sources, solver.ordering(), &ordered, 3, &[], false);
+        TEST_OVERLAP_CASES.set(None);
+        assert_eq!(capped.overlapping, None, "{}", capped.summary);
+        assert!(
+            capped.summary.contains(", the overlaps of the 1 unreached cases' balls not counted (more than 1 cases)"),
+            "{}",
+            capped.summary
+        );
+        assert_eq!((capped.batch.residuals.clone(), capped.taken_seeds), (found.batch.residuals.clone(), found.taken_seeds));
         assert_sector_rules(&found, solver.ordering(), top, &[]);
         assert_eq!(sector_against_rustred(&sources, top, None, &ordered, 3, &[]), (1, 1));
         let family = level_banana().convert_at_epsilon(Some(&epsilon)).unwrap().family;
@@ -7252,7 +7297,7 @@ mod tests {
         assert_eq!((found.depth, found.taken_seeds), (None, found.seeds), "{}", found.summary);
         assert_eq!((found.batch.residuals, found.exact_trace_rows), (vec![corner], 0));
         assert!(found.summary.contains(", 1 cases unreached with their own balls of radius 2 taken, "), "{}", found.summary);
-        assert_eq!(found.overlapping, 0, "every seed taken: {}", found.summary);
+        assert_eq!(found.overlapping, Some(0), "every seed taken: {}", found.summary);
         assert!(!found.summary.contains("overlap"), "{}", found.summary);
         assert_eq!(sector_against_rustred(&sources, top, None, &[corner], 2, &[]), (0, 0));
     }
