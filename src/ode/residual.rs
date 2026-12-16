@@ -43,7 +43,7 @@ fn mask_workspace_bytes(
     chart: &RecurrenceResidual,
     wanted: &[usize],
 ) -> u128 {
-    use super::recurrence::{MAX_BITS, MAX_ESTIMATED_BYTES};
+    use super::recurrence::{MAX_BITS, MAX_CERTIFICATE_BYTES};
     let components = system.exact_source_rows.len() as u128;
     // The longest source polynomial of the system (at most the admitted
     // `MAX_SOURCE_LEN`, since the chart holds an admitted certificate).
@@ -74,10 +74,11 @@ fn mask_workspace_bytes(
             + row.denominator_factors.iter().map(|(a, _)| a.len() as u128 + 1).sum::<u128>()
     }).sum::<u128>();
     let copied_sources = copied_slots.saturating_mul(8).saturating_mul(widest);
-    // The recurrence admission already prices the original proof. Add the
-    // guard's retained lower-tail coefficients and scalar metadata explicitly.
+    // The recurrence admission already prices the original proof, at most
+    // `MAX_CERTIFICATE_BYTES`. Add the guard's retained lower-tail
+    // coefficients and scalar metadata explicitly.
     let guard_values = components.saturating_mul(source_len + 4).saturating_mul(widest);
-    (MAX_ESTIMATED_BYTES as u128)
+    (MAX_CERTIFICATE_BYTES as u128)
         .saturating_add(guard_values)
         .saturating_add(coefficient_scan)
         .saturating_add(chart_workspace)

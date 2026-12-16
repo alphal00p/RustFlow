@@ -668,6 +668,43 @@ impl CompiledSystem {
             .saturating_mul(crate::series_limits::complex_bytes(self.p))
     }
 
+    /// The working set a transport of this system with `options` admits:
+    /// the Taylor workspace of a chart at its order and, where its charts
+    /// take the recurrence certificate ([`certifies_charts`]), the storage
+    /// of that certificate ([`Self::certificate_bytes`]; zero where its
+    /// limits refuse it, and the chart builds the complete residual, which
+    /// the workspace covers). The certificate's storage was capped at
+    /// 64 MiB outside every memory budget; it is now held within the fit's
+    /// budget by the transport's admission, which decides only when the
+    /// transport runs, never which charts it certifies.
+    pub(crate) fn transport_workspace_bytes(&self, options: &FlowOptions) -> u128 {
+        let order = options.series_order;
+        let workspace = self.taylor_workspace_bytes(order, 1);
+        #[cfg(feature = "native")]
+        if certifies_charts(options) {
+            return workspace.saturating_add(self.certificate_bytes(order) as u128);
+        }
+        workspace
+    }
+
+    /// The storage of the recurrence certificate of a chart of this system
+    /// at `order` (`recurrence::certificate_bytes`). Every chart normalizes
+    /// the same rows, each polynomial truncated to `order` coefficients as
+    /// [`Self::normalized_rows`] truncates it, so every chart prices this.
+    #[cfg(feature = "native")]
+    pub(crate) fn certificate_bytes(&self, order: usize) -> usize {
+        let truncated = |len: usize| len.saturating_sub(1).min(order.saturating_sub(1)) + 1;
+        recurrence::certificate_bytes(
+            self.p,
+            &self.exact_source_rows,
+            order,
+            self.polynomial_rows.iter().map(|row| {
+                truncated(row.denominator.len())
+                    + row.entries.iter().map(|(_, a)| truncated(a.len())).sum::<usize>()
+            }),
+        )
+    }
+
     /// Shared finite-polynomial recurrence for ordinary and epsilon-series
     /// transport. A column `shift * n + component` couples channel `e` to
     /// `e - shift`; ordinary transport has one channel and zero shifts.
@@ -1622,10 +1659,7 @@ impl SeriesSystem for CompiledSystem {
         options: &FlowOptions,
         context: &RunContext,
     ) -> Result<TransportTaylorChart<Self::Chart>> {
-        if options.residual_arithmetic != crate::ResidualArithmetic::AdaptiveInteger
-            || options.local_coordinate != LocalCoordinate::Identity
-            || options.pade.is_some()
-        {
+        if !certifies_charts(options) {
             let (coefficients, chart) =
                 self.local_chart_with_options(center, values, order, state, options, context)?;
             return Ok((Arc::new(coefficients), chart));
@@ -1976,6 +2010,29 @@ pub(crate) fn transport_check_digits(p: Precision, options: &FlowOptions) -> u32
     nominal.min(available.saturating_sub(3))
 }
 
+/// Whether the charts of a transport with `options` take the recurrence
+/// certificate where its limits admit it (the identity coordinate, adaptive
+/// integer residuals and no Pade candidate), rather than the complete
+/// residual chart.
+#[cfg(feature = "native")]
+fn certifies_charts(options: &FlowOptions) -> bool {
+    options.residual_arithmetic == crate::ResidualArithmetic::AdaptiveInteger
+        && options.local_coordinate == LocalCoordinate::Identity
+        && options.pade.is_none()
+}
+
+/// Releases, when dropped, the exact conversions a governed certificate
+/// cached on this thread (`recurrence::release_governed_balls`).
+#[cfg(feature = "native")]
+struct ReleaseGovernedBalls;
+
+#[cfg(feature = "native")]
+impl Drop for ReleaseGovernedBalls {
+    fn drop(&mut self) {
+        recurrence::release_governed_balls();
+    }
+}
+
 pub(crate) fn transport_series(
     system: &impl SeriesSystem,
     boundary: &BoundaryData,
@@ -2311,6 +2368,10 @@ pub(crate) fn transport_series_observed<S: SeriesSystem>(
     mut saved: Option<&mut Vec<TaylorSegment>>,
     mut observe: impl FnMut(&S::Chart, &S::State),
 ) -> Result<(FlowResult, S::State)> {
+    // The exact conversions a governed certificate cached on this thread
+    // are held by this transport's admission: release them when it ends.
+    #[cfg(feature = "native")]
+    let _release = ReleaseGovernedBalls;
     options.validate()?;
     context.cancellation.check()?;
     let p = system.precision();

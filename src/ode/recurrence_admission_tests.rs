@@ -9,6 +9,7 @@
 //! chart builds when the certificate is refused.
 use super::*;
 use crate::ode::{CompiledSystem, DifferentialSystem};
+use crate::FlowOptions;
 
 fn compile(p: Precision, x: Symbol, matrix: Vec<Vec<Atom>>) -> Result<CompiledSystem> {
     DifferentialSystem {
@@ -174,7 +175,7 @@ fn residual_bounds(
 /// against `min(4,000,000 / limbs, 64 MiB / ball bytes)`.
 fn old_work_limit(p: Precision) -> usize {
     let unit_bytes = 4 * (p.bits.div_ceil(8) as usize + 64) + 64;
-    (MAX_WORD_WORK / p.bits.div_ceil(64) as usize).min(MAX_ESTIMATED_BYTES / unit_bytes)
+    (MAX_WORD_WORK / p.bits.div_ceil(64) as usize).min((64 << 20) / unit_bytes)
 }
 
 /// Longer sources than the old 25 coefficients at an order above the old
@@ -242,7 +243,7 @@ fn dense_systems_above_the_old_work_limit_bound_the_exact_defect() -> Result<()>
         assert!(price.entries >= 144, "{price:?}");
         assert!(price.work > old_work_limit(p), "{price:?}");
         assert!(price.work < price.fallback, "{price:?}");
-        assert!(price.bytes <= MAX_ESTIMATED_BYTES, "{price:?}");
+        assert!(price.bytes <= UNGOVERNED_CERTIFICATE_BYTES, "{price:?}");
         let fixed = fixed.expect("a dense system must be admitted");
         let balls = ball_certificate(&system, &center, &generated)?
             .expect("the ball certificate must be admitted");
@@ -366,8 +367,11 @@ fn legacy_guard_agrees_with_the_integer_residual_for_long_sources() -> Result<()
 }
 
 /// The limits: a source of `MAX_SOURCE_LEN + 1` coefficients, an order
-/// above `MAX_ORDER` and a system above the storage limit are refused; the
-/// largest admitted source and order are not.
+/// above `MAX_ORDER`, a system above the storage cap and a row of more than
+/// `MAX_ROW_COEFFICIENTS` source coefficients are refused; the largest
+/// admitted source and order are not, nor is a certificate between the
+/// former 64 MiB cap and the sanity cap, which its transport's admission
+/// governs.
 #[test]
 fn admission_refuses_beyond_the_lifted_limits() -> Result<()> {
     let p = Precision { bits: 128 };
@@ -402,11 +406,28 @@ fn admission_refuses_beyond_the_lifted_limits() -> Result<()> {
     )?;
     let price = Pricing::new(p, &system.exact_source_rows, &generated);
     assert_eq!(price.within_limits(p), Ok(()));
+    for bytes in [UNGOVERNED_CERTIFICATE_BYTES + 1, 241 << 20, MAX_CERTIFICATE_BYTES] {
+        let governed = Pricing {
+            bytes,
+            ..price.clone()
+        };
+        assert_eq!(governed.within_limits(p), Ok(()), "{bytes}");
+    }
     let huge = Pricing {
-        bytes: MAX_ESTIMATED_BYTES + 1,
+        bytes: MAX_CERTIFICATE_BYTES + 1,
         ..price.clone()
     };
     assert_eq!(huge.within_limits(p), Err("storage"));
+    let wide_row = Pricing {
+        max_row_coefficients: MAX_ROW_COEFFICIENTS + 1,
+        ..price.clone()
+    };
+    assert_eq!(wide_row.within_limits(p), Err("row_coefficients"));
+    let widest_row = Pricing {
+        max_row_coefficients: MAX_ROW_COEFFICIENTS,
+        ..price.clone()
+    };
+    assert_eq!(widest_row.within_limits(p), Ok(()));
     let costly = Pricing {
         work: price.fallback.max(MAX_WORD_WORK) + 1,
         ..price
@@ -580,5 +601,296 @@ fn certificate_against_residual_on_captured_transports() -> Result<()> {
             price.within_limits(p),
         );
     }
+    Ok(())
+}
+
+/// The options of a transport whose charts take the certificate.
+fn certified(order: usize) -> FlowOptions {
+    FlowOptions {
+        digits: 20,
+        guard_digits: 8,
+        series_order: order,
+        residual_arithmetic: crate::ResidualArithmetic::AdaptiveInteger,
+        max_steps: 20000,
+        ..Default::default()
+    }
+}
+
+/// A transport admits the certificates of its charts (E6.1): every chart
+/// prices exactly what [`CompiledSystem::certificate_bytes`] prices for its
+/// order, whatever its center, with the rows truncated to an order below
+/// their length; `transport_workspace_bytes` adds it to the Taylor
+/// workspace where the charts take the certificate, and only there.
+#[test]
+fn transport_admissions_include_the_certificate_of_every_chart() -> Result<()> {
+    let fixtures = [
+        (long_fixture(Precision { bits: 890 }, 33)?, 300),
+        (dense_fixture(Precision { bits: 1024 }, 12, 22)?, 40),
+        (long_fixture(Precision { bits: 128 }, 9)?, 3),
+    ];
+    for (system, order) in fixtures {
+        let p = system.p;
+        let n = system.exact_source_rows.len();
+        let priced = system.certificate_bytes(order);
+        assert!(priced > 0, "{} bits", p.bits);
+        for center in [p.zero(), p.scale(&p.complex(1, -1), 1, 31), p.scale(&p.complex(-1, 2), 1, 9)] {
+            let values = (0..n as i64).map(|k| p.complex(k + 1, 1 - k)).collect::<Vec<_>>();
+            let generated = system.taylor_recurrence(&center, &values, order, 1)?;
+            let price = Pricing::new(p, &system.exact_source_rows, &generated);
+            assert_eq!(price.within_limits(p), Ok(()));
+            assert_eq!(priced, price.bytes, "{} bits, order {order}", p.bits);
+        }
+        let workspace = system.taylor_workspace_bytes(order, 1);
+        assert_eq!(system.transport_workspace_bytes(&certified(order)), workspace + priced as u128);
+        for options in [
+            FlowOptions {
+                residual_arithmetic: crate::ResidualArithmetic::Ball,
+                ..certified(order)
+            },
+            FlowOptions {
+                local_coordinate: crate::local_coordinates::LocalCoordinate::BalancedMobius,
+                ..certified(order)
+            },
+        ] {
+            assert_eq!(system.transport_workspace_bytes(&options), workspace);
+        }
+    }
+    // A certificate its limits refuse is not admitted with the transport.
+    let system = long_fixture(Precision { bits: 128 }, 9)?;
+    storage_limits::CAP.with(|cap| cap.set(Some(1)));
+    let refused = system.certificate_bytes(8);
+    storage_limits::CAP.with(|cap| cap.set(None));
+    assert_eq!(refused, 0);
+    assert_eq!(
+        storage_limits::CAP.with(|cap| {
+            cap.set(Some(1));
+            let bytes = system.transport_workspace_bytes(&certified(8));
+            cap.set(None);
+            bytes
+        }),
+        system.taylor_workspace_bytes(8, 1)
+    );
+    Ok(())
+}
+
+/// A transport of the long fixture from zero to `0.25 (1 + i)` at `order`.
+fn transport_fixture(system: &CompiledSystem, order: usize, context: &crate::RunContext) -> Result<Vec<C>> {
+    let p = system.p;
+    let start = p.zero();
+    let end = p.scale(&p.complex(1, 1), 1, 4);
+    let waypoints = system.plan_path(&start, &end, 1)?;
+    let boundary = crate::ode::BoundaryData {
+        point: start,
+        values: vec![p.i(1), p.complex(0, 1)],
+    };
+    Ok(system.transport(&boundary, &waypoints, &certified(order), context)?.values)
+}
+
+/// The exact conversions of a governed certificate (one priced above
+/// `UNGOVERNED_CERTIFICATE_BYTES`, here lowered to zero) are released when
+/// its transport ends; an ungoverned certificate's stay cached for the next
+/// transport of the source, as before. Either way the values are the same.
+#[test]
+fn governed_certificates_release_their_conversions_with_the_transport() -> Result<()> {
+    std::thread::spawn(|| -> Result<()> {
+        let system = long_fixture(Precision { bits: 192 }, 9)?;
+        let context = crate::RunContext::default();
+        assert_eq!(cached_balls(), None);
+        let kept = transport_fixture(&system, 24, &context)?;
+        assert_eq!(cached_balls(), Some(false), "an ungoverned certificate keeps its conversions");
+        storage_limits::UNGOVERNED.with(|limit| limit.set(Some(0)));
+        let released = transport_fixture(&system, 24, &context);
+        storage_limits::UNGOVERNED.with(|limit| limit.set(None));
+        assert_eq!(cached_balls(), None, "a governed certificate's conversions are released");
+        let released = released?;
+        assert_eq!(kept.len(), released.len());
+        for (a, b) in kept.iter().zip(&released) {
+            assert!(a.re == b.re && a.im == b.im, "{a} against {b}");
+        }
+        Ok(())
+    })
+    .join()
+    .unwrap()
+}
+
+/// Concurrent transports admitted with their certificates (the engine's
+/// and the endpoint retreats' `Phase::Transport` estimate) under a budget
+/// that holds one of them: every transport finishes, one runs at a time, an
+/// admission inside a held one is granted at once, every byte is returned,
+/// and the values are those of transports without a budget.
+#[test]
+fn concurrent_certified_transports_are_admitted_without_deadlock() -> Result<()> {
+    use crate::governor::{Governor, Phase};
+    let order = 24;
+    let reference = transport_fixture(&long_fixture(Precision { bits: 192 }, 9)?, order, &Default::default())?;
+    let estimate = {
+        let system = long_fixture(Precision { bits: 192 }, 9)?;
+        let estimate = system.transport_workspace_bytes(&certified(order));
+        assert!(estimate > system.taylor_workspace_bytes(order, 1));
+        usize::try_from(estimate).unwrap()
+    };
+    let governor = Arc::new(Governor::new(estimate + estimate / 2, None));
+    std::thread::scope(|scope| {
+        let workers = (0..4)
+            .map(|_| {
+                let governor = &governor;
+                let reference = &reference;
+                scope.spawn(move || -> Result<()> {
+                    let system = long_fixture(Precision { bits: 192 }, 9)?;
+                    let token = CancellationToken::default();
+                    let held = governor.admit(Phase::Transport, || estimate, &token)?;
+                    let values = transport_fixture(&system, order, &Default::default())?;
+                    // A retreat transport inside a held admission.
+                    let nested = governor.admit(Phase::Transport, || estimate, &token)?;
+                    assert!(!nested.waited());
+                    let again = transport_fixture(&system, order, &Default::default())?;
+                    drop((nested, held));
+                    for values in [values, again] {
+                        for (a, b) in values.iter().zip(reference) {
+                            assert!(a.re == b.re && a.im == b.im, "{a} against {b}");
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap()?;
+        }
+        Ok::<_, crate::Error>(())
+    })?;
+    let stats = governor.stats();
+    assert_eq!(governor.reserved(), 0);
+    assert_eq!(stats.peak_running, 1, "{stats:?}");
+    assert_eq!(stats.nested, 4, "{stats:?}");
+    Ok(())
+}
+
+/// Offline verification (never part of the default run): every cached
+/// sampled system in `RUSTFLOW_TRANSPORT_SYSTEMS` (comma-separated paths of
+/// `scratch/reductions/system-<key>.json`) is compiled at
+/// `RUSTFLOW_TRANSPORT_BITS` (default 1,016, D0247's and D0471's transport
+/// precision) and transported, as `diag-e6`'s probe does, from `-8 i
+/// max|pole|` to `-i min|pole| / 8` at order 240 with the engine's
+/// 101 + 40 + 160 digits, twice: with the certificates admitted, and under
+/// the former 64 MiB storage cap (the complete residual chart). It prints
+/// both walls, their charts and the digits to which the endpoint values
+/// agree, which must reach the transport's check digits.
+#[test]
+#[ignore = "offline: set RUSTFLOW_TRANSPORT_SYSTEMS to cached system files"]
+fn certificate_and_residual_transports_agree_on_cached_systems() -> Result<()> {
+    let Ok(paths) = std::env::var("RUSTFLOW_TRANSPORT_SYSTEMS") else {
+        return Ok(());
+    };
+    let bits = std::env::var("RUSTFLOW_TRANSPORT_BITS").map_or(1016, |b| b.parse().unwrap());
+    let residual_only = std::env::var_os("RUSTFLOW_TRANSPORT_RESIDUAL_ONLY").is_some();
+    let certificate_only = std::env::var_os("RUSTFLOW_TRANSPORT_CERTIFICATE_ONLY").is_some();
+    let mut short = Vec::new();
+    for path in paths.split(',') {
+        let path = std::path::Path::new(path);
+        let key = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("system-")?.strip_suffix(".json"))
+            .unwrap();
+        let (reduced, _) = crate::cache::read_system(path.parent().unwrap(), key)?.unwrap();
+        let n = reduced.matrix.len();
+        let p = Precision { bits };
+        let clock = std::time::Instant::now();
+        let system = DifferentialSystem {
+            variable: symbol!("symbolica_amflow::eta"),
+            matrix: reduced.matrix,
+        }
+        .compile(p, &Default::default())?;
+        let compiled_s = clock.elapsed().as_secs_f64();
+        let norms = system.poles.iter().map(|z| p.norm(z)).collect::<Vec<_>>();
+        let outer = norms.iter().fold(p.real(1), |a, b| if &a > b { a } else { b.clone() });
+        let inner = norms
+            .iter()
+            .filter(|r| **r > p.real(0))
+            .fold(None::<Float>, |a, b| match a {
+                Some(a) if a < *b => Some(a),
+                _ => Some(b.clone()),
+            })
+            .unwrap_or(p.real(1));
+        let start = C::new(p.real(0), outer * (-8));
+        let end = C::new(p.real(0), inner / (-8));
+        let waypoints = system.plan_path(&start, &end, 1)?;
+        let values = (0..n)
+            .map(|i| {
+                let x = ((i * 7919 + 13) % 1000) as i64;
+                C::new(p.real(500 + x) / 1000, p.real(1000 - x) / 2000)
+            })
+            .collect::<Vec<_>>();
+        let boundary = crate::ode::BoundaryData {
+            point: start,
+            values,
+        };
+        let options = FlowOptions {
+            digits: 101,
+            guard_digits: 40,
+            arithmetic_guard_digits: 160,
+            series_order: 240,
+            residual_arithmetic: crate::ResidualArithmetic::AdaptiveInteger,
+            ..Default::default()
+        };
+        let check_digits = crate::ode::transport_check_digits(p, &options);
+        let order = options.series_order;
+        println!(
+            "{key:.12}: {n} masters, compiled at {bits} bits in {compiled_s:.2} s; certificate priced {} bytes, transport admits {} bytes (Taylor workspace {}); check digits {check_digits}",
+            system.certificate_bytes(order),
+            system.transport_workspace_bytes(&options),
+            system.taylor_workspace_bytes(order, 1),
+        );
+        let run = |cap: Option<usize>| -> Result<(Vec<C>, f64, usize)> {
+            let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = steps.clone();
+            let context = crate::RunContext {
+                progress: Some(Arc::new(move |progress| {
+                    if let crate::Progress::Step { .. } = progress {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })),
+                ..Default::default()
+            };
+            storage_limits::CAP.with(|c| c.set(cap));
+            let clock = std::time::Instant::now();
+            let result = system.transport(&boundary, &waypoints, &options, &context);
+            let seconds = clock.elapsed().as_secs_f64();
+            storage_limits::CAP.with(|c| c.set(None));
+            Ok((result?.values, seconds, steps.load(std::sync::atomic::Ordering::SeqCst)))
+        };
+        let certified = (!residual_only).then(|| run(None)).transpose()?;
+        if let Some((_, seconds, steps)) = &certified {
+            println!("{key:.12}: certificates admitted: {seconds:.1} s, {steps} charts");
+        }
+        let residual = (!certificate_only).then(|| run(Some(64 << 20))).transpose()?;
+        if let Some((_, seconds, steps)) = &residual {
+            println!("{key:.12}: former 64 MiB cap (residual charts): {seconds:.1} s, {steps} charts");
+        }
+        if let (Some((a, a_s, _)), Some((b, b_s, _))) = (&certified, &residual) {
+            let scale = b.iter().map(|v| p.norm(v)).fold(p.real(0), |m, v| if m > v { m } else { v });
+            let difference = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| p.norm(&p.sub(x, y)))
+                .fold(p.real(0), |m, v| if m > v { m } else { v });
+            let agree = match (
+                crate::ode::transport_trace::log2(&difference),
+                crate::ode::transport_trace::log2(&scale),
+            ) {
+                (Some(d), Some(s)) => (s - d) * std::f64::consts::LOG10_2,
+                _ => f64::INFINITY,
+            };
+            println!(
+                "{key:.12}: endpoint values agree to {agree:.1} digits (check digits {check_digits}); speedup {:.2}x",
+                b_s / a_s
+            );
+            if agree < f64::from(check_digits) {
+                short.push(format!("{key:.12}: {agree:.1} < {check_digits} digits"));
+            }
+        }
+    }
+    assert!(short.is_empty(), "{short:?}");
     Ok(())
 }

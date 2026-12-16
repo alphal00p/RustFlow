@@ -302,14 +302,16 @@ allocations made through glibc's `malloc`, such as those of C libraries.
 The sample workers of a sampled fit share one memory budget for their heavy
 phases: replays of shared reduction graphs of at least 4,096 retained nodes,
 Frobenius bases held whole, the retained stream of an infinity basis,
-compiles of the auxiliary-mass equation and Taylor transport. Each such phase
-reserves an estimate of its working set before it allocates and returns it
-when it ends. A phase whose estimate does not fit next to the running ones
-waits, in arrival order, and helps with leaf searches other workers offer
-meanwhile; once no admitted phase runs, the oldest waiter starts whatever its
-estimate, so a phase larger than the whole budget runs alone. Admission only
-decides when a phase runs: every phase computes the same values whenever it
-runs, and a fit's results do not depend on the budget.
+compiles of the auxiliary-mass equation and Taylor transport (with the
+storage of its charts' recurrence certificates, up to 512 MiB, which its
+charts build instead of the complete residual). Each such phase reserves
+an estimate of its working set before it allocates and returns it when it
+ends. A phase whose estimate does not fit next to the running ones waits,
+in arrival order, and helps with leaf searches other workers offer meanwhile;
+once no admitted phase runs, the oldest waiter starts whatever its estimate,
+so a phase larger than the whole budget runs alone. Admission only decides
+when a phase runs: every phase computes the same values whenever it runs,
+and a fit's results do not depend on the budget.
 
 The budget is read when a fit starts. A request sets it with
 `FlowOptions::memory_budget` (bytes; the CLI's `options.memory_budget`

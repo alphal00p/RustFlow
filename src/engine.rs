@@ -1339,8 +1339,10 @@ impl PreparedFlow {
         });
         stage("transporting the auxiliary-mass solution")?;
         let transported = {
+            // The charts' workspace and the storage of their recurrence
+            // certificates (`CompiledSystem::transport_workspace_bytes`).
             let _admitted = crate::governor::admit_in(context, crate::governor::Phase::Transport, || {
-                usize::try_from(compiled.taylor_workspace_bytes(transport_options.series_order, 1))
+                usize::try_from(compiled.transport_workspace_bytes(&transport_options))
                     .unwrap_or(usize::MAX)
             })?;
             compiled.transport(&entrance, remaining, &transport_options, context)?

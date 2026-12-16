@@ -304,15 +304,26 @@ impl EndpointMatch<'_> {
                 radius.to_f64()
             ))?;
             let waypoints = self.compiled.plan_path(&point, &next, self.side)?;
-            let moved = self.compiled.transport(
-                &BoundaryData {
-                    point: point.clone(),
-                    values,
-                },
-                &waypoints,
-                self.options,
-                self.context,
-            )?;
+            // Admitted as the flow's transport is, its certificates included.
+            let moved = {
+                let _admitted = crate::governor::admit_in(
+                    self.context,
+                    crate::governor::Phase::Transport,
+                    || {
+                        usize::try_from(self.compiled.transport_workspace_bytes(self.options))
+                            .unwrap_or(usize::MAX)
+                    },
+                )?;
+                self.compiled.transport(
+                    &BoundaryData {
+                        point: point.clone(),
+                        values,
+                    },
+                    &waypoints,
+                    self.options,
+                    self.context,
+                )?
+            };
             point = moved.point;
             values = moved.values;
         }

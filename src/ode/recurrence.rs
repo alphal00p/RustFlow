@@ -38,7 +38,25 @@ const MAX_OPERAND_EXP: i32 = 1_000_000;
 const MAX_COORDINATE_EXP: i32 = 32_768;
 const REQUIRED_EXP_RANGE: i32 = 1 << 27;
 const MAX_WORD_WORK: usize = 4_000_000;
-pub(super) const MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
+/// The most bytes a certificate may hold while it is built ([`Pricing`]),
+/// whatever the memory budget: a sanity cap. Within it the storage is
+/// governed: a transport's admission includes the certificate of its
+/// charts (`CompiledSystem::transport_workspace_bytes`, from
+/// [`certificate_bytes`]), so the fit's budget decides when it runs, never
+/// whether a chart is certified (admission never changes what is computed).
+pub(super) const MAX_CERTIFICATE_BYTES: usize = 512 * 1024 * 1024;
+/// The certificates priced up to this were admitted, ungoverned, before
+/// the storage of a certificate was part of its transport's admission;
+/// their exact source conversions stay cached on the thread across
+/// transports ([`exact_balls`]). Larger ones are released when their
+/// transport ends ([`release_governed_balls`]).
+const UNGOVERNED_CERTIFICATE_BYTES: usize = 64 * 1024 * 1024;
+/// The most source coefficients of one row (denominator, its factors and
+/// entries): a tail sum receives at most one product per source coefficient
+/// of its row, and the exponent ranges ([`exponent_range_is_safe`]) and the
+/// fixed-width tail sums (`recurrence_fixed`) are derived for fewer than
+/// 2^17 products. D0247's 148-master boundary system has at most 4,133.
+const MAX_ROW_COEFFICIENTS: usize = 1 << 16;
 
 fn constant(value: i64) -> Float {
     Float::with_val(MAJORANT_BITS, value)
@@ -316,8 +334,9 @@ fn exponent_range_is_safe() -> bool {
     // translated endpoint above 2^-(4096 + 32,769·127 + 8192·127)
     // > 2^-5,207,000. The tail multiplies one translated coefficient by one
     // solution operand and an integer weight at most 512, and sums fewer than
-    // 2^17 such products (the storage limit of `admitted` bounds the source
-    // coefficients), staying within 2^±6,300,000.
+    // 2^17 such products (one per source coefficient of its row at most, and
+    // `admitted` bounds those by `MAX_ROW_COEFFICIENTS` = 2^16), staying
+    // within 2^±6,300,000.
     //
     // For disk evaluation, at most N + 1 <= 513 powers of r below 2^32,769
     // multiply a coefficient below 2^6,300,000: the polynomial norms stay
@@ -421,8 +440,27 @@ impl Pricing {
     /// source polynomials). Saturating: a huge system prices above every
     /// limit instead of wrapping.
     fn new(p: Precision, exact: &[ExactPolynomialRow], generated: &TaylorRecurrence) -> Self {
+        Self::of(
+            p,
+            exact,
+            generated.derivative.len(),
+            generated.rows.iter().map(|row| {
+                let polynomials = &row.polynomials;
+                polynomials.denominator.len()
+                    + polynomials.entries.iter().map(|(_, a)| a.len()).sum::<usize>()
+            }),
+        )
+    }
+
+    /// [`Self::new`] from the order and the number of rounded normalized
+    /// coefficients of each row, which are all it reads of the recurrence.
+    fn of(
+        p: Precision,
+        exact: &[ExactPolynomialRow],
+        order: usize,
+        rounded: impl IntoIterator<Item = usize>,
+    ) -> Self {
         let n = exact.len();
-        let order = generated.derivative.len();
         let mut price = Self {
             masters: n,
             order,
@@ -441,7 +479,7 @@ impl Pricing {
             }
             price.coefficients = price.coefficients.saturating_add(a.len());
         };
-        for (row, rounded) in exact.iter().zip(&generated.rows) {
+        for (row, rounded) in exact.iter().zip(rounded) {
             price.entries += row.entries.len();
             let before = price.coefficients;
             let (mut degree, mut multiplicities) = (0usize, 0usize);
@@ -457,11 +495,7 @@ impl Pricing {
             }
             price.max_factor_degree = price.max_factor_degree.max(degree);
             price.max_multiplicities = price.max_multiplicities.max(multiplicities);
-            let polynomials = &rounded.polynomials;
-            price.rounded = price.rounded.saturating_add(
-                polynomials.denominator.len()
-                    + polynomials.entries.iter().map(|(_, a)| a.len()).sum::<usize>(),
-            );
+            price.rounded = price.rounded.saturating_add(rounded);
             for a in std::iter::once(&row.denominator).chain(row.entries.iter().map(|(_, a)| a)) {
                 gaussians(a, &mut price);
                 let length = a.len();
@@ -523,9 +557,17 @@ impl Pricing {
         price
     }
 
-    /// Whether the certificate fits [`MAX_ESTIMATED_BYTES`] while it is
-    /// built, and costs no more word operations than the larger of
-    /// [`MAX_WORD_WORK`] and the residual convolution it replaces.
+    /// Whether the certificate fits [`MAX_CERTIFICATE_BYTES`] while it is
+    /// built, no row has more than [`MAX_ROW_COEFFICIENTS`] source
+    /// coefficients, and it costs no more word operations than the larger
+    /// of [`MAX_WORD_WORK`] and the residual convolution it replaces.
+    ///
+    /// The storage was capped at 64 MiB, outside every memory budget, which
+    /// refused every chart of the 148- and 142-master boundary systems of
+    /// D0247 and D0471 (priced 240.8 and 148.5 MB at order 240 and 1,016
+    /// bits; work and shapes within the limits), so each built the complete
+    /// residual chart: 24 to 46 s against a 1.1 to 2.6 s certificate. Their
+    /// transports now include the certificate in their admission.
     ///
     /// The second test keeps the certificate from costing more than its
     /// fallback. A source polynomial of length `L <= N + 1` costs the
@@ -553,8 +595,11 @@ impl Pricing {
         if force_admission::FORCE.with(std::cell::Cell::get) {
             return Ok(());
         }
-        if self.bytes > MAX_ESTIMATED_BYTES {
+        if self.bytes > storage_limits::cap() {
             return Err("storage");
+        }
+        if self.max_row_coefficients > MAX_ROW_COEFFICIENTS {
+            return Err("row_coefficients");
         }
         let words = self.work.saturating_mul(limbs);
         if words > MAX_WORD_WORK.max(self.fallback.saturating_mul(limbs)) {
@@ -584,6 +629,35 @@ impl Pricing {
     }
 }
 
+/// The storage limits of a certificate: [`MAX_CERTIFICATE_BYTES`] and
+/// [`UNGOVERNED_CERTIFICATE_BYTES`], which tests may replace on their thread
+/// (the offline comparison builds the residual charts under the former
+/// 64 MiB cap; the cache tests govern small certificates).
+pub(super) mod storage_limits {
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        pub(crate) static UNGOVERNED: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn cap() -> usize {
+        #[cfg(test)]
+        if let Some(cap) = CAP.with(std::cell::Cell::get) {
+            return cap;
+        }
+        super::MAX_CERTIFICATE_BYTES
+    }
+
+    pub(super) fn ungoverned() -> usize {
+        #[cfg(test)]
+        if let Some(limit) = UNGOVERNED.with(std::cell::Cell::get) {
+            return limit;
+        }
+        super::UNGOVERNED_CERTIFICATE_BYTES
+    }
+}
+
 /// Benchmarks build certificates above the limits to measure them.
 #[cfg(test)]
 pub(super) mod force_admission {
@@ -604,6 +678,10 @@ struct Admission {
     /// `max_source_len` stored powers of P reach the tail at powers `N` and
     /// above.
     max_source_len: usize,
+    /// Whether its storage is above [`UNGOVERNED_CERTIFICATE_BYTES`]: its
+    /// transport's admission holds it, and its exact conversions are
+    /// released with the transport.
+    governed: bool,
 }
 
 fn admitted(
@@ -697,7 +775,26 @@ fn admitted(
     }
     Ok(Ok(Admission {
         max_source_len: price.max_source_len,
+        governed: price.bytes > storage_limits::ungoverned(),
     }))
+}
+
+/// The bytes the certificate of a chart of the rows `exact` at `order` and
+/// precision `p` holds while it is built ([`Pricing`]) where
+/// [`Pricing::within_limits`] admits it, otherwise zero: the chart then
+/// builds the complete residual instead, which the transport's Taylor
+/// workspace covers. `rounded` gives the number of rounded normalized
+/// coefficients of each row at `order`, the only part of a chart's
+/// recurrence the price reads, and the same at every center: so every chart
+/// of a transport at `order` prices exactly this.
+pub(super) fn certificate_bytes(
+    p: Precision,
+    exact: &[ExactPolynomialRow],
+    order: usize,
+    rounded: impl IntoIterator<Item = usize>,
+) -> usize {
+    let price = Pricing::of(p, exact, order, rounded);
+    if price.within_limits(p).is_ok() { price.bytes } else { 0 }
 }
 
 /// The sizes that [`admitted`] prices, for the transport trace of a
@@ -963,12 +1060,17 @@ struct BallRow {
 /// the same balls as a fresh conversion; it does not raise the MPFR sticky
 /// status flags (such as inexact) that the conversion would, which RustFlow
 /// never reads. One entry is retained per thread (about 0.68 MB for the
-/// 933-bit D186 holdout source) until a different source replaces it.
+/// 933-bit D186 holdout source) until a different source replaces it, or,
+/// once a certificate priced above [`UNGOVERNED_CERTIFICATE_BYTES`] has
+/// read it, until the transport ends ([`release_governed_balls`]): that
+/// transport's admission held it (priced at about 115 MB for D0247's 148
+/// masters at 1,016 bits).
 struct BallCache {
     bits: u32,
     range: (i32, i32),
     exact: Vec<ExactPolynomialRow>,
     rows: Vec<BallRow>,
+    governed: std::cell::Cell<bool>,
 }
 
 thread_local! {
@@ -985,7 +1087,7 @@ fn same_source(a: &[ExactPolynomialRow], b: &[ExactPolynomialRow]) -> bool {
         })
 }
 
-fn exact_balls(p: Precision, exact: &[ExactPolynomialRow]) -> std::rc::Rc<BallCache> {
+fn exact_balls(p: Precision, exact: &[ExactPolynomialRow], governed: bool) -> std::rc::Rc<BallCache> {
     let range = (rug::float::exp_min(), rug::float::exp_max());
     if let Some(cache) = EXACT_BALLS.with(|cache| {
         cache
@@ -996,8 +1098,11 @@ fn exact_balls(p: Precision, exact: &[ExactPolynomialRow]) -> std::rc::Rc<BallCa
             })
             .cloned()
     }) {
+        cache.governed.set(cache.governed.get() || governed);
         return cache;
     }
+    // The entry this one replaces is not read again: release it first.
+    EXACT_BALLS.with(|slot| slot.borrow_mut().take());
     let balls = |a: &[Gaussian]| a.iter().map(|x| exact_ball(x, p)).collect::<Vec<_>>();
     let cache = std::rc::Rc::new(BallCache {
         bits: p.bits,
@@ -1011,9 +1116,31 @@ fn exact_balls(p: Precision, exact: &[ExactPolynomialRow]) -> std::rc::Rc<BallCa
                 entries: row.entries.iter().map(|(_, a)| balls(a)).collect(),
             })
             .collect(),
+        governed: std::cell::Cell::new(governed),
     });
     EXACT_BALLS.with(|slot| *slot.borrow_mut() = Some(cache.clone()));
     cache
+}
+
+/// Release the exact conversions cached on this thread if a certificate
+/// priced above [`UNGOVERNED_CERTIFICATE_BYTES`] read them: called when a
+/// transport ends, whose admission held them
+/// (`CompiledSystem::transport_workspace_bytes`). Smaller entries stay for
+/// the next transport of the same source, as before.
+pub(super) fn release_governed_balls() {
+    EXACT_BALLS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|cache| cache.governed.get()) {
+            *slot = None;
+        }
+    });
+}
+
+/// Whether this thread holds cached conversions, and whether a governed
+/// certificate read them; read by the tests.
+#[cfg(test)]
+pub(super) fn cached_balls() -> Option<bool> {
+    EXACT_BALLS.with(|slot| slot.borrow().as_ref().map(|cache| cache.governed.get()))
 }
 
 /// `None`, recording in the transport trace why an admitted certificate was
@@ -1057,7 +1184,7 @@ impl Certificate {
         let center = dyadic_ball(p, center);
         let ring = FloatField::from_rep(zero.clone());
         let variable = Arc::new(PolyVariable::Temporary(0));
-        let balls = exact_balls(p, exact);
+        let balls = exact_balls(p, exact, admission.governed);
         // Translate a source polynomial, or take its translation from the
         // fixed path, and check the result.
         let mut shift = |a: &[ComplexBall], translated: Option<Vec<ComplexBall>>| {
@@ -1939,7 +2066,7 @@ mod tests {
         };
         for order in [7, 30] {
             let (generated, certificate) = proof(&system, &center, &initial, order)?;
-            let balls = exact_balls(p, &system.exact_source_rows);
+            let balls = exact_balls(p, &system.exact_source_rows, false);
             assert!(
                 fixed_rows(p, &system.exact_source_rows, &balls.rows, &center, &generated,
                     MAX_SOURCE_LEN, true,
@@ -2334,37 +2461,51 @@ mod tests {
         std::thread::spawn(|| {
             EXACT_BALLS.with(|cache| assert!(cache.borrow().is_none()));
             let p = Precision { bits: 53 };
-            let first = exact_balls(p, &cache_source(1, 1));
+            let first = exact_balls(p, &cache_source(1, 1), false);
             assert_fresh(&first, p, &cache_source(1, 1));
             // Equal but separately allocated rows hit.
-            let hit = exact_balls(p, &cache_source(1, 1));
+            let hit = exact_balls(p, &cache_source(1, 1), false);
             assert!(Rc::ptr_eq(&first, &hit));
             // A changed entry coefficient, factor multiplicity or factor misses.
-            let changed = exact_balls(p, &cache_source(2, 1));
+            let changed = exact_balls(p, &cache_source(2, 1), false);
             assert!(!Rc::ptr_eq(&hit, &changed));
             assert_fresh(&changed, p, &cache_source(2, 1));
-            let multiplicity = exact_balls(p, &cache_source(2, 2));
+            let multiplicity = exact_balls(p, &cache_source(2, 2), false);
             assert!(!Rc::ptr_eq(&changed, &multiplicity));
             let mut factor = cache_source(2, 2);
             factor[0].denominator_factors[0].0[1] =
                 Gaussian::new(Rational::from((-1, 5)), Rational::from((2, 7)));
-            let refactored = exact_balls(p, &factor);
+            let refactored = exact_balls(p, &factor, false);
             assert!(!Rc::ptr_eq(&multiplicity, &refactored));
             assert_fresh(&refactored, p, &factor);
             // A precision change misses.
             let wide = Precision { bits: 54 };
-            let wider = exact_balls(wide, &factor);
+            let wider = exact_balls(wide, &factor, false);
             assert!(!Rc::ptr_eq(&refactored, &wider));
             assert_fresh(&wider, wide, &factor);
-            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor)));
+            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor, false)));
             // Another thread neither sees nor replaces this entry.
             std::thread::spawn(move || {
                 EXACT_BALLS.with(|cache| assert!(cache.borrow().is_none()));
-                assert_fresh(&exact_balls(wide, &cache_source(5, 1)), wide, &cache_source(5, 1));
+                assert_fresh(&exact_balls(wide, &cache_source(5, 1), false), wide, &cache_source(5, 1));
             })
             .join()
             .unwrap();
-            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor)));
+            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor, false)));
+            // An entry only ungoverned certificates read stays when a
+            // transport ends; one a governed certificate read is released
+            // then, and the next conversion is fresh.
+            release_governed_balls();
+            assert_eq!(cached_balls(), Some(false));
+            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor, true)));
+            assert_eq!(cached_balls(), Some(true));
+            assert!(Rc::ptr_eq(&wider, &exact_balls(wide, &factor, false)));
+            assert_eq!(cached_balls(), Some(true));
+            release_governed_balls();
+            assert_eq!(cached_balls(), None);
+            let wider = exact_balls(wide, &factor, false);
+            assert_fresh(&wider, wide, &factor);
+            assert_eq!(cached_balls(), Some(false));
             // An exponent-range change misses (MPFR limits are thread-local).
             // SAFETY: a query without pointers; ordered limits on this thread.
             if unsafe { mpfr_buildopt_tls_p() } != 0 {
@@ -2372,7 +2513,7 @@ mod tests {
                     assert_eq!(mpfr_set_emin(-100_000), 0);
                     assert_eq!(mpfr_set_emax(100_000), 0);
                 }
-                let narrow = exact_balls(wide, &factor);
+                let narrow = exact_balls(wide, &factor, false);
                 assert!(!Rc::ptr_eq(&wider, &narrow));
                 assert_eq!(narrow.range, (-100_000, 100_000));
                 assert_fresh(&narrow, wide, &factor);

@@ -11,11 +11,11 @@
 //! `(j + 1) P_{j+1}` are balls of one rounded product.
 //!
 //! A tail sum receives at most one product per source coefficient of its
-//! row, and the storage limit of the admission (at least 1,008 bytes per
-//! source coefficient against 64 MiB) keeps the coefficients of a system
-//! below 2^17. With at most 17 limbs, `(L + 1) · 2 · products` stays below
-//! 2^23, far inside both the exact `Mag::integer` range (2^53) and the
-//! accumulator's [`MAX_SUM_WORK`](crate::numeric::fixed::MAX_SUM_WORK).
+//! row, and the admission bounds those by `MAX_ROW_COEFFICIENTS` = 2^16
+//! (no longer by its storage cap). With at most 17 limbs,
+//! `(L + 1) · 2 · products` stays below 2^23, far inside both the exact
+//! `Mag::integer` range (2^53) and the accumulator's
+//! [`MAX_SUM_WORK`](crate::numeric::fixed::MAX_SUM_WORK).
 use super::{BallRow, MAJORANT_BITS};
 use crate::numeric::fixed::Complex;
 use crate::numeric::fixed_ball::{self, Ball, BallSum, Mag};
