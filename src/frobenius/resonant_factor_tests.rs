@@ -502,7 +502,8 @@ fn resonant_bases_with_recorded_eliminations_are_identical() -> Result<()> {
     Ok(())
 }
 
-fn resonant_bases_identical(shared: bool) -> Result<()> {
+/// The six-component resonant system of [`resonant_bases_identical`].
+fn resonant_system(shared: bool) -> DifferentialSystem {
     let x = symbol!("frobenius_factor::x");
     let xa = Atom::var(x);
     let mut s = Stream(29);
@@ -531,6 +532,11 @@ fn resonant_bases_identical(shared: bool) -> Result<()> {
             })
             .collect(),
     };
+    system
+}
+
+fn resonant_bases_identical(shared: bool) -> Result<()> {
+    let system = resonant_system(shared);
     let context = RunContext::default();
     let prepared = system.prepare_frobenius(&context)?;
     let values = ahash::HashMap::default();
@@ -541,6 +547,7 @@ fn resonant_bases_identical(shared: bool) -> Result<()> {
         for mode in ["normal", "strict", "fixed"] {
             let evaluate = |factored: bool| {
                 let previous = FACTORED_RESONANCES.with(|flag| flag.replace(factored));
+                FACTOR_CACHE_PEAK.with(|peak| peak.set(0));
                 let basis = match mode {
                     "normal" => prepared.evaluate(p, &values, 40, &context),
                     "strict" => prepared.evaluate_endpoint(p, &values, 40, &context),
@@ -549,8 +556,14 @@ fn resonant_bases_identical(shared: bool) -> Result<()> {
                 FACTORED_RESONANCES.with(|flag| flag.set(previous));
                 basis
             };
+            let within = || {
+                let peak = FACTOR_CACHE_PEAK.with(std::cell::Cell::get);
+                assert!(peak <= factor_cache_limit(6, p), "{peak} bytes held");
+            };
             let label = format!("{digits} digits, {mode}");
-            let (reference, factored) = (evaluate(false), evaluate(true));
+            let reference = evaluate(false);
+            let factored = evaluate(true);
+            within();
             match (&reference, &factored) {
                 (Ok(a), Ok(b)) => {
                     assert_eq!(a.columns.len(), b.columns.len(), "{label}");
@@ -698,14 +711,18 @@ fn binary64_majorants_record_the_float_elimination_or_step_aside() {
 }
 
 /// [`double`] holds exactly the nonnegative 53-bit values that binary64
-/// rounds as `Float` does: zero and normal numbers.
+/// rounds as `Float` does: zero and finite numbers of at least `2^-1000`
+/// (Review E5 L1: an exact result just below `2^-1022` rounds up to the
+/// normal `2^-1022` in binary64, where `Float` keeps its 53 bits).
 #[test]
 fn binary64_majorants_hold_nonnegative_normal_53_bit_values() {
     let p = Precision { bits: 128 };
     let two = |e: i64| low(&p.powi(&p.i(2), e).re);
     assert_eq!(double(&low(&p.real(0))), Some(0.0));
     assert_eq!(double(&low(&p.real(3))), Some(3.0));
-    assert_eq!(double(&two(-1022)), Some(f64::MIN_POSITIVE));
+    assert_eq!(double(&two(-1000)), Some(2f64.powi(-1000)));
+    assert_eq!(double(&two(-1001)), None, "below 2^-1000");
+    assert_eq!(double(&two(-1022)), None, "below 2^-1000");
     assert_eq!(double(&two(-1023)), None, "subnormal in binary64");
     assert_eq!(double(&two(1023)), Some(2f64.powi(1023)));
     assert_eq!(double(&two(1024)), None, "beyond binary64");
@@ -725,6 +742,26 @@ fn binary64_majorants_hold_nonnegative_normal_53_bit_values() {
     assert!(exact);
     let _ = 1.0_f64.over(&0.0, &mut exact);
     assert!(!exact);
+    // `2^-500 (1 - 2^-53)` times `2^-522` is `2^-1022 (1 - 2^-53)`, held by
+    // a 53-bit `Float`, but rounded up to the normal `2^-1022` in binary64
+    // (a tie on the subnormal grid, to even): flagged, although normal.
+    let below = 2f64.powi(-500) * (1.0 - f64::EPSILON / 2.0);
+    let mut exact = true;
+    let product = below.times(&2f64.powi(-522), &mut exact);
+    assert_eq!(product, f64::MIN_POSITIVE);
+    assert!(product.is_normal());
+    let float = Float::with_val(MAJORANT_BITS, below) * Float::with_val(MAJORANT_BITS, 2f64.powi(-522));
+    let smallest_normal = Float::with_val(MAJORANT_BITS, f64::MIN_POSITIVE);
+    assert!(float < smallest_normal, "Float keeps 53 bits below 2^-1022");
+    assert!(!exact, "rounded up across 2^-1022");
+    // So is a quotient below 2^-1000, and a product that stays above it is
+    // exact.
+    let mut exact = true;
+    let _ = 2f64.powi(-990).over(&2f64.powi(20), &mut exact);
+    assert!(!exact);
+    let mut exact = true;
+    assert_eq!(2f64.powi(-500).times(&2f64.powi(-500), &mut exact), 2f64.powi(-1000));
+    assert!(exact);
 }
 
 /// The log-coupled system read in place is the system held whole: copies
@@ -834,6 +871,70 @@ fn recorded_eliminations_on_a_cached_system() -> Result<()> {
                 reference_s / factored_s
             );
             assert!(identical, "{end} {mode}: bases differ");
+        }
+    }
+    Ok(())
+}
+
+/// The cache of an evaluation is sized by its system (Review E5 M1):
+/// sixteen dense `n x n` eliminations with their recorded entries, `32 n^2`
+/// complex values, at most [`FACTOR_CACHE_BYTES`], and the governor's
+/// estimates of an evaluation include it. An evaluation whose cache holds
+/// no elimination gives the same basis, every column eliminating its own
+/// system.
+#[test]
+fn evaluation_caches_are_sized_by_their_system_and_governed() -> Result<()> {
+    let wide = Precision { bits: 1016 };
+    assert_eq!(crate::series_limits::complex_bytes(wide), 382);
+    assert_eq!(factor_cache_limit(148, wide), 148 * 148 * 32 * 382);
+    assert_eq!(factor_cache_limit(148, wide) >> 20, 255);
+    assert_eq!(factor_cache_limit(142, wide) >> 20, 235);
+    assert_eq!(factor_cache_limit(10, wide), 10 * 10 * 32 * 382);
+    assert_eq!(factor_cache_limit(150, wide), FACTOR_CACHE_BYTES);
+    assert_eq!(factor_cache_limit(usize::MAX, wide), FACTOR_CACHE_BYTES);
+    assert_eq!(factor_cache_limit(0, wide), 0);
+    // The estimates of a basis and of a stream include the cache.
+    for (n, orders) in [(6usize, 41usize), (142, 81), (148, 81)] {
+        let value = crate::series_limits::complex_bytes(wide);
+        let basis = (n * n * orders) as u128 * value;
+        assert_eq!(
+            crate::governor::estimate::basis(n, n, orders, wide) as u128,
+            basis + factor_cache_limit(n, wide)
+        );
+        let stream = (1000 + n * orders) as u128 * value;
+        assert_eq!(
+            crate::governor::estimate::stream(1000, n, orders, wide) as u128,
+            stream + factor_cache_limit(n, wide)
+        );
+    }
+    let p = Precision::decimal(80)?;
+    assert_eq!(ResonantFactors::for_system(6, p).limit(), factor_cache_limit(6, p));
+    let system = resonant_system(true);
+    let context = RunContext::default();
+    let prepared = system.prepare_frobenius(&context)?;
+    let values = ahash::HashMap::default();
+    let evaluate = |limit: Option<u128>| {
+        let previous = FACTOR_CACHE_LIMIT.with(|cell| cell.replace(limit));
+        reset_stats();
+        FACTOR_CACHE_PEAK.with(|peak| peak.set(0));
+        let basis = prepared.evaluate(p, &values, 40, &context);
+        FACTOR_CACHE_LIMIT.with(|cell| cell.set(previous));
+        (basis, dropped_stats(), FACTOR_CACHE_PEAK.with(std::cell::Cell::get))
+    };
+    let (sized, sized_stats, sized_peak) = evaluate(None);
+    let (empty, empty_stats, empty_peak) = evaluate(Some(0));
+    let (sized, empty) = (sized?, empty?);
+    assert!(sized_stats.hits > 0, "{sized_stats:?}");
+    assert!(0 < sized_peak && sized_peak <= factor_cache_limit(6, p), "{sized_peak}");
+    assert_eq!(empty_stats.hits, 0, "{empty_stats:?}");
+    assert_eq!(empty_peak, 0);
+    assert_eq!(sized.columns.len(), empty.columns.len());
+    for (u, v) in sized.columns.iter().zip(&empty.columns) {
+        assert_eq!(u.exponent, v.exponent);
+        for (x, y) in u.coefficients.iter().zip(&v.coefficients) {
+            for (x, y) in x.iter().zip(y) {
+                assert!(same_all(x, y), "coefficients differ");
+            }
         }
     }
     Ok(())

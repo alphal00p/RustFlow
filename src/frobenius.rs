@@ -34,6 +34,8 @@ mod block_preparation_tests;
 mod resonant_tests;
 mod recurrence;
 mod resonant;
+#[cfg(feature = "native")]
+pub(crate) use resonant::factor_cache_limit as resonant_cache_bytes;
 use resonant::solve_any;
 #[cfg(test)]
 use resonant::solve_any_allocating;

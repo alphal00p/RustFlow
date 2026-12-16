@@ -524,7 +524,7 @@ impl PreparedFrobenius {
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
             #[cfg(feature = "native")]
-            resonant: Default::default(),
+            resonant: super::resonant::ResonantFactors::for_system(self.source.matrix.len(), p),
         };
         #[cfg(feature = "native")]
         if domain.fixed_sums
@@ -574,7 +574,7 @@ impl PreparedFrobenius {
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
             #[cfg(feature = "native")]
-            resonant: Default::default(),
+            resonant: super::resonant::ResonantFactors::for_system(self.source.matrix.len(), p),
         };
         self.recurrence_normal_visit(
             &domain,
@@ -671,6 +671,7 @@ impl PreparedFrobenius {
     }
 
     fn numerical_domain<'a>(
+        &self,
         p: Precision,
         values: &'a ahash::HashMap<Atom, C>,
         strict: bool,
@@ -694,7 +695,7 @@ impl PreparedFrobenius {
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
             #[cfg(feature = "native")]
-            resonant: Default::default(),
+            resonant: super::resonant::ResonantFactors::for_system(self.source.matrix.len(), p),
         }
     }
 
@@ -709,7 +710,7 @@ impl PreparedFrobenius {
         prepared_rows: &crate::ode::prepared::PreparedRows,
         admission: &FullBasisAdmission,
     ) -> Result<TransformTerms<C>> {
-        let domain = Self::numerical_domain(p, values, strict, prepared_rows, admission);
+        let domain = self.numerical_domain(p, values, strict, prepared_rows, admission);
         self.transform_terms(&domain, order, context)
     }
 
@@ -735,7 +736,7 @@ impl PreparedFrobenius {
         terms: &TransformTerms<C>,
         sink: &mut dyn super::stream::BasisSink,
     ) -> Result<()> {
-        let domain = Self::numerical_domain(p, values, strict, prepared_rows, admission);
+        let domain = self.numerical_domain(p, values, strict, prepared_rows, admission);
         // A real evaluation with fixed-width sums runs in fixed-width real
         // arithmetic ([`real_recurrence`]); the sink then has the whole basis.
         #[cfg(feature = "native")]

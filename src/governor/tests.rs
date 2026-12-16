@@ -140,6 +140,29 @@ fn the_memory_ceiling_is_the_tightest_cgroup_limit() {
     let cgroup_v1 = "12:cpu,cpuacct:/job\n4:memory:/job\n1:name=systemd:/job\n";
     assert_eq!(ceiling(cgroup_v1, Some(&meminfo), &v1), Some(6 * GIB));
     assert_eq!(ceiling("4:memory:/free\n", Some(&meminfo), &v1), Some(64 * GIB));
+    // cgroup v1 ancestors (Review E5 M2): a limit set on a parent of the
+    // process's memory cgroup, and a container's own limit, which it sees
+    // at the root of the hierarchy while `/proc/self/cgroup` names the
+    // host's path, which does not exist inside it.
+    let v1_parent = files(&[
+        (
+            "/sys/fs/cgroup/memory/slurm/uid_1/job_7/memory.limit_in_bytes",
+            "9223372036854771712\n".to_owned(),
+        ),
+        ("/sys/fs/cgroup/memory/slurm/uid_1/memory.limit_in_bytes", format!("{}\n", 12 * GIB)),
+        ("/sys/fs/cgroup/memory/slurm/memory.limit_in_bytes", format!("{}\n", 40 * GIB)),
+    ]);
+    assert_eq!(
+        ceiling("4:memory:/slurm/uid_1/job_7/step_0\n", Some(&meminfo), &v1_parent),
+        Some(12 * GIB)
+    );
+    let container = files(&[(
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        format!("{}\n", 28 * GIB),
+    )]);
+    let docker = "11:memory:/docker/0123abcd\n10:cpu,cpuacct:/docker/0123abcd\n";
+    assert_eq!(ceiling(docker, Some(&meminfo), &container), Some(28 * GIB));
+    assert_eq!(ceiling(docker, None, &container), Some(28 * GIB));
     // Nothing readable: unknown.
     assert_eq!(ceiling("", None, &none), None);
     assert_eq!(ceiling_from(None, Some("MemTotal: lots kB\n"), &|_: &str| None), None);

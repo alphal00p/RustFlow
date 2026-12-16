@@ -774,8 +774,9 @@ pub(crate) struct Elimination {
 /// round two such values: to nearest at 53 bits (their shortcuts for a zero
 /// or unit operand return the exact result, and a sum of nonnegative terms
 /// keeps all 53 bits). Binary64 rounds alike, bit for bit, while every value
-/// is zero or a normal binary64 number; an operation that leaves that range
-/// clears `exact`, and the elimination is then taken in `Float`.
+/// is zero or a finite binary64 number of at least [`SMALLEST_DOUBLE`]; an
+/// operation that leaves that range clears `exact`, and the elimination is
+/// then taken in `Float`.
 #[cfg(feature = "native")]
 trait Majorant: Clone {
     /// `x`, or `None` if this representation does not hold it exactly.
@@ -810,9 +811,28 @@ impl Majorant for Float {
     }
 }
 
+/// The least nonzero binary64 majorant held as exact ([`Majorant`]),
+/// `2^-1000`. Binary64 rounds as a 53-bit `Float` only where the exact
+/// result lies in its normal range: below `2^-1022` it rounds to the
+/// coarser subnormal grid, and an exact result just below `2^-1022` can
+/// round up to the normal `2^-1022` where `Float` (whose exponent range is
+/// far wider) keeps 53 bits of it. A binary64 result of at least `2^-1000`
+/// was rounded from an exact value of more than `2^-1001`, far inside the
+/// normal range, so it is the value `Float` would have rounded to;
+/// `is_normal` alone admits a result rounded up across `2^-1022`.
+#[cfg(feature = "native")]
+const SMALLEST_DOUBLE: f64 = f64::from_bits(((1023 - 1000) as u64) << 52);
+
+/// Whether the binary64 result `x` of an operation on majorants is the
+/// value a 53-bit `Float` holds: finite and at least [`SMALLEST_DOUBLE`].
+#[cfg(feature = "native")]
+fn in_double_range(x: f64) -> bool {
+    x.is_finite() && x >= SMALLEST_DOUBLE
+}
+
 /// `x` in binary64 where that is exact and binary64 rounds as a 53-bit
 /// `Float` ([`Majorant`]): a nonnegative value of [`MAJORANT_BITS`] bits,
-/// zero or in binary64's normal range.
+/// zero or finite and at least [`SMALLEST_DOUBLE`].
 #[cfg(feature = "native")]
 fn double(x: &Float) -> Option<f64> {
     let raw = x.as_raw();
@@ -822,9 +842,11 @@ fn double(x: &Float) -> Option<f64> {
     if raw.is_zero() {
         return Some(0.0);
     }
-    // A finite nonzero value is in [2^(exponent - 1), 2^exponent).
+    // A finite nonzero value is in [2^(exponent - 1), 2^exponent): at least
+    // `SMALLEST_DOUBLE` = 2^-1000 from exponent -999 on, and finite in
+    // binary64 up to exponent 1024.
     let exponent = raw.get_exp()?;
-    (-1021..=1024).contains(&exponent).then(|| raw.to_f64())
+    (-999..=1024).contains(&exponent).then(|| raw.to_f64())
 }
 
 #[cfg(feature = "native")]
@@ -840,17 +862,17 @@ impl Majorant for f64 {
     }
     fn times(self, other: &Self, exact: &mut bool) -> Self {
         let product = self * other;
-        *exact &= product.is_normal() || (product == 0.0 && (self == 0.0 || *other == 0.0));
+        *exact &= in_double_range(product) || (product == 0.0 && (self == 0.0 || *other == 0.0));
         product
     }
     fn plus(self, other: &Self, exact: &mut bool) -> Self {
         let sum = self + other;
-        *exact &= sum.is_normal() || (sum == 0.0 && self == 0.0 && *other == 0.0);
+        *exact &= in_double_range(sum) || (sum == 0.0 && self == 0.0 && *other == 0.0);
         sum
     }
     fn over(self, other: &Self, exact: &mut bool) -> Self {
         let quotient = self / other;
-        *exact &= quotient.is_normal() || (quotient == 0.0 && self == 0.0 && *other != 0.0);
+        *exact &= in_double_range(quotient) || (quotient == 0.0 && self == 0.0 && *other != 0.0);
         quotient
     }
 }
@@ -1619,10 +1641,39 @@ impl ResonantStructure {
     }
 }
 
-/// The bytes the eliminations of [`ResonantFactors`] may hold at once in
-/// one evaluation, the recorded systems included.
+/// The most bytes the eliminations of [`ResonantFactors`] may hold at once
+/// in one evaluation, the recorded systems included, whatever the system
+/// ([`factor_cache_limit`]).
 #[cfg(feature = "native")]
 pub(crate) const FACTOR_CACHE_BYTES: u128 = 256 << 20;
+
+/// The dense one-logarithm eliminations of its own system that an
+/// evaluation's [`ResonantFactors`] may hold ([`factor_cache_limit`]).
+#[cfg(feature = "native")]
+pub(crate) const FACTOR_CACHE_SYSTEMS: u128 = 16;
+
+/// The bytes the [`ResonantFactors`] of an evaluation of an `n`-component
+/// system at `p` may hold: [`FACTOR_CACHE_SYSTEMS`] eliminations of a dense
+/// `n x n` system with its recorded entries (charged `2 n^2` values each;
+/// [`Elimination::bytes`] and the recorded entries come to about
+/// `n^2 (3/2 value + 76)` bytes), at most [`FACTOR_CACHE_BYTES`].
+///
+/// The governor's estimates of a numerical Frobenius evaluation include this
+/// limit (`governor::estimate::basis` and `stream`), so the cache is part of
+/// the working set an evaluation reserves: sixteen concurrent evaluations
+/// of a 148-master system hold at most sixteen times 255 MiB, all of it
+/// reserved, and a small system keeps a proportionally small cache. At
+/// 1016 bits a 142- or 148-master system's limit is 235 or 255 MiB, about
+/// the 256 MiB every evaluation held before.
+#[cfg(feature = "native")]
+pub(crate) fn factor_cache_limit(n: usize, p: Precision) -> u128 {
+    let value = crate::series_limits::complex_bytes(p);
+    (n as u128)
+        .saturating_mul(n as u128)
+        .saturating_mul(2 * value)
+        .saturating_mul(FACTOR_CACHE_SYSTEMS)
+        .min(FACTOR_CACHE_BYTES)
+}
 
 /// The eliminations of the resonant systems with an exact structure that
 /// one evaluation has solved, so that every further column solving the
@@ -1635,8 +1686,9 @@ pub(crate) const FACTOR_CACHE_BYTES: u128 = 256 << 20;
 /// recorded from: the same structure (the same exact shift and `count`),
 /// precision and shift majorant, and every entry of `S[:, pivots]` equal and
 /// of the working precision, which each reuse compares. It is held for the
-/// evaluation that owns the cache, and dropped with it, within
-/// [`FACTOR_CACHE_BYTES`] (the least recently used is dropped first).
+/// evaluation that owns the cache, and dropped with it, within the cache's
+/// limit (the least recently used is dropped first): an evaluation's
+/// [`factor_cache_limit`], which its governor reservation includes.
 #[cfg(feature = "native")]
 pub(crate) struct ResonantFactors {
     limit: u128,
@@ -1687,6 +1739,22 @@ impl ResonantFactors {
             bytes: Default::default(),
             stats: Default::default(),
         }
+    }
+
+    /// The cache of one evaluation of an `n`-component system at `p`,
+    /// within [`factor_cache_limit`].
+    pub(crate) fn for_system(n: usize, p: Precision) -> Self {
+        #[cfg(test)]
+        if let Some(limit) = FACTOR_CACHE_LIMIT.with(std::cell::Cell::get) {
+            return Self::new(limit);
+        }
+        Self::new(factor_cache_limit(n, p))
+    }
+
+    /// The byte limit it holds its eliminations within.
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> u128 {
+        self.limit
     }
 
     /// The work done so far; read by the tests.
@@ -1794,6 +1862,8 @@ impl ResonantFactors {
             self.count(|s| s.evicted += 1);
         }
         self.bytes.set(self.bytes.get() + bytes);
+        #[cfg(test)]
+        FACTOR_CACHE_PEAK.with(|peak| peak.set(peak.get().max(self.bytes.get())));
         cached.push(Factored {
             structure: structure.clone(),
             bits: p.bits,
@@ -1929,6 +1999,16 @@ pub(crate) fn factored_resonances() -> bool {
     return FACTORED_RESONANCES.with(std::cell::Cell::get);
     #[cfg(not(test))]
     true
+}
+
+#[cfg(all(test, feature = "native"))]
+thread_local! {
+    /// The limit of the [`ResonantFactors`] of the evaluations on this
+    /// thread, in place of [`factor_cache_limit`] (`None`: that limit).
+    pub(crate) static FACTOR_CACHE_LIMIT: std::cell::Cell<Option<u128>> =
+        const { std::cell::Cell::new(None) };
+    /// The most bytes any [`ResonantFactors`] on this thread held.
+    pub(crate) static FACTOR_CACHE_PEAK: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "native"))]

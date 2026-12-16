@@ -84,12 +84,12 @@ pub(crate) const MAX_DEFAULT_BUDGET: usize = 20 << 30;
 /// exact preparations, the allocator's slack.
 ///
 /// A fixed 2 GiB serialised the large Frobenius bases of a fit with room
-/// for them: D0247's 148-master evaluations reserve about 0.55 GB each, so
+/// for them: D0247's 148-master evaluations reserve about 0.5 GiB each, so
 /// at most three ran at once and from 1,250 s to 2,400 s of its 16-worker
-/// fit only 1 to 2.5 threads were busy in a 24 GB cgroup. Half the ceiling
-/// is 10 GiB in a 20 GB cgroup, 12 GiB in 24 GB, 14 GiB in 28 GB and
-/// 20 GiB from 40 GB on. Below a 4 GiB ceiling the budget stays 2 GiB, as
-/// before.
+/// fit only 1 to 2.5 threads were busy in a 22.4 GiB cgroup (`MemoryMax`
+/// of 24 * 10^9 bytes). Half the ceiling is 10 GiB in a 20 GiB cgroup,
+/// 11.2 GiB in 22.4 GiB, 14 GiB in 28 GiB and 20 GiB from 40 GiB on. Below
+/// a 4 GiB ceiling the budget stays 2 GiB, as before.
 pub(crate) fn default_budget(ceiling: Option<u64>) -> usize {
     match ceiling.and_then(|bytes| usize::try_from(bytes / 2).ok()) {
         Some(half) => half.clamp(DEFAULT_BUDGET, MAX_DEFAULT_BUDGET),
@@ -99,8 +99,10 @@ pub(crate) fn default_budget(ceiling: Option<u64>) -> usize {
 
 /// The memory this process may use: the least of the `memory.max` of its
 /// cgroup v2 and of every ancestor cgroup (or the cgroup v1 memory
-/// controller's `memory.limit_in_bytes`) and the machine's `MemTotal`;
-/// `None` where none of these can be read. Read once per process.
+/// controller's `memory.limit_in_bytes` of its cgroup and every ancestor)
+/// and the machine's `MemTotal`; `None` where none of these can be read.
+/// Read once per process; the one reader of the ceiling for every caller
+/// in the crate.
 pub(crate) fn memory_ceiling() -> Option<u64> {
     static CEILING: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CEILING.get_or_init(|| {
@@ -130,8 +132,8 @@ fn ceiling_from(
     // `MemTotal` bounds.
     let limit = |text: Option<String>| text.and_then(|t| t.trim().parse::<u64>().ok());
     let mut ceiling = total;
-    let mut take = |value: Option<u64>| {
-        if let Some(value) = value {
+    let mut take = |file: &str| {
+        if let Some(value) = limit(read(file)) {
             ceiling = Some(ceiling.map_or(value, |c| c.min(value)));
         }
     };
@@ -145,24 +147,29 @@ fn ceiling_from(
         if controllers.is_empty() {
             // cgroup v2: the process's cgroup and every ancestor up to the
             // root of the mount (a container's own limit sits there).
-            let mut directory = path.trim_end_matches('/').to_owned();
-            loop {
-                take(limit(read(&format!(
-                    "/sys/fs/cgroup{directory}/memory.max"
-                ))));
-                match directory.rfind('/') {
-                    Some(parent) => directory.truncate(parent),
-                    None => break,
-                }
-            }
+            ancestors(path, "/sys/fs/cgroup", "memory.max", &mut take);
         } else if controllers.split(',').any(|c| c == "memory") {
-            let directory = path.trim_end_matches('/');
-            take(limit(read(&format!(
-                "/sys/fs/cgroup/memory{directory}/memory.limit_in_bytes"
-            ))));
+            // cgroup v1: likewise the memory controller's cgroup and every
+            // ancestor up to the root of its hierarchy. A container sees its
+            // own cgroup, and its limit, at that root rather than at the
+            // path named here.
+            ancestors(path, "/sys/fs/cgroup/memory", "memory.limit_in_bytes", &mut take);
         }
     }
     ceiling
+}
+
+/// Hand `take` the file `file` of the cgroup `path` under the mount `root`
+/// and of every ancestor of it, up to `root` itself.
+fn ancestors(path: &str, root: &str, file: &str, take: &mut dyn FnMut(&str)) {
+    let mut directory = path.trim_end_matches('/').to_owned();
+    loop {
+        take(&format!("{root}{directory}/{file}"));
+        match directory.rfind('/') {
+            Some(parent) => directory.truncate(parent),
+            None => break,
+        }
+    }
 }
 
 /// The environment variable that sets the budget of a request without
@@ -696,24 +703,43 @@ pub(crate) mod estimate {
         usize::try_from(value).unwrap_or(usize::MAX)
     }
 
+    /// The eliminations of the resonant systems a numerical Frobenius
+    /// evaluation of `components` components keeps for its further columns
+    /// (`frobenius::resonant::ResonantFactors`), at most
+    /// [`crate::frobenius::resonant_cache_bytes`]: part of the working set
+    /// of every evaluation, held until it ends.
+    fn resonant_cache(components: usize, p: Precision) -> u128 {
+        #[cfg(feature = "native")]
+        return crate::frobenius::resonant_cache_bytes(components, p);
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = (components, p);
+            0
+        }
+    }
+
     /// A Frobenius basis held whole: `columns` columns of `components`
-    /// components over `orders` orders (one log power each).
+    /// components over `orders` orders (one log power each), and the
+    /// resonant eliminations its evaluation keeps.
     pub(crate) fn basis(columns: usize, components: usize, orders: usize, p: Precision) -> usize {
         bytes(
             (columns as u128)
                 .saturating_mul(components as u128)
                 .saturating_mul(orders as u128)
-                .saturating_mul(complex(p)),
+                .saturating_mul(complex(p))
+                .saturating_add(resonant_cache(components, p)),
         )
     }
 
     /// A streamed basis that retains `values` coefficient values, and keeps
-    /// one running column of `components` components over `orders` orders.
+    /// one running column of `components` components over `orders` orders
+    /// and the resonant eliminations of its evaluation.
     pub(crate) fn stream(values: u128, components: usize, orders: usize, p: Precision) -> usize {
         bytes(
             values
                 .saturating_add((components as u128).saturating_mul(orders as u128))
-                .saturating_mul(complex(p)),
+                .saturating_mul(complex(p))
+                .saturating_add(resonant_cache(components, p)),
         )
     }
 

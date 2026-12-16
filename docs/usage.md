@@ -312,28 +312,30 @@ decides when a phase runs: every phase computes the same values whenever it
 runs, and a fit's results do not depend on the budget.
 
 The budget is read when a fit starts. A request sets it with
-`FlowOptions::memory_budget` (bytes; the CLI's `options.memory_budget` also
-takes a string such as `"512M"` or `"off"`, Python's `memory_budget` keyword
-takes bytes); `0` admits every phase at once. Without it the budget is
-`RUSTFLOW_MEMORY_BUDGET`: bytes, or a whole number with a `K`, `M` or `G`
-suffix (binary units; `KB` and `KiB` mean the same); `0` or `off` admits every
-phase at once. Without either, or if the variable is empty, the budget is
-half the memory the process may use, at least 2 GiB and at most 20 GiB: the
-least of the `memory.max` of its cgroup (v2) and of every ancestor cgroup, or
-the cgroup v1 memory limit, and the machine's `MemTotal`, read once per
-process. That is 10 GiB in a 20 GB cgroup, 14 GiB in 28 GB and 20 GiB from
-40 GB on; where none of these can be read, or below a 4 GiB ceiling, it is
-2 GiB. The other half is left to the memory the budget does not count (see
-below). A budget set this way is still the default: like 2 GiB before, it
-never sizes the graph table or the kept envelope boxes, which only a request
-or the variable does. The request wins when both are set; the variable is
-still checked, and a value that is set but is not such a size (`1.5G`,
-`unlimited`) fails the fit when it starts with an error that names the
-variable, as an option that is not a size fails the request. Each fit has
-its own budget: two fits that run at once in one process each get the whole
-of it. The budget never changes values, so it is left out of the options'
-debug form, which identifies archived samples: samples stored under one
-budget are found under any other.
+`FlowOptions::memory_budget` (bytes; the CLI's `options.memory_budget`
+also takes a string such as `"512M"` or `"off"`, Python's `memory_budget`
+keyword takes bytes); `0` admits every phase at once. Without it the
+budget is `RUSTFLOW_MEMORY_BUDGET`: bytes, or a whole number with a `K`,
+`M` or `G` suffix (binary units; `KB` and `KiB` mean the same); `0` or `off`
+admits every phase at once. Without either, or if the variable is empty,
+the budget is half the memory the process may use, at least 2 GiB and at
+most 20 GiB: the least of the `memory.max` of its cgroup (v2) and of every
+ancestor cgroup, or the cgroup v1 memory limits of its cgroup and every
+ancestor, and the machine's `MemTotal`, read once per process. That is 10
+GiB under a 20 GiB ceiling, 14 GiB under 28 GiB and 20 GiB from 40 GiB on
+(a `MemoryMax` of `24G` in systemd is 24 GiB, 12 GiB of budget; one of 24 *
+10^9 bytes is 22.4 GiB, 11.2 GiB of budget); where none of these can be
+read, or below a 4 GiB ceiling, it is 2 GiB. The other half is left to
+the memory the budget does not count (see below). A budget set this way
+is still the default: like 2 GiB before, it never sizes the graph table
+or the kept envelope boxes, which only a request or the variable does. The
+request wins when both are set; the variable is still checked, and a value
+that is set but is not such a size (`1.5G`, `unlimited`) fails the fit when
+it starts with an error that names the variable, as an option that is not
+a size fails the request. Each fit has its own budget: two fits that run
+at once in one process each get the whole of it. The budget never changes
+values, so it is left out of the options' debug form, which identifies
+archived samples: samples stored under one budget are found under any other.
 A fit's record names the budget it used and where it came from
 (`EpsilonFitRecord::memory_budget`, `epsilon_fit.memory_budget` in a CLI
 result: `request`, `environment` or `default`), and its progress log ends with
