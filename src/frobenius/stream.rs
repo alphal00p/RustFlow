@@ -674,8 +674,15 @@ impl Digest {
     /// The prefix values and the per-column point and defect states it holds
     /// (including each defect column's retained top orders), counted in
     /// complex values (a state's running sums are counted for every component,
-    /// and a real fixed-width top order counts conservatively as one complex
-    /// value per component and logarithm power).
+    /// and a real fixed-width top order as the complex values its words take
+    /// at the request's precision).
+    ///
+    /// Counted as one complex value per component and logarithm power, the
+    /// real top orders more than doubled what D0471's 142-master endpoint
+    /// digest held: 2.28 M values (798 MB at 884 bits) against 511 MB
+    /// allocated, its 0.93 M prefix values 298 MB of them. Charged so, its
+    /// sixteen flows' digests filled their 11.2 GiB budget while the flows
+    /// waited for their refined bases.
     pub(crate) fn held_values(&self) -> u128 {
         let prefix = self.prefix.iter().flatten().flatten().map(Vec::len).sum::<usize>() as u128;
         let n = self.n as u128;
@@ -696,6 +703,8 @@ impl Digest {
             .defects
             .iter()
             .map(|defect| {
+                #[cfg(feature = "native")]
+                let value = crate::series_limits::complex_bytes(defect.request.precision);
                 defect
                     .columns
                     .iter()
@@ -710,7 +719,9 @@ impl Digest {
                                     rows.iter().map(Vec::len).sum::<usize>() as u128
                                 }
                                 #[cfg(feature = "native")]
-                                TopOrder::Real(order) => order.logs as u128 * n,
+                                TopOrder::Real(order) => {
+                                    (order.words.len() as u128 * 8).div_ceil(value)
+                                }
                             })
                             .sum();
                         4 * n + 6 + top

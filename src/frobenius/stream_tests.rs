@@ -369,7 +369,9 @@ fn digest_sums_are_the_allocating_sums() -> Result<()> {
 
 /// `Digest::held_values` counts every defect column's retained top orders
 /// (`TopOrder::Complex` and fixed-width `TopOrder::Real`), so shrinking a
-/// finished infinity stream's charge never undercounts its digest (Review D1 M1).
+/// finished infinity stream's charge never undercounts its digest (Review D1 M1),
+/// a real one as the complex values its words take, so it does not
+/// overcount either (D0471's endpoint digests).
 #[test]
 fn digest_held_values_includes_retained_defect_top_orders() -> Result<()> {
     let p = Precision::decimal(30)?;
@@ -442,7 +444,14 @@ fn digest_held_values_includes_retained_defect_top_orders() -> Result<()> {
             }
             real_digest.column(col)?;
         }
-        assert_eq!(real_digest.held_values(), complex_digest.held_values());
+        // A real top order counts the complex values its words take.
+        let per_order = (words.len() as u128 * 8).div_ceil(crate::series_limits::complex_bytes(p));
+        assert_eq!(
+            real_digest.held_values(),
+            n as u128 * (4 * n as u128 + 6) + (n * top) as u128 * per_order
+        );
+        assert!(per_order < (logs * n) as u128);
+        assert!(real_digest.held_values() < complex_digest.held_values());
     }
     Ok(())
 }
@@ -758,6 +767,68 @@ fn endpoint_profile_on_a_cached_system() -> Result<()> {
                 let mut sink = Arrivals(0);
                 stream.run(&mut sink)?;
                 format!("set-up {setup:.2} s, {} orders received", sink.0)
+            }
+            // `digest:bits:order:projection`: what an endpoint stream's
+            // digest keeps (the engine's `StreamedEndpoint`): the orders a
+            // projection through `projection` reads, and one point and one
+            // defect request at a quarter of the nearest singular point.
+            "digest" => {
+                let projection = fields[3].parse::<usize>().unwrap();
+                let compiled = system.compile(p, &values)?;
+                let top = DefectRows::top_orders_at_origin(&compiled.polynomial_rows);
+                let nearest = compiled
+                    .singular_points()
+                    .iter()
+                    .map(|pole| p.norm(pole))
+                    .filter(|r| *r > p.real(0))
+                    .min_by(|a, b| a.partial_cmp(b).unwrap())
+                    .unwrap_or_else(|| p.real(1));
+                let z = C::new(nearest / 4, p.real(0));
+                drop(compiled);
+                let Some(stream) = prepared.stream(p, &values, order, &context)? else {
+                    println!("{run}: the stream was declined");
+                    continue;
+                };
+                let orders = stream.len();
+                let prefix = (projection + 1 + orders - (order + 1)).min(orders);
+                let mut digest = stream::Digest::new(
+                    stream.exponents(),
+                    prefix,
+                    vec![stream::PointRequest {
+                        precision: p,
+                        parameters: values.clone(),
+                        z: z.clone(),
+                        cut: Some(orders / 2),
+                    }],
+                    vec![stream::DefectRequest {
+                        precision: p,
+                        parameters: values.clone(),
+                        z,
+                        top,
+                    }],
+                );
+                stream.run(&mut digest)?;
+                let live = allocated() - live_base;
+                let held = digest.held_values();
+                let kept = digest.prefix(p);
+                let prefix_values = kept
+                    .columns
+                    .iter()
+                    .flat_map(|c| &c.coefficients)
+                    .flatten()
+                    .map(Vec::len)
+                    .sum::<usize>();
+                drop(kept);
+                let without_prefix = allocated() - live_base;
+                drop(digest);
+                format!(
+                    "{orders} orders, prefix {prefix} orders ({prefix_values} values), top {top}; held {held} values \
+                     ({:.0} MB at {} B); allocated with the digest +{live:.0} MiB, without its prefix \
+                     +{without_prefix:.0} MiB, after it +{:.0} MiB",
+                    held as f64 * crate::series_limits::complex_bytes(p) as f64 / 1e6,
+                    crate::series_limits::complex_bytes(p),
+                    allocated() - live_base,
+                )
             }
             "full" => {
                 let basis = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;

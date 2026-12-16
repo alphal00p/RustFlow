@@ -196,7 +196,20 @@ impl<'a> StreamedEndpoint<'a> {
         };
         // The prefix and the digest are held while the match and the
         // projection read them: charge what they hold (prefix included).
+        let admitted_bytes = admitted.as_ref().map(crate::governor::Reservation::bytes);
         let charge = charge_digest(admitted, &digest, precision);
+        crate::ode::transport_trace::record("endpoint_digest", || {
+            serde_json::json!({
+                "columns": columns,
+                "bits": precision.bits,
+                "orders": orders,
+                "prefix_orders": prefix,
+                "top": top,
+                "held_values": digest.held_values().to_string(),
+                "admitted_bytes": admitted_bytes,
+                "charged_bytes": charge.as_ref().map(crate::governor::Reservation::bytes),
+            })
+        });
         let mut endpoint = Self {
             preparation,
             precision,
