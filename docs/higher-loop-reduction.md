@@ -641,8 +641,10 @@ the three below is an invalid-input error.
   discovery points, the support, the probed Thiele lengths, the fit's
   workers and the memory ceiling it is configured with. No reading of the
   process's current memory enters it, so repeated runs keep the same
-  guards. One timing does: the price of a pass is the probe's measured
-  rate once it has timed two passes of at least 0.5 s a full pass (below),
+  guards. Two readings do: the price of a pass is the probe's measured
+  rate once it has timed two passes of at least 0.02 s a full pass and
+  0.05 s together (below), and the threads free in the envelopes' shared
+  helper bound when it starts decide whether the fit is saturated (below),
   so such a box can decide differently from run to run when its estimate
   is near its limit. Two safety nets act at run time and are not
   deterministic either: a taken reconstruction declines once it has
@@ -673,40 +675,74 @@ the three below is an invalid-input error.
     boxes (E6b: D2603's `part0`, priced 12.66 s, measured 2.68 s of
     formation and 1.09 s of expansion over 256 of its 1,135 targets, 7.5 s
     for all of them; D0434's rank outlier, priced 25.9 s, measured 50.2 s).
-    So once the probe has timed at least two passes and their average full
-    pass is at least 0.5 s, `p` is the measured pass instead: the probe's
+    So once the probe has timed at least two passes, their average full
+    pass is at least 0.02 s and they took at least 0.05 s together, `p` is
+    the measured pass instead (E7.3 lowered the floor from 0.5 s a pass:
+    D2603's 2-, 2- and 34-target children, measured at 0.05 to 0.09 s a
+    pass, were priced at 0.25 to 0.31 s by the model and declined at
+    estimates of 98 to 158 s against limits of 91 to 132 s): the probe's
     passes form every pivot and expand only its targets, so `p = f + e x
     T / u` for the measured formation `f` and expansion `e` a pass over the
     probe's `u` of `T` targets (`p_T = f + s e T / u`). The probe's early
-    decline uses the same price. Below the floor, or before the second pass,
-    the model prices the passes: such a reconstruction is cheap either way,
-    and the tests' micro-second passes keep a deterministic estimate.
+    decline uses the same price. Below the floors, or before the second
+    pass, the model prices the passes: such a reconstruction is cheap
+    either way. The tests' clock never prices a pass, only timings a test
+    injects, so that their estimates stay deterministic on any host.
     `c' = 0.7 x w'` for the
     structural workers `w'`: the most of the fit's workers whose lane
     accumulators fit beside the reconstruction's fixed buffers within 90%
-    of the memory ceiling. The workers admitted against the resident memory
-    at run time, and the helpers free in the fit's shared bound, can be
-    fewer; the passes then run up to `w'` over those workers longer than
-    priced, an overrun the `3F + 60 s` budget bounds;
-  * the reconstruction: `F = ceil(N / 8) x p + ceil(N_T / 8) x p_T`. The
-    first prime samples the probe's lines (two of each parameter's probed
-    Thiele length) and the separable numerators' corner, of their largest
-    degrees plus two per parameter; with one parameter, or no separable
-    denominator among the probe's functions, its Thiele grid of
-    `(outer + 2)(inner + 1)` points instead (`inner + 1` is 1 for one
-    parameter). The second prime samples the corner of the probed
-    numerators' largest degrees plus two, and the verification 16 points:
-    `N` is their sum. When a share `s` of the probe's targets has a
-    function whose denominator is not separable, those targets also take
-    the Thiele grid on the first prime, `N_T = (outer + 2)(inner + 1)`
-    points of passes that expand only a share `s` of the targets (`p_T`,
-    the pass above with `s X_t`). With the numerator fits off (tests),
-    `N = 2 (outer + 2)(inner + 1) + 16`;
+    of the memory ceiling; on a saturated fit (below) at most the threads
+    free. The workers admitted against the resident memory at run time,
+    and the helpers free in the fit's shared bound, can be fewer; the
+    passes then run up to `w'` over those workers longer than priced, an
+    overrun the `3F + 60 s` budget bounds;
+  * the reconstruction: `F = ceil(N / 8) x p + ceil(N_T / 8) x p_T` over
+    `P` primes (E7.3): with `D` the probed degrees (each probed Thiele
+    length less three, summed over the parameters), `P = 2 + floor((D -
+    1) / 45)`, at most 8. A lift takes about twice the bits of the
+    coefficients, which grow by about a bit a degree, and a 62-bit prime
+    lifts about 45 degrees. The first prime samples the probe's lines (two
+    of each parameter's probed Thiele length) and the separable
+    numerators' corner, of their largest degrees plus two per parameter;
+    with one parameter, or no separable denominator among the probe's
+    functions, its Thiele grid of `(outer + 2)(inner + 1)` points instead
+    (`inner + 1` is 1 for one parameter). A later prime fits the numerators
+    to the lifted denominators on the corner of the probed numerators'
+    largest degrees plus two once the denominators lift with 20 bits to
+    spare: up to `D = 40` that is the second prime, beyond it the last, and
+    each prime before it samples the first prime's points again. With `G =
+    1` up to 40 degrees and `G = P - 1` beyond, `N = G x first + (P - G) x
+    corner + 16` (the verification's 16 points). When a share `s` of the
+    probe's targets has a function whose denominator is not separable,
+    those targets also take the Thiele grid on the first `G` primes, `N_T
+    = G (outer + 2)(inner + 1)` points of passes that expand only a share
+    `s` of the targets (`p_T`, the pass above with `s X_t`). With the
+    numerator fits off (tests), `N = P (outer + 2)(inner + 1) + 16`. On
+    int6's 15 reconstructed boxes of D0247, D0471 and D2603 the two-prime
+    count had priced 0.44 to 1.2 times the points they took: 0.44 on
+    D2603's 297-target child (3,085 against 7,045 at 103 degrees and four
+    primes) and 0.59 on D0247's `efdc98c98956` (2,640 against 4,463 at 85
+    degrees and three primes). This count prices 1.0 to 1.6 times them
+    (8,183 and 4,816 points there);
   * the limit: `X + min(R, 600 s)`, so that a box whose exact replay alone
     takes longer than 600 s still counts its downstream savings, up to the
     cap. When the exact replay's estimated peak (the modular state and 800
     bytes per structural term) exceeds 85% of the memory ceiling, the limit
-    is 1,800 s instead.
+    is 1,800 s instead. When the fit is saturated (E7.3: fewer than half
+    its workers' threads free, the caller's and the free helpers of the
+    envelopes' shared bound), the limit is the latency of a sample waiting
+    on the box instead, `X_a + min(R, 600 s) / 16`, with `X_a` the exact
+    replay on the `a` threads free (`c = 0.7 x a`, at least one core): the
+    fit's other samples then hold its threads, the exact replay and the
+    reconstruction both run on the threads free on the waiting sample's
+    path, and each sample replays the exact rules on its own worker, in
+    parallel with the others. D2603's 297-target child (int6) had a limit of
+    597 s (an exact replay of 24 s and 573 s of downstream replays) and an
+    estimate of 324 s, and took 768 s of F_p on about one thread while the
+    exact replay took 24 s; its latency limit on one thread is about 280 s.
+    Unsaturated, the total limit stays: the exact rules' per-sample
+    replays, whose cost only the exact replay knows (up to 15 times `R`'s
+    rate on D0247's `efdc98c98956`), would sit on every sample's path.
 
   It takes the reconstruction when `F` is at most the limit. The probe
   follows the grid's first two lines in each parameter, at the other's
@@ -719,7 +755,11 @@ the three below is an invalid-input error.
   every pivot: a depth's wall time follows its heaviest rows, which the
   probe's targets need too, so forming only theirs saved nothing on D2603.
   The probe declines as soon as the estimate from its lengths so far exceeds
-  the limit. Its Thiele lines (up to 16,384, each push O(length) modular
+  the limit. Its passes run in batches of one, two, four and then eight
+  passes at once (E7.6, below), so its lines overshoot their convergence by
+  at most about the passes they took; a line takes its points in order
+  until it converges and ignores the rest, so the probed lengths do not
+  depend on the batches. Its Thiele lines (up to 16,384, each push O(length) modular
   inversions) are pushed on the admitted workers in chunks of 128
   (`reconstruct::push_lines`), each line taking the pass's points in order,
   so the probed lengths are a sequential loop's. Once the probe takes the
@@ -728,7 +768,29 @@ the three below is an invalid-input error.
   pivots their expansions need), and the first prime starts from those
   points with every target's values, its lines already sampled. Before
   E6.2 the first prime sampled every target again at the probe's points. A taken reconstruction declines once it has run `3F + 60 s`,
-  checked before every pass.
+  checked before every batch of passes.
+
+  The passes of a batch run at once (E7.6, `reconstruct::Sampler::passes`):
+  as many as the admitted workers over the threads one pass keeps busy (its
+  formation's work over its depths' work per thread), at most 16, each on at
+  most `workers / batch` threads, so that they stay within the admitted workers together
+  and on the envelopes' shared helper bound. A pass whose rows sit on many
+  light depths keeps one or two threads busy (D2603's children of 0.05 to
+  0.09 s a pass on 16 workers), so the batch fills the others. Each pass but
+  the first needs spare buffers of the pass's pivot values and target
+  values, `64 x (cols + slots)` bytes; the spares take at most a quarter of
+  the memory left beside the reconstruction's base and samples, admitted
+  through the governor and kept to its end, so a box of large passes (D0434's
+  rank outlier) runs them one at a time. Every pass computes exactly its
+  points' values, so a batch's values are bit for bit those of one pass at
+  a time; the batch's wall time is split over its passes in proportion to
+  their own, so the measured price is the passes' throughput. Within a
+  pass, a helper is not replaced while every seat of its step is taken
+  (Review E6 L1: a helper that ended in a step's last seats was replaced
+  by one that found no seat and waited). A coefficient whose separated fit
+  fell back to Thiele on a prime takes Thiele (or its lifted denominator)
+  on the later primes, instead of sampling its lines again first (Review
+  E6 M1).
 * `force` tries it on every box with one or two parameters, without a limit
   or a time budget.
 * `off` never tries it.
@@ -755,8 +817,8 @@ for cancellation in every chunk of rows, route rows, samples, reconstructed
 functions and factored denominators. A taken reconstruction prints:
 
 ```text
-envelope: reconstructing target rules over F_p: T targets, the probe's u of them onto L leaves (S target-leaf functions nonzero at 8 points, t s) in 2 parameters (eps, eta); formation R rows over D depths, W work, a pass X_t expansion entries besides, estimated p s; the exact replay would form Q structural pivots (E terms), estimated X s and R s of downstream replays, M GB of a C GB ceiling; K workers
-envelope: F_p reconstruction probe: Thiele lengths a/b in eps/eta after n passes over u of T targets (t s; measured formation f s and expansion e s a pass, priced at p s a full pass from the measured passes, the expansion scaled to all T targets); numerators of degrees c/d, separable denominators with numerators of degrees c'/d' (P% of the probed targets with one not separable); about N points, estimated F s against a limit of Y s, <why>: taken
+envelope: reconstructing target rules over F_p: T targets, the probe's u of them onto L leaves (S target-leaf functions nonzero at 8 points, t s) in 2 parameters (eps, eta); formation R rows over D depths, W work, a pass X_t expansion entries besides, estimated p s; the exact replay would form Q structural pivots (E terms), estimated X s and R s of downstream replays, M GB of a C GB ceiling; K workers, A threads free
+envelope: F_p reconstruction probe: Thiele lengths a/b in eps/eta after n passes over u of T targets (t s; measured formation f s and expansion e s a pass, priced at p s a full pass from the measured passes, the expansion scaled to all T targets); numerators of degrees c/d, separable denominators with numerators of degrees c'/d' (P% of the probed targets with one not separable); about N points over P primes, estimated F s against a limit of Y s, <why>: taken
 envelope: F_p reconstruction support: T targets onto L leaves, S target-leaf functions nonzero at 8 points (t s for the other T - u targets; sampled at the probe's n points in t s)
 envelope: T target rules (... terms; Z of S functions zero) by F_p reconstruction in t s: degrees ..., coefficients <= B bits; k primes (AxB (n points: K known, M separated, T by Thiele of which F after a fit), ...; functions by primes {...}, A confirmed by the verification alone, O reopened by it; K primes skipped; images: K numerators fitted to a lifted denominator, M to separable ones, T by Thiele, F of them after a fit), N points in n passes (...), reconstruction t s; V values verified at 2 x 8 fresh points modulo fresh primes (t s); M values equal to the modular elimination's (t s); G guard factors; assembly t s
 ```

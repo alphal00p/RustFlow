@@ -139,27 +139,65 @@ const REPLAY_PER_TERM_LEAF: f64 = 1e-6;
 const FORM_CPU_PER_ENTRY: f64 = 4.4e-8;
 const EXPAND_CPU_PER_ENTRY: f64 = 1.2e-7;
 const PASS_PER_DEPTH: f64 = 9.5e-3;
-/// Once the probe has timed this many passes, and they average at least
+/// Once the probe has timed this many passes, they average at least
 /// [`MEASURED_PASS_FLOOR`] seconds a full pass (their formation, and their
-/// expansion scaled from the probe's targets to all), its estimate prices
-/// the passes at that measured rate instead of the model's
-/// ([`PassPrice::measured`]). The model's price is off by a factor of two
-/// either way on production boxes (E6b: D2603 part0 priced 12.66 s against
-/// 2.68 s of formation and 1.09 s of expansion over 256 of 1,135 targets
-/// measured, 7.5 s for every target; D0434's rank outlier priced 25.9 s
-/// against 50.2 s measured). Below the floor the model prices them: such a
-/// reconstruction is cheap either way, and micro-second passes (the tests)
-/// keep a deterministic estimate.
+/// expansion scaled from the probe's targets to all) and take at least
+/// [`MEASURED_PROBE_FLOOR`] seconds together, its estimate prices the passes
+/// at that measured rate instead of the model's ([`PassPrice::measured`]).
+/// The model's price is off by a factor of two either way on production
+/// boxes (E6b: D2603 part0 priced 12.66 s against 2.68 s of formation and
+/// 1.09 s of expansion over 256 of 1,135 targets measured, 7.5 s for every
+/// target; D0434's rank outlier priced 25.9 s against 50.2 s measured), and
+/// by three to six on child boxes of many depths and few targets (int6:
+/// D2603's 2-, 1- and 34-target children priced 0.24 to 0.31 s against 0.04
+/// to 0.09 s measured, so three of them were declined that fit their limits;
+/// E7.3 lowered the floors from 0.5 s a pass for them). The tests' clock
+/// never prices a pass ([`clock_prices`]): only timings they inject do, so
+/// that their estimates stay deterministic however slow the build or host.
 const MEASURED_PASSES: usize = 2;
-const MEASURED_PASS_FLOOR: f64 = 0.5;
-/// The primes a reconstruction is priced at.
-const PRIMES_ESTIMATE: usize = 2;
+const MEASURED_PASS_FLOOR: f64 = 0.02;
+const MEASURED_PROBE_FLOOR: f64 = 0.05;
+/// The primes a reconstruction is priced at (E7.3, [`primes_estimate`]):
+/// two, and one more for every [`DEGREES_PER_PRIME`] degrees of its probed
+/// functions (the Thiele lengths less their nodes' and checks' three, summed
+/// over the parameters). The integer coefficients grow about one bit per
+/// degree (int6: 11 to 94 bits at 10 to 97 degrees, 0.8 to 1.3 bits a
+/// degree), and a lift takes about twice their bits, the rational
+/// coefficients of the monic images having numerators and denominators of
+/// about their size; a 62-bit prime lifts about 45 degrees. Measured on the
+/// 16 production boxes of int6: two primes up to 45 degrees (11 boxes, 4 of
+/// them with a few functions taking a cheap third), three at 47 to 85 (and
+/// at 49 to 63 a third for a share of 1 to 6% of the functions), four at
+/// 103 (D2603's 297-target child, 94-bit coefficients). The two-prime model
+/// had priced that child at 3,085 points against the 7,045 it took, and
+/// D0247's `efdc98c98956` at 2,640 against 4,463.
+const MIN_PRIMES: usize = 2;
+const DEGREES_PER_PRIME: usize = 45;
+/// Up to this many probed degrees the second prime fits every numerator to a
+/// denominator the first lifted ([`Plan::Known`], the numerators' corner); a
+/// larger function's denominator lifts only with the last prime, so each
+/// prime before it samples the first's grid again (int6: second primes of
+/// 48 to 252 points at 11 to 32 degrees, all corners; at 46 to 103 degrees
+/// 0.89 to 1.0 times the first prime's points in 10 of 11 boxes).
+const KNOWN_DEGREES: usize = 40;
 /// The reconstruction is taken when its estimate is at most the exact
 /// replay's; up to this many seconds when the downstream replays it saves
 /// make up the difference; and up to [`FORCED_SECS`] when the exact replay
-/// would not fit (beyond it the box declines, Review E2b H2).
+/// would not fit (beyond it the box declines, Review E2b H2). When the
+/// fit's helper threads are mostly taken ([`Cost::saturated`]) the limit is
+/// the latency of a sample waiting on the box instead (E7.3): the exact
+/// replay on the threads free and one sample's share of the downstream
+/// replays.
 const SPECULATIVE_SECS: f64 = 600.0;
 const FORCED_SECS: f64 = 1_800.0;
+/// The most passes a reconstruction runs at once ([`pass_width`]), and the
+/// share of the memory left beside its base and samples their spare
+/// buffers may take ([`Held::spares`]). A probe batch starts at one pass
+/// and doubles up to [`PROBE_WIDTH`], so that its lines overshoot their
+/// convergence by at most about the passes they took (E7.6).
+const MAX_WIDTH: usize = 16;
+const SPARE_SHARE: f64 = 0.25;
+const PROBE_WIDTH: usize = 8;
 /// A taken reconstruction declines once it has run this many times its
 /// estimate and this many seconds longer (`auto`).
 const BUDGET_FACTOR: f64 = 3.0;
@@ -201,6 +239,74 @@ thread_local! {
     /// Every pass's measured formation and expansion seconds on this thread,
     /// in place of the clock's.
     pub(super) static TEST_PASS_SECS: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
+    /// The helper threads free for a reconstruction on this thread
+    /// ([`available_threads`]), in place of the shared count's.
+    pub(super) static TEST_FREE_HELPERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The passes a reconstruction on this thread may run at once
+    /// ([`pass_width`]); one unless set.
+    pub(super) static TEST_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The most passes one batch of this thread's reconstructions ran at
+    /// once.
+    pub(super) static WIDEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Every point this thread's reconstructions sampled ([`sample`]), by
+    /// prime and point: its values, or none where it failed.
+    pub(super) static SAMPLED: std::cell::RefCell<BTreeMap<(u64, [u64; 2]), Option<Vec<u64>>>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Whether the clock's pass timings price a reconstruction
+/// ([`PassPrice::measured`]): always, but in the tests only the timings
+/// they inject ([`TEST_PASS_SECS`]), so that their estimates are the
+/// model's however slow the build or the host.
+fn clock_prices() -> bool {
+    #[cfg(test)]
+    return TEST_PASS_SECS.with(std::cell::Cell::get).is_some();
+    #[cfg(not(test))]
+    true
+}
+
+/// Folds a pass's lanes into [`PASS_DIGEST`], on the passes' leader in
+/// their order.
+#[cfg(test)]
+fn digest(lanes: &[Option<Vec<u64>>]) {
+    PASS_DIGEST.with(|d| {
+        let mut digest = d.get();
+        for lane in lanes {
+            for &v in lane.iter().flatten() {
+                digest = (digest ^ v).wrapping_mul(0x0100_0000_01b3);
+            }
+            digest = digest.rotate_left(7) ^ u64::from(lane.is_none());
+        }
+        d.set(digest);
+    });
+}
+
+/// The passes a reconstruction with `workers` admitted workers runs at once
+/// for `batches` batches of points (E7.6, [`Sampler::passes`]): the workers
+/// over the threads one pass keeps busy (`parallelism`,
+/// [`Sampler::parallelism`]), at most [`MAX_WIDTH`]; their spare buffers may
+/// take fewer ([`Held::spares`]). A pass of many light depths keeps about
+/// one thread busy and runs beside as many others as there are workers; a
+/// pass whose depths take every worker runs alone. One in the tests unless
+/// [`TEST_WIDTH`] says otherwise.
+fn pass_width(workers: usize, batches: usize, parallelism: f64) -> usize {
+    #[cfg(test)]
+    let (workers, parallelism) =
+        (TEST_WIDTH.with(std::cell::Cell::get).unwrap_or(1).min(workers.max(MAX_WIDTH)), parallelism.min(1.0));
+    let width = (workers as f64 / parallelism.max(1.0)).round() as usize;
+    width.min(MAX_WIDTH).clamp(1, batches.max(1))
+}
+
+/// The threads a reconstruction of a fit with `workers` workers could take
+/// now (E7.3): its caller's and the helpers free in the envelopes' shared
+/// count ([`super::free_helpers`], a hint), at most `workers`. In the
+/// tests, `workers` unless [`TEST_FREE_HELPERS`] says otherwise.
+fn available_threads(workers: usize) -> usize {
+    let workers = workers.max(1);
+    #[cfg(test)]
+    return TEST_FREE_HELPERS.with(std::cell::Cell::get).map_or(workers, |free| (1 + free).min(workers));
+    #[cfg(not(test))]
+    (1 + super::free_helpers(workers)).min(workers)
 }
 
 /// The numerator fits off (tests): every slot by Thiele, as before E6.2.
@@ -1866,7 +1972,9 @@ impl<'s> Steps<'s> {
             if start >= n {
                 break;
             }
-            if start + chunk < n && self.threads[s] > 1 {
+            // A seat left to fill (Review E6 L1): a helper that ended in
+            // this step's last seats is not replaced by one that finds none.
+            if start + chunk < n && self.threads[s] > 1 && self.seats[s].load(Atomic::Acquire) > 0 {
                 top.top_up();
             }
             if let Err(error) = (sampler.check)() {
@@ -2460,10 +2568,22 @@ struct Discovered {
 }
 
 /// The pivots' values of the current pass (by entry of the program) and
-/// its slot values.
+/// its slot values; and the spare buffers of the passes [`sample`] runs at
+/// once beside it (E7.6, admitted by [`Held::spares`]).
 struct Buffers {
     values: Vec<Lane>,
     out: Vec<Lane>,
+    spares: Vec<(Vec<Lane>, Vec<Lane>)>,
+}
+
+impl Buffers {
+    fn new(values: Vec<Lane>, slots: usize) -> Self {
+        Buffers {
+            values,
+            out: vec![[0; LANES]; slots],
+            spares: Vec::new(),
+        }
+    }
 }
 
 /// Replays a program at eight points per pass on one gang of scoped worker
@@ -2610,9 +2730,9 @@ impl<'a, const N: usize> Sampler<'a, N> {
         opened_at
     }
 
-    /// The formation's steps: by depth, its rows and the threads it takes
-    /// (the calling thread alone below [`INLINE_WORK`]).
-    fn formation_steps(&self) -> (Vec<usize>, Vec<usize>) {
+    /// The formation's steps: by depth, its rows and the threads it takes,
+    /// at most `cap` (the calling thread alone below [`INLINE_WORK`]).
+    fn formation_steps(&self, cap: usize) -> (Vec<usize>, Vec<usize>) {
         let program = self.program;
         let items = program.levels.iter().map(Vec::len).collect();
         let threads = program
@@ -2622,11 +2742,25 @@ impl<'a, const N: usize> Sampler<'a, N> {
                 if work < inline_work() {
                     1
                 } else {
-                    self.workers.min(work.div_ceil((inline_work() / 2).max(1)) as usize)
+                    cap.max(1).min(work.div_ceil((inline_work() / 2).max(1)) as usize)
                 }
             })
             .collect();
         (items, threads)
+    }
+
+    /// The threads one pass keeps busy on average (E7.6): the formation's
+    /// work over its depths' work per thread ([`Sampler::formation_steps`]
+    /// on every admitted worker), at least one.
+    fn parallelism(&self) -> f64 {
+        let (_, threads) = self.formation_steps(self.workers);
+        let (work, span) = self
+            .program
+            .level_work
+            .iter()
+            .zip(&threads)
+            .fold((0.0, 0.0), |(w, t), (&work, &threads)| (w + work as f64, t + work as f64 / threads.max(1) as f64));
+        if span > 0.0 { (work / span).max(1.0) } else { 1.0 }
     }
 
     /// The parameter powers by lane at `points` (at most [`LANES`],
@@ -2681,18 +2815,94 @@ impl<'a, const N: usize> Sampler<'a, N> {
         needed: Option<&[bool]>,
         lenient: bool,
     ) -> Result<Pass> {
+        let pass = self.pass_on(self.workers, pd, &mut buffers.values, &mut buffers.out, points, expand, needed, lenient)?;
+        #[cfg(test)]
+        digest(&pass.lanes);
+        Ok(pass)
+    }
+
+    /// [`Sampler::pass`] at each of `points`' batches at once (E7.6): the
+    /// first on `buffers`' own, the others on its spares (at least one fewer
+    /// than the batches), each pass on at most `workers / batches` threads
+    /// so that they stay within the admitted workers together. A pass whose
+    /// rows sit on many light depths keeps one or two threads busy, so the
+    /// batches fill the others (int6: D2603's children of 0.05 to 0.09 s a
+    /// pass, and its 297-target child's 1.04 s on about one thread). Each
+    /// pass computes exactly its points' values, so the passes in a batch
+    /// give bit for bit the values serial passes give. The passes' results
+    /// in order; the first error, in order, if any failed.
+    #[allow(clippy::too_many_arguments)]
+    fn passes(
+        &self,
+        pd: &PrimeData,
+        buffers: &mut Buffers,
+        points: &[Vec<[u64; 2]>],
+        expand: Option<&[bool]>,
+        needed: Option<&[bool]>,
+        lenient: bool,
+    ) -> Result<Vec<Pass>> {
+        let n = points.len();
+        assert!(n >= 1 && buffers.spares.len() + 1 >= n, "a spare buffer for every pass but the first");
+        #[cfg(test)]
+        WIDEST.with(|w| w.set(w.get().max(n)));
+        let Buffers { values, out, spares } = buffers;
+        if n == 1 {
+            return Ok(vec![self.pass_on(self.workers, pd, values, out, &points[0], expand, needed, lenient)?]);
+        }
+        let cap = (self.workers / n).max(1);
+        let seats: Vec<Mutex<Option<(&mut [Lane], &mut [Lane])>>> = std::iter::once((values.as_mut_slice(), out.as_mut_slice()))
+            .chain(spares.iter_mut().map(|(v, o)| (v.as_mut_slice(), o.as_mut_slice())))
+            .take(n)
+            .map(|seat| Mutex::new(Some(seat)))
+            .collect();
+        let results: Vec<Mutex<Option<Result<Pass>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        on_threads(n, self.workers, &|top| {
+            loop {
+                let i = next.fetch_add(1, Atomic::Relaxed);
+                if i >= n {
+                    break;
+                }
+                if i + 1 < n {
+                    top.top_up();
+                }
+                let (values, out) = seats[i].lock().unwrap_or_else(|p| p.into_inner()).take().expect("each pass once");
+                let pass = self.pass_on(cap, pd, values, out, &points[i], expand, needed, lenient);
+                *results[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(pass);
+            }
+        });
+        results
+            .into_iter()
+            .map(|r| r.into_inner().unwrap_or_else(|p| p.into_inner()).expect("every pass ran"))
+            .collect()
+    }
+
+    /// [`Sampler::pass`] on `values` and `out`, each step on at most `cap`
+    /// threads.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_on(
+        &self,
+        cap: usize,
+        pd: &PrimeData,
+        values: &mut [Lane],
+        out: &mut [Lane],
+        points: &[[u64; 2]],
+        expand: Option<&[bool]>,
+        needed: Option<&[bool]>,
+        lenient: bool,
+    ) -> Result<Pass> {
         let started = Instant::now();
         let flags = Flags::default();
         let pw = self.powers(pd, points);
-        let (mut items, mut threads) = self.formation_steps();
+        let (mut items, mut threads) = self.formation_steps(cap);
         let depths = items.len();
         let support = self.support;
         items.push(support.targets.len());
-        threads.push(self.workers);
-        buffers.out.fill([0; LANES]);
+        threads.push(cap.clamp(1, self.workers.max(1)));
+        out.fill([0; LANES]);
         let opened = {
-            let values = Shared::new(&mut buffers.values);
-            let out = Shared::new(&mut buffers.out);
+            let values = Shared::new(values);
+            let out_shared = Shared::new(out);
             let program = self.program;
             self.steps(&items, &threads, &flags, &|acc, s, i| {
                 if s < depths {
@@ -2711,7 +2921,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
                 let range = support.start[t]..support.start[t + 1];
                 let leaves = &support.leaves[range.clone()];
                 // SAFETY: only target `t` writes its slots.
-                let slots = unsafe { out.range_mut(range) };
+                let slots = unsafe { out_shared.range_mut(range) };
                 let mut cursor = 0usize;
                 self.walk(pd, t, acc, &values, &mut |c, value| {
                     while cursor < leaves.len() && (leaves[cursor] as usize) < c {
@@ -2732,20 +2942,8 @@ impl<'a, const N: usize> Sampler<'a, N> {
         let good = Self::good(&flags, points.len());
         let nongeneric = Self::nongeneric(&flags, good);
         let lanes = (0..points.len())
-            .map(|lane| (good & (1 << lane) != 0).then(|| buffers.out.iter().map(|v| v[lane]).collect()))
+            .map(|lane| (good & (1 << lane) != 0).then(|| out.iter().map(|v| v[lane]).collect()))
             .collect();
-        #[cfg(test)]
-        PASS_DIGEST.with(|d| {
-            let mut digest = d.get();
-            for lane in &lanes {
-                let lane: &Option<Vec<u64>> = lane;
-                for &v in lane.iter().flatten() {
-                    digest = (digest ^ v).wrapping_mul(0x0100_0000_01b3);
-                }
-                digest = digest.rotate_left(7) ^ u64::from(lane.is_none());
-            }
-            d.set(digest);
-        });
         Ok(Pass {
             lanes,
             nongeneric,
@@ -2767,7 +2965,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
     ) -> Result<std::result::Result<Discovered, &'static str>> {
         let flags = Flags::default();
         let pw = self.powers(pd, points);
-        let (mut items, mut threads) = self.formation_steps();
+        let (mut items, mut threads) = self.formation_steps(self.workers);
         let depths = items.len();
         let n = self.support.targets.len();
         items.push(n);
@@ -3066,13 +3264,16 @@ fn gb(bytes: f64) -> f64 {
 /// discovery points, the support, the probed Thiele lengths, the fit's
 /// workers and the memory ceiling it is configured with) and never the
 /// process's current memory, so that repeated runs keep the same guards
-/// (Review E2b M1). One timing enters: once the probe has measured
-/// [`MEASURED_PASSES`] passes of at least [`MEASURED_PASS_FLOOR`] seconds,
-/// the reconstruction's passes are priced at their measured rate
-/// ([`PassPrice::measured`]) instead of [`Cost::pass_price`], so a box whose
-/// passes take that long may decide differently from run to run near its
-/// limit; the exact replay's estimate and the limit stay structural. The
-/// runtime safety nets are not deterministic either:
+/// (Review E2b M1). Two runtime readings enter: once the probe has measured
+/// [`MEASURED_PASSES`] passes long enough ([`MEASURED_PASS_FLOOR`],
+/// [`MEASURED_PROBE_FLOOR`]), the reconstruction's passes are priced at
+/// their measured rate ([`PassPrice::measured`]) instead of
+/// [`Cost::pass_price`]; and when the fit's other work holds most of the
+/// envelopes' helper threads ([`Cost::saturated`], from
+/// [`available_threads`]), the passes are priced on the threads free and
+/// the limit is a waiting sample's latency (E7.3). So a box near
+/// its limit may decide differently from run to run. The runtime safety
+/// nets are not deterministic either:
 /// the wall-clock budget of a taken reconstruction (`3F + 60 s`, [`Budget`])
 /// and the admission of its workers and samples by the process's resident
 /// memory ([`Held`]) can decline a reconstruction the estimates took, and
@@ -3081,37 +3282,75 @@ fn gb(bytes: f64) -> f64 {
 struct Cost {
     /// [`EFFICIENCY`] of the workers a reconstruction may admit by its
     /// structural memory ([`structural_workers`]), which price its passes
-    /// (Review E2b-r2 L3). The workers it admits by the process's resident
-    /// memory, and the helpers free in the fit's shared bound
-    /// ([`on_threads`]), may be fewer: its passes then run longer than
-    /// priced, by at most this many workers over those, and the wall-clock
-    /// budget bounds the overrun.
+    /// (Review E2b-r2 L3), or of the threads free when the fit's helpers are
+    /// saturated. The workers it admits by the process's resident memory,
+    /// and the helpers free in the fit's shared bound ([`on_threads`]), may
+    /// be fewer: its passes then run longer than priced, by at most this many
+    /// workers over those, and the wall-clock budget bounds the overrun.
     pass_cores: f64,
     /// The exact replay of the structural pivots (on [`EFFICIENCY`] of the
     /// fit's workers) and the insertion of their rules.
     exact_build: f64,
+    /// The same on the threads free now ([`available_threads`]): what a
+    /// sample waiting on the box would wait for, the downstream replays
+    /// aside.
+    exact_latency: f64,
     structural_terms: f64,
     /// The exact replay's estimated peak (the modular state and the
     /// structural terms), and whether it exceeds [`EXACT_MEMORY_SHARE`] of
     /// the memory ceiling.
     exact_bytes: f64,
     memory_forced: bool,
+    /// The threads free now and the fit's workers.
+    available: usize,
+    workers: usize,
 }
 
 impl Cost {
     /// The exact replay runs on `workers` (the fit's), the passes on
-    /// `pass_workers` ([`structural_workers`]).
-    fn new(workers: usize, pass_workers: usize, work: u64, structural_terms: usize, state_bytes: usize, ceiling: usize) -> Self {
+    /// `pass_workers` ([`structural_workers`]); `available` threads are free
+    /// now ([`available_threads`]).
+    fn new(
+        workers: usize,
+        pass_workers: usize,
+        available: usize,
+        work: u64,
+        structural_terms: usize,
+        state_bytes: usize,
+        ceiling: usize,
+    ) -> Self {
+        let workers = workers.max(1);
+        let available = available.clamp(1, workers);
         let cores = |workers: usize| (workers.max(1) as f64 * EFFICIENCY).max(1.0);
-        let exact_build = work as f64 * EXACT_CPU_PER_WORK / cores(workers) + structural_terms as f64 * INSERT_PER_TERM;
+        let insert = structural_terms as f64 * INSERT_PER_TERM;
+        let exact_build = work as f64 * EXACT_CPU_PER_WORK / cores(workers) + insert;
+        let exact_latency = work as f64 * EXACT_CPU_PER_WORK / cores(available) + insert;
         let exact_bytes = state_bytes as f64 + structural_terms as f64 * EXACT_BYTES_PER_TERM;
+        let saturated = Self::saturates(available, workers);
+        let pass_workers = if saturated { pass_workers.min(available) } else { pass_workers };
         Cost {
             pass_cores: cores(pass_workers.min(workers)),
             exact_build,
+            exact_latency,
             structural_terms: structural_terms as f64,
             exact_bytes,
             memory_forced: exact_bytes > EXACT_MEMORY_SHARE * ceiling as f64 || test_memory_forced(),
+            available,
+            workers,
         }
+    }
+
+    /// Fewer than half of a fit's `workers` free: its other samples hold the
+    /// envelopes' helper threads (E7.3: D2603's 297-target child box ran its
+    /// F_p passes on about one thread, `envelope-fp` 0.19 cores, while the
+    /// other samples' flows kept the rest busy).
+    fn saturates(available: usize, workers: usize) -> bool {
+        2 * available < workers
+    }
+
+    /// Whether the fit's helper threads are mostly taken ([`Cost::saturates`]).
+    fn saturated(&self) -> bool {
+        Self::saturates(self.available, self.workers)
     }
 
     /// The downstream replays the reconstruction saves: the symbolic graph
@@ -3122,15 +3361,42 @@ impl Cost {
         REPLAYS * REPLAY_PER_TERM_LEAF * (self.structural_terms * leaves as f64 - slots).max(0.0)
     }
 
+    /// What one sample waiting on the box waits for with the exact replay
+    /// (E7.3): the replay on the threads free now and its own replay of the
+    /// exact rules (one of [`REPLAYS`], of the downstream replays up to
+    /// [`SPECULATIVE_SECS`]; the samples replay in parallel, each on its own
+    /// worker).
+    fn latency(&self, leaves: usize, slots: f64) -> f64 {
+        self.exact_latency + self.downstream(leaves, slots).min(SPECULATIVE_SECS) / REPLAYS
+    }
+
     /// The most the reconstruction may be estimated to take: the exact
     /// replay's estimate and the downstream replays it saves, those at most
     /// [`SPECULATIVE_SECS`]; [`FORCED_SECS`] when the exact replay would not
     /// fit (Review E2b H2). A box whose exact replay alone exceeds the cap
     /// still has its downstream savings counted up to the cap (Review
-    /// E2b-r2 M1: `max(X, min(X + R, cap))` gave such a box none).
+    /// E2b-r2 M1: `max(X, min(X + R, cap))` gave such a box none). When the
+    /// fit's helpers are saturated ([`Cost::saturated`]), the latency of a
+    /// sample waiting on the box instead ([`Cost::latency`], E7.3): the
+    /// fit's other samples then hold its threads, the exact replay and the
+    /// reconstruction (priced on the threads free, [`Cost::new`]) both sit
+    /// on the waiting sample's path, and the downstream replays run in
+    /// parallel on the samples' own workers (D2603's 297-target child: an
+    /// exact replay of 24 s on the fit's workers and 573 s of downstream
+    /// replays, a limit of 597 s, against 768 s of F_p on about one thread;
+    /// its latency on one thread is about 280 s). Unsaturated (every sample
+    /// waiting on the box, or the box alone in the fit) the limit stays the
+    /// total one: then the reconstruction has the fit's threads, and the
+    /// exact rules' per-sample replays, which only the exact replay knows
+    /// the cost of (4e-8 to 1.5e-5 s a term and leaf,
+    /// [`REPLAY_PER_TERM_LEAF`]), would sit on every sample's path (D0247's
+    /// `efdc98c98956`: 52 to 645 s a replay of its exact rules, against
+    /// 378 s of F_p).
     fn limit(&self, leaves: usize, slots: f64) -> f64 {
         if self.memory_forced {
             FORCED_SECS
+        } else if self.saturated() {
+            self.latency(leaves, slots)
         } else {
             self.exact_build + self.downstream(leaves, slots).min(SPECULATIVE_SECS)
         }
@@ -3142,6 +3408,11 @@ impl Cost {
         let downstream = self.downstream(leaves, slots);
         if self.memory_forced {
             format!("{limit:.0} s, the cap when the exact replay would not fit")
+        } else if self.saturated() {
+            format!(
+                "{limit:.0} s, a waiting sample's latency on {} of {} threads free (the exact replay's {:.0} s and its share of the downstream replays)",
+                self.available, self.workers, self.exact_latency
+            )
         } else if downstream <= 0.0 {
             format!("{limit:.0} s, the exact replay's")
         } else if downstream >= SPECULATIVE_SECS {
@@ -3186,9 +3457,10 @@ impl PassPrice {
     /// and expands only the probe's targets), their expansion scaled by
     /// `expand_scale`, every target over the probe's: a full pass is the
     /// measured formation and `expand_scale` times the measured expansion.
-    /// Taken once at least [`MEASURED_PASSES`] passes are timed and a full
-    /// pass averages at least [`MEASURED_PASS_FLOOR`] seconds; otherwise
-    /// (fewer passes, tiny, zero or non-finite timings) `model`.
+    /// Taken once at least [`MEASURED_PASSES`] passes are timed, a full
+    /// pass averages at least [`MEASURED_PASS_FLOOR`] seconds and the timed
+    /// passes take at least [`MEASURED_PROBE_FLOOR`] seconds together;
+    /// otherwise (fewer passes, tiny, zero or non-finite timings) `model`.
     fn measured(model: PassPrice, timing: &Timing, expand_scale: f64) -> PassPrice {
         if timing.passes < MEASURED_PASSES {
             return model;
@@ -3197,7 +3469,8 @@ impl PassPrice {
         let form = timing.form_secs / passes;
         let expand = timing.expand_secs / passes * expand_scale.max(1.0);
         let full = form + expand;
-        if !full.is_finite() || form < 0.0 || expand < 0.0 || full < MEASURED_PASS_FLOOR {
+        let total = timing.form_secs + timing.expand_secs;
+        if !full.is_finite() || form < 0.0 || expand < 0.0 || full < MEASURED_PASS_FLOOR || total < MEASURED_PROBE_FLOOR {
             return model;
         }
         PassPrice {
@@ -3252,23 +3525,44 @@ struct Probed {
     thiele_only: bool,
 }
 
-/// The points a reconstruction of the probed functions samples
-/// ([`PRIMES_ESTIMATE`] primes and the verification's), as `(points at
-/// which every target expands, points at which only the targets of the
-/// functions left to Thiele expand, the share of those targets)`. The first
-/// prime: Thiele on its grid ([`grid_size`]); or, for two parameters, the
-/// two lines in each parameter the probe followed and the separable
+/// The total degree the probe's lines show: each line's length less the
+/// interpolation's one and its [`CHECK`] confirmations, summed over the
+/// parameters.
+fn probed_degrees(lengths: [usize; 2], univariate: bool) -> usize {
+    let degrees = |length: usize| length.saturating_sub(1 + CHECK);
+    degrees(lengths[0]) + if univariate { 0 } else { degrees(lengths[1]) }
+}
+
+/// The primes a reconstruction of functions of total degree `degrees` needs
+/// before its coefficients lift: [`MIN_PRIMES`] and one more for every
+/// [`DEGREES_PER_PRIME`] degrees (the coefficients' bits grow with the
+/// degree), at most [`MAX_PRIMES`].
+fn primes_estimate(degrees: usize) -> usize {
+    (MIN_PRIMES + degrees.saturating_sub(1) / DEGREES_PER_PRIME).min(MAX_PRIMES)
+}
+
+/// The points a reconstruction of the probed functions samples (the
+/// [`primes_estimate`] for the probed degrees and the verification's), as
+/// `(points at which every target expands, points at which only the targets
+/// of the functions left to Thiele expand, the share of those targets)`. The
+/// first prime: Thiele on its grid ([`grid_size`]); or, for two parameters,
+/// the two lines in each parameter the probe followed and the separable
 /// numerators' corner (their degrees and two), and the Thiele grid for the
-/// share of targets with a function not separable. The later primes fit the
+/// share of targets with a function not separable. A later prime fits the
 /// numerators to the lifted denominators on a corner of the numerators'
-/// degrees and two ([`Plan::Known`]). With the fits off, every prime's grid
-/// is the first's Thiele grid.
+/// degrees and two ([`Plan::Known`]) once the denominators lift with
+/// [`KNOWN_MARGIN`] bits to spare; above [`KNOWN_DEGREES`] that takes every
+/// prime but the last, each sampling the first's points (lines and the
+/// Thiele share) again. With the fits off, every prime's grid is the
+/// first's Thiele grid.
 fn points_for(probed: &Probed, univariate: bool) -> (usize, usize, f64) {
     let lengths = probed.lengths;
+    let degrees = probed_degrees(lengths, univariate);
+    let primes = primes_estimate(degrees);
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let (no, ni) = grid_size(lengths[outer], lengths[1 - outer], univariate);
     if probed.thiele_only {
-        return (PRIMES_ESTIMATE * no * ni + 2 * LANES, 0, 0.0);
+        return (primes * no * ni + 2 * LANES, 0, 0.0);
     }
     let (first, thiele, share) = match (univariate, probed.separated) {
         (false, Some((degrees, share))) => {
@@ -3278,7 +3572,8 @@ fn points_for(probed: &Probed, univariate: bool) -> (usize, usize, f64) {
         _ => (no * ni, 0, 0.0),
     };
     let corner = (probed.numerator[0] + 2) * if univariate { 1 } else { probed.numerator[1] + 2 };
-    (first + (PRIMES_ESTIMATE - 1) * corner + 2 * LANES, thiele, share)
+    let grids = if degrees > KNOWN_DEGREES { primes - 1 } else { 1 };
+    (grids * first + (primes - grids) * corner + 2 * LANES, grids * thiele, share)
 }
 
 #[cfg(test)]
@@ -3379,11 +3674,51 @@ struct Held<'a> {
     room: usize,
     grid: usize,
     reservations: Vec<Option<crate::governor::Reservation>>,
+    /// The spare pass buffers (E7.6, [`Held::spares`]): kept across primes.
+    spare: usize,
+    spare_reservations: Vec<Option<crate::governor::Reservation>>,
 }
 
-impl Held<'_> {
+impl<'a> Held<'a> {
+    fn new(govern: Govern<'a>, base: usize, room: usize) -> Self {
+        Held {
+            govern,
+            base,
+            room,
+            grid: 0,
+            reservations: Vec::new(),
+            spare: 0,
+            spare_reservations: Vec::new(),
+        }
+    }
+
+    /// Up to `wanted - 1` spare buffers in `buffers`, shaped as its own (E7.6:
+    /// [`Sampler::passes`]), as many as [`SPARE_SHARE`] of the memory left
+    /// beside the base and the samples holds, admitted through the governor
+    /// and kept to the reconstruction's end; returns the passes `buffers`
+    /// takes at once (one more than the spares).
+    fn spares(&mut self, buffers: &mut Buffers, wanted: usize) -> Result<usize> {
+        let each = (buffers.values.len() + buffers.out.len()) * std::mem::size_of::<Lane>();
+        let left = self.room.saturating_sub(self.base + self.grid) as f64 * SPARE_SHARE;
+        let spares = wanted.saturating_sub(1).min((left / each.max(1) as f64) as usize);
+        if spares == 0 {
+            return Ok(1);
+        }
+        let bytes = spares * each;
+        if bytes > self.spare {
+            self.spare_reservations.push((self.govern)(bytes - self.spare)?);
+            self.spare = bytes;
+        }
+        buffers.spares.resize_with(spares, Default::default);
+        for (values, out) in &mut buffers.spares {
+            values.resize(buffers.values.len(), [0; LANES]);
+            out.resize(buffers.out.len(), [0; LANES]);
+        }
+        Ok(spares + 1)
+    }
+
     fn admit(&mut self, bytes: usize) -> Result<std::result::Result<(), String>> {
-        if self.base + self.grid + bytes > self.room || fault(Fault::Held) {
+        if self.base + self.spare + self.grid + bytes > self.room || fault(Fault::Held) {
             return Ok(Err(format!(
                 "its samples would take {:.1} GB, beyond the memory ceiling",
                 gb((self.grid + bytes) as f64)
@@ -3417,10 +3752,12 @@ impl Budget {
     }
 }
 
-/// Sample `keys` of `grid` modulo `pd`, eight points per pass, expanding
-/// `expand` (`lenient`: see [`Sampler::pass`]); `Err` when the modular
-/// structure is not generic, the samples would not fit, or the time budget
-/// is spent.
+/// Sample `keys` of `grid` modulo `pd`, eight points per pass and up to
+/// [`pass_width`] passes at once (E7.6, [`Sampler::passes`]; the batch's
+/// wall time is split over its passes in proportion to their own, so that
+/// `timing` holds the wall time the passes took), expanding `expand`
+/// (`lenient`: see [`Sampler::pass`]); `Err` when the modular structure is
+/// not generic, the samples would not fit, or the time budget is spent.
 #[allow(clippy::too_many_arguments)]
 fn sample<const N: usize>(
     sampler: &Sampler<'_, N>,
@@ -3435,32 +3772,46 @@ fn sample<const N: usize>(
     timing: &mut Timing,
     budget: &Budget,
 ) -> Result<std::result::Result<(), String>> {
-    for chunk in keys.chunks(LANES) {
+    let chunks: Vec<&[[u16; 2]]> = keys.chunks(LANES).collect();
+    let width = held.spares(buffers, pass_width(sampler.workers, chunks.len(), sampler.parallelism()))?;
+    for batch in chunks.chunks(width) {
         if let Some(reason) = budget.over() {
             return Ok(Err(reason));
         }
-        if let Err(reason) = held.admit(chunk.len() * Grid::point_bytes(sampler.support.slots()))? {
+        let points: usize = batch.iter().map(|chunk| chunk.len()).sum();
+        if let Err(reason) = held.admit(points * Grid::point_bytes(sampler.support.slots()))? {
             return Ok(Err(reason));
         }
-        let points: Vec<[u64; 2]> = chunk.iter().map(|&k| grid.point(k)).collect();
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut pass = sampler.pass(pd, buffers, &points, expand, needed, lenient)?;
-        #[cfg(test)]
-        if let Some((form, expand)) = TEST_PASS_SECS.with(std::cell::Cell::get) {
-            (pass.form_secs, pass.expand_secs) = (form, expand);
-        }
-        timing.points += chunk.len();
-        timing.add(&pass);
-        if let Some(reason) = pass.nongeneric {
-            return Ok(Err(reason.into()));
-        }
-        for (&key, lane) in chunk.iter().zip(pass.lanes) {
-            match lane {
-                Some(values) => {
-                    grid.samples.insert(key, values);
+        let points: Vec<Vec<[u64; 2]>> = batch.iter().map(|chunk| chunk.iter().map(|&k| grid.point(k)).collect()).collect();
+        let started = Instant::now();
+        let passes = sampler.passes(pd, buffers, &points, expand, needed, lenient)?;
+        let wall = started.elapsed().as_secs_f64();
+        let summed: f64 = passes.iter().map(|pass| pass.form_secs + pass.expand_secs).sum();
+        let scale = if passes.len() > 1 && summed > 0.0 { wall / summed } else { 1.0 };
+        for (chunk, mut pass) in batch.iter().zip(passes) {
+            (pass.form_secs, pass.expand_secs) = (pass.form_secs * scale, pass.expand_secs * scale);
+            #[cfg(test)]
+            {
+                if let Some((form, expand)) = TEST_PASS_SECS.with(std::cell::Cell::get) {
+                    (pass.form_secs, pass.expand_secs) = (form, expand);
                 }
-                None => {
-                    grid.failed.insert(key);
+                digest(&pass.lanes);
+            }
+            timing.points += chunk.len();
+            timing.add(&pass);
+            if let Some(reason) = pass.nongeneric {
+                return Ok(Err(reason.into()));
+            }
+            for (&key, lane) in chunk.iter().zip(pass.lanes) {
+                #[cfg(test)]
+                SAMPLED.with(|s| s.borrow_mut().insert((pd.z.q, grid.point(key)), lane.clone()));
+                match lane {
+                    Some(values) => {
+                        grid.samples.insert(key, values);
+                    }
+                    None => {
+                        grid.failed.insert(key);
+                    }
                 }
             }
         }
@@ -3845,9 +4196,11 @@ fn reconstruct<const N: usize>(
     let per_worker = LaneAcc::bytes(unknowns);
     let room = (0.9 * ceiling as f64) as usize;
     let fit = fit_workers(cx);
+    let available = available_threads(fit);
     let cost = Cost::new(
         fit,
         structural_workers(fit, fixed, per_worker, room),
+        available,
         work,
         structural_terms,
         state.structural_bytes(),
@@ -4016,15 +4369,9 @@ fn reconstruct<const N: usize>(
         )));
     }
     let _admitted_slots = (cx.govern)(extra)?;
-    let mut held = Held {
-        govern: cx.govern,
-        base: rss + fixed + workers * per_worker + extra,
-        room,
-        grid: 0,
-        reservations: Vec::new(),
-    };
+    let mut held = Held::new(cx.govern, rss + fixed + workers * per_worker + extra, room);
     (cx.stage)(format!(
-        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers",
+        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers, {available} threads free",
         if partial { format!(", the probe's {} of them", probe_targets.len()) } else { String::new() },
         names.join(", "),
         program.leads.len(),
@@ -4046,10 +4393,7 @@ fn reconstruct<const N: usize>(
         accs: Mutex::new(accs),
         helpers: &helpers,
     };
-    let mut buffers = Buffers {
-        values,
-        out: vec![[0; LANES]; probe_slots],
-    };
+    let mut buffers = Buffers::new(values, probe_slots);
     // ---- The probe, over the probe's targets: in each parameter the lines
     // through the grid's first two values of the other (one line for a
     // single parameter, or with the numerator fits off). Their Thiele
@@ -4089,15 +4433,20 @@ fn reconstruct<const N: usize>(
         secs: None,
     };
     let mut probe_passes = 0usize;
+    // The probe's batches (E7.6): one pass, then twice as many each time up
+    // to its width ([`PROBE_WIDTH`]), at once ([`sample`]).
+    let probe_width = pass_width(workers, PROBE_WIDTH, prober.parallelism());
+    let mut probe_batches = 0usize;
     let probe_started = Instant::now();
     while !converged.iter().flatten().all(|&c| c) {
         (cx.check)()?;
+        let wide = LANES * probe_width.min(1 << probe_batches.min(usize::BITS as usize - 1));
         let mut keys: Vec<[u16; 2]> = Vec::new();
         loop {
             let before = keys.len();
             for p in 0..n_params {
                 for l in 0..per {
-                    if converged[p][l] || keys.len() >= LANES {
+                    if converged[p][l] || keys.len() >= wide {
                         continue;
                     }
                     // The line's next point not sampled yet (its first two
@@ -4118,7 +4467,7 @@ fn reconstruct<const N: usize>(
                     asked[p][l] = k + 1;
                 }
             }
-            if keys.len() == before || keys.len() >= LANES {
+            if keys.len() == before || keys.len() >= wide {
                 break;
             }
         }
@@ -4127,8 +4476,9 @@ fn reconstruct<const N: usize>(
         )? {
             return Ok(Attempt::Declined(reason));
         }
-        probe_passes += 1;
-        if probe_passes == 1 && grid.samples.is_empty() {
+        probe_passes += keys.len().div_ceil(LANES);
+        probe_batches += 1;
+        if probe_batches == 1 && grid.samples.is_empty() {
             return Ok(Attempt::Declined("the first probe pass failed at every point".into()));
         }
         // Each line takes its points in order as far as they are sampled,
@@ -4169,7 +4519,7 @@ fn reconstruct<const N: usize>(
                 separated: (!univariate && fits).then_some(([0, 0], 0.0)),
                 thiele_only: !fits,
             },
-            &PassPrice::measured(model_price, &timing, expand_scale),
+            &if clock_prices() { PassPrice::measured(model_price, &timing, expand_scale) } else { model_price },
         );
         if mode != Mode::Force && bound > limit_secs {
             return Ok(Attempt::Declined(format!(
@@ -4223,13 +4573,13 @@ fn reconstruct<const N: usize>(
         }
     };
     let probe_lines = [asked[0][0].max(asked[0][1]), asked[1][0].max(asked[1][1])];
-    let price = PassPrice::measured(model_price, &timing, expand_scale);
+    let price = if clock_prices() { PassPrice::measured(model_price, &timing, expand_scale) } else { model_price };
     let (fr_points, fr_secs) = estimate(&probed, &price);
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let probe_secs = probe_started.elapsed().as_secs_f64();
     let taken = mode == Mode::Force || fr_secs <= limit_secs;
     (cx.stage)(format!(
-        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass, {}); numerators of degrees {}{}; about {fr_points} points, estimated {fr_secs:.0} s against a limit of {}: {}",
+        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass, {}); numerators of degrees {}{}; about {fr_points} points over {} primes, estimated {fr_secs:.0} s against a limit of {}: {}",
         if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
         names.join("/"),
         probe_targets.len(),
@@ -4248,6 +4598,7 @@ fn reconstruct<const N: usize>(
                 100.0 * share
             ),
         },
+        primes_estimate(probed_degrees(lengths, univariate)),
         cost.limit_reason(leaves, slots_estimate),
         match (mode, taken) {
             (Mode::Force, _) => "forced",
@@ -4309,7 +4660,7 @@ fn reconstruct<const N: usize>(
         miss(&mut found);
         let support = Support::with_leaves(pre.targets, found);
         let more = support.slots().saturating_sub(probe_slots) * std::mem::size_of::<Lane>();
-        if held.base + more > room {
+        if held.base + held.spare + more > room {
             return Ok(Attempt::Declined(format!(
                 "its {} functions would exceed the memory ceiling of {:.1} GB",
                 support.slots(),
@@ -4344,10 +4695,8 @@ fn reconstruct<const N: usize>(
                 accs: Mutex::new(accs),
                 helpers: &helpers,
             };
-            let mut rest_buffers = Buffers {
-                values: std::mem::take(&mut buffers.values),
-                out: vec![[0; LANES]; rest_support.slots()],
-            };
+            let mut rest_buffers = Buffers::new(std::mem::take(&mut buffers.values), rest_support.slots());
+            rest_buffers.spares = std::mem::take(&mut buffers.spares);
             let sampled = sample(
                 &resampler,
                 &pd1,
@@ -4362,6 +4711,7 @@ fn reconstruct<const N: usize>(
                 &budget,
             )?;
             buffers.values = rest_buffers.values;
+            buffers.spares = rest_buffers.spares;
             accs = resampler.accs.into_inner().unwrap_or_else(|p| p.into_inner());
             if let Err(reason) = sampled {
                 return Ok(Attempt::Declined(reason));
@@ -4433,6 +4783,10 @@ fn reconstruct<const N: usize>(
     // (confirmed by a prime from then on).
     let mut tail = vec![false; slots];
     let mut reopened_slot = vec![false; slots];
+    // The slots whose separated fit fell back to Thiele at a prime (Review
+    // E6 M1): a later prime takes them by Thiele (or by a known
+    // denominator) rather than sampling their lines again first.
+    let mut not_separated = vec![false; slots];
     let mut used_primes = Vec::new();
     let mut prime_grids = Vec::new();
     let mut plan_totals = Planned::default();
@@ -4481,7 +4835,7 @@ fn reconstruct<const N: usize>(
                         let lift = &lifts[open[k]];
                         match known.then(|| lift.known(q, wrong)).flatten() {
                             Some((denominator, degrees)) => Plan::Known { denominator, degrees },
-                            None if fits && !univariate => Plan::Separated,
+                            None if fits && !univariate && !not_separated[open[k]] => Plan::Separated,
                             None => Plan::Thiele,
                         }
                     })?;
@@ -4528,6 +4882,7 @@ fn reconstruct<const N: usize>(
             // The targets (and their formation) of the slots Thiele takes
             // after the fits, by those slots.
             let mut only_targets: Option<(Vec<usize>, Vec<bool>, Vec<bool>)> = None;
+            let separated: Vec<bool> = plans.iter().map(|plan| *plan == Plan::Separated).collect();
             let filled = fill(
                 &mut grid,
                 &open,
@@ -4591,8 +4946,9 @@ fn reconstruct<const N: usize>(
                 }
                 Ok(Filled::Images(images)) => images,
             };
-            for (&s, image) in open.iter().zip(&images) {
+            for (k, (&s, image)) in open.iter().zip(&images).enumerate() {
                 lifts[s].feed(image, q);
+                not_separated[s] |= separated[k] && plans[k] == Plan::Thiele;
             }
             used_primes.push(q);
             plan_totals.known += planned.known;
@@ -6402,7 +6758,7 @@ mod tests {
     #[test]
     fn the_cost_model_limits_by_the_exact_replay_its_downstream_replays_and_memory() {
         let cores = 16.0 * EFFICIENCY;
-        let small = Cost::new(16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let small = Cost::new(16, 16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert!((small.exact_build - (1e7 * EXACT_CPU_PER_WORK / cores + 1e6 * INSERT_PER_TERM)).abs() < 1e-9);
         assert!(!small.memory_forced);
         let saved = |leaves: f64| REPLAYS * REPLAY_PER_TERM_LEAF * (1e6 * leaves - 1e4);
@@ -6417,14 +6773,14 @@ mod tests {
         assert!(small.limit_reason(1, 1e9).ends_with("the exact replay's"));
         // An exact replay beyond the cap still has its downstream savings
         // counted, up to the cap (Review E2b-r2 M1).
-        let large = Cost::new(16, 16, 1_000_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let large = Cost::new(16, 16, 16, 1_000_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert!(large.exact_build > SPECULATIVE_SECS);
         assert!((large.limit(100_000, 1e4) - (large.exact_build + SPECULATIVE_SECS)).abs() < 1e-9);
         assert!((large.limit(1, 1e4) - (large.exact_build + saved(1.0))).abs() < 1e-9);
         assert!(large.limit_reason(100_000, 1e4).contains("the cap for its downstream savings"));
         assert_eq!(large.limit(1, 1e9), large.exact_build);
         // Beyond 85% of the ceiling the exact replay would not fit.
-        let forced = Cost::new(16, 16, 10_000_000, 40_000_000, 1_000_000_000, 28_000_000_000);
+        let forced = Cost::new(16, 16, 16, 10_000_000, 40_000_000, 1_000_000_000, 28_000_000_000);
         assert!(forced.memory_forced);
         assert_eq!(forced.limit(1, 1.0), FORCED_SECS);
         assert!(forced.limit_reason(1, 1.0).contains("would not fit"));
@@ -6434,7 +6790,7 @@ mod tests {
         assert!((small.pass_price(1e9, 1e8, 100).of(1.0) - pass).abs() < 1e-9);
         // Passes on fewer structural workers cost more; the exact replay
         // keeps the fit's.
-        let narrow = Cost::new(16, 4, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let narrow = Cost::new(16, 4, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert_eq!(narrow.exact_build, small.exact_build);
         let pass4 = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / (4.0 * EFFICIENCY) + 100.0 * PASS_PER_DEPTH;
         assert!((narrow.pass_price(1e9, 1e8, 100).of(1.0) - pass4).abs() < 1e-9);
@@ -6483,10 +6839,11 @@ mod tests {
     }
 
     /// Measured-pass pricing (E6b): once two probe passes are timed at
-    /// `MEASURED_PASS_FLOOR` or more a full pass, the reconstruction's passes
-    /// are priced at the measured formation and the measured expansion
-    /// scaled from the probe's targets to all of them; fewer passes, or
-    /// tiny, zero or non-finite timings, keep the model's price.
+    /// `MEASURED_PASS_FLOOR` or more a full pass and `MEASURED_PROBE_FLOOR`
+    /// or more together (E7.3), the reconstruction's passes are priced at
+    /// the measured formation and the measured expansion scaled from the
+    /// probe's targets to all of them; fewer passes, or tiny, zero or
+    /// non-finite timings, keep the model's price.
     #[test]
     fn measured_passes_price_the_reconstruction_with_the_expansion_scaled_to_every_target() {
         let timed = |passes: usize, form: f64, expand: f64| Timing {
@@ -6545,15 +6902,19 @@ mod tests {
         assert_eq!(PassPrice::measured(model, &timed(16, 0.0, 0.0), scale), model);
         assert_eq!(PassPrice::measured(model, &timed(4, 0.99 * MEASURED_PASS_FLOOR, 0.0), 1.0), model);
         assert!(PassPrice::measured(model, &timed(4, MEASURED_PASS_FLOOR, 0.0), 1.0).measured);
-        assert_eq!(PassPrice::measured(model, &timed(4, 0.1, 0.2), 1.0), model);
-        assert!(PassPrice::measured(model, &timed(4, 0.1, 0.2), 4.0).measured);
+        assert_eq!(PassPrice::measured(model, &timed(4, 0.01, 0.005), 1.0), model);
+        assert!(PassPrice::measured(model, &timed(4, 0.01, 0.005), 4.0).measured);
+        // The probe's passes together: two of 0.02 s are not enough, three
+        // are.
+        assert_eq!(PassPrice::measured(model, &timed(2, MEASURED_PASS_FLOOR, 0.0), 1.0), model);
+        assert!(PassPrice::measured(model, &timed(3, MEASURED_PASS_FLOOR, 0.0), 1.0).measured);
         // Non-finite or negative timings: the model's price.
         assert_eq!(PassPrice::measured(model, &timed(4, f64::NAN, 1.0), 1.0), model);
         assert_eq!(PassPrice::measured(model, &timed(4, f64::INFINITY, 1.0), 1.0), model);
         assert_eq!(PassPrice::measured(model, &timed(4, 2.0, -1.0), 1.0), model);
         // The model's price by its parts: a Thiele pass is the pass of its
         // share of the expansion entries.
-        let cost = Cost::new(16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let cost = Cost::new(16, 16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         let price = cost.pass_price(1e9, 1e8, 100);
         assert!(!price.measured);
         assert!(close(price.of(0.25), cost.pass_price(1e9, 0.25e8, 100).of(1.0)));
@@ -6573,8 +6934,8 @@ mod tests {
     /// The probe's passes price a run's estimate: every pass measured at 2 s
     /// of formation and 1 s of expansion over the probe's one of four
     /// targets is a full pass of 2 + 4 x 1 s, and the estimate is the
-    /// points' passes at that price; the clock's micro-second passes keep
-    /// the model's price. The stage line names the governor's memory
+    /// points' passes at that price; the clock's passes keep the model's
+    /// price. The stage line names the governor's memory
     /// ceiling (Review E5 L5).
     #[test]
     fn a_probe_prices_the_reconstruction_from_its_measured_passes() {
@@ -6606,25 +6967,233 @@ mod tests {
                 && line.contains("measured formation 2.00 s and expansion 1.00 s a pass, priced at 6.00 s a full pass from the measured passes, the expansion scaled to all 4 targets)"),
             "{line}"
         );
-        let points = number_before(&line, " points, estimated");
+        let points = number_before(&line, " points over ");
         let secs = number_before(&line, " s against a limit");
         if line.contains("(0% of the probed targets with one not separable)") {
             assert_eq!(secs, points.div_ceil(LANES) * 6, "{line}");
         } else {
             assert!(secs >= points.div_ceil(LANES) * 2, "{line}");
         }
-        // The clock's passes: the model's price, unless the host stalled the
-        // passes to about the floor (then either may stand).
+        // The clock's passes never price a test's run ([`clock_prices`]),
+        // however slow the host: the model's price.
         let line = probe_line(&clock);
-        let number_after = |text: &str| -> f64 {
-            let at = line.find(text).unwrap_or_else(|| panic!("{text:?} not in {line}")) + text.len();
-            line[at..].split(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("{line}"))
+        assert!(line.contains("a full pass by the model)"), "{line}");
+    }
+
+    /// E7.3: a fit whose other samples hold most of the envelopes' helper
+    /// threads limits a reconstruction by the latency of a sample waiting
+    /// on the box: the exact replay on the threads free and one sample's
+    /// share of the downstream replays, the passes priced on those threads.
+    /// D2603's 297-target child (int6): an exact replay of about 24 s on 16
+    /// workers and 576 s of downstream replays, a limit of about 600 s that
+    /// took an estimate of 324 s; on one thread free the limit is about
+    /// 278 s. Half the workers free or more keeps the total limit.
+    #[test]
+    fn a_saturated_fit_limits_the_reconstruction_by_a_waiting_samples_latency() {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        let (work, terms, state) = (15_000_000u64, 1_000_000usize, 1_000_000_000usize);
+        let cost = |available: usize| Cost::new(16, 16, available, work, terms, state, 28_000_000_000);
+        let (free, half, busy) = (cost(16), cost(8), cost(1));
+        assert!(!free.saturated() && !half.saturated() && busy.saturated());
+        assert!(cost(7).saturated());
+        let (leaves, slots) = (36, 1e4);
+        let insert = terms as f64 * INSERT_PER_TERM;
+        let exact16 = work as f64 * EXACT_CPU_PER_WORK / (16.0 * EFFICIENCY) + insert;
+        let exact1 = work as f64 * EXACT_CPU_PER_WORK + insert;
+        let downstream = REPLAYS * REPLAY_PER_TERM_LEAF * (terms as f64 * leaves as f64 - slots);
+        assert!(close(free.exact_build, exact16) && close(busy.exact_build, exact16));
+        assert!(close(busy.exact_latency, exact1) && close(free.exact_latency, exact16));
+        let total = exact16 + downstream.min(SPECULATIVE_SECS);
+        assert!(close(free.limit(leaves, slots), total) && close(half.limit(leaves, slots), total));
+        let latency = exact1 + downstream.min(SPECULATIVE_SECS) / REPLAYS;
+        assert!(close(busy.limit(leaves, slots), latency), "{} {latency}", busy.limit(leaves, slots));
+        assert!((570.0..600.0).contains(&total) && (270.0..290.0).contains(&latency), "{total} {latency}");
+        // The int6 estimate of 324 s: taken on a free fit, declined on a
+        // saturated one.
+        assert!(324.0 <= free.limit(leaves, slots) && 324.0 > busy.limit(leaves, slots));
+        let reason = busy.limit_reason(leaves, slots);
+        assert!(reason.contains("a waiting sample's latency on 1 of 16 threads free"), "{reason}");
+        assert!(!free.limit_reason(leaves, slots).contains("latency"));
+        // The latency may exceed the total: a saturated exact replay on one
+        // thread waits longer than the fit's whole replay.
+        let (none, none_busy) = (free.limit(1, 1e9), busy.limit(1, 1e9));
+        assert!(close(none, exact16) && close(none_busy, exact1) && none_busy > none);
+        // The passes are priced on the threads free, the structural workers
+        // at most.
+        let pass = |cost: &Cost| cost.pass_price(1e9, 1e8, 100).of(1.0);
+        assert!(close(pass(&half), pass(&free)));
+        let one = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / 1.0 + 100.0 * PASS_PER_DEPTH;
+        assert!(close(pass(&busy), one), "{} {one}", pass(&busy));
+        // The memory-forced cap stands either way.
+        let forced = Cost::new(16, 16, 1, work, 40_000_000, state, 28_000_000_000);
+        assert_eq!(forced.limit(leaves, slots), FORCED_SECS);
+        // The threads free: the caller's and the free helpers, within the
+        // fit's workers.
+        TEST_FREE_HELPERS.set(Some(3));
+        assert_eq!(available_threads(16), 4);
+        assert_eq!(available_threads(2), 2);
+        TEST_FREE_HELPERS.set(None);
+        assert_eq!(available_threads(16), 16);
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        super::super::HELPER_POOL.set(Some((&COUNT, 15)));
+        COUNT.store(12, Atomic::Release);
+        assert_eq!(super::super::free_helpers(16), 3);
+        assert_eq!(super::super::free_helpers(8), 0);
+        COUNT.store(0, Atomic::Release);
+        assert_eq!(super::super::free_helpers(8), 7);
+        super::super::HELPER_POOL.set(None);
+    }
+
+    /// The probe's stage lines name the threads free and the primes priced,
+    /// and a saturated fit's limit (E7.3).
+    #[test]
+    fn a_probe_on_a_saturated_fit_names_the_threads_free_and_its_latency_limit() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        TEST_WORKERS.set(Some(8));
+        TEST_FREE_HELPERS.set(Some(2));
+        let busy = run(&family, Mode::Force, None, None);
+        TEST_FREE_HELPERS.set(None);
+        TEST_WORKERS.set(None);
+        assert!(reconstructed(&busy.stages), "{:?}", busy.stages);
+        assert_alike(&exact, &busy.reduction.unwrap());
+        assert!(busy.stages.iter().any(|s| s.contains("; 8 workers, 3 threads free")), "{:?}", busy.stages);
+        let probe = busy.stages.iter().find(|s| s.contains("F_p reconstruction probe:")).expect("a probe");
+        assert!(probe.contains(" points over 2 primes, estimated "), "{probe}");
+        assert!(probe.contains("a waiting sample's latency on 3 of 8 threads free"), "{probe}");
+    }
+
+    /// E7.3: the primes a reconstruction is priced at grow with the probed
+    /// degrees, two up to 45 and one more for every 45 beyond; above 40
+    /// degrees every prime but the last samples the first prime's points.
+    /// Calibrated on int6's 16 production boxes: D2603's 297-target child
+    /// (103 degrees, 4 primes, 7,045 points; priced at 3,085 by two primes)
+    /// and D0247's `efdc98c98956` (85 degrees, 3 primes, 4,463 points;
+    /// priced at 2,640). D2603's declined 2-target child (Thiele lengths
+    /// 66/43) is priced at four primes.
+    #[test]
+    fn the_primes_and_points_priced_grow_with_the_probed_degrees() {
+        assert_eq!(probed_degrees([10, 4], false), 8);
+        assert_eq!(probed_degrees([10, 1], true), 7);
+        assert_eq!(probed_degrees([66, 43], false), 103);
+        assert_eq!(probed_degrees([2, 0], false), 0);
+        for (degrees, primes) in
+            [(0, 2), (11, 2), (32, 2), (45, 2), (46, 3), (57, 3), (85, 3), (90, 3), (91, 4), (103, 4), (135, 4), (136, 5)]
+        {
+            assert_eq!(primes_estimate(degrees), primes, "{degrees} degrees");
+        }
+        assert_eq!(primes_estimate(10_000), MAX_PRIMES);
+        // Few degrees: the first prime's points and a corner.
+        let low = Probed {
+            lengths: [20, 15],
+            numerator: [8, 6],
+            separated: Some(([8, 6], 0.1)),
+            thiele_only: false,
         };
-        let full = number_after("measured formation ") + 4.0 * number_after(" s and expansion ");
-        if full < 0.9 * MEASURED_PASS_FLOOR {
-            assert!(line.contains("a full pass by the model)"), "{line}");
-        } else if full > 1.1 * MEASURED_PASS_FLOOR {
-            assert!(line.contains("a full pass from the measured passes, the expansion scaled to all 4 targets)"), "{line}");
+        assert_eq!(probed_degrees(low.lengths, false), 29);
+        let (first, corner) = (region_points([20, 15], [10, 8]), 10 * 8);
+        assert_eq!(points_for(&low, false), (first + corner + 2 * LANES, 22 * 16, 0.1));
+        // Many: every prime but the last samples the first's points, lines
+        // and Thiele share alike.
+        let high = Probed {
+            lengths: [66, 43],
+            numerator: [32, 19],
+            separated: Some(([15, 7], 1.0)),
+            thiele_only: false,
+        };
+        let (first, corner, thiele) = (region_points([66, 43], [17, 9]), 34 * 21, 68 * 44);
+        assert_eq!(points_for(&high, false), (3 * first + corner + 2 * LANES, 3 * thiele, 1.0));
+        let univariate = Probed {
+            lengths: [60, 1],
+            numerator: [30, 0],
+            separated: None,
+            thiele_only: false,
+        };
+        assert_eq!(points_for(&univariate, true), (2 * 62 + 32 + 2 * LANES, 0, 0.0));
+        let off = Probed {
+            lengths: [66, 43],
+            thiele_only: true,
+            ..Probed::default()
+        };
+        assert_eq!(points_for(&off, false), (4 * thiele + 2 * LANES, 0, 0.0));
+    }
+
+    /// E7.3: a child box of short passes is priced at its measured passes.
+    /// D2603's 2-target child (int6, Thiele lengths 66/43): 27 probe passes
+    /// of 0.05 s, priced at 0.31 s by the model under the old 0.5 s floor,
+    /// an estimate of 158 s against a limit of 132 s, declined. Measured,
+    /// even at the four primes its 103 degrees now price, it fits.
+    #[test]
+    fn short_measured_passes_price_a_child_box_without_a_false_decline() {
+        let model = PassPrice {
+            form: 0.30,
+            expand: 0.01,
+            measured: false,
+        };
+        let timing = Timing {
+            passes: 27,
+            form_secs: 27.0 * 0.05,
+            expand_secs: 27.0 * 0.004,
+            ..Timing::default()
+        };
+        let measured = PassPrice::measured(model, &timing, 1.0);
+        assert!(measured.measured, "{measured:?}");
+        let child = Probed {
+            lengths: [66, 43],
+            numerator: [32, 19],
+            separated: Some(([15, 7], 1.0)),
+            thiele_only: false,
+        };
+        let points = points_for(&child, false);
+        let limit = 132.0;
+        assert!(model.reconstruction(points) > limit, "{}", model.reconstruction(points));
+        assert!(measured.reconstruction(points) < limit, "{}", measured.reconstruction(points));
+        // In a run: short injected passes price the estimate, and auto takes
+        // what fits.
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        TEST_PASS_SECS.set(Some((0.03, 0.005)));
+        let short = run(&family, Mode::Force, None, None);
+        TEST_PASS_SECS.set(None);
+        let probe = short.stages.iter().find(|s| s.contains("F_p reconstruction probe:")).expect("a probe");
+        assert!(probe.contains("from the measured passes"), "{probe}");
+        assert_alike(&exact, &short.reduction.unwrap());
+    }
+
+    /// E7.6: a reconstruction running its passes four at a time (the
+    /// probe's batches doubling up to four) samples, at every point both
+    /// runs sampled, bit for bit the values of one pass at a time, and gives
+    /// the same rules; every helper returns its thread.
+    #[test]
+    fn passes_run_at_once_are_bit_identical_to_passes_one_at_a_time() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        let mut sampled = Vec::new();
+        for width in [1usize, 4] {
+            super::super::HELPER_POOL.set(Some((&COUNT, 8)));
+            TEST_WORKERS.set(Some(4));
+            TEST_WIDTH.set(Some(width));
+            WIDEST.set(0);
+            SAMPLED.with(|s| s.borrow_mut().clear());
+            let forced = run(&family, Mode::Force, None, None);
+            let widest = WIDEST.get();
+            TEST_WIDTH.set(None);
+            TEST_WORKERS.set(None);
+            super::super::HELPER_POOL.set(None);
+            assert!(reconstructed(&forced.stages), "{width}: {:?}", forced.stages);
+            assert_alike(&exact, &forced.reduction.unwrap());
+            assert_eq!(widest, width, "the widest batch");
+            assert_eq!(COUNT.load(Atomic::Acquire), 0, "every helper returned its thread");
+            sampled.push(SAMPLED.with(|s| std::mem::take(&mut *s.borrow_mut())));
+        }
+        let (one, four) = (&sampled[0], &sampled[1]);
+        let common: Vec<_> = one.keys().filter(|k| four.contains_key(k)).collect();
+        // The probe's first batch is the same pass in both; later points
+        // follow the batches' draws.
+        assert!(common.len() >= LANES, "{} of {}", common.len(), one.len());
+        for key in common {
+            assert_eq!(one[key], four[key], "{key:?}");
         }
     }
 

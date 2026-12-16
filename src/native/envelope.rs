@@ -1034,6 +1034,21 @@ fn helper_cap() -> usize {
     *CAP.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).saturating_sub(1))
 }
 
+/// The helper threads a call with `workers` workers would find free in
+/// [`HELPERS`] now (a hint: no reservation), within the same bounds as
+/// [`Reserved::take`]. The F_p reconstruction prices its passes on them
+/// when the fit's other work holds most of them (E7.3).
+pub(super) fn free_helpers(workers: usize) -> usize {
+    let (count, cap) = {
+        #[cfg(test)]
+        let pool = HELPER_POOL.get();
+        #[cfg(not(test))]
+        let pool: Option<(&'static AtomicUsize, usize)> = None;
+        pool.unwrap_or_else(|| (&HELPERS, helper_cap()))
+    };
+    cap.min(workers.saturating_sub(1)).saturating_sub(count.load(Atomic::Acquire))
+}
+
 /// Threads reserved in a count, returned when dropped (also when
 /// unwinding).
 struct Reserved {
