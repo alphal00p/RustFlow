@@ -59,6 +59,104 @@ pub(crate) enum Decision {
     Undecided,
 }
 
+/// A square system read entry by entry: a matrix held whole, or the
+/// log-coupled system of a resonant order read in place ([`LogCoupled`]).
+pub(crate) trait Entries {
+    /// The number of rows and columns.
+    fn size(&self) -> usize;
+    fn entry(&self, row: usize, column: usize) -> &C;
+}
+
+impl Entries for [Vec<C>] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+    fn entry(&self, row: usize, column: usize) -> &C {
+        &self[row][column]
+    }
+}
+
+impl Entries for Vec<Vec<C>> {
+    fn size(&self) -> usize {
+        self.len()
+    }
+    fn entry(&self, row: usize, column: usize) -> &C {
+        &self[row][column]
+    }
+}
+
+/// `S(m, count)`, the system of a resonant order with `count` logarithms,
+/// read in place: `count` diagonal copies of the `n`-by-`n` matrix `m =
+/// (lambda + k) I - R`, the copy of logarithm `l` coupled to that of
+/// logarithm `l + 1` by `(l + 1) I`, every other entry zero. A solve that
+/// only reads entries reads them here, without the `(n count)^2` copies of
+/// [`Self::dense`].
+pub(crate) struct LogCoupled<'a, S> {
+    m: &'a [Vec<S>],
+    count: usize,
+    /// `l + 1` for the coupling of logarithm `l`.
+    couplings: Vec<S>,
+    zero: S,
+}
+
+impl<'a, S: Clone> LogCoupled<'a, S> {
+    /// `S(m, count)` with the coupling `coupling(l + 1)` of logarithm `l`
+    /// and the zero `zero`.
+    pub(crate) fn new(m: &'a [Vec<S>], count: usize, coupling: impl Fn(usize) -> S, zero: S) -> Self {
+        Self {
+            m,
+            count,
+            couplings: (1..count).map(coupling).collect(),
+            zero,
+        }
+    }
+
+    pub(crate) fn order(&self) -> usize {
+        self.m.len() * self.count
+    }
+
+    /// The entry in `row` and `column`.
+    pub(crate) fn value(&self, row: usize, column: usize) -> &S {
+        let n = self.m.len();
+        let (log, i) = (row / n, row % n);
+        let (other, j) = (column / n, column % n);
+        if log == other {
+            &self.m[i][j]
+        } else if other == log + 1 && i == j {
+            &self.couplings[log]
+        } else {
+            &self.zero
+        }
+    }
+
+    /// The system held whole.
+    pub(crate) fn dense(&self) -> Vec<Vec<S>> {
+        let n = self.m.len();
+        let size = self.order();
+        let mut system = vec![vec![self.zero.clone(); size]; size];
+        for l in 0..self.count {
+            for i in 0..n {
+                for j in 0..n {
+                    system[l * n + i][l * n + j] = self.m[i][j].clone();
+                }
+                if l + 1 < self.count {
+                    system[l * n + i][(l + 1) * n + i] = self.couplings[l].clone();
+                }
+            }
+        }
+        system
+    }
+}
+
+impl Entries for LogCoupled<'_, C> {
+    fn size(&self) -> usize {
+        self.order()
+    }
+    fn entry(&self, row: usize, column: usize) -> &C {
+        self.value(row, column)
+    }
+}
+
 /// The relative bounds of the zero tests at `p`: at most `zero` times its
 /// tight scale a magnitude is zero, above `value` times its tight scale and
 /// `forward` times its forward-error majorant it is a value. `noise` bounds
@@ -216,9 +314,28 @@ fn majorants(
     diagonal: impl Fn(usize, usize) -> bool,
     nonsingular: bool,
 ) -> Start {
+    let m_tight = matrix_majorants(p, a, shift, diagonal);
+    let m_forward = m_tight.clone();
+    let (mb_tight, mb_forward) = rhs_majorants(p, b, rhs_scales);
+    Start {
+        m_tight,
+        m_forward,
+        mb_tight,
+        mb_forward,
+        nonsingular,
+    }
+}
+
+/// The matrix part of [`majorants`]: `m_tight`, which `m_forward` starts
+/// equal to.
+fn matrix_majorants(
+    p: Precision,
+    a: &[Vec<C>],
+    shift: &Float,
+    diagonal: impl Fn(usize, usize) -> bool,
+) -> Vec<Vec<Float>> {
     let shift = low(shift);
-    let m_tight: Vec<Vec<Float>> = a
-        .iter()
+    a.iter()
         .enumerate()
         .map(|(i, row)| {
             row.iter()
@@ -233,14 +350,17 @@ fn majorants(
                 })
                 .collect()
         })
-        .collect();
-    let m_forward = m_tight.clone();
+        .collect()
+}
+
+/// The right-hand-side part of [`majorants`]: `(mb_tight, mb_forward)`.
+fn rhs_majorants(p: Precision, b: &[C], rhs_scales: Option<&[Float]>) -> (Vec<Float>, Vec<Float>) {
     let per_row: Vec<Float> = b.iter().map(|v| low(&p.norm(v))).collect();
     let b_inf = per_row
         .iter()
         .fold(low(&p.real(0)), |m, v| if *v > m { v.clone() } else { m });
     let bounds = Bounds::new(p);
-    let (mb_tight, mb_forward) = match rhs_scales {
+    match rhs_scales {
         Some(scales) if scales.len() == b.len() => {
             let forward: Vec<Float> = per_row
                 .iter()
@@ -255,13 +375,6 @@ fn majorants(
             (tight, forward)
         }
         _ => (per_row, vec![b_inf; b.len()]),
-    };
-    Start {
-        m_tight,
-        m_forward,
-        mb_tight,
-        mb_forward,
-        nonsingular,
     }
 }
 
@@ -599,6 +712,451 @@ fn reduce(
     reduce_allocating(p, a, b, start, context)
 }
 
+/// One pivot of an [`Elimination`], as it acts on a right-hand side: the row
+/// it is swapped into, its value and majorants, and each row it eliminates
+/// with that row's multiplier and the multiplier's majorants, in order.
+#[cfg(feature = "native")]
+struct Step {
+    row: usize,
+    pivot: usize,
+    value: C,
+    size: Float,
+    forward: Float,
+    updates: Vec<Update>,
+}
+
+#[cfg(feature = "native")]
+struct Update {
+    row: usize,
+    factor: C,
+    tight: Float,
+    forward: Float,
+}
+
+/// The elimination [`reduce_registers`] performs on an exactly
+/// full-column-rank matrix, recorded without its right-hand side.
+///
+/// Every decision of that elimination (each pivot, each multiplier, each
+/// multiplier dropped as a zero) reads only the matrix and its majorants,
+/// never the right-hand side, so one elimination serves every right-hand
+/// side of the same matrix: [`Self::apply`] repeats on `b` and its
+/// majorants exactly the operations, in the same order, that
+/// [`reduce_registers`] performs on them, at a cost linear in the
+/// multipliers rather than cubic.
+///
+/// The elimination itself skips the structural zeros of the matrix: an
+/// entry whose value and both majorants are zero. An update by such a
+/// pivot-row entry leaves every nonzero real or imaginary part it reaches
+/// unchanged (`x - f 0` is `x`) and every majorant (`m + |f| 0` is `m`):
+/// skipping it changes at most the sign of a zero part. Each row keeps the
+/// set of its columns that may be nonzero (a superset: a row updated by a
+/// pivot row takes that row's set), and only those entries are visited.
+///
+/// So every pivot, every multiplier dropped as a zero, every majorant and
+/// every nonzero real or imaginary part of the result is identical, bit for
+/// bit, to `reduce_registers` on the same matrix and right-hand side; a zero
+/// part is zero in both, its sign possibly not the same (the dense
+/// elimination flips signs of zeros it subtracts zeros from, and such a
+/// zero can later sit in the imaginary part of a real multiplier). No
+/// decision reads the sign of a zero: every zero test compares magnitudes.
+#[cfg(feature = "native")]
+pub(crate) struct Elimination {
+    rows: usize,
+    pivots: Vec<usize>,
+    undecided_column: bool,
+    steps: Vec<Step>,
+    updates: usize,
+}
+
+/// A majorant of an [`Elimination`]: a nonnegative magnitude of
+/// [`MAJORANT_BITS`] bits, held as [`reduce_registers`] holds it (`Float`)
+/// or in binary64 (`f64`). Each operation rounds as `Float`'s operators
+/// round two such values: to nearest at 53 bits (their shortcuts for a zero
+/// or unit operand return the exact result, and a sum of nonnegative terms
+/// keeps all 53 bits). Binary64 rounds alike, bit for bit, while every value
+/// is zero or a normal binary64 number; an operation that leaves that range
+/// clears `exact`, and the elimination is then taken in `Float`.
+#[cfg(feature = "native")]
+trait Majorant: Clone {
+    /// `x`, or `None` if this representation does not hold it exactly.
+    fn exact(x: Float) -> Option<Self>;
+    /// The value as a `Float` of [`MAJORANT_BITS`] bits.
+    fn as_float(&self) -> std::borrow::Cow<'_, Float>;
+    fn vanishes(&self) -> bool;
+    fn times(self, other: &Self, exact: &mut bool) -> Self;
+    fn plus(self, other: &Self, exact: &mut bool) -> Self;
+    fn over(self, other: &Self, exact: &mut bool) -> Self;
+}
+
+#[cfg(feature = "native")]
+impl Majorant for Float {
+    fn exact(x: Float) -> Option<Self> {
+        Some(x)
+    }
+    fn as_float(&self) -> std::borrow::Cow<'_, Float> {
+        std::borrow::Cow::Borrowed(self)
+    }
+    fn vanishes(&self) -> bool {
+        self.as_raw().is_zero()
+    }
+    fn times(self, other: &Self, _: &mut bool) -> Self {
+        self * other
+    }
+    fn plus(self, other: &Self, _: &mut bool) -> Self {
+        self + other
+    }
+    fn over(self, other: &Self, _: &mut bool) -> Self {
+        self / other
+    }
+}
+
+/// `x` in binary64 where that is exact and binary64 rounds as a 53-bit
+/// `Float` ([`Majorant`]): a nonnegative value of [`MAJORANT_BITS`] bits,
+/// zero or in binary64's normal range.
+#[cfg(feature = "native")]
+fn double(x: &Float) -> Option<f64> {
+    let raw = x.as_raw();
+    if raw.prec() != MAJORANT_BITS || raw.is_sign_negative() {
+        return None;
+    }
+    if raw.is_zero() {
+        return Some(0.0);
+    }
+    // A finite nonzero value is in [2^(exponent - 1), 2^exponent).
+    let exponent = raw.get_exp()?;
+    (-1021..=1024).contains(&exponent).then(|| raw.to_f64())
+}
+
+#[cfg(feature = "native")]
+impl Majorant for f64 {
+    fn exact(x: Float) -> Option<Self> {
+        double(&x)
+    }
+    fn as_float(&self) -> std::borrow::Cow<'_, Float> {
+        std::borrow::Cow::Owned(Float::with_val(MAJORANT_BITS, *self))
+    }
+    fn vanishes(&self) -> bool {
+        *self == 0.0
+    }
+    fn times(self, other: &Self, exact: &mut bool) -> Self {
+        let product = self * other;
+        *exact &= product.is_normal() || (product == 0.0 && (self == 0.0 || *other == 0.0));
+        product
+    }
+    fn plus(self, other: &Self, exact: &mut bool) -> Self {
+        let sum = self + other;
+        *exact &= sum.is_normal() || (sum == 0.0 && self == 0.0 && *other == 0.0);
+        sum
+    }
+    fn over(self, other: &Self, exact: &mut bool) -> Self {
+        let quotient = self / other;
+        *exact &= quotient.is_normal() || (quotient == 0.0 && self == 0.0 && *other != 0.0);
+        quotient
+    }
+}
+
+#[cfg(feature = "native")]
+impl Elimination {
+    /// [`reduce_registers`] on `entries` and the matrix majorants of
+    /// [`matrix_majorants`] (`m_forward` starts equal to `m_tight`), of a
+    /// matrix that is exactly full column rank, without a right-hand side.
+    /// `None` when an entry is not a finite value of exactly the working
+    /// precision, as for `reduce_registers`.
+    ///
+    /// The majorants are carried in binary64 where that rounds as `Float`
+    /// does ([`Majorant`]), and in `Float` otherwise: the same values either
+    /// way, at a fraction of the cost of allocating every intermediate.
+    fn new(
+        p: Precision,
+        entries: &[Vec<C>],
+        m_tight: Vec<Vec<Float>>,
+        context: &RunContext,
+    ) -> Option<Result<Self>> {
+        let doubles = m_tight
+            .iter()
+            .map(|row| row.iter().map(double).collect::<Option<Vec<_>>>())
+            .collect::<Option<Vec<_>>>();
+        if let Some(doubles) = doubles {
+            match Self::eliminate(p, entries, doubles, context)? {
+                Ok(Some(elimination)) => return Some(Ok(elimination)),
+                Ok(None) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(
+            Self::eliminate(p, entries, m_tight, context)?
+                .map(|elimination| elimination.expect("Float majorants hold every value")),
+        )
+    }
+
+    /// [`Self::new`] with majorants of type `M`; `Ok(None)` when an
+    /// operation on them leaves the range where `M` rounds as `Float` does.
+    fn eliminate<M: Majorant>(
+        p: Precision,
+        entries: &[Vec<C>],
+        mut m_tight: Vec<Vec<M>>,
+        context: &RunContext,
+    ) -> Option<Result<Option<Self>>> {
+        use crate::numeric::kernel::{Kernel, Raw};
+        let load = |value: &C| {
+            let mut register = Raw::zero(p);
+            register.load(value).then_some(register)
+        };
+        let mut a = entries
+            .iter()
+            .map(|row| row.iter().map(load).collect::<Option<Vec<_>>>())
+            .collect::<Option<Vec<_>>>()?;
+        let rows = a.len();
+        let cols = a.first().map_or(0, Vec::len);
+        if a.iter().any(|row| row.len() != cols) || m_tight.len() != rows {
+            return None;
+        }
+        let mut m_forward = m_tight.clone();
+        // The columns of each row that may be nonzero, as bit sets.
+        let words = cols.div_ceil(64);
+        let mut support = (0..rows)
+            .map(|i| {
+                let mut set = vec![0_u64; words];
+                for j in 0..cols {
+                    if !a[i][j].is_zero() || !m_tight[i][j].vanishes() {
+                        set[j / 64] |= 1_u64 << (j % 64);
+                    }
+                }
+                set
+            })
+            .collect::<Vec<_>>();
+        let has = |set: &[u64], j: usize| set[j / 64] & (1_u64 << (j % 64)) != 0;
+        let bounds = Bounds::new(p);
+        let mut kernel = Kernel::new(p);
+        let mut quotient = Raw::zero(p);
+        let mut exact = true;
+        let mut row = 0;
+        let mut pivots = Vec::new();
+        let mut undecided_column = false;
+        let mut steps = Vec::new();
+        let mut updates = 0;
+        for col in 0..cols {
+            if !exact {
+                return Some(Ok(None));
+            }
+            if row == rows {
+                break;
+            }
+            if let Err(error) = context.cancellation.check() {
+                return Some(Err(error));
+            }
+            // The candidates without `col` in their set are zeros: `choose`
+            // passes over them.
+            let candidates = (row..rows)
+                .filter(|&r| has(&support[r], col))
+                .collect::<Vec<_>>();
+            let norms = candidates
+                .iter()
+                .map(|&r| p.norm(&a[r][col].to_complex()))
+                .collect::<Vec<_>>();
+            let tight = candidates
+                .iter()
+                .map(|&r| m_tight[r][col].as_float())
+                .collect::<Vec<_>>();
+            let forward = candidates
+                .iter()
+                .map(|&r| m_forward[r][col].as_float())
+                .collect::<Vec<_>>();
+            let (best, undecided) = choose(
+                &bounds,
+                &norms,
+                &tight.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+                &forward.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+                true,
+            );
+            drop((tight, forward));
+            let Some(offset) = best else {
+                undecided_column |= undecided;
+                continue;
+            };
+            let pivot = candidates[offset];
+            a.swap(row, pivot);
+            m_tight.swap(row, pivot);
+            m_forward.swap(row, pivot);
+            support.swap(row, pivot);
+            let v = a[row][col].to_complex();
+            let size_float = low(&p.norm(&v));
+            let Some(size) = M::exact(size_float.clone()) else {
+                return Some(Ok(None));
+            };
+            let pivot_mf_v = m_forward[row][col].clone();
+            // The pivot row's columns from `col` on that may be nonzero.
+            let columns = (col..cols)
+                .filter(|&j| has(&support[row], j))
+                .collect::<Vec<_>>();
+            let mut pivot_abs = Vec::with_capacity(columns.len());
+            for &j in &columns {
+                kernel.div(&mut quotient, &a[row][j], &v);
+                std::mem::swap(&mut a[row][j], &mut quotient);
+                let Some(abs_q) = M::exact(low(&p.norm(&a[row][j].to_complex()))) else {
+                    return Some(Ok(None));
+                };
+                m_tight[row][j] = m_tight[row][j].clone().over(&size, &mut exact);
+                m_forward[row][j] = m_forward[row][j]
+                    .clone()
+                    .plus(&pivot_mf_v.clone().times(&abs_q, &mut exact), &mut exact)
+                    .over(&size, &mut exact);
+                pivot_abs.push(abs_q);
+            }
+            let pivot_row = std::mem::take(&mut a[row]);
+            let pivot_mt = std::mem::take(&mut m_tight[row]);
+            let pivot_mf = std::mem::take(&mut m_forward[row]);
+            let pivot_support = std::mem::take(&mut support[row]);
+            let mut step = Step {
+                row,
+                pivot,
+                value: v,
+                size: size_float,
+                forward: pivot_mf_v.as_float().into_owned(),
+                updates: Vec::new(),
+            };
+            for i in 0..rows {
+                if i == row || !has(&support[i], col) || a[i][col].is_zero() {
+                    continue;
+                }
+                let current = &mut a[i];
+                let f = current[col].to_complex();
+                let norm_f = p.norm(&f);
+                if bounds.is_zero(&norm_f, &m_tight[i][col].as_float()) {
+                    current[col] = Raw::zero(p);
+                    continue;
+                }
+                let abs_f_float = low(&norm_f);
+                let Some(abs_f) = M::exact(abs_f_float.clone()) else {
+                    return Some(Ok(None));
+                };
+                let mf_f = m_forward[i][col].clone();
+                let (tight_row, fwd_row) = (&mut m_tight[i], &mut m_forward[i]);
+                for (&j, abs_y) in columns.iter().zip(&pivot_abs) {
+                    kernel.mul_sub(&mut current[j], &f, &pivot_row[j]);
+                    tight_row[j] = tight_row[j]
+                        .clone()
+                        .plus(&abs_f.clone().times(&pivot_mt[j], &mut exact), &mut exact);
+                    let df_y = mf_f.clone().times(abs_y, &mut exact);
+                    let f_dy = abs_f.clone().times(&pivot_mf[j], &mut exact);
+                    fwd_row[j] = fwd_row[j]
+                        .clone()
+                        .plus(&df_y, &mut exact)
+                        .plus(&f_dy, &mut exact);
+                }
+                // The updated row may be nonzero wherever the pivot row may.
+                let set = &mut support[i];
+                for (w, word) in pivot_support.iter().enumerate().skip(col / 64) {
+                    set[w] |= if w == col / 64 {
+                        word & (u64::MAX << (col % 64))
+                    } else {
+                        *word
+                    };
+                }
+                step.updates.push(Update {
+                    row: i,
+                    factor: f,
+                    tight: abs_f_float,
+                    forward: mf_f.as_float().into_owned(),
+                });
+            }
+            updates += step.updates.len();
+            a[row] = pivot_row;
+            m_tight[row] = pivot_mt;
+            m_forward[row] = pivot_mf;
+            support[row] = pivot_support;
+            steps.push(step);
+            pivots.push(col);
+            row += 1;
+        }
+        if !exact {
+            return Some(Ok(None));
+        }
+        Some(Ok(Some(Self {
+            rows,
+            pivots,
+            undecided_column,
+            steps,
+            updates,
+        })))
+    }
+
+    /// [`reduce_registers`] of the recorded matrix with the right-hand side
+    /// `rhs` and its majorants ([`rhs_majorants`]): the same operations on
+    /// them, in the same order, as that elimination. `None` when an entry of
+    /// `rhs` is not a finite value of exactly the working precision.
+    fn apply(
+        &self,
+        p: Precision,
+        rhs: &[C],
+        mut mb_tight: Vec<Float>,
+        mut mb_forward: Vec<Float>,
+        context: &RunContext,
+    ) -> Option<Result<Reduced>> {
+        use crate::numeric::kernel::{Kernel, Raw};
+        if rhs.len() != self.rows || mb_tight.len() != self.rows || mb_forward.len() != self.rows {
+            return None;
+        }
+        let mut b = rhs
+            .iter()
+            .map(|value| {
+                let mut register = Raw::zero(p);
+                register.load(value).then_some(register)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut kernel = Kernel::new(p);
+        let mut quotient = Raw::zero(p);
+        for step in &self.steps {
+            if let Err(error) = context.cancellation.check() {
+                return Some(Err(error));
+            }
+            let row = step.row;
+            b.swap(row, step.pivot);
+            mb_tight.swap(row, step.pivot);
+            mb_forward.swap(row, step.pivot);
+            kernel.div(&mut quotient, &b[row], &step.value);
+            std::mem::swap(&mut b[row], &mut quotient);
+            let pivot_abs_b = low(&p.norm(&b[row].to_complex()));
+            mb_tight[row] = mb_tight[row].clone() / &step.size;
+            mb_forward[row] =
+                (mb_forward[row].clone() + &(step.forward.clone() * &pivot_abs_b)) / &step.size;
+            let pivot_mb_tight = mb_tight[row].clone();
+            let pivot_mb_forward = mb_forward[row].clone();
+            let (head, tail) = b.split_at_mut(row);
+            let (pivot_b, tail) = tail.split_first_mut().expect("pivot row");
+            let pivot_b = &*pivot_b;
+            for update in &step.updates {
+                let i = update.row;
+                let target = if i < row {
+                    &mut head[i]
+                } else {
+                    &mut tail[i - row - 1]
+                };
+                kernel.mul_sub(target, &update.factor, pivot_b);
+                mb_tight[i] = mb_tight[i].clone() + &(update.tight.clone() * &pivot_mb_tight);
+                let df_b = update.forward.clone() * &pivot_abs_b;
+                mb_forward[i] =
+                    mb_forward[i].clone() + &df_b + &(update.tight.clone() * &pivot_mb_forward);
+            }
+        }
+        Some(Ok(Reduced {
+            pivots: self.pivots.clone(),
+            b: b.into_iter().map(Raw::into_complex).collect(),
+            mb_tight,
+            remainder: Decision::Zero,
+            undecided_column: self.undecided_column,
+        }))
+    }
+
+    /// An estimate of the bytes this elimination holds.
+    fn bytes(&self, p: Precision) -> u128 {
+        let value = crate::series_limits::complex_bytes(p);
+        let majorant = 64;
+        (self.steps.len() as u128) * (value + 2 * majorant + 64)
+            + (self.updates as u128) * (value + 2 * majorant + 8)
+    }
+}
+
 /// The solution of a reduction with the unknowns without a pivot zero:
 /// `Error::Numerical` for an inconsistent right-hand side, so that the
 /// caller adds a logarithm, and `InsufficientPrecision` when a remainder or
@@ -868,6 +1426,57 @@ impl ResonantStructure {
         if system.len() != self.size || rhs.len() != self.size {
             return Err(Error::Numerical("resonant structure dimension".into()));
         }
+        self.consistency(p, rhs, rhs_scales, context)?;
+        let row_order = self.row_order();
+        self.solve_consistent(p, system, rhs, shift, rhs_scales, &row_order, context)
+    }
+
+    /// [`Self::solve_with_scales_and_bounds`] with the elimination of
+    /// `system` taken from `factors`, or recorded there by the first solve
+    /// of `system` ([`Elimination`]): the same decisions, the same errors
+    /// and the same values (bit for bit but for the sign of a zero part), at
+    /// the cost of the consistency test and a replay of the multipliers on
+    /// `rhs` for every further column.
+    #[cfg(feature = "native")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_factored<E: Entries + ?Sized>(
+        self: &Arc<Self>,
+        factors: &ResonantFactors,
+        p: Precision,
+        system: &E,
+        rhs: &[C],
+        shift: &Float,
+        rhs_scales: Option<&[Float]>,
+        context: &RunContext,
+    ) -> Result<(Vec<C>, Vec<Float>)> {
+        if system.size() != self.size || rhs.len() != self.size {
+            return Err(Error::Numerical("resonant structure dimension".into()));
+        }
+        self.consistency(p, rhs, rhs_scales, context)?;
+        let row_order = self.row_order();
+        let Some(elimination) = factors.elimination(self, p, system, shift, &row_order, context)?
+        else {
+            return self.solve_consistent(p, system, rhs, shift, rhs_scales, &row_order, context);
+        };
+        let (b, reordered_scales) = self.reordered_rhs(rhs, rhs_scales, &row_order);
+        let (mb_tight, mb_forward) = rhs_majorants(p, &b, reordered_scales.as_deref());
+        match elimination.apply(p, &b, mb_tight, mb_forward, context) {
+            Some(reduced) => self.solution(p, reduced?),
+            None => self.solve_consistent(p, system, rhs, shift, rhs_scales, &row_order, context),
+        }
+    }
+
+    /// Whether `rhs` is consistent: every left null vector `w` annihilates
+    /// it, `|w b|` decided against `sum_j |w_j| max(|b_j|, rhs_scales[j])`.
+    /// `Error::Numerical` when it is not, `InsufficientPrecision` when a
+    /// test is undecided.
+    fn consistency(
+        &self,
+        p: Precision,
+        rhs: &[C],
+        rhs_scales: Option<&[Float]>,
+        context: &RunContext,
+    ) -> Result<()> {
         let bounds = Bounds::new(p);
         let mut consistency = Decision::Zero;
         for w in &self.null {
@@ -895,17 +1504,18 @@ impl ResonantStructure {
             );
         }
         match consistency {
-            Decision::Value => {
-                return Err(Error::Numerical(
-                    "inconsistent resonant Frobenius recurrence".into(),
-                ));
-            }
-            Decision::Undecided => return Err(bounds.undecided("consistency test")),
-            Decision::Zero => {}
+            Decision::Value => Err(Error::Numerical(
+                "inconsistent resonant Frobenius recurrence".into(),
+            )),
+            Decision::Undecided => Err(bounds.undecided("consistency test")),
+            Decision::Zero => Ok(()),
         }
-        // Place the exact pivot rows first, followed by the remaining rows:
-        // partial pivoting chooses across all rows of the full-column-rank
-        // system `S[:, pivots]` while ties stay on the exact pivot rows.
+    }
+
+    /// The exact pivot rows first, followed by the remaining rows: partial
+    /// pivoting chooses across all rows of the full-column-rank system
+    /// `S[:, pivots]` while ties stay on the exact pivot rows.
+    fn row_order(&self) -> Vec<usize> {
         let mut is_pivot_row = vec![false; self.size];
         let mut row_order = Vec::with_capacity(self.size);
         for &(_, r) in &self.pivots {
@@ -917,15 +1527,16 @@ impl ResonantStructure {
                 row_order.push(r);
             }
         }
-        let a = row_order
-            .iter()
-            .map(|&row| {
-                self.pivots
-                    .iter()
-                    .map(|&(column, _)| system[row][column].clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        row_order
+    }
+
+    /// `rhs` and its assembly majorants in `row_order`.
+    fn reordered_rhs(
+        &self,
+        rhs: &[C],
+        rhs_scales: Option<&[Float]>,
+        row_order: &[usize],
+    ) -> (Vec<C>, Option<Vec<Float>>) {
         let b = row_order.iter().map(|&row| rhs[row].clone()).collect::<Vec<_>>();
         let reordered_scales = rhs_scales
             .filter(|scales| scales.len() == self.size)
@@ -935,18 +1546,63 @@ impl ResonantStructure {
                     .map(|&row| scales[row].clone())
                     .collect::<Vec<_>>()
             });
+        (b, reordered_scales)
+    }
+
+    /// `S[row_order, pivots]`.
+    fn pivot_system<E: Entries + ?Sized>(&self, system: &E, row_order: &[usize]) -> Vec<Vec<C>> {
+        row_order
+            .iter()
+            .map(|&row| {
+                self.pivots
+                    .iter()
+                    .map(|&(column, _)| system.entry(row, column).clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    }
+
+    /// Whether `(r, c)` of [`Self::pivot_system`] is a diagonal entry of
+    /// `S`, `shift - R_ii`.
+    fn diagonal(&self, row_order: &[usize], r: usize, c: usize) -> bool {
+        row_order[r] == self.pivots[c].0
+    }
+
+    /// The solve of a consistent `rhs`: the unknowns at the columns without
+    /// a pivot are zero and the tall full-column-rank system `S[:, pivots]
+    /// x_pivots = b` is solved by partial pivoting over all rows
+    /// ([`reduce`]).
+    #[allow(clippy::too_many_arguments)]
+    fn solve_consistent<E: Entries + ?Sized>(
+        &self,
+        p: Precision,
+        system: &E,
+        rhs: &[C],
+        shift: &Float,
+        rhs_scales: Option<&[Float]>,
+        row_order: &[usize],
+        context: &RunContext,
+    ) -> Result<(Vec<C>, Vec<Float>)> {
+        let a = self.pivot_system(system, row_order);
+        let (b, reordered_scales) = self.reordered_rhs(rhs, rhs_scales, row_order);
         let start = majorants(
             p,
             &a,
             &b,
             shift,
             reordered_scales.as_deref(),
-            |r, c| row_order[r] == self.pivots[c].0,
+            |r, c| self.diagonal(row_order, r, c),
             true,
         );
         let reduced = reduce(p, a, b, start, context)?;
+        self.solution(p, reduced)
+    }
+
+    /// The unknowns of a reduction of [`Self::pivot_system`], `InsufficientPrecision`
+    /// when a pivot of the exactly nonsingular system was not decided.
+    fn solution(&self, p: Precision, reduced: Reduced) -> Result<(Vec<C>, Vec<Float>)> {
         if reduced.pivots.len() != self.pivots.len() {
-            return Err(bounds.undecided("pivot of an exactly nonsingular system"));
+            return Err(Bounds::new(p).undecided("pivot of an exactly nonsingular system"));
         }
         let mut result = vec![p.zero(); self.size];
         let mut scales = vec![low(&p.real(0)); self.size];
@@ -960,6 +1616,193 @@ impl ResonantStructure {
             scales[self.pivots[k].0] = scale;
         }
         Ok((result, scales))
+    }
+}
+
+/// The bytes the eliminations of [`ResonantFactors`] may hold at once in
+/// one evaluation, the recorded systems included.
+#[cfg(feature = "native")]
+pub(crate) const FACTOR_CACHE_BYTES: u128 = 256 << 20;
+
+/// The eliminations of the resonant systems with an exact structure that
+/// one evaluation has solved, so that every further column solving the
+/// same system replays its elimination ([`Elimination`]) instead of
+/// eliminating it again: the columns of an eigenspace at an order, and the
+/// eigenspaces whose exponents differ by an integer at the orders where
+/// they meet.
+///
+/// An elimination is reused only for a system equal to the one it was
+/// recorded from: the same structure (the same exact shift and `count`),
+/// precision and shift majorant, and every entry of `S[:, pivots]` equal and
+/// of the working precision, which each reuse compares. It is held for the
+/// evaluation that owns the cache, and dropped with it, within
+/// [`FACTOR_CACHE_BYTES`] (the least recently used is dropped first).
+#[cfg(feature = "native")]
+pub(crate) struct ResonantFactors {
+    limit: u128,
+    cached: std::cell::RefCell<Vec<Factored>>,
+    bytes: std::cell::Cell<u128>,
+    stats: std::cell::Cell<FactorStats>,
+}
+
+/// The work of a [`ResonantFactors`].
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FactorStats {
+    /// Solves that replayed a recorded elimination.
+    pub(crate) hits: usize,
+    /// Eliminations recorded.
+    pub(crate) eliminations: usize,
+    /// Solves of systems whose entries do not load at the working
+    /// precision: the allocating elimination of every column.
+    pub(crate) bypassed: usize,
+    /// Recorded eliminations dropped for the byte limit.
+    pub(crate) evicted: usize,
+}
+
+#[cfg(feature = "native")]
+struct Factored {
+    structure: Arc<ResonantStructure>,
+    bits: u32,
+    shift: Float,
+    /// The nonzero entries of `S[row_order, pivots]`, by row and column.
+    system: Vec<Vec<(usize, C)>>,
+    elimination: Arc<Elimination>,
+    bytes: u128,
+}
+
+#[cfg(feature = "native")]
+impl Default for ResonantFactors {
+    fn default() -> Self {
+        Self::new(FACTOR_CACHE_BYTES)
+    }
+}
+
+#[cfg(feature = "native")]
+impl ResonantFactors {
+    pub(crate) fn new(limit: u128) -> Self {
+        Self {
+            limit,
+            cached: Default::default(),
+            bytes: Default::default(),
+            stats: Default::default(),
+        }
+    }
+
+    /// The work done so far; read by the tests.
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> FactorStats {
+        self.stats.get()
+    }
+
+    fn count(&self, f: impl FnOnce(&mut FactorStats)) {
+        let mut stats = self.stats.get();
+        f(&mut stats);
+        self.stats.set(stats);
+    }
+
+    /// The elimination of `system` solved through `structure`: recorded,
+    /// or recorded now. `None` when an entry is not a finite value of
+    /// exactly the working precision (the solve then takes the allocating
+    /// elimination, as [`reduce`] does).
+    fn elimination<E: Entries + ?Sized>(
+        &self,
+        structure: &Arc<ResonantStructure>,
+        p: Precision,
+        system: &E,
+        shift: &Float,
+        row_order: &[usize],
+        context: &RunContext,
+    ) -> Result<Option<Arc<Elimination>>> {
+        let shift_majorant = low(shift);
+        let loads = |value: &C| {
+            value.re.prec() == p.bits
+                && value.im.prec() == p.bits
+                && value.re.is_finite()
+                && value.im.is_finite()
+        };
+        // The entries of `S[row_order, pivots]`, read in place.
+        let entry = |r: usize, c: usize| system.entry(row_order[r], structure.pivots[c].0);
+        let (rows, cols) = (row_order.len(), structure.pivots.len());
+        {
+            let mut cached = self.cached.borrow_mut();
+            let found = cached.iter().position(|f| {
+                Arc::ptr_eq(&f.structure, structure)
+                    && f.bits == p.bits
+                    && f.shift == shift_majorant
+                    && f.system.len() == rows
+                    && f.system.iter().enumerate().all(|(r, nonzeros)| {
+                        let mut stored = nonzeros.iter().peekable();
+                        (0..cols).all(|c| {
+                            let value = entry(r, c);
+                            if !loads(value) {
+                                return false;
+                            }
+                            match stored.peek() {
+                                Some((column, recorded)) if *column == c => {
+                                    stored.next();
+                                    value == recorded
+                                }
+                                _ => value.re.is_zero() && value.im.is_zero(),
+                            }
+                        })
+                    })
+            });
+            if let Some(index) = found {
+                // The most recently used last.
+                let factored = cached.remove(index);
+                let elimination = factored.elimination.clone();
+                cached.push(factored);
+                self.count(|s| s.hits += 1);
+                return Ok(Some(elimination));
+            }
+        }
+        let a = structure.pivot_system(system, row_order);
+        if !a.iter().flatten().all(loads) {
+            self.count(|s| s.bypassed += 1);
+            return Ok(None);
+        }
+        let m_tight =
+            matrix_majorants(p, &a, shift, |r, c| structure.diagonal(row_order, r, c));
+        let Some(elimination) = Elimination::new(p, &a, m_tight, context) else {
+            self.count(|s| s.bypassed += 1);
+            return Ok(None);
+        };
+        let elimination = Arc::new(elimination?);
+        self.count(|s| s.eliminations += 1);
+        let recorded = a
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .enumerate()
+                    .filter(|(_, value)| !(value.re.is_zero() && value.im.is_zero()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let bytes = elimination.bytes(p)
+            + recorded
+                .iter()
+                .map(|row| row.len() as u128 * (crate::series_limits::complex_bytes(p) + 8) + 24)
+                .sum::<u128>();
+        if bytes > self.limit {
+            return Ok(Some(elimination));
+        }
+        let mut cached = self.cached.borrow_mut();
+        while self.bytes.get() + bytes > self.limit && !cached.is_empty() {
+            let dropped = cached.remove(0);
+            self.bytes.set(self.bytes.get() - dropped.bytes);
+            self.count(|s| s.evicted += 1);
+        }
+        self.bytes.set(self.bytes.get() + bytes);
+        cached.push(Factored {
+            structure: structure.clone(),
+            bits: p.bits,
+            shift: shift_majorant,
+            system: recorded,
+            elimination: elimination.clone(),
+            bytes,
+        });
+        Ok(Some(elimination))
     }
 }
 
@@ -1070,3 +1913,47 @@ fn exact_resonances() -> bool {
     #[cfg(not(test))]
     true
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Whether resonant orders with an exact structure reuse eliminations
+    /// ([`ResonantFactors`]). Off, every column eliminates its system, as
+    /// the reference the reuse is compared with.
+    pub(crate) static FACTORED_RESONANCES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether resonant solves with an exact structure reuse eliminations.
+#[cfg(feature = "native")]
+pub(crate) fn factored_resonances() -> bool {
+    #[cfg(test)]
+    return FACTORED_RESONANCES.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    true
+}
+
+#[cfg(all(test, feature = "native"))]
+thread_local! {
+    /// The work of every [`ResonantFactors`] dropped on this thread.
+    pub(crate) static DROPPED_FACTOR_STATS: std::cell::Cell<FactorStats> = const {
+        std::cell::Cell::new(FactorStats { hits: 0, eliminations: 0, bypassed: 0, evicted: 0 })
+    };
+}
+
+#[cfg(all(test, feature = "native"))]
+impl Drop for ResonantFactors {
+    fn drop(&mut self) {
+        let own = self.stats.get();
+        DROPPED_FACTOR_STATS.with(|total| {
+            let mut sum = total.get();
+            sum.hits += own.hits;
+            sum.eliminations += own.eliminations;
+            sum.bypassed += own.bypassed;
+            sum.evicted += own.evicted;
+            total.set(sum);
+        });
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+#[path = "resonant_factor_tests.rs"]
+mod factor_tests;

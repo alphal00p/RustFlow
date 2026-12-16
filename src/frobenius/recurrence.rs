@@ -144,14 +144,14 @@ pub(super) trait CoefficientDomain {
     /// tight backward scale from the elimination.
     fn solve_resonant(
         &self,
-        _structure: Option<&super::resonant::ResonantStructure>,
+        _structure: Option<&std::sync::Arc<super::resonant::ResonantStructure>>,
         _shift: &Self::Scalar,
-        matrix: Vec<Vec<Self::Scalar>>,
+        matrix: super::resonant::LogCoupled<'_, Self::Scalar>,
         rhs: Vec<Self::Scalar>,
         _rhs_scales: Option<&[Float]>,
         context: &RunContext,
     ) -> Result<(Vec<Self::Scalar>, Option<Vec<Float>>)> {
-        self.solve_singular(matrix, rhs, context)
+        self.solve_singular(matrix.dense(), rhs, context)
             .map(|values| (values, None))
     }
     fn polynomial_rows(
@@ -213,6 +213,11 @@ struct NumericalDomain<'a> {
     /// ([`transform_groups`]), with the number of the terms.
     #[cfg(feature = "native")]
     transform_groups: std::cell::OnceCell<(usize, Vec<TransformGroup>)>,
+    /// The eliminations of the resonant systems this evaluation solved,
+    /// for its further columns ([`super::resonant::ResonantFactors`]),
+    /// dropped with the evaluation.
+    #[cfg(feature = "native")]
+    resonant: super::resonant::ResonantFactors,
 }
 impl CoefficientDomain for NumericalDomain<'_> {
     type Scalar = C;
@@ -425,20 +430,25 @@ impl CoefficientDomain for NumericalDomain<'_> {
     }
     fn solve_resonant(
         &self,
-        structure: Option<&super::resonant::ResonantStructure>,
+        structure: Option<&std::sync::Arc<super::resonant::ResonantStructure>>,
         shift: &C,
-        matrix: Vec<Vec<C>>,
+        matrix: super::resonant::LogCoupled<'_, C>,
         rhs: Vec<C>,
         rhs_scales: Option<&[Float]>,
         context: &RunContext,
     ) -> Result<(Vec<C>, Option<Vec<Float>>)> {
         let shift = self.p.norm(shift);
         let (values, scales) = match structure {
+            // The factored solve reads the system in place.
+            #[cfg(feature = "native")]
+            Some(structure) if super::resonant::factored_resonances() => structure.solve_factored(
+                &self.resonant, self.p, &matrix, &rhs, &shift, rhs_scales, context,
+            )?,
             Some(structure) => structure.solve_with_scales_and_bounds(
-                self.p, &matrix, &rhs, &shift, rhs_scales, context,
+                self.p, &matrix.dense(), &rhs, &shift, rhs_scales, context,
             )?,
             None => super::resonant::solve_any_with_scales_and_bounds(
-                self.p, matrix, rhs, &shift, rhs_scales, context,
+                self.p, matrix.dense(), rhs, &shift, rhs_scales, context,
             )?,
         };
         Ok((values, Some(scales)))
@@ -513,6 +523,8 @@ impl PreparedFrobenius {
             fixed: Default::default(),
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
+            #[cfg(feature = "native")]
+            resonant: Default::default(),
         };
         #[cfg(feature = "native")]
         if domain.fixed_sums
@@ -561,6 +573,8 @@ impl PreparedFrobenius {
             fixed: Default::default(),
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
+            #[cfg(feature = "native")]
+            resonant: Default::default(),
         };
         self.recurrence_normal_visit(
             &domain,
@@ -679,6 +693,8 @@ impl PreparedFrobenius {
             fixed: Default::default(),
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
+            #[cfg(feature = "native")]
+            resonant: Default::default(),
         }
     }
 
@@ -1339,17 +1355,13 @@ fn resonant_next<D: CoefficientDomain>(
             .checked_mul(count)
             .ok_or_else(|| Error::Limit("Frobenius resonant dimension overflow".into()))?;
         domain.preflight_matrix(size)?;
-        let mut system = vec![vec![domain.zero(); size]; size];
-        for l in 0..count {
-            for i in 0..n {
-                for j in 0..n {
-                    system[l * n + i][l * n + j] = m[i][j].clone();
-                }
-                if l + 1 < count {
-                    system[l * n + i][(l + 1) * n + i] = domain.integer((l + 1) as i64);
-                }
-            }
-        }
+        // Read in place by a factored solve, held whole by the others.
+        let system = super::resonant::LogCoupled::new(
+            m,
+            count,
+            |coupling| domain.integer(coupling as i64),
+            domain.zero(),
+        );
         let mut extended = rhs.to_vec();
         extended.resize(count, vec![domain.zero(); n]);
         let flat_scales = rhs_scales.map(|scales| {
@@ -1363,7 +1375,7 @@ fn resonant_next<D: CoefficientDomain>(
             None
         };
         match domain.solve_resonant(
-            exact.as_deref(),
+            exact.as_ref(),
             shift,
             system,
             extended.into_iter().flatten().collect(),

@@ -199,9 +199,9 @@ impl<'a> CoefficientDomain for Watched<'a> {
     }
     fn solve_resonant(
         &self,
-        structure: Option<&super::resonant::ResonantStructure>,
+        structure: Option<&std::sync::Arc<super::resonant::ResonantStructure>>,
         shift: &C,
-        matrix: Vec<Vec<C>>,
+        matrix: super::resonant::LogCoupled<'_, C>,
         rhs: Vec<C>,
         rhs_scales: Option<&[Float]>,
         context: &RunContext,
@@ -282,6 +282,8 @@ fn run(
             fixed: Default::default(),
             #[cfg(feature = "native")]
             transform_groups: Default::default(),
+            #[cfg(feature = "native")]
+            resonant: Default::default(),
         },
         live: &live,
         peak: &peak,

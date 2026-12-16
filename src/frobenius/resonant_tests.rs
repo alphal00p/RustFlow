@@ -9,21 +9,21 @@ use super::resonant::{EXACT_RESONANCES, ResonantStructure, low, solve_any_with_s
 use super::*;
 use crate::algebra::rational_eigen as q;
 
-struct Stream(u64);
+pub(super) struct Stream(pub(super) u64);
 impl Stream {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         self.0 >> 33
     }
-    fn int(&mut self, range: i64) -> i64 {
+    pub(super) fn int(&mut self, range: i64) -> i64 {
         (self.next() % (2 * range as u64 + 1)) as i64 - range
     }
 }
 
-fn int(v: i64) -> Rational {
+pub(super) fn int(v: i64) -> Rational {
     Rational::from(v)
 }
 
@@ -48,7 +48,7 @@ fn inverse(a: &[Vec<Rational>]) -> Vec<Vec<Rational>> {
 /// shears `I + K E` with `K = 10^digits` that couple masters 0 to 2, 1 to 4
 /// and 3 to 5, so conjugated matrices have entries up to about `K^2`
 /// in every row and column, as the residues of sheared normal forms have.
-fn conjugation(s: &mut Stream, n: usize, digits: u32) -> (Vec<Vec<Rational>>, Vec<Vec<Rational>>) {
+pub(super) fn conjugation(s: &mut Stream, n: usize, digits: u32) -> (Vec<Vec<Rational>>, Vec<Vec<Rational>>) {
     let random = loop {
         let t = (0..n)
             .map(|_| (0..n).map(|_| int(s.int(4))).collect::<Vec<_>>())
@@ -72,7 +72,7 @@ fn conjugation(s: &mut Stream, n: usize, digits: u32) -> (Vec<Vec<Rational>>, Ve
 /// A residue with the exponents `-1/3` (a Jordan block of two), `2/3`,
 /// `5/3` (a Jordan block of two) and `1/7`: resonances at orders 1 and 2
 /// whose solves need logarithms, conjugated by `t`.
-fn residue_of(t: &(Vec<Vec<Rational>>, Vec<Vec<Rational>>)) -> Vec<Vec<Rational>> {
+pub(super) fn residue_of(t: &(Vec<Vec<Rational>>, Vec<Vec<Rational>>)) -> Vec<Vec<Rational>> {
     let third = |k: i64| Rational::from((k, 3));
     let n = 6;
     let mut d = vec![vec![int(0); n]; n];
@@ -94,10 +94,10 @@ fn residue_of(t: &(Vec<Vec<Rational>>, Vec<Vec<Rational>>)) -> Vec<Vec<Rational>
     q::matmul(&q::matmul(&t.0, &d), &t.1)
 }
 
-fn residue(s: &mut Stream, digits: u32) -> Vec<Vec<Rational>> {
+pub(super) fn residue(s: &mut Stream, digits: u32) -> Vec<Vec<Rational>> {
     residue_of(&conjugation(s, 6, digits))
 }
-fn shifted(r: &[Vec<Rational>], shift: &Rational) -> Vec<Vec<Rational>> {
+pub(super) fn shifted(r: &[Vec<Rational>], shift: &Rational) -> Vec<Vec<Rational>> {
     r.iter()
         .enumerate()
         .map(|(i, row)| {
@@ -110,7 +110,7 @@ fn shifted(r: &[Vec<Rational>], shift: &Rational) -> Vec<Vec<Rational>> {
 }
 
 /// `S(m, count)`, exactly.
-fn coupled(m: &[Vec<Rational>], count: usize) -> Vec<Vec<Rational>> {
+pub(super) fn coupled(m: &[Vec<Rational>], count: usize) -> Vec<Vec<Rational>> {
     let n = m.len();
     let size = n * count;
     let mut s = vec![vec![int(0); size]; size];
@@ -129,7 +129,7 @@ fn coupled(m: &[Vec<Rational>], count: usize) -> Vec<Vec<Rational>> {
 
 /// The solution of `s x = b` with the unknowns without a pivot zero, or
 /// `None` when `b` is inconsistent: the reduced row echelon form of `[s b]`.
-fn exact_solution(s: &[Vec<Rational>], b: &[Rational]) -> Option<Vec<Rational>> {
+pub(super) fn exact_solution(s: &[Vec<Rational>], b: &[Rational]) -> Option<Vec<Rational>> {
     let size = s.len();
     let augmented = s
         .iter()
@@ -151,7 +151,7 @@ fn exact_solution(s: &[Vec<Rational>], b: &[Rational]) -> Option<Vec<Rational>> 
     Some(x)
 }
 
-fn rounded(p: Precision, a: &[Vec<Rational>]) -> Vec<Vec<C>> {
+pub(super) fn rounded(p: Precision, a: &[Vec<Rational>]) -> Vec<Vec<C>> {
     a.iter()
         .map(|row| row.iter().map(|v| p.rational(v)).collect())
         .collect()
@@ -204,7 +204,7 @@ fn former(p: Precision, mut a: Vec<Vec<C>>, mut b: Vec<C>) -> Option<Vec<C>> {
 
 /// Digits of agreement of `x` with the exact `expected`, relative to the
 /// largest magnitude of `expected`.
-fn agreement(p: Precision, x: &[C], expected: &[Rational]) -> f64 {
+pub(super) fn agreement(p: Precision, x: &[C], expected: &[Rational]) -> f64 {
     let scale = expected
         .iter()
         .map(|v| p.norm(&p.rational(v)))
