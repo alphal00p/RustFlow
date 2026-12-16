@@ -309,10 +309,11 @@ above 64 MiB only within its transport's admission, so transports outside a
 fit keep that limit and build the complete residual beyond it). Each such
 phase reserves an estimate of its working set before it allocates and
 returns it when it ends. A phase whose estimate does not fit next to the
-running ones waits, in arrival order, and helps with leaf searches other
-workers offer meanwhile; once no admitted phase runs, the oldest waiter
-starts whatever its estimate, so a phase larger than the whole budget runs
-alone. Admission only decides when a phase runs: every phase computes the
+running ones waits, and helps with leaf searches other workers offer
+meanwhile. Waiters start in order: those of workers whose work is under way
+and keeps memory charged (see below) first, then the others, each in
+arrival order; once no admitted phase runs, the first waiter starts
+whatever its estimate, so a phase larger than the whole budget runs alone. Admission only decides when a phase runs: every phase computes the
 same values whenever it runs, and a fit's results do not depend on the
 budget.
 
@@ -377,7 +378,11 @@ about the budget: admissions nested in another, and charges, may go past it
 reaches the budget by itself, no estimate fits next to it and the governed
 phases run one at a time, each starting when no other runs: a budget far
 below what a fit's flows keep costs wall time, never values, and shows only
-in the waits of the progress line. On the 16-worker D186
+in the waits of the progress line. Work under way goes first so that new
+work cannot bring this about: D0471's sixteen 142-master flows, admitted in
+arrival order, each took its endpoint stream and then waited for its refined
+basis with its prefix and digest charged, until those charges alone filled
+the budget (the progress line counts the admissions queued ahead). On the 16-worker D186
 and D187 fits the memory outside the governed phases sets the peak, and
 budgets from 256 MiB to unlimited give the same peak within the run-to-run
 spread; smaller budgets only add waiting.

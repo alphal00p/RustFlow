@@ -10,12 +10,13 @@
 //!
 //! A phase [`admits`](Governor::admit) its estimated working set before it
 //! allocates and returns it when its [`Reservation`] is dropped. When the
-//! budget is exhausted the worker waits in arrival order, helping meanwhile
-//! with work offered on the fit's board (leaf searches of graph builds,
-//! parallel parts of replays), and is admitted once its estimate fits next
-//! to those admitted. A helping waiter looks at its admission again between
-//! two offered items whenever the governor's state has changed, so a freed
-//! budget is taken at most one item later, not when the offered work ends.
+//! budget is exhausted the worker waits its turn (see the rules below),
+//! helping meanwhile with work offered on the fit's board (leaf searches of
+//! graph builds, parallel parts of replays), and is admitted once its
+//! estimate fits next to those admitted. A helping waiter looks at its
+//! admission again between two offered items whenever the governor's state
+//! has changed, so a freed budget is taken at most one item later, not when
+//! the offered work ends.
 //! Admission only decides when a phase runs, never what
 //! it computes: every phase that takes a reservation computes the same
 //! values whenever it runs.
@@ -30,11 +31,15 @@
 //!   waits for one, is admitted at once (its estimate is still counted).
 //!   Admissions therefore never wait inside one another, and offered work
 //!   never waits for a reservation of the thread that runs it.
-//! - The oldest waiter is admitted once its estimate fits, or once no
-//!   admitted phase runs, whatever the budget holds otherwise. A request
-//!   larger than the budget thus runs alone, and memory that is
-//!   [charged](Governor::charge) (held across work that may wait, and never
-//!   waiting itself) cannot stall the queue.
+//! - Waiters are admitted in order: those whose threads hold a charge
+//!   (work under way, whose kept memory is returned only once it goes on)
+//!   before the others, each in arrival order. The first waiter is
+//!   admitted once its estimate fits, or once no admitted phase runs,
+//!   whatever the budget holds otherwise. A request larger than the budget
+//!   thus runs alone, and memory that is [charged](Governor::charge) (held
+//!   across work that may wait, and never waiting itself) cannot stall the
+//!   queue; nor can new work fill the budget while work under way waits
+//!   with what it keeps.
 //! - A waiter that is cancelled, or unwinds, leaves the queue; the next one
 //!   is woken. A reservation returns its bytes when dropped, on every path
 //!   and on the thread that took it.
@@ -242,11 +247,25 @@ thread_local! {
     static TRANSPORT: Cell<usize> = const { Cell::new(0) };
     /// Whether this thread is helping with offered work while it waits.
     static HELPING: Cell<usize> = const { Cell::new(0) };
+    /// Charges this thread holds ([`Reservation::into_charge`],
+    /// [`Governor::charge`]): memory its unfinished work keeps.
+    static CHARGED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether an admission on this thread is granted at once.
 fn nested() -> bool {
     HELD.with(Cell::get) > 0 || HELPING.with(Cell::get) > 0
+}
+
+/// Whether this thread holds a charge: work under way whose memory is
+/// returned only once it goes on (see [`Governor::admit`]).
+fn finishing() -> bool {
+    CHARGED.with(Cell::get) > 0
+}
+
+/// Count a charge this thread takes (`true`) or returns.
+fn track_charge(taken: bool) {
+    CHARGED.with(|count| count.set(if taken { count.get() + 1 } else { count.get() - 1 }));
 }
 
 /// Whether this thread holds an admission, or helps with offered work
@@ -295,6 +314,9 @@ pub(crate) struct GovernorStats {
     pub(crate) nested: usize,
     /// Charges taken.
     pub(crate) charges: usize,
+    /// Admissions queued ahead of earlier waiters, by threads that hold a
+    /// charge ([`Governor::admit`]).
+    pub(crate) ahead: usize,
     /// Admissions that pushed the reserved bytes past the budget: alone,
     /// nested, or next to charges.
     pub(crate) overdrafts: usize,
@@ -319,8 +341,10 @@ struct State {
     charged: u128,
     /// Admissions that waited or could have (not nested), running now.
     running: usize,
-    /// Tickets of the waiting admissions, oldest first.
-    queue: VecDeque<u64>,
+    /// Tickets of the waiting admissions in the order they are admitted,
+    /// each with whether its thread holds a charge: those first, then the
+    /// others, each oldest first.
+    queue: VecDeque<(u64, bool)>,
     next: u64,
     stats: GovernorStats,
 }
@@ -451,7 +475,8 @@ impl Governor {
 
     /// Whether `ticket`'s admission of `bytes` may start now.
     fn ready(&self, state: &State, ticket: u64, bytes: usize) -> bool {
-        state.queue.front() == Some(&ticket) && (state.running == 0 || state.fits(bytes, self.budget))
+        state.queue.front().map(|&(front, _)| front) == Some(ticket)
+            && (state.running == 0 || state.fits(bytes, self.budget))
     }
 
     /// Whether [`Self::admit`] of `bytes` would start without waiting,
@@ -460,14 +485,27 @@ impl Governor {
         if self.budget == 0 || nested() {
             return true;
         }
+        let finishing = finishing();
         let state = self.lock();
-        state.queue.is_empty() && (state.running == 0 || state.fits(bytes, self.budget))
+        state.queue.iter().all(|&(_, ahead)| finishing && !ahead)
+            && (state.running == 0 || state.fits(bytes, self.budget))
     }
 
     /// Admit `phase` with the working set `bytes` estimates (re-read under
     /// the governor's lock whenever admission is checked, so it may follow
     /// what changes while it waits). See the module notes for when it
     /// waits. A cancelled waiter returns [`Error::Cancelled`].
+    ///
+    /// A thread that holds a charge is queued ahead of the waiters that
+    /// hold none (after those that hold one): its work is under way, and
+    /// what it keeps is returned only once that work goes on. Admitted in
+    /// arrival order, D0471's sixteen 142-master flows each took their
+    /// endpoint stream and then waited, keeping their streamed prefix and
+    /// digest charged, for the refined basis the stream's projection
+    /// asked for: fifteen such charges left room for one phase at a time,
+    /// and the last refinements had not started when the fit's 1,800 s
+    /// ended. Work under way first, a flow that has its stream refines and
+    /// ends before another stream starts.
     pub(crate) fn admit(
         self: &Arc<Self>,
         phase: Phase,
@@ -483,17 +521,30 @@ impl Governor {
             drop(state);
             return Ok(Reservation::new(self.clone(), phase, bytes, false, false, true));
         }
+        let finishing = finishing();
         let mut state = self.lock();
         let ticket = state.next;
         state.next += 1;
-        state.queue.push_back(ticket);
+        if finishing {
+            let place = state
+                .queue
+                .iter()
+                .position(|&(_, ahead)| !ahead)
+                .unwrap_or(state.queue.len());
+            if place < state.queue.len() {
+                state.stats.ahead += 1;
+            }
+            state.queue.insert(place, (ticket, true));
+        } else {
+            state.queue.push_back((ticket, false));
+        }
         drop(state);
         // Leaves the queue if the waiter is cancelled or unwinds.
         struct Ticket<'a>(&'a Governor, Option<u64>);
         impl Drop for Ticket<'_> {
             fn drop(&mut self) {
                 if let Some(ticket) = self.1 {
-                    self.0.lock().queue.retain(|t| *t != ticket);
+                    self.0.lock().queue.retain(|&(t, _)| t != ticket);
                     self.0.wake();
                 }
             }
@@ -526,9 +577,25 @@ impl Governor {
             stats.waits[phase.index()] += 1;
             stats.wait_seconds[phase.index()] += started.elapsed().as_secs_f64();
         }
+        // What the admission found (the opt-in transport trace only).
+        let found = waited.then(|| (state.reserved, state.charged, state.running, state.queue.len()));
         drop(state);
         // The next waiter may fit too.
         self.wake();
+        if let Some((reserved, charged, running, queued)) = found {
+            crate::ode::transport_trace::record("governor_wait", || {
+                serde_json::json!({
+                    "phase": phase.name(),
+                    "bytes": cost.get(),
+                    "seconds": started.elapsed().as_secs_f64(),
+                    "finishing": finishing,
+                    "reserved": reserved.to_string(),
+                    "charged": charged.to_string(),
+                    "running": running,
+                    "queued": queued,
+                })
+            });
+        }
         Ok(Reservation::new(self.clone(), phase, cost.get(), true, waited, true))
     }
 
@@ -583,6 +650,7 @@ impl Governor {
         // A charge does not make this thread's later admissions immediate.
         let mut charge = Reservation::new(self.clone(), phase, bytes, false, false, false);
         charge.charged = true;
+        track_charge(true);
         charge
     }
 
@@ -708,6 +776,9 @@ impl Reservation {
             }
             state.stats.charges += 1;
         }
+        if !self.charged {
+            track_charge(true);
+        }
         self.charged = true;
         if self.held {
             HELD.with(|held| held.set(held.get() - 1));
@@ -748,6 +819,9 @@ impl Drop for Reservation {
         if self.held {
             HELD.with(|held| held.set(held.get() - 1));
             track_transport(self.phase, self.bytes, false);
+        }
+        if self.charged {
+            track_charge(false);
         }
         self.governor.release(self.bytes, self.running, self.charged);
     }
@@ -928,6 +1002,7 @@ impl GovernorStats {
         }
         out.nested -= earlier.nested;
         out.charges -= earlier.charges;
+        out.ahead -= earlier.ahead;
         out.overdrafts -= earlier.overdrafts;
         out
     }
@@ -981,13 +1056,18 @@ impl Ledger {
             .map(|phase| format!("{} {:.1}", phase.name(), mib(stats.largest[phase.index()])))
             .collect::<Vec<_>>();
         Some(format!(
-            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}; at most {:.0} MiB reserved ({:.0} MiB charged) and {} phases admitted at once; {} admissions over the budget; largest estimates (MiB): {}",
+            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}{}; at most {:.0} MiB reserved ({:.0} MiB charged) and {} phases admitted at once; {} admissions over the budget; largest estimates (MiB): {}",
             mib(self.governor.budget()),
             stats.waits.iter().sum::<usize>(),
             if waited.is_empty() {
                 String::new()
             } else {
                 format!(" ({})", waited.join(", "))
+            },
+            if stats.ahead == 0 {
+                String::new()
+            } else {
+                format!(", {} queued ahead to finish work under way", stats.ahead)
             },
             mib(stats.peak_reserved),
             mib(stats.peak_charged),

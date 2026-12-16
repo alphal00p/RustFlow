@@ -270,6 +270,49 @@ fn waiters_are_admitted_in_arrival_order() {
     assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4, 5]);
 }
 
+/// Work under way goes first: waiters whose threads hold a charge are
+/// admitted before earlier waiters that hold none, each kind in arrival
+/// order (D0471's endpoint flows, which waited for their refined bases with
+/// their streamed digests charged while new streams took the budget).
+#[test]
+fn work_under_way_is_admitted_before_new_work() {
+    let governor = Arc::new(Governor::new(100, None));
+    let first = governor.admit(Phase::Replay, || 100, &token()).unwrap();
+    let order = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for (k, under_way) in [(0, false), (1, false), (2, true), (3, true)] {
+            until(|| governor.lock().queue.len() == k);
+            let (governor, order) = (&governor, &order);
+            scope.spawn(move || {
+                let kept = under_way.then(|| governor.charge(Phase::FrobeniusStream, 1));
+                assert_eq!(finishing(), under_way);
+                let held = governor.admit(Phase::Replay, || 90, &token()).unwrap();
+                order.lock().unwrap().push(k);
+                std::thread::sleep(Duration::from_millis(2));
+                drop(held);
+                drop(kept);
+                assert!(!finishing());
+            });
+        }
+        until(|| governor.lock().queue.len() == 4);
+        assert_eq!(
+            governor.lock().queue.iter().map(|&(_, ahead)| ahead).collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
+        drop(first);
+    });
+    assert_eq!(*order.lock().unwrap(), vec![2, 3, 0, 1]);
+    assert_eq!(governor.stats().ahead, 2);
+    assert_eq!(governor.reserved(), 0);
+    // A kept admission is work under way too, until it is returned.
+    let kept = governor.admit(Phase::FrobeniusStream, || 10, &token()).unwrap();
+    assert!(!finishing());
+    let kept = kept.into_charge();
+    assert!(finishing());
+    drop(kept);
+    assert!(!finishing());
+}
+
 /// A small request that would fit does not pass a larger one waiting
 /// ahead of it, which would otherwise starve.
 #[test]
