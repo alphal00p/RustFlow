@@ -733,7 +733,9 @@ The reconstruction is admitted through the fit's memory governor. Its pass
 buffers and one dense lane accumulator per worker are admitted up front, the
 samples as the grid grows. It holds at most one prime's grid. The workers are
 capped so that this stays within 90% of the least of the fit's explicit
-memory budget, the process's cgroup limit and the machine's memory. It checks
+memory budget and the memory the process may use (the governor's ceiling:
+the cgroup limits, v2 or v1, of its cgroup and every ancestor, and the
+machine's memory). It checks
 for cancellation in every chunk of rows, route rows, samples, reconstructed
 functions and factored denominators. A taken reconstruction prints:
 

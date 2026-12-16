@@ -3012,47 +3012,27 @@ fn add_monomial(m: Mont, sum: &mut Lane, fixed: u64, params: &[(u8, u16)], pw: &
 // ---------------------------------------------------------------------------
 // Memory.
 
+/// The process's resident set ([`crate::allocator::resident_bytes`]), 0
+/// where the platform does not report it.
 fn rss_bytes() -> usize {
-    std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<usize>().ok()))
-        .map_or(0, |pages| pages * 4096)
+    crate::allocator::resident_bytes().unwrap_or(0)
 }
 
-/// The tightest `memory.max` of this process's cgroup (v2) and its parents.
-fn cgroup_limit() -> Option<usize> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = text.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    let mut dir = root.join(path.trim().trim_start_matches('/'));
-    let mut best: Option<usize> = None;
-    loop {
-        if let Ok(v) = std::fs::read_to_string(dir.join("memory.max"))
-            && let Ok(n) = v.trim().parse::<usize>()
-        {
-            best = Some(best.map_or(n, |b| b.min(n)));
-        }
-        if dir == root || !dir.pop() || !dir.starts_with(root) {
-            break;
-        }
-    }
-    best
-}
-
-fn mem_total() -> Option<usize> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    line.split_whitespace().nth(1)?.parse::<usize>().ok().map(|kb| kb * 1024)
-}
-
-/// What this process may hold: the fit's explicit memory budget (0: none),
-/// its cgroup's limit and the machine's memory, whichever is least.
+/// What this process may hold: the fit's explicit memory budget (0: none)
+/// and the memory the process may use ([`crate::governor::memory_ceiling`]:
+/// the cgroup limits, v2 or v1, of its cgroup and every ancestor, and the
+/// machine's memory), whichever is least. Review E5 L5: this module read
+/// the cgroup v2 limits and `MemTotal` itself before, without the v1
+/// controller.
 fn memory_ceiling(budget: usize) -> usize {
-    let mut ceiling = if budget > 0 { budget } else { usize::MAX };
-    for limit in [cgroup_limit(), mem_total()].into_iter().flatten() {
-        ceiling = ceiling.min(limit);
-    }
-    ceiling
+    ceiling_within(budget, crate::governor::memory_ceiling())
+}
+
+/// [`memory_ceiling`] for the process ceiling `process` (`None`: none can
+/// be read).
+fn ceiling_within(budget: usize, process: Option<u64>) -> usize {
+    let budget = if budget > 0 { budget } else { usize::MAX };
+    process.map_or(budget, |bytes| budget.min(usize::try_from(bytes).unwrap_or(usize::MAX)))
 }
 
 fn gb(bytes: f64) -> f64 {
@@ -6393,6 +6373,27 @@ mod tests {
             thiele_only: false,
         };
         assert_eq!(points_for(&one, true), (12 + 6 + 2 * LANES, 0, 0.0));
+    }
+
+    /// Review E5 L5: the reconstruction's memory ceiling is the governor's
+    /// (the cgroup limits, v2 or v1, of the process's cgroup and every
+    /// ancestor, and the machine's memory) within the fit's budget.
+    #[test]
+    fn the_memory_ceiling_is_the_governors_within_the_fits_budget() {
+        let gib = 1usize << 30;
+        assert_eq!(ceiling_within(0, None), usize::MAX);
+        assert_eq!(ceiling_within(0, Some(28_000_000_000)), 28_000_000_000);
+        assert_eq!(ceiling_within(2 * gib, Some(28_000_000_000)), 2 * gib);
+        assert_eq!(ceiling_within(64 * gib, Some(28_000_000_000)), 28_000_000_000);
+        assert_eq!(ceiling_within(2 * gib, None), 2 * gib);
+        assert_eq!(ceiling_within(0, Some(u64::MAX)), usize::try_from(u64::MAX).unwrap_or(usize::MAX));
+        let process = crate::governor::memory_ceiling();
+        let expected = process.map_or(usize::MAX, |bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+        assert_eq!(memory_ceiling(0), expected);
+        assert_eq!(memory_ceiling(1), 1);
+        assert_eq!(memory_ceiling(usize::MAX), expected);
+        // The resident set comes from the allocator's one reader.
+        assert_eq!(rss_bytes() > 0, crate::allocator::resident_bytes().is_some_and(|bytes| bytes > 0));
     }
 
     /// A target without a nonzero coefficient is the rule `target = 0`; a
