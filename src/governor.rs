@@ -586,6 +586,27 @@ impl Governor {
         charge
     }
 
+    /// Charge `bytes` for work a spare worker may take on for another
+    /// thread, if an admission of them would start now without waiting
+    /// next to what is reserved (decided under the same lock as the charge):
+    /// `None` leaves the work to the thread that needs it. Never waits. The
+    /// charge may move to another thread with the work's result.
+    pub(crate) fn try_charge(self: &Arc<Self>, phase: Phase, bytes: usize) -> Option<Charge> {
+        let mut state = self.lock();
+        if self.budget != 0 && !(state.queue.is_empty() && state.fits(bytes, self.budget)) {
+            return None;
+        }
+        state.charged += bytes as u128;
+        state.take(phase, bytes, self.budget, false);
+        state.stats.charges += 1;
+        drop(state);
+        Some(Charge {
+            governor: self.clone(),
+            phase,
+            bytes,
+        })
+    }
+
     fn release(&self, bytes: usize, running: bool, charged: bool) {
         let mut state = self.lock();
         debug_assert!(state.reserved >= bytes as u128 && state.running >= usize::from(running));
@@ -729,6 +750,44 @@ impl Drop for Reservation {
             track_transport(self.phase, self.bytes, false);
         }
         self.governor.release(self.bytes, self.running, self.charged);
+    }
+}
+
+/// Bytes charged for work a spare worker took on for another thread
+/// ([`Governor::try_charge`]), returned when dropped. Unlike a
+/// [`Reservation`] it touches no thread's admissions, so it may move
+/// between threads with what it covers.
+pub(crate) struct Charge {
+    governor: Arc<Governor>,
+    phase: Phase,
+    bytes: usize,
+}
+
+impl Charge {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Replace the charged bytes with `bytes` (what is held now); never
+    /// waits.
+    pub(crate) fn resize(&mut self, bytes: usize) {
+        let mut state = self.governor.lock();
+        state.reserved = state.reserved - self.bytes as u128 + bytes as u128;
+        state.charged = state.charged - self.bytes as u128 + bytes as u128;
+        state.note_largest(self.phase, bytes);
+        state.note_peak();
+        drop(state);
+        let shrunk = bytes < self.bytes;
+        self.bytes = bytes;
+        if shrunk {
+            self.governor.wake();
+        }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.governor.release(self.bytes, false, true);
     }
 }
 

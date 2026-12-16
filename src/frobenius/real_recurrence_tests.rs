@@ -533,3 +533,300 @@ fn real_resonant_elimination_rejects_decoupled_inconsistency_under_large_rhs_row
         "expected InsufficientPrecision without per-row scales, got {res_no_scales:?}"
     );
 }
+
+/// Every call a stream makes on its sink, in order: real orders by their
+/// words, complex orders by their values, finished columns and restarts.
+/// With `cancel`, it cancels the token after that many calls.
+#[derive(Default)]
+struct Calls {
+    calls: Vec<String>,
+    cancel: Option<(usize, crate::CancellationToken)>,
+}
+
+impl Calls {
+    fn push(&mut self, call: String) {
+        self.calls.push(call);
+        if let Some((after, token)) = &self.cancel
+            && self.calls.len() == *after
+        {
+            token.cancel();
+        }
+    }
+}
+
+impl crate::frobenius::stream::BasisSink for Calls {
+    fn order(&mut self, column: usize, k: usize, rows: &[Vec<C>]) -> Result<()> {
+        let values = rows
+            .iter()
+            .flatten()
+            .map(|v| format!("{:?}/{:?}", v.re, v.im))
+            .collect::<Vec<_>>();
+        self.push(format!("order {column} {k} {values:?}"));
+        Ok(())
+    }
+
+    fn column(&mut self, column: usize) -> Result<()> {
+        self.push(format!("column {column}"));
+        Ok(())
+    }
+
+    fn restart(&mut self) -> bool {
+        self.push("restart".into());
+        true
+    }
+
+    fn real_order(&mut self, column: usize, k: usize, rows: &RealRows<'_>) -> Result<()> {
+        self.push(format!(
+            "real {column} {k} {} {} {:?}",
+            rows.bits(),
+            rows.logs(),
+            rows.words()
+        ));
+        Ok(())
+    }
+}
+
+/// A board whose `helpers` pool threads only help.
+fn lane_board(
+    helpers: usize,
+) -> (
+    std::sync::Arc<crate::native::parallel::Board>,
+    std::sync::Arc<rayon::ThreadPool>,
+) {
+    let pool = std::sync::Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(helpers)
+            .build()
+            .expect("a helper pool"),
+    );
+    let board = std::sync::Arc::new(crate::native::parallel::Board::default());
+    board.attach_pool(&pool);
+    (board, pool)
+}
+
+/// Run `f` with eigenspaces of any system offered to `board`.
+fn with_lanes<T>(board: &std::sync::Arc<crate::native::parallel::Board>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            hooks::LANE_BOARD.with(|b| *b.borrow_mut() = None);
+            hooks::LANE_MIN_COMPONENTS.with(|m| m.set(None));
+        }
+    }
+    hooks::LANE_BOARD.with(|b| *b.borrow_mut() = Some(board.clone()));
+    hooks::LANE_MIN_COMPONENTS.with(|m| m.set(Some(0)));
+    let _reset = Reset;
+    f()
+}
+
+fn replayed() -> usize {
+    hooks::LANES_REPLAYED.with(std::cell::Cell::get)
+}
+
+/// A system of `simple` eigenspaces of one column each, whose exponents
+/// `i / 37` lie no whole number apart, coupled by a regular part so that
+/// every order reads the earlier ones; then `1`, resonant with `0 / 37`, a
+/// double exponent `1/2` (an eigenspace of two leading vectors) and `5/2`,
+/// resonant with it.
+fn lane_system(simple: usize) -> DifferentialSystem {
+    let n = simple + 4;
+    let x = "frobenius_lanes::x";
+    let exponent = |i: usize| -> String {
+        if i < simple {
+            format!("{i}/37")
+        } else {
+            ["1", "1/2", "1/2", "5/2"][i - simple].into()
+        }
+    };
+    let mut matrix = vec![vec![Atom::num(0); n]; n];
+    for i in 0..n {
+        matrix[i][i] = parse!(&format!("({})/{x} + 1/({x} - 3)", exponent(i)));
+        matrix[i][(i + 1) % n] = parse!(&format!("{}/({x} - 2)", i % 5 + 1));
+        matrix[i][(i + 7) % n] = parse!(&format!("1/({} - {x})", i % 3 + 4));
+    }
+    DifferentialSystem {
+        variable: symbol!("frobenius_lanes::x"),
+        matrix,
+    }
+}
+
+/// The sink's calls of a stream of `prepared` at `values`, `None` if the
+/// basis does not stream; with `cancel`, cancelled after that many calls.
+fn stream_calls(
+    prepared: &PreparedFrobenius,
+    p: Precision,
+    values: &ahash::HashMap<Atom, C>,
+    order: usize,
+    context: &RunContext,
+    cancel: Option<usize>,
+) -> Result<Option<Vec<String>>> {
+    let Some(stream) = prepared.stream(p, values, order, context)? else {
+        return Ok(None);
+    };
+    let mut calls = Calls {
+        calls: Vec::new(),
+        cancel: cancel.map(|after| (after, context.cancellation.clone())),
+    };
+    stream.run(&mut calls)?;
+    Ok(Some(calls.calls))
+}
+
+/// Eigenspaces that spare workers evaluate ahead reach the sink exactly as
+/// the serial recurrence hands them on: the same bases bit for bit, the
+/// same sequence of calls (fixed-width words included) and the same errors,
+/// on systems with stepped and resonant eigenspaces of several leading
+/// vectors, on the exact resonant structures, on the MPFR resonant solve,
+/// and through a restart.
+#[test]
+fn eigenspaces_evaluated_ahead_reach_the_sink_bit_for_bit() -> Result<()> {
+    let context = RunContext::default();
+    let p = Precision::decimal(60)?;
+    let order = 24;
+    let (board, _pool) = lane_board(4);
+    let before = replayed();
+    let mut systems = systems();
+    systems.push((lane_system(20), None));
+    let mut compared = 0;
+    for (index, (system, parameter)) in systems.into_iter().enumerate() {
+        let prepared = system.prepare_frobenius(&context)?;
+        for values in samples(parameter, p) {
+            for (variant, mpfr_resonance, range_at) in
+                [("", false, None), (" (MPFR resonances)", true, None), (" (restarted)", false, Some(3))]
+            {
+                let label = format!("system {index}{variant}, {values:?}");
+                hooks::MPFR_RESONANCE.with(|on| on.set(mpfr_resonance));
+                hooks::RANGE_AT.with(|at| at.set(range_at));
+                let serial = prepared.evaluate_with_fixed_sums(p, &values, order, &context);
+                let ahead =
+                    with_lanes(&board, || prepared.evaluate_with_fixed_sums(p, &values, order, &context));
+                match (&serial, &ahead) {
+                    (Ok(a), Ok(b)) => assert!(same_basis(a, b), "{label}"),
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{label}"),
+                    _ => panic!("{label}: lanes changed the outcome"),
+                }
+                let serial = stream_calls(&prepared, p, &values, order, &context, None);
+                let ahead = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, None));
+                hooks::MPFR_RESONANCE.with(|on| on.set(false));
+                hooks::RANGE_AT.with(|at| at.set(None));
+                match (serial, ahead) {
+                    (Ok(a), Ok(b)) => assert!(a == b, "{label}: the stream's calls"),
+                    (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{label}"),
+                    _ => panic!("{label}: lanes changed a stream's outcome"),
+                }
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 10);
+    assert!(replayed() > before + 20, "helpers evaluated eigenspaces ahead");
+    Ok(())
+}
+
+/// A context whose fit has a governor of `budget` bytes.
+fn governed(budget: usize) -> (std::sync::Arc<crate::reduction::SymbolicDags>, RunContext) {
+    let dags = crate::reduction::SymbolicDags::for_workers(
+        2,
+        crate::MemoryBudget {
+            bytes: budget,
+            source: crate::MemoryBudgetSource::Request,
+        },
+    );
+    let context = RunContext::default().with_symbolic_dags(&dags);
+    (dags, context)
+}
+
+/// Helpers take an eigenspace only while the fit's governor has room for
+/// it, charge what they hold until it is handed on, and return every byte;
+/// without room this thread evaluates every eigenspace itself.
+#[test]
+fn eigenspaces_are_evaluated_ahead_only_within_the_governors_budget() -> Result<()> {
+    let p = Precision::decimal(60)?;
+    let order = 24;
+    let (board, _pool) = lane_board(4);
+    let (dags, context) = governed(1 << 30);
+    let governor = dags.governor().clone();
+    let prepared = lane_system(20).prepare_frobenius(&context)?;
+    let values = ahash::HashMap::default();
+    let serial = stream_calls(&prepared, p, &values, order, &RunContext::default(), None)?;
+    let before = (replayed(), governor.stats().charges);
+    let ahead = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, None))?;
+    assert_eq!(serial, ahead);
+    assert!(replayed() > before.0, "helpers evaluated eigenspaces ahead");
+    assert!(governor.stats().charges > before.1, "their recordings were charged");
+    assert_eq!(governor.reserved(), 0);
+    // The whole budget admitted elsewhere: no room for any helper.
+    let full = governor
+        .admit(
+            crate::governor::Phase::FrobeniusStream,
+            || 1 << 30,
+            &context.cancellation,
+        )
+        .unwrap()
+        .into_charge();
+    let before = replayed();
+    let alone = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, None))?;
+    assert_eq!(serial, alone);
+    assert_eq!(replayed(), before, "no helper took an eigenspace");
+    drop(full);
+    assert_eq!(governor.reserved(), 0);
+    Ok(())
+}
+
+/// A cancellation while helpers evaluate ahead ends the evaluation with the
+/// cancellation, hands nothing on past it, returns every byte and leaves
+/// the board to the next evaluation.
+#[test]
+fn a_cancelled_evaluation_stops_its_helpers() -> Result<()> {
+    let p = Precision::decimal(60)?;
+    let order = 24;
+    let (board, _pool) = lane_board(4);
+    let prepared = lane_system(20).prepare_frobenius(&RunContext::default())?;
+    let values = ahash::HashMap::default();
+    let serial = stream_calls(&prepared, p, &values, order, &RunContext::default(), None)?
+        .expect("the basis streams");
+    // Each a call some cancellation check follows (the last calls of a
+    // stream may follow the last check).
+    for after in [1, serial.len() / 3, serial.len() / 2] {
+        let (dags, context) = governed(1 << 30);
+        let outcome = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, Some(after)));
+        let error = outcome.expect_err("cancelled");
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+        assert_eq!(dags.governor().reserved(), 0);
+    }
+    let again = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &RunContext::default(), None))?;
+    assert_eq!(again.as_ref(), Some(&serial));
+    Ok(())
+}
+
+/// A panic in an eigenspace, on a helper or on this thread, resumes on this
+/// thread when it reaches that eigenspace, with every byte returned and
+/// the board left to the next evaluation.
+#[test]
+fn a_panicking_eigenspace_resumes_on_the_evaluating_thread() -> Result<()> {
+    let p = Precision::decimal(60)?;
+    let order = 24;
+    let (board, _pool) = lane_board(4);
+    let prepared = lane_system(20).prepare_frobenius(&RunContext::default())?;
+    let values = ahash::HashMap::default();
+    let serial = stream_calls(&prepared, p, &values, order, &RunContext::default(), None)?;
+    let count = prepared.eigenspaces.len();
+    for at in [0, 1, count / 2, count - 1] {
+        let (dags, context) = governed(1 << 30);
+        hooks::PANIC_AT.with(|panic| panic.set(Some(at)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, None))
+        }));
+        hooks::PANIC_AT.with(|panic| panic.set(None));
+        let panic = outcome.expect_err("the eigenspace's panic resumes");
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|m| m.to_string()))
+            .unwrap_or_default();
+        assert_eq!(message, format!("eigenspace {at} panicked"));
+        assert_eq!(dags.governor().reserved(), 0);
+    }
+    let again = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &RunContext::default(), None))?;
+    assert_eq!(again, serial);
+    Ok(())
+}

@@ -870,19 +870,82 @@ fn recurrence<const L: usize, const A: usize>(
     context: &RunContext,
     sink: &mut dyn BasisSink,
 ) -> std::result::Result<(), Stop> {
-    let p = domain.p;
     let n = setup.n;
-    let bits = setup.bits;
-    let zero_real = p.real(0);
-    let mut words: Vec<u64> = Vec::new();
     let rational = prepared
         .eigenspaces
         .iter()
         .map(|space| RationalExponent::read(&space.exponent))
         .collect::<Vec<_>>();
-    let mut first_column = 0;
-    for (index, (space, (exponent, leading))) in
-        prepared.eigenspaces.iter().zip(&setup.spaces).enumerate()
+    // The first column of each eigenspace.
+    let mut starts = Vec::with_capacity(prepared.eigenspaces.len());
+    let mut columns = 0;
+    for space in &prepared.eigenspaces {
+        starts.push(columns);
+        columns += space.leading.len();
+    }
+    let eigenspace = |index: usize,
+                      domain: &NumericalDomain<'_>,
+                      words: &mut Vec<u64>,
+                      sink: &mut dyn BasisSink| {
+        eigenspace::<L, A>(
+            prepared,
+            domain,
+            setup,
+            &rational,
+            index,
+            starts[index],
+            order,
+            context,
+            words,
+            sink,
+        )
+    };
+    // Spare sample workers of the fit may evaluate eigenspaces ahead;
+    // every eigenspace reaches `sink` in order, with the calls the serial
+    // recurrence makes ([`lanes`]).
+    let lanes = lanes::Lanes {
+        prepared,
+        setup_n: n,
+        limbs: L,
+        bits: setup.bits,
+        order,
+        span: setup.span,
+        context,
+    };
+    lanes::eigenspaces(&lanes, domain, &eigenspace, sink)?;
+    if columns != n {
+        return Err(Stop::Failed(Error::Numerical(
+            "incomplete Frobenius eigenspaces".into(),
+        )));
+    }
+    Ok(())
+}
+
+/// The columns of eigenspace `index`, whose first column is `first_column`,
+/// into `sink`, as [`recurrence`] evaluates them.
+#[allow(clippy::too_many_arguments)]
+fn eigenspace<const L: usize, const A: usize>(
+    prepared: &PreparedFrobenius,
+    domain: &NumericalDomain<'_>,
+    setup: &Setup<L>,
+    rational: &[Option<RationalExponent>],
+    index: usize,
+    first_column: usize,
+    order: usize,
+    context: &RunContext,
+    words: &mut Vec<u64>,
+    sink: &mut dyn BasisSink,
+) -> std::result::Result<(), Stop> {
+    let p = domain.p;
+    let n = setup.n;
+    let bits = setup.bits;
+    let zero_real = p.real(0);
+    #[cfg(test)]
+    if hooks::PANIC_AT.with(std::cell::Cell::get) == Some(index) {
+        panic!("eigenspace {index} panicked");
+    }
+    let space = &prepared.eigenspaces[index];
+    let (exponent, leading) = &setup.spaces[index];
     {
         context.cancellation.check()?;
         let mut resonances = Vec::new();
@@ -890,7 +953,7 @@ fn recurrence<const L: usize, const A: usize>(
             if let Some(&resonant) = resonances.get(k - 1) {
                 return Ok(resonant);
             }
-            let resonant = prepared.recurrence_resonance(domain, &rational, index, k)?;
+            let resonant = prepared.recurrence_resonance(domain, rational, index, k)?;
             resonances.push(resonant);
             Ok(resonant)
         };
@@ -927,7 +990,7 @@ fn recurrence<const L: usize, const A: usize>(
                         logs,
                         pending: VecDeque::new(),
                     };
-                    emit::<L, A>(setup, &mut state, 0, &rows, &mut words, sink)?;
+                    emit::<L, A>(setup, &mut state, 0, &rows, words, sink)?;
                     state.window.push_back(rows);
                     Ok(state)
                 })();
@@ -1145,7 +1208,7 @@ fn recurrence<const L: usize, const A: usize>(
                         }
                         state.logs = state.logs.max(next.len());
                         domain.preflight_column(n, order, state.logs)?;
-                        emit::<L, A>(setup, state, k, &next, &mut words, sink)?;
+                        emit::<L, A>(setup, state, k, &next, words, sink)?;
                         #[cfg(test)]
                         if hooks::RANGE_AT.with(std::cell::Cell::get) == Some(k) {
                             return Err(Stop::Range);
@@ -1174,7 +1237,7 @@ fn recurrence<const L: usize, const A: usize>(
                 let last = order + 1;
                 let pending = std::mem::take(&mut state.pending);
                 for (offset, rows) in pending.into_iter().enumerate() {
-                    send::<L, A>(setup, state.start, last + offset, &rows.rows, &mut words, sink)?;
+                    send::<L, A>(setup, state.start, last + offset, &rows.rows, words, sink)?;
                 }
                 sink.column(state.start)?;
             }
@@ -1182,12 +1245,6 @@ fn recurrence<const L: usize, const A: usize>(
                 return Err(stop);
             }
         }
-        first_column += space.leading.len();
-    }
-    if first_column != n {
-        return Err(Stop::Failed(Error::Numerical(
-            "incomplete Frobenius eigenspaces".into(),
-        )));
     }
     Ok(())
 }
@@ -1437,6 +1494,17 @@ pub(crate) mod hooks {
         pub(crate) static RANGE_AT: Cell<Option<usize>> = const { Cell::new(None) };
         pub(crate) static MPFR_RESONANCE: Cell<bool> = const { Cell::new(false) };
         pub(crate) static RESONANT: Cell<usize> = const { Cell::new(0) };
+        /// A board whose helpers evaluate eigenspaces ahead (`lanes`), in
+        /// place of the fit's.
+        pub(crate) static LANE_BOARD: std::cell::RefCell<Option<std::sync::Arc<crate::native::parallel::Board>>> =
+            const { std::cell::RefCell::new(None) };
+        /// The least number of components for which eigenspaces are
+        /// offered, in place of `lanes::MIN_COMPONENTS`.
+        pub(crate) static LANE_MIN_COMPONENTS: Cell<Option<usize>> = const { Cell::new(None) };
+        /// The helpers' recordings this thread handed on.
+        pub(crate) static LANES_REPLAYED: Cell<usize> = const { Cell::new(0) };
+        /// An eigenspace whose evaluation panics.
+        pub(crate) static PANIC_AT: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     #[inline]
@@ -1453,6 +1521,9 @@ pub(crate) mod hooks {
         RESONANT.with(|count| count.set(count.get() + 1));
     }
 }
+
+#[path = "real_lanes.rs"]
+mod lanes;
 
 #[cfg(test)]
 #[path = "real_recurrence_tests.rs"]

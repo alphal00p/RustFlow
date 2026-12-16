@@ -184,6 +184,19 @@ pub(super) trait CoefficientDomain {
 enum NumericalAdmission<'a> {
     Full(&'a FullBasisAdmission),
     Stream(&'a super::streaming::StreamingAdmission),
+    /// Checks recorded to be made later on the evaluation's own admission,
+    /// in order (an eigenspace evaluated ahead on a helper,
+    /// `real_recurrence::lanes`).
+    #[cfg(feature = "native")]
+    Deferred(&'a dyn DeferredChecks),
+}
+
+/// The admission checks of an eigenspace evaluated ahead, recorded where
+/// they are made ([`NumericalAdmission::Deferred`]); each passes for now.
+#[cfg(feature = "native")]
+trait DeferredChecks {
+    fn column(&self, dimension: usize, order: usize, logs: usize);
+    fn matrix(&self, dimension: usize);
 }
 
 struct NumericalDomain<'a> {
@@ -229,12 +242,22 @@ impl CoefficientDomain for NumericalDomain<'_> {
         match self.admission {
             NumericalAdmission::Full(admission) => admission.column(logs),
             NumericalAdmission::Stream(admission) => admission.column(dimension, order, logs),
+            #[cfg(feature = "native")]
+            NumericalAdmission::Deferred(checks) => {
+                checks.column(dimension, order, logs);
+                Ok(())
+            }
         }
     }
     fn preflight_matrix(&self, dimension: usize) -> Result<()> {
         match self.admission {
             NumericalAdmission::Full(admission) => admission.matrix(dimension),
             NumericalAdmission::Stream(admission) => admission.matrix(dimension),
+            #[cfg(feature = "native")]
+            NumericalAdmission::Deferred(checks) => {
+                checks.matrix(dimension);
+                Ok(())
+            }
         }
     }
     fn integer(&self, value: i64) -> C {

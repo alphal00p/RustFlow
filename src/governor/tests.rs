@@ -710,6 +710,59 @@ fn charges_and_largest_estimates_are_accounted() {
     assert_eq!(stats.largest[Phase::Replay.index()], 0);
 }
 
+/// Optional work takes a charge only while the budget has room and no
+/// admission waits; the charge moves between threads, follows resizes and
+/// returns every byte wherever it is dropped.
+#[test]
+fn optional_work_is_charged_only_while_the_budget_has_room() {
+    let governor = Arc::new(Governor::new(1000, None));
+    let running = governor.admit(Phase::FrobeniusStream, || 600, &token()).unwrap();
+    let mut charge = governor
+        .try_charge(Phase::FrobeniusStream, 300)
+        .expect("300 fit next to 600");
+    assert!(governor.try_charge(Phase::FrobeniusStream, 101).is_none());
+    assert_eq!((governor.reserved(), governor.lock().charged), (900, 300));
+    // Growing past the budget never waits.
+    charge.resize(500);
+    assert_eq!((governor.reserved(), governor.lock().charged), (1100, 500));
+    assert!(governor.try_charge(Phase::FrobeniusStream, 1).is_none());
+    charge.resize(100);
+    let elsewhere = governor.clone();
+    let (charge, second) = std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let second = elsewhere.try_charge(Phase::FrobeniusStream, 300);
+                (charge, second)
+            })
+            .join()
+            .unwrap()
+    });
+    assert!(second.is_some());
+    assert_eq!(governor.reserved(), 1000);
+    // A waiting admission comes first.
+    drop(second);
+    let waiter_admitted = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _waiter = governor.admit(Phase::Transport, || 500, &token()).unwrap();
+            waiter_admitted.store(true, Ordering::SeqCst);
+        });
+        until(|| governor.waiting() == 1);
+        assert!(governor.try_charge(Phase::FrobeniusStream, 10).is_none());
+        drop(running);
+        until(|| waiter_admitted.load(Ordering::SeqCst));
+    });
+    std::thread::scope(|scope| scope.spawn(move || drop(charge)).join().unwrap());
+    assert_eq!((governor.reserved(), governor.lock().charged), (0, 0));
+    let stats = governor.stats();
+    assert_eq!(stats.charges, 2);
+    assert_eq!(stats.largest[Phase::FrobeniusStream.index()], 600);
+    // Without a budget every charge is taken.
+    let unlimited = Arc::new(Governor::new(0, None));
+    assert!(unlimited.try_charge(Phase::FrobeniusStream, usize::MAX / 2).is_some());
+    assert_eq!(unlimited.reserved(), 0);
+}
+
 /// A waiter that helps with offered work looks at its admission again
 /// between two items when the governor's state has changed: once the budget
 /// is returned, the oldest waiter and the request behind it start while
