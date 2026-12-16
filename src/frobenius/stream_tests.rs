@@ -446,3 +446,95 @@ fn digest_held_values_includes_retained_defect_top_orders() -> Result<()> {
     }
     Ok(())
 }
+
+/// Offline: where the time of an infinity stream of a cached system goes.
+/// `RUSTFLOW_STREAM_PROFILE` names the system file (`system-<key>.json`);
+/// `..._ORDERS` (`8,80`) and `..._BITS` (`1016`) choose the streams. Each
+/// stream is set up (`PreparedFrobenius::stream`: the rows, the transform
+/// terms) and run into a sink that only records when each order arrives;
+/// a second set-up at the same order shows what the preparation keeps.
+#[test]
+#[ignore = "offline timing; set RUSTFLOW_STREAM_PROFILE"]
+fn stream_profile_on_a_cached_system() -> Result<()> {
+    let Some(file) = std::env::var_os("RUSTFLOW_STREAM_PROFILE") else {
+        return Ok(());
+    };
+    struct Arrivals {
+        started: std::time::Instant,
+        last: Vec<f64>,
+        calls: usize,
+    }
+    impl Arrivals {
+        fn record(&mut self, k: usize) {
+            if self.last.len() <= k {
+                self.last.resize(k + 1, 0.0);
+            }
+            self.last[k] = self.started.elapsed().as_secs_f64();
+            self.calls += 1;
+        }
+    }
+    impl stream::BasisSink for Arrivals {
+        fn order(&mut self, _: usize, k: usize, _: &[Vec<C>]) -> Result<()> {
+            self.record(k);
+            Ok(())
+        }
+        #[cfg(feature = "native")]
+        fn real_order(&mut self, _: usize, k: usize, _: &stream::RealRows<'_>) -> Result<()> {
+            self.record(k);
+            Ok(())
+        }
+    }
+    let file = std::path::PathBuf::from(file);
+    let key = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("system-")?.strip_suffix(".json"))
+        .unwrap()
+        .to_owned();
+    let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+    let bits: u32 = env("RUSTFLOW_STREAM_PROFILE_BITS", "1016").parse().unwrap();
+    let p = Precision { bits };
+    let system = super::super::prep_bench::load_cached_system(&file, &key).unwrap();
+    let context = RunContext::default();
+    let values = ahash::HashMap::default();
+    let clock = std::time::Instant::now();
+    let prepared = system
+        .invert_variable(symbol!("symbolica_amflow::z"))
+        .prepare_frobenius(&context)?;
+    println!(
+        "{:.12}: {} masters at infinity, prepared in {:.2} s",
+        key,
+        system.matrix.len(),
+        clock.elapsed().as_secs_f64()
+    );
+    for order in env("RUSTFLOW_STREAM_PROFILE_ORDERS", "8,80").split(',') {
+        let order: usize = order.parse().unwrap();
+        for pass in 0..2 {
+            let clock = std::time::Instant::now();
+            let Some(stream) = prepared.stream(p, &values, order, &context)? else {
+                println!("order {order}: the stream was declined");
+                break;
+            };
+            let setup = clock.elapsed().as_secs_f64();
+            let mut sink = Arrivals {
+                started: std::time::Instant::now(),
+                last: Vec::new(),
+                calls: 0,
+            };
+            stream.run(&mut sink)?;
+            let total = sink.started.elapsed().as_secs_f64();
+            let at = |k: usize| sink.last.get(k).copied().unwrap_or(f64::NAN);
+            let marks = [0, 1, 2, 4, 8, 16, 32, 64, order]
+                .into_iter()
+                .filter(|&k| k <= order)
+                .map(|k| format!("k{k}@{:.1}", at(k)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "order {order} pass {pass}: set-up {setup:.2} s, run {total:.2} s ({} orders received; last arrival of {marks})",
+                sink.calls
+            );
+        }
+    }
+    Ok(())
+}

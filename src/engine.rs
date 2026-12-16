@@ -903,7 +903,14 @@ impl PreparedFlow {
         // other reads of the basis. A spectral arm reads the whole basis.
         // A plan its prefix cannot certify reads a stream of the retained
         // coefficients only: it builds no set-up, which the recursive
-        // children would otherwise hold while they run.
+        // children would otherwise hold while they run. The match after the
+        // children streams the basis again rather than take the plan's
+        // stream: that stream would have to keep the match's reads across
+        // the children, and those include every column's top orders for the
+        // source-defect check (the check combines them with the matched
+        // constants, so they cannot be reduced before the match). Measured
+        // on D0471 (E6.3), keeping them held about 0.55 GB per 142-master
+        // flow, sixteen at once, while the children ran.
         let streamed_outer = std::cell::RefCell::new(None);
         // The retained basis outlives its stream until the boundary match
         // ends, possibly across recursive children: its bytes stay charged.
