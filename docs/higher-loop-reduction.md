@@ -510,6 +510,47 @@ than replaying every pivot exactly. It works as follows:
   outer values (at least two) until every coefficient has an image, up to
   40,000 points and 168 values in either parameter; beyond that the
   reconstruction declines.
+* Numerator fits (E6.2) take most coefficients on far fewer points. A
+  function times its denominator is a polynomial, which Newton
+  interpolation fits from its degree plus one values per parameter; Thiele
+  takes about twice as many for a polynomial, and the denominator's degree
+  more for a fraction. A fit runs on the corner of the grid of the
+  numerator's degree plus two values per parameter: each row (a value of
+  the first parameter) by Newton in the second at shared nodes, then each
+  of its coefficients by Newton in the first, every row and coefficient
+  checked at a point beyond its nodes. Its image is the fitted numerator
+  over the denominator, in the same normal form as Thiele's.
+  * A later prime fits each coefficient whose denominator lifted with at
+    least 20 bits to spare (`Lift::known`; Wang's bound leaves a residue
+    that looks random a margin near zero) to that denominator modulo the
+    prime, of the numerator degrees of its lift.
+  * The first prime, with two parameters, takes the probe's lines: Thiele
+    on the grid's first two lines in each parameter, at the other's first
+    two values, gives each function's denominator on four lines. The monic
+    gcd of a parameter's two line denominators is the part of the function's
+    denominator in that parameter alone; a factor in both parameters takes
+    other values on the two lines and drops out. When every line's
+    denominator is its parameter's part, the denominator is their product
+    (`Plan::Separated`), and the values times it are fitted on the corner of
+    the lines' numerator degrees plus two. A factor that the fitted
+    numerator shares with a part along its parameter (one line's numerator
+    cancelling it by accident) is divided out.
+  * Anything else is left to Thiele on the full grid, as before: a
+    denominator that is not separable, a line mostly on a pole (most of its
+    points fail), a wrong lifted denominator or a numerator of higher
+    degree (a check fails), and one parameter on the first prime. The grid's
+    points that the fits did not sample then expand only those
+    coefficients' targets (and form only the pivots their expansions
+    need). A denominator that is not separable is not cleared on the first
+    prime; that coefficient takes the Thiele grid there and its lifted
+    denominator on the later primes.
+
+  The lifts, their confirmation by another prime, the verification at
+  fresh primes and the modular check below are unchanged, so a fit that
+  gives a wrong image declines like any other wrong image. A prime's entry
+  in the final stage line gives its points and how its images were
+  reconstructed (`N known, M separated, T by Thiele of which F after a
+  fit`), and the line totals them.
 * The images are combined by CRT and lifted by Wang's rational
   reconstruction. A lift is taken once another prime agrees with it, and each
   later prime samples only the targets of the coefficients still open,
@@ -588,9 +629,20 @@ the three below is an invalid-input error.
     at run time, and the helpers free in the fit's shared bound, can be
     fewer; the passes then run up to `w'` over those workers longer than
     priced, an overrun the `3F + 60 s` budget bounds;
-  * the reconstruction: `F = ceil(N / 8) x p` for
-    `N = 2 (outer + 2)(inner + 1) + 16` points from the probed Thiele
-    lengths (`inner + 1` is 1 for one parameter);
+  * the reconstruction: `F = ceil(N / 8) x p + ceil(N_T / 8) x p_T`. The
+    first prime samples the probe's lines (two of each parameter's probed
+    Thiele length) and the separable numerators' corner, of their largest
+    degrees plus two per parameter; with one parameter, or no separable
+    denominator among the probe's functions, its Thiele grid of
+    `(outer + 2)(inner + 1)` points instead (`inner + 1` is 1 for one
+    parameter). The second prime samples the corner of the probed
+    numerators' largest degrees plus two, and the verification 16 points:
+    `N` is their sum. When a share `s` of the probe's targets has a
+    function whose denominator is not separable, those targets also take
+    the Thiele grid on the first prime, `N_T = (outer + 2)(inner + 1)`
+    points of passes that expand only a share `s` of the targets (`p_T`,
+    the pass above with `s X_t`). With the numerator fits off (tests),
+    `N = 2 (outer + 2)(inner + 1) + 16`;
   * the limit: `X + min(R, 600 s)`, so that a box whose exact replay alone
     takes longer than 600 s still counts its downstream savings, up to the
     cap. When the exact replay's estimated peak (the modular state and 800
@@ -598,8 +650,10 @@ the three below is an invalid-input error.
     is 1,800 s instead.
 
   It takes the reconstruction when `F` is at most the limit. The probe
-  first sends one line through the grid's corner in each parameter, which
-  gives the Thiele lengths. The probe covers at most 256 targets, evenly
+  follows the grid's first two lines in each parameter, at the other's
+  first two values (one line for one parameter), which give the Thiele
+  lengths, the numerators' degrees on the lines, and for two parameters
+  which denominators are separable. The probe covers at most 256 targets, evenly
   spread (D2603's box has 1,135, and their expansion dominates its passes):
   the discovery pass finds only their leaves (forming only the pivots they
   need), and each probe pass expands only them. The probe passes still form
@@ -609,10 +663,12 @@ the three below is an invalid-input error.
   the limit. Its Thiele lines (up to 16,384, each push O(length) modular
   inversions) are pushed on the admitted workers in chunks of 128
   (`reconstruct::push_lines`), each line taking the pass's points in order,
-  so the probed lengths are a sequential loop's. Once the probe takes the reconstruction, a second discovery
-  pass finds the other targets' leaves, and the first prime samples every
-  target again; when the probe covered every target, the first prime reuses
-  its points. A taken reconstruction declines once it has run `3F + 60 s`,
+  so the probed lengths are a sequential loop's. Once the probe takes the
+  reconstruction, a second discovery pass finds the other targets' leaves,
+  the other targets are sampled at the probe's points (forming only the
+  pivots their expansions need), and the first prime starts from those
+  points with every target's values, its lines already sampled. Before
+  E6.2 the first prime sampled every target again at the probe's points. A taken reconstruction declines once it has run `3F + 60 s`,
   checked before every pass.
 * `force` tries it on every box with one or two parameters, without a limit
   or a time budget.
@@ -639,9 +695,9 @@ functions and factored denominators. A taken reconstruction prints:
 
 ```text
 envelope: reconstructing target rules over F_p: T targets, the probe's u of them onto L leaves (S target-leaf functions nonzero at 8 points, t s) in 2 parameters (eps, eta); formation R rows over D depths, W work, a pass X_t expansion entries besides, estimated p s; the exact replay would form Q structural pivots (E terms), estimated X s and R s of downstream replays, M GB of a C GB ceiling; K workers
-envelope: F_p reconstruction probe: Thiele lengths a/b in eps/eta after n passes over u of T targets (t s; measured formation f s and expansion e s a pass); about N points, estimated F s against a limit of Y s, <why>: taken
-envelope: F_p reconstruction support: T targets onto L leaves, S target-leaf functions nonzero at 8 points (t s for the other T - u targets)
-envelope: T target rules (... terms; Z of S functions zero) by F_p reconstruction in t s: degrees ..., coefficients <= B bits; k primes (grids; functions by primes {...}, A confirmed by the verification alone, O reopened by it; K primes skipped), N points in n passes (...), reconstruction t s; V values verified at 2 x 8 fresh points modulo fresh primes (t s); M values equal to the modular elimination's (t s); G guard factors; assembly t s
+envelope: F_p reconstruction probe: Thiele lengths a/b in eps/eta after n passes over u of T targets (t s; measured formation f s and expansion e s a pass); numerators of degrees c/d, separable denominators with numerators of degrees c'/d' (P% of the probed targets with one not separable); about N points, estimated F s against a limit of Y s, <why>: taken
+envelope: F_p reconstruction support: T targets onto L leaves, S target-leaf functions nonzero at 8 points (t s for the other T - u targets; sampled at the probe's n points in t s)
+envelope: T target rules (... terms; Z of S functions zero) by F_p reconstruction in t s: degrees ..., coefficients <= B bits; k primes (AxB (n points: K known, M separated, T by Thiele of which F after a fit), ...; functions by primes {...}, A confirmed by the verification alone, O reopened by it; K primes skipped; images: K numerators fitted to a lifted denominator, M to separable ones, T by Thiele, F of them after a fit), N points in n passes (...), reconstruction t s; V values verified at 2 x 8 fresh points modulo fresh primes (t s); M values equal to the modular elimination's (t s); G guard factors; assembly t s
 ```
 
 The envelope's summary line then reads `T rules (... terms) by F_p

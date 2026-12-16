@@ -94,6 +94,9 @@ const PROBE_TARGETS: usize = 256;
 /// each lift has at least `TAIL_MARGIN` bits to spare.
 const TAIL_SHARE: f64 = 0.05;
 const TAIL_MARGIN: u32 = 24;
+/// The bits a lifted denominator must have to spare for the later primes to
+/// fit the numerator alone ([`Lift::known`]).
+const KNOWN_MARGIN: u32 = 20;
 
 // The cost model of `auto` ([`Cost`]), in wall seconds on the fit's workers,
 // calibrated on 16 workers (D0247, D2603 and D0434 part0, D0247's and
@@ -175,6 +178,17 @@ thread_local! {
     pub(super) static PASS_DIGEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The fit's workers a reconstruction on this thread takes.
     pub(super) static TEST_WORKERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The numerator fits off on this thread: every slot by Thiele.
+    pub(super) static TEST_THIELE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The numerator fits off (tests): every slot by Thiele, as before E6.2.
+fn thiele_only() -> bool {
+    #[cfg(test)]
+    if TEST_THIELE.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
 }
 
 /// The fit's workers of `cx`, or the tests' count on this thread.
@@ -231,6 +245,13 @@ pub(super) enum Fault {
     Modular,
     /// The discovery finds every target zero at its points.
     Zero,
+    /// No denominator is known to a later prime ([`Lift::known`]).
+    Known,
+    /// Every lifted denominator is wrong (and taken).
+    KnownWrong,
+    /// No denominator is the product of its parts in one parameter alone
+    /// ([`Plan::Separated`]).
+    Mixed,
 }
 
 #[cfg(test)]
@@ -716,6 +737,293 @@ fn thiele(z: Zp, points: impl IntoIterator<Item = (u64, u64)>) -> Option<Thiele>
 }
 
 // ---------------------------------------------------------------------------
+// Numerator fits (E6.2): a function times a known denominator is a
+// polynomial, which Newton interpolation fits from its degree plus one
+// points (Thiele takes about twice as many for a polynomial, and the
+// denominator's degree more for a fraction).
+
+/// `p` at `x`.
+fn peval(z: Zp, p: &[u64], x: u64) -> u64 {
+    p.iter().rev().fold(0, |acc, &c| z.add(z.mul(acc, x), c))
+}
+
+/// Newton interpolation at fixed nodes, the inverses of their differences
+/// computed once: the rows of a grid share their nodes.
+struct Nodes {
+    xs: Vec<u64>,
+    /// `inv[i][j - 1] = 1 / (x_i - x_{i - j})` for `1 <= j <= i`.
+    inv: Vec<Vec<u64>>,
+}
+
+impl Nodes {
+    /// Distinct `xs`.
+    fn new(z: Zp, xs: Vec<u64>) -> Self {
+        let inv = (0..xs.len()).map(|i| (1..=i).map(|j| z.inv(z.sub(xs[i], xs[i - j]))).collect()).collect();
+        Nodes { xs, inv }
+    }
+
+    /// The divided differences of `ys` (a value per node): the Newton form.
+    fn differences(&self, z: Zp, ys: &[u64]) -> Vec<u64> {
+        let n = self.xs.len();
+        let mut c = ys.to_vec();
+        for j in 1..n {
+            for i in (j..n).rev() {
+                c[i] = z.mul(z.sub(c[i], c[i - 1]), self.inv[i][j - 1]);
+            }
+        }
+        c
+    }
+
+    /// The Newton form `c` at `x`.
+    fn eval(&self, z: Zp, c: &[u64], x: u64) -> u64 {
+        (0..c.len()).rev().fold(0, |v, i| z.add(z.mul(v, z.sub(x, self.xs[i])), c[i]))
+    }
+
+    /// The Newton form `c` as coefficients, `degree + 1` of them.
+    fn monomials(&self, z: Zp, c: &[u64], degree: usize) -> Vec<u64> {
+        let mut p: Vec<u64> = Vec::with_capacity(c.len() + 1);
+        for i in (0..c.len()).rev() {
+            // p = p (x - x_i) + c_i
+            p.insert(0, 0);
+            for k in 0..p.len() - 1 {
+                p[k] = z.sub(p[k], z.mul(self.xs[i], p[k + 1]));
+            }
+            p[0] = z.add(p[0], c[i]);
+        }
+        p.resize(degree + 1, 0);
+        p
+    }
+}
+
+/// A polynomial of two variables modulo a prime, by exponents: `p[i][j]`
+/// is the coefficient of `x0^i x1^j`.
+type Dense2 = Vec<Vec<u64>>;
+
+/// What a numerator fit gave ([`fit_polynomial`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Fit {
+    /// The polynomial.
+    Poly(Dense2),
+    /// Too few points: the corner of the grid it needs.
+    Short([usize; 2]),
+    /// A check failed: not a polynomial of those degrees.
+    Wrong,
+}
+
+/// The polynomial of degrees at most `degrees` (by parameter) through
+/// `value(i, j)` (none where the replay failed) on the grid's corner of
+/// `corner` values by parameter: every row (a first-parameter value) by
+/// Newton in the second parameter, then each of its coefficients by Newton
+/// in the first, each row and coefficient checked at every point of the
+/// corner beyond its nodes (at least one). One parameter: the rows are its
+/// values.
+fn fit_polynomial(
+    z: Zp,
+    values: &[Vec<u64>; 2],
+    corner: [usize; 2],
+    degrees: [usize; 2],
+    univariate: bool,
+    value: &dyn Fn(usize, usize) -> Option<u64>,
+) -> Fit {
+    let [dx, dy] = degrees;
+    let width = if univariate { 1 } else { corner[1].min(values[1].len()) };
+    let wanted = if univariate { 1 } else { dy + 2 };
+    let shared = (!univariate && width > dy).then(|| Nodes::new(z, values[1][..=dy].to_vec()));
+    let mut rows: Vec<(u64, Vec<u64>)> = Vec::new();
+    let mut short = 0usize;
+    for i in 0..corner[0].min(values[0].len()) {
+        let points: Vec<(usize, u64)> = (0..width).filter_map(|j| Some((j, value(i, j)?))).collect();
+        if points.len() < wanted {
+            short += 1;
+            continue;
+        }
+        if univariate {
+            rows.push((values[0][i], vec![points[0].1]));
+            continue;
+        }
+        let complete = points[..=dy].iter().enumerate().all(|(k, p)| p.0 == k);
+        let own;
+        let nodes = match &shared {
+            Some(nodes) if complete => nodes,
+            _ => {
+                own = Nodes::new(z, points[..=dy].iter().map(|p| values[1][p.0]).collect());
+                &own
+            }
+        };
+        let ys: Vec<u64> = points[..=dy].iter().map(|p| p.1).collect();
+        let c = nodes.differences(z, &ys);
+        if points[dy + 1..].iter().any(|&(j, v)| nodes.eval(z, &c, values[1][j]) != v) {
+            return Fit::Wrong;
+        }
+        rows.push((values[0][i], nodes.monomials(z, &c, dy)));
+    }
+    if rows.len() < dx + 2 {
+        let mut need = corner;
+        if !univariate && width < dy + 2 {
+            // Too narrow for a row.
+            need = [corner[0].max(dx + 2), dy + 2];
+        } else if !univariate && short * 2 > corner[0] {
+            // Most rows short: a failed column.
+            need[1] = corner[1] + 1;
+        } else {
+            need[0] = corner[0] + (dx + 2 - rows.len());
+        }
+        return Fit::Short(need);
+    }
+    let nodes = Nodes::new(z, rows[..=dx].iter().map(|r| r.0).collect());
+    let mut out = vec![vec![0u64; dy + 1]; dx + 1];
+    for k in 0..=dy {
+        let ys: Vec<u64> = rows[..=dx].iter().map(|r| r.1[k]).collect();
+        let c = nodes.differences(z, &ys);
+        if rows[dx + 1..].iter().any(|r| nodes.eval(z, &c, r.0) != r.1[k]) {
+            return Fit::Wrong;
+        }
+        for (i, v) in nodes.monomials(z, &c, dx).into_iter().enumerate() {
+            out[i][k] = v;
+        }
+    }
+    Fit::Poly(out)
+}
+
+/// What the first two lines of a grid in each parameter (at the other's
+/// first two values) tell of a function of two parameters
+/// ([`Plan::Separated`]): the parts of its denominator in one parameter
+/// alone (`contents[p]`, monic in parameter `p`: the gcd of the two lines'
+/// denominators, from which a factor in both parameters drops out, as it
+/// takes other values on the two lines), whether the denominator is their
+/// product (each line's denominator its parameter's part), and the degrees
+/// of the numerator by parameter (the larger of its two lines').
+struct Slices {
+    contents: [Vec<u64>; 2],
+    separable: bool,
+    degrees: [usize; 2],
+}
+
+impl Slices {
+    /// From the lines' fractions `(numerator, monic denominator)` by
+    /// parameter and line.
+    fn new(z: Zp, fractions: &[[(Vec<u64>, Vec<u64>); 2]; 2]) -> Self {
+        let contents = [0, 1].map(|p| pgcd(z, &fractions[p][0].1, &fractions[p][1].1));
+        let separable = (0..2).all(|p| fractions[p].iter().all(|(_, d)| *d == contents[p]));
+        let degrees = [0, 1].map(|p| fractions[p].iter().map(|(n, _)| n.len().saturating_sub(1)).max().unwrap_or(0));
+        Slices {
+            contents,
+            separable,
+            degrees,
+        }
+    }
+}
+
+/// The image of `numerator / denominator` (dense, by parameter; coprime) in
+/// normal form: the denominator's leading term (highest inner degree, then
+/// outer) one; zero when the numerator is. `points`: the Thiele lengths a
+/// later prime takes for it, `(outer, inner)`.
+fn image_of_fraction(z: Zp, numerator: &Dense2, denominator: &Dense2, outer: usize, points: (usize, usize)) -> Image {
+    let inner = 1 - outer;
+    let nonzero = |p: &Dense2| -> Vec<([u16; 2], u64)> {
+        let mut out = Vec::new();
+        for (i, row) in p.iter().enumerate() {
+            for (j, &c) in row.iter().enumerate() {
+                if c != 0 {
+                    out.push(([i as u16, j as u16], c));
+                }
+            }
+        }
+        out
+    };
+    let (n, d) = (nonzero(numerator), nonzero(denominator));
+    if n.is_empty() {
+        return Image {
+            outer_points: points.0,
+            inner_points: points.1,
+            ..Image::zero()
+        };
+    }
+    let lead = d.iter().max_by_key(|(e, _)| (e[inner], e[outer])).expect("a nonzero denominator").1;
+    let scale = z.inv(lead);
+    let mut terms: Vec<(u8, [u16; 2], u64)> = n
+        .iter()
+        .map(|&(e, c)| (0u8, e, z.mul(c, scale)))
+        .chain(d.iter().map(|&(e, c)| (1u8, e, z.mul(c, scale))))
+        .collect();
+    terms.sort_unstable();
+    Image {
+        terms,
+        outer_points: points.0,
+        inner_points: points.1,
+    }
+}
+
+/// The Thiele lengths `(outer, inner)` of a function of numerator and
+/// denominator degrees `numerator` and `denominator` (by parameter): a
+/// fraction of degrees `(n, m)` takes `max(2n, 2m + 1)` nodes and the
+/// checks, and its coefficients in the outer parameter have at most the
+/// denominator's outer degree below and the larger of the two above (the
+/// grid of a later prime that reconstructs it by Thiele).
+fn thiele_points(numerator: [usize; 2], denominator: [usize; 2], outer: usize, univariate: bool) -> (usize, usize) {
+    let inner = 1 - outer;
+    let length = |n: usize, m: usize| (2 * n).max(2 * m + 1) + CHECK;
+    let o = length(numerator[outer].max(denominator[outer]), denominator[outer]);
+    let i = if univariate { 1 } else { length(numerator[inner], denominator[inner]) };
+    (o, i)
+}
+
+/// The highest exponent by parameter of the terms on `side`.
+fn side_degrees(terms: impl Iterator<Item = (u8, [u16; 2])>, side: u8) -> [usize; 2] {
+    terms
+        .filter(|t| t.0 == side)
+        .fold([0, 0], |acc, (_, e)| [acc[0].max(usize::from(e[0])), acc[1].max(usize::from(e[1]))])
+}
+
+/// The polynomial `a(x0) b(x1)`.
+fn outer_product(z: Zp, a: &[u64], b: &[u64]) -> Dense2 {
+    a.iter().map(|&x| b.iter().map(|&y| z.mul(x, y)).collect()).collect()
+}
+
+/// The coefficient polynomials of `p` in parameter `axis` (by the other
+/// parameter's exponent), trimmed.
+fn lines_along(p: &Dense2, axis: usize) -> Vec<Vec<u64>> {
+    let (rows, cols) = (p.len(), p.first().map_or(0, Vec::len));
+    if axis == 0 {
+        (0..cols).map(|j| trim((0..rows).map(|i| p[i][j]).collect())).collect()
+    } else {
+        p.iter().map(|row| trim(row.clone())).collect()
+    }
+}
+
+/// The content of `p` in parameter `axis`: the monic gcd of its coefficient
+/// polynomials in that parameter (`[]` when `p` is zero).
+fn content_along(z: Zp, p: &Dense2, axis: usize) -> Vec<u64> {
+    let mut g: Vec<u64> = Vec::new();
+    for line in lines_along(p, axis) {
+        if !line.is_empty() {
+            g = if g.is_empty() { pmonic(z, &line) } else { pgcd(z, &g, &line) };
+            if g.len() == 1 {
+                break;
+            }
+        }
+    }
+    g
+}
+
+/// `p` with every coefficient polynomial in parameter `axis` divided by `g`
+/// (exactly).
+fn divide_along(z: Zp, p: &Dense2, g: &[u64], axis: usize) -> Dense2 {
+    let (rows, cols) = (p.len(), p.first().map_or(0, Vec::len));
+    let mut out = vec![vec![0u64; cols]; rows];
+    for (k, line) in lines_along(p, axis).into_iter().enumerate() {
+        for (e, c) in pexact(z, &line, g).into_iter().enumerate() {
+            if axis == 0 {
+                out[e][k] = c;
+            } else {
+                out[k][e] = c;
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // One slot's image modulo one prime.
 
 /// A coefficient's image modulo one prime in normal form: its numerator and
@@ -750,17 +1058,53 @@ enum Need {
     Outer,
     /// More values of the inner parameter.
     Inner,
+    /// Longer lines: the first two lines in each parameter of at least this
+    /// many values ([`Plan::Separated`]).
+    Lines([usize; 2]),
+    /// A larger corner: at least this many values by parameter
+    /// ([`Plan::Known`], [`Plan::Separated`]).
+    Corner([usize; 2]),
+    /// The plan does not apply to it (a denominator in both parameters, or a
+    /// check failed): Thiele on every point of the grid.
+    Thiele,
+}
+
+/// How a slot is reconstructed modulo one prime (E6.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Thiele of Thiele on every point of the grid ([`reconstruct_slot`]).
+    Thiele,
+    /// Two parameters, no denominator known: the parts of its denominator
+    /// in one parameter alone from the grid's first two lines in each
+    /// parameter ([`Slices`]); when the denominator is their product, the
+    /// values times it are its numerator, a polynomial fitted on the grid's
+    /// corner ([`reconstruct_separated`]).
+    Separated,
+    /// Its denominator lifted from the earlier primes (its terms modulo this
+    /// prime): the values times it are its numerator, of at most `degrees`
+    /// by parameter, fitted on the grid's corner ([`reconstruct_known`]).
+    Known {
+        denominator: Vec<([u16; 2], u64)>,
+        degrees: [usize; 2],
+    },
 }
 
 /// A prime's grid: the values of each parameter (one value, unused, for the
 /// second of a single parameter), and the slot values at the grid points
-/// sampled so far, keyed by their value indices.
+/// sampled so far, keyed by their value indices. The points it samples:
+/// every point of its values (`full`, Thiele), or the first two lines in
+/// each parameter (`lines[p]` values of parameter `p` at the other's first
+/// two) and the corner (`corner[p]` values by parameter) that the numerator
+/// fits take.
 struct Grid {
     z: Zp,
     values: [Vec<u64>; 2],
     samples: HashMap<[u16; 2], Vec<u64>>,
     /// Points whose replay failed (a lead vanished there).
     failed: HashSet<[u16; 2]>,
+    full: bool,
+    lines: [usize; 2],
+    corner: [usize; 2],
 }
 
 impl Grid {
@@ -770,6 +1114,9 @@ impl Grid {
             values: [Vec::new(), if univariate { vec![0] } else { Vec::new() }],
             samples: HashMap::new(),
             failed: HashSet::new(),
+            full: true,
+            lines: [0, 0],
+            corner: [0, 0],
         }
     }
 
@@ -781,13 +1128,32 @@ impl Grid {
         self.samples.get(&key).map(|v| v[slot])
     }
 
-    /// Grid keys not sampled nor failed.
+    /// The value of `slot` at the value indices `key` by parameter.
+    fn at(&self, key: [usize; 2], slot: usize) -> Option<u64> {
+        self.samples.get(&[key[0] as u16, key[1] as u16]).map(|v| v[slot])
+    }
+
+    /// Whether the grid samples the point of indices `i`, `j`.
+    fn covers(&self, i: usize, j: usize) -> bool {
+        self.full || (j < 2 && i < self.lines[0]) || (i < 2 && j < self.lines[1]) || (i < self.corner[0] && j < self.corner[1])
+    }
+
+    /// The points the grid samples.
+    fn size(&self) -> usize {
+        let mut n = 0;
+        for i in 0..self.values[0].len() {
+            n += (0..self.values[1].len()).filter(|&j| self.covers(i, j)).count();
+        }
+        n
+    }
+
+    /// Grid keys it samples, not sampled nor failed.
     fn missing(&self) -> Vec<[u16; 2]> {
         let mut out = Vec::new();
         for i in 0..self.values[0].len() {
             for j in 0..self.values[1].len() {
                 let key = [i as u16, j as u16];
-                if !self.samples.contains_key(&key) && !self.failed.contains(&key) {
+                if self.covers(i, j) && !self.samples.contains_key(&key) && !self.failed.contains(&key) {
                     out.push(key);
                 }
             }
@@ -811,6 +1177,158 @@ impl Grid {
     /// Bytes one point's samples hold.
     fn point_bytes(slots: usize) -> usize {
         slots * 8 + 64
+    }
+}
+
+/// The points of the first two lines in each parameter of `lines` values
+/// and of the corner of `corner` values by parameter.
+fn region_points(lines: [usize; 2], corner: [usize; 2]) -> usize {
+    let (n0, n1) = (lines[0].max(corner[0]).max(2), lines[1].max(corner[1]).max(2));
+    let mut n = 0;
+    for i in 0..n0 {
+        n += (0..n1)
+            .filter(|&j| (j < 2 && i < lines[0]) || (i < 2 && j < lines[1]) || (i < corner[0] && j < corner[1]))
+            .count();
+    }
+    n
+}
+
+/// The image of `slot` from `grid` by `plan` (one parameter when
+/// `univariate`; `outer` the outer parameter's index), or what it lacks.
+/// `mixed` (a test fault): no denominator is separable.
+fn reconstruct_planned(
+    grid: &Grid,
+    slot: usize,
+    univariate: bool,
+    outer: usize,
+    plan: &Plan,
+    mixed: bool,
+) -> std::result::Result<Image, Need> {
+    match plan {
+        Plan::Thiele => reconstruct_slot(grid, slot, univariate, outer),
+        Plan::Separated => reconstruct_separated(grid, slot, outer, mixed),
+        Plan::Known { denominator, degrees } => reconstruct_known(grid, slot, univariate, outer, denominator, *degrees),
+    }
+}
+
+/// [`Plan::Known`]: the values of `slot` times `denominator` (its terms
+/// modulo the grid's prime, the leading one one) fitted on the grid's
+/// corner by a polynomial of at most `degrees`; the function's image is
+/// that numerator over the denominator. A failed check (the lifted
+/// denominator wrong, or the numerator of higher degree) leaves the slot to
+/// Thiele.
+fn reconstruct_known(
+    grid: &Grid,
+    slot: usize,
+    univariate: bool,
+    outer: usize,
+    denominator: &[([u16; 2], u64)],
+    degrees: [usize; 2],
+) -> std::result::Result<Image, Need> {
+    let z = grid.z;
+    let wanted = [degrees[0] + 2, if univariate { 1 } else { degrees[1] + 2 }];
+    if grid.corner[0] < wanted[0] || grid.corner[1] < wanted[1] {
+        return Err(Need::Corner([grid.corner[0].max(wanted[0]), grid.corner[1].max(wanted[1])]));
+    }
+    let den = side_degrees(denominator.iter().map(|(e, _)| (1u8, *e)), 1);
+    let mut dense: Dense2 = vec![vec![0u64; den[1] + 1]; den[0] + 1];
+    for &(e, c) in denominator {
+        dense[usize::from(e[0])][usize::from(e[1])] = c;
+    }
+    // The denominator on each row: a polynomial in the second parameter.
+    let rows: Vec<Vec<u64>> = (0..grid.corner[0].min(grid.values[0].len()))
+        .map(|i| {
+            let x = grid.values[0][i];
+            (0..=den[1]).map(|j| peval(z, &(0..=den[0]).map(|k| dense[k][j]).collect::<Vec<_>>(), x)).collect()
+        })
+        .collect();
+    let value = |i: usize, j: usize| Some(z.mul(grid.at([i, j], slot)?, peval(z, &rows[i], grid.values[1][j])));
+    match fit_polynomial(z, &grid.values, grid.corner, degrees, univariate, &value) {
+        Fit::Poly(numerator) => {
+            let points = thiele_points(degrees, den, outer, univariate);
+            Ok(image_of_fraction(z, &numerator, &dense, outer, points))
+        }
+        Fit::Short(corner) => Err(Need::Corner(corner)),
+        Fit::Wrong => Err(Need::Thiele),
+    }
+}
+
+/// [`Plan::Separated`]: Thiele on the grid's first two lines in each
+/// parameter gives the parts of the denominator of `slot` in one parameter
+/// alone ([`Slices`]); when the denominator is their product, the values
+/// times it are fitted on the grid's corner by a polynomial of the lines'
+/// degrees, and the function's image is that numerator over the product
+/// (less any factor of the lines' gcd the numerator shares: an accident of
+/// the lines). Otherwise, or when a check fails, the slot is left to
+/// Thiele.
+fn reconstruct_separated(grid: &Grid, slot: usize, outer: usize, mixed: bool) -> std::result::Result<Image, Need> {
+    let z = grid.z;
+    let mut fractions: [[(Vec<u64>, Vec<u64>); 2]; 2] = Default::default();
+    let mut lines = grid.lines;
+    let mut short = false;
+    for p in 0..2 {
+        let n = grid.lines[p].min(grid.values[p].len());
+        for l in 0..2 {
+            let points: Vec<(u64, u64)> = (0..n)
+                .filter_map(|k| {
+                    let mut key = [0usize; 2];
+                    key[p] = k;
+                    key[1 - p] = l;
+                    Some((grid.values[p][k], grid.at(key, slot)?))
+                })
+                .collect();
+            // Most of a line failed: a pole of the denominator along it.
+            if 2 * points.len() < n {
+                return Err(Need::Thiele);
+            }
+            match thiele(z, points) {
+                Some(t) => fractions[p][l] = t.rational(z),
+                None => {
+                    lines[p] = lines[p].max(n + (n / 8).max(2));
+                    short = true;
+                }
+            }
+        }
+    }
+    if short {
+        return Err(Need::Lines(lines));
+    }
+    let slices = Slices::new(z, &fractions);
+    if !slices.separable || mixed {
+        return Err(Need::Thiele);
+    }
+    let wanted = [slices.degrees[0] + 2, slices.degrees[1] + 2];
+    if grid.corner[0] < wanted[0] || grid.corner[1] < wanted[1] {
+        return Err(Need::Corner([grid.corner[0].max(wanted[0]), grid.corner[1].max(wanted[1])]));
+    }
+    let [mut d0, mut d1] = slices.contents;
+    let at: [Vec<u64>; 2] = [(0usize, &d0), (1, &d1)]
+        .map(|(p, d)| (0..grid.corner[p].min(grid.values[p].len())).map(|k| peval(z, d, grid.values[p][k])).collect());
+    let value = |i: usize, j: usize| Some(z.mul(grid.at([i, j], slot)?, z.mul(at[0][i], at[1][j])));
+    match fit_polynomial(z, &grid.values, grid.corner, slices.degrees, false, &value) {
+        Fit::Poly(mut numerator) => {
+            for (axis, d) in [(0usize, &mut d0), (1, &mut d1)] {
+                let content = content_along(z, &numerator, axis);
+                if content.is_empty() {
+                    break;
+                }
+                let g = pgcd(z, &content, d);
+                if g.len() > 1 {
+                    numerator = divide_along(z, &numerator, &g, axis);
+                    *d = pexact(z, d, &g);
+                }
+            }
+            let num = side_degrees(
+                numerator.iter().enumerate().flat_map(|(i, row)| {
+                    row.iter().enumerate().filter(|(_, c)| **c != 0).map(move |(j, _)| (0u8, [i as u16, j as u16]))
+                }),
+                0,
+            );
+            let points = thiele_points(num, [d0.len() - 1, d1.len() - 1], outer, false);
+            Ok(image_of_fraction(z, &numerator, &outer_product(z, &d0, &d1), outer, points))
+        }
+        Fit::Short(corner) => Err(Need::Corner(corner)),
+        Fit::Wrong => Err(Need::Thiele),
     }
 }
 
@@ -1020,6 +1538,37 @@ impl Lift {
             .max()
             .unwrap_or(0);
         self.modulus.significant_bits().checked_sub(1 + need)
+    }
+
+    /// Its denominator's terms modulo `q` and its numerator's degrees by
+    /// parameter ([`Plan::Known`]): when the denominator lifts with
+    /// [`KNOWN_MARGIN`] bits to spare (Wang's bound leaves the lift of a
+    /// residue that looks random a margin near zero) and `q` divides none of
+    /// its denominators. A wrong lift only costs its fit: the fit's checks
+    /// fail and Thiele takes the function. `wrong` (a test fault): every
+    /// lifted denominator gets a term one degree above its others in the
+    /// first parameter, which no function's denominator has, and is taken.
+    fn known(&self, q: u64, wrong: bool) -> Option<(Vec<([u16; 2], u64)>, [usize; 2])> {
+        if self.shape.is_empty() {
+            return None;
+        }
+        let z = Zp { q };
+        let mut need = 0u32;
+        let mut denominator = Vec::new();
+        for (&(side, e), r) in self.shape.iter().zip(&self.residues) {
+            if side == 1 {
+                let lifted = wang(r, &self.modulus)?;
+                need = need.max(lifted.numer().significant_bits() + lifted.denom().significant_bits());
+                denominator.push((e, rational_mod(z, &lifted)?));
+            }
+        }
+        if wrong {
+            let top = denominator.iter().map(|(e, _)| e[0]).max().unwrap_or(0);
+            denominator.push(([top + 1, 0], 1));
+            return Some((denominator, side_degrees(self.shape.iter().copied(), 0)));
+        }
+        let margin = self.modulus.significant_bits().checked_sub(1 + need)?;
+        (margin >= KNOWN_MARGIN).then(|| (denominator, side_degrees(self.shape.iter().copied(), 0)))
     }
 
     /// Take `image` modulo `q`: accept the lift if it agrees, else combine.
@@ -2601,13 +3150,49 @@ fn structural_workers(workers: usize, fixed: usize, per_worker: usize, room: usi
     workers.min(free / per_worker.max(1)).max(1)
 }
 
-/// The points a reconstruction whose probed Thiele lengths are `lengths`
-/// samples: [`PRIMES_ESTIMATE`] primes' grids ([`grid_size`]) and the
-/// verification's.
-fn points_for(lengths: [usize; 2], univariate: bool) -> usize {
+/// What the probe found of the functions it followed (E6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Probed {
+    /// Thiele lengths by parameter (nodes and checks).
+    lengths: [usize; 2],
+    /// The numerators' degrees by parameter, the largest on the lines.
+    numerator: [usize; 2],
+    /// Two parameters, the numerator fits on: the degrees of the separable
+    /// functions' numerators ([`Plan::Separated`]), and the share of the
+    /// probe's targets with a function whose denominator is not separable
+    /// (left to Thiele). None when no function is separable.
+    separated: Option<([usize; 2], f64)>,
+    /// The numerator fits are off (tests): every prime by Thiele.
+    thiele_only: bool,
+}
+
+/// The points a reconstruction of the probed functions samples
+/// ([`PRIMES_ESTIMATE`] primes and the verification's), as `(points at
+/// which every target expands, points at which only the targets of the
+/// functions left to Thiele expand, the share of those targets)`. The first
+/// prime: Thiele on its grid ([`grid_size`]); or, for two parameters, the
+/// two lines in each parameter the probe followed and the separable
+/// numerators' corner (their degrees and two), and the Thiele grid for the
+/// share of targets with a function not separable. The later primes fit the
+/// numerators to the lifted denominators on a corner of the numerators'
+/// degrees and two ([`Plan::Known`]). With the fits off, every prime's grid
+/// is the first's Thiele grid.
+fn points_for(probed: &Probed, univariate: bool) -> (usize, usize, f64) {
+    let lengths = probed.lengths;
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let (no, ni) = grid_size(lengths[outer], lengths[1 - outer], univariate);
-    PRIMES_ESTIMATE * no * ni + 2 * LANES
+    if probed.thiele_only {
+        return (PRIMES_ESTIMATE * no * ni + 2 * LANES, 0, 0.0);
+    }
+    let (first, thiele, share) = match (univariate, probed.separated) {
+        (false, Some((degrees, share))) => {
+            let region = region_points(lengths, [degrees[0] + 2, degrees[1] + 2]);
+            (region, if share > 0.0 { no * ni } else { 0 }, share)
+        }
+        _ => (no * ni, 0, 0.0),
+    };
+    let corner = (probed.numerator[0] + 2) * if univariate { 1 } else { probed.numerator[1] + 2 };
+    (first + (PRIMES_ESTIMATE - 1) * corner + 2 * LANES, thiele, share)
 }
 
 #[cfg(test)]
@@ -2806,66 +3391,178 @@ enum Filled {
     Unlucky,
 }
 
-/// Samples the given keys of a grid ([`fill`]).
-type SampleKeys<'a> = dyn FnMut(&mut Grid, &[[u16; 2]]) -> Result<std::result::Result<(), String>> + 'a;
+/// The images of one prime by how they were reconstructed ([`fill`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Planned {
+    /// Numerators fitted to a lifted denominator ([`Plan::Known`]).
+    known: usize,
+    /// Numerators fitted to the product of the denominator's parts in one
+    /// parameter alone ([`Plan::Separated`]).
+    separated: usize,
+    /// By Thiele: planned so, or after a fit did not apply.
+    thiele: usize,
+    fallback: usize,
+}
 
-/// Fill one prime's grid until every `open` slot has an image: sample its
-/// missing points (`sample`), reconstruct, grow the inner parameter by two
-/// values or the outer one by an eighth (at least two) on a need, up to
-/// [`MAX_GRID`] points and [`MAX_THIELE`] + 8 values in either parameter.
+/// Samples the given keys of a grid ([`fill`]), expanding the targets of the
+/// slots `only` (every open slot's when none).
+type SampleKeys<'a> = dyn FnMut(&mut Grid, &[[u16; 2]], Option<&[usize]>) -> Result<std::result::Result<(), String>> + 'a;
+
+/// Fill one prime's grid until every `open` slot has an image by its plan
+/// (`plans`, by position in `open`; a fit that does not apply becomes
+/// Thiele there). First the numerator fits ([`Plan::Known`],
+/// [`Plan::Separated`]): sample the points of the grid's lines and corner
+/// they take, every open slot's target expanded; reconstruct; lengthen the
+/// lines or widen the corner on a need. Then Thiele for the others
+/// ([`reconstruct_slot`]) on every point of the grid, of at least the
+/// largest of their Thiele lengths `thiele` ([`grid_size`]), the points the
+/// fits did not take expanding only their targets: grow the inner parameter
+/// by two values or the outer one by an eighth (at least two) on a need. Up
+/// to [`MAX_GRID`] points and [`MAX_THIELE`] + 8 values in either parameter.
 #[allow(clippy::too_many_arguments)]
 fn fill(
     grid: &mut Grid,
     open: &[usize],
+    plans: &mut [Plan],
+    thiele: &[(usize, usize)],
     univariate: bool,
     outer: usize,
     draw: &mut Draw,
     workers: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
     reconstruct_secs: &mut f64,
+    planned: &mut Planned,
     sample: &mut SampleKeys<'_>,
 ) -> Result<std::result::Result<Filled, String>> {
     // One parameter is the outer one: the grid's second holds one unused
     // value.
     debug_assert!(!univariate || outer == 0, "a single parameter is the outer one");
-    loop {
-        check()?;
-        let keys = grid.missing();
-        if let Err(reason) = sample(grid, &keys)? {
-            return Ok(Err(reason));
-        }
-        if grid.failed.len() > grid.samples.len() {
-            return Ok(Ok(Filled::Unlucky));
-        }
-        let t = Instant::now();
-        let filled: &Grid = grid;
-        let images = par_map(workers, open.len(), check, &|i| reconstruct_slot(filled, open[i], univariate, outer))?;
-        *reconstruct_secs += t.elapsed().as_secs_f64();
-        let need_outer = images.contains(&Err(Need::Outer));
-        let need_inner = images.contains(&Err(Need::Inner));
-        if !need_outer && !need_inner {
-            return Ok(Ok(Filled::Images(
-                images.into_iter().map(|image| image.expect("no slot needs more points")).collect(),
-            )));
-        }
-        if need_inner {
-            let n = grid.values[1 - outer].len();
-            grid.grow(1 - outer, n + 2, draw);
-        }
-        if need_outer {
-            let n = grid.values[outer].len();
-            grid.grow(outer, n + (n / 8).max(2), draw);
-        }
-        let total = grid.values[0].len() * grid.values[1].len();
-        if total > MAX_GRID || grid.values.iter().any(|v| v.len() > MAX_THIELE + 8) {
-            return Ok(Err(format!(
+    let too_large = |grid: &Grid| {
+        (grid.size() > MAX_GRID || grid.values.iter().any(|v| v.len() > MAX_THIELE + 8)).then(|| {
+            format!(
                 "a grid of {} x {} points modulo {} does not reconstruct every function",
                 grid.values[0].len(),
                 grid.values[1].len(),
                 grid.z.q
-            )));
+            )
+        })
+    };
+    let mut images: Vec<Option<Image>> = vec![None; open.len()];
+    // ---- The numerator fits.
+    let mut pending: Vec<usize> = (0..open.len()).filter(|&k| plans[k] != Plan::Thiele).collect();
+    let mixed = fault(Fault::Mixed);
+    if !pending.is_empty() {
+        grid.full = false;
+        loop {
+            check()?;
+            let corner = grid.corner;
+            grid.grow(0, corner[0], draw);
+            if !univariate {
+                let lines = grid.lines;
+                grid.grow(1, corner[1], draw);
+                for p in 0..2 {
+                    if lines[p] > 0 {
+                        grid.grow(p, lines[p], draw);
+                        grid.grow(1 - p, 2, draw);
+                    }
+                }
+            }
+            if let Some(reason) = too_large(grid) {
+                return Ok(Err(reason));
+            }
+            let keys = grid.missing();
+            if let Err(reason) = sample(grid, &keys, None)? {
+                return Ok(Err(reason));
+            }
+            if grid.failed.len() > grid.samples.len() {
+                return Ok(Ok(Filled::Unlucky));
+            }
+            let t = Instant::now();
+            let filled: &Grid = grid;
+            let plans_now: &[Plan] = plans;
+            let results = par_map(workers, pending.len(), check, &|k| {
+                let k = pending[k];
+                reconstruct_planned(filled, open[k], univariate, outer, &plans_now[k], mixed)
+            })?;
+            *reconstruct_secs += t.elapsed().as_secs_f64();
+            let mut next = Vec::new();
+            for (&k, result) in pending.iter().zip(results) {
+                match result {
+                    Ok(image) => {
+                        match plans[k] {
+                            Plan::Known { .. } => planned.known += 1,
+                            _ => planned.separated += 1,
+                        }
+                        images[k] = Some(image);
+                    }
+                    Err(Need::Lines(lines)) => {
+                        grid.lines = [grid.lines[0].max(lines[0]), grid.lines[1].max(lines[1])];
+                        next.push(k);
+                    }
+                    Err(Need::Corner(corner)) => {
+                        grid.corner = [grid.corner[0].max(corner[0]), grid.corner[1].max(corner[1])];
+                        next.push(k);
+                    }
+                    Err(Need::Thiele | Need::Outer | Need::Inner) => {
+                        plans[k] = Plan::Thiele;
+                        planned.fallback += 1;
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            pending = next;
         }
     }
+    // ---- Thiele for the others.
+    let thieles: Vec<usize> = (0..open.len()).filter(|&k| images[k].is_none()).collect();
+    if !thieles.is_empty() {
+        grid.full = true;
+        let (o, i) = thieles.iter().fold((0, 0), |(o, i), &k| (o.max(thiele[k].0), i.max(thiele[k].1)));
+        let (o, i) = grid_size(o, i, univariate);
+        grid.grow(outer, o, draw);
+        if !univariate {
+            grid.grow(1 - outer, i, draw);
+        }
+        let slots: Vec<usize> = thieles.iter().map(|&k| open[k]).collect();
+        let only = (thieles.len() < open.len()).then_some(slots.as_slice());
+        loop {
+            check()?;
+            if let Some(reason) = too_large(grid) {
+                return Ok(Err(reason));
+            }
+            let keys = grid.missing();
+            if let Err(reason) = sample(grid, &keys, only)? {
+                return Ok(Err(reason));
+            }
+            if grid.failed.len() > grid.samples.len() {
+                return Ok(Ok(Filled::Unlucky));
+            }
+            let t = Instant::now();
+            let filled: &Grid = grid;
+            let results = par_map(workers, slots.len(), check, &|k| reconstruct_slot(filled, slots[k], univariate, outer))?;
+            *reconstruct_secs += t.elapsed().as_secs_f64();
+            let need_outer = results.contains(&Err(Need::Outer));
+            let need_inner = results.contains(&Err(Need::Inner));
+            if !need_outer && !need_inner {
+                for (&k, image) in thieles.iter().zip(results) {
+                    images[k] = Some(image.expect("no slot needs more points"));
+                }
+                planned.thiele += thieles.len();
+                break;
+            }
+            if need_inner {
+                let n = grid.values[1 - outer].len();
+                grid.grow(1 - outer, n + 2, draw);
+            }
+            if need_outer {
+                let n = grid.values[outer].len();
+                grid.grow(outer, n + (n / 8).max(2), draw);
+            }
+        }
+    }
+    Ok(Ok(Filled::Images(images.into_iter().map(|image| image.expect("every slot has an image")).collect())))
 }
 
 /// A program's data modulo `q`, or none when `q` divides a route row's
@@ -3260,47 +3957,74 @@ fn reconstruct<const N: usize>(
         values,
         out: vec![[0; LANES]; probe_slots],
     };
-    // ---- The probe: one line in each parameter through the grid's corner,
-    // over the probe's targets.
+    // ---- The probe, over the probe's targets: in each parameter the lines
+    // through the grid's first two values of the other (one line for a
+    // single parameter, or with the numerator fits off). Their Thiele
+    // lengths, the numerators' degrees on them, and for two parameters the
+    // parts of each function's denominator in one parameter alone
+    // ([`Slices`]); the lines become the first prime's ([`Plan::Separated`]).
     let probe: Vec<usize> = if probe_slots <= PROBE_SLOTS {
         (0..probe_slots).collect()
     } else {
         (0..PROBE_SLOTS).map(|i| i * probe_slots / PROBE_SLOTS).collect()
     };
+    let fits = !thiele_only();
+    let per = if univariate || !fits { 1 } else { 2 };
     let mut grid = Grid::new(q1, univariate);
-    for p in 0..n_params {
-        grid.grow(p, 1, &mut draw);
-    }
-    let mut lines: Vec<Vec<Thiele>> = (0..n_params).map(|_| vec![Thiele::default(); probe.len()]).collect();
-    let mut converged = [false, univariate];
+    let mut lines: Vec<Vec<Vec<Thiele>>> =
+        (0..n_params).map(|_| (0..per).map(|_| vec![Thiele::default(); probe.len()]).collect()).collect();
+    let mut converged = vec![vec![false; per]; n_params];
     let mut lengths = [0usize, if univariate { 1 } else { 0 }];
-    let estimate = |lengths: [usize; 2]| points_for(lengths, univariate).div_ceil(LANES) as f64 * pass_secs;
+    // By line: the next index it asks for, and the points it has taken.
+    let mut asked = [[0usize; 2]; 2];
+    let mut pushed = [[0usize; 2]; 2];
+    let key_of = |p: usize, l: usize, k: usize| {
+        let mut key = [0u16; 2];
+        key[p] = k as u16;
+        key[1 - p] = l as u16;
+        key
+    };
+    // Passes expanding only the targets with a function left to Thiele.
+    let thiele_pass = |share: f64| cost.pass(program.work as f64, expand_entries * share, program.levels.len());
+    let estimate = |probed: &Probed| -> (usize, f64) {
+        let (all, thiele, share) = points_for(probed, univariate);
+        (all + thiele, all.div_ceil(LANES) as f64 * pass_secs + thiele.div_ceil(LANES) as f64 * thiele_pass(share))
+    };
     let unbounded = Budget {
         started,
         secs: None,
     };
-    let mut corner = true;
     let mut probe_passes = 0usize;
     let probe_started = Instant::now();
-    while !(converged[0] && converged[1]) {
+    while !converged.iter().flatten().all(|&c| c) {
         (cx.check)()?;
-        let mut keys = Vec::new();
-        if corner {
-            keys.push([0u16, 0]);
-            corner = false;
-        }
-        while keys.len() < LANES {
+        let mut keys: Vec<[u16; 2]> = Vec::new();
+        loop {
             let before = keys.len();
             for p in 0..n_params {
-                if !converged[p] && keys.len() < LANES {
-                    let i = grid.values[p].len();
-                    grid.grow(p, i + 1, &mut draw);
-                    let mut key = [0u16; 2];
-                    key[p] = i as u16;
-                    keys.push(key);
+                for l in 0..per {
+                    if converged[p][l] || keys.len() >= LANES {
+                        continue;
+                    }
+                    // The line's next point not sampled yet (its first two
+                    // are another line's).
+                    let mut k = asked[p][l];
+                    loop {
+                        let key = key_of(p, l, k);
+                        if !(grid.samples.contains_key(&key) || grid.failed.contains(&key) || keys.contains(&key)) {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    grid.grow(p, k + 1, &mut draw);
+                    if !univariate {
+                        grid.grow(1 - p, l + 1, &mut draw);
+                    }
+                    keys.push(key_of(p, l, k));
+                    asked[p][l] = k + 1;
                 }
             }
-            if keys.len() == before {
+            if keys.len() == before || keys.len() >= LANES {
                 break;
             }
         }
@@ -3313,22 +4037,28 @@ fn reconstruct<const N: usize>(
         if probe_passes == 1 && grid.samples.is_empty() {
             return Ok(Attempt::Declined("the first probe pass failed at every point".into()));
         }
-        // Each line takes the pass's points on it in order, the lines on
-        // the workers ([`push_lines`]).
+        // Each line takes its points in order as far as they are sampled,
+        // the lines on the workers ([`push_lines`]).
         for p in 0..n_params {
-            let on_line: Vec<(u64, &[u64])> = keys
-                .iter()
-                .filter(|key| univariate || key[1 - p] == 0)
-                .filter_map(|key| {
-                    let values = grid.samples.get(key)?;
-                    Some((grid.values[p][usize::from(key[p])], values.as_slice()))
-                })
-                .collect();
-            push_lines(&mut lines[p], &probe, &on_line, grid.z, workers, cx.check)?;
+            for l in 0..per {
+                let mut on_line: Vec<(u64, &[u64])> = Vec::new();
+                while pushed[p][l] < asked[p][l] {
+                    let key = key_of(p, l, pushed[p][l]);
+                    if let Some(values) = grid.samples.get(&key) {
+                        on_line.push((grid.values[p][pushed[p][l]], values.as_slice()));
+                    } else if !grid.failed.contains(&key) {
+                        break;
+                    }
+                    pushed[p][l] += 1;
+                }
+                push_lines(&mut lines[p][l], &probe, &on_line, grid.z, workers, cx.check)?;
+            }
         }
         for p in 0..n_params {
-            converged[p] = lines[p].iter().all(Thiele::converged);
-            lengths[p] = lines[p].iter().map(Thiele::points).max().unwrap_or(0);
+            for l in 0..per {
+                converged[p][l] = lines[p][l].iter().all(Thiele::converged);
+            }
+            lengths[p] = lines[p].iter().flatten().map(Thiele::points).max().unwrap_or(0);
         }
         if fault(Fault::Degree) || lengths.iter().any(|&l| l > MAX_THIELE) {
             return Ok(Attempt::Declined(format!(
@@ -3336,7 +4066,13 @@ fn reconstruct<const N: usize>(
                 names.join(", ")
             )));
         }
-        let bound = estimate(lengths);
+        // At least: the lines so far, numerators of degree zero.
+        let (_, bound) = estimate(&Probed {
+            lengths,
+            numerator: [0, 0],
+            separated: (!univariate && fits).then_some(([0, 0], 0.0)),
+            thiele_only: !fits,
+        });
         if mode != Mode::Force && bound > limit_secs {
             return Ok(Attempt::Declined(format!(
                 "after {probe_passes} probe passes ({:.1} s) its Thiele lengths are at least {lengths:?} in {}, an estimated reconstruction of at least {bound:.0} s beyond its limit of {}",
@@ -3346,18 +4082,72 @@ fn reconstruct<const N: usize>(
             )));
         }
     }
-    let fr_points = points_for(lengths, univariate);
-    let fr_secs = estimate(lengths);
+    // The probed functions: their numerators' degrees, and which
+    // denominators are the product of their parts in one parameter alone.
+    let z1 = grid.z;
+    let probe_owners = probe_support.owners();
+    let probed = if per == 1 {
+        let numerator = par_map(workers, probe.len(), cx.check, &|s| {
+            let n = lines[0][0][s].rational(z1).0.len().saturating_sub(1);
+            let m = if univariate { 0 } else { lines[1][0][s].rational(z1).0.len().saturating_sub(1) };
+            [n, m]
+        })?
+        .into_iter()
+        .fold([0, 0], |a, d| [a[0].max(d[0]), a[1].max(d[1])]);
+        Probed {
+            lengths,
+            numerator,
+            separated: None,
+            thiele_only: !fits,
+        }
+    } else {
+        let mixed = fault(Fault::Mixed);
+        let slices = par_map(workers, probe.len(), cx.check, &|s| {
+            let fractions = [0, 1].map(|p| [0, 1].map(|l| lines[p][l][s].rational(z1)));
+            let slices = Slices::new(z1, &fractions);
+            (slices.separable && !mixed, slices.degrees)
+        })?;
+        let numerator = slices.iter().fold([0, 0], |a, (_, d)| [a[0].max(d[0]), a[1].max(d[1])]);
+        let corner = slices.iter().filter(|s| s.0).fold(None, |a: Option<[usize; 2]>, (_, d)| {
+            Some(a.map_or(*d, |a| [a[0].max(d[0]), a[1].max(d[1])]))
+        });
+        let mut mixed = HashSet::new();
+        for (k, (separable, _)) in slices.iter().enumerate() {
+            if !separable {
+                mixed.insert(probe_owners[probe[k]]);
+            }
+        }
+        Probed {
+            lengths,
+            numerator,
+            separated: corner.map(|c| (c, mixed.len() as f64 / probe_targets.len().max(1) as f64)),
+            thiele_only: false,
+        }
+    };
+    let probe_lines = [asked[0][0].max(asked[0][1]), asked[1][0].max(asked[1][1])];
+    let (fr_points, fr_secs) = estimate(&probed);
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let probe_secs = probe_started.elapsed().as_secs_f64();
     let taken = mode == Mode::Force || fr_secs <= limit_secs;
     (cx.stage)(format!(
-        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass); about {fr_points} points, estimated {fr_secs:.0} s against a limit of {}: {}",
+        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass); numerators of degrees {}{}; about {fr_points} points, estimated {fr_secs:.0} s against a limit of {}: {}",
         if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
         names.join("/"),
         probe_targets.len(),
         timing.form_secs / probe_passes.max(1) as f64,
         timing.expand_secs / probe_passes.max(1) as f64,
+        if univariate { format!("{}", probed.numerator[0]) } else { format!("{}/{}", probed.numerator[0], probed.numerator[1]) },
+        match (fits, probed.separated) {
+            (false, _) => ", the numerator fits off".to_string(),
+            (true, _) if univariate => String::new(),
+            (true, None) => ", no denominator separable".to_string(),
+            (true, Some((degrees, share))) => format!(
+                ", separable denominators with numerators of degrees {}/{} ({:.0}% of the probed targets with one not separable)",
+                degrees[0],
+                degrees[1],
+                100.0 * share
+            ),
+        },
         cost.limit_reason(leaves, slots_estimate),
         match (mode, taken) {
             (Mode::Force, _) => "forced",
@@ -3379,10 +4169,8 @@ fn reconstruct<const N: usize>(
     let accs = prober.accs.into_inner().unwrap_or_else(|p| p.into_inner());
     // ---- The other targets' support.
     let (support, _admitted_rest, accs) = if partial {
-        // Only the probe's targets were sampled at its points: the first
-        // prime samples every target again (a failed point stays failed).
-        grid.samples.clear();
-        held.release();
+        // Only the probe's targets were sampled at its points: the others
+        // are sampled there once their support is known (below).
         (cx.check)()?;
         let rest_started = Instant::now();
         let mut probed = vec![false; n_targets];
@@ -3407,7 +4195,7 @@ fn reconstruct<const N: usize>(
             Ok(found) => found.leaves,
             Err(reason) => return Ok(Attempt::Declined(format!("discovery: {reason}"))),
         };
-        let accs = discovering.accs.into_inner().unwrap_or_else(|p| p.into_inner());
+        let mut accs = discovering.accs.into_inner().unwrap_or_else(|p| p.into_inner());
         let (mut from_probe, mut from_rest) = (0..probe_targets.len(), found_rest.into_iter());
         let mut found: Vec<Vec<u32>> = (0..n_targets)
             .map(|t| {
@@ -3431,12 +4219,92 @@ fn reconstruct<const N: usize>(
         let admitted = (cx.govern)(more)?;
         held.base += more;
         buffers.out = vec![[0; LANES]; support.slots()];
+        let discovered_secs = rest_started.elapsed().as_secs_f64();
+        // The probe's points (E6.2): the probe's targets keep their values
+        // there and the others are sampled at them, so that the first prime
+        // starts from the probe's lines instead of sampling them again.
+        let reuse_started = Instant::now();
+        let mut keys: Vec<[u16; 2]> = grid.samples.keys().copied().collect();
+        keys.sort_unstable();
+        let rest_support = Support::with_leaves(
+            rest_pre.targets.clone(),
+            rest.iter().map(|&t| support.leaves_of(t).to_vec()).collect(),
+        );
+        let mut rest_grid = Grid::new(q1, univariate);
+        rest_grid.values = grid.values.clone();
+        {
+            let resampler = Sampler {
+                program: &program,
+                support: &rest_support,
+                seeds: &state.seeds,
+                unknowns,
+                workers,
+                n_params,
+                check: cx.check,
+                accs: Mutex::new(accs),
+                helpers: &helpers,
+            };
+            let mut rest_buffers = Buffers {
+                values: std::mem::take(&mut buffers.values),
+                out: vec![[0; LANES]; rest_support.slots()],
+            };
+            let sampled = sample(
+                &resampler,
+                &pd1,
+                &mut rest_buffers,
+                &mut rest_grid,
+                &keys,
+                None,
+                Some(&rest_needed),
+                lenient,
+                &mut held,
+                &mut timing,
+                &budget,
+            )?;
+            buffers.values = rest_buffers.values;
+            accs = resampler.accs.into_inner().unwrap_or_else(|p| p.into_inner());
+            if let Err(reason) = sampled {
+                return Ok(Attempt::Declined(reason));
+            }
+        }
+        // The probe's and the others' values by the support's slots.
+        let mut from_probe: Vec<Option<usize>> = vec![None; probe_slots];
+        for (pt, &t) in probe_targets.iter().enumerate() {
+            let full = support.leaves_of(t);
+            for (k, leaf) in probe_support.leaves_of(pt).iter().enumerate() {
+                if let Ok(i) = full.binary_search(leaf) {
+                    from_probe[probe_support.start[pt] + k] = Some(support.start[t] + i);
+                }
+            }
+        }
+        let from_rest: Vec<usize> = rest.iter().flat_map(|&t| support.start[t]..support.start[t + 1]).collect();
+        for &key in &keys {
+            let probed_values = grid.samples.remove(&key).expect("a probed point");
+            match rest_grid.samples.remove(&key) {
+                Some(rest_values) => {
+                    let mut values = vec![0u64; support.slots()];
+                    for (k, v) in probed_values.into_iter().enumerate() {
+                        if let Some(s) = from_probe[k] {
+                            values[s] = v;
+                        }
+                    }
+                    for (k, v) in rest_values.into_iter().enumerate() {
+                        values[from_rest[k]] = v;
+                    }
+                    grid.samples.insert(key, values);
+                }
+                None => {
+                    grid.failed.insert(key);
+                }
+            }
+        }
         (cx.stage)(format!(
-            "envelope: F_p reconstruction support: {n_targets} targets onto {} leaves, {} target-leaf functions nonzero at 8 points ({:.1} s for the other {} targets)",
+            "envelope: F_p reconstruction support: {n_targets} targets onto {} leaves, {} target-leaf functions nonzero at 8 points ({discovered_secs:.1} s for the other {} targets; sampled at the probe's {} points in {:.1} s)",
             support.distinct,
             support.slots(),
-            rest_started.elapsed().as_secs_f64(),
-            rest.len()
+            rest.len(),
+            keys.len(),
+            reuse_started.elapsed().as_secs_f64(),
         ))?;
         (support, Some(admitted), accs)
     } else {
@@ -3467,6 +4335,7 @@ fn reconstruct<const N: usize>(
     let mut reopened_slot = vec![false; slots];
     let mut used_primes = Vec::new();
     let mut prime_grids = Vec::new();
+    let mut plan_totals = Planned::default();
     let mut first = Some((pd1, grid));
     let mut tries = 0usize;
     let mut by_verification = 0usize;
@@ -3483,10 +4352,22 @@ fn reconstruct<const N: usize>(
                     open.len()
                 )));
             }
-            let (pd, mut grid, sizes) = match first.take() {
-                Some((pd, grid)) => {
-                    let sizes = grid_size(lengths[outer], lengths[1 - outer], univariate);
-                    (pd, grid, sizes)
+            // The plans (E6.2): the first prime's from the probe; a later
+            // prime fits the numerator to the lifted denominator where it is
+            // known ([`Lift::known`]), else as the first prime does. The
+            // grid's lines and corner start from the plans' degrees, its
+            // Thiele grid from the slots' Thiele lengths.
+            let (pd, mut grid, mut plans, thiele) = match first.take() {
+                Some((pd, mut grid)) => {
+                    let plan = match probed.separated {
+                        Some((degrees, _)) => {
+                            grid.lines = probe_lines;
+                            grid.corner = [degrees[0] + 2, degrees[1] + 2];
+                            Plan::Separated
+                        }
+                        None => Plan::Thiele,
+                    };
+                    (pd, grid, vec![plan; open.len()], vec![(lengths[outer], lengths[1 - outer]); open.len()])
                 }
                 None => {
                     let q = primes.next().expect("primes below 2^62");
@@ -3495,19 +4376,40 @@ fn reconstruct<const N: usize>(
                         continue;
                     };
                     held.release();
-                    let (o, i) = open.iter().fold((0, 0), |(o, i), &s| {
-                        (o.max(lifts[s].outer_points), i.max(lifts[s].inner_points))
-                    });
-                    (pd, Grid::new(q, univariate), grid_size(o, i, univariate))
+                    let (known, wrong) = (fits && !fault(Fault::Known), fault(Fault::KnownWrong));
+                    let plans = par_map(workers, open.len(), cx.check, &|k| {
+                        let lift = &lifts[open[k]];
+                        match known.then(|| lift.known(q, wrong)).flatten() {
+                            Some((denominator, degrees)) => Plan::Known { denominator, degrees },
+                            None if fits && !univariate => Plan::Separated,
+                            None => Plan::Thiele,
+                        }
+                    })?;
+                    let mut grid = Grid::new(q, univariate);
+                    for (k, plan) in plans.iter().enumerate() {
+                        let shape = &lifts[open[k]].shape;
+                        let numerator = side_degrees(shape.iter().copied(), 0);
+                        let corner = match plan {
+                            Plan::Known { degrees, .. } => [degrees[0] + 2, if univariate { 1 } else { degrees[1] + 2 }],
+                            Plan::Separated => {
+                                // Its lines: the Thiele lengths of its
+                                // fractions in each parameter.
+                                let denominator = side_degrees(shape.iter().copied(), 1);
+                                for p in 0..2 {
+                                    let length = (2 * numerator[p]).max(2 * denominator[p] + 1) + CHECK;
+                                    grid.lines[p] = grid.lines[p].max(length);
+                                }
+                                [numerator[0] + 2, numerator[1] + 2]
+                            }
+                            Plan::Thiele => [0, 0],
+                        };
+                        grid.corner = [grid.corner[0].max(corner[0]), grid.corner[1].max(corner[1])];
+                    }
+                    let thiele = open.iter().map(|&s| (lifts[s].outer_points, lifts[s].inner_points)).collect();
+                    (pd, grid, plans, thiele)
                 }
             };
             let q = pd.z.q;
-            let mut size = [0usize; 2];
-            size[outer] = sizes.0;
-            size[1 - outer] = sizes.1;
-            for (p, &n) in size.iter().enumerate().take(n_params) {
-                grid.grow(p, n.max(grid.values[p].len()), &mut draw);
-            }
             let mut expand = vec![false; support.targets.len()];
             for &s in &open {
                 expand[owners[s] as usize] = true;
@@ -3522,24 +4424,48 @@ fn reconstruct<const N: usize>(
             // sampling prime fails.
             let unlucky = fault(Fault::Unlucky) && sampling_primes().nth(1) == Some(q);
             let mut reconstruct_secs = 0.0;
+            let mut planned = Planned::default();
+            // The targets (and their formation) of the slots Thiele takes
+            // after the fits, by those slots.
+            let mut only_targets: Option<(Vec<usize>, Vec<bool>, Vec<bool>)> = None;
             let filled = fill(
                 &mut grid,
                 &open,
+                &mut plans,
+                &thiele,
                 univariate,
                 outer,
                 &mut draw,
                 workers,
                 cx.check,
                 &mut reconstruct_secs,
-                &mut |grid, keys| {
+                &mut planned,
+                &mut |grid, keys, only| {
+                    let (expand, needed) = match only {
+                        None => (expand.as_deref(), needed.as_deref()),
+                        Some(slots) => {
+                            if only_targets.as_ref().is_none_or(|(s, _, _)| s.as_slice() != slots) {
+                                let mut expand = vec![false; support.targets.len()];
+                                for &s in slots {
+                                    expand[owners[s] as usize] = true;
+                                }
+                                let needed = program.needed(
+                                    expand.iter().zip(&support.targets).filter(|(open, _)| **open).map(|(_, &c)| c),
+                                );
+                                only_targets = Some((slots.to_vec(), expand, needed));
+                            }
+                            let (_, expand, needed) = only_targets.as_ref().expect("the targets of these slots");
+                            (Some(expand.as_slice()), Some(needed.as_slice()))
+                        }
+                    };
                     let sampled = sample(
                         &sampler,
                         &pd,
                         &mut buffers,
                         grid,
                         keys,
-                        expand.as_deref(),
-                        needed.as_deref(),
+                        expand,
+                        needed,
                         lenient,
                         &mut held,
                         &mut timing,
@@ -3569,11 +4495,27 @@ fn reconstruct<const N: usize>(
                 lifts[s].feed(image, q);
             }
             used_primes.push(q);
-            prime_grids.push(if share < 1.0 {
-                format!("{}x{} forming {:.0}% of the rows", grid.values[0].len(), grid.values[1].len(), 100.0 * share)
-            } else {
-                format!("{}x{}", grid.values[0].len(), grid.values[1].len())
-            });
+            plan_totals.known += planned.known;
+            plan_totals.separated += planned.separated;
+            plan_totals.thiele += planned.thiele;
+            plan_totals.fallback += planned.fallback;
+            let mut text = format!(
+                "{}x{} ({} points",
+                grid.values[0].len(),
+                grid.values[1].len(),
+                grid.samples.len() + grid.failed.len()
+            );
+            if planned.known + planned.separated + planned.fallback > 0 {
+                text.push_str(&format!(
+                    ": {} known, {} separated, {} by Thiele of which {} after a fit",
+                    planned.known, planned.separated, planned.thiele, planned.fallback
+                ));
+            }
+            if share < 1.0 {
+                text.push_str(&format!(", forming {:.0}% of the rows", 100.0 * share));
+            }
+            text.push(')');
+            prime_grids.push(text);
             open.retain(|&s| !lifts[s].done);
             // A small tail of lifts with bits to spare: the verification at
             // fresh points modulo fresh primes confirms them rather than a
@@ -3770,7 +4712,7 @@ fn reconstruct<const N: usize>(
         *by_primes.entry(l.primes).or_default() += 1;
     }
     (cx.stage)(format!(
-        "envelope: {} target rules ({terms} terms; {zero_slots} of {slots} functions zero) by F_p reconstruction in {:.1} s: degrees in {} numerator <= {:?}, denominator <= {:?}, coefficients <= {max_bits} bits; {} primes ({}; functions by primes {:?}, {by_verification} confirmed by the verification alone, {reopened} reopened by it; {skipped_primes} primes skipped), {} points in {} passes ({:.1} s of passes, probe {probe_secs:.1} s), reconstruction {:.1} s; {checked} values verified at 2 x {LANES} fresh points modulo fresh primes ({verify_secs:.1} s); {modular} values equal to the modular elimination's ({modular_secs:.1} s); {} guard factors; assembly {assemble_secs:.1} s",
+        "envelope: {} target rules ({terms} terms; {zero_slots} of {slots} functions zero) by F_p reconstruction in {:.1} s: degrees in {} numerator <= {:?}, denominator <= {:?}, coefficients <= {max_bits} bits; {} primes ({}; functions by primes {:?}, {by_verification} confirmed by the verification alone, {reopened} reopened by it; {skipped_primes} primes skipped; images: {} numerators fitted to a lifted denominator, {} to separable ones, {} by Thiele, {} of them after a fit), {} points in {} passes ({:.1} s of passes, probe {probe_secs:.1} s), reconstruction {:.1} s; {checked} values verified at 2 x {LANES} fresh points modulo fresh primes ({verify_secs:.1} s); {modular} values equal to the modular elimination's ({modular_secs:.1} s); {} guard factors; assembly {assemble_secs:.1} s",
         pivots.len(),
         started.elapsed().as_secs_f64(),
         names.join("/"),
@@ -3779,6 +4721,10 @@ fn reconstruct<const N: usize>(
         used_primes.len(),
         prime_grids.join(", "),
         by_primes,
+        plan_totals.known,
+        plan_totals.separated,
+        plan_totals.thiele,
+        plan_totals.fallback,
         timing.points,
         timing.passes,
         timing.pass_secs,
@@ -4072,7 +5018,7 @@ mod tests {
     }
 
     /// The production loop of one prime ([`fill`], on two threads) over
-    /// `functions`, from [`start_grid`].
+    /// `functions`, from [`start_grid`], by Thiele.
     fn fill_functions(
         q: u64,
         functions: &[(Poly2, Poly2)],
@@ -4081,15 +5027,56 @@ mod tests {
         poles: &[[u16; 2]],
         unlucky: bool,
     ) -> std::result::Result<Filled, String> {
+        let mut plans = vec![Plan::Thiele; functions.len()];
+        fill_planned(q, functions, univariate, outer, poles, unlucky, &mut plans, [0, 0], [0, 0]).0
+    }
+
+    /// [`fill_functions`] by `plans`, the grid's lines and corner starting
+    /// at `lines` and `corner`: what it gave, by plan, and the points it
+    /// sampled (with the slots each sample expanded, all when none).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_planned(
+        q: u64,
+        functions: &[(Poly2, Poly2)],
+        univariate: bool,
+        outer: usize,
+        poles: &[[u16; 2]],
+        unlucky: bool,
+        plans: &mut [Plan],
+        lines: [usize; 2],
+        corner: [usize; 2],
+    ) -> (std::result::Result<Filled, String>, Planned, usize, Vec<Option<Vec<usize>>>) {
         let mut draw = Draw(99);
         let mut grid = start_grid(q, univariate, &mut draw);
+        grid.lines = lines;
+        grid.corner = corner;
         let open: Vec<usize> = (0..functions.len()).collect();
+        let thiele = vec![(0, 0); functions.len()];
         let mut secs = 0.0;
-        fill(&mut grid, &open, univariate, outer, &mut draw, 2, &no_check, &mut secs, &mut |grid, keys| {
-            sample_functions(grid, keys, functions, poles, unlucky);
-            Ok(Ok(()))
-        })
-        .unwrap()
+        let mut planned = Planned::default();
+        let mut expanded = Vec::new();
+        let filled = fill(
+            &mut grid,
+            &open,
+            plans,
+            &thiele,
+            univariate,
+            outer,
+            &mut draw,
+            2,
+            &no_check,
+            &mut secs,
+            &mut planned,
+            &mut |grid, keys, only| {
+                if !keys.is_empty() {
+                    expanded.push(only.map(<[usize]>::to_vec));
+                }
+                sample_functions(grid, keys, functions, poles, unlucky);
+                Ok(Ok(()))
+            },
+        )
+        .unwrap();
+        (filled, planned, grid.samples.len() + grid.failed.len(), expanded)
     }
 
     /// The images [`fill`] gives for `functions`.
@@ -4206,6 +5193,270 @@ mod tests {
         assert!(matches!(fill_functions(q, &tame, false, 1, &[], true), Ok(Filled::Unlucky)));
         // The sizes stay within the caps.
         const { assert!((MAX_THIELE + 8) * (MAX_THIELE + 8) <= MAX_GRID) };
+    }
+
+    // ---- Numerator fits (E6.2).
+
+    /// Newton at shared nodes reproduces a polynomial and its coefficients;
+    /// the fit of two parameters returns a polynomial of its degrees, refuses
+    /// a fraction (a check fails) or one of higher degree, and asks for a
+    /// larger corner when rows are short.
+    #[test]
+    fn numerator_fits_take_polynomials_and_refuse_fractions_and_higher_degrees() {
+        let q = q1();
+        let z = Zp { q };
+        let mut draw = Draw(5);
+        let p: Vec<u64> = (0..6).map(|_| draw.fresh(q, &[])).collect();
+        let xs: Vec<u64> = (0..6).map(|_| draw.fresh(q, &[])).collect();
+        let nodes = Nodes::new(z, xs.clone());
+        let c = nodes.differences(z, &xs.iter().map(|&x| peval(z, &p, x)).collect::<Vec<_>>());
+        assert_eq!(nodes.monomials(z, &c, 5), p);
+        let x = draw.fresh(q, &[]);
+        assert_eq!(nodes.eval(z, &c, x), peval(z, &p, x));
+        let grid = start_grid(q, false, &mut draw);
+        let mut values = grid.values.clone();
+        for v in values.iter_mut() {
+            while v.len() < 8 {
+                let next = draw.fresh(q, v);
+                v.push(next);
+            }
+        }
+        let n = random2(&mut draw, q, [4, 3], 70);
+        let f = |i: usize, j: usize| Some(eval2(z, &n, [values[0][i], values[1][j]]));
+        let dense = |p: &Poly2, d: [usize; 2]| {
+            let mut out = vec![vec![0u64; d[1] + 1]; d[0] + 1];
+            for (e, c) in p {
+                out[usize::from(e[0])][usize::from(e[1])] = *c;
+            }
+            out
+        };
+        assert_eq!(fit_polynomial(z, &values, [6, 5], [4, 3], false, &f), Fit::Poly(dense(&n, [4, 3])));
+        // More checks than one in each direction take the same polynomial.
+        assert_eq!(fit_polynomial(z, &values, [8, 8], [4, 3], false, &f), Fit::Poly(dense(&n, [4, 3])));
+        // A degree too low in either parameter fails a check.
+        assert_eq!(fit_polynomial(z, &values, [8, 8], [3, 3], false, &f), Fit::Wrong);
+        assert_eq!(fit_polynomial(z, &values, [8, 8], [4, 2], false, &f), Fit::Wrong);
+        // A fraction is no polynomial.
+        let d = random2(&mut draw, q, [1, 1], 100);
+        let g = |i: usize, j: usize| {
+            let point = [values[0][i], values[1][j]];
+            Some(z.mul(eval2(z, &n, point), z.inv(eval2(z, &d, point))))
+        };
+        assert_eq!(fit_polynomial(z, &values, [8, 8], [5, 4], false, &g), Fit::Wrong);
+        // Too few rows, or rows short of a failed column: a larger corner.
+        assert_eq!(fit_polynomial(z, &values, [5, 5], [4, 3], false, &f), Fit::Short([6, 5]));
+        let holed = |i: usize, j: usize| if j == 1 { None } else { f(i, j) };
+        assert_eq!(fit_polynomial(z, &values, [6, 5], [4, 3], false, &holed), Fit::Short([6, 6]));
+        assert_eq!(fit_polynomial(z, &values, [6, 6], [4, 3], false, &holed), Fit::Poly(dense(&n, [4, 3])));
+        // One parameter: its values are the rows.
+        let one = vec![([0u16, 0u16], 3u64), ([3, 0], 5)];
+        let h = |i: usize, _: usize| Some(eval2(z, &one, [values[0][i], 0]));
+        assert_eq!(fit_polynomial(z, &values, [5, 1], [3, 0], true, &h), Fit::Poly(vec![vec![3], vec![0], vec![0], vec![5]]));
+    }
+
+    /// The lines' gcds are the denominator's parts in one parameter alone:
+    /// separable for `d0(x) d1(y)`, not for a factor in both parameters.
+    #[test]
+    fn two_lines_in_each_parameter_give_the_denominators_parts_in_one_parameter() {
+        let q = q1();
+        let z = Zp { q };
+        let mut draw = Draw(17);
+        let line = |n: &Poly2, d: &Poly2, p: usize, at: u64| -> (Vec<u64>, Vec<u64>) {
+            let t = thiele(
+                z,
+                (1..60u64).filter_map(|x| {
+                    let mut point = [0u64; 2];
+                    point[p] = x;
+                    point[1 - p] = at;
+                    let den = eval2(z, d, point);
+                    (den != 0).then(|| (x, z.mul(eval2(z, n, point), z.inv(den))))
+                }),
+            )
+            .unwrap();
+            t.rational(z)
+        };
+        let mut fractions = |n: &Poly2, d: &Poly2| {
+            let at = [draw.fresh(q, &[]), draw.fresh(q, &[])];
+            [0, 1].map(|p| [0, 1].map(|l| line(n, d, p, at[l])))
+        };
+        // n / ((x^2 + 3)(y - 2)) with n of degrees 3 / 2.
+        let n = random2(&mut Draw(3), q, [3, 2], 80);
+        let d: Poly2 = vec![([2, 1], 1), ([2, 0], z.neg(2)), ([0, 1], 3), ([0, 0], z.neg(6))];
+        let slices = Slices::new(z, &fractions(&n, &d));
+        assert!(slices.separable);
+        assert_eq!(slices.contents, [vec![3, 0, 1], vec![z.neg(2), 1]]);
+        assert_eq!(slices.degrees, [3, 2]);
+        // Times (x y + 1): not separable, the same parts.
+        let mixed: Poly2 = {
+            let mut out: HashMap<[u16; 2], u64> = HashMap::new();
+            for (e, c) in &d {
+                for (f, g) in [([1u16, 1u16], 1u64), ([0, 0], 1)] {
+                    let k = [e[0] + f[0], e[1] + f[1]];
+                    let v = out.entry(k).or_default();
+                    *v = z.add(*v, z.mul(*c, g));
+                }
+            }
+            out.into_iter().collect()
+        };
+        let slices = Slices::new(z, &fractions(&n, &mixed));
+        assert!(!slices.separable);
+        assert_eq!(slices.contents, [vec![3, 0, 1], vec![z.neg(2), 1]]);
+    }
+
+    /// A function's normal-form denominator (its image's side-1 terms) and
+    /// numerator degrees, as a later prime knows them ([`Plan::Known`]).
+    fn known_of(z: Zp, n: &Poly2, d: &Poly2, outer: usize) -> Plan {
+        let terms = expected(z, n, d, outer);
+        Plan::Known {
+            denominator: terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2)).collect(),
+            degrees: side_degrees(terms.iter().map(|t| (t.0, t.1)), 0),
+        }
+    }
+
+    /// Functions whose denominators are separable, a polynomial and zero:
+    /// [`Plan::Separated`] gives exactly the images Thiele gives, on fewer
+    /// points, every target expanded at every point; a known denominator
+    /// on fewer still; and each in either orientation.
+    #[test]
+    fn separable_denominators_fit_the_numerators_on_fewer_points_than_thiele() {
+        let q = q1();
+        let z = Zp { q };
+        let mut draw = Draw(23);
+        let times = |a: &Poly2, b: &Poly2| -> Poly2 {
+            let mut out: HashMap<[u16; 2], u64> = HashMap::new();
+            for (e, c) in a {
+                for (f, g) in b {
+                    let v = out.entry([e[0] + f[0], e[1] + f[1]]).or_default();
+                    *v = z.add(*v, z.mul(*c, *g));
+                }
+            }
+            let mut out: Poly2 = out.into_iter().filter(|(_, c)| *c != 0).collect();
+            out.sort_unstable();
+            out
+        };
+        let x_only = |draw: &mut Draw, d: u16| random2(draw, q, [d, 0], 100);
+        let y_only = |draw: &mut Draw, d: u16| random2(draw, q, [0, d], 100);
+        let one: Poly2 = vec![([0, 0], 1)];
+        let functions: Vec<(Poly2, Poly2)> = vec![
+            (random2(&mut draw, q, [6, 3], 70), times(&x_only(&mut draw, 5), &y_only(&mut draw, 2))),
+            (random2(&mut draw, q, [4, 4], 70), x_only(&mut draw, 3)),
+            (random2(&mut draw, q, [2, 5], 70), y_only(&mut draw, 4)),
+            (random2(&mut draw, q, [3, 2], 70), one.clone()),
+            (Vec::new(), one.clone()),
+        ];
+        for outer in [0, 1] {
+            let mut thiele = vec![Plan::Thiele; functions.len()];
+            let (by_thiele, _, thiele_points, _) = fill_planned(q, &functions, false, outer, &[], false, &mut thiele, [0, 0], [0, 0]);
+            let mut separated = vec![Plan::Separated; functions.len()];
+            let (by_fits, planned, fit_points, expanded) =
+                fill_planned(q, &functions, false, outer, &[], false, &mut separated, [3, 3], [2, 2]);
+            let mut known: Vec<Plan> = functions.iter().map(|(n, d)| known_of(z, n, d, outer)).collect();
+            let (by_known, known_planned, known_points, _) =
+                fill_planned(q, &functions, false, outer, &[], false, &mut known, [0, 0], [0, 0]);
+            let (Ok(Filled::Images(a)), Ok(Filled::Images(b)), Ok(Filled::Images(c))) = (by_thiele, by_fits, by_known) else {
+                panic!("no images");
+            };
+            for (k, (n, d)) in functions.iter().enumerate() {
+                let want = if n.is_empty() { Image::zero().terms } else { expected(z, n, d, outer) };
+                assert_eq!((&a[k].terms, &b[k].terms, &c[k].terms), (&want, &want, &want), "function {k}, outer {outer}");
+            }
+            assert_eq!(planned, Planned { separated: functions.len(), ..Planned::default() });
+            assert_eq!(known_planned, Planned { known: functions.len(), ..Planned::default() });
+            assert!(expanded.iter().all(Option::is_none), "{expanded:?}");
+            assert!(fit_points < thiele_points, "{fit_points} points against Thiele's {thiele_points}, outer {outer}");
+            assert!(known_points < fit_points, "{known_points} points against {fit_points}, outer {outer}");
+        }
+    }
+
+    /// A denominator with a factor in both parameters and a factor the
+    /// numerator cancels on one line (so the lines' denominators differ):
+    /// the fit leaves each to Thiele, which takes the points the fits did not
+    /// sample for those functions' targets alone, and the images are exact.
+    /// A line most of whose points fail (a lead vanishing there, which fails
+    /// the point for every function) leaves every function to Thiele, as do
+    /// a wrong known denominator and a numerator of higher degree.
+    #[test]
+    fn a_mixed_or_unlucky_denominator_or_a_wrong_known_one_falls_back_to_thiele() {
+        let q = q1();
+        let z = Zp { q };
+        let mut draw = Draw(31);
+        let separable = (random2(&mut draw, q, [3, 2], 70), vec![([1u16, 0u16], 1u64), ([0, 0], 5)]);
+        let functions: Vec<(Poly2, Poly2)> = vec![
+            separable.clone(),
+            // (x y + 2)(x + 1)
+            (random2(&mut draw, q, [2, 2], 70), vec![([2, 1], 1), ([1, 1], 1), ([1, 0], 2), ([0, 0], 2)]),
+        ];
+        let images_of = |filled: std::result::Result<Filled, String>| match filled {
+            Ok(Filled::Images(images)) => images,
+            Ok(Filled::Unlucky) => panic!("an unlucky prime"),
+            Err(reason) => panic!("no images: {reason}"),
+        };
+        for outer in [0, 1] {
+            let mut plans = vec![Plan::Separated; functions.len()];
+            let (filled, planned, _, expanded) = fill_planned(q, &functions, false, outer, &[], false, &mut plans, [3, 3], [2, 2]);
+            let images = images_of(filled);
+            for (k, (n, d)) in functions.iter().enumerate() {
+                assert_eq!(images[k].terms, expected(z, n, d, outer), "function {k}, outer {outer}");
+            }
+            assert_eq!(planned, Planned { separated: 1, thiele: 1, fallback: 1, known: 0 });
+            assert_eq!(plans, vec![Plan::Separated, Plan::Thiele]);
+            // The points only Thiele takes expand its function's target.
+            assert!(expanded.contains(&Some(vec![1])), "{expanded:?}");
+            // Most of the line at the second value of y failing (beside the
+            // other parameter's lines): Thiele for both, exactly.
+            let poles: Vec<[u16; 2]> = (2..64).map(|i| [i, 1]).collect();
+            let mut plans = vec![Plan::Separated; functions.len()];
+            let (filled, planned, _, _) = fill_planned(q, &functions, false, outer, &poles, false, &mut plans, [3, 3], [2, 2]);
+            let images = images_of(filled);
+            for (k, (n, d)) in functions.iter().enumerate() {
+                assert_eq!(images[k].terms, expected(z, n, d, outer), "function {k}, outer {outer}, a pole along a line");
+            }
+            assert_eq!(planned, Planned { thiele: 2, fallback: 2, ..Planned::default() });
+        }
+        // (x - 3) + 5 (y - y0) over (x - 3)(y - 1): on the line at y0 the
+        // numerator cancels x - 3, so the lines' denominators in x differ.
+        let mut draw = Draw(99);
+        let grid = start_grid(q, false, &mut draw);
+        let y0 = grid.values[1][0];
+        let n: Poly2 = vec![([1, 0], 1), ([0, 0], z.sub(z.neg(3), z.mul(5, y0))), ([0, 1], 5)];
+        let d: Poly2 = vec![([1, 1], 1), ([1, 0], z.neg(1)), ([0, 1], z.neg(3)), ([0, 0], 3)];
+        let mut plans = vec![Plan::Separated];
+        let (filled, planned, _, _) = fill_planned(q, &[(n.clone(), d.clone())], false, 0, &[], false, &mut plans, [3, 3], [2, 2]);
+        let images = images_of(filled);
+        assert_eq!(images[0].terms, expected(z, &n, &d, 0));
+        assert_eq!(planned.fallback, 1);
+        // A wrong known denominator, or a numerator of higher degree than
+        // known: Thiele, exactly.
+        for outer in [0, 1] {
+            let Plan::Known { mut denominator, degrees } = known_of(z, &separable.0, &separable.1, outer) else { unreachable!() };
+            for wrong in [0, 1] {
+                let plan = if wrong == 0 {
+                    let mut denominator = denominator.clone();
+                    denominator[0].1 = z.add(denominator[0].1, 1);
+                    Plan::Known { denominator, degrees }
+                } else {
+                    Plan::Known {
+                        denominator: std::mem::take(&mut denominator),
+                        degrees: [degrees[0] - 1, degrees[1]],
+                    }
+                };
+                let mut plans = vec![plan];
+                let (filled, planned, _, _) =
+                    fill_planned(q, std::slice::from_ref(&separable), false, outer, &[], false, &mut plans, [0, 0], [0, 0]);
+                let images = images_of(filled);
+                assert_eq!(images[0].terms, expected(z, &separable.0, &separable.1, outer), "wrong {wrong}, outer {outer}");
+                assert_eq!(planned, Planned { thiele: 1, fallback: 1, ..Planned::default() });
+            }
+        }
+        // One parameter: a known denominator fits the numerator alone.
+        let univariate: Vec<(Poly2, Poly2)> = vec![(vec![([1, 0], 3), ([4, 0], 2)], vec![([0, 0], 7), ([2, 0], 5)])];
+        let mut plans = vec![known_of(z, &univariate[0].0, &univariate[0].1, 1)];
+        let (filled, planned, points, _) = fill_planned(q, &univariate, true, 0, &[[2, 0]], false, &mut plans, [0, 0], [0, 0]);
+        let images = images_of(filled);
+        assert_eq!(images[0].terms, expected(z, &univariate[0].0, &univariate[0].1, 1));
+        assert_eq!(planned.known, 1);
+        // Degree 4 and two: the corner of 6 values and the failed point.
+        assert_eq!(points, 7);
     }
 
     // ---- Across primes.
@@ -4512,6 +5763,65 @@ mod tests {
             assert!(forced.stages.iter().any(|s| s.contains(parameters)), "{:?}", forced.stages);
             assert!(exact.descend && forced.descend);
             assert_alike(&exact.reduction.unwrap(), &forced.reduction.unwrap());
+        }
+    }
+
+    /// The number before `text` in `line`.
+    fn number_before(line: &str, text: &str) -> usize {
+        let head = &line[..line.find(text).unwrap_or_else(|| panic!("{text:?} not in {line}"))];
+        head.rsplit([' ', '(']).find(|w| !w.is_empty()).unwrap().parse().unwrap_or_else(|_| panic!("{line}"))
+    }
+
+    /// E6.2 end to end, in one and two parameters: with the numerator fits
+    /// (a later prime fits each numerator to its lifted denominator, and in
+    /// two parameters the first prime to the product of the denominator's
+    /// parts in one parameter alone) the forced reconstruction reduces like
+    /// the exact replay, on fewer points than Thiele alone; and alike when
+    /// every lifted denominator is wrong (its fit fails, Thiele takes it),
+    /// when none is known, or when none is separable.
+    #[test]
+    fn numerator_fits_reduce_like_the_exact_replay_on_fewer_points_and_fall_back_alike() {
+        let lines = |run: &Run| -> Vec<String> {
+            let lines: Vec<String> = run.stages.iter().filter(|s| s.contains("by F_p reconstruction in")).cloned().collect();
+            assert!(!lines.is_empty(), "{:?}", run.stages);
+            lines
+        };
+        let total = |run: &Run, text: &str| lines(run).iter().map(|l| number_before(l, text)).sum::<usize>();
+        for eta in [None, Some(symbol!("reconstruct::eta"))] {
+            let family = sunrise(eta);
+            let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+            TEST_THIELE.set(true);
+            let thiele = run(&family, Mode::Force, None, None);
+            TEST_THIELE.set(false);
+            let fits = run(&family, Mode::Force, None, None);
+            for r in [&thiele, &fits] {
+                assert!(reconstructed(&r.stages) && r.descend, "{:?}", r.stages);
+                assert_alike(&exact, r.reduction.as_ref().unwrap());
+            }
+            let (a, b) = (total(&thiele, " points in "), total(&fits, " points in "));
+            assert!(b < a, "{b} points with the fits against {a} by Thiele: {:?}", lines(&fits));
+            assert_eq!(total(&thiele, " numerators fitted to a lifted denominator"), 0);
+            assert!(total(&fits, " numerators fitted to a lifted denominator") > 0, "{:?}", lines(&fits));
+            if eta.is_some() {
+                assert!(total(&fits, " to separable ones") > 0, "{:?}", lines(&fits));
+                assert!(fits.stages.iter().any(|s| s.contains("separable denominators with numerators of degrees")), "{:?}", fits.stages);
+            }
+            for fault in [Fault::KnownWrong, Fault::Known, Fault::Mixed] {
+                let faulty = run(&family, Mode::Force, Some(fault), None);
+                assert!(reconstructed(&faulty.stages) && faulty.descend, "{fault:?}: {:?}", faulty.stages);
+                assert_alike(&exact, faulty.reduction.as_ref().unwrap());
+                match fault {
+                    Fault::KnownWrong => {
+                        assert_eq!(total(&faulty, " numerators fitted to a lifted denominator"), 0);
+                        assert!(total(&faulty, " of them after a fit") > 0, "{:?}", lines(&faulty));
+                    }
+                    Fault::Known => assert_eq!(total(&faulty, " numerators fitted to a lifted denominator"), 0),
+                    _ => {
+                        assert_eq!(total(&faulty, " to separable ones"), 0);
+                        assert!(total(&faulty, " numerators fitted to a lifted denominator") > 0);
+                    }
+                }
+            }
         }
     }
 
@@ -4948,7 +6258,7 @@ mod tests {
             let lines: Vec<&String> = skipped.stages.iter().filter(|s| s.contains("by F_p reconstruction in")).collect();
             assert!(!lines.is_empty(), "{fault:?}: {:?}", skipped.stages);
             for line in lines {
-                assert!(line.contains("; 1 primes skipped)"), "{fault:?}: {line}");
+                assert!(line.contains("; 1 primes skipped; images: "), "{fault:?}: {line}");
             }
             assert!(skipped.descend);
             assert_alike(&exact, &skipped.reduction.unwrap());
@@ -5033,9 +6343,43 @@ mod tests {
         assert_eq!(structural_workers(16, 100, 10, 1_000), 16);
         assert_eq!(structural_workers(16, 100, 100, 1_000), 9);
         assert_eq!(structural_workers(16, 2_000, 100, 1_000), 1);
-        assert_eq!(points_for([10, 4], false), 2 * 12 * 5 + 2 * LANES);
-        assert_eq!(points_for([4, 10], false), 2 * 12 * 5 + 2 * LANES);
-        assert_eq!(points_for([10, 1], true), 2 * 12 + 2 * LANES);
+        // With the numerator fits off, two Thiele grids.
+        let off = |lengths: [usize; 2]| Probed {
+            lengths,
+            thiele_only: true,
+            ..Probed::default()
+        };
+        assert_eq!(points_for(&off([10, 4]), false), (2 * 12 * 5 + 2 * LANES, 0, 0.0));
+        assert_eq!(points_for(&off([4, 10]), false), (2 * 12 * 5 + 2 * LANES, 0, 0.0));
+        assert_eq!(points_for(&off([10, 1]), true), (2 * 12 + 2 * LANES, 0, 0.0));
+        // E6.2: the first prime samples the probe's lines (two of 10 and two
+        // of 4 points, 24 in all) and the separable numerators' corner of 5 x
+        // 3 (3 more), the second the numerators' corner of 5 x 3; a share of
+        // targets with a function not separable takes the Thiele grid.
+        assert_eq!(region_points([10, 4], [5, 3]), 27);
+        let probed = Probed {
+            lengths: [10, 4],
+            numerator: [3, 1],
+            separated: Some(([3, 1], 0.0)),
+            thiele_only: false,
+        };
+        assert_eq!(points_for(&probed, false), (27 + 15 + 2 * LANES, 0, 0.0));
+        let mixed = Probed {
+            separated: Some(([3, 1], 0.25)),
+            ..probed
+        };
+        assert_eq!(points_for(&mixed, false), (27 + 15 + 2 * LANES, 12 * 5, 0.25));
+        // None separable: the Thiele grid, then the corner.
+        let none = Probed { separated: None, ..probed };
+        assert_eq!(points_for(&none, false), (12 * 5 + 15 + 2 * LANES, 0, 0.0));
+        // One parameter: Thiele, then the numerator of degree 4.
+        let one = Probed {
+            lengths: [10, 1],
+            numerator: [4, 0],
+            separated: None,
+            thiele_only: false,
+        };
+        assert_eq!(points_for(&one, true), (12 + 6 + 2 * LANES, 0, 0.0));
     }
 
     /// A target without a nonzero coefficient is the rule `target = 0`; a
