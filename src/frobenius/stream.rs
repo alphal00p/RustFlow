@@ -73,6 +73,17 @@ pub(crate) struct BasisStream<'a> {
 }
 
 impl PreparedFrobenius {
+    /// The most leading vectors of one eigenspace: the columns the
+    /// recurrence evaluates together (a stepped eigenspace), whose resonant
+    /// solves take up to about as many logarithm powers.
+    pub(crate) fn widest_eigenspace(&self) -> usize {
+        self.eigenspaces
+            .iter()
+            .map(|space| space.leading.len())
+            .max()
+            .unwrap_or(1)
+    }
+
     /// Prepare to stream the basis [`Self::evaluate`] returns. The same
     /// admission and row checks run first. `Ok(None)` when the basis
     /// transformation fails to evaluate: the full evaluation then returns
@@ -129,6 +140,11 @@ impl BasisStream<'_> {
     }
 
     /// The number of orders of every column.
+    /// [`PreparedFrobenius::widest_eigenspace`] of the streamed basis.
+    pub(crate) fn widest_eigenspace(&self) -> usize {
+        self.prepared.widest_eigenspace()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.order + 1 + self.terms.span()
     }

@@ -763,6 +763,34 @@ fn optional_work_is_charged_only_while_the_budget_has_room() {
     assert_eq!(unlimited.reserved(), 0);
 }
 
+/// The Frobenius estimates against the working sets measured on the
+/// five-loop endpoint bases (the most bytes allocated, glibc's `mallinfo2`,
+/// in `frobenius::stream::tests::endpoint_profile_on_a_cached_system`):
+/// streams at 884 bits and order 81, refined bases at 1326 bits and order 9,
+/// each within a fifth.
+#[cfg(feature = "native")]
+#[test]
+fn frobenius_estimates_cover_the_measured_five_loop_endpoints() {
+    let (streamed, refined) = (crate::Precision { bits: 884 }, crate::Precision { bits: 1326 });
+    // Masters, widest eigenspace, stream MB, refined values, refine MB.
+    let measured = [(148, 15, 749.0, 690_864u128, 841.0), (142, 17, 880.0, 859_526, 1203.0)];
+    for (n, widest, stream, values, refine) in measured {
+        let estimated = estimate::stream(0, n, 82, widest, streamed) as f64 / 1e6;
+        assert!(
+            (0.8..1.2).contains(&(estimated / stream)),
+            "{n} masters: stream estimated at {estimated:.0} MB, measured {stream} MB"
+        );
+        let estimated = estimate::evaluated_basis(values, n, refined) as f64 / 1e6;
+        assert!(
+            (0.8..1.2).contains(&(estimated / refine)),
+            "{n} masters: refine estimated at {estimated:.0} MB, measured {refine} MB"
+        );
+        // What the basis estimate counted before: a third to a half.
+        let counted = estimate::basis(n, n, 10, refined) as f64 / 1e6;
+        assert!(counted < refine / 2.0, "{n} masters: {counted:.0} MB");
+    }
+}
+
 /// A waiter that helps with offered work looks at its admission again
 /// between two items when the governor's state has changed: once the budget
 /// is returned, the oldest waiter and the request behind it start while

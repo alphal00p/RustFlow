@@ -45,6 +45,28 @@ pub(super) fn held_values(basis: &FrobeniusBasis) -> u128 {
         .sum()
 }
 
+/// The coefficient values a basis with the orders and logarithm powers of
+/// `basis` holds through `orders` orders: every column's first `orders`
+/// orders, and those past the ones `basis` has with the values of its last
+/// (one logarithm power of every component, for a column without orders).
+/// A refined endpoint basis is admitted for those of the endpoint basis.
+pub(super) fn values_through(basis: &FrobeniusBasis, orders: usize) -> u128 {
+    let order_values = |rows: &Vec<Vec<C>>| rows.iter().map(|row| row.len() as u128).sum::<u128>();
+    basis
+        .columns
+        .iter()
+        .map(|column| {
+            let kept = column.coefficients.iter().take(orders).map(order_values).sum::<u128>();
+            let past = orders.saturating_sub(column.coefficients.len()) as u128;
+            let last = column
+                .coefficients
+                .last()
+                .map_or(basis.columns.len() as u128, order_values);
+            kept + past * last
+        })
+        .sum()
+}
+
 /// The coefficient values a digest of `columns` columns of as many
 /// components keeps (one logarithm power each, as
 /// [`crate::governor::estimate::basis`] counts them): its `prefix` orders,
@@ -64,13 +86,15 @@ fn digest_values(columns: usize, prefix: usize, points: usize, defects: usize, t
 /// ([`crate::governor::Phase::FrobeniusStream`]).
 fn admit_stream(
     context: &RunContext,
+    stream: &crate::frobenius::stream::BasisStream<'_>,
     columns: usize,
     orders: usize,
     values: u128,
     precision: Precision,
 ) -> Result<Option<crate::governor::Reservation>> {
+    let widest = stream.widest_eigenspace();
     crate::governor::admit_in(context, crate::governor::Phase::FrobeniusStream, || {
-        crate::governor::estimate::stream(values, columns, orders, precision)
+        crate::governor::estimate::stream(values, columns, orders, widest, precision)
     })
 }
 
@@ -159,7 +183,14 @@ impl<'a> StreamedEndpoint<'a> {
             .collect::<Vec<_>>();
         let cut = truncated_powers(orders);
         let columns = exponents.len();
-        let admitted = admit_stream(context, columns, orders, digest_values(columns, prefix, 1, 1, top), precision)?;
+        let admitted = admit_stream(
+            context,
+            &stream,
+            columns,
+            orders,
+            digest_values(columns, prefix, 1, 1, top),
+            precision,
+        )?;
         let Some(digest) = Self::pass(&exponents, precision, parameters, top, point, cut, prefix, stream)? else {
             return Ok(None);
         };
@@ -239,6 +270,7 @@ impl<'a> StreamedEndpoint<'a> {
             // replaces once it has finished.
             let admitted = admit_stream(
                 self.context,
+                &stream,
                 columns,
                 self.orders,
                 digest_values(columns, 0, 1, 1, self.top),
@@ -384,6 +416,7 @@ pub(super) fn stream_points(
     };
     let admitted = admit_stream(
         context,
+        &stream,
         columns,
         stream.len(),
         digest_values(columns, 0, requests.len(), 0, 0),
@@ -594,6 +627,7 @@ fn stream_outer(
     let admitted = if govern {
         admit_stream(
             context,
+            &stream,
             columns,
             stream.len(),
             digest_values(columns, 0, requests.len(), defects.len(), points.top),

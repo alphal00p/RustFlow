@@ -581,6 +581,47 @@ fn endpoint_profile_on_a_cached_system() -> Result<()> {
     let reset_peak = || {
         let _ = std::fs::write("/proc/self/clear_refs", "5");
     };
+    // The bytes glibc has handed out and not taken back (in use in every
+    // arena, and mapped), sampled while a run goes on: the live working
+    // set, whatever the arenas keep of what was freed.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let allocated = || -> f64 {
+        #[repr(C)]
+        struct Mallinfo2 {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        }
+        unsafe extern "C" {
+            fn mallinfo2() -> Mallinfo2;
+        }
+        // SAFETY: mallinfo2 only reads the allocator's statistics.
+        let info = unsafe { mallinfo2() };
+        (info.uordblks + info.hblkhd) as f64 / (1024.0 * 1024.0)
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let allocated = || f64::NAN;
+    let live_peak = std::sync::Arc::new(std::sync::Mutex::new(0.0f64));
+    let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sampler = {
+        let (peak, sampling) = (live_peak.clone(), sampling.clone());
+        std::thread::spawn(move || {
+            while sampling.load(std::sync::atomic::Ordering::Relaxed) {
+                let now = allocated();
+                let mut peak = peak.lock().unwrap();
+                *peak = peak.max(now);
+                drop(peak);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        })
+    };
     let file = std::path::PathBuf::from(file);
     let key = file
         .file_name()
@@ -704,6 +745,8 @@ fn endpoint_profile_on_a_cached_system() -> Result<()> {
         let p = Precision { bits };
         reset_peak();
         let base = status("VmRSS:");
+        let live_base = allocated();
+        *live_peak.lock().unwrap() = live_base;
         let clock = std::time::Instant::now();
         let detail = match kind {
             "stream" => {
@@ -730,13 +773,22 @@ fn endpoint_profile_on_a_cached_system() -> Result<()> {
             other => panic!("unknown run kind {other}"),
         };
         let ended = std::time::Instant::now();
+        // What stays resident once the run's values are dropped, and after
+        // the allocator returns its free pages: the preparation's caches.
+        let after = status("VmRSS:");
+        crate::allocator::trim();
         println!(
-            "{run}: {:.2} s ({detail}); peak +{:.0} MB over {:.0} MB",
+            "{run}: {:.2} s ({detail}); peak +{:.0} MB over {:.0} MB; resident after +{:.0} MB, trimmed +{:.0} MB; allocated at most +{:.0} MiB",
             ended.duration_since(clock).as_secs_f64(),
             status("VmHWM:") - base,
-            base
+            base,
+            after - base,
+            status("VmRSS:") - base,
+            *live_peak.lock().unwrap() - live_base,
         );
         report(clock, ended);
     }
+    sampling.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = sampler.join();
     Ok(())
 }

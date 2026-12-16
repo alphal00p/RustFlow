@@ -356,14 +356,20 @@ until it is dropped. The streamed physical endpoint expansion, each of its
 passes at a retreated point, and the streams of further match candidates and
 of check points are admitted as Frobenius streams, and the prefix and digest
 they keep stay charged until the flow drops them; so does the refined
-endpoint basis of a divergent power until the projection ends. A worker that
-is idle, or blocked on work other workers do, evaluates eigenspaces of
-another worker's fixed-width Frobenius basis ahead of it only while the
-budget has room for its resonant eliminations and its recording of them, and
-leaves them to that worker otherwise; what it keeps stays charged until that
-worker has handed it on. The exact preparations and other state a flow keeps
-while its recursive boundary children run, the fit's retained graphs and the
-search memos of graph builds stay outside it, and so does memory C libraries
+endpoint basis of a divergent power until the projection ends. The estimate
+of a Frobenius basis or stream counts the coefficients it keeps (a refined
+basis every order and logarithm power the endpoint basis has through the
+refined orders), the resonant eliminations of its evaluation, and the
+transient storage of its resonant solves, which grows with the leading
+vectors of the system's widest eigenspace (about 600 MB of the 880 MB a
+142-master endpoint stream at 884 bits allocates). A worker that is idle, or
+blocked on work other workers do, evaluates eigenspaces of another worker's
+fixed-width Frobenius basis ahead of it only while the budget has room for
+its resonant eliminations and solves and its recording, and leaves them to that
+worker otherwise; what it keeps stays charged until that worker has handed
+it on. The exact preparations and other state a flow keeps while its
+recursive boundary children run, the fit's retained graphs and the search
+memos of graph builds stay outside it, and so does memory C libraries
 allocate (MPFR limbs are counted in the estimates of the phases that make
 them). The process's peak is therefore the memory held at that time plus
 about the budget: admissions nested in another, and charges, may go past it

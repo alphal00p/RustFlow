@@ -958,7 +958,13 @@ impl PreparedFlow {
             };
             let admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusStream, || {
                 let orders = options.series_order + 1;
-                crate::governor::estimate::stream(retention.kept_values(n, orders), n, orders, precision)
+                crate::governor::estimate::stream(
+                    retention.kept_values(n, orders),
+                    n,
+                    orders,
+                    preparation.widest_eigenspace(),
+                    precision,
+                )
             })?;
             let streamed = streamed_bases::stream_infinity(
                 &preparation,
@@ -1478,8 +1484,16 @@ impl PreparedFlow {
             // since then: the flow's cache may have returned its copy
             // meanwhile (a flow evaluated on two threads at once), and an
             // admitted phase does not wait for another thread to rebuild it.
+            // It holds the endpoint basis's orders through `order` and the
+            // transformation's span, with every logarithm power they have
+            // there (`estimate::basis` counts one each: a third of the
+            // 690,864 values of a 148-master refine).
+            let span = matched_endpoint
+                .orders()?
+                .saturating_sub(options.series_order + 1);
+            let values = streamed_bases::values_through(endpoint, order + 1 + span);
             let admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
-                crate::governor::estimate::basis(n, n, order + 1, fine)
+                crate::governor::estimate::evaluated_basis(values, n, fine)
             })?;
             let mut basis =
                 endpoint_preparation.evaluate_with_fixed_sums(fine, &parameters, order, context)?;

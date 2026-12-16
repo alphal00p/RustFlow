@@ -893,7 +893,8 @@ fn evaluation_caches_are_sized_by_their_system_and_governed() -> Result<()> {
     assert_eq!(factor_cache_limit(150, wide), FACTOR_CACHE_BYTES);
     assert_eq!(factor_cache_limit(usize::MAX, wide), FACTOR_CACHE_BYTES);
     assert_eq!(factor_cache_limit(0, wide), 0);
-    // The estimates of a basis and of a stream include the cache.
+    // The estimates of a basis and of a stream include the cache (and a
+    // stream its transient storage).
     for (n, orders) in [(6usize, 41usize), (142, 81), (148, 81)] {
         let value = crate::series_limits::complex_bytes(wide);
         let basis = (n * n * orders) as u128 * value;
@@ -901,9 +902,10 @@ fn evaluation_caches_are_sized_by_their_system_and_governed() -> Result<()> {
             crate::governor::estimate::basis(n, n, orders, wide) as u128,
             basis + factor_cache_limit(n, wide)
         );
-        let stream = (1000 + n * orders) as u128 * value;
+        let work = (n * n * 17) as u128 * crate::governor::estimate::STREAM_WORK_PER_VECTOR;
+        let stream = ((1000 + n * orders) as u128 + work) * value;
         assert_eq!(
-            crate::governor::estimate::stream(1000, n, orders, wide) as u128,
+            crate::governor::estimate::stream(1000, n, orders, 17, wide) as u128,
             stream + factor_cache_limit(n, wide)
         );
     }

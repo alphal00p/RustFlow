@@ -36,9 +36,11 @@
 //! Helpers are the fit's idle and blocked sample workers
 //! ([`crate::native::parallel::Board`]); without any, this thread evaluates
 //! every eigenspace itself, as before. A helper takes an eigenspace only
-//! if the fit's governor has room for its cache and recording now
+//! if the fit's governor has room now for its resonant eliminations, the
+//! transient storage of its resonant solves
+//! ([`crate::governor::estimate::stream_work`]) and its recording
 //! ([`crate::governor::Governor::try_charge`]), and leaves it to this
-//! thread otherwise; the charge follows the recording until it is handed
+//! thread otherwise; the recording's charge follows it until it is handed
 //! on. Helpers never wait for this thread, and this thread waits only for
 //! the eigenspaces helpers have started. A panic in a helper's eigenspace
 //! resumes on this thread when it reaches that eigenspace; after a failure,
@@ -151,7 +153,8 @@ struct Recorder {
     events: std::cell::RefCell<Vec<Event>>,
     /// Bytes of the recorded orders.
     bytes: std::cell::Cell<usize>,
-    /// Bytes charged besides them (the helper's cache while it evaluates).
+    /// Bytes charged besides them while it evaluates (its eliminations and
+    /// resonant solves).
     cache: usize,
     charge: std::cell::RefCell<Option<Charge>>,
 }
@@ -369,7 +372,11 @@ fn ahead(
     if shared.lock().stopped || lanes.context.cancellation.is_cancelled() {
         return shared.set(index, Slot::Here);
     }
-    let cache = usize::try_from(helper.cache).unwrap_or(usize::MAX);
+    // Its eliminations and resonant solves, held while it evaluates.
+    let columns = lanes.prepared.eigenspaces[index].leading.len();
+    let cache = usize::try_from(helper.cache)
+        .unwrap_or(usize::MAX)
+        .saturating_add(crate::governor::estimate::stream_work(lanes.setup_n, columns, helper.p));
     let charge = match governor {
         Some(governor) => {
             let bytes = cache.saturating_add(least_recording(lanes, index));

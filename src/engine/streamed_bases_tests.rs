@@ -300,3 +300,49 @@ fn endpoint_and_check_streams_are_admitted_and_their_digests_charged() -> Result
     assert_eq!(governor.stats().charges, 2);
     Ok(())
 }
+
+/// The values a refined endpoint basis is admitted for
+/// ([`values_through`] of the endpoint basis): exactly those of its orders
+/// through the order it is evaluated to, and at least those of the
+/// transformation's span past it, whose log powers the endpoint basis's
+/// later orders bound; every value of a whole basis.
+#[test]
+fn a_refined_basis_holds_the_values_its_endpoint_counts() -> Result<()> {
+    let context = RunContext::default();
+    let mut compared = 0;
+    for (index, (system, parameter)) in systems().into_iter().enumerate() {
+        let prepared = system.prepare_frobenius(&context)?;
+        let (digits, order) = (50, 20);
+        let p = Precision::decimal(digits)?;
+        for values in samples(parameter, p) {
+            let label = format!("system {index}, {values:?}");
+            let full = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
+            let orders = full.orders()?;
+            let span = orders - (order + 1);
+            assert_eq!(values_through(&full, orders), held_values(&full), "{label}");
+            for refined_order in [0, 3, 8] {
+                let refined = prepared.evaluate_with_fixed_sums(p, &values, refined_order, &context)?;
+                let through = refined_order + 1;
+                assert_eq!(
+                    values_through(&refined, through),
+                    values_through(&full, through),
+                    "{label}, order {refined_order}"
+                );
+                assert!(
+                    held_values(&refined) <= values_through(&full, through + span),
+                    "{label}, order {refined_order}"
+                );
+                compared += 1;
+            }
+            // Orders past the basis's own count with its last order's.
+            let last = full
+                .columns
+                .iter()
+                .map(|column| column.coefficients.last().map_or(0, |rows| rows.iter().map(Vec::len).sum::<usize>()))
+                .sum::<usize>() as u128;
+            assert_eq!(values_through(&full, orders + 5), held_values(&full) + 5 * last, "{label}");
+        }
+    }
+    assert!(compared > 10);
+    Ok(())
+}

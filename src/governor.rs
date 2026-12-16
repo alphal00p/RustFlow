@@ -833,13 +833,59 @@ pub(crate) mod estimate {
         )
     }
 
+    /// The transient storage of a numerical Frobenius recurrence of
+    /// `components` components through an eigenspace of `columns` leading
+    /// vectors, in `n^2` values per vector: what the resonant solves of its
+    /// columns (each with up to about as many logarithm powers as the
+    /// eigenspace has vectors) allocate beside the eliminations the
+    /// evaluation keeps. Measured on the five-loop endpoint streams at 884
+    /// bits and order 81 (allocated at most): 749 MB for 148 masters whose
+    /// widest eigenspace has 15 vectors (D0247), and 880 MB for 142 masters
+    /// with 17 (D0471), of which the eliminations may keep 245 and 226 MB:
+    /// 4.4 and 5.4 `n^2` values per vector beside them, and the estimates
+    /// 824 and 830 MB.
+    pub(crate) const STREAM_WORK_PER_VECTOR: u128 = 5;
+
+    /// The bytes of [`STREAM_WORK_PER_VECTOR`] for an eigenspace of
+    /// `columns` leading vectors.
+    pub(crate) fn stream_work(components: usize, columns: usize, p: Precision) -> usize {
+        let n = components as u128;
+        bytes(
+            n.saturating_mul(n)
+                .saturating_mul(columns.max(1) as u128)
+                .saturating_mul(STREAM_WORK_PER_VECTOR)
+                .saturating_mul(complex(p)),
+        )
+    }
+
     /// A streamed basis that retains `values` coefficient values, and keeps
-    /// one running column of `components` components over `orders` orders
-    /// and the resonant eliminations of its evaluation.
-    pub(crate) fn stream(values: u128, components: usize, orders: usize, p: Precision) -> usize {
+    /// one running column of `components` components over `orders` orders,
+    /// the resonant eliminations of its evaluation, and the transient
+    /// storage of its widest eigenspace, of `widest` leading vectors
+    /// ([`stream_work`]).
+    pub(crate) fn stream(values: u128, components: usize, orders: usize, widest: usize, p: Precision) -> usize {
         bytes(
             values
                 .saturating_add((components as u128).saturating_mul(orders as u128))
+                .saturating_mul(complex(p))
+                .saturating_add(resonant_cache(components, p))
+                .saturating_add(stream_work(components, widest, p) as u128),
+        )
+    }
+
+    /// A Frobenius basis held whole that holds `values` coefficient values
+    /// (every order and logarithm power of its columns, which
+    /// [`basis`] counts one each), and its evaluation of `components`
+    /// components: the resonant eliminations it keeps, and transient storage
+    /// of about one and a quarter times the basis. Measured on the refined
+    /// endpoint bases of 148 and 142 masters at 1326 bits and order 9
+    /// (690,864 and 859,526 values): 841 and 1203 MB allocated at most,
+    /// 1.8 and 2.4 times the basis beside the eliminations.
+    pub(crate) fn evaluated_basis(values: u128, components: usize, p: Precision) -> usize {
+        bytes(
+            values
+                .saturating_mul(9)
+                .div_ceil(4)
                 .saturating_mul(complex(p))
                 .saturating_add(resonant_cache(components, p)),
         )
