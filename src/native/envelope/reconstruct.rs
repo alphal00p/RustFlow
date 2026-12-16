@@ -53,10 +53,12 @@
 //! insertion of its rules), plus the symbolic graph's replays of those rules
 //! that it saves up to a cap, or a larger cap when the exact replay's
 //! estimated memory exceeds what the process may hold. Every estimate is
-//! structural, so runs decide alike; only the runtime safety nets (the
-//! wall-clock budget of a taken reconstruction and the admission of its
-//! workers and samples by the process's resident memory) are not, and they
-//! fall back to the exact replay. `force` takes it on every box, `off`
+//! structural except the price of a pass, which is the probe's measured
+//! rate once it has timed passes long enough to measure
+//! ([`PassPrice::measured`]); the runtime safety nets (the wall-clock budget
+//! of a taken reconstruction and the admission of its workers and samples by
+//! the process's resident memory) are not structural either, and they fall
+//! back to the exact replay. `force` takes it on every box, `off`
 //! never. Any failure (degrees beyond the caps, a failed lift, verification
 //! or check, the memory bound, the time budget, a modular structure that is
 //! not generic) declines it with a stage line, and the exact replay runs as
@@ -137,6 +139,19 @@ const REPLAY_PER_TERM_LEAF: f64 = 1e-6;
 const FORM_CPU_PER_ENTRY: f64 = 4.4e-8;
 const EXPAND_CPU_PER_ENTRY: f64 = 1.2e-7;
 const PASS_PER_DEPTH: f64 = 9.5e-3;
+/// Once the probe has timed this many passes, and they average at least
+/// [`MEASURED_PASS_FLOOR`] seconds a full pass (their formation, and their
+/// expansion scaled from the probe's targets to all), its estimate prices
+/// the passes at that measured rate instead of the model's
+/// ([`PassPrice::measured`]). The model's price is off by a factor of two
+/// either way on production boxes (E6b: D2603 part0 priced 12.66 s against
+/// 2.68 s of formation and 1.09 s of expansion over 256 of 1,135 targets
+/// measured, 7.5 s for every target; D0434's rank outlier priced 25.9 s
+/// against 50.2 s measured). Below the floor the model prices them: such a
+/// reconstruction is cheap either way, and micro-second passes (the tests)
+/// keep a deterministic estimate.
+const MEASURED_PASSES: usize = 2;
+const MEASURED_PASS_FLOOR: f64 = 0.5;
 /// The primes a reconstruction is priced at.
 const PRIMES_ESTIMATE: usize = 2;
 /// The reconstruction is taken when its estimate is at most the exact
@@ -183,6 +198,9 @@ thread_local! {
     pub(super) static TEST_WORKERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The numerator fits off on this thread: every slot by Thiele.
     pub(super) static TEST_THIELE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Every pass's measured formation and expansion seconds on this thread,
+    /// in place of the clock's.
+    pub(super) static TEST_PASS_SECS: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The numerator fits off (tests): every slot by Thiele, as before E6.2.
@@ -3046,9 +3064,15 @@ fn gb(bytes: f64) -> f64 {
 /// Every input is structural (the formation work, the structural pivots,
 /// terms and state bytes by length, the targets' expansion work at the
 /// discovery points, the support, the probed Thiele lengths, the fit's
-/// workers and the memory ceiling it is configured with) and never a timing
-/// nor the process's current memory, so that repeated runs decide alike and
-/// keep the same guards (Review E2b M1). The runtime safety nets are not:
+/// workers and the memory ceiling it is configured with) and never the
+/// process's current memory, so that repeated runs keep the same guards
+/// (Review E2b M1). One timing enters: once the probe has measured
+/// [`MEASURED_PASSES`] passes of at least [`MEASURED_PASS_FLOOR`] seconds,
+/// the reconstruction's passes are priced at their measured rate
+/// ([`PassPrice::measured`]) instead of [`Cost::pass_price`], so a box whose
+/// passes take that long may decide differently from run to run near its
+/// limit; the exact replay's estimate and the limit stay structural. The
+/// runtime safety nets are not deterministic either:
 /// the wall-clock budget of a taken reconstruction (`3F + 60 s`, [`Budget`])
 /// and the admission of its workers and samples by the process's resident
 /// memory ([`Held`]) can decline a reconstruction the estimates took, and
@@ -3128,9 +3152,78 @@ impl Cost {
     }
 
     /// A pass meeting `form` pivot entries in its formation and `expand` in
-    /// its targets' expansion (eight points) over `depths` formation depths.
-    fn pass(&self, form: f64, expand: f64, depths: usize) -> f64 {
-        (form * FORM_CPU_PER_ENTRY + expand * EXPAND_CPU_PER_ENTRY) / self.pass_cores + depths as f64 * PASS_PER_DEPTH
+    /// its targets' expansion (eight points) over `depths` formation depths,
+    /// by its parts: the formation and the expansion of every target.
+    fn pass_price(&self, form: f64, expand: f64, depths: usize) -> PassPrice {
+        PassPrice {
+            form: form * FORM_CPU_PER_ENTRY / self.pass_cores + depths as f64 * PASS_PER_DEPTH,
+            expand: expand * EXPAND_CPU_PER_ENTRY / self.pass_cores,
+            measured: false,
+        }
+    }
+}
+
+/// The wall seconds of one pass of eight points, by its parts: the
+/// formation of every pivot, and the expansion of every target (a pass
+/// expanding a share of the targets, [`PassPrice::of`], is priced at that
+/// share of it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PassPrice {
+    form: f64,
+    expand: f64,
+    /// From the probe's measured passes ([`PassPrice::measured`]), not the
+    /// model's ([`Cost::pass_price`]).
+    measured: bool,
+}
+
+impl PassPrice {
+    /// A pass expanding `share` of the targets.
+    fn of(&self, share: f64) -> f64 {
+        self.form + self.expand * share
+    }
+
+    /// The probe's passes as `timing` measured them (each forms every pivot
+    /// and expands only the probe's targets), their expansion scaled by
+    /// `expand_scale`, every target over the probe's: a full pass is the
+    /// measured formation and `expand_scale` times the measured expansion.
+    /// Taken once at least [`MEASURED_PASSES`] passes are timed and a full
+    /// pass averages at least [`MEASURED_PASS_FLOOR`] seconds; otherwise
+    /// (fewer passes, tiny, zero or non-finite timings) `model`.
+    fn measured(model: PassPrice, timing: &Timing, expand_scale: f64) -> PassPrice {
+        if timing.passes < MEASURED_PASSES {
+            return model;
+        }
+        let passes = timing.passes as f64;
+        let form = timing.form_secs / passes;
+        let expand = timing.expand_secs / passes * expand_scale.max(1.0);
+        let full = form + expand;
+        if !full.is_finite() || form < 0.0 || expand < 0.0 || full < MEASURED_PASS_FLOOR {
+            return model;
+        }
+        PassPrice {
+            form,
+            expand,
+            measured: true,
+        }
+    }
+
+    /// The seconds of a reconstruction sampling `points` ([`points_for`]:
+    /// points at which every target expands, points at which only a share
+    /// of them expands, and that share), eight a pass.
+    fn reconstruction(&self, (all, thiele, share): (usize, usize, f64)) -> f64 {
+        all.div_ceil(LANES) as f64 * self.of(1.0) + thiele.div_ceil(LANES) as f64 * self.of(share)
+    }
+
+    /// What the stage line says of the price, with `n_targets` every target.
+    fn describe(&self, partial: bool, n_targets: usize) -> String {
+        match (self.measured, partial) {
+            (true, true) => format!(
+                "priced at {:.2} s a full pass from the measured passes, the expansion scaled to all {n_targets} targets",
+                self.of(1.0)
+            ),
+            (true, false) => format!("priced at {:.2} s a full pass from the measured passes", self.of(1.0)),
+            (false, _) => format!("priced at {:.2} s a full pass by the model", self.of(1.0)),
+        }
     }
 }
 
@@ -3350,7 +3443,12 @@ fn sample<const N: usize>(
             return Ok(Err(reason));
         }
         let points: Vec<[u64; 2]> = chunk.iter().map(|&k| grid.point(k)).collect();
-        let pass = sampler.pass(pd, buffers, &points, expand, needed, lenient)?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut pass = sampler.pass(pd, buffers, &points, expand, needed, lenient)?;
+        #[cfg(test)]
+        if let Some((form, expand)) = TEST_PASS_SECS.with(std::cell::Cell::get) {
+            (pass.form_secs, pass.expand_secs) = (form, expand);
+        }
         timing.points += chunk.len();
         timing.add(&pass);
         if let Some(reason) = pass.nongeneric {
@@ -3896,13 +3994,15 @@ fn reconstruct<const N: usize>(
         )));
     }
     let discovery_secs = discovery_started.elapsed().as_secs_f64();
-    // ---- The deterministic estimates (Review E2b M1): a full pass forms
+    // ---- The structural estimates (Review E2b M1): a full pass forms
     // every pivot and expands every target (the probe's targets' expansion
     // work scaled to all); the exact replay's limit counts its downstream
-    // replays onto the probe's leaves.
+    // replays onto the probe's leaves. The probe's measured passes price
+    // the reconstruction's once there are enough of them ([`PassPrice`]).
     let expand_scale = n_targets as f64 / probe_targets.len().max(1) as f64;
     let expand_entries = probe_work.iter().sum::<u64>() as f64 * expand_scale;
-    let pass_secs = cost.pass(program.work as f64, expand_entries, program.levels.len());
+    let model_price = cost.pass_price(program.work as f64, expand_entries, program.levels.len());
+    let pass_secs = model_price.of(1.0);
     let slots_estimate = probe_slots as f64 * expand_scale;
     let leaves = probe_support.distinct;
     let downstream = cost.downstream(leaves, slots_estimate);
@@ -3977,11 +4077,12 @@ fn reconstruct<const N: usize>(
         key[1 - p] = l as u16;
         key
     };
-    // Passes expanding only the targets with a function left to Thiele.
-    let thiele_pass = |share: f64| cost.pass(program.work as f64, expand_entries * share, program.levels.len());
-    let estimate = |probed: &Probed| -> (usize, f64) {
-        let (all, thiele, share) = points_for(probed, univariate);
-        (all + thiele, all.div_ceil(LANES) as f64 * pass_secs + thiele.div_ceil(LANES) as f64 * thiele_pass(share))
+    // The points and seconds of a reconstruction, its passes at `price`
+    // (those expanding only the targets with a function left to Thiele at
+    // that share of the expansion).
+    let estimate = |probed: &Probed, price: &PassPrice| -> (usize, f64) {
+        let points = points_for(probed, univariate);
+        (points.0 + points.1, price.reconstruction(points))
     };
     let unbounded = Budget {
         started,
@@ -4059,13 +4160,17 @@ fn reconstruct<const N: usize>(
                 names.join(", ")
             )));
         }
-        // At least: the lines so far, numerators of degree zero.
-        let (_, bound) = estimate(&Probed {
-            lengths,
-            numerator: [0, 0],
-            separated: (!univariate && fits).then_some(([0, 0], 0.0)),
-            thiele_only: !fits,
-        });
+        // At least: the lines so far, numerators of degree zero, the passes
+        // at their measured rate once there are enough of them.
+        let (_, bound) = estimate(
+            &Probed {
+                lengths,
+                numerator: [0, 0],
+                separated: (!univariate && fits).then_some(([0, 0], 0.0)),
+                thiele_only: !fits,
+            },
+            &PassPrice::measured(model_price, &timing, expand_scale),
+        );
         if mode != Mode::Force && bound > limit_secs {
             return Ok(Attempt::Declined(format!(
                 "after {probe_passes} probe passes ({:.1} s) its Thiele lengths are at least {lengths:?} in {}, an estimated reconstruction of at least {bound:.0} s beyond its limit of {}",
@@ -4118,17 +4223,19 @@ fn reconstruct<const N: usize>(
         }
     };
     let probe_lines = [asked[0][0].max(asked[0][1]), asked[1][0].max(asked[1][1])];
-    let (fr_points, fr_secs) = estimate(&probed);
+    let price = PassPrice::measured(model_price, &timing, expand_scale);
+    let (fr_points, fr_secs) = estimate(&probed, &price);
     let outer = usize::from(!univariate && lengths[1] > lengths[0]);
     let probe_secs = probe_started.elapsed().as_secs_f64();
     let taken = mode == Mode::Force || fr_secs <= limit_secs;
     (cx.stage)(format!(
-        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass); numerators of degrees {}{}; about {fr_points} points, estimated {fr_secs:.0} s against a limit of {}: {}",
+        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass, {}); numerators of degrees {}{}; about {fr_points} points, estimated {fr_secs:.0} s against a limit of {}: {}",
         if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
         names.join("/"),
         probe_targets.len(),
         timing.form_secs / probe_passes.max(1) as f64,
         timing.expand_secs / probe_passes.max(1) as f64,
+        price.describe(partial, n_targets),
         if univariate { format!("{}", probed.numerator[0]) } else { format!("{}/{}", probed.numerator[0], probed.numerator[1]) },
         match (fits, probed.separated) {
             (false, _) => ", the numerator fits off".to_string(),
@@ -6324,13 +6431,13 @@ mod tests {
         // A pass, and the points priced: two primes' grids and the
         // verification's.
         let pass = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / cores + 100.0 * PASS_PER_DEPTH;
-        assert!((small.pass(1e9, 1e8, 100) - pass).abs() < 1e-9);
+        assert!((small.pass_price(1e9, 1e8, 100).of(1.0) - pass).abs() < 1e-9);
         // Passes on fewer structural workers cost more; the exact replay
         // keeps the fit's.
         let narrow = Cost::new(16, 4, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert_eq!(narrow.exact_build, small.exact_build);
         let pass4 = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / (4.0 * EFFICIENCY) + 100.0 * PASS_PER_DEPTH;
-        assert!((narrow.pass(1e9, 1e8, 100) - pass4).abs() < 1e-9);
+        assert!((narrow.pass_price(1e9, 1e8, 100).of(1.0) - pass4).abs() < 1e-9);
         // The structural workers: what fits beside the fixed bytes, at least
         // one, at most the fit's.
         assert_eq!(structural_workers(16, 100, 10, 1_000), 16);
@@ -6373,6 +6480,152 @@ mod tests {
             thiele_only: false,
         };
         assert_eq!(points_for(&one, true), (12 + 6 + 2 * LANES, 0, 0.0));
+    }
+
+    /// Measured-pass pricing (E6b): once two probe passes are timed at
+    /// `MEASURED_PASS_FLOOR` or more a full pass, the reconstruction's passes
+    /// are priced at the measured formation and the measured expansion
+    /// scaled from the probe's targets to all of them; fewer passes, or
+    /// tiny, zero or non-finite timings, keep the model's price.
+    #[test]
+    fn measured_passes_price_the_reconstruction_with_the_expansion_scaled_to_every_target() {
+        let timed = |passes: usize, form: f64, expand: f64| Timing {
+            passes,
+            form_secs: passes as f64 * form,
+            expand_secs: passes as f64 * expand,
+            ..Timing::default()
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        // D2603 part0 (E6b): the model priced a pass at 12.66 s; the probe
+        // measured 2.68 s of formation and 1.09 s of expansion over 256 of
+        // its 1,135 targets, 3.77 s, and a full pass forms the same pivots
+        // and expands 1,135 / 256 times as many targets.
+        let model = PassPrice {
+            form: 10.0,
+            expand: 2.66,
+            measured: false,
+        };
+        let scale = 1135.0 / 256.0;
+        let d2603 = PassPrice::measured(model, &timed(16, 2.68, 1.09), scale);
+        assert!(d2603.measured, "{d2603:?}");
+        assert!(close(d2603.form, 2.68) && close(d2603.expand, 1.09 * scale), "{d2603:?}");
+        assert!(close(d2603.of(1.0), 2.68 + 1.09 * 1135.0 / 256.0), "{d2603:?}");
+        // A pass expanding only the targets left to Thiele: their share of
+        // the scaled expansion.
+        assert!(close(d2603.of(0.25), 2.68 + 0.25 * 1.09 * scale));
+        // Every target probed: the expansion as measured.
+        assert!(close(PassPrice::measured(model, &timed(16, 2.68, 1.09), 1.0).of(1.0), 3.77));
+        // The reconstruction: ceil(N / 8) full passes, ceil(N_T / 8) Thiele
+        // passes; at the measured rate D2603's 294 points cost 37 passes of
+        // 7.51 s instead of 12.66 s.
+        let points = (294, 20, 0.25);
+        assert!(close(d2603.reconstruction(points), 37.0 * d2603.of(1.0) + 3.0 * d2603.of(0.25)));
+        assert!(close(model.reconstruction(points), 37.0 * 12.66 + 3.0 * (10.0 + 0.25 * 2.66)));
+        assert!(d2603.reconstruction(points) < 0.6 * model.reconstruction(points));
+        // D0434's rank outlier (E6b, Option B): one target, priced 25.89 s
+        // a pass, measured 49.58 s of formation and 0.59 s of expansion. Its
+        // 400 points fit the 1,800 s cap when priced, not when measured.
+        let outlier_model = PassPrice {
+            form: 25.0,
+            expand: 0.89,
+            measured: false,
+        };
+        let outlier = PassPrice::measured(outlier_model, &timed(16, 49.58, 0.59), 1.0);
+        assert!(outlier.measured && close(outlier.of(1.0), 50.17), "{outlier:?}");
+        assert!(outlier_model.reconstruction((400, 0, 0.0)) < FORCED_SECS);
+        assert!(outlier.reconstruction((400, 0, 0.0)) > FORCED_SECS);
+        // Fewer than two passes: the model's price.
+        assert_eq!(PassPrice::measured(model, &timed(0, 0.0, 0.0), scale), model);
+        assert_eq!(PassPrice::measured(model, &timed(1, 2.68, 1.09), scale), model);
+        assert!(PassPrice::measured(model, &timed(MEASURED_PASSES, 2.68, 1.09), scale).measured);
+        // Tiny and zero passes (the tests' micro-second passes) keep it, so
+        // their estimates stay deterministic; the floor is on a full pass,
+        // whose scaled expansion can cross it.
+        assert_eq!(PassPrice::measured(model, &timed(16, 1e-4, 1e-5), scale), model);
+        assert_eq!(PassPrice::measured(model, &timed(16, 0.0, 0.0), scale), model);
+        assert_eq!(PassPrice::measured(model, &timed(4, 0.99 * MEASURED_PASS_FLOOR, 0.0), 1.0), model);
+        assert!(PassPrice::measured(model, &timed(4, MEASURED_PASS_FLOOR, 0.0), 1.0).measured);
+        assert_eq!(PassPrice::measured(model, &timed(4, 0.1, 0.2), 1.0), model);
+        assert!(PassPrice::measured(model, &timed(4, 0.1, 0.2), 4.0).measured);
+        // Non-finite or negative timings: the model's price.
+        assert_eq!(PassPrice::measured(model, &timed(4, f64::NAN, 1.0), 1.0), model);
+        assert_eq!(PassPrice::measured(model, &timed(4, f64::INFINITY, 1.0), 1.0), model);
+        assert_eq!(PassPrice::measured(model, &timed(4, 2.0, -1.0), 1.0), model);
+        // The model's price by its parts: a Thiele pass is the pass of its
+        // share of the expansion entries.
+        let cost = Cost::new(16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let price = cost.pass_price(1e9, 1e8, 100);
+        assert!(!price.measured);
+        assert!(close(price.of(0.25), cost.pass_price(1e9, 0.25e8, 100).of(1.0)));
+        assert!(close(price.of(0.0), cost.pass_price(1e9, 0.0, 100).of(1.0)));
+        // What the probe's stage line says.
+        assert_eq!(
+            d2603.describe(true, 1135),
+            format!(
+                "priced at {:.2} s a full pass from the measured passes, the expansion scaled to all 1135 targets",
+                d2603.of(1.0)
+            )
+        );
+        assert_eq!(outlier.describe(false, 1), "priced at 50.17 s a full pass from the measured passes");
+        assert_eq!(model.describe(true, 1135), "priced at 12.66 s a full pass by the model");
+    }
+
+    /// The probe's passes price a run's estimate: every pass measured at 2 s
+    /// of formation and 1 s of expansion over the probe's one of four
+    /// targets is a full pass of 2 + 4 x 1 s, and the estimate is the
+    /// points' passes at that price; the clock's micro-second passes keep
+    /// the model's price. The stage line names the governor's memory
+    /// ceiling (Review E5 L5).
+    #[test]
+    fn a_probe_prices_the_reconstruction_from_its_measured_passes() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        let probe_line = |run: &Run| -> String {
+            let line = run.stages.iter().find(|s| s.contains("F_p reconstruction probe:"));
+            line.cloned().unwrap_or_else(|| panic!("{:?}", run.stages))
+        };
+        TEST_PROBE_TARGETS.set(Some(1));
+        TEST_PASS_SECS.set(Some((2.0, 1.0)));
+        let measured = run(&family, Mode::Force, None, None);
+        TEST_PASS_SECS.set(None);
+        let clock = run(&family, Mode::Force, None, None);
+        TEST_PROBE_TARGETS.set(None);
+        let ceiling = format!("of a {:.1} GB ceiling", gb(memory_ceiling(0) as f64));
+        for r in [&measured, &clock] {
+            assert!(reconstructed(&r.stages) && r.descend, "{:?}", r.stages);
+            assert_alike(&exact, r.reduction.as_ref().unwrap());
+            assert!(
+                r.stages.iter().any(|s| s.contains("reconstructing target rules over F_p") && s.contains(&ceiling)),
+                "{ceiling}: {:?}",
+                r.stages
+            );
+        }
+        let line = probe_line(&measured);
+        assert!(
+            line.contains("over 1 of 4 targets (")
+                && line.contains("measured formation 2.00 s and expansion 1.00 s a pass, priced at 6.00 s a full pass from the measured passes, the expansion scaled to all 4 targets)"),
+            "{line}"
+        );
+        let points = number_before(&line, " points, estimated");
+        let secs = number_before(&line, " s against a limit");
+        if line.contains("(0% of the probed targets with one not separable)") {
+            assert_eq!(secs, points.div_ceil(LANES) * 6, "{line}");
+        } else {
+            assert!(secs >= points.div_ceil(LANES) * 2, "{line}");
+        }
+        // The clock's passes: the model's price, unless the host stalled the
+        // passes to about the floor (then either may stand).
+        let line = probe_line(&clock);
+        let number_after = |text: &str| -> f64 {
+            let at = line.find(text).unwrap_or_else(|| panic!("{text:?} not in {line}")) + text.len();
+            line[at..].split(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("{line}"))
+        };
+        let full = number_after("measured formation ") + 4.0 * number_after(" s and expansion ");
+        if full < 0.9 * MEASURED_PASS_FLOOR {
+            assert!(line.contains("a full pass by the model)"), "{line}");
+        } else if full > 1.1 * MEASURED_PASS_FLOOR {
+            assert!(line.contains("a full pass from the measured passes, the expansion scaled to all 4 targets)"), "{line}");
+        }
     }
 
     /// Review E5 L5: the reconstruction's memory ceiling is the governor's

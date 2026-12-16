@@ -634,15 +634,18 @@ it when it starts, whether or not a box reaches the replay. A value other than
 the three below is an invalid-input error.
 
 * `auto` (the default) tries the reconstruction only on a box with at least
-  5,000 structural pivots or 5 M formation work. Its decision is
-  deterministic. Every input is structural: the formation work, the
+  5,000 structural pivots or 5 M formation work. Every input of its limit
+  and of its point counts is structural: the formation work, the
   structural pivots and terms, the modular state's bytes counted by length
   (not by the allocator's capacities), the targets' expansion work at the
   discovery points, the support, the probed Thiele lengths, the fit's
-  workers and the memory ceiling it is configured with. No timing and no
-  reading of the process's current memory enters it, so repeated runs
-  decide alike and keep the same guards. Two safety nets act at run time
-  and are not deterministic: a taken reconstruction declines once it has
+  workers and the memory ceiling it is configured with. No reading of the
+  process's current memory enters it, so repeated runs keep the same
+  guards. One timing does: the price of a pass is the probe's measured
+  rate once it has timed two passes of at least 0.5 s a full pass (below),
+  so such a box can decide differently from run to run when its estimate
+  is near its limit. Two safety nets act at run time and are not
+  deterministic either: a taken reconstruction declines once it has
   run `3F + 60 s` by the wall clock, and its workers and samples are
   admitted against the process's resident memory (fewer workers, or a
   decline at the memory bound). Either decline falls back to the exact
@@ -666,6 +669,18 @@ the three below is an invalid-input error.
     D2603's `part0` on 16 workers when each heavy depth started threads of
     its own; on the pass's gang D0471's boxes, priced 0.31, 0.48 and
     0.68 s, took 0.27, 0.29 and 0.49 s a pass, so the term stays).
+    The model's price is off by a factor of two either way on larger
+    boxes (E6b: D2603's `part0`, priced 12.66 s, measured 2.68 s of
+    formation and 1.09 s of expansion over 256 of its 1,135 targets, 7.5 s
+    for all of them; D0434's rank outlier, priced 25.9 s, measured 50.2 s).
+    So once the probe has timed at least two passes and their average full
+    pass is at least 0.5 s, `p` is the measured pass instead: the probe's
+    passes form every pivot and expand only its targets, so `p = f + e x
+    T / u` for the measured formation `f` and expansion `e` a pass over the
+    probe's `u` of `T` targets (`p_T = f + s e T / u`). The probe's early
+    decline uses the same price. Below the floor, or before the second pass,
+    the model prices the passes: such a reconstruction is cheap either way,
+    and the tests' micro-second passes keep a deterministic estimate.
     `c' = 0.7 x w'` for the
     structural workers `w'`: the most of the fit's workers whose lane
     accumulators fit beside the reconstruction's fixed buffers within 90%
@@ -741,7 +756,7 @@ functions and factored denominators. A taken reconstruction prints:
 
 ```text
 envelope: reconstructing target rules over F_p: T targets, the probe's u of them onto L leaves (S target-leaf functions nonzero at 8 points, t s) in 2 parameters (eps, eta); formation R rows over D depths, W work, a pass X_t expansion entries besides, estimated p s; the exact replay would form Q structural pivots (E terms), estimated X s and R s of downstream replays, M GB of a C GB ceiling; K workers
-envelope: F_p reconstruction probe: Thiele lengths a/b in eps/eta after n passes over u of T targets (t s; measured formation f s and expansion e s a pass); numerators of degrees c/d, separable denominators with numerators of degrees c'/d' (P% of the probed targets with one not separable); about N points, estimated F s against a limit of Y s, <why>: taken
+envelope: F_p reconstruction probe: Thiele lengths a/b in eps/eta after n passes over u of T targets (t s; measured formation f s and expansion e s a pass, priced at p s a full pass from the measured passes, the expansion scaled to all T targets); numerators of degrees c/d, separable denominators with numerators of degrees c'/d' (P% of the probed targets with one not separable); about N points, estimated F s against a limit of Y s, <why>: taken
 envelope: F_p reconstruction support: T targets onto L leaves, S target-leaf functions nonzero at 8 points (t s for the other T - u targets; sampled at the probe's n points in t s)
 envelope: T target rules (... terms; Z of S functions zero) by F_p reconstruction in t s: degrees ..., coefficients <= B bits; k primes (AxB (n points: K known, M separated, T by Thiele of which F after a fit), ...; functions by primes {...}, A confirmed by the verification alone, O reopened by it; K primes skipped; images: K numerators fitted to a lifted denominator, M to separable ones, T by Thiele, F of them after a fit), N points in n passes (...), reconstruction t s; V values verified at 2 x 8 fresh points modulo fresh primes (t s); M values equal to the modular elimination's (t s); G guard factors; assembly t s
 ```
