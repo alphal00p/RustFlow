@@ -317,34 +317,95 @@ With `per_sector`, every sector has its own bounds on dots and rank:
 * a few targets of a rank above the others would raise every sector below
   them to their rank (`D0434` part0: one rank-4 target of 711 makes 724,325
   equations, which the others need 264,225 of). Tier by tier from the top
-  rank (while it is at least 2), a tier is left to the level loop if it and
+  rank (while it is at least 2), a tier is left out of the box if it and
   the tiers left before are at most `outlier_targets` targets (default 8), or
   `outlier_per_mille` per mille of them (default 20) if that is more, some
   target remains, and the box without it either fits `max_equations` where
   the box with it does not, or has at most half the equations of a box of at
   least `outlier_equations` (default 400,000); `outlier_targets` and
   `outlier_per_mille` both 0 leave no target. The call prints `envelope: N of
-  M targets, of rank R and more, e.g. ..., are left to the level loop: the box
-  of the others has E equations, of all F, of these alone A`. A left target
-  gets no rule and stays pending; its sector keeps its parametric search,
-  which the envelope's leftover leaves skip on sectors whose batches go to
-  the parallel sector search (`parametric_skips`, below), so the level loop
-  reduces it as without an envelope (test
-  `a_rank_outlier_left_to_the_level_loop_keeps_its_parametric_search`).
+  M targets, of rank R and more, e.g. ..., are left out of the box, for an
+  extension of it by their rectangles once its rules are made: the box of the
+  others has E equations, of all F, of these alone A`.
+
+  Once the box's rules are made, the left targets are reduced over an
+  extension of the box's own eliminated state by their rectangles (E7.4,
+  `rectangle_seeds`, `reduce_outliers`). In each seeded sector below an
+  outlier (as `tight_budgets` bounds it), or representing a routed sector
+  below it, the extension seeds the numerators of rank above the sector's
+  held rank up to the outlier's, each slot within the outlier's own power
+  there and at least one, at the dots the sector holds: on `D0434` part0 the
+  target `[1 x 12, 0, -4, 0]` has the rectangle `(1, 4, 1)` on its three
+  irreducible numerators, 4 of the 15 numerators of rank 4 in its sector
+  (`(0, 4, 0)`, `(1, 3, 0)`, `(0, 3, 1)`, `(1, 2, 1)`). The numerators of its
+  rank outside the rectangle may lead the rows that would reduce it: while an
+  outlier leads no pivot of the extended box, the rectangles widen by one on
+  every slot (and are extended again), up to the outlier's whole rank, the
+  box of E6b's Option B below, or `max_equations`. (The level sunrise's
+  `[1, 1, 1, -2, -1]` above rank 1 leads no pivot in its rectangle `(2, 1)`
+  and does once widened by one: 2,484 equations against 2,760 for its whole
+  rank.) The outliers' rules then come from the F_p reconstruction or the
+  exact replay of their own structural pivots
+  (`reconstruct::exact_or_reconstructed`, which declines an exact replay that
+  would not fit in memory), are merged with the box's (a pivot of the box
+  keeps the box's rule), and their leaves outside the box's join the call's
+  leaves for the level loop. The extension is undone whatever its outcome
+  (`IncrementalEnvelope::mark`, `rollback`), so the box kept for later calls
+  holds none of its higher-rank rows; a declined extension (above
+  `max_equations`, rows leaving the sectors, no outlier leading a pivot at
+  the whole rank, or a declined formation or replay) leaves the outliers to
+  the level loop as before: such a target gets no rule and stays pending;
+  its sector keeps its parametric search, which the envelope's leftover
+  leaves skip on sectors whose batches go to the parallel sector search
+  (`parametric_skips`, below), so the level loop reduces it as without an
+  envelope (test
+  `a_rank_outlier_is_reduced_over_its_rectangle_or_left_to_the_level_loop`).
+  The call prints a line per extension, `envelope: the outliers'
+  rectangles[ widened by W]: S seeds in K sectors, E equations; R -> R' rows
+  over U -> U' unknowns, eliminated in T s`, and `envelope: N of M outliers
+  reduced over an extension of the box by their rectangles (S seeds, widened
+  by W, E equations, R rows; elimination T s), Q rules by F_p reconstruction
+  (...) (F rows, D depths), L leaves, T s in all, O of them not the box's;
+  outside by (lines, dots, rank): ...` or `envelope: the outliers' extension
+  of the box declined (<why>); N targets of rank R and more go to the level
+  loop`.
+
+  E7.4's size probe on `D0434` part0 (4 workers, the box at dots <= 0,
+  rank <= 3): the rectangle reduces the outlier unwidened, 5,089 seeds in 99
+  sectors, 418,675 equations, 430,500 -> 657,380 rows over 401,820 ->
+  637,276 unknowns, eliminated in 36.8 s; a formation of 460,094 rows over 54
+  depths (1.2e9 work), whose exact replay (340,970 structural pivots, 35.9
+  GB) would not fit the 28 GB ceiling; F_p at 15.9 s a pass on 4 workers,
+  Thiele lengths 53/10, 3 primes and 516 points (622 priced), 1,073 s of
+  reconstruction and 1,114 s in all, at an 8.5 GB peak. Its 40 leaves (the
+  same 40 as Option B's) hold 21 outside the box's 19: 18 with one dot on 9
+  lines, 2 on 8 lines and the 12-line corner, which go to the level loop.
   (Tried and rejected in E5b, preserved at the tag
   `radical2/e5b-outlier-extension`: reducing the left targets over an
-  extension of the box's own state by their own bounds once its rules are
-  made. On `D0434` part0 the extension eliminated 718,631 rows in about
-  295 s, and its one rank-4 target then reached 40 leaves through a
-  formation of 698,272 rows over 75 depths, whose exact replay, estimated at
-  106.9 GB, would not fit the 28 GB ceiling, nor its F_p reconstruction
-  (Thiele lengths at least [23, 10], at least 1,839 s) the limit. It declined
-  10 min after the box's rules at a 21.2 GB peak, and the level loop then ran
-  the reference's searches and cascade 10 min later. Revived in E6b beside
-  the numerator fits, preserved at the tag `radical2/e6b-outlier-extension`:
-  the extension then took the target's F_p reconstruction, whose formation
-  of 706,437 rows over 75 depths (6.4e9 work) measured 49.6 s a pass against
-  25.9 s priced, so the run timed out in it, 34 min after the box's rules);
+  extension of the box's own state by their own bounds, the outlier's whole
+  rank in every sector below it (Option B). On `D0434` part0 the extension
+  eliminated 718,631 rows in about 295 s, and its one rank-4 target then
+  reached 40 leaves through a formation of 698,272 rows over 75 depths, whose
+  exact replay, estimated at 106.9 GB, would not fit the 28 GB ceiling, nor
+  its F_p reconstruction (Thiele lengths at least [23, 10], at least 1,839 s)
+  the limit. It declined 10 min after the box's rules at a 21.2 GB peak, and
+  the level loop then ran the reference's searches and cascade 10 min later.
+  Revived in E6b beside the numerator fits, preserved at the tag
+  `radical2/e6b-outlier-extension`: the extension then took the target's F_p
+  reconstruction, whose formation of 706,437 rows over 75 depths (6.4e9
+  work) measured 49.6 s a pass against 25.9 s priced, so the run timed out in
+  it, 34 min after the box's rules.)
+
+  Not done (E7.4): a depth budget on the level loop's exact replays. A
+  parallel sector search (`reduce_sector`) replays the formation of its
+  reached cases exactly, and that replay grows about 1.16x per formation
+  depth (D0434's level loop: 45 depths 10 s, 55 depths 39 s, 65 depths
+  182 s; a search of about 80 depths that never returned). A budget of about
+  45 depths could only decline such a search to RustRed's own search, which
+  eliminates as exactly and as deep, or route it to an F_p reconstruction
+  onto the envelope's leaves, which the sector search does not have; the
+  rectangles take D0434's outlier out of the level loop instead, which is
+  what handed it those searches (311 tail integrals on 11 lines);
 * a box is widened only in the sectors of the leaves outside it or on a
   nonzero face of it, in any sector, and in their subsectors, each as far as
   its leaves need (the leaf one dot or one rank inside). A sector's rows reach

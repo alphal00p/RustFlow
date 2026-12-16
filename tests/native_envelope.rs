@@ -1650,3 +1650,47 @@ fn reconstruction_switch_child() {
         }
     }
 }
+
+/// E7.4: a rank outlier is reduced over an extension of its box by its
+/// rectangle, exactly as the closure reduces it, and the extension is undone
+/// before the box is kept: a second call that extends the kept box extends
+/// it by the outlier's rectangle again, by as many seeds, so the kept box
+/// holds none of the extension's rows (which would let every later call's
+/// box reduce onto the outlier's rank). A family of its own keeps other
+/// tests' boxes out.
+#[test]
+fn a_rank_outlier_is_reduced_over_an_extension_the_kept_box_never_holds() {
+    let _kept = exclusive();
+    let gram = vec![vec![Atom::num(7)]];
+    let mut family = sunrise();
+    family.name = "native_envelope_outlier_sunrise".into();
+    family.propagators[2] = Propagator::quadratic(&[1, 1], &[-1], Atom::num(31), &gram).unwrap();
+    let targets = [
+        Integral(vec![2, 2, 1, 0, 0]),
+        Integral(vec![2, 1, 1, -1, 0]),
+        Integral(vec![1, 1, 1, -1, 0]),
+        Integral(vec![1, 1, 1, -2, -1]),
+    ];
+    let options = EnvelopeOptions {
+        dots: 0,
+        rank: 0,
+        per_sector: true,
+        outlier_targets: 8,
+        outlier_equations: 0,
+        ..Default::default()
+    };
+    let seeds_of = |stages: &[String]| -> usize {
+        let prefix = "envelope: 1 of 1 outliers reduced over an extension of the box by their rectangles (";
+        let line = stages.iter().find(|s| s.starts_with(prefix)).unwrap_or_else(|| panic!("{stages:?}"));
+        line[prefix.len()..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    };
+    let (first, _) = reduce_both(&family, &targets, options.clone());
+    let (second, _) = reduce_both(&family, &targets, options);
+    assert!(
+        second.iter().any(|s| s.starts_with("envelope: extending a box kept from an earlier call (")),
+        "{second:?}"
+    );
+    let seeds = seeds_of(&first);
+    assert!(seeds > 0, "{first:?}");
+    assert_eq!(seeds_of(&second), seeds, "{second:?}");
+}

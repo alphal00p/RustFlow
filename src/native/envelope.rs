@@ -683,6 +683,10 @@ thread_local! {
     /// of a [`reduce`] call are judged no better than the box, as when they
     /// leave as many leaves outside it or on its face, and are undone.
     pub(crate) static LEAF_RECTANGLES_UNTAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test switch: the extension of a box by its rank outliers' rectangles
+    /// ([`reduce_outliers`]) declines once its rows are eliminated, as one
+    /// whose exact replay would not fit in memory does.
+    pub(crate) static OUTLIER_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test record: the seeds of `per_sector` boxes on this thread left out
     /// because the state they extend holds them already.
     pub(crate) static HELD_SEEDS_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -698,6 +702,16 @@ fn leaf_rectangles_untaken() -> bool {
     false
 }
 
+
+#[cfg(test)]
+fn outlier_fault() -> bool {
+    OUTLIER_FAULT.get()
+}
+
+#[cfg(not(test))]
+fn outlier_fault() -> bool {
+    false
+}
 
 /// Where the test switch [`UNTAKEN`] makes the `per_sector` masters check
 /// not taken, as when it leaves more leaves outside its box than the box
@@ -4242,6 +4256,256 @@ fn rank_outliers<const N: usize>(
     })
 }
 
+/// E7.4: the seeds that reduce the rank outliers `left` over an extension of
+/// a box whose state holds the bounds `held`, by the outliers' own
+/// rectangles. In each seeded sector below an outlier's (as [`tight_budgets`]
+/// bounds it), or representing a routed sector below it, the numerators of
+/// rank above the sector's held rank up to the outlier's, each slot within
+/// the outlier's power there and at least one, `widen` more, and the dots
+/// the sector holds; the union over the outliers, in order, without the
+/// seeds `have`; and whether every outlier's rectangle holds its whole rank
+/// (every slot within `rank`: no wider rectangle adds a seed). A box at the
+/// outlier's rank everywhere (E6b's Option B) takes every numerator of its
+/// rank in every sector: on `D0434::part0` 15 of rank 4 over its three
+/// irreducible numerators for one target `[1 x 12, 0, -4, 0]`, whose
+/// rectangle `(1, 4, 1)` holds 4 of them: 718,631 rows and a 75-depth
+/// formation of 706,437, 49.6 s an F_p pass and 21.1 GB.
+fn rectangle_seeds<const N: usize>(
+    sectors: &[[bool; N]],
+    seeded: &[bool],
+    held: &[(usize, usize)],
+    left: &[[i16; N]],
+    routes: Option<&Routes<'_, N>>,
+    widen: usize,
+    have: &HashSet<&[i16; N]>,
+) -> (Vec<[i16; N]>, bool) {
+    fn bounded(caps: &[usize], low: usize, high: usize, out: &mut Vec<Vec<u8>>) {
+        fn go(slot: usize, total: usize, caps: &[usize], low: usize, high: usize, current: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
+            if slot == current.len() {
+                if total >= low {
+                    out.push(current.clone());
+                }
+                return;
+            }
+            for k in 0..=caps[slot].min(high - total) {
+                current[slot] = k as u8;
+                go(slot + 1, total + k, caps, low, high, current, out);
+            }
+            current[slot] = 0;
+        }
+        let mut current = vec![0u8; caps.len()];
+        go(0, 0, caps, low, high, &mut current, out);
+    }
+    fn compositions(slots: usize, total: usize, out: &mut Vec<Vec<u8>>) {
+        bounded(&vec![total; slots], 0, total, out);
+    }
+    let mut seen: HashSet<[i16; N]> = HashSet::new();
+    let mut out = Vec::new();
+    let mut whole = true;
+    for t in left {
+        let top = t.map(|n| n > 0);
+        let below = |sector: &[bool; N]| (0..N).all(|a| !sector[a] || top[a]);
+        // The representatives of the routed sectors below it, whose
+        // integrals its rows reach through their routes.
+        let represented: HashSet<[bool; N]> = routes
+            .map(|r| r.representative.iter().filter(|(routed, _)| below(routed)).map(|(_, &rep)| rep).collect())
+            .unwrap_or_default();
+        let (_, _, rank) = weight(t);
+        // The outlier's rectangle: its own numerator power on each slot, at
+        // least one, and `widen` more.
+        let cap: [usize; N] = std::array::from_fn(|a| usize::from((-t[a]).max(1).unsigned_abs()) + widen);
+        whole &= cap.iter().all(|&c| c >= rank);
+        for (index, sector) in sectors.iter().enumerate() {
+            if !seeded[index] || !(below(sector) || represented.contains(sector)) {
+                continue;
+            }
+            let (dots, held_rank) = held[index];
+            if held_rank >= rank {
+                continue;
+            }
+            let on: Vec<usize> = (0..N).filter(|&a| sector[a]).collect();
+            let off: Vec<usize> = (0..N).filter(|&a| !sector[a]).collect();
+            let caps: Vec<usize> = off.iter().map(|&a| cap[a]).collect();
+            let (mut d, mut r) = (Vec::new(), Vec::new());
+            compositions(on.len(), dots, &mut d);
+            bounded(&caps, held_rank + 1, rank, &mut r);
+            for d in &d {
+                for r in &r {
+                    let mut powers = [0i16; N];
+                    for (i, &a) in on.iter().enumerate() {
+                        powers[a] = 1 + i16::from(d[i]);
+                    }
+                    for (i, &a) in off.iter().enumerate() {
+                        powers[a] = -i16::from(r[i]);
+                    }
+                    if !have.contains(&powers) && seen.insert(powers) {
+                        out.push(powers);
+                    }
+                }
+            }
+        }
+    }
+    (out, whole)
+}
+
+/// The rules a box's extension gives the rank outliers it left
+/// ([`reduce_outliers`]).
+struct OutlierRules<const N: usize> {
+    /// The outliers that lead a pivot of the extended box, which these rules
+    /// reduce.
+    reached: Vec<[i16; N]>,
+    rules: Vec<RawRule<N>>,
+    guard_bases: Vec<CoefficientPolynomial>,
+    rule_guards: Vec<Vec<u32>>,
+    /// The reached outliers' leaves with a nonzero coefficient.
+    leaves: Vec<[i16; N]>,
+    note: String,
+}
+
+/// E7.4: the rank outliers a `per_sector` box left ([`rank_outliers`]),
+/// reduced over an extension of that box's own eliminated `state` by their
+/// own rectangles ([`rectangle_seeds`]; `held` the bounds the state holds),
+/// after the box's rules are made, instead of the level loop's search of
+/// their sectors (D0434's outlier there handed 311 tail integrals to 11
+/// lines, whose rules' right-hand sides held 22,721 integrals at 10 lines,
+/// searches of formations over 65 depths and more, which never finished).
+/// Their rules come from the F_p reconstruction or the exact replay of their
+/// own structural pivots ([`reconstruct::exact_or_reconstructed`], which
+/// declines rather than start an exact replay that would not fit in
+/// memory). The caller undoes the extension whatever its outcome
+/// ([`IncrementalEnvelope::rollback`]), so that the box kept for later calls
+/// holds none of its rows, and keeps the box's own rules either way. `Err`
+/// declines: the outliers then go to the level loop as before. Declines
+/// when the extended box would exceed `max_equations` or no outlier leads a
+/// pivot.
+#[allow(clippy::too_many_arguments)]
+fn reduce_outliers<const N: usize>(
+    cx: &Context<'_, N>,
+    state: &mut IncrementalEnvelope<N>,
+    held: &[(usize, usize)],
+    left: &[[i16; N]],
+    sectors: &[[bool; N]],
+    seeded: &[bool],
+    routes: Option<&Routes<'_, N>>,
+    max_equations: usize,
+    memory_budget: usize,
+) -> Result<std::result::Result<OutlierRules<N>, String>> {
+    let started = Instant::now();
+    let templates = cx.rows.templates.len();
+    let wanted: Vec<[i16; N]> = left
+        .iter()
+        .filter(|t| routes.is_some_and(|r| r.representative.contains_key(&t.map(|n| n > 0))))
+        .copied()
+        .collect();
+    // The rectangles, widened by a slot at a time while an outlier leads no
+    // pivot of the extended box (the numerators of its rank outside its
+    // rectangle may lead the rows that would reduce it), up to its whole
+    // rank (Option B's box) or `max_equations`.
+    let (mut count, mut widen) = (0usize, 0usize);
+    let mut sectors_seeded: HashSet<[bool; N]> = HashSet::new();
+    let (reached, equations) = loop {
+        let have: HashSet<&[i16; N]> = state.seeds.iter().collect();
+        let (extra, whole) = rectangle_seeds(sectors, seeded, held, left, routes, widen, &have);
+        drop(have);
+        let new = extra.len();
+        let equations = (state.seeds.len() + new) * templates;
+        if equations > max_equations {
+            return Ok(Err(format!(
+                "the extended box would have {equations} equations ({} new seeds, the rectangles widened by {widen}), above max_equations = {max_equations}",
+                count + new
+            )));
+        }
+        count += new;
+        sectors_seeded.extend(extra.iter().map(|s| s.map(|n| n > 0)));
+        let (rows, unknowns) = (state.rows, state.unknowns());
+        let round = Instant::now();
+        if let Err(reason) = state.extend(cx, extra, &wanted)? {
+            return Ok(Err(reason));
+        }
+        (cx.stage)(format!(
+            "envelope: the outliers' rectangles{}: {new} seeds in {} sectors, {equations} equations; {} -> {} rows over {} -> {} unknowns, eliminated in {:.1} s",
+            if widen > 0 { format!(" widened by {widen}") } else { String::new() },
+            sectors_seeded.len(),
+            rows,
+            state.rows,
+            unknowns,
+            state.unknowns(),
+            round.elapsed().as_secs_f64()
+        ))?;
+        if outlier_fault() {
+            return Ok(Err(format!("a test fault after {count} new seeds")));
+        }
+        let reached: Vec<[i16; N]> = left
+            .iter()
+            .filter(|t| state.ids.get(*t).is_some_and(|&lead| state.table.has(lead)))
+            .copied()
+            .collect();
+        if reached.len() == left.len() || whole {
+            break (reached, equations);
+        }
+        widen += 1;
+    };
+    let eliminated = started.elapsed();
+    if reached.is_empty() {
+        return Ok(Err(format!(
+            "no outlier leads a pivot of the extended box ({count} new seeds, {equations} equations, the rectangles widened by {widen})"
+        )));
+    }
+    let structural = state.structural(&reached);
+    let formation = match state.formation(cx, &structural)? {
+        Ok(formation) => formation,
+        Err(reason) => return Ok(Err(format!("its formation declined ({reason})"))),
+    };
+    let Replayed {
+        pivots,
+        guard_bases,
+        rows,
+        depths,
+        reconstructed,
+        ..
+    } = match reconstruct::exact_or_reconstructed(cx, state, &formation, &structural, &reached, memory_budget)? {
+        Ok(replayed) => replayed,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let mut rules = Vec::with_capacity(pivots.len());
+    let mut rule_guards = Vec::with_capacity(pivots.len());
+    for (lead, (row, guards)) in pivots {
+        rules.push(RawRule {
+            target: state.keys[lead as usize],
+            rhs: row.into_iter().skip(1).map(|(id, c)| (state.keys[id as usize], -c)).collect(),
+        });
+        rule_guards.push(guards);
+    }
+    let mut leaves: BTreeSet<u32> = BTreeSet::new();
+    let mut acc = Accumulator::new(state.unknowns());
+    for target in &reached {
+        leaves.extend(state.expand(&mut acc, state.ids[target]).into_iter().map(|e| e.0));
+    }
+    let leaves: Vec<[i16; N]> = leaves.iter().map(|&l| state.keys[l as usize]).collect();
+    let note = format!(
+        "{} of {} outliers reduced over an extension of the box by their rectangles ({count} seeds, widened by {widen}, {equations} equations, {} rows; elimination {:.1} s), {} rules {} ({rows} rows, {depths} depths), {} leaves, {:.1} s in all",
+        reached.len(),
+        left.len(),
+        state.rows,
+        eliminated.as_secs_f64(),
+        rules.len(),
+        match &reconstructed {
+            Some(how) => format!("by F_p reconstruction ({how})"),
+            None => "from exact rows".to_string(),
+        },
+        leaves.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(Ok(OutlierRules {
+        reached,
+        rules,
+        guard_bases,
+        rule_guards,
+        leaves,
+        note,
+    }))
+}
+
 /// Reduce `targets` (concrete, in nonzero sectors) over the seed envelope of
 /// `options`. `orders` holds the order of every sector in `sectors`. With
 /// `routes` (a symmetry-routed box), `sectors` holds the routed sectors'
@@ -4304,7 +4568,7 @@ pub(super) fn reduce<const N: usize>(
     };
     if let Some(outliers) = &outliers {
         emit(format!(
-            "envelope: {} of {} targets, of rank {} and more, e.g. {:?}, are left to the level loop: the box of the others has {} equations, of all {}, of these alone {}",
+            "envelope: {} of {} targets, of rank {} and more, e.g. {:?}, are left out of the box, for an extension of it by their rectangles once its rules are made: the box of the others has {} equations, of all {}, of these alone {}",
             outliers.left.len(),
             targets.len(),
             outliers.left.iter().map(|t| weight(t).2).min().unwrap_or(0),
@@ -5458,7 +5722,7 @@ pub(super) fn reduce<const N: usize>(
         };
         let Replayed {
             pivots: exact,
-            guard_bases,
+            mut guard_bases,
             rows: replayed_rows,
             depths,
             helpers,
@@ -5484,7 +5748,7 @@ pub(super) fn reduce<const N: usize>(
             ));
         }
         keyed_rules.sort_unstable_by_key(|(r, _)| r.target);
-        let (rules, rule_guards): (Vec<_>, Vec<_>) = keyed_rules.into_iter().unzip();
+        let (mut rules, mut rule_guards): (Vec<_>, Vec<_>) = keyed_rules.into_iter().unzip();
         #[cfg(test)]
         RULES.with_borrow_mut(|record| {
             for rule in &rules {
@@ -5582,15 +5846,6 @@ pub(super) fn reduce<const N: usize>(
                 masters.len()
             );
         }
-        if let Some(outliers) = &outliers {
-            let _ = write!(
-                summary,
-                "; {} targets of rank {} and more left to the level loop (the box of every target has {} equations)",
-                outliers.left.len(),
-                outliers.left.iter().map(|t| weight(t).2).min().unwrap_or(0),
-                outliers.full
-            );
-        }
         if routes.is_some() {
             let _ = write!(
                 summary,
@@ -5628,6 +5883,76 @@ pub(super) fn reduce<const N: usize>(
                 Some(kept::RankFirst { state, boxed })
             })
             .or(kept_rank_first.take());
+        // E7.4: the rank outliers over an extension of this box by their
+        // rectangles ([`reduce_outliers`]), undone before the box is kept,
+        // so that a later call's box holds none of their higher-rank rows;
+        // the box's own rules stand either way.
+        let mut left = outliers.as_ref().map_or_else(Vec::new, |o| o.left.clone());
+        if per_sector
+            && !left.is_empty()
+            && let Some(state) = owned.as_mut()
+        {
+            let held: Budgets = match &solved {
+                Some(solved) => solved.iter().zip(&budgets).map(|(h, b)| h.unwrap_or(*b)).collect(),
+                None => budgets.clone(),
+            };
+            let mark = state.mark();
+            let found = reduce_outliers(&cx, state, &held, &left, sectors, &seeded, routes, options.max_equations, runtime.memory_budget);
+            state.rollback(mark);
+            match found? {
+                Ok(found) => {
+                    let have: HashSet<[i16; N]> = rules.iter().map(|r| r.target).collect();
+                    let offset = guard_bases.len() as u32;
+                    guard_bases.extend(found.guard_bases);
+                    let mut keyed: Vec<(RawRule<N>, Vec<u32>)> = rules.drain(..).zip(rule_guards.drain(..)).collect();
+                    for (rule, guards) in found.rules.into_iter().zip(found.rule_guards) {
+                        // A pivot of the box's own rules keeps its rule
+                        // (both exact).
+                        if !have.contains(&rule.target) {
+                            keyed.push((rule, guards.into_iter().map(|g| g + offset).collect()));
+                        }
+                    }
+                    keyed.sort_unstable_by_key(|(r, _)| r.target);
+                    (rules, rule_guards) = keyed.into_iter().unzip();
+                    #[cfg(test)]
+                    RULES.with_borrow_mut(|record| {
+                        for rule in rules.iter().filter(|r| !have.contains(&r.target)) {
+                            let lhs = (rule.target, NativeIntegral::numeric(rule.target).expect("a concrete target"));
+                            let descends = rule.rhs.iter().all(|(p, _)| {
+                                let rhs = (*p, NativeIntegral::numeric(*p).expect("a concrete integral"));
+                                compare(orders, false, &lhs, &rhs) == Ordering::Less
+                            });
+                            record.push((rule.target.to_vec(), rule.rhs.iter().map(|(p, _)| p.to_vec()).collect(), descends));
+                        }
+                    });
+                    let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
+                    let outside: Vec<[i16; N]> = found.leaves.iter().filter(|l| !known.contains(*l)).copied().collect();
+                    leaf_powers.extend(&outside);
+                    left.retain(|t| !found.reached.contains(t));
+                    let note = format!("{}, {} of them not the box's", found.note, outside.len());
+                    emit(format!("envelope: {note}{}", weight_histogram(&outside)))?;
+                    let _ = write!(summary, "; {note}");
+                }
+                Err(reason) => {
+                    emit(format!(
+                        "envelope: the outliers' extension of the box declined ({reason}); {} targets of rank {} and more go to the level loop",
+                        left.len(),
+                        left.iter().map(|t| weight(t).2).min().unwrap_or(0),
+                    ))?;
+                }
+            }
+        }
+        if let Some(outliers) = &outliers
+            && !left.is_empty()
+        {
+            let _ = write!(
+                summary,
+                "; {} targets of rank {} and more left to the level loop (the box of every target has {} equations)",
+                left.len(),
+                left.iter().map(|t| weight(t).2).min().unwrap_or(0),
+                outliers.full
+            );
+        }
         if per_sector && let Some(state) = owned.take() {
             // The bounds the state holds whole (a leaf check adds seeds
             // outside them, which a later extension may meet again).
@@ -5652,7 +5977,7 @@ pub(super) fn reduce<const N: usize>(
             rule_guards,
             leaves: leaf_powers,
             interior,
-            left: outliers.as_ref().map_or_else(Vec::new, |o| o.left.clone()),
+            left,
             summary,
         });
     }
@@ -7975,20 +8300,26 @@ mod tests {
         }
     }
 
-    /// Review E2a M3: a rank outlier end to end. The level sunrise's
+    /// Review E2a M3, E7.4: a rank outlier end to end. The level sunrise's
     /// rank-3 `[1, 1, 1, -2, -1]` would raise every sector of a `per_sector`
-    /// box to rank 3 for 1 of 4 targets: `reduce` leaves it to the level
-    /// loop when the box of the others has at most half the equations of a
-    /// box of at least `outlier_equations` (here 0), or when only the box of
-    /// the others fits `max_equations`, and says so in its stage and its
-    /// summary. The outlier stays pending without a rule and keeps its
-    /// sector's parametric search (`parametric_skips`) even where every
-    /// batch crosses the parallel threshold (`rows = 1`), where the
-    /// envelope's leftover leaves skip it; the targets reduce as without an
-    /// envelope. With no outlier allowed (`outlier_targets` and
-    /// `outlier_per_mille` 0) the box takes it and nothing stays pending.
+    /// box to rank 3 for 1 of 4 targets: `reduce` leaves it out of the box
+    /// when the box of the others has at most half the equations of a box of
+    /// at least `outlier_equations` (here 0), or when only the box of the
+    /// others fits `max_equations`, and says so. After the box's rules are
+    /// made, the outlier is reduced over an extension of the box by its
+    /// rectangle ([`reduce_outliers`]), exactly, which is undone before the
+    /// box is kept: the box offered for keeping holds no seed above the box's
+    /// rank 1. When the extension declines (above `max_equations`, or the
+    /// test switch [`OUTLIER_FAULT`] once its rows are eliminated, as when
+    /// its exact replay would not fit in memory), the box's own rules stand
+    /// and the outlier gets no rule and stays pending: its sector keeps its
+    /// parametric search where every other sector skips it (`rows = 1`), so
+    /// the level loop reduces it as without an envelope. With no outlier
+    /// allowed (`outlier_targets` and `outlier_per_mille` 0) the box takes
+    /// it and nothing stays pending. Every case reduces as without an
+    /// envelope.
     #[test]
-    fn a_rank_outlier_left_to_the_level_loop_keeps_its_parametric_search() {
+    fn a_rank_outlier_is_reduced_over_its_rectangle_or_left_to_the_level_loop() {
         use crate::Integral;
         let outlier = Integral(vec![1, 1, 1, -2, -1]);
         let targets = [
@@ -8007,40 +8338,87 @@ mod tests {
             outlier_equations,
             ..Default::default()
         };
-        let left_line = |passes: &LevelPasses| {
-            passes.stages.iter().find(|s| s.contains(" are left to the level loop: ")).cloned()
-        };
+        let left_line = |passes: &LevelPasses| passes.stages.iter().find(|s| s.contains(" are left out of the box, ")).cloned();
         let number_after = |line: &str, prefix: &str| -> u128 {
             let rest = &line[line.find(prefix).unwrap_or_else(|| panic!("{prefix:?} in {line}")) + prefix.len()..];
             rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
         };
+        let reduced_line = |passes: &LevelPasses| {
+            passes
+                .stages
+                .iter()
+                .find(|s| s.starts_with("envelope: 1 of 1 outliers reduced over an extension of the box by their rectangles ("))
+                .cloned()
+        };
+        let declined_line = |passes: &LevelPasses| {
+            passes.stages.iter().find(|s| s.starts_with("envelope: the outliers' extension of the box declined (")).cloned()
+        };
+        let holds = |b: &super::super::level_hooks::Batch| b.cases.contains(&outlier.0);
+        // The boxes this thread offered to keep (`workers = 1` runs the
+        // envelope on it): none holds a seed above the box's rank 1.
+        let stored_rank = || kept::STORED.with_borrow_mut(std::mem::take).iter().map(|s| s.seed_rank).max();
         for workers in [1, 4] {
-            // Halves: the box of the others has at most half the equations.
+            // Halves: the box of the others has at most half the equations;
+            // the outlier is reduced over its rectangle.
+            kept::STORED.with_borrow_mut(Vec::clear);
             let (halved, passes) = level_passes(1, workers, Some(envelope(3_000_000, 0, 8)), &targets);
             let line = left_line(&passes).unwrap_or_else(|| panic!("workers={workers}: {:?}", passes.stages));
             assert!(
-                line.starts_with("envelope: 1 of 4 targets, of rank 3 and more, e.g. [1, 1, 1, -2, -1], are left to the level loop: "),
+                line.starts_with("envelope: 1 of 4 targets, of rank 3 and more, e.g. [1, 1, 1, -2, -1], are left out of the box, for an extension of it by their rectangles once its rules are made: "),
                 "{line}"
             );
             let (others, full) = (number_after(&line, "the box of the others has "), number_after(&line, ", of all "));
             assert!(others > 0 && 2 * others <= full, "{line}");
-            // The box's targets are the 3 others, of rank 1 at most.
+            let reduced = reduced_line(&passes).unwrap_or_else(|| panic!("workers={workers}: {:?}", passes.stages));
+            assert!(number_after(&reduced, "by their rectangles (") > 0, "{reduced}");
+            // The rectangle's equations, widened by a slot at a time until
+            // the outlier leads a pivot (a stage line each time): fewer than
+            // the outlier's whole rank.
+            let widened = number_after(&reduced, " seeds, widened by ");
+            let rectangle = number_after(&reduced, &format!(" seeds, widened by {widened}, "));
+            assert!(rectangle < full, "{reduced}");
+            let rounds = passes.stages.iter().filter(|s| s.starts_with("envelope: the outliers' rectangles")).count();
+            assert_eq!(rounds as u128, widened + 1, "{:?}", passes.stages);
+            // The box's targets are the 3 others, of rank 1 at most; the
+            // summary tells the outlier's reduction, and none is left.
             let summary = passes.stages.iter().find(|s| s.starts_with("envelope dots")).expect("a summary");
             assert!(summary.contains(", rank <= 1") && summary.contains(": 3 targets, "), "{summary}");
+            assert!(summary.contains("; 1 of 1 outliers reduced over an extension of the box by their rectangles"), "{summary}");
+            assert!(!summary.contains("left to the level loop"), "{summary}");
+            assert!(!passes.batches.iter().any(holds), "workers={workers}: {:?}", passes.batches);
+            if workers == 1 {
+                assert_eq!(stored_rank(), Some(1), "workers={workers}");
+            }
+            assert_reduces_like(&reference, &halved, &targets);
+            // Declined once its rows are eliminated: undone, and the
+            // outlier is left to the level loop with its parametric search.
+            OUTLIER_FAULT.set(true);
+            let (faulted, passes) = level_passes(1, workers, Some(envelope(3_000_000, 0, 8)), &targets);
+            OUTLIER_FAULT.set(false);
+            let declined = declined_line(&passes).unwrap_or_else(|| panic!("workers={workers}: {:?}", passes.stages));
+            assert!(
+                declined.contains("(a test fault after ") && declined.ends_with("; 1 targets of rank 3 and more go to the level loop"),
+                "{declined}"
+            );
+            let summary = passes.stages.iter().find(|s| s.starts_with("envelope dots")).expect("a summary");
             assert!(
                 summary.contains(&format!("; 1 targets of rank 3 and more left to the level loop (the box of every target has {full} equations)")),
                 "{summary}"
             );
-            // The outlier's sector keeps its parametric search (never
-            // screened) where every other sector skips it (`rows = 1`).
-            let holds = |b: &super::super::level_hooks::Batch| b.cases.contains(&outlier.0);
             assert!(!passes.batches.iter().any(|b| b.crossed.is_some() && holds(b)), "workers={workers}: {:?}", passes.batches);
             assert!(passes.parametric > 0 && !passes.banks_built.is_empty(), "workers={workers}: {passes:?}");
-            assert_reduces_like(&reference, &halved, &targets);
-            // Fits: only the box of the others fits `max_equations`.
+            if workers == 1 {
+                assert_eq!(stored_rank(), Some(1), "workers={workers}");
+            }
+            assert_reduces_like(&reference, &faulted, &targets);
+            // Fits: only the box of the others fits `max_equations`, and
+            // the extension declines.
             let others = usize::try_from(others).unwrap();
             let (fitted, passes) = level_passes(1, workers, Some(envelope(others, usize::MAX, 8)), &targets);
             assert_eq!(left_line(&passes), Some(line), "workers={workers}");
+            let declined = declined_line(&passes).unwrap_or_else(|| panic!("workers={workers}: {:?}", passes.stages));
+            assert!(declined.contains("(the extended box would have ") && declined.contains(&format!("above max_equations = {others})")), "{declined}");
+            assert_eq!(reduced_line(&passes), None, "workers={workers}");
             assert!(passes.parametric > 0, "workers={workers}: {passes:?}");
             assert_reduces_like(&reference, &fitted, &targets);
             // Neither: a box of the others below the threshold that fits
@@ -8057,6 +8435,77 @@ mod tests {
             assert_eq!(passes.parametric, 0, "workers={workers}: {passes:?}");
             assert_reduces_like(&reference, &taken, &targets);
         }
+    }
+
+    /// E7.4: an outlier's rectangle holds the numerators of its sectors
+    /// above the held rank up to its own within its own powers (at least
+    /// one on each slot): on D0434's `[1 x 12, 0, -4, 0]` above rank 3, 4 of
+    /// the 15 numerators of rank 4 in its sector, `(0, 4, 0)`, `(1, 3, 0)`,
+    /// `(0, 3, 1)` and `(1, 2, 1)`; fewer than the whole rank's seeds (E6b's
+    /// Option B) in its subsectors too, none held already, none in a sector
+    /// not below it, and those of a routed sector's representative.
+    #[test]
+    fn an_outliers_rectangle_holds_fewer_seeds_than_its_whole_rank() {
+        let mut top = [true; 15];
+        top[12..].fill(false);
+        let mut sub = top;
+        sub[0] = false;
+        let mut other = [false; 15];
+        other[0] = true;
+        other[12] = true;
+        let mut outlier = [1i16; 15];
+        outlier[12..].copy_from_slice(&[0, -4, 0]);
+        let sectors = [top, sub, other];
+        let seeded = [true, true, true];
+        let held = [(0, 3), (0, 3), (0, 3)];
+        let none = HashSet::new();
+        let (rect, whole_rank) = rectangle_seeds(&sectors, &seeded, &held, &[outlier], None, 0, &none);
+        assert!(!whole_rank);
+        let in_top: Vec<[i16; 3]> = rect
+            .iter()
+            .filter(|s| s.map(|n| n > 0) == top)
+            .map(|s| [s[12], s[13], s[14]])
+            .collect();
+        let mut sorted = in_top.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![[-1, -3, 0], [-1, -2, -1], [0, -4, 0], [0, -3, -1]]);
+        // The subsector: its line 0 off, at most one numerator there.
+        let in_sub: Vec<&[i16; 15]> = rect.iter().filter(|s| s.map(|n| n > 0) == sub).collect();
+        assert!(in_sub.iter().all(|s| s[0] >= -1 && s[12] >= -1 && s[14] >= -1 && weight(s).2 == 4), "{in_sub:?}");
+        // The whole rank-4 layer of a sector (Option B's seeds).
+        let whole = |sector: usize| seeds(&sectors[sector..=sector], &[(0, 4)], Some(&[Some((0, 3))]), &[true]).len();
+        assert!(in_sub.len() < whole(1), "{} of {}", in_sub.len(), whole(1));
+        assert_eq!(whole(0), 15);
+        assert_eq!(in_top.len(), 4);
+        // Not below the outlier: none; unless it represents a routed sector
+        // below it (here `sub`, routed onto `other`).
+        assert!(!rect.iter().any(|s| s.map(|n| n > 0) == other));
+        let route = |_: &[i16; 15], _: &IntegralOrder<15>| -> Option<Vec<([i16; 15], Coefficient)>> { None };
+        let routes = Routes {
+            representative: HashMap::from([(sub, other)]),
+            route: &route,
+            identity: [0; 32],
+        };
+        let (routed, _) = rectangle_seeds(&sectors, &[true, false, true], &held, &[outlier], Some(&routes), 0, &none);
+        assert!(routed.iter().any(|s| s.map(|n| n > 0) == other));
+        assert!(!routed.iter().any(|s| s.map(|n| n > 0) == sub));
+        // Held already: left out.
+        let mut held_seed = [1i16; 15];
+        held_seed[12..].copy_from_slice(&sorted[0]);
+        let have: HashSet<&[i16; 15]> = [&held_seed].into_iter().collect();
+        let (fewer, _) = rectangle_seeds(&sectors, &seeded, &held, &[outlier], None, 0, &have);
+        assert_eq!(fewer.len() + 1, rect.len());
+        // A sector held at the outlier's rank takes none.
+        let (at_rank, _) = rectangle_seeds(&sectors, &seeded, &[(0, 4), (0, 3), (0, 3)], &[outlier], None, 0, &none);
+        assert!(!at_rank.iter().any(|s| s.map(|n| n > 0) == top));
+        // Widened by a slot: (2, 5, 2) holds 9 of the 15; by three, every
+        // slot holds the rank: the whole layer, Option B's.
+        let in_top_of = |seeds: &[[i16; 15]]| seeds.iter().filter(|s| s.map(|n| n > 0) == top).count();
+        let (once, whole_once) = rectangle_seeds(&sectors, &seeded, &held, &[outlier], None, 1, &none);
+        assert_eq!((in_top_of(&once), whole_once), (9, false));
+        let (thrice, whole_thrice) = rectangle_seeds(&sectors, &seeded, &held, &[outlier], None, 3, &none);
+        assert_eq!((in_top_of(&thrice), whole_thrice), (15, true));
+        assert_eq!(thrice.iter().filter(|s| s.map(|n| n > 0) == sub).count(), whole(1));
     }
 
     /// Review D5 H-1: an envelope that declines (every box above
