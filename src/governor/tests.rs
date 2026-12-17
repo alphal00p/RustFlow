@@ -313,7 +313,8 @@ fn work_under_way_is_admitted_before_new_work() {
     assert!(!finishing());
 }
 
-/// A small request that would fit does not pass a larger one waiting
+/// A small request that would fit, above the tiny admissions' share of the
+/// budget ([`TINY_SHARE`]; here 1 byte), does not pass a larger one waiting
 /// ahead of it, which would otherwise starve.
 #[test]
 fn a_small_request_never_passes_an_older_waiter() {
@@ -340,6 +341,77 @@ fn a_small_request_never_passes_an_older_waiter() {
         until(|| large.load(Ordering::SeqCst) && small.load(Ordering::SeqCst));
     });
     assert_eq!(governor.reserved(), 0);
+}
+
+/// A tiny request ([`TINY_ADMISSION`]) that fits passes a waiter that does
+/// not (D0471's 151 kB compiles behind 1.2 GB endpoint streams), while the
+/// tiny admissions that passed hold at most a [`TINY_SHARE`]th of the
+/// budget; a request above [`TINY_ADMISSION`] keeps its turn. Tiny
+/// admissions do not run: once the admission that came through the queue
+/// ends, the first waiter starts although it does not fit next to the tiny
+/// ones still held, and the tiny request queued behind it then waits its
+/// turn. No waiter starves.
+#[test]
+fn a_tiny_request_passes_waiters_without_starving_them() {
+    const MIB: usize = 1 << 20;
+    // A 16 MiB share for the tiny admissions.
+    let governor = Arc::new(Governor::new(1024 * MIB, None));
+    let first = governor.admit(Phase::FrobeniusStream, || 900 * MIB, &token()).unwrap();
+    let (streamed, release) = (AtomicBool::new(false), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let (governor, streamed, release) = (&governor, &streamed, &release);
+        // An admission of `bytes` on a thread of its own, held until
+        // released; it sends whether it waited.
+        let admit = move |phase: Phase, bytes: usize| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let held = governor.admit(phase, || bytes, &token()).unwrap();
+                sender.send(held.waited()).unwrap();
+                until(|| release.load(Ordering::SeqCst));
+                drop(held);
+            });
+            receiver
+        };
+        // A stream that fits neither next to the first one nor, later, next
+        // to the tiny admissions.
+        scope.spawn(move || {
+            let held = governor.admit(Phase::FrobeniusStream, || 1020 * MIB, &token()).unwrap();
+            assert!(held.waited());
+            streamed.store(true, Ordering::SeqCst);
+            until(|| release.load(Ordering::SeqCst));
+        });
+        until(|| governor.waiting() == 1);
+        assert!(elsewhere(governor, TINY_ADMISSION) && !elsewhere(governor, TINY_ADMISSION + 1));
+        // Two tiny compiles pass the stream at once and fill the share.
+        assert!(!admit(Phase::Compile, TINY_ADMISSION).recv().unwrap());
+        assert!(!admit(Phase::Compile, TINY_ADMISSION).recv().unwrap());
+        assert_eq!(governor.lock().tiny, 16 * MIB as u128);
+        assert!(!elsewhere(governor, 1));
+        // The share is full: a third tiny request waits its turn, as does a
+        // request above the tiny size that would fit.
+        let third = admit(Phase::Compile, MIB);
+        until(|| governor.waiting() == 2);
+        let small = admit(Phase::Replay, TINY_ADMISSION + 1);
+        until(|| governor.waiting() == 3);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(third.try_recv().is_err() && small.try_recv().is_err());
+        assert!(!streamed.load(Ordering::SeqCst));
+        let stats = governor.stats();
+        assert_eq!((stats.passed, stats.peak_running), (2, 1));
+        // Once the first admission ends no admission runs: the stream starts
+        // next to the tiny ones still held, past the budget.
+        drop(first);
+        until(|| streamed.load(Ordering::SeqCst));
+        assert_eq!(governor.reserved(), 1036 * MIB);
+        assert_eq!(governor.waiting(), 2);
+        assert!(third.try_recv().is_err());
+        release.store(true, Ordering::SeqCst);
+        assert!(third.recv().unwrap());
+        assert!(small.recv().unwrap());
+    });
+    let state = governor.lock();
+    assert_eq!((state.reserved, state.running, state.tiny, state.queue.len()), (0, 0, 0, 0));
+    assert_eq!(state.stats.overdrafts, 1);
 }
 
 #[test]
@@ -963,7 +1035,7 @@ fn concurrent_admissions_charges_cancellations_and_panics_return_every_byte() {
         });
         assert_eq!(done.load(Ordering::SeqCst), 24);
         let state = governor.lock();
-        assert_eq!((state.reserved, state.running, state.queue.len()), (0, 0, 0));
+        assert_eq!((state.reserved, state.running, state.tiny, state.queue.len()), (0, 0, 0, 0));
     }
 }
 

@@ -313,7 +313,12 @@ running ones waits, and helps with leaf searches other workers offer
 meanwhile. Waiters start in order: those of workers whose work is under way
 and keeps memory charged (see below) first, then the others, each in
 arrival order; once no admitted phase runs, the first waiter starts
-whatever its estimate, so a phase larger than the whole budget runs alone. Admission only decides when a phase runs: every phase computes the
+whatever its estimate, so a phase larger than the whole budget runs alone.
+A tiny phase (an estimate of at most 8 MiB, such as an equation compile)
+that fits next to what is reserved starts at once, past the waiters, while
+such phases hold at most a 64th of the budget; it does not count as running,
+so the first waiter never waits for it (D0471's 151 kB compiles waited up to
+171 s behind endpoint streams that did not fit). Admission only decides when a phase runs: every phase computes the
 same values whenever it runs, and a fit's results do not depend on the
 budget.
 
@@ -346,9 +351,9 @@ A fit's record names the budget it used and where it came from
 (`EpsilonFitRecord::memory_budget`, `epsilon_fit.memory_budget` in a CLI
 result: `request`, `environment` or `default`), and its progress log ends with
 a line `memory governor (budget ...)` that counts its admissions, those that
-waited and for how long, the most bytes reserved at once and the most bytes
-charged at once, the admissions that went past the budget, and the largest
-estimate of each phase.
+waited and for how long, the tiny admissions that passed waiters, the most
+bytes reserved at once and the most bytes charged at once, the admissions
+that went past the budget, and the largest estimate of each phase.
 
 The budget bounds the working sets of these phases, and what a flow keeps
 of them across waits: the retained stream of an infinity basis stays charged

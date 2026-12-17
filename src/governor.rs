@@ -40,6 +40,14 @@
 //!   across work that may wait, and never waiting itself) cannot stall the
 //!   queue; nor can new work fill the budget while work under way waits
 //!   with what it keeps.
+//! - A tiny request (at most [`TINY_ADMISSION`]) that fits next to what is
+//!   reserved is admitted at once, past the waiters, while the tiny
+//!   admissions that passed hold at most a [`TINY_SHARE`]th of the budget.
+//!   It does not count as running, so the first waiter is still admitted
+//!   once no admission that came through the queue runs, whatever the tiny
+//!   ones hold: it waits for none of them, and no waiter starves. (D0471's
+//!   151 kB equation compiles waited up to 171 s behind endpoint streams of
+//!   1.2 GB that did not fit.)
 //! - A waiter that is cancelled, or unwinds, leaves the queue; the next one
 //!   is woken. A reservation returns its bytes when dropped, on every path
 //!   and on the thread that took it.
@@ -76,6 +84,19 @@ use std::time::{Duration, Instant};
 /// the graph table or the kept envelope boxes (see
 /// `symbolic_dag::table_limits`). See [`budget_for`].
 pub(crate) const DEFAULT_BUDGET: usize = 2 << 30;
+
+/// The largest request that may pass the waiters ([`Governor::admit`]):
+/// the working set of an equation compile or a small replay. D0471's
+/// 151 kB compiles waited up to 171 s at 11.8 GB of a 12 GB budget reserved
+/// with 9 to 13 phases running, behind 1.2 GB endpoint streams that did not
+/// fit (E7b's trace: 23 compile waits, 751 s in all).
+pub(crate) const TINY_ADMISSION: usize = 8 << 20;
+
+/// The tiny admissions that passed the waiters hold at most one part in
+/// this many of the budget at once (192 MiB of 12 GiB): what the first
+/// waiter, admitted once no other admission runs, may take the reserved
+/// bytes past the budget by.
+pub(crate) const TINY_SHARE: usize = 64;
 
 /// The largest budget a fit takes by default, whatever its memory ceiling
 /// ([`default_budget`]).
@@ -317,6 +338,8 @@ pub(crate) struct GovernorStats {
     /// Admissions queued ahead of earlier waiters, by threads that hold a
     /// charge ([`Governor::admit`]).
     pub(crate) ahead: usize,
+    /// Tiny admissions that passed earlier waiters ([`TINY_ADMISSION`]).
+    pub(crate) passed: usize,
     /// Admissions that pushed the reserved bytes past the budget: alone,
     /// nested, or next to charges.
     pub(crate) overdrafts: usize,
@@ -339,8 +362,13 @@ struct State {
     reserved: u128,
     /// The part of `reserved` held as charges.
     charged: u128,
-    /// Admissions that waited or could have (not nested), running now.
+    /// Admissions that waited or could have (not nested), running now; the
+    /// tiny admissions that passed the queue do not count.
     running: usize,
+    /// The part of `reserved` held by tiny admissions that passed the queue
+    /// ([`TINY_ADMISSION`]), at most a [`TINY_SHARE`]th of the budget when
+    /// admitted.
+    tiny: u128,
     /// Tickets of the waiting admissions in the order they are admitted,
     /// each with whether its thread holds a charge: those first, then the
     /// others, each oldest first.
@@ -377,6 +405,15 @@ impl State {
     /// what is reserved.
     fn fits(&self, bytes: usize, budget: usize) -> bool {
         self.reserved + bytes.clamp(1, budget) as u128 <= budget as u128
+    }
+
+    /// Whether a request of `bytes` may pass the waiters: it is tiny, fits
+    /// next to what is reserved, and the tiny admissions that passed stay
+    /// within their share of the budget.
+    fn passes(&self, bytes: usize, budget: usize) -> bool {
+        bytes <= TINY_ADMISSION
+            && self.tiny + bytes as u128 <= (budget / TINY_SHARE) as u128
+            && self.fits(bytes, budget)
     }
 }
 
@@ -487,8 +524,10 @@ impl Governor {
         }
         let finishing = finishing();
         let state = self.lock();
-        state.queue.iter().all(|&(_, ahead)| finishing && !ahead)
-            && (state.running == 0 || state.fits(bytes, self.budget))
+        let bytes = bytes.max(1);
+        state.passes(bytes, self.budget)
+            || (state.queue.iter().all(|&(_, ahead)| finishing && !ahead)
+                && (state.running == 0 || state.fits(bytes, self.budget)))
     }
 
     /// Admit `phase` with the working set `bytes` estimates (re-read under
@@ -506,6 +545,11 @@ impl Governor {
     /// and the last refinements had not started when the fit's 1,800 s
     /// ended. Work under way first, a flow that has its stream refines and
     /// ends before another stream starts.
+    ///
+    /// A tiny request ([`TINY_ADMISSION`]) that fits next to what is
+    /// reserved, while the tiny admissions that passed hold at most a
+    /// [`TINY_SHARE`]th of the budget, starts at once wherever it is queued.
+    /// It does not count as running, so it never delays the first waiter.
     pub(crate) fn admit(
         self: &Arc<Self>,
         phase: Phase,
@@ -552,10 +596,12 @@ impl Governor {
         let mut waiting = Ticket(self, Some(ticket));
         let cost = Cell::new(0);
         let checks = Cell::new(0usize);
+        let passing = Cell::new(false);
         let ready = |state: &State| {
             checks.set(checks.get() + 1);
             cost.set(bytes().max(1));
-            self.ready(state, ticket, cost.get())
+            passing.set(state.passes(cost.get(), self.budget));
+            passing.get() || self.ready(state, ticket, cost.get())
         };
         let started = Instant::now();
         let mut state = {
@@ -568,8 +614,20 @@ impl Governor {
             }
         };
         waiting.1 = None;
-        state.queue.pop_front();
-        state.take(phase, cost.get(), self.budget, true);
+        let passed = passing.get();
+        if passed {
+            let place = state
+                .queue
+                .iter()
+                .position(|&(t, _)| t == ticket)
+                .expect("a waiting admission is queued");
+            state.queue.remove(place);
+            state.tiny += cost.get() as u128;
+            state.stats.passed += usize::from(place > 0);
+        } else {
+            state.queue.pop_front();
+        }
+        state.take(phase, cost.get(), self.budget, !passed);
         let stats = &mut state.stats;
         stats.admissions[phase.index()] += 1;
         let waited = checks.get() > 1;
@@ -596,7 +654,9 @@ impl Governor {
                 })
             });
         }
-        Ok(Reservation::new(self.clone(), phase, cost.get(), true, waited, true))
+        let mut reservation = Reservation::new(self.clone(), phase, cost.get(), !passed, waited, true);
+        reservation.tiny = passed;
+        Ok(reservation)
     }
 
     /// Wait until `ready` holds, helping with offered work in between.
@@ -675,13 +735,17 @@ impl Governor {
         })
     }
 
-    fn release(&self, bytes: usize, running: bool, charged: bool) {
+    fn release(&self, bytes: usize, running: bool, charged: bool, tiny: bool) {
         let mut state = self.lock();
         debug_assert!(state.reserved >= bytes as u128 && state.running >= usize::from(running));
         state.reserved -= bytes as u128;
         if charged {
             debug_assert!(state.charged >= bytes as u128);
             state.charged -= bytes as u128;
+        }
+        if tiny {
+            debug_assert!(state.tiny >= bytes as u128);
+            state.tiny -= bytes as u128;
         }
         state.running -= usize::from(running);
         drop(state);
@@ -719,6 +783,9 @@ pub(crate) struct Reservation {
     held: bool,
     /// Whether it is held as a charge.
     charged: bool,
+    /// Whether it is a tiny admission that passed the queue
+    /// ([`TINY_ADMISSION`]).
+    tiny: bool,
     _thread: PhantomData<*const ()>,
 }
 
@@ -743,6 +810,7 @@ impl Reservation {
             waited,
             held,
             charged: false,
+            tiny: false,
             _thread: PhantomData,
         }
     }
@@ -774,8 +842,12 @@ impl Reservation {
                 state.charged += self.bytes as u128;
                 state.note_peak();
             }
+            if self.tiny {
+                state.tiny -= self.bytes as u128;
+            }
             state.stats.charges += 1;
         }
+        self.tiny = false;
         if !self.charged {
             track_charge(true);
         }
@@ -798,6 +870,9 @@ impl Reservation {
         state.reserved = state.reserved - self.bytes as u128 + bytes as u128;
         if self.charged {
             state.charged = state.charged - self.bytes as u128 + bytes as u128;
+        }
+        if self.tiny {
+            state.tiny = state.tiny - self.bytes as u128 + bytes as u128;
         }
         state.note_largest(self.phase, bytes);
         state.note_peak();
@@ -823,7 +898,7 @@ impl Drop for Reservation {
         if self.charged {
             track_charge(false);
         }
-        self.governor.release(self.bytes, self.running, self.charged);
+        self.governor.release(self.bytes, self.running, self.charged, self.tiny);
     }
 }
 
@@ -861,7 +936,7 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.governor.release(self.bytes, false, true);
+        self.governor.release(self.bytes, false, true, false);
     }
 }
 
@@ -1003,6 +1078,7 @@ impl GovernorStats {
         out.nested -= earlier.nested;
         out.charges -= earlier.charges;
         out.ahead -= earlier.ahead;
+        out.passed -= earlier.passed;
         out.overdrafts -= earlier.overdrafts;
         out
     }
@@ -1056,7 +1132,7 @@ impl Ledger {
             .map(|phase| format!("{} {:.1}", phase.name(), mib(stats.largest[phase.index()])))
             .collect::<Vec<_>>();
         Some(format!(
-            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}{}; at most {:.0} MiB reserved ({:.0} MiB charged) and {} phases admitted at once; {} admissions over the budget; largest estimates (MiB): {}",
+            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}{}{}; at most {:.0} MiB reserved ({:.0} MiB charged) and {} phases admitted at once; {} admissions over the budget; largest estimates (MiB): {}",
             mib(self.governor.budget()),
             stats.waits.iter().sum::<usize>(),
             if waited.is_empty() {
@@ -1068,6 +1144,11 @@ impl Ledger {
                 String::new()
             } else {
                 format!(", {} queued ahead to finish work under way", stats.ahead)
+            },
+            if stats.passed == 0 {
+                String::new()
+            } else {
+                format!(", {} tiny admissions passed waiters", stats.passed)
             },
             mib(stats.peak_reserved),
             mib(stats.peak_charged),
