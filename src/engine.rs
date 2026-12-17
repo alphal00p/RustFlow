@@ -90,13 +90,15 @@ pub(crate) struct Ambiguity {
 }
 
 /// A bucket an [`Ambiguity`] has decided on: its target, power and log
-/// power, its amplitude digits, the transport bits and the working digits
-/// of the attempt that saw it.
+/// power, its amplitude digits, its excess over the allowed noise when it
+/// was definite, the transport bits and the working digits of the attempt
+/// that saw it.
 #[derive(Clone)]
 struct Seen {
     target: usize,
     bucket: (Rational, usize),
     amplitude: f64,
+    excess: Option<f64>,
     bits: u32,
     working: u32,
 }
@@ -140,12 +142,12 @@ impl Ambiguity {
     /// at or below the same allowed noise, [`Ambiguity::resolve`] decides
     /// it: a numerical zero only if it fell by at least half the added
     /// digits. If it is still above the allowed noise, it asks once more, a
-    /// follow-up sized from the fall the retry measured ([`follow_up_digits`]),
-    /// where that fall exceeds half the added digits, a retry remains and
-    /// the follow-up stays within
+    /// follow-up sized from the falls the retry measured ([`follow_up_digits`]),
+    /// where it closed on its allowed noise, fell by more than half the
+    /// added digits, a retry remains and the follow-up stays within
     /// [`transport_profile::MAXIMUM_WORKING_RETRY_DIGITS`]; a bucket that
-    /// fell slower could never pass the numerical-zero rule, and is rejected
-    /// at once. It is also rejected after the follow-up, when it was seen
+    /// fell slower could never pass the numerical-zero rule, nor one whose
+    /// allowed noise fell as fast as it, and is rejected at once. It is also rejected after the follow-up, when it was seen
     /// before at lower precision but not at the attempt before a retry at
     /// more working digits, and when no retry remains: no bucket above the
     /// allowed noise is ever accepted.
@@ -173,8 +175,8 @@ impl Ambiguity {
                 match follow_up_digits(
                     &before,
                     divergence.amplitude_digits,
-                    self.attempt_working.get(),
                     divergence.excess_digits,
+                    self.attempt_working.get(),
                 ) {
                     Some(digits) => digits,
                     None => return Resolution::Reject,
@@ -186,6 +188,7 @@ impl Ambiguity {
             target,
             bucket: divergence.bucket.clone(),
             amplitude: divergence.amplitude_digits,
+            excess: Some(divergence.excess_digits),
             bits,
             working: self.attempt_working.get(),
         });
@@ -231,6 +234,7 @@ impl Ambiguity {
             target,
             bucket: divergence.bucket.clone(),
             amplitude: divergence.amplitude_digits,
+            excess: (!divergence.ambiguous).then_some(divergence.excess_digits),
             bits,
             working: self.attempt_working.get(),
         });
@@ -620,20 +624,27 @@ const FOLLOW_UP_MARGIN_DIGITS: f64 = 2.0;
 
 /// The follow-up working digits for a definite bucket of `amplitude` digits,
 /// still `excess` digits above its allowed noise at `working` working
-/// digits, that was `before` at fewer: its measured fall `r` per added
-/// working digit must exceed one half, and the follow-up is the larger of
-/// what ends it [`FOLLOW_UP_MARGIN_DIGITS`] below the allowed noise at that
-/// rate and what makes it fall one digit more than half the added digits,
-/// the numerical-zero rule of [`Ambiguity::resolve`] that then decides it.
-/// `None` for a slower fall, no added digits, or a follow-up beyond
-/// [`transport_profile::MAXIMUM_WORKING_RETRY_DIGITS`].
-fn follow_up_digits(before: &Seen, amplitude: f64, working: u32, excess: f64) -> Option<u32> {
-    let added = working.checked_sub(before.working).filter(|added| *added > 0)?;
-    let rate = (before.amplitude - amplitude) / f64::from(added);
-    if !(rate > 0.5) {
+/// digits, that was `before` at fewer, definite too. Two falls per added
+/// working digit are measured: `e`, of its excess over the allowed noise,
+/// which scales with the weights of its terms and can fall with the bucket,
+/// and `r`, of the bucket itself. The follow-up is the larger of what ends
+/// it [`FOLLOW_UP_MARGIN_DIGITS`] below the allowed noise at `e` and what
+/// makes it fall one digit more than half the added digits at `r`, the
+/// numerical-zero rule of [`Ambiguity::resolve`] that then decides it.
+/// `None` when `e` is not positive or `r` at most one half, with no added
+/// digits or no definite `before`, or for a follow-up beyond
+/// [`transport_profile::MAXIMUM_WORKING_RETRY_DIGITS`]. D2603's negligible
+/// power-(-1), log-0 buckets (25 and 36 masters) fell two digits per working
+/// digit, and their allowed noise with them: their excess stayed at 66.2
+/// and 70.0 digits after 108 and 113 more.
+fn follow_up_digits(before: &Seen, amplitude: f64, excess: f64, working: u32) -> Option<u32> {
+    let added = f64::from(working.checked_sub(before.working).filter(|added| *added > 0)?);
+    let closing = (before.excess? - excess) / added;
+    let rate = (before.amplitude - amplitude) / added;
+    if !(closing > 0.0 && rate > 0.5) {
         return None;
     }
-    let digits = ((excess.max(0.0) + FOLLOW_UP_MARGIN_DIGITS) / rate)
+    let digits = ((excess.max(0.0) + FOLLOW_UP_MARGIN_DIGITS) / closing)
         .max(1.0 / (rate - 0.5))
         .ceil();
     (digits.is_finite()
@@ -3963,33 +3974,50 @@ mod ambiguity_tests {
         }
     }
 
-    /// The follow-up is sized from the measured fall: to end two digits
-    /// below the allowed noise and to fall one digit more than half the
-    /// added digits; none for a fall of at most half a digit per working
-    /// digit, no added digits, or more than the cap.
+    /// The follow-up is sized from the measured falls: to end two digits
+    /// below the allowed noise at the rate the bucket closed on it, and to
+    /// fall one digit more than half the added digits; none for a fall of at
+    /// most half a digit per working digit, an allowed noise that fell as
+    /// fast, no added digits, an unresolved bucket before, or more than the
+    /// cap.
     #[test]
     fn the_follow_up_is_sized_from_the_measured_fall_and_capped() {
-        let before = Seen {
+        let seen = |amplitude: f64, excess: Option<f64>, working: u32| Seen {
             target: 0,
             bucket: (Rational::from(-1), 0),
-            amplitude: -31.0,
+            amplitude,
+            excess,
             bits: 500,
-            working: 103,
+            working,
         };
+        // An allowed noise of 1e-102 throughout.
+        let before = seen(-31.0, Some(71.0), 103);
         // 1.0 per digit: 3 over, so five more digits.
-        assert_eq!(follow_up_digits(&before, -99.0, 171, 3.0), Some(5));
-        // 0.544 per digit (37 over 68): the half-digit rule needs 23.
-        assert_eq!(follow_up_digits(&before, -68.0, 171, 3.0), Some(23));
-        // 0.75 per digit and 12 over: 19.
-        assert_eq!(follow_up_digits(&before, -82.0, 171, 12.0), Some(19));
+        assert_eq!(follow_up_digits(&before, -99.0, 3.0, 171), Some(5));
+        // 0.75 per digit and 20 over: 30.
+        assert_eq!(follow_up_digits(&before, -82.0, 20.0, 171), Some(30));
         // Half a digit per digit or less, or a growing bucket: none.
-        assert_eq!(follow_up_digits(&before, -65.0, 171, 6.0), None);
-        assert_eq!(follow_up_digits(&before, -30.0, 171, 41.0), None);
-        // No added working digits: none.
-        assert_eq!(follow_up_digits(&before, -68.0, 103, 3.0), None);
+        assert_eq!(follow_up_digits(&before, -65.0, 37.0, 171), None);
+        assert_eq!(follow_up_digits(&before, -30.0, 72.0, 171), None);
+        // No added working digits, or an unresolved bucket before: none.
+        assert_eq!(follow_up_digits(&before, -68.0, 34.0, 103), None);
+        assert_eq!(follow_up_digits(&seen(-31.0, None, 103), -99.0, 3.0, 171), None);
+        // An allowed noise of 1e-70: 0.544 per digit and 2 over, where the
+        // half-digit rule needs 23.
+        let near = seen(-31.0, Some(39.0), 103);
+        assert_eq!(follow_up_digits(&near, -68.0, 2.0, 171), Some(23));
         // Just above half a digit per digit the half-digit rule needs more
         // than the cap: none.
-        assert_eq!(follow_up_digits(&before, -65.2, 171, 3.0), None);
+        assert_eq!(follow_up_digits(&near, -65.2, 4.8, 171), None);
+        // D2603's negligible bucket (25 masters, epsilon = 1/100000) fell
+        // from 3.81e-307 to 2.55e-522 at 108 more working digits, its allowed
+        // noise as fast: 66.2 digits over both times, no follow-up. Had it
+        // closed by 56.2 digits, 24 more would end it two below.
+        let negligible = seen(-306.42, Some(66.2), 101);
+        assert_eq!(follow_up_digits(&negligible, -521.59, 66.2, 209), None);
+        assert_eq!(follow_up_digits(&negligible, -521.59, 10.0, 209), Some(24));
+        // Closing too slowly for the cap: none.
+        assert_eq!(follow_up_digits(&negligible, -521.59, 40.0, 209), None);
         // The first retry is capped too.
         assert_eq!(working_digits_over(2.0), 11);
         assert_eq!(working_digits_over(40.0), 68);

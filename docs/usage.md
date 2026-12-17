@@ -127,13 +127,18 @@ the same order the retry would match nearer the endpoint, where the constants
 of high-power columns are amplified more (D2603's bucket fell by 2.8 digits
 for 11 added at order 80). The bucket then passes only if it
 is at or below the allowed noise and fell by at least half the added digits.
-Still above the allowed noise, it takes one follow-up, sized from the fall
-`r` per working digit the retry measured: enough to end two digits below the
-allowed noise at that rate and to fall one digit more than half the added
-digits, at most 160 digits, judged again by the first attempt's thresholds.
-A bucket that fell by at most half a digit per working digit could never pass
-and is rejected at once, as is one still above the allowed noise after the
-follow-up or with no retry left; its message says that it persisted. Below
+Still above the allowed noise, it takes one follow-up, sized from two falls
+per working digit the retry measured, `e` of its excess over the allowed
+noise and `r` of the bucket itself: enough to end two digits below the
+allowed noise at `e` and to fall one digit more than half the added digits at
+`r`, at most 160 digits, judged again by the first attempt's thresholds. The
+allowed noise scales with the weights of the bucket's terms, so it can fall
+with the bucket: D2603's negligible 25- and 36-master buckets fell two digits
+per working digit and stayed 66.2 and 70.0 digits above it. A bucket that
+fell by at most half a digit per working digit could never pass and is
+rejected at once, as is one whose excess did not shrink, and one still above
+the allowed noise after the follow-up or with no retry left; its message
+says that it persisted. Below
 the allowed noise but fallen by less than half the added digits, it is
 treated like an unresolved bucket (retried at more arithmetic precision while
 a retry remains, then rejected).
