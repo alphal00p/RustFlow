@@ -143,6 +143,21 @@ impl Shared {
         self.lock().stopped = true;
         self.changed.notify_all();
     }
+
+    /// Wait until a helper takes eigenspace `index` (its slot is no longer
+    /// open), the share stops, or `limit` passes.
+    #[cfg(test)]
+    fn await_taken(&self, index: usize, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        let mut state = self.lock();
+        while matches!(state.slots[index], Slot::Open) && !state.stopped && std::time::Instant::now() < deadline {
+            state = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_millis(5))
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+    }
 }
 
 /// Stops the share when this thread unwinds out of an eigenspace.
@@ -319,6 +334,13 @@ pub(super) fn eigenspaces(
             let _hooks = hooks.install();
             ahead(&shared, &helper, lanes, index, governor.as_ref(), eigenspace)
         } else {
+            #[cfg(test)]
+            if let Some(awaited) = hooks::LANE_OWNER_AWAITS.with(std::cell::Cell::get)
+                && index < awaited
+                && owner.get().borrow().handed == 0
+            {
+                shared.await_taken(awaited, std::time::Duration::from_secs(60));
+            }
             let _stop = StopOnUnwind(&shared);
             hand_on(&shared, &mut *owner.get().borrow_mut(), index + 1, lanes, eigenspace);
             Some(())

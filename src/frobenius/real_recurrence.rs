@@ -1510,6 +1510,9 @@ pub(crate) mod hooks {
         /// How long the evaluating thread sleeps before each eigenspace it
         /// evaluates itself (`lanes`).
         pub(crate) static LANE_OWNER_PAUSE: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
+        /// An eigenspace the evaluating thread waits, once and at most a
+        /// minute, for a helper to take before it hands on any (`lanes`).
+        pub(crate) static LANE_OWNER_AWAITS: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     #[inline]

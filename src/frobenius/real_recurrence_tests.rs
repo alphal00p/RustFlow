@@ -859,8 +859,10 @@ fn a_cancelled_evaluation_stops_its_helpers() -> Result<()> {
 /// it has marked running resumes on this thread when it reaches that
 /// eigenspace, rather than leaving it waiting for a slot that never
 /// finishes, with every byte returned and the board left to the next
-/// evaluation. The evaluating thread pauses before each eigenspace it
-/// evaluates, so the helpers reach the last one first.
+/// evaluation. The evaluating thread waits for a helper to take the last
+/// eigenspace before it hands on any, however the threads are scheduled
+/// (pauses before each eigenspace it evaluated itself let it take the last
+/// one first on a loaded machine).
 #[test]
 fn a_panicking_charge_resumes_on_the_evaluating_thread() -> Result<()> {
     let p = Precision::decimal(60)?;
@@ -872,11 +874,11 @@ fn a_panicking_charge_resumes_on_the_evaluating_thread() -> Result<()> {
     let at = prepared.eigenspaces.len() - 1;
     let (dags, context) = governed(1 << 30);
     hooks::CHARGE_PANIC_AT.with(|panic| panic.set(Some(at)));
-    hooks::LANE_OWNER_PAUSE.with(|pause| pause.set(Some(std::time::Duration::from_millis(15))));
+    hooks::LANE_OWNER_AWAITS.with(|awaits| awaits.set(Some(at)));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, None))
     }));
-    hooks::LANE_OWNER_PAUSE.with(|pause| pause.set(None));
+    hooks::LANE_OWNER_AWAITS.with(|awaits| awaits.set(None));
     hooks::CHARGE_PANIC_AT.with(|panic| panic.set(None));
     let panic = outcome.expect_err("the charge's panic resumes");
     let message = panic
