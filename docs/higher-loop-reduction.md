@@ -838,15 +838,22 @@ the three below is an invalid-input error.
     primes) and 0.59 on D0247's `efdc98c98956` (2,640 against 4,463 at 85
     degrees and three primes). This count prices 1.0 to 1.6 times them
     (8,183 and 4,816 points there);
-  * the limit: `X + min(R, 600 s)`, so that a box whose exact replay alone
-    takes longer than 600 s still counts its downstream savings, up to the
-    cap. When the exact replay's estimated peak (the modular state and 800
-    bytes per structural term) exceeds 85% of the memory ceiling, the limit
-    is 1,800 s instead. When the fit is saturated (E7.3: fewer than half
-    its workers' threads free, the caller's and the free helpers of the
-    envelopes' shared bound), the limit is the latency of a sample waiting
-    on the box instead, `X_a + min(R, 600 s) / 16`, with `X_a` the exact
-    replay on the `a` threads free (`c = 0.7 x a`, at least one core): the
+  * the limit: the exact route's modelled total `X + R`, up to a sanity
+    bound of 7,200 s, and at least `X + min(R, 600 s)` (E9a, Fix J), so a
+    box whose exact replay alone takes longer than the bound still counts
+    600 s of downstream savings. Before E9a the limit was `X + min(R, 600
+    s)`: D0434's 105-master boundary box (an exact replay of 436 s, 13,053 s
+    of downstream replays) had a limit of 1,036 s against an estimate of
+    3,906 s, so it took a route its own model priced at 13,489 s, which its
+    watch stopped. When the exact replay's estimated peak (the modular state
+    and 800 bytes per structural term) exceeds 85% of the memory ceiling,
+    the limit is `X + R` within 1,800 s and 7,200 s instead. When the fit is
+    saturated (E7.3: fewer than half its workers' threads free, the
+    caller's and the free helpers of the envelopes' shared bound), the limit
+    is the latency of a sample waiting on the box instead, `X_a + R / 16`,
+    with `X_a` the exact replay on the `a` threads free (`c = 0.7 x a`, at
+    least one core; E9a, Fix A: `a` at most the threads the fit's other work
+    leaves by the CPU it uses, below): the
     fit's other samples then hold its threads, the exact replay and the
     reconstruction both run on the threads free on the waiting sample's
     path, and each sample replays the exact rules on its own worker, in
@@ -872,12 +879,34 @@ the three below is an invalid-input error.
     580 s while the process grew from 8.3 to 20.3 GB, whereas D2603's
     2-target children of 25 depths, with like Thiele lengths and degrees,
     replayed in a third of their price. A stopped replay frees its values;
-    the reconstruction is then tried again, with the 1,800 s cap as its
-    limit, where its estimate (or the probe's bound on it) had declined it
-    and fits that cap, and otherwise the box declines, as one whose exact
-    replay would not fit does. The watch reports the replay's progress every
-    60 s, and a finished replay reports its seconds and peak bytes against
-    its price.
+    the reconstruction is then tried again where its estimate (or the
+    probe's bound on it) had declined it and is at most the exact route's
+    total with the replay's seconds at least those its watch saw (at least
+    1,800 s, at most 7,200 s; E9a, Fix J: before, the 1,800 s cap alone,
+    which declined D0434's box at 3,906 s), and otherwise the box declines,
+    as one whose exact replay would not fit does. The watch starts once the
+    governor admitted the replay (Review E8 M1), and a cancelled replay
+    returns its cancellation, never a reconstruction (Review E8 L1). The
+    watch reports the replay's progress every 60 s, and a finished replay
+    reports its seconds and peak bytes against its price;
+  * the CPU the fit's other work uses (E9a, Fix A): the envelopes' helper
+    count sees only their own reservations, and told D0434's box "16
+    threads free" while the fit's sample workers kept about 11.5 cores
+    busy. The threads the process may run on less the cores every other
+    thread of it ran on over 25 ms (`/proc/self/task/*/schedstat`, a
+    reading up to 1 s old reused) bound the threads of `X_a` (the exact
+    replay's latency, its watch's budget and a saturated fit's limit).
+    Whether the fit is saturated stays the helper count's: busy samples
+    park behind a shared box within minutes, and the reconstruction then
+    has their threads;
+  * a rank-1 copy or rank-first box declined on its price (E9a, Fix F: an
+    estimate over its limit, a Thiele cap, an exact replay that would not
+    fit or ran over its budget) leaves no dot check box of at least its
+    leaves and depth-weighed formation work to try: that box would decline
+    alike, so the envelope declines and the closure reduces the targets.
+    D0434's 106-leaf dot check box (393 M of work over 53 depths) spent
+    294 s on a probe and an exact replay before it declined like the 105-leaf
+    rank-first box.
 
   It takes the reconstruction when `F` is at most the limit. The probe
   follows the grid's first two lines in each parameter, at the other's
@@ -911,7 +940,13 @@ the three below is an invalid-input error.
   most `workers / batch` threads, so that they stay within the admitted workers together
   and on the envelopes' shared helper bound. A pass whose rows sit on many
   light depths keeps one or two threads busy (D2603's children of 0.05 to
-  0.09 s a pass on 16 workers), so the batch fills the others. Each pass but
+  0.09 s a pass on 16 workers), so the batch fills the others. Once the
+  passes that ran alone have run 0.05 s together, the threads one pass keeps
+  busy are at most the cores they measured, their threads' CPU seconds
+  (`CLOCK_THREAD_CPUTIME_ID`) over their wall seconds (E9a, Fix B): D0434's
+  105-master box was priced to fill the 16 workers by its structure, so its
+  passes ran one at a time while one kept about 2.9 cores busy beside the
+  fit's samples (six at once now) and 6 to 7.5 at the top level. Each pass but
   the first needs spare buffers of the pass's pivot values and target
   values, `64 x (cols + slots)` bytes; the spares take at most a quarter of
   the memory left beside the reconstruction's base and samples, admitted

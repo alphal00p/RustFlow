@@ -221,6 +221,19 @@ const KNOWN_DEGREES: usize = 40;
 /// replays.
 const SPECULATIVE_SECS: f64 = 600.0;
 const FORCED_SECS: f64 = 1_800.0;
+/// The sanity bound on every limit (E9a, Fix J). The downstream replays
+/// count in full, not only up to [`SPECULATIVE_SECS`], up to this many
+/// seconds of limit: D0434's 105-master boundary child (E8a) had an exact
+/// replay of 436 s and 13,053 s of downstream replays (7.77 M structural
+/// terms onto 105 leaves at 16 ε samples), 13,489 s its own model gave the
+/// exact route, against an F_p estimate of 3,906 s; the cap left a limit of
+/// 1,036 s, so the solver took the route it priced three and a half times
+/// higher, the exact replay ran over its budget and the family fell to a
+/// closure of hours. Where the exact replay would not fit or ran over its
+/// budget the limit is the exact route's modelled total, at least
+/// [`FORCED_SECS`], up to this bound; beyond it a box declines whatever the
+/// exact route would cost.
+const ABSURD_SECS: f64 = 7_200.0;
 /// The most passes a reconstruction runs at once ([`pass_width`]), and the
 /// share of the memory left beside its base and samples their spare
 /// buffers may take ([`Held::spares`]). A probe batch starts at one pass
@@ -308,6 +321,12 @@ thread_local! {
     /// The most passes one batch of this thread's reconstructions ran at
     /// once.
     pub(super) static WIDEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The cores a pass alone keeps busy ([`Timing::measured_cores`]) on
+    /// this thread, in place of the measured ones.
+    pub(super) static TEST_PASS_CORES: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// The downstream replays' seconds ([`Cost::downstream`]) of every box
+    /// on this thread, in place of the model's.
+    pub(super) static TEST_DOWNSTREAM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     /// Every point this thread's reconstructions sampled ([`sample`]), by
     /// prime and point: its values, or none where it failed.
     pub(super) static SAMPLED: std::cell::RefCell<BTreeMap<(u64, [u64; 2]), Option<Vec<u64>>>> =
@@ -341,6 +360,33 @@ fn digest(lanes: &[Option<Vec<u64>>]) {
     });
 }
 
+/// The calling thread's CPU time in nanoseconds (E9a, Fix B), 0 where the
+/// platform does not report it.
+fn thread_cpu_ns() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime only writes the timespec it is given.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0 {
+            return (t.tv_sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(t.tv_nsec.max(0) as u64);
+        }
+    }
+    0
+}
+
+/// The threads one pass keeps busy (E9a, Fix B): the structural bound
+/// ([`Sampler::parallelism`], its formation's work over its span), or the
+/// cores the passes measured alone used when that is less
+/// ([`Timing::measured_cores`]). D0434's passes (E8a) were priced to fill
+/// the 16 workers, so they ran one at a time, while one used about 6 to 7.5
+/// cores at the top level and about 3 beside the fit's busy samples.
+fn pass_parallelism(structural: f64, measured: Option<f64>) -> f64 {
+    match measured {
+        Some(cores) if cores.is_finite() && cores > 0.0 => structural.min(cores.max(1.0)),
+        _ => structural,
+    }
+}
+
 /// The passes a reconstruction with `workers` admitted workers runs at once
 /// for `batches` batches of points (E7.6, [`Sampler::passes`]): the workers
 /// over the threads one pass keeps busy (`parallelism`,
@@ -353,8 +399,24 @@ fn pass_width(workers: usize, batches: usize, parallelism: f64) -> usize {
     #[cfg(test)]
     let (workers, parallelism) =
         (TEST_WIDTH.with(std::cell::Cell::get).unwrap_or(1).min(workers.max(MAX_WIDTH)), parallelism.min(1.0));
+    width_of(workers, batches, parallelism)
+}
+
+/// [`pass_width`] by its parts: `workers` over `parallelism`, at least one,
+/// at most [`MAX_WIDTH`] and `batches`. The passes run at once share the
+/// workers ([`Sampler::passes`]: each on `workers / width` threads), so
+/// they never take more threads than the workers, nor more memory than
+/// their spare buffers ([`Held::spares`]).
+fn width_of(workers: usize, batches: usize, parallelism: f64) -> usize {
     let width = (workers as f64 / parallelism.max(1.0)).round() as usize;
     width.min(MAX_WIDTH).clamp(1, batches.max(1))
+}
+
+/// The threads the fit's other work leaves free by the CPU it uses
+/// ([`super::cpu_free_threads`], E9a, Fix A), at most `workers`; `None`
+/// where they cannot be measured.
+fn cpu_free_threads(workers: usize) -> Option<usize> {
+    super::cpu_free_threads(workers.max(1))
 }
 
 /// The threads a reconstruction of a fit with `workers` workers could take
@@ -2618,6 +2680,8 @@ struct Pass {
     /// Its formation and its expansion.
     form_secs: f64,
     expand_secs: f64,
+    /// The CPU seconds its threads took ([`thread_cpu_ns`], E9a, Fix B).
+    cpu_secs: f64,
 }
 
 /// What a discovery pass found: by target, the leaves it reaches with a
@@ -2707,19 +2771,23 @@ impl<'a, const N: usize> Sampler<'a, N> {
     /// workers), every item of a step done before the next step starts
     /// ([`Steps`]: one gang of threads for all of them), checking for
     /// cancellation before every chunk, until `flags` stop. Each thread holds
-    /// at most one lane accumulator. Returns when each step that opened did.
+    /// at most one lane accumulator. Returns when each step that opened did,
+    /// and the CPU nanoseconds its threads took.
     fn steps(
         &self,
         items: &[usize],
         threads: &[usize],
         flags: &Flags,
         f: &(dyn Fn(&mut LaneAcc, usize, usize) + Sync),
-    ) -> Vec<Instant> {
+    ) -> (Vec<Instant>, u64) {
         let workers = self.workers.max(1);
         let threads: Vec<usize> = threads.iter().zip(items).map(|(&t, &n)| t.clamp(1, n.max(1)).min(workers)).collect();
         let steps = Steps::new(items, &threads);
         let most = threads.iter().copied().max().unwrap_or(1);
+        // The CPU nanoseconds the gang's threads took (E9a, Fix B).
+        let cpu = std::sync::atomic::AtomicU64::new(0);
         let helper = |top: &dyn TopUp| {
+            let cpu_started = thread_cpu_ns();
             let _poison = PoisonSteps(&steps);
             let mut acc = None;
             let mut from = steps.opened.load(Atomic::Acquire).saturating_sub(1);
@@ -2755,7 +2823,9 @@ impl<'a, const N: usize> Sampler<'a, N> {
             if let Some(acc) = acc {
                 self.put(acc);
             }
+            cpu.fetch_add(thread_cpu_ns().saturating_sub(cpu_started), Atomic::Relaxed);
         };
+        let leader_started = thread_cpu_ns();
         let (opened_at, started) = on_gang(most, workers, &helper, |top| {
             let end = EndSteps(&steps);
             let mut opened_at = Vec::with_capacity(items.len());
@@ -2786,8 +2856,9 @@ impl<'a, const N: usize> Sampler<'a, N> {
             }
             opened_at
         });
+        cpu.fetch_add(thread_cpu_ns().saturating_sub(leader_started), Atomic::Relaxed);
         self.helpers.fetch_max(started, Atomic::AcqRel);
-        opened_at
+        (opened_at, cpu.into_inner())
     }
 
     /// The formation's steps: by depth, its rows and the threads it takes,
@@ -2960,7 +3031,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
         items.push(support.targets.len());
         threads.push(cap.clamp(1, self.workers.max(1)));
         out.fill([0; LANES]);
-        let opened = {
+        let (opened, cpu_ns) = {
             let values = Shared::new(values);
             let out_shared = Shared::new(out);
             let program = self.program;
@@ -3009,6 +3080,7 @@ impl<'a, const N: usize> Sampler<'a, N> {
             nongeneric,
             form_secs,
             expand_secs: started.elapsed().as_secs_f64() - form_secs,
+            cpu_secs: cpu_ns as f64 / 1e9,
         })
     }
 
@@ -3363,11 +3435,21 @@ struct Cost {
     exact_bytes: f64,
     memory_forced: bool,
     /// The exact replay ran over its budget ([`Watch`]): the reconstruction
-    /// is tried again up to [`FORCED_SECS`].
-    over: bool,
+    /// is tried again within [`Cost::forced_limit`], the exact replay's
+    /// seconds at least these (its budget, or its projection when that is
+    /// larger).
+    over: Option<f64>,
     /// The threads free now and the fit's workers.
     available: usize,
     workers: usize,
+    /// The threads the fit's other work leaves free by the CPU it uses
+    /// ([`cpu_free_threads`], E9a, Fix A), when measured: the exact replay's
+    /// latency is priced on at most these ([`Cost::contended`]).
+    cpu_free: Option<usize>,
+    /// The exact replay's CPU seconds (its work weighed by its depths) and
+    /// its insertion's wall seconds.
+    exact_cpu: f64,
+    insert: f64,
     /// The formation's depths and the weight they give its work in the
     /// exact replay ([`exact_depth_factor`]).
     depths: usize,
@@ -3378,6 +3460,16 @@ struct Cost {
 /// `depths` ([`EXACT_DEPTH_POWER`]): one up to [`EXACT_FLAT_DEPTHS`], then
 /// `(depths / 45) ^ 4.85` up to [`EXACT_DEPTH_CAP`] depths (6.0 at 65,
 /// 52.9 at 102, 60.9 at the cap).
+/// The exact route's modelled total where its replay would not fit or ran
+/// over its budget (E9a, Fix J): its replay's priced seconds, at least the
+/// `seen` ones it showed before its watch stopped it, and its `downstream`
+/// replays; at least [`FORCED_SECS`] and at most [`ABSURD_SECS`]. Limits a
+/// forced reconstruction ([`Cost::forced_limit`]) and the retry after a
+/// stopped exact replay ([`exact_or_reconstructed_typed`]) alike.
+fn forced_total(exact_build: f64, seen: Option<f64>, downstream: f64) -> f64 {
+    (exact_build.max(seen.unwrap_or(0.0)) + downstream.max(0.0)).clamp(FORCED_SECS, ABSURD_SECS)
+}
+
 fn exact_depth_factor(depths: usize) -> f64 {
     if depths <= EXACT_FLAT_DEPTHS {
         return 1.0;
@@ -3446,11 +3538,41 @@ impl Cost {
             structural_terms: structural_terms as f64,
             exact_bytes,
             memory_forced: exact_bytes > EXACT_MEMORY_SHARE * ceiling as f64 || test_memory_forced(),
-            over: false,
+            over: None,
             available,
             workers,
+            cpu_free: None,
+            exact_cpu: weighed,
+            insert,
             depths,
             depth_factor,
+        }
+    }
+
+    /// The fit's other work leaves `cpu_free` threads free by the CPU it
+    /// uses (E9a, Fix A): the exact replay a waiting sample would wait for
+    /// runs on at most these ([`Cost::exact_latency`], its watch's budget
+    /// and a saturated fit's limit). Whether the fit is saturated stays the
+    /// envelopes' helper count's: a fit whose samples are busy with their
+    /// own flows will wait on a shared box as soon as they reach it, and the
+    /// reconstruction then gets their threads (D0434's 105-master box, E8a:
+    /// its passes ran on about 2.9 cores while the samples had work, and the
+    /// samples all parked behind the box within minutes).
+    fn contended(&mut self, cpu_free: Option<usize>) {
+        let Some(free) = cpu_free else { return };
+        let free = free.clamp(1, self.workers);
+        self.cpu_free = Some(free);
+        let threads = self.available.min(free);
+        self.exact_latency = self.exact_cpu / (threads as f64 * EFFICIENCY).max(1.0) + self.insert;
+    }
+
+    /// The threads free, for the stage lines.
+    fn threads_note(&self) -> String {
+        match self.cpu_free {
+            Some(free) if free < self.available => {
+                format!("{} threads free ({free} by the CPU the fit's other work leaves)", self.available)
+            }
+            _ => format!("{} threads free", self.available),
         }
     }
 
@@ -3482,47 +3604,73 @@ impl Cost {
     /// leaves each) at every ε sample, the reconstructed ones (`slots`
     /// terms) instead.
     fn downstream(&self, leaves: usize, slots: f64) -> f64 {
+        #[cfg(test)]
+        if let Some(secs) = TEST_DOWNSTREAM.with(std::cell::Cell::get) {
+            return secs;
+        }
         REPLAYS * REPLAY_PER_TERM_LEAF * (self.structural_terms * leaves as f64 - slots).max(0.0)
     }
 
     /// What one sample waiting on the box waits for with the exact replay
     /// (E7.3): the replay on the threads free now and its own replay of the
-    /// exact rules (one of [`REPLAYS`], of the downstream replays up to
-    /// [`SPECULATIVE_SECS`]; the samples replay in parallel, each on its own
-    /// worker).
+    /// exact rules (one of [`REPLAYS`] of the downstream replays; the
+    /// samples replay in parallel, each on its own worker). E9a (Fix J):
+    /// the sample's share counts in full, not only a share of
+    /// [`SPECULATIVE_SECS`] (D2603's 297-target child, 576 s of downstream
+    /// replays, keeps its limit).
     fn latency(&self, leaves: usize, slots: f64) -> f64 {
-        self.exact_latency + self.downstream(leaves, slots).min(SPECULATIVE_SECS) / REPLAYS
+        self.exact_latency + self.downstream(leaves, slots) / REPLAYS
+    }
+
+    /// The exact route's own modelled total (E9a, Fix J): the exact replay
+    /// and every downstream replay of its rules, uncapped.
+    fn exact_total(&self, leaves: usize, slots: f64) -> f64 {
+        self.exact_build + self.downstream(leaves, slots)
+    }
+
+    /// The limit where the exact replay would not fit (Review E2b H2) or ran
+    /// over its budget ([`Cost::over`]): the exact route's modelled total,
+    /// its replay's seconds at least those it showed before it was stopped,
+    /// at least [`FORCED_SECS`] and at most [`ABSURD_SECS`] (E9a, Fix J:
+    /// before, [`FORCED_SECS`] alone, which declined D0434's 105-master box
+    /// estimated at 3,906 s against an exact route of 13,489 s and more).
+    fn forced_limit(&self, leaves: usize, slots: f64) -> f64 {
+        forced_total(self.exact_build, self.over, self.downstream(leaves, slots))
     }
 
     /// The most the reconstruction may be estimated to take: the exact
-    /// replay's estimate and the downstream replays it saves, those at most
-    /// [`SPECULATIVE_SECS`]; [`FORCED_SECS`] when the exact replay would not
-    /// fit (Review E2b H2). A box whose exact replay alone exceeds the cap
-    /// still has its downstream savings counted up to the cap (Review
-    /// E2b-r2 M1: `max(X, min(X + R, cap))` gave such a box none). When the
-    /// fit's helpers are saturated ([`Cost::saturated`]), the latency of a
-    /// sample waiting on the box instead ([`Cost::latency`], E7.3): the
-    /// fit's other samples then hold its threads, the exact replay and the
+    /// route's modelled total ([`Cost::exact_total`]: the exact replay's
+    /// estimate and every downstream replay it saves), the downstream
+    /// replays counted up to [`ABSURD_SECS`] of limit and at least up to
+    /// [`SPECULATIVE_SECS`] (E9a, Fix J: before, only up to that cap, Review
+    /// E2b-r2 M1, so a box whose exact route its own model priced at
+    /// 13,489 s had a limit of 1,036 s); [`Cost::forced_limit`] when the
+    /// exact replay would not fit or ran over its budget. When the fit's
+    /// helpers are saturated ([`Cost::saturated`]), the latency of a sample
+    /// waiting on the box instead ([`Cost::latency`], E7.3): the fit's other
+    /// samples then hold its threads, the exact replay and the
     /// reconstruction (priced on the threads free, [`Cost::new`]) both sit
     /// on the waiting sample's path, and the downstream replays run in
     /// parallel on the samples' own workers (D2603's 297-target child: an
     /// exact replay of 24 s on the fit's workers and 573 s of downstream
     /// replays, a limit of 597 s, against 768 s of F_p on about one thread;
-    /// its latency on one thread is about 280 s). Unsaturated (every sample
-    /// waiting on the box, or the box alone in the fit) the limit stays the
-    /// total one: then the reconstruction has the fit's threads, and the
-    /// exact rules' per-sample replays, which only the exact replay knows
-    /// the cost of (4e-8 to 1.5e-5 s a term and leaf,
+    /// its latency on one thread is about 280 s, so a fast shallow exact
+    /// replay still beats a slow reconstruction there). Unsaturated (every
+    /// sample waiting on the box, or the box alone in the fit) the limit
+    /// stays the total one: then the reconstruction has the fit's threads,
+    /// and the exact rules' per-sample replays, which only the exact replay
+    /// knows the cost of (4e-8 to 1.5e-5 s a term and leaf,
     /// [`REPLAY_PER_TERM_LEAF`]), would sit on every sample's path (D0247's
     /// `efdc98c98956`: 52 to 645 s a replay of its exact rules, against
     /// 378 s of F_p).
     fn limit(&self, leaves: usize, slots: f64) -> f64 {
-        if self.memory_forced || self.over {
-            FORCED_SECS
+        if self.memory_forced || self.over.is_some() {
+            self.forced_limit(leaves, slots)
         } else if self.saturated() {
             self.latency(leaves, slots)
         } else {
-            self.exact_build + self.downstream(leaves, slots).min(SPECULATIVE_SECS)
+            let room = (ABSURD_SECS - self.exact_build).max(SPECULATIVE_SECS);
+            self.exact_build + self.downstream(leaves, slots).min(room)
         }
     }
 
@@ -3530,10 +3678,21 @@ impl Cost {
     fn limit_reason(&self, leaves: usize, slots: f64) -> String {
         let limit = self.limit(leaves, slots);
         let downstream = self.downstream(leaves, slots);
+        let total = self.exact_total(leaves, slots);
+        let forced = |what: String| {
+            let modelled = self.exact_build.max(self.over.unwrap_or(0.0)) + downstream;
+            if modelled <= FORCED_SECS {
+                format!("{limit:.0} s, the cap {what}")
+            } else if modelled > ABSURD_SECS {
+                format!("{limit:.0} s, the sanity bound {what} (the exact route modelled at {modelled:.0} s)")
+            } else {
+                format!("{limit:.0} s, the exact route's modelled total {what}")
+            }
+        };
         if self.memory_forced {
-            format!("{limit:.0} s, the cap when the exact replay would not fit")
-        } else if self.over {
-            format!("{limit:.0} s, the cap once the exact replay ran over its budget")
+            forced("when the exact replay would not fit".to_string())
+        } else if let Some(secs) = self.over {
+            forced(format!("once the exact replay ran over its budget ({secs:.0} s or more)"))
         } else if self.saturated() {
             format!(
                 "{limit:.0} s, a waiting sample's latency on {} of {} threads free (the exact replay's {:.0} s and its share of the downstream replays)",
@@ -3541,8 +3700,10 @@ impl Cost {
             )
         } else if downstream <= 0.0 {
             format!("{limit:.0} s, the exact replay's")
-        } else if downstream >= SPECULATIVE_SECS {
-            format!("{limit:.0} s, the exact replay's and the cap for its downstream savings")
+        } else if total > limit + 1e-6 {
+            format!(
+                "{limit:.0} s, the exact replay's and its downstream replays' up to the sanity bound (the exact route modelled at {total:.0} s)"
+            )
         } else {
             format!("{limit:.0} s, the exact replay's and its downstream replays'")
         }
@@ -3732,6 +3893,16 @@ pub(super) struct Priced {
     terms: usize,
     rows: usize,
     estimate: Option<f64>,
+    /// The exact replay on the fit's workers ([`Cost::exact_build`]) and the
+    /// downstream replays of its rules onto the probe's leaves, once the
+    /// probe knows them ([`Cost::downstream`]): the exact route's modelled
+    /// total that a reconstruction tried again after the watch stopped the
+    /// replay is limited by (E9a, Fix J).
+    exact_build: f64,
+    downstream: Option<f64>,
+    /// The formation's work weighed by its depths ([`exact_depth_factor`]):
+    /// what a box with more of it and more leaves exceeds (E9a, Fix F).
+    weighed_work: f64,
 }
 
 /// The exact replay's budget: wall seconds and bytes of exact values.
@@ -3817,6 +3988,12 @@ fn over_budget(budget: &ExactBudget, at: &Standing) -> Option<String> {
         }
     }
     None
+}
+
+/// [`Watch::seen_secs`] of a replay standing at `at`.
+fn seen_secs(at: &Standing) -> f64 {
+    let projected = if at.elapsed >= PROJECT_AFTER_SECS && at.done > 0.0 { at.elapsed / at.done } else { 0.0 };
+    at.elapsed.max(projected)
 }
 
 /// The runtime budget of a priced exact replay ([`exact_pivots`]): told of
@@ -3933,6 +4110,16 @@ impl Watch {
         self.tripped.get().map(String::as_str)
     }
 
+    /// The seconds the replay takes at least, as far as the watch saw (E9a,
+    /// Fix J): those it ran and, from [`PROJECT_AFTER_SECS`] on as the
+    /// watch projects them ([`over_budget`]), its seconds over the share of
+    /// its formation work done (which errs low: the shallow formations come
+    /// first and are the lightest). A replay stopped by its bytes earlier
+    /// says nothing more of its seconds.
+    fn seen_secs(&self) -> f64 {
+        seen_secs(&self.standing(self.started.elapsed().as_secs_f64(), false))
+    }
+
     /// Its rows formed, work done and exact values held, for the stage
     /// lines.
     fn progress(&self) -> String {
@@ -3971,6 +4158,35 @@ enum Attempt {
     /// Not tried: a small box (`auto`).
     Skipped,
     Declined(String),
+    /// Declined on its price (E9a, Fix F): its estimate, or the probe's
+    /// bound on it, over its limit, its degrees beyond the caps, or its
+    /// memory beyond the ceiling; not on a coincidence at the modular point.
+    OverPrice(String),
+}
+
+/// Why [`exact_or_reconstructed_typed`] declined a box (E9a, Fix F).
+pub(super) struct Declined {
+    pub(super) reason: String,
+    /// On the box's price: the reconstruction declined on its own
+    /// ([`Attempt::OverPrice`]) and the exact replay would not fit or ran
+    /// over its budget. A box with at least its weighed work and leaves
+    /// would decline alike; a decline at a coincidence of the modular point
+    /// (a formation that is not generic there) says nothing of another box.
+    pub(super) priced: bool,
+    /// The declined box's formation work weighed by its depths
+    /// ([`exact_depth_factor`]), when it was priced.
+    pub(super) weighed_work: Option<f64>,
+}
+
+/// The formation work of `formation` weighed by its depths
+/// ([`exact_depth_factor`]), as [`reconstruct`] prices it (E9a, Fix F).
+pub(super) fn weighed_work<const N: usize>(state: &IncrementalEnvelope<N>, formation: &BTreeMap<u32, Vec<u32>>) -> f64 {
+    let length = |lead: u32| state.table.get(lead).map_or(0, |(c, _)| c.len());
+    let work: u64 = formation
+        .iter()
+        .map(|(lead, used)| used.iter().map(|&u| length(u) as u64).sum::<u64>() + length(*lead) as u64)
+        .sum();
+    work as f64 * exact_depth_factor(formation_depths(state, formation))
 }
 
 /// Fails on an invalid `RUSTFLOW_ENVELOPE_RECONSTRUCT`: every envelope call
@@ -3985,14 +4201,7 @@ pub(super) fn check_switch() -> Result<()> {
 /// a declined reconstruction says why in a stage line. When the exact
 /// replay would not fit in memory, a declined reconstruction declines the
 /// box instead (Review E2b H2): the envelope then declines, or its dot
-/// check stands.
-///
-/// The exact replay of a box the reconstruction priced (not a small one)
-/// runs within its budget ([`Watch`], E8a), admitted by the governor for
-/// its priced bytes. Stopped over it, the reconstruction is tried again
-/// where its estimate (`auto`) declined it and was at most [`FORCED_SECS`],
-/// now up to that cap ([`Cost::over`]); otherwise, or when that declines
-/// too, the box declines.
+/// check stands. [`exact_or_reconstructed_typed`] with only the reason.
 pub(super) fn exact_or_reconstructed<const N: usize>(
     cx: &Context<'_, N>,
     state: &IncrementalEnvelope<N>,
@@ -4001,56 +4210,116 @@ pub(super) fn exact_or_reconstructed<const N: usize>(
     targets: &[[i16; N]],
     memory_budget: usize,
 ) -> Result<std::result::Result<Replayed, String>> {
+    Ok(exact_or_reconstructed_typed(cx, state, formation, structural, targets, memory_budget)?.map_err(|d| d.reason))
+}
+
+/// [`exact_or_reconstructed`], saying whether a decline was on the box's
+/// price ([`Declined`], E9a, Fix F).
+///
+/// The exact replay of a box the reconstruction priced (not a small one)
+/// runs within its budget ([`Watch`], E8a), admitted by the governor for
+/// its priced bytes. Stopped over it, the reconstruction is tried again
+/// where its estimate (`auto`) declined it and is at most the exact route's
+/// modelled total with the replay's seconds at least those the watch saw
+/// ([`Cost::forced_limit`]: at least [`FORCED_SECS`], at most
+/// [`ABSURD_SECS`]; E9a, Fix J: before, only up to [`FORCED_SECS`], which
+/// sent D0434's 105-master family, estimated at 3,906 s, to a closure of
+/// hours); otherwise, or when that declines too, the box declines.
+pub(super) fn exact_or_reconstructed_typed<const N: usize>(
+    cx: &Context<'_, N>,
+    state: &IncrementalEnvelope<N>,
+    formation: &BTreeMap<u32, Vec<u32>>,
+    structural: &[bool],
+    targets: &[[i16; N]],
+    memory_budget: usize,
+) -> Result<std::result::Result<Replayed, Declined>> {
     let mode = mode()?;
     let mut priced = None;
     let mut declined = None;
+    let mut over_price = false;
+    let weighed = |priced: &Option<Priced>| priced.as_ref().map(|p| p.weighed_work);
     if mode != Mode::Off {
         let mut too_large = None;
-        match reconstruct(cx, state, formation, structural, targets, memory_budget, mode, None, &mut too_large, &mut priced)? {
+        let attempt = reconstruct(cx, state, formation, structural, targets, memory_budget, mode, None, &mut too_large, &mut priced)?;
+        let (reason, on_price) = match attempt {
             Attempt::Rules(replayed) => return Ok(Ok(replayed)),
-            Attempt::Declined(reason) => {
-                if let Some(size) = too_large {
-                    (cx.stage)(format!(
-                        "envelope: target rules by F_p reconstruction declined: {reason}; the exact replay would not fit ({size}), so the box declines"
-                    ))?;
-                    return Ok(Err(format!(
-                        "the F_p reconstruction declined ({reason}) and the exact replay would not fit ({size})"
-                    )));
-                }
+            Attempt::Declined(reason) => (Some(reason), false),
+            Attempt::OverPrice(reason) => (Some(reason), true),
+            Attempt::Skipped => (None, false),
+        };
+        if let Some(reason) = reason {
+            if let Some(size) = too_large {
                 (cx.stage)(format!(
-                    "envelope: target rules by F_p reconstruction declined: {reason}; the exact replay forms the structural pivots"
+                    "envelope: target rules by F_p reconstruction declined: {reason}; the exact replay would not fit ({size}), so the box declines"
                 ))?;
-                declined = Some(reason);
+                return Ok(Err(Declined {
+                    reason: format!("the F_p reconstruction declined ({reason}) and the exact replay would not fit ({size})"),
+                    priced: on_price,
+                    weighed_work: weighed(&priced),
+                }));
             }
-            Attempt::Skipped => {}
+            (cx.stage)(format!(
+                "envelope: target rules by F_p reconstruction declined: {reason}; the exact replay forms the structural pivots"
+            ))?;
+            declined = Some(reason);
+            over_price = on_price;
         }
     }
     #[cfg(test)]
     EXACT_REPLAYS.with(|c| c.set(c.get() + 1));
     let Some(priced) = priced else {
-        return exact_pivots(cx, state, formation, structural, true, None);
+        return Ok(exact_pivots(cx, state, formation, structural, true, None)?.map_err(|reason| Declined {
+            reason,
+            priced: false,
+            weighed_work: None,
+        }));
     };
-    let watch = Watch::new(&priced);
-    let replayed = {
+    // The watch starts once the governor admitted the replay (Review E8
+    // M1): a wait for the admission is no time of the replay's, and under a
+    // loaded fit it tripped the watch at its first check.
+    let (watch, replayed) = {
         let _admitted = (cx.govern)(priced.exact_bytes as usize)?;
-        exact_pivots(cx, state, formation, structural, true, Some(&watch))
+        let watch = Watch::new(&priced);
+        let replayed = exact_pivots(cx, state, formation, structural, true, Some(&watch));
+        (watch, replayed)
     };
     if matches!(replayed, Ok(Ok(_))) {
         (cx.stage)(format!("envelope: the exact replay formed {} rows in {}", priced.rows, watch.finished()))?;
     }
+    // A cancellation stands, whether or not the watch tripped too (Review
+    // E8 L1): it never falls through to a reconstruction.
+    if matches!(replayed, Err(crate::Error::Cancelled)) {
+        return Err(crate::Error::Cancelled);
+    }
+    (cx.check)()?;
     let tripped = if replayed.is_err() { watch.tripped().map(str::to_string) } else { None };
     let Some(why) = tripped else {
-        return replayed;
+        return Ok(replayed?.map_err(|reason| Declined {
+            reason,
+            priced: false,
+            weighed_work: None,
+        }));
     };
     drop(replayed);
     let _ = crate::allocator::trim();
     let stopped = format!("the exact replay stopped after {}: {why}", watch.progress());
-    let again = priced.estimate.filter(|&estimate| mode == Mode::Auto && estimate <= FORCED_SECS);
+    // The exact replay takes at least what the watch saw (E9a, Fix J): the
+    // route's modelled total with those seconds limits the retry.
+    let seen = watch.seen_secs();
+    let retry_limit = forced_total(priced.exact_build, Some(seen), priced.downstream.unwrap_or(0.0));
+    let again = priced.estimate.filter(|&estimate| mode == Mode::Auto && estimate <= retry_limit);
     (cx.stage)(format!(
         "envelope: {stopped}; {}",
         match again {
-            Some(estimate) => format!("the F_p reconstruction (estimated at {estimate:.0} s or more) is tried again, up to {FORCED_SECS:.0} s"),
-            None => "the box declines".to_string(),
+            Some(estimate) => format!(
+                "the F_p reconstruction (estimated at {estimate:.0} s or more) is tried again, up to {retry_limit:.0} s (the exact route at {seen:.0} s of replay or more and its downstream replays)"
+            ),
+            None => match priced.estimate {
+                Some(estimate) if mode == Mode::Auto => format!(
+                    "the F_p reconstruction's estimate of {estimate:.0} s or more exceeds {retry_limit:.0} s (the exact route at {seen:.0} s of replay or more and its downstream replays, at most {ABSURD_SECS:.0} s), so the box declines"
+                ),
+                _ => "the box declines".to_string(),
+            },
         }
     ))?;
     if again.is_some() {
@@ -4063,20 +4332,35 @@ pub(super) fn exact_or_reconstructed<const N: usize>(
             targets,
             memory_budget,
             mode,
-            Some(&stopped),
+            Some(seen),
             &mut too_large,
             &mut priced_again,
         )? {
             Attempt::Rules(replayed) => return Ok(Ok(replayed)),
-            Attempt::Declined(reason) => reason,
+            Attempt::Declined(reason) => {
+                over_price = false;
+                reason
+            }
+            Attempt::OverPrice(reason) => {
+                over_price = true;
+                reason
+            }
             Attempt::Skipped => "a small box".to_string(),
         };
         (cx.stage)(format!("envelope: target rules by F_p reconstruction declined again: {reason}; the box declines"))?;
         declined = Some(reason);
     }
-    Ok(Err(match declined {
-        Some(reason) => format!("{stopped}, and the F_p reconstruction declined ({reason})"),
-        None => stopped,
+    // Stopped by its watch: on its price where the reconstruction declined
+    // on its own price too (tried again or not); a reconstruction declined
+    // at a coincidence of the modular point says nothing of another box.
+    let priced_decline = over_price;
+    Ok(Err(Declined {
+        reason: match declined {
+            Some(reason) => format!("{stopped}, and the F_p reconstruction declined ({reason})"),
+            None => stopped,
+        },
+        priced: priced_decline,
+        weighed_work: Some(priced.weighed_work),
     }))
 }
 
@@ -4089,6 +4373,10 @@ struct Timing {
     form_secs: f64,
     expand_secs: f64,
     reconstruct_secs: f64,
+    /// The CPU and wall seconds of the passes that ran alone (E9a, Fix B):
+    /// the cores one pass keeps busy ([`Timing::measured_cores`]).
+    solo_cpu: f64,
+    solo_wall: f64,
 }
 
 impl Timing {
@@ -4098,6 +4386,24 @@ impl Timing {
         self.form_secs += pass.form_secs;
         self.expand_secs += pass.expand_secs;
     }
+
+    /// The cores the passes that ran alone kept busy (E9a, Fix B): their
+    /// threads' CPU seconds over their wall seconds, once those reach
+    /// [`MEASURED_PROBE_FLOOR`]; in the tests only cores they inject
+    /// ([`TEST_PASS_CORES`]).
+    fn measured_cores(&self) -> Option<f64> {
+        #[cfg(test)]
+        return TEST_PASS_CORES.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        solo_cores(self.solo_cpu, self.solo_wall)
+    }
+}
+
+/// The cores of passes that ran alone for `cpu` CPU seconds over `wall`
+/// wall seconds ([`Timing::measured_cores`]), once `wall` reaches
+/// [`MEASURED_PROBE_FLOOR`].
+fn solo_cores(cpu: f64, wall: f64) -> Option<f64> {
+    (wall >= MEASURED_PROBE_FLOOR && cpu > 0.0 && cpu.is_finite()).then(|| cpu / wall)
 }
 
 /// The memory of a reconstruction: `base` (the process at its start, the
@@ -4208,7 +4514,8 @@ fn sample<const N: usize>(
     budget: &Budget,
 ) -> Result<std::result::Result<(), String>> {
     let chunks: Vec<&[[u16; 2]]> = keys.chunks(LANES).collect();
-    let width = held.spares(buffers, pass_width(sampler.workers, chunks.len(), sampler.parallelism()))?;
+    let parallelism = pass_parallelism(sampler.parallelism(), timing.measured_cores());
+    let width = held.spares(buffers, pass_width(sampler.workers, chunks.len(), parallelism))?;
     for batch in chunks.chunks(width) {
         if let Some(reason) = budget.over() {
             return Ok(Err(reason));
@@ -4221,6 +4528,10 @@ fn sample<const N: usize>(
         let started = Instant::now();
         let passes = sampler.passes(pd, buffers, &points, expand, needed, lenient)?;
         let wall = started.elapsed().as_secs_f64();
+        if let [pass] = passes.as_slice() {
+            timing.solo_cpu += pass.cpu_secs;
+            timing.solo_wall += wall;
+        }
         let summed: f64 = passes.iter().map(|pass| pass.form_secs + pass.expand_secs).sum();
         let scale = if passes.len() > 1 && summed > 0.0 { wall / summed } else { 1.0 };
         for (chunk, mut pass) in batch.iter().zip(passes) {
@@ -4598,7 +4909,7 @@ fn reconstruct<const N: usize>(
     targets: &[[i16; N]],
     memory_budget: usize,
     mode: Mode,
-    over: Option<&str>,
+    over: Option<f64>,
     too_large: &mut Option<String>,
     priced: &mut Option<Priced>,
 ) -> Result<Attempt> {
@@ -4648,7 +4959,8 @@ fn reconstruct<const N: usize>(
         state.structural_bytes(),
         ceiling,
     );
-    cost.over = over.is_some();
+    cost.over = over;
+    cost.contended(cpu_free_threads(fit));
     *priced = Some(Priced {
         exact_secs: cost.exact_latency,
         exact_bytes: structural_terms as f64 * EXACT_BYTES_PER_TERM,
@@ -4657,6 +4969,9 @@ fn reconstruct<const N: usize>(
         terms: structural_terms,
         rows: formation.len(),
         estimate: None,
+        exact_build: cost.exact_build,
+        downstream: None,
+        weighed_work: work as f64 * cost.depth_factor,
     });
     let declined_at = |priced: &mut Option<Priced>, estimate: f64| {
         if let Some(priced) = priced {
@@ -4693,7 +5008,7 @@ fn reconstruct<const N: usize>(
         workers -= 1;
     }
     if rss + fixed + workers * per_worker > room {
-        return Ok(Attempt::Declined(format!(
+        return Ok(Attempt::OverPrice(format!(
             "its {:.1} GB would exceed the memory ceiling of {:.1} GB",
             gb((fixed + per_worker) as f64),
             gb(ceiling as f64)
@@ -4818,10 +5133,13 @@ fn reconstruct<const N: usize>(
     let leaves = probe_support.distinct;
     let downstream = cost.downstream(leaves, slots_estimate);
     let limit_secs = cost.limit(leaves, slots_estimate);
+    if let Some(priced) = priced.as_mut() {
+        priced.downstream = Some(downstream);
+    }
     // The slots' pass buffer and the probe's fractions.
     let extra = probe_slots * std::mem::size_of::<Lane>() + probe_slots.min(PROBE_SLOTS) * 2 * 64 * 16;
     if rss + fixed + workers * per_worker + extra > room {
-        return Ok(Attempt::Declined(format!(
+        return Ok(Attempt::OverPrice(format!(
             "its {probe_slots} functions would exceed the memory ceiling of {:.1} GB",
             gb(ceiling as f64)
         )));
@@ -4829,7 +5147,7 @@ fn reconstruct<const N: usize>(
     let _admitted_slots = (cx.govern)(extra)?;
     let mut held = Held::new(cx.govern, rss + fixed + workers * per_worker + extra, room);
     (cx.stage)(format!(
-        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s{} and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers, {available} threads free",
+        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s{} and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers, {}",
         if partial { format!(", the probe's {} of them", probe_targets.len()) } else { String::new() },
         names.join(", "),
         program.leads.len(),
@@ -4840,6 +5158,7 @@ fn reconstruct<const N: usize>(
         gb(cost.exact_bytes),
         gb(ceiling as f64),
         if cost.memory_forced { " (it would not fit)" } else { "" },
+        cost.threads_note(),
     ))?;
     let prober = Sampler {
         program: &program,
@@ -4894,11 +5213,13 @@ fn reconstruct<const N: usize>(
     let mut probe_passes = 0usize;
     // The probe's batches (E7.6): one pass, then twice as many each time up
     // to its width ([`PROBE_WIDTH`]), at once ([`sample`]).
-    let probe_width = pass_width(workers, PROBE_WIDTH, prober.parallelism());
+    // E9a (Fix B): the width from the cores its passes alone measured
+    // ([`pass_parallelism`]) once the first batch has run.
     let mut probe_batches = 0usize;
     let probe_started = Instant::now();
     while !converged.iter().flatten().all(|&c| c) {
         (cx.check)()?;
+        let probe_width = pass_width(workers, PROBE_WIDTH, pass_parallelism(prober.parallelism(), timing.measured_cores()));
         let wide = LANES * probe_width.min(1 << probe_batches.min(usize::BITS as usize - 1));
         let mut keys: Vec<[u16; 2]> = Vec::new();
         loop {
@@ -4964,7 +5285,7 @@ fn reconstruct<const N: usize>(
             lengths[p] = lines[p].iter().flatten().map(Thiele::points).max().unwrap_or(0);
         }
         if fault(Fault::Degree) || lengths.iter().any(|&l| l > MAX_THIELE) {
-            return Ok(Attempt::Declined(format!(
+            return Ok(Attempt::OverPrice(format!(
                 "Thiele lengths {lengths:?} beyond {MAX_THIELE} in {}",
                 names.join(", ")
             )));
@@ -4982,7 +5303,7 @@ fn reconstruct<const N: usize>(
         );
         if mode != Mode::Force && bound > limit_secs {
             declined_at(priced, bound);
-            return Ok(Attempt::Declined(format!(
+            return Ok(Attempt::OverPrice(format!(
                 "after {probe_passes} probe passes ({:.1} s) its Thiele lengths are at least {lengths:?} in {}, an estimated reconstruction of at least {bound:.0} s beyond its limit of {}",
                 probe_started.elapsed().as_secs_f64(),
                 names.join(", "),
@@ -5039,12 +5360,19 @@ fn reconstruct<const N: usize>(
     let probe_secs = probe_started.elapsed().as_secs_f64();
     let taken = mode == Mode::Force || fr_secs <= limit_secs;
     (cx.stage)(format!(
-        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass, {}); numerators of degrees {}{}; about {fr_points} points over {} primes, estimated {fr_secs:.0} s against a limit of {}: {}",
+        "envelope: F_p reconstruction probe: Thiele lengths {} in {} after {probe_passes} passes over {} of {n_targets} targets ({probe_secs:.1} s; measured formation {:.2} s and expansion {:.2} s a pass{}, {}); numerators of degrees {}{}; about {fr_points} points over {} primes, estimated {fr_secs:.0} s against a limit of {}: {}",
         if univariate { format!("{}", lengths[0]) } else { format!("{}/{}", lengths[0], lengths[1]) },
         names.join("/"),
         probe_targets.len(),
         timing.form_secs / probe_passes.max(1) as f64,
         timing.expand_secs / probe_passes.max(1) as f64,
+        match timing.measured_cores() {
+            Some(cores) => format!(
+                ", {cores:.1} cores a pass alone, {} passes at once of {workers} workers",
+                pass_width(workers, usize::MAX, pass_parallelism(prober.parallelism(), Some(cores)))
+            ),
+            None => String::new(),
+        },
         price.describe(partial, n_targets),
         if univariate { format!("{}", probed.numerator[0]) } else { format!("{}/{}", probed.numerator[0], probed.numerator[1]) },
         match (fits, probed.separated) {
@@ -5068,7 +5396,7 @@ fn reconstruct<const N: usize>(
     ))?;
     if !taken {
         declined_at(priced, fr_secs);
-        return Ok(Attempt::Declined(format!(
+        return Ok(Attempt::OverPrice(format!(
             "its estimate of {fr_secs:.0} s exceeds its limit of {}",
             cost.limit_reason(leaves, slots_estimate)
         )));
@@ -5122,7 +5450,7 @@ fn reconstruct<const N: usize>(
         let support = Support::with_leaves(pre.targets, found);
         let more = support.slots().saturating_sub(probe_slots) * std::mem::size_of::<Lane>();
         if held.base + held.spare + more > room {
-            return Ok(Attempt::Declined(format!(
+            return Ok(Attempt::OverPrice(format!(
                 "its {} functions would exceed the memory ceiling of {:.1} GB",
                 support.slots(),
                 gb(ceiling as f64)
@@ -7008,7 +7336,7 @@ mod tests {
             let off_leader = AtomicUsize::new(0);
             let sum = AtomicUsize::new(0);
             let flags = Flags::default();
-            let opened = sampler.steps(&items, &threads, &flags, &|_, s, i| {
+            let (opened, _) = sampler.steps(&items, &threads, &flags, &|_, s, i| {
                 if s > 0 && done[s - 1].load(Atomic::Acquire) != items[s - 1] {
                     early.fetch_add(1, Atomic::Relaxed);
                 }
@@ -7059,7 +7387,7 @@ mod tests {
         let sampler = bare_sampler(&program, &support, 4, &check, &helpers);
         let ran: Vec<AtomicUsize> = items.iter().map(|_| AtomicUsize::new(0)).collect();
         let flags = Flags::default();
-        let opened = sampler.steps(&items, &threads, &flags, &|_, s, _| {
+        let (opened, _) = sampler.steps(&items, &threads, &flags, &|_, s, _| {
             ran[s].fetch_add(1, Atomic::Relaxed);
         });
         assert!(flags.stop.load(Atomic::Acquire));
@@ -7213,9 +7541,11 @@ mod tests {
     }
 
     /// The limits of `auto` (Review E2b M1): the exact replay's time and
-    /// its downstream replays up to the speculative cap, also beyond the cap
-    /// (Review E2b-r2 M1), or the forced cap when the exact replay would not
-    /// fit; passes priced at the structural workers (Review E2b-r2 L3).
+    /// its downstream replays, up to the sanity bound (E9a, Fix J; before,
+    /// up to the speculative cap, Review E2b-r2 M1) and at least up to the
+    /// speculative cap beyond it, or the exact route's total within the
+    /// forced cap and the sanity bound when the exact replay would not fit;
+    /// passes priced at the structural workers (Review E2b-r2 L3).
     #[test]
     fn the_cost_model_limits_by_the_exact_replay_its_downstream_replays_and_memory() {
         let cores = 16.0 * EFFICIENCY;
@@ -7227,24 +7557,36 @@ mod tests {
         assert!(small.exact_build + saved(10.0) < SPECULATIVE_SECS);
         assert!((small.limit(10, 1e4) - (small.exact_build + saved(10.0))).abs() < 1e-6);
         assert!(small.limit_reason(10, 1e4).contains("the exact replay's and its downstream replays'"));
-        assert!((small.limit(100_000, 1e4) - (small.exact_build + SPECULATIVE_SECS)).abs() < 1e-9);
-        assert!(small.limit_reason(100_000, 1e4).contains("the cap for its downstream savings"));
+        assert!((small.limit(100_000, 1e4) - ABSURD_SECS).abs() < 1e-9);
+        let reason = small.limit_reason(100_000, 1e4);
+        assert!(reason.contains("downstream replays' up to the sanity bound (the exact route modelled at 1600"), "{reason}");
         // More slots than structural terms onto the leaves save nothing.
         assert_eq!(small.limit(1, 1e9), small.exact_build);
         assert!(small.limit_reason(1, 1e9).ends_with("the exact replay's"));
         // An exact replay beyond the cap still has its downstream savings
-        // counted, up to the cap (Review E2b-r2 M1).
+        // counted (Review E2b-r2 M1), up to the sanity bound (E9a, Fix J).
         let large = Cost::new(16, 16, 16, 1_000_000_000, 30, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert!(large.exact_build > SPECULATIVE_SECS);
-        assert!((large.limit(100_000, 1e4) - (large.exact_build + SPECULATIVE_SECS)).abs() < 1e-9);
+        assert!((large.limit(100_000, 1e4) - ABSURD_SECS).abs() < 1e-9);
         assert!((large.limit(1, 1e4) - (large.exact_build + saved(1.0))).abs() < 1e-9);
-        assert!(large.limit_reason(100_000, 1e4).contains("the cap for its downstream savings"));
+        assert!(large.limit_reason(100_000, 1e4).contains("up to the sanity bound"));
         assert_eq!(large.limit(1, 1e9), large.exact_build);
+        // An exact replay beyond the sanity bound keeps the speculative cap
+        // of downstream savings on top of its own estimate.
+        let huge = Cost::new(16, 16, 16, 10_000_000_000, 30, 1_000_000, 1_000_000_000, 28_000_000_000);
+        assert!(huge.exact_build > ABSURD_SECS);
+        assert!((huge.limit(100_000, 1e4) - (huge.exact_build + SPECULATIVE_SECS)).abs() < 1e-9);
         // Beyond 85% of the ceiling the exact replay would not fit.
         let forced = Cost::new(16, 16, 16, 10_000_000, 30, 40_000_000, 1_000_000_000, 28_000_000_000);
         assert!(forced.memory_forced);
         assert_eq!(forced.limit(1, 1.0), FORCED_SECS);
-        assert!(forced.limit_reason(1, 1.0).contains("would not fit"));
+        assert!(forced.limit_reason(1, 1.0).contains("1800 s, the cap when the exact replay would not fit"));
+        // ... up to the exact route's total within the sanity bound.
+        assert!((forced.limit(4, 1.0) - (forced.exact_build + forced.downstream(4, 1.0))).abs() < 1e-9);
+        assert!(forced.limit(4, 1.0) > FORCED_SECS);
+        assert!(forced.limit_reason(4, 1.0).contains("the exact route's modelled total when the exact replay would not fit"));
+        assert_eq!(forced.limit(100, 1.0), ABSURD_SECS);
+        assert!(forced.limit_reason(100, 1.0).contains("7200 s, the sanity bound when the exact replay would not fit"));
         // A pass, and the points priced: two primes' grids and the
         // verification's.
         let pass = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / cores + 100.0 * PASS_PER_DEPTH;
@@ -7542,9 +7884,11 @@ mod tests {
         assert!(close(pass(&half), pass(&free)));
         let one = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / 1.0 + 100.0 * PASS_PER_DEPTH;
         assert!(close(pass(&busy), one), "{} {one}", pass(&busy));
-        // The memory-forced cap stands either way.
+        // The memory-forced limit stands either way: here the exact route's
+        // 23,040 s of downstream replays, within the sanity bound.
         let forced = Cost::new(16, 16, 1, work, 30, 40_000_000, state, 28_000_000_000);
-        assert_eq!(forced.limit(leaves, slots), FORCED_SECS);
+        assert_eq!(forced.limit(leaves, slots), ABSURD_SECS);
+        assert_eq!(forced.limit(1, 1e9), FORCED_SECS);
         // The threads free: the caller's and the free helpers, within the
         // fit's workers.
         TEST_FREE_HELPERS.set(Some(3));
@@ -7792,6 +8136,9 @@ mod tests {
             terms: 5_979_302,
             rows: 358_217,
             estimate: Some(3_029.0),
+            exact_build: 255.0,
+            downstream: Some(10_045.0),
+            weighed_work: 168_016_755.0,
         };
         let budget = ExactBudget::of(&priced);
         assert_eq!(budget.secs, 3.0 * 255.0 + 60.0);
@@ -7832,6 +8179,13 @@ mod tests {
             "after 100 s it kept 2.00 GB for 10.0% of its structural terms, a projected 21.00 GB beyond its budget of 10.64 GB"
         );
         assert_eq!(over_budget(&budget, &at(100.0, 0.5, 3e9, 0.1e9, 0.01)), None);
+        // The seconds a stopped replay takes at least (E9a, Fix J): those it
+        // ran, and from 60 s on those its work done projects. D0434's
+        // rank-first box (E8a): 4.3% after 60 s, 1,395 s.
+        assert_eq!(seen_secs(&at(59.0, 0.05, 1e9, 0.5e9, 0.05)), 59.0);
+        assert!((seen_secs(&at(60.0, 0.043, 1e9, 0.5e9, 0.05)) - 60.0 / 0.043).abs() < 1e-9);
+        assert_eq!(seen_secs(&at(100.0, 0.0, 1e9, 0.5e9, 0.05)), 100.0);
+        assert_eq!(seen_secs(&at(826.0, 0.99, 1e9, 1e9, 0.99)), 826.0 / 0.99);
     }
 
     /// The watch counts the bytes of the rows formed, dropped and kept, and
@@ -7846,6 +8200,9 @@ mod tests {
             terms: 10,
             rows: 4,
             estimate: None,
+            exact_build: 1.0,
+            downstream: None,
+            weighed_work: 100.0,
         };
         TEST_EXACT_BUDGET.set(Some((1e9, 1_000.0)));
         let watch = Watch::new(&priced);
@@ -7961,5 +8318,301 @@ mod tests {
         );
         assert!(!reconstructed(&declined_run.stages));
         assert_equal_values(&exact, &declined_run.reduction.unwrap());
+    }
+
+    /// E9a (Fix J): the reconstruction is set against the exact route's
+    /// uncapped modelled total, within the sanity bound. D0434's 105-master
+    /// box (Diag E8b): 236 M of formation work over 47 depths, 7.77 M
+    /// structural terms onto 105 leaves; an exact replay of about 436 s and
+    /// 13,053 s of downstream replays, a limit of 1,036 s before (the
+    /// estimate of 3,906 s declined, and again after its exact replay ran
+    /// over its budget, 3,906 s beyond the forced cap of 1,800 s); now the
+    /// sanity bound of 7,200 s, which takes it, first and after a stopped
+    /// replay alike. D2603's saturated 297-target child keeps its latency
+    /// limit (see the test above).
+    #[test]
+    fn the_reconstruction_is_set_against_the_exact_routes_uncapped_total() {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+        let (work, depths, terms, leaves, slots) = (236_000_000u64, 47, 7_770_000usize, 105, 1e4);
+        let d0434 = Cost::new(16, 16, 16, work, depths, terms, 1_000_000_000, 28_000_000_000);
+        assert!(!d0434.saturated() && !d0434.memory_forced);
+        assert!((400.0..470.0).contains(&d0434.exact_build), "{}", d0434.exact_build);
+        let downstream = d0434.downstream(leaves, slots);
+        assert!((13_000.0..13_100.0).contains(&downstream), "{downstream}");
+        assert!(close(d0434.exact_total(leaves, slots), d0434.exact_build + downstream));
+        assert!(close(d0434.limit(leaves, slots), ABSURD_SECS));
+        assert!(3_906.0 <= d0434.limit(leaves, slots));
+        let reason = d0434.limit_reason(leaves, slots);
+        assert!(reason.contains("7200 s, the exact replay's and its downstream replays' up to the sanity bound (the exact route modelled at 134"), "{reason}");
+        // The retry after a stopped replay: the exact route's total with the
+        // seconds the watch saw, within the forced cap and the sanity bound.
+        assert_eq!(forced_total(d0434.exact_build, Some(60.0), downstream), ABSURD_SECS);
+        assert!(close(forced_total(100.0, Some(300.0), 1_000.0), 1_800.0));
+        assert!(close(forced_total(400.0, Some(1_368.0), 2_000.0), 3_368.0));
+        assert!(close(forced_total(400.0, None, 2_000.0), 2_400.0));
+        assert!(close(forced_total(400.0, Some(9_000.0), 0.0), ABSURD_SECS));
+        assert!(close(forced_total(400.0, None, -5.0), 1_800.0));
+        let mut over = d0434;
+        over.over = Some(1_394.0);
+        assert!(close(over.limit(leaves, slots), ABSURD_SECS));
+        assert!(over.limit_reason(leaves, slots).contains("the sanity bound once the exact replay ran over its budget (1394 s or more) (the exact route modelled at 14"));
+        // A small box keeps its total, its downstream replays uncapped.
+        let small = Cost::new(16, 16, 16, 10_000_000, 30, 1_000_000, 1_000_000_000, 28_000_000_000);
+        assert!(close(small.limit(300, slots), small.exact_total(300, slots)));
+        assert!(small.limit(300, slots) > SPECULATIVE_SECS);
+        assert!(small.limit_reason(300, slots).ends_with("the exact replay's and its downstream replays'"));
+    }
+
+    /// E9a (Fix J): an exact replay over its budget tries the declined
+    /// reconstruction again up to the exact route's total with the replay's
+    /// seconds the watch saw, beyond the forced cap: taken there when its
+    /// estimate fits, declined at the sanity bound when it does not. A
+    /// saturated fit (3 of 8 threads free) declines it first by a waiting
+    /// sample's latency (D2603's limit, kept); 20,000 s of downstream
+    /// replays make the exact route's total the sanity bound; none keep
+    /// the forced cap.
+    #[test]
+    fn an_exact_replay_over_its_budget_tries_the_reconstruction_again_up_to_the_exact_routes_total() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        let estimate_in = |stages: &[String]| -> f64 {
+            let line = stages
+                .iter()
+                .find(|s| s.contains("F_p reconstruction probe:") && s.contains(" primes, estimated "))
+                .unwrap_or_else(|| panic!("{stages:?}"));
+            let (_, tail) = line.split_once(" primes, estimated ").unwrap();
+            tail.split_once(" s").unwrap().0.parse().unwrap()
+        };
+        let stopped_in = |stages: &[String]| -> String {
+            stages
+                .iter()
+                .find(|s| s.starts_with("envelope: the exact replay stopped after"))
+                .unwrap_or_else(|| panic!("{stages:?}"))
+                .clone()
+        };
+        TEST_NOT_SMALL.set(true);
+        TEST_WORKERS.set(Some(8));
+        TEST_FREE_HELPERS.set(Some(2));
+        TEST_DOWNSTREAM.set(Some(20_000.0));
+        // A second a pass: the estimate a pass's second buys, taken within
+        // the waiting sample's latency.
+        TEST_PASS_SECS.set(Some((1.0, 0.0)));
+        let unit = run(&family, Mode::Auto, None, None);
+        assert!(reconstructed(&unit.stages), "{:?}", unit.stages);
+        let unit = estimate_in(&unit.stages);
+        TEST_EXACT_BUDGET.set(Some((0.0, 1e18)));
+        // Passes priced at about 4,000 s in all: beyond the latency and the
+        // forced cap, within the sanity bound.
+        TEST_PASS_SECS.set(Some((4_000.0 / unit, 0.0)));
+        let again = run(&family, Mode::Auto, None, None);
+        // Without downstream replays the forced cap stands and declines it.
+        TEST_DOWNSTREAM.set(Some(0.0));
+        let capped = run(&family, Mode::Auto, None, None);
+        // Beyond the sanity bound once measured.
+        TEST_DOWNSTREAM.set(Some(20_000.0));
+        TEST_PASS_SECS.set(Some((1e6 / unit, 0.0)));
+        let declined_run = run(&family, Mode::Auto, None, None);
+        TEST_PASS_SECS.set(None);
+        TEST_DOWNSTREAM.set(None);
+        TEST_EXACT_BUDGET.set(None);
+        TEST_FREE_HELPERS.set(None);
+        TEST_WORKERS.set(None);
+        TEST_NOT_SMALL.set(false);
+        let first = declined(&again.stages).unwrap_or_else(|| panic!("{:?}", again.stages));
+        assert!(first.contains("a waiting sample's latency on 3 of 8 threads free"), "{first}");
+        let stopped = stopped_in(&again.stages);
+        let estimate = estimate_in(&again.stages);
+        assert!((FORCED_SECS..ABSURD_SECS).contains(&estimate), "{estimate} {:?}", again.stages);
+        assert!(stopped.contains("is tried again, up to 7200 s (the exact route at "), "{stopped}");
+        assert!(
+            again.stages.iter().any(|s| s.contains("F_p reconstruction probe:")
+                && s.contains("7200 s, the sanity bound once the exact replay ran over its budget")
+                && s.ends_with(": taken")),
+            "{:?}",
+            again.stages
+        );
+        assert!(reconstructed(&again.stages) && again.descend, "{:?}", again.stages);
+        assert_alike(&exact, &again.reduction.unwrap());
+        // Declined first at the probe's bound on the latency, tried again up
+        // to the cap and declined there once measured, or not tried again.
+        assert!(
+            capped.stages.iter().any(|s| (s.starts_with("envelope: target rules by F_p reconstruction declined again:")
+                && s.contains("1800 s, the cap once the exact replay ran over its budget")
+                && s.ends_with("; the box declines"))
+                || (s.starts_with("envelope: the exact replay stopped after")
+                    && s.contains("exceeds 1800 s (the exact route at ")
+                    && s.ends_with("so the box declines"))),
+            "{:?}",
+            capped.stages
+        );
+        assert!(!reconstructed(&capped.stages));
+        assert_equal_values(&exact, &capped.reduction.unwrap());
+        assert!(
+            declined_run.stages.iter().any(|s| (s.starts_with("envelope: target rules by F_p reconstruction declined again:")
+                && s.contains("7200 s, the sanity bound once the exact replay ran over its budget")
+                && s.ends_with("; the box declines"))
+                || (s.starts_with("envelope: the exact replay stopped after") && s.contains("exceeds 7200 s"))),
+            "{:?}",
+            declined_run.stages
+        );
+        assert!(!reconstructed(&declined_run.stages));
+        assert_equal_values(&exact, &declined_run.reduction.unwrap());
+    }
+
+    /// E9a (Fix A): the threads the fit's other work leaves free by the CPU
+    /// it uses price the exact replay a waiting sample waits for (its
+    /// latency and its watch's budget); whether the fit is saturated, and so
+    /// its limit's branch, stays the envelopes' helper count's. D0434's
+    /// 105-master box (E8a): "16 threads free" by the helper count while
+    /// the sample workers kept about 11.5 cores busy.
+    #[test]
+    fn the_cpu_the_fits_other_work_uses_prices_the_exact_replays_latency() {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        let (work, terms) = (15_000_000u64, 1_000_000usize);
+        let insert = terms as f64 * INSERT_PER_TERM;
+        let on = |threads: f64| work as f64 * EXACT_CPU_PER_WORK / (threads * EFFICIENCY).max(1.0) + insert;
+        let free = Cost::new(16, 16, 16, work, 30, terms, 1_000_000_000, 28_000_000_000);
+        let mut busy = free;
+        busy.contended(Some(4));
+        assert!(!busy.saturated());
+        assert!(close(busy.exact_build, free.exact_build) && close(busy.exact_latency, on(4.0)));
+        assert!(close(free.exact_latency, on(16.0)));
+        assert!(close(busy.limit(36, 1e4), free.limit(36, 1e4)));
+        assert_eq!(busy.threads_note(), "16 threads free (4 by the CPU the fit's other work leaves)");
+        assert_eq!(free.threads_note(), "16 threads free");
+        // The watch's budget grows with the latency.
+        let priced = |cost: &Cost| Priced {
+            exact_secs: cost.exact_latency,
+            exact_bytes: 1e9,
+            room: 1e12,
+            work,
+            terms,
+            rows: 4,
+            estimate: None,
+            exact_build: cost.exact_build,
+            downstream: None,
+            weighed_work: work as f64,
+        };
+        assert!(ExactBudget::of(&priced(&busy)).secs > ExactBudget::of(&priced(&free)).secs);
+        // Unmeasured, nothing changes; measured, at least one thread and at
+        // most the fit's workers.
+        let mut same = free;
+        same.contended(None);
+        assert!(close(same.exact_latency, free.exact_latency) && same.cpu_free.is_none());
+        let mut none = free;
+        none.contended(Some(0));
+        assert!(close(none.exact_latency, on(1.0)) && none.cpu_free == Some(1));
+        let mut more = free;
+        more.contended(Some(64));
+        assert!(close(more.exact_latency, on(16.0)) && more.threads_note() == "16 threads free");
+        // A saturated fit's latency: the fewer of the helpers free and the
+        // threads its CPU leaves.
+        let mut saturated = Cost::new(16, 16, 4, work, 30, terms, 1_000_000_000, 28_000_000_000);
+        assert!(saturated.saturated() && close(saturated.exact_latency, on(4.0)));
+        saturated.contended(Some(2));
+        assert!(saturated.saturated() && close(saturated.exact_latency, on(2.0)));
+        assert!(close(saturated.limit(36, 1e4), on(2.0) + saturated.downstream(36, 1e4) / REPLAYS));
+        saturated.contended(Some(8));
+        assert!(close(saturated.exact_latency, on(4.0)));
+        // The threads free by the CPU: the process's threads less the other
+        // threads' cores, at least one, at most the fit's workers; none
+        // unmeasured.
+        let threads = super::super::helper_cap() + 1;
+        super::super::TEST_CPU_BUSY.set(None);
+        assert_eq!(cpu_free_threads(16), None);
+        super::super::TEST_CPU_BUSY.set(Some(threads as f64 - 4.5));
+        assert_eq!(cpu_free_threads(16), Some(4.min(threads)));
+        assert_eq!(cpu_free_threads(2), Some(2.min(threads)));
+        super::super::TEST_CPU_BUSY.set(Some(threads as f64 + 3.0));
+        assert_eq!(cpu_free_threads(16), Some(1));
+        super::super::TEST_CPU_BUSY.set(Some(0.0));
+        assert_eq!(cpu_free_threads(threads + 8), Some(threads));
+        assert_eq!(cpu_free_threads(0), Some(1));
+        super::super::TEST_CPU_BUSY.set(None);
+    }
+
+    /// E9a (Fix A): a reconstruction beside busy other work names the
+    /// threads its CPU leaves, and reconstructs the same rules.
+    #[test]
+    fn a_reconstruction_beside_busy_work_names_the_threads_its_cpu_leaves() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        let threads = super::super::helper_cap() + 1;
+        if threads < 4 {
+            return;
+        }
+        TEST_WORKERS.set(Some(8.min(threads)));
+        super::super::TEST_CPU_BUSY.set(Some(threads as f64 - 2.0));
+        let busy = run(&family, Mode::Force, None, None);
+        super::super::TEST_CPU_BUSY.set(None);
+        TEST_WORKERS.set(None);
+        assert!(reconstructed(&busy.stages), "{:?}", busy.stages);
+        assert_alike(&exact, &busy.reduction.unwrap());
+        let workers = 8.min(threads);
+        let note = format!("; {workers} workers, {workers} threads free (2 by the CPU the fit's other work leaves)");
+        assert!(busy.stages.iter().any(|s| s.contains(&note)), "{note}: {:?}", busy.stages);
+    }
+
+    /// E9a (Fix B): the passes run at once follow the cores a pass that ran
+    /// alone kept busy, where those are fewer than its structural bound.
+    /// D0434's rank-first box (E8a): priced to fill the 16 workers, so its
+    /// passes ran one at a time, at about 2.9 cores beside the fit's busy
+    /// samples (six at once now) and 6 to 7.5 at the top level (two).
+    #[test]
+    fn the_passes_run_at_once_follow_the_cores_a_pass_alone_measured() {
+        assert_eq!(pass_parallelism(16.0, None), 16.0);
+        assert_eq!(pass_parallelism(16.0, Some(2.9)), 2.9);
+        assert_eq!(pass_parallelism(2.0, Some(6.7)), 2.0);
+        assert_eq!(pass_parallelism(16.0, Some(0.3)), 1.0);
+        assert_eq!(pass_parallelism(16.0, Some(f64::NAN)), 16.0);
+        assert_eq!(pass_parallelism(16.0, Some(0.0)), 16.0);
+        assert_eq!(width_of(16, usize::MAX, pass_parallelism(16.0, None)), 1);
+        assert_eq!(width_of(16, usize::MAX, pass_parallelism(16.0, Some(2.9))), 6);
+        assert_eq!(width_of(16, usize::MAX, pass_parallelism(16.0, Some(6.7))), 2);
+        assert_eq!(width_of(16, 3, pass_parallelism(16.0, Some(1.0))), 3);
+        assert_eq!(width_of(64, usize::MAX, 1.0), MAX_WIDTH);
+        assert_eq!(width_of(1, usize::MAX, 0.5), 1);
+        // Each of the passes at once takes its share of the workers: never
+        // more threads than the workers.
+        for workers in 1..=32 {
+            for cores in [1.0, 1.5, 2.9, 6.7, 16.0] {
+                let width = width_of(workers, usize::MAX, pass_parallelism(16.0, Some(cores)));
+                assert!(width >= 1 && width <= workers.max(1) && width * (workers / width).max(1) <= workers.max(1));
+            }
+        }
+        // The cores of solo passes: their CPU over their wall seconds, once
+        // they ran long enough.
+        assert!((solo_cores(0.29, 0.1).unwrap() - 2.9).abs() < 1e-12);
+        assert_eq!(solo_cores(1.0, MEASURED_PROBE_FLOOR / 2.0), None);
+        assert_eq!(solo_cores(0.0, 1.0), None);
+        assert_eq!(solo_cores(f64::INFINITY, 1.0), None);
+        // The thread's CPU clock advances with its work.
+        #[cfg(unix)]
+        {
+            let before = thread_cpu_ns();
+            let until = Instant::now() + Duration::from_millis(20);
+            let mut x = 0u64;
+            while Instant::now() < until {
+                x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
+            assert!(thread_cpu_ns() > before);
+        }
+    }
+
+    /// E9a (Fix B): measured cores of a pass alone show in the probe's stage
+    /// line, and change none of the reconstructed rules.
+    #[test]
+    fn a_probe_names_the_cores_a_pass_alone_kept_busy() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        TEST_WORKERS.set(Some(8));
+        TEST_PASS_CORES.set(Some(3.0));
+        let measured = run(&family, Mode::Force, None, None);
+        TEST_PASS_CORES.set(None);
+        TEST_WORKERS.set(None);
+        assert!(reconstructed(&measured.stages), "{:?}", measured.stages);
+        assert_alike(&exact, &measured.reduction.unwrap());
+        let probe = measured.stages.iter().find(|s| s.contains("F_p reconstruction probe:")).expect("a probe");
+        assert!(probe.contains(", 3.0 cores a pass alone, 1 passes at once of 8 workers"), "{probe}");
     }
 }

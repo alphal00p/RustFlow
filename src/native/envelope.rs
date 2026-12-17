@@ -629,12 +629,19 @@ pub(super) fn rank1_order_key() -> Option<String> {
 /// rank-first state that was a leaf before its dot seeds from the dot
 /// check's own record (as when the two orders' leaves before the check
 /// differ), so that only the rank-first check's record keeps it a master.
+/// `ExactPriced` declines the copy's exact replay on its price (E9a, Fix F),
+/// as an estimate over its limit and a replay over its budget would, as a
+/// box of no formation work (so that the dot check's box, of at least as
+/// many leaves, would decline alike); `ExactPricedHeavy` as a box of more
+/// formation work than any (so that the dot check's box stands).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Rank1Fault {
     Extend,
     Formation,
     Exact,
+    ExactPriced,
+    ExactPricedHeavy,
     Escape,
     EscapeFace,
     EscapeUnchecked,
@@ -1075,6 +1082,114 @@ thread_local! {
 fn helper_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).saturating_sub(1))
+}
+
+/// The threads the process's other work leaves free now by the CPU it uses
+/// (E9a, Fix A), at least one and at most `workers`: the threads this
+/// process may run on ([`helper_cap`] and one) less the cores every other
+/// thread of it ran on over a short window, the calling thread aside. The
+/// envelopes' helper count ([`free_helpers`]) sees only their own
+/// reservations, so it told D0434's 105-master box (E8a) "16 threads free"
+/// while the fit's sample workers kept about 11.5 cores busy and the box's
+/// passes got about 2.9. `None` where the threads' run times cannot be read
+/// (not Linux), or in the tests unless [`TEST_CPU_BUSY`] gives the other
+/// work's cores.
+pub(super) fn cpu_free_threads(workers: usize) -> Option<usize> {
+    let threads = helper_cap() + 1;
+    #[cfg(test)]
+    let busy = TEST_CPU_BUSY.get()?;
+    #[cfg(not(test))]
+    let busy = cpu_meter::busy_others()?;
+    Some(((threads as f64 - busy).floor().max(1.0) as usize).min(workers.max(1)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test switch: the cores the process's other threads keep busy, for
+    /// [`cpu_free_threads`] on this thread.
+    pub(super) static TEST_CPU_BUSY: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The cores this process's other threads run on (E9a, Fix A), from the
+/// run times the kernel keeps per thread (`/proc/self/task/*/schedstat`,
+/// nanoseconds on a CPU).
+#[cfg(not(test))]
+mod cpu_meter {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// The window over which the cores are measured when no recent reading
+    /// is at hand, and how old a reading may be to serve as the window's
+    /// start: an older one would count work that has ended (the caller's
+    /// own helpers of a step before, say).
+    const WINDOW: Duration = Duration::from_millis(25);
+    const FRESH: Duration = Duration::from_secs(1);
+
+    struct Reading {
+        at: Instant,
+        run: HashMap<u64, u64>,
+    }
+
+    static LAST: Mutex<Option<Reading>> = Mutex::new(None);
+
+    /// Every thread's nanoseconds on a CPU, by thread id; `None` where none
+    /// can be read.
+    fn read() -> Option<HashMap<u64, u64>> {
+        let mut run = HashMap::new();
+        for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+            let Some(tid) = entry.file_name().to_str().and_then(|t| t.parse::<u64>().ok()) else { continue };
+            let Ok(text) = std::fs::read_to_string(entry.path().join("schedstat")) else { continue };
+            if let Some(ns) = text.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                run.insert(tid, ns);
+            }
+        }
+        (!run.is_empty()).then_some(run)
+    }
+
+    /// The calling thread's id.
+    fn own_tid() -> Option<u64> {
+        let link = std::fs::read_link("/proc/thread-self").ok()?;
+        link.file_name()?.to_str()?.parse().ok()
+    }
+
+    /// The cores the other threads ran on between two readings.
+    fn between(start: &Reading, end: &Reading, own: Option<u64>) -> f64 {
+        let secs = end.at.duration_since(start.at).as_secs_f64();
+        if secs <= 0.0 {
+            return 0.0;
+        }
+        let ns: u64 = end
+            .run
+            .iter()
+            .filter(|(tid, _)| Some(**tid) != own)
+            .map(|(tid, &ns)| ns.saturating_sub(start.run.get(tid).copied().unwrap_or(ns)))
+            .sum();
+        ns as f64 / 1e9 / secs
+    }
+
+    pub(super) fn busy_others() -> Option<f64> {
+        let own = own_tid();
+        let previous = LAST.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let start = match previous {
+            Some(reading) if reading.at.elapsed() >= WINDOW && reading.at.elapsed() <= FRESH => reading,
+            _ => {
+                let reading = Reading {
+                    at: Instant::now(),
+                    run: read()?,
+                };
+                std::thread::sleep(WINDOW);
+                reading
+            }
+        };
+        let end = Reading {
+            at: Instant::now(),
+            run: read()?,
+        };
+        let busy = between(&start, &end, own);
+        *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some(end);
+        Some(busy)
+    }
 }
 
 /// The helper threads a call with `workers` workers would find free in
@@ -6038,6 +6153,14 @@ pub(super) fn reduce<const N: usize>(
         // the rank-1 check's copy if it was taken. Its formation or replay
         // may decline (a coincidence at the modular point): the dot check's
         // box then stands, as when the copy is not taken (Review D5 L-2).
+        // E9a (Fix F): a copy declined on its price (its reconstruction's
+        // estimate over its limit and its exact replay over its budget or too
+        // large) leaves no dot check box of at least its weighed formation
+        // work and leaves to try: that box would decline alike (D0434's
+        // 105-leaf rank-first box of 236 M work over 47 depths declined, and
+        // its 106-leaf dot check box of 393 M work over 53 depths spent
+        // 294 s more on a probe and an exact replay before it declined too).
+        let mut declined_on_price: Option<(f64, usize, String)> = None;
         let (replayed_box, formed) = loop {
             let base = owned.as_ref().or(shared.as_deref()).expect("a box was eliminated");
             let modular: &IncrementalEnvelope<N> = rank1.as_ref().map_or(base, |copy| &copy.state);
@@ -6052,25 +6175,62 @@ pub(super) fn reduce<const N: usize>(
             if formation.is_ok() && rank1.is_some() && rank1_fault(Rank1Fault::Formation) {
                 formation = Err("a test fault".into());
             }
-            let (step, reason) = match formation {
+            if let (Some((weighed, leaves, reason)), Ok(formation)) = (&declined_on_price, &formation) {
+                let dominated = reconstruct::weighed_work(modular, formation);
+                if dominated >= *weighed && leaf_powers.len() >= *leaves {
+                    emit(format!(
+                        "envelope: the dot check's box ({} leaves, {:.0} M formation work weighed by its depths) is not tried: the rank-first box it would stand for ({leaves} leaves, {:.0} M) declined on its price",
+                        leaf_powers.len(),
+                        dominated / 1e6,
+                        weighed / 1e6
+                    ))?;
+                    return Ok(Outcome::Declined(format!(
+                        "{reason}; the dot check's box of {} leaves and {:.0} M weighed formation work would decline alike",
+                        leaf_powers.len(),
+                        dominated / 1e6
+                    )));
+                }
+            }
+            let (step, reason, priced) = match formation {
                 Ok(formation) => {
                     let formed = started.elapsed();
-                    let mut replay = reconstruct::exact_or_reconstructed(&cx, modular, &formation, &structural, targets, runtime.memory_budget)?;
-                    if replay.is_ok() && rank1.is_some() && rank1_fault(Rank1Fault::Exact) {
-                        replay = Err("a test fault".into());
+                    let mut replay = reconstruct::exact_or_reconstructed_typed(&cx, modular, &formation, &structural, targets, runtime.memory_budget)?;
+                    if replay.is_ok() && rank1.is_some() {
+                        let weighed = match () {
+                            () if rank1_fault(Rank1Fault::ExactPriced) => Some(0.0),
+                            () if rank1_fault(Rank1Fault::ExactPricedHeavy) => Some(f64::MAX),
+                            () => None,
+                        };
+                        if weighed.is_some() || rank1_fault(Rank1Fault::Exact) {
+                            replay = Err(reconstruct::Declined {
+                                reason: "a test fault".into(),
+                                priced: weighed.is_some(),
+                                weighed_work: weighed.or(Some(reconstruct::weighed_work(modular, &formation))),
+                            });
+                        }
                     }
                     match replay {
                         Ok(replayed) => break (replayed, formed),
-                        Err(reason) => ("exact replay", reason),
+                        Err(declined) => (
+                            "exact replay",
+                            declined.reason,
+                            declined.weighed_work.filter(|_| declined.priced),
+                        ),
                     }
                 }
-                Err(reason) => ("formation", reason),
+                Err(reason) => ("formation", reason, None),
             };
             if rank1.take().is_none() {
                 return Ok(Outcome::Declined(reason));
             }
+            if let Some(weighed) = priced {
+                declined_on_price = Some((weighed, leaf_powers.len(), reason.clone()));
+            }
             let note = rank1_note.as_mut().expect("a rank-1 copy has its note");
             let _ = write!(note, ", but its {step} declined ({reason}); the dot check stands");
+            if declined_on_price.is_some() {
+                note.push_str(" where its box is lighter");
+            }
             emit(format!("envelope: {note}"))?;
             leaf_powers = dot_leaves.take().expect("a taken rank-1 copy kept the dot check's leaves");
             rank1_checked = None;
@@ -9690,6 +9850,66 @@ mod tests {
             assert!(round.of(&fake).contains_key(&fake), "{fault:?}: {:?}", round.stages);
             let leaves: Vec<BTreeSet<crate::Integral>> = first.iter().map(|t| round.of(t).into_keys().collect()).collect();
             assert_eq!(&leaves, reference.get_or_insert_with(|| leaves.clone()), "{fault:?}");
+        }
+    }
+
+    /// E9a (Fix F): a rank-1 copy or rank-first elimination whose exact
+    /// replay declined on its price leaves no dot check box of at least its
+    /// leaves and weighed formation work to try: that box would decline
+    /// alike, so the envelope declines at once and the closure reduces the
+    /// targets (D0434's 106-leaf dot check box, E8a, spent 294 s more on a
+    /// probe and an exact replay before it declined too). A dot check box
+    /// of less formation work than the declined copy's still stands, and
+    /// so does one after a decline not on its price (above).
+    #[test]
+    fn a_rank_first_box_declined_on_its_price_skips_the_dot_check_box_it_dominates() {
+        let sunrise = rank1_sunrise();
+        let fake = crate::Integral(vec![3, 1, 1, 0, 0]);
+        let first = [crate::Integral(vec![2, 2, 1, 0, 0]), fake.clone()];
+        for (order, denominator) in [(Rank1Order::RankFirst, 101), (Rank1Order::Standard, 103)] {
+            RANK1_ORDER.set(Some(order));
+            RANK1_FAULT.set(Some(Rank1Fault::ExactPriced));
+            let skipped = envelope_round_at(&sunrise, &first, 0, &Rational::from((1, denominator)));
+            RANK1_FAULT.set(Some(Rank1Fault::ExactPricedHeavy));
+            let stands = envelope_round_at(&sunrise, &first, 0, &Rational::from((1, denominator + 6)));
+            RANK1_FAULT.set(None);
+            RANK1_ORDER.set(None);
+            let line = skipped
+                .stages
+                .iter()
+                .find(|s| s.starts_with("envelope: the dot check's box ("))
+                .unwrap_or_else(|| panic!("{order:?}: {:?}", skipped.stages));
+            assert!(
+                line.contains("M formation work weighed by its depths) is not tried: the rank-first box it would stand for (")
+                    && line.ends_with(" M) declined on its price"),
+                "{line}"
+            );
+            assert!(
+                skipped.stages.iter().any(|s| s.starts_with("envelope declined, the closure reduces the targets:")
+                    && s.contains("a test fault; the dot check's box of ")
+                    && s.contains(" weighed formation work would decline alike")),
+                "{order:?}: {:?}",
+                skipped.stages
+            );
+            assert!(
+                skipped.stages.iter().any(|s| s.ends_with("declined (a test fault); the dot check stands where its box is lighter")),
+                "{order:?}: {:?}",
+                skipped.stages
+            );
+            // The closure reduces the targets.
+            use crate::reduction::ReductionBackend as _;
+            let closure = crate::RustRedBackend::default()
+                .reduce_at_epsilon(&sunrise, &first, &Rational::from((1, denominator)), &crate::RunContext::default())
+                .unwrap();
+            for target in &first {
+                let expected: BTreeMap<crate::Integral, Atom> = closure.expand(target).unwrap().into_iter().collect();
+                assert_eq!(skipped.of(target), expected, "{order:?}: {target:?}");
+            }
+            let note = "taken, but its exact replay declined (a test fault); the dot check stands";
+            assert!(stands.summary().contains(note), "{order:?}: {}", stands.summary());
+            assert!(!stands.stages.iter().any(|s| s.contains("is not tried")), "{order:?}: {:?}", stands.stages);
+            stands.assert_keeps_scalar_boxes();
+            assert!(stands.of(&fake).contains_key(&fake), "{order:?}: {:?}", stands.stages);
         }
     }
 
