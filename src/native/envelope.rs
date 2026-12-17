@@ -687,6 +687,10 @@ thread_local! {
     /// ([`reduce_outliers`]) declines once its rows are eliminated, as one
     /// whose exact replay would not fit in memory does.
     pub(crate) static OUTLIER_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test switch: the leaves of a box's rank outliers' rules outside it
+    /// or on its face are not settled inside it ([`settle_outlier_leaves`])
+    /// and go to the level loop, as before.
+    pub(crate) static OUTLIER_LEAVES_UNSETTLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test record: the seeds of `per_sector` boxes on this thread left out
     /// because the state they extend holds them already.
     pub(crate) static HELD_SEEDS_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -695,6 +699,16 @@ thread_local! {
 #[cfg(test)]
 fn leaf_rectangles_untaken() -> bool {
     LEAF_RECTANGLES_UNTAKEN.get()
+}
+
+#[cfg(test)]
+fn outlier_leaves_unsettled() -> bool {
+    OUTLIER_LEAVES_UNSETTLED.get()
+}
+
+#[cfg(not(test))]
+fn outlier_leaves_unsettled() -> bool {
+    false
 }
 
 #[cfg(not(test))]
@@ -4506,6 +4520,275 @@ fn reduce_outliers<const N: usize>(
     }))
 }
 
+/// The rules of a box with `found` rules (their guards over their own guard
+/// bases) added: a pivot of the box's own rules keeps its rule (both
+/// exact). Sorted by target, as the box's are.
+#[allow(clippy::type_complexity)]
+fn merge_rules<const N: usize>(
+    (rules, rule_guards, guard_bases): (&mut Vec<RawRule<N>>, &mut Vec<Vec<u32>>, &mut Vec<CoefficientPolynomial>),
+    (found, found_guards, found_bases): (Vec<RawRule<N>>, Vec<Vec<u32>>, Vec<CoefficientPolynomial>),
+    orders: &HashMap<[bool; N], IntegralOrder<N>>,
+) {
+    let have: HashSet<[i16; N]> = rules.iter().map(|r| r.target).collect();
+    let offset = guard_bases.len() as u32;
+    guard_bases.extend(found_bases);
+    let mut keyed: Vec<(RawRule<N>, Vec<u32>)> = rules.drain(..).zip(rule_guards.drain(..)).collect();
+    for (rule, guards) in found.into_iter().zip(found_guards) {
+        if !have.contains(&rule.target) {
+            keyed.push((rule, guards.into_iter().map(|g| g + offset).collect()));
+        }
+    }
+    keyed.sort_unstable_by_key(|(r, _)| r.target);
+    (*rules, *rule_guards) = keyed.into_iter().unzip();
+    #[cfg(test)]
+    RULES.with_borrow_mut(|record| {
+        for rule in rules.iter().filter(|r| !have.contains(&r.target)) {
+            let lhs = (rule.target, NativeIntegral::numeric(rule.target).expect("a concrete target"));
+            let descends = rule.rhs.iter().all(|(p, _)| {
+                let rhs = (*p, NativeIntegral::numeric(*p).expect("a concrete integral"));
+                compare(orders, false, &lhs, &rhs) == Ordering::Less
+            });
+            record.push((rule.target.to_vec(), rule.rhs.iter().map(|(p, _)| p.to_vec()).collect(), descends));
+        }
+    });
+    #[cfg(not(test))]
+    let _ = orders;
+}
+
+/// The rounds of own-rank leaf rectangles that settle a rank outlier's
+/// leaves inside its box ([`settle_outlier_leaves`]), as the box's own leaf
+/// rectangles widen it at most `widenings` times.
+const SETTLE_ROUNDS: usize = 3;
+
+/// The rules [`settle_outlier_leaves`] gives the rank outliers' leaves it
+/// settles inside the box.
+struct Settled<const N: usize> {
+    /// The rules of the outliers' leaves they reduce, and of the pivots
+    /// their rows reduce on the way.
+    rules: Vec<RawRule<N>>,
+    guard_bases: Vec<CoefficientPolynomial>,
+    rule_guards: Vec<Vec<u32>>,
+    /// The leaves of the outliers' leaves (those not reduced among them)
+    /// with a nonzero coefficient at the modular point.
+    leaves: Vec<[i16; N]>,
+    /// Leaves of these that are not the box's and that their rectangles
+    /// checked one dot beyond, at their own rank (with `masters`): kept as
+    /// masters as the box's leaf rectangles keep theirs.
+    checked: HashSet<[i16; N]>,
+    note: String,
+}
+
+/// The leaves of the rank outliers' rules ([`reduce_outliers`]) that are
+/// not the box's (`known`), lie outside the box or on its face (`judge`, the
+/// bounds its own leaves are judged by) at most at its rank (`max_rank`) in
+/// a seeded sector (`goal`), settled inside the box (`state`, the outliers'
+/// extension undone) as the box's own leaves are: by own-rank leaf
+/// rectangles ([`leaf_rectangles`]) seeded beside the bounds it holds
+/// (`held`), for up to [`SETTLE_ROUNDS`] rounds while the leaves going to
+/// the level loop get fewer, each round's leaves outside the box or on its
+/// face, not checked, rectangles of their own in the next. The leaves the
+/// rectangles reduce get their rules from the F_p reconstruction or the
+/// exact replay of their structural pivots in the extended box
+/// ([`reconstruct::exact_or_reconstructed`]); the leaves still outside, not
+/// checked, go to the level loop, as before. On `D0434::part0` the outlier
+/// `[1 x 12, 0, -4, 0]` reached 21 leaves that are not the box's, 20 of them
+/// with a dot on 8 and 9 lines: the level loop's sector searches reduced
+/// them onto 109 integrals of 8 lines, 1,007 of 7 and 5,446 visited, with
+/// exact rows over 70 to 129 depths that never finished (E7a). The caller
+/// undoes the rectangles whatever the outcome
+/// ([`IncrementalEnvelope::rollback`]), so that the box kept for later calls
+/// holds none of their rows. `Err` says why nothing was settled: no round
+/// was taken, or the rules' formation or replay declined.
+#[allow(clippy::too_many_arguments)]
+fn settle_outlier_leaves<const N: usize>(
+    cx: &Context<'_, N>,
+    state: &mut IncrementalEnvelope<N>,
+    sectors: &[[bool; N]],
+    judge: &Budgets,
+    held: &Budgets,
+    index_of: &HashMap<[bool; N], usize>,
+    seeded: &[bool],
+    routes: Option<&Routes<'_, N>>,
+    goal: &[[i16; N]],
+    known: &HashSet<[i16; N]>,
+    wanted: &[[i16; N]],
+    max_rank: usize,
+    max_equations: usize,
+    masters: bool,
+    memory_budget: usize,
+) -> Result<std::result::Result<Settled<N>, String>> {
+    let started = Instant::now();
+    let templates = cx.rows.templates.len();
+    let sector_of = |p: &[i16; N]| index_of[&p.map(|n| n > 0)];
+    let routed = |p: &[i16; N]| !seeded[sector_of(p)];
+    // What a leaf rectangle settles: outside the box or on its face, at most
+    // the box's rank, in a seeded sector.
+    let open = |p: &[i16; N]| {
+        let (_, dots, rank) = weight(p);
+        let (d, r) = judge[sector_of(p)];
+        !routed(p) && rank <= max_rank && (dots > d || rank > r || (d > 0 && dots == d) || (r > 0 && rank == r))
+    };
+    let previous: Vec<Option<(usize, usize)>> = held.iter().map(|b| Some(*b)).collect();
+    // The leaves the rectangles are seeded for, growing round by round.
+    let mut seeded_for: BTreeSet<[i16; N]> = goal.iter().copied().filter(|p| open(p)).collect();
+    // The goal's leaves so far, those checked by their rectangles, and how
+    // many of them would go to the level loop.
+    let mut now: BTreeSet<[i16; N]> = goal.iter().copied().collect();
+    let mut checked: HashSet<[i16; N]> = HashSet::new();
+    let mut level = now.iter().filter(|p| !known.contains(*p)).count();
+    let mut notes: Vec<String> = Vec::new();
+    let (mut taken, mut added) = (0usize, 0usize);
+    for round in 1..=SETTLE_ROUNDS {
+        if seeded_for.is_empty() {
+            break;
+        }
+        let rectangles = leaf_rectangles(sectors, judge, index_of, seeded_for.iter(), routes);
+        let bounds: Budgets = rectangles.iter().zip(held).map(|(r, b)| r.unwrap_or(*b)).collect();
+        let have: HashSet<&[i16; N]> = state.seeds.iter().collect();
+        let extra: Vec<[i16; N]> = seeds(sectors, &bounds, Some(&previous), seeded)
+            .into_iter()
+            .filter(|s| !have.contains(s))
+            .collect();
+        drop(have);
+        if extra.is_empty() {
+            notes.push(format!("round {round}: no new seeds"));
+            break;
+        }
+        let count = extra.len();
+        let grown = rectangles.iter().filter(|r| r.is_some()).count();
+        let equations = (state.seeds.len() + count) * templates;
+        if equations > max_equations {
+            notes.push(format!(
+                "round {round}: {count} seeds in {grown} sectors, {equations} equations, above max_equations = {max_equations}"
+            ));
+            break;
+        }
+        let mark = state.mark();
+        let begun = Instant::now();
+        if let Err(reason) = state.extend(cx, extra, wanted)? {
+            state.rollback(mark);
+            notes.push(format!("round {round}: {count} seeds in {grown} sectors declined ({reason})"));
+            break;
+        }
+        // The goal's leaves in the extended box (a goal leaf no row
+        // reaches is its own).
+        let mut acc = Accumulator::new(state.unknowns());
+        let mut after: BTreeSet<[i16; N]> = BTreeSet::new();
+        for g in goal {
+            match state.ids.get(g) {
+                Some(&id) => after.extend(state.expand(&mut acc, id).into_iter().map(|(l, _)| state.keys[l as usize])),
+                None => {
+                    after.insert(*g);
+                }
+            }
+        }
+        // Checked: a leaf before this round's rectangles (or checked by an
+        // earlier one) that is still a leaf, inside its sector's rectangle
+        // and off its faces: one dot beyond it at its own rank holds no row
+        // that reduces it (as the box's leaf rectangles check theirs).
+        let here: HashSet<[i16; N]> = if masters {
+            after
+                .iter()
+                .filter(|p| !known.contains(*p) && !routed(p))
+                .filter(|p| {
+                    checked.contains(*p)
+                        || (now.contains(*p)
+                            && rectangles[sector_of(p)].is_some_and(|rectangle| settled(p, rectangle, false, None)))
+                })
+                .copied()
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let to_level = after.iter().filter(|p| !known.contains(*p) && !here.contains(*p)).count();
+        let text = format!(
+            "round {round}: {count} seeds in {grown} sectors, {equations} equations, {:.1} s; {level} -> {to_level} leaves for the level loop, {} checked by their rectangles",
+            begun.elapsed().as_secs_f64(),
+            here.len()
+        );
+        if to_level >= level {
+            state.rollback(mark);
+            notes.push(format!("{text}, undone"));
+            break;
+        }
+        notes.push(text);
+        taken += 1;
+        added += count;
+        level = to_level;
+        now = after;
+        checked = here;
+        // The next round's rectangles: those of the leaves still going to
+        // the level loop outside the box or on its face.
+        let before = seeded_for.len();
+        seeded_for.extend(now.iter().filter(|p| !known.contains(*p) && !checked.contains(*p) && open(p)).copied());
+        if seeded_for.len() == before {
+            break;
+        }
+    }
+    if taken == 0 {
+        return Ok(Err(notes.join("; ")));
+    }
+    let reduced: Vec<[i16; N]> = goal
+        .iter()
+        .filter(|g| state.ids.get(*g).is_some_and(|&id| state.table.has(id)))
+        .copied()
+        .collect();
+    let (mut rules, mut rule_guards, mut guard_bases) = (Vec::new(), Vec::new(), Vec::new());
+    let mut how = String::from("no rules");
+    if !reduced.is_empty() {
+        let structural = state.structural(&reduced);
+        let formation = match state.formation(cx, &structural)? {
+            Ok(formation) => formation,
+            Err(reason) => return Ok(Err(format!("{}; its formation declined ({reason})", notes.join("; ")))),
+        };
+        let replayed = match reconstruct::exact_or_reconstructed(cx, state, &formation, &structural, &reduced, memory_budget)? {
+            Ok(replayed) => replayed,
+            Err(reason) => return Ok(Err(format!("{}; {reason}", notes.join("; ")))),
+        };
+        let Replayed {
+            pivots,
+            guard_bases: bases,
+            rows,
+            depths,
+            reconstructed,
+            ..
+        } = replayed;
+        guard_bases = bases;
+        for (lead, (row, guards)) in pivots {
+            rules.push(RawRule {
+                target: state.keys[lead as usize],
+                rhs: row.into_iter().skip(1).map(|(id, c)| (state.keys[id as usize], -c)).collect(),
+            });
+            rule_guards.push(guards);
+        }
+        how = format!(
+            "{} rules {} ({rows} rows, {depths} depths)",
+            rules.len(),
+            match &reconstructed {
+                Some(how) => format!("by F_p reconstruction ({how})"),
+                None => "from exact rows".to_string(),
+            }
+        );
+    }
+    let note = format!(
+        "the outliers' {} leaves outside the box or on its face settled inside it by leaf rectangles at their own rank ({}; {taken} rounds, {added} seeds, {} rows): {} of them reduced, {how}; {} leaves not the box's checked by their rectangles, {level} go to the level loop; {:.1} s in all",
+        goal.len(),
+        notes.join("; "),
+        state.rows,
+        reduced.len(),
+        checked.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(Ok(Settled {
+        rules,
+        guard_bases,
+        rule_guards,
+        leaves: now.into_iter().collect(),
+        checked,
+        note,
+    }))
+}
+
 /// Reduce `targets` (concrete, in nonzero sectors) over the seed envelope of
 /// `options`. `orders` holds the order of every sector in `sectors`. With
 /// `routes` (a symmetry-routed box), `sectors` holds the routed sectors'
@@ -5763,7 +6046,7 @@ pub(super) fn reduce<const N: usize>(
         // Inside this box, and with `masters` a leaf of the box before its
         // check as well; or, the check not taken, the leaves before it that
         // it verified.
-        let interior: Vec<[i16; N]> = match &verified {
+        let mut interior: Vec<[i16; N]> = match &verified {
             Some(masters) => leaf_powers.iter().filter(|p| masters.contains(*p)).copied().collect(),
             None => leaf_powers
                 .iter()
@@ -5901,30 +6184,11 @@ pub(super) fn reduce<const N: usize>(
             state.rollback(mark);
             match found? {
                 Ok(found) => {
-                    let have: HashSet<[i16; N]> = rules.iter().map(|r| r.target).collect();
-                    let offset = guard_bases.len() as u32;
-                    guard_bases.extend(found.guard_bases);
-                    let mut keyed: Vec<(RawRule<N>, Vec<u32>)> = rules.drain(..).zip(rule_guards.drain(..)).collect();
-                    for (rule, guards) in found.rules.into_iter().zip(found.rule_guards) {
-                        // A pivot of the box's own rules keeps its rule
-                        // (both exact).
-                        if !have.contains(&rule.target) {
-                            keyed.push((rule, guards.into_iter().map(|g| g + offset).collect()));
-                        }
-                    }
-                    keyed.sort_unstable_by_key(|(r, _)| r.target);
-                    (rules, rule_guards) = keyed.into_iter().unzip();
-                    #[cfg(test)]
-                    RULES.with_borrow_mut(|record| {
-                        for rule in rules.iter().filter(|r| !have.contains(&r.target)) {
-                            let lhs = (rule.target, NativeIntegral::numeric(rule.target).expect("a concrete target"));
-                            let descends = rule.rhs.iter().all(|(p, _)| {
-                                let rhs = (*p, NativeIntegral::numeric(*p).expect("a concrete integral"));
-                                compare(orders, false, &lhs, &rhs) == Ordering::Less
-                            });
-                            record.push((rule.target.to_vec(), rule.rhs.iter().map(|(p, _)| p.to_vec()).collect(), descends));
-                        }
-                    });
+                    merge_rules(
+                        (&mut rules, &mut rule_guards, &mut guard_bases),
+                        (found.rules, found.rule_guards, found.guard_bases),
+                        orders,
+                    );
                     let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
                     let outside: Vec<[i16; N]> = found.leaves.iter().filter(|l| !known.contains(*l)).copied().collect();
                     leaf_powers.extend(&outside);
@@ -5932,6 +6196,77 @@ pub(super) fn reduce<const N: usize>(
                     let note = format!("{}, {} of them not the box's", found.note, outside.len());
                     emit(format!("envelope: {note}{}", weight_histogram(&outside)))?;
                     let _ = write!(summary, "; {note}");
+                    // The outlier's leaves outside the box or on its face, at
+                    // most its rank, are settled inside the box by leaf
+                    // rectangles of their own ([`settle_outlier_leaves`]),
+                    // judged by the bounds its own leaves are, instead of the
+                    // level loop's sector searches.
+                    let judge: &Budgets = match (&verified, &pre_check) {
+                        (Some(_), Some(pre)) => &pre.budgets,
+                        _ => &budgets,
+                    };
+                    let goal: Vec<[i16; N]> = outside
+                        .iter()
+                        .filter(|p| !routed_leaf(p) && weight(p).2 <= seed_rank && (beyond_in(judge, p) || on_face(judge, p)))
+                        .copied()
+                        .collect();
+                    if !goal.is_empty() && !outlier_leaves_unsettled() {
+                        let mark = state.mark();
+                        let settling = settle_outlier_leaves(
+                            &cx,
+                            state,
+                            sectors,
+                            judge,
+                            &held,
+                            &index_of,
+                            &seeded,
+                            routes,
+                            &goal,
+                            &known,
+                            &wanted,
+                            seed_rank,
+                            options.max_equations,
+                            options.masters,
+                            runtime.memory_budget,
+                        );
+                        state.rollback(mark);
+                        match settling? {
+                            Ok(settled) => {
+                                // Every pivot the rules reduce: the outliers'
+                                // leaves, and any leaf of the box their rows
+                                // reduce on the way (exact, below it in the
+                                // order), which is then neither a leaf nor a
+                                // presumed master.
+                                let ruled: HashSet<[i16; N]> = settled.rules.iter().map(|r| r.target).collect();
+                                merge_rules(
+                                    (&mut rules, &mut rule_guards, &mut guard_bases),
+                                    (settled.rules, settled.rule_guards, settled.guard_bases),
+                                    orders,
+                                );
+                                leaf_powers.retain(|p| !ruled.contains(p));
+                                interior.retain(|p| !ruled.contains(p));
+                                let have: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
+                                leaf_powers.extend(settled.leaves.iter().filter(|p| !have.contains(*p)));
+                                if options.masters {
+                                    interior.extend(settled.checked.iter().filter(|p| !ruled.contains(*p)).copied());
+                                }
+                                let level: Vec<[i16; N]> = settled
+                                    .leaves
+                                    .iter()
+                                    .filter(|p| !known.contains(*p) && !settled.checked.contains(*p))
+                                    .copied()
+                                    .collect();
+                                emit(format!("envelope: {}{}", settled.note, weight_histogram(&level)))?;
+                                let _ = write!(summary, "; {}", settled.note);
+                            }
+                            Err(reason) => {
+                                emit(format!(
+                                    "envelope: the outliers' {} leaves outside the box or on its face are not settled inside it ({reason}); they go to the level loop",
+                                    goal.len()
+                                ))?;
+                            }
+                        }
+                    }
                 }
                 Err(reason) => {
                     emit(format!(
@@ -8434,6 +8769,89 @@ mod tests {
             assert!(!passes.batches.iter().any(holds), "workers={workers}: {:?}", passes.batches);
             assert_eq!(passes.parametric, 0, "workers={workers}: {passes:?}");
             assert_reduces_like(&reference, &taken, &targets);
+        }
+    }
+
+    /// Fix 1 (D0434): the leaves a rank outlier's rule reaches outside its
+    /// box or on its face, at most at the box's rank, are settled inside the
+    /// box by leaf rectangles at their own rank ([`settle_outlier_leaves`])
+    /// before the level loop gets them. On the two massive sunrises the
+    /// outlier `[1, 1, 1, -2, -2]` beside `[1, 1, 1, 0, 0]` (a box of rank 0
+    /// and one dot) reaches six leaves that are not the box's, three of them
+    /// outside it or on its face at rank 0: the sunrises' masters there,
+    /// which no rectangle reduces. Their rectangles check them one dot beyond,
+    /// at their own rank, so with `masters` all three are kept as masters
+    /// without a sector search and none goes to the level loop to be
+    /// searched; with the test switch [`OUTLIER_LEAVES_UNSETTLED`] they go to
+    /// the level loop as before. Without `masters` nothing is checked, the
+    /// round leaves as many leaves to the level loop and is undone. The box
+    /// offered for keeping is the same with and without the rectangles (they
+    /// are undone before it is kept), and every call reduces as the closure
+    /// does: no leaf is kept as a master unchecked.
+    #[test]
+    fn an_outliers_leaves_at_the_box_rank_are_settled_inside_the_box() {
+        use crate::Integral;
+        let targets = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -2, -2])];
+        let options = |widenings: u8, masters: bool| EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings,
+            max_equations: 3_000_000,
+            per_sector: true,
+            outlier_targets: 8,
+            outlier_equations: 0,
+            masters,
+            ..Default::default()
+        };
+        let kept = |round: &Round| {
+            round
+                .stages
+                .iter()
+                .filter_map(|s| s.strip_prefix("envelope: ")?.split_once(" leaves inside its box kept as masters")?.0.parse::<usize>().ok())
+                .sum::<usize>()
+        };
+        let settled_line = |round: &Round| {
+            round
+                .stages
+                .iter()
+                .find(|s| s.starts_with("envelope: the outliers' 3 leaves outside the box or on its face settled inside it by leaf rectangles at their own rank ("))
+                .cloned()
+        };
+        let reached = "6 of them not the box's; outside by (lines, dots, rank): (2, 0, 0) x 3, (3, 1, 0) x 3";
+        for (f, family) in [level_sunrise(), rank1_sunrise()].iter().enumerate() {
+            for (w, widenings) in [0u8, 2].into_iter().enumerate() {
+                let at = |k: i64| Rational::from((1, 7101 + 40 * f as i64 + 8 * w as i64 + k));
+                let settled = targets_round(family, &targets, &at(0), options(widenings, true));
+                let line = settled_line(&settled).unwrap_or_else(|| panic!("f={f} w={widenings}: {:?}", settled.stages));
+                assert!(
+                    line.contains("round 1: ")
+                        && line.contains("3 -> 0 leaves for the level loop, 3 checked by their rectangles")
+                        && line.contains("): 0 of them reduced, no rules; 3 leaves not the box's checked by their rectangles, 0 go to the level loop; "),
+                    "{line}"
+                );
+                assert!(settled.stages.iter().any(|s| s.starts_with("envelope: 1 of 1 outliers reduced over an extension") && s.ends_with(reached)), "{:?}", settled.stages);
+                assert!(settled.summary().contains("; the outliers' 3 leaves outside the box or on its face settled inside it "), "{}", settled.summary());
+                // As before: the leaves go to the level loop.
+                OUTLIER_LEAVES_UNSETTLED.set(true);
+                let unsettled = targets_round(family, &targets, &at(1), options(widenings, true));
+                OUTLIER_LEAVES_UNSETTLED.set(false);
+                assert_eq!(settled_line(&unsettled), None, "f={f} w={widenings}");
+                assert!(!unsettled.stages.iter().any(|s| s.contains("settled inside it")), "{:?}", unsettled.stages);
+                assert_eq!(kept(&settled), kept(&unsettled) + 3, "{:?} against {:?}", settled.stages, unsettled.stages);
+                assert_eq!(settled.stored, unsettled.stored, "f={f} w={widenings}");
+                // Without `masters`: nothing checked, the round undone.
+                let bare = targets_round(family, &targets, &at(2), options(widenings, false));
+                let declined = bare
+                    .stages
+                    .iter()
+                    .find(|s| s.starts_with("envelope: the outliers' 3 leaves outside the box or on its face are not settled inside it ("))
+                    .unwrap_or_else(|| panic!("f={f} w={widenings}: {:?}", bare.stages));
+                assert!(
+                    declined.contains("3 -> 3 leaves for the level loop, 0 checked by their rectangles, undone)") && declined.ends_with("; they go to the level loop"),
+                    "{declined}"
+                );
+                assert_eq!(kept(&bare), 0);
+            }
         }
     }
 

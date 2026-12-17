@@ -349,7 +349,8 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   (`reconstruct::exact_or_reconstructed`, which declines an exact replay that
   would not fit in memory), are merged with the box's (a pivot of the box
   keeps the box's rule), and their leaves outside the box's join the call's
-  leaves for the level loop. The extension is undone whatever its outcome
+  leaves for the level loop, once those outside the box or on its face at
+  most at its rank have been settled inside it (below). The extension is undone whatever its outcome
   (`IncrementalEnvelope::mark`, `rollback`), so the box kept for later calls
   holds none of its higher-rank rows; a declined extension (above
   `max_equations`, rows leaving the sectors, no outlier leading a pivot at
@@ -368,6 +369,42 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   (...) (F rows, D depths), L leaves, T s in all, O of them not the box's;
   outside by (lines, dots, rank): ...` or `envelope: the outliers' extension
   of the box declined (<why>); N targets of rank R and more go to the level
+  loop`.
+
+  The outliers' leaves that are not the box's, at most at its rank, outside
+  it or on its face (judged by the bounds the box's own leaves are judged
+  by), in seeded sectors, are then settled inside the box, as its own leaves
+  are (`settle_outlier_leaves`), before the level loop gets them. Once the
+  outliers' extension is undone, the box (its own state: on `D0434` part0
+  430,500 rows, not the extension's 657,380) takes own-rank leaf rectangles
+  of those leaves (`leaf_rectangles`, E6.4a), seeded beside the bounds it
+  holds, for up to three rounds (`SETTLE_ROUNDS`) within `max_equations`,
+  each round taken only if fewer leaves then go to the level loop (else
+  undone); a round's leaves still outside, not checked, take rectangles of
+  their own in the next. The leaves the rectangles reduce get their rules
+  from the F_p reconstruction or the exact replay of the extended box
+  (`reconstruct::exact_or_reconstructed`), merged with the box's (the box's
+  rule wins on a shared pivot); a pivot these rules reduce, a leaf of the
+  box among them, is then neither a leaf nor a presumed master. With
+  `masters`, a leaf not the box's that its rectangle checked one dot beyond
+  at its own rank is kept as a master without a sector search, as the box's
+  leaf rectangles keep theirs; no leaf is kept unchecked. The rectangles are
+  undone before the box is kept. On the level sunrises the outlier
+  `[1, 1, 1, -2, -2]` beside `[1, 1, 1, 0, 0]` reaches three such leaves,
+  the sunrises' masters there, all checked and kept (test
+  `an_outliers_leaves_at_the_box_rank_are_settled_inside_the_box`). On
+  `D0434` part0 the outlier reached 21 leaves outside the box's 19, 20 of
+  them with a dot on 8 and 9 lines, and the level loop's sector searches
+  reduced them onto 109 integrals of 8 lines, 1,007 of 7 and 3,753 to 5,446
+  visited, with exact rows over 70 to 129 depths that did not finish in
+  2,400 s (E7a). The call prints `envelope: the outliers' N leaves outside
+  the box or on its face settled inside it by leaf rectangles at their own
+  rank (round 1: S seeds in K sectors, E equations, T s; A -> B leaves for
+  the level loop, C checked by their rectangles; ...; R rounds, S seeds, R'
+  rows): Q of them reduced, <rules>; C leaves not the box's checked by their
+  rectangles, B go to the level loop; T s in all` and a histogram of the
+  leaves going on, or `envelope: the outliers' N leaves outside the box or
+  on its face are not settled inside it (<why>); they go to the level
   loop`.
 
   E7.4's size probe on `D0434` part0 (4 workers, the box at dots <= 0,
