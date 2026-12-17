@@ -1957,7 +1957,8 @@ impl PreparedFlow {
         // The endpoint basis at more bits, built only if a divergent bucket
         // fails at `pt`: an analytically zero basis entry shrinks with the
         // precision, a genuine pole does not. Refinement `n` (1 or 2, the
-        // second only if the first did not settle a bucket) is at
+        // second only for a bucket the first changed by more than a factor
+        // of two without settling it) is at
         // `pt + n max(pt / 2, 64)` bits, on the MPFR sums: an analytically
         // zero entry is an exact zero there or a residual that shrinks with
         // the precision (`frobenius::PreparedFrobenius::evaluate_refined`).

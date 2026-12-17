@@ -119,8 +119,8 @@ steadily with the precision: its 109-master single-mass flow had one of
 1.5e-458 at 518 bits and 9.0e-477 at 777, 60 bits less where the check asks
 for 129. The refined bases therefore take the MPFR sums, on which that entry
 was 2.2e-693 at 777 bits; the endpoint basis at `pt` keeps the fixed-width
-sums. A bucket that more than doubled on the first refinement, still within
-the ceiling, is projected once more at
+sums. A bucket that the first refinement changed by more than a factor of
+two without settling it, still within the ceiling, is projected once more at
 `pt + 2 max(pt / 2, 64)` bits and is zero if it shrank by at least half the
 bits added between the two refinements. A genuine entry is the same at every
 precision and passes neither. Before, those buckets took a retry at 108 to

@@ -1480,13 +1480,13 @@ struct BucketSums {
 /// 9.0e-477 at 777, both on the fixed-width sums: 60 bits less, not the 129
 /// the check asks. The refined bases take the MPFR sums
 /// (`PreparedFrobenius::evaluate_refined`), whose residuals shrink with the
-/// precision (2.2e-693 at 777 bits there). A bucket that more than doubled
-/// on the first refinement, still within the ceiling, is projected once more
-/// on the second, and is zero if it shrank by at least half the bits added
-/// between the two refinements. A genuine entry is the same at every
-/// precision and passes neither; one the transport precision resolved
-/// changes by far less than a factor of two, so it never builds the second
-/// refinement.
+/// precision (2.2e-693 at 777 bits there). A bucket that the first
+/// refinement changed by more than a factor of two without settling it,
+/// still within the ceiling, is projected once more on the second, and is
+/// zero if it shrank by at least half the bits added between the two
+/// refinements. A genuine entry is the same at every precision and passes
+/// neither; one the transport precision resolved changes by far less than a
+/// factor of two, so it never builds the second refinement.
 ///
 /// A bucket above the ceiling or a genuine pole (a nonzero entry, or a tiny
 /// nonzero constant) does not pass and is classified as before. Every
@@ -1663,11 +1663,13 @@ pub(crate) fn project_limit_terms_at_accuracy(
                     if shrank(&norm, p.bits, fine, *bits) {
                         continue;
                     }
-                    // More than doubled on the first refinement: the
-                    // rounding at `p` was below its precision's. Judge the
-                    // shrink between the two refinements instead.
+                    // Changed by more than a factor of two on the first
+                    // refinement, yet not shrunk by half its bits: the
+                    // rounding at `p` was not about its precision's. Judge
+                    // the shrink between the two refinements instead.
                     let fine = fine.map_or_else(|| p.real(0), |v| p.norm(v));
-                    if fine > norm.clone() * &p.real(2) && fine <= ceiling {
+                    let two = p.real(2);
+                    if (fine > norm.clone() * &two || fine.clone() * &two < norm) && fine <= ceiling {
                         if further_terms.is_none() {
                             further_terms = Some(refined_sums(refine(2)?, *bits)?);
                         }

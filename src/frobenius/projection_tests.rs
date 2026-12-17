@@ -493,6 +493,113 @@ fn a_rounding_below_its_precision_is_judged_between_two_refinements() -> Result<
     Ok(())
 }
 
+/// D2603's 109-master single-mass flow: an analytically zero entry at about
+/// the cube of its precision's rounding (1.5e-458 at 518 bits) that the
+/// first refinement shrank by 60 bits, not the half of its added bits the
+/// check asks (9.0e-477 at 777 on the fixed-width sums). A bucket the first
+/// refinement changed by more than a factor of two either way is judged
+/// between the two refinements: zero if it shrank by at least half the bits
+/// added between them, a divergence if the second left it as it was. One
+/// the first refinement left within a factor of two never asks for the
+/// second.
+#[test]
+fn a_bucket_the_first_refinement_shrank_too_little_is_judged_between_two_refinements() -> Result<()> {
+    let eta = symbol!("projection_partly_refined_tests::eta");
+    let basis_at = |p: Precision, entry: C| FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(-1),
+                coefficients: vec![
+                    vec![vec![p.zero(), p.zero()]],
+                    vec![vec![entry, p.i(3)]],
+                    vec![vec![p.zero(), p.i(7)]],
+                ],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.zero(), p.i(1)]], vec![vec![p.zero(), p.zero()]]],
+            },
+        ],
+    };
+    // Summands of size 10^8 cancelled to `2^-bits` of them.
+    let rounding = |p: Precision, bits: u32| {
+        C::new(
+            p.powi(&p.i(2), -i64::from(bits)).re * p.powi(&p.i(10), 8).re,
+            p.real(0),
+        )
+    };
+    let p = Precision::decimal(150)?;
+    let first = Precision {
+        bits: p.bits + p.bits / 2,
+    };
+    let second = Precision {
+        bits: p.bits + 2 * (p.bits / 2),
+    };
+    // At `p`, the cube of its rounding; 60 bits less on the first
+    // refinement, the square of its rounding on the second.
+    let basis = basis_at(p, rounding(p, 3 * p.bits));
+    let once = basis_at(first, rounding(first, 3 * p.bits + 60));
+    let twice = basis_at(second, rounding(second, 2 * second.bits));
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
+    let constants = [C::new(p.powi(&p.i(10), 7).re, p.real(0)), p.i(1)];
+    let project = |refined: Option<RefinedBasis<'_>>| {
+        project_limit_terms(
+            &basis,
+            &constants,
+            Some(&constants),
+            &weights,
+            symbol!("projection_partly_refined_tests::eps"),
+            eta,
+            &ahash::HashMap::default(),
+            50,
+            refined,
+        )
+    };
+    let divergent = |limit: &ProjectedLimit| {
+        limit
+            .divergences
+            .iter()
+            .any(|d| d.bucket.0 == Rational::from(-1))
+    };
+    // The first refinement alone: 60 bits are not half of its added bits.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let first_only = |level: u32| -> Result<&FrobeniusBasis> {
+        asked.borrow_mut().push(level);
+        Ok(&once)
+    };
+    assert!(divergent(&project(Some(&first_only))?));
+    assert_eq!(*asked.borrow(), vec![1, 2]);
+    // Both refinements: it shrank by far more than half the bits between them.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let both = |level: u32| -> Result<&FrobeniusBasis> {
+        asked.borrow_mut().push(level);
+        Ok(if level == 1 { &once } else { &twice })
+    };
+    let refined = project(Some(&both))?;
+    assert!(refined.divergences.is_empty(), "{:?}", refined.divergences);
+    assert!(p.close(&refined.value, &p.i(30_000_001), 100));
+    assert_eq!(*asked.borrow(), vec![1, 2]);
+    // A second refinement that leaves it as it was: still divergent.
+    let steady = basis_at(second, rounding(second, 3 * p.bits + 60));
+    let unchanged = |level: u32| -> Result<&FrobeniusBasis> { Ok(if level == 1 { &once } else { &steady }) };
+    assert!(divergent(&project(Some(&unchanged))?));
+    // One the first refinement shrank by less than a factor of two (by a
+    // third) never asks for the second, and stays divergent.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let little = basis_at(
+        first,
+        C::new(rounding(first, 3 * p.bits).re * first.real(2) / first.real(3), first.real(0)),
+    );
+    let slight = |level: u32| -> Result<&FrobeniusBasis> {
+        asked.borrow_mut().push(level);
+        Ok(if level == 1 { &little } else { &twice })
+    };
+    assert!(divergent(&project(Some(&slight))?));
+    assert_eq!(*asked.borrow(), vec![1]);
+    Ok(())
+}
+
 /// Every failing divergent bucket of a target is reported, so an earlier
 /// ambiguous bucket at a deeper pole never hides a later genuine pole.
 #[test]
