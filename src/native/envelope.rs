@@ -3589,6 +3589,54 @@ fn replay_counted<T: Send + Sync, U: Send>(
         .collect()))
 }
 
+/// A formed exact row, and the bytes of its values that the replay's watch
+/// ([`reconstruct::Watch`]) counts while it lives (none unwatched).
+struct Formed<'w> {
+    row: Vec<(u32, Exact)>,
+    bytes: usize,
+    watch: Option<&'w reconstruct::Watch>,
+}
+
+impl Drop for Formed<'_> {
+    fn drop(&mut self) {
+        if let Some(watch) = self.watch {
+            watch.release(self.bytes);
+        }
+    }
+}
+
+/// The heap bytes of a polynomial's terms: its coefficients and exponents,
+/// and the limbs of its multi-precision coefficients.
+fn polynomial_bytes(p: &CoefficientPolynomial) -> usize {
+    let large: usize = p
+        .coefficients
+        .iter()
+        .filter(|c| matches!(c, Integer::Large(_)))
+        .map(|c| c.significant_bits().div_ceil(8) as usize + 16)
+        .sum();
+    p.coefficients.capacity() * std::mem::size_of::<Integer>() + p.exponents.capacity() * std::mem::size_of::<u16>() + large
+}
+
+/// The heap bytes of an exact row's values (factorized rational functions):
+/// what an exact replay's watch counts for it.
+fn exact_row_bytes(row: &[(u32, Exact)]) -> usize {
+    row.iter()
+        .map(|(_, c)| {
+            let c = c.as_rational();
+            std::mem::size_of::<(u32, Exact)>()
+                + polynomial_bytes(&c.numerator)
+                + c.denominators.iter().map(|(base, _)| polynomial_bytes(base) + 16).sum::<usize>()
+        })
+        .sum()
+}
+
+/// The heap bytes of a canonical row's values (rational functions).
+fn canonical_row_bytes(row: &[(u32, Coefficient)]) -> usize {
+    row.iter()
+        .map(|(_, c)| std::mem::size_of::<(u32, Coefficient)>() + polynomial_bytes(&c.numerator) + polynomial_bytes(&c.denominator))
+        .sum()
+}
+
 /// The exact pivots of the `structural` columns and every pivot forming them
 /// needs, eliminated over rational functions of the parameters (factorized
 /// denominators, [`form_exact`]) along their modular formation ([`replay_counted`]:
@@ -3597,12 +3645,18 @@ fn replay_counted<T: Send + Sync, U: Send>(
 /// first disagreement with the modular rows, the one a replay depth by depth
 /// meets first. Returns the structural exact pivots and how many rows were
 /// replayed, at how many formation depths.
-fn exact_pivots<const N: usize>(
+///
+/// A `watch` ([`reconstruct::Watch`]) is told of every formation's work and
+/// of the bytes its values hold while they live, and checked wherever the
+/// replay checks for cancellation: a replay over its budget fails there with
+/// the watch's error ([`reconstruct::Watch::tripped`] says why).
+fn exact_pivots<'w, const N: usize>(
     cx: &Context<'_, N>,
     state: &IncrementalEnvelope<N>,
     formation: &BTreeMap<u32, Vec<u32>>,
     structural: &[bool],
     collect_guards: bool,
+    watch: Option<&'w reconstruct::Watch>,
 ) -> Result<std::result::Result<Replayed, String>> {
     let exact = ExactRows::new(cx.sources, &state.parameters);
     let zero = &cx.rows.zero;
@@ -3610,18 +3664,22 @@ fn exact_pivots<const N: usize>(
     leads.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
     // A formation's work: the entries of the pivots it meets and of its own.
     let entries = |lead: u32| state.table.get(lead).map_or(1, |(columns, _)| columns.len() as u64);
-    let schedule = Schedule::new(leads, formation, |lead| {
-        formation[&lead].iter().map(|&used| entries(used)).sum::<u64>() + entries(lead)
-    });
+    let work = |lead: u32| formation[&lead].iter().map(|&used| entries(used)).sum::<u64>() + entries(lead);
+    let schedule = Schedule::new(leads, formation, work);
     let keep: Vec<bool> = schedule.leads.iter().map(|&lead| structural[lead as usize]).collect();
     // Only these parts of the context are shared with the workers.
-    let (check, routes) = (cx.check, cx.routes);
-    // Each row checks for cancellation as it starts and every 64
-    // subtractions: a long exact formation can run for minutes (D2302).
-    let form = |k: usize,
-                used: &[&Vec<(u32, Exact)>],
-                spread: Parallel<'_>|
-     -> Result<std::result::Result<Vec<(u32, Exact)>, String>> {
+    let (cancelled, routes, stage) = (cx.check, cx.routes, cx.stage);
+    // Each row checks for cancellation (and its watch) as it starts and
+    // every 64 subtractions: a long exact formation can run for minutes
+    // (D2302).
+    let check = &|| -> Result<()> {
+        cancelled()?;
+        match watch {
+            Some(watch) => watch.check(stage),
+            None => Ok(()),
+        }
+    };
+    let form = |k: usize, used: &[&Formed<'w>], spread: Parallel<'_>| -> Result<std::result::Result<Formed<'w>, String>> {
         check()?;
         let lead = schedule.leads[k];
         let (seed, template) = state.origin[lead as usize];
@@ -3633,28 +3691,42 @@ fn exact_pivots<const N: usize>(
         } else {
             exact.row(&state.ids, zero, &state.seeds[seed as usize], usize::from(template))
         };
-        match row {
+        let used: Vec<&Vec<(u32, Exact)>> = used.iter().map(|formed| &formed.row).collect();
+        let formed = match row {
             Ok(row) => form_exact(
                 &exact.field,
                 row,
-                used,
+                &used,
                 lead,
                 state.table.get(lead).expect("modular pivot"),
                 &|c| exact.exact_value_of(c),
                 check,
                 &|id| format!("{:?}", state.keys[id as usize]),
                 Spread::new(spread),
-            ),
-            Err(reason) => Ok(Err(reason)),
-        }
+            )?,
+            Err(reason) => Err(reason),
+        };
+        Ok(formed.map(|row| {
+            let bytes = watch.map_or(0, |watch| {
+                let bytes = exact_row_bytes(&row);
+                watch.formed(work(lead), bytes);
+                bytes
+            });
+            Formed { row, bytes, watch }
+        }))
     };
     let guard_table = Mutex::new(GuardTable::default());
     // A structural pivot becomes canonical rational functions once no later
     // formation uses it, while the replay goes on. When `collect_guards` is
     // set, each pivot also records its unique factored nonconstant denominator
     // bases so callers need not expand and deduplicate composite denominators.
-    let canonical = |row: Vec<(u32, Exact)>, spread: Parallel<'_>| -> (Vec<(u32, Coefficient)>, Vec<u32>) {
+    let canonical = |mut formed: Formed<'w>, spread: Parallel<'_>| -> (Vec<(u32, Coefficient)>, Vec<u32>) {
+        let row = std::mem::take(&mut formed.row);
+        drop(formed);
         let (entries, local) = canonical_row(row, collect_guards, spread);
+        if let Some(watch) = watch {
+            watch.kept(canonical_row_bytes(&entries), entries.len().saturating_sub(1));
+        }
         let ids = if local.is_empty() {
             Vec::new()
         } else {
@@ -6773,7 +6845,7 @@ pub(super) fn reduce_sector<const N: usize>(
         rows: replayed,
         depths,
         ..
-    } = match exact_pivots(&cx, &state, &formation, &structural, false)? {
+    } = match exact_pivots(&cx, &state, &formation, &structural, false, None)? {
         Ok(replayed) => replayed,
         Err(reason) => return Ok(Err(reason)),
     };

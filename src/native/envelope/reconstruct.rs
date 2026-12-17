@@ -64,6 +64,17 @@
 //! or check, the memory bound, the time budget, a modular structure that is
 //! not generic) declines it with a stage line, and the exact replay runs as
 //! before; when that would not fit, the box declines instead.
+//!
+//! The exact replay of a priced box (not a small one) runs within a runtime
+//! budget ([`Watch`], E8a): about three times its estimated seconds, twice
+//! its estimated bytes of exact values (counted as the replay forms, drops
+//! and keeps its rows), and the projections of both from its progress. The
+//! structural price cannot see the sizes of the exact rational functions:
+//! D0434's boundary child of 37 depths and 5.98 M structural terms, priced
+//! at 255 s and 5.2 GB, ran past 580 s while the process grew by 12 GB. A
+//! replay over its budget stops; the reconstruction is then tried again up
+//! to [`FORCED_SECS`] where its estimate declined it and fits there, and
+//! otherwise the box declines.
 
 use super::*;
 use std::ops::Range;
@@ -222,6 +233,30 @@ const PROBE_WIDTH: usize = 8;
 /// estimate and this many seconds longer (`auto`).
 const BUDGET_FACTOR: f64 = 3.0;
 const BUDGET_SLACK_SECS: f64 = 60.0;
+/// The exact replay's runtime budget ([`Watch`], E8a), once the box was
+/// priced (not a small box): it runs for at most [`BUDGET_FACTOR`] times its
+/// estimate on the threads free when it was priced and [`BUDGET_SLACK_SECS`]
+/// longer; its exact values hold at most [`EXACT_GROWTH_FACTOR`] times its
+/// priced bytes and [`EXACT_GROWTH_SLACK`] more (at least its priced bytes,
+/// at most what [`EXACT_MEMORY_SHARE`] of the memory ceiling leaves beside
+/// the process); and from [`PROJECT_AFTER_SECS`] on, the share of its
+/// formation work done may not project its time beyond that budget, nor the
+/// share of its structural terms kept its bytes (from
+/// [`PROJECT_MIN_SHARE`] of them). The structural price misses the sizes of
+/// the exact rational functions, which only the replay meets: D0434's
+/// boundary child (E7) of 1 target onto 105 leaves, 37 depths and 5.98 M
+/// structural terms was priced at 255 s and 5.2 GB, and its replay still ran
+/// after 580 s on about 7.5 threads while the process grew from 8.3 to
+/// 20.3 GB, to the end of the fit; D2603's 2-target children of 25 depths
+/// and like Thiele lengths replayed in a third of their price. The watch
+/// samples the process's resident set and its progress every
+/// [`WATCH_TICK_MILLIS`], and reports every [`WATCH_REPORT_MILLIS`].
+const EXACT_GROWTH_FACTOR: f64 = 2.0;
+const EXACT_GROWTH_SLACK: f64 = 1024.0 * 1024.0 * 1024.0;
+const PROJECT_AFTER_SECS: f64 = BUDGET_SLACK_SECS;
+const PROJECT_MIN_SHARE: f64 = 0.02;
+const WATCH_TICK_MILLIS: u64 = 1_000;
+const WATCH_REPORT_MILLIS: u64 = 60_000;
 
 // ---------------------------------------------------------------------------
 // The switch.
@@ -246,6 +281,11 @@ thread_local! {
     pub(super) static TEST_TAIL_SHARE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     /// The exact replay counts as not fitting in memory on this thread.
     pub(super) static TEST_MEMORY_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The exact replay's budget ([`ExactBudget`]: seconds, bytes) on this
+    /// thread.
+    pub(super) static TEST_EXACT_BUDGET: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
+    /// No box is small ([`small_box`]) on this thread.
+    pub(super) static TEST_NOT_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Exact replays (`exact_pivots`) this thread's envelopes ran.
     pub(super) static EXACT_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The formation's inline bound ([`INLINE_WORK`]) on this thread.
@@ -3322,6 +3362,9 @@ struct Cost {
     /// the memory ceiling.
     exact_bytes: f64,
     memory_forced: bool,
+    /// The exact replay ran over its budget ([`Watch`]): the reconstruction
+    /// is tried again up to [`FORCED_SECS`].
+    over: bool,
     /// The threads free now and the fit's workers.
     available: usize,
     workers: usize,
@@ -3346,6 +3389,10 @@ fn exact_depth_factor(depths: usize) -> f64 {
 /// [`MIN_STRUCTURAL`] structural pivots and less than [`MIN_WORK`]
 /// formation work weighed by its `depths` ([`exact_depth_factor`]).
 fn small_box(structural_pivots: usize, work: u64, depths: usize) -> bool {
+    #[cfg(test)]
+    if TEST_NOT_SMALL.with(std::cell::Cell::get) {
+        return false;
+    }
     structural_pivots < MIN_STRUCTURAL && (work as f64 * exact_depth_factor(depths)) < MIN_WORK as f64
 }
 
@@ -3399,6 +3446,7 @@ impl Cost {
             structural_terms: structural_terms as f64,
             exact_bytes,
             memory_forced: exact_bytes > EXACT_MEMORY_SHARE * ceiling as f64 || test_memory_forced(),
+            over: false,
             available,
             workers,
             depths,
@@ -3469,7 +3517,7 @@ impl Cost {
     /// `efdc98c98956`: 52 to 645 s a replay of its exact rules, against
     /// 378 s of F_p).
     fn limit(&self, leaves: usize, slots: f64) -> f64 {
-        if self.memory_forced {
+        if self.memory_forced || self.over {
             FORCED_SECS
         } else if self.saturated() {
             self.latency(leaves, slots)
@@ -3484,6 +3532,8 @@ impl Cost {
         let downstream = self.downstream(leaves, slots);
         if self.memory_forced {
             format!("{limit:.0} s, the cap when the exact replay would not fit")
+        } else if self.over {
+            format!("{limit:.0} s, the cap once the exact replay ran over its budget")
         } else if self.saturated() {
             format!(
                 "{limit:.0} s, a waiting sample's latency on {} of {} threads free (the exact replay's {:.0} s and its share of the downstream replays)",
@@ -3663,6 +3713,255 @@ fn test_memory_forced() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// The exact replay's watch (E8a).
+
+/// What [`reconstruct`] priced of a box's exact replay, for its [`Watch`],
+/// and (`auto`) the reconstruction's estimate, or the probe's lower bound on
+/// it, where that declined the reconstruction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Priced {
+    /// The replay on the threads free when it was priced
+    /// ([`Cost::exact_latency`]).
+    exact_secs: f64,
+    /// The bytes its structural terms add ([`EXACT_BYTES_PER_TERM`]).
+    exact_bytes: f64,
+    /// What [`EXACT_MEMORY_SHARE`] of the memory ceiling left beside the
+    /// process then.
+    room: f64,
+    work: u64,
+    terms: usize,
+    rows: usize,
+    estimate: Option<f64>,
+}
+
+/// The exact replay's budget: wall seconds and bytes of exact values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ExactBudget {
+    secs: f64,
+    bytes: f64,
+}
+
+impl ExactBudget {
+    /// [`BUDGET_FACTOR`] times the priced seconds and [`BUDGET_SLACK_SECS`];
+    /// [`EXACT_GROWTH_FACTOR`] times the priced bytes and
+    /// [`EXACT_GROWTH_SLACK`], at most the room, at least the priced bytes.
+    fn of(priced: &Priced) -> Self {
+        #[cfg(test)]
+        if let Some((secs, bytes)) = TEST_EXACT_BUDGET.with(std::cell::Cell::get) {
+            return ExactBudget { secs, bytes };
+        }
+        ExactBudget {
+            secs: BUDGET_FACTOR * priced.exact_secs + BUDGET_SLACK_SECS,
+            bytes: (EXACT_GROWTH_FACTOR * priced.exact_bytes + EXACT_GROWTH_SLACK)
+                .min(priced.room)
+                .max(priced.exact_bytes),
+        }
+    }
+}
+
+/// Where a watched replay stands: its wall seconds, the share of its
+/// formation work done, the bytes of exact values it holds and of those
+/// it keeps (its structural pivots' canonical rows), and the share of its
+/// structural terms kept; `projected` when the projections are checked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Standing {
+    elapsed: f64,
+    done: f64,
+    live: f64,
+    kept: f64,
+    kept_share: f64,
+    projected: bool,
+}
+
+/// Why a replay standing at `at` is over `budget`, if it is: its seconds or
+/// bytes beyond the budget; or, from [`PROJECT_AFTER_SECS`] on and when
+/// projected, its seconds over the share of its work done, or the bytes it
+/// holds besides those it keeps and those over the share of its structural
+/// terms kept (from [`PROJECT_MIN_SHARE`] of them), beyond the budget. The
+/// shallow formations come first and are the lightest, so a projection
+/// errs low.
+fn over_budget(budget: &ExactBudget, at: &Standing) -> Option<String> {
+    if at.elapsed > budget.secs {
+        return Some(format!("it ran {:.0} s, beyond its budget of {:.0} s", at.elapsed, budget.secs));
+    }
+    if at.live > budget.bytes {
+        return Some(format!(
+            "its exact values held {:.2} GB, beyond its budget of {:.2} GB",
+            gb(at.live),
+            gb(budget.bytes)
+        ));
+    }
+    if !at.projected || at.elapsed < PROJECT_AFTER_SECS {
+        return None;
+    }
+    if at.done > 0.0 && at.elapsed / at.done > budget.secs {
+        return Some(format!(
+            "after {:.0} s it had done {:.1}% of its formation work, a projected {:.0} s beyond its budget of {:.0} s",
+            at.elapsed,
+            100.0 * at.done,
+            at.elapsed / at.done,
+            budget.secs
+        ));
+    }
+    if at.kept_share >= PROJECT_MIN_SHARE {
+        let projected = (at.live - at.kept).max(0.0) + at.kept / at.kept_share;
+        if projected > budget.bytes {
+            return Some(format!(
+                "after {:.0} s it kept {:.2} GB for {:.1}% of its structural terms, a projected {:.2} GB beyond its budget of {:.2} GB",
+                at.elapsed,
+                gb(at.kept),
+                100.0 * at.kept_share,
+                gb(projected),
+                gb(budget.bytes)
+            ));
+        }
+    }
+    None
+}
+
+/// The runtime budget of a priced exact replay ([`exact_pivots`]): told of
+/// every formation's work and of the bytes of exact values the replay
+/// holds, and checked wherever it checks for cancellation. Once over its
+/// budget ([`over_budget`]) every check fails, so that the replay stops at
+/// its workers' next checks and frees its values; [`Watch::tripped`] says
+/// why. Every [`WATCH_REPORT_MILLIS`] it reports its progress.
+pub(super) struct Watch {
+    started: Instant,
+    budget: ExactBudget,
+    priced: Priced,
+    done: std::sync::atomic::AtomicU64,
+    formed: AtomicUsize,
+    live: AtomicUsize,
+    peak: AtomicUsize,
+    kept: AtomicUsize,
+    kept_terms: AtomicUsize,
+    /// Milliseconds after `started` of the next projection check and of
+    /// the next progress line.
+    tick: std::sync::atomic::AtomicU64,
+    report: std::sync::atomic::AtomicU64,
+    tripped: std::sync::OnceLock<String>,
+}
+
+impl Watch {
+    pub(super) fn new(priced: &Priced) -> Self {
+        Watch {
+            started: Instant::now(),
+            budget: ExactBudget::of(priced),
+            priced: *priced,
+            done: Default::default(),
+            formed: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            kept: AtomicUsize::new(0),
+            kept_terms: AtomicUsize::new(0),
+            tick: Default::default(),
+            report: std::sync::atomic::AtomicU64::new(WATCH_REPORT_MILLIS),
+            tripped: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn hold(&self, bytes: usize) {
+        let live = self.live.fetch_add(bytes, Atomic::Relaxed) + bytes;
+        self.peak.fetch_max(live, Atomic::Relaxed);
+    }
+
+    /// A formation of `work` gave a row whose values hold `bytes`.
+    pub(super) fn formed(&self, work: u64, bytes: usize) {
+        self.done.fetch_add(work, Atomic::Relaxed);
+        self.formed.fetch_add(1, Atomic::Relaxed);
+        self.hold(bytes);
+    }
+
+    /// A formed row of `bytes` was dropped.
+    pub(super) fn release(&self, bytes: usize) {
+        self.live.fetch_sub(bytes, Atomic::Relaxed);
+    }
+
+    /// A structural pivot's canonical row of `terms` terms past its lead,
+    /// holding `bytes`, is kept.
+    pub(super) fn kept(&self, bytes: usize, terms: usize) {
+        self.kept.fetch_add(bytes, Atomic::Relaxed);
+        self.kept_terms.fetch_add(terms, Atomic::Relaxed);
+        self.hold(bytes);
+    }
+
+    fn standing(&self, elapsed: f64, projected: bool) -> Standing {
+        let share = |part: f64, whole: f64| if whole > 0.0 { (part / whole).min(1.0) } else { 0.0 };
+        Standing {
+            elapsed,
+            done: share(self.done.load(Atomic::Relaxed) as f64, self.priced.work as f64),
+            live: self.live.load(Atomic::Relaxed) as f64,
+            kept: self.kept.load(Atomic::Relaxed) as f64,
+            kept_share: share(self.kept_terms.load(Atomic::Relaxed) as f64, self.priced.terms as f64),
+            projected,
+        }
+    }
+
+    /// Fails once the replay is over its budget; reports its progress
+    /// through `stage` every [`WATCH_REPORT_MILLIS`].
+    pub(super) fn check(&self, stage: &(dyn Fn(String) -> Result<()> + Sync)) -> Result<()> {
+        if self.tripped.get().is_none() {
+            let elapsed = self.started.elapsed();
+            let millis = elapsed.as_millis() as u64;
+            let claim = |next: &std::sync::atomic::AtomicU64, period: u64| {
+                let at = next.load(Atomic::Relaxed);
+                millis >= at && next.compare_exchange(at, millis + period, Atomic::Relaxed, Atomic::Relaxed).is_ok()
+            };
+            let tick = claim(&self.tick, WATCH_TICK_MILLIS);
+            let at = self.standing(elapsed.as_secs_f64(), tick);
+            if let Some(why) = over_budget(&self.budget, &at) {
+                let _ = self.tripped.set(why);
+            } else if tick && claim(&self.report, WATCH_REPORT_MILLIS) {
+                stage(format!(
+                    "envelope: the exact replay after {:.0} s: {}, resident {:.1} GB; its budget {:.0} s and {:.2} GB of exact values",
+                    at.elapsed,
+                    self.progress(),
+                    gb(rss_bytes() as f64),
+                    self.budget.secs,
+                    gb(self.budget.bytes)
+                ))?;
+            }
+        }
+        match self.tripped.get() {
+            Some(why) => Err(crate::Error::Limit(format!("the exact replay ran over its budget: {why}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the replay was stopped, if it was.
+    pub(super) fn tripped(&self) -> Option<&str> {
+        self.tripped.get().map(String::as_str)
+    }
+
+    /// Its rows formed, work done and exact values held, for the stage
+    /// lines.
+    fn progress(&self) -> String {
+        let at = self.standing(self.started.elapsed().as_secs_f64(), false);
+        format!(
+            "{} of {} rows formed ({:.1}% of its formation work, {:.1}% of its structural terms kept), {:.2} GB of exact values held ({:.2} GB at most)",
+            self.formed.load(Atomic::Relaxed),
+            self.priced.rows,
+            100.0 * at.done,
+            100.0 * at.kept_share,
+            gb(at.live),
+            gb(self.peak.load(Atomic::Relaxed) as f64)
+        )
+    }
+
+    /// The finished replay against its price, for the stage line.
+    fn finished(&self) -> String {
+        format!(
+            "{:.1} s against its estimate of {:.0} s, its exact values {:.2} GB at most against {:.2} GB priced, {:.2} GB kept",
+            self.started.elapsed().as_secs_f64(),
+            self.priced.exact_secs,
+            gb(self.peak.load(Atomic::Relaxed) as f64),
+            gb(self.priced.exact_bytes),
+            gb(self.kept.load(Atomic::Relaxed) as f64)
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The reconstruction of one box.
 
 /// What [`reconstruct`] did.
@@ -3687,6 +3986,13 @@ pub(super) fn check_switch() -> Result<()> {
 /// replay would not fit in memory, a declined reconstruction declines the
 /// box instead (Review E2b H2): the envelope then declines, or its dot
 /// check stands.
+///
+/// The exact replay of a box the reconstruction priced (not a small one)
+/// runs within its budget ([`Watch`], E8a), admitted by the governor for
+/// its priced bytes. Stopped over it, the reconstruction is tried again
+/// where its estimate (`auto`) declined it and was at most [`FORCED_SECS`],
+/// now up to that cap ([`Cost::over`]); otherwise, or when that declines
+/// too, the box declines.
 pub(super) fn exact_or_reconstructed<const N: usize>(
     cx: &Context<'_, N>,
     state: &IncrementalEnvelope<N>,
@@ -3696,9 +4002,11 @@ pub(super) fn exact_or_reconstructed<const N: usize>(
     memory_budget: usize,
 ) -> Result<std::result::Result<Replayed, String>> {
     let mode = mode()?;
+    let mut priced = None;
+    let mut declined = None;
     if mode != Mode::Off {
         let mut too_large = None;
-        match reconstruct(cx, state, formation, structural, targets, memory_budget, mode, &mut too_large)? {
+        match reconstruct(cx, state, formation, structural, targets, memory_budget, mode, None, &mut too_large, &mut priced)? {
             Attempt::Rules(replayed) => return Ok(Ok(replayed)),
             Attempt::Declined(reason) => {
                 if let Some(size) = too_large {
@@ -3712,13 +4020,64 @@ pub(super) fn exact_or_reconstructed<const N: usize>(
                 (cx.stage)(format!(
                     "envelope: target rules by F_p reconstruction declined: {reason}; the exact replay forms the structural pivots"
                 ))?;
+                declined = Some(reason);
             }
             Attempt::Skipped => {}
         }
     }
     #[cfg(test)]
     EXACT_REPLAYS.with(|c| c.set(c.get() + 1));
-    exact_pivots(cx, state, formation, structural, true)
+    let Some(priced) = priced else {
+        return exact_pivots(cx, state, formation, structural, true, None);
+    };
+    let watch = Watch::new(&priced);
+    let replayed = {
+        let _admitted = (cx.govern)(priced.exact_bytes as usize)?;
+        exact_pivots(cx, state, formation, structural, true, Some(&watch))
+    };
+    if matches!(replayed, Ok(Ok(_))) {
+        (cx.stage)(format!("envelope: the exact replay formed {} rows in {}", priced.rows, watch.finished()))?;
+    }
+    let tripped = if replayed.is_err() { watch.tripped().map(str::to_string) } else { None };
+    let Some(why) = tripped else {
+        return replayed;
+    };
+    drop(replayed);
+    let _ = crate::allocator::trim();
+    let stopped = format!("the exact replay stopped after {}: {why}", watch.progress());
+    let again = priced.estimate.filter(|&estimate| mode == Mode::Auto && estimate <= FORCED_SECS);
+    (cx.stage)(format!(
+        "envelope: {stopped}; {}",
+        match again {
+            Some(estimate) => format!("the F_p reconstruction (estimated at {estimate:.0} s or more) is tried again, up to {FORCED_SECS:.0} s"),
+            None => "the box declines".to_string(),
+        }
+    ))?;
+    if again.is_some() {
+        let (mut too_large, mut priced_again) = (None, None);
+        let reason = match reconstruct(
+            cx,
+            state,
+            formation,
+            structural,
+            targets,
+            memory_budget,
+            mode,
+            Some(&stopped),
+            &mut too_large,
+            &mut priced_again,
+        )? {
+            Attempt::Rules(replayed) => return Ok(Ok(replayed)),
+            Attempt::Declined(reason) => reason,
+            Attempt::Skipped => "a small box".to_string(),
+        };
+        (cx.stage)(format!("envelope: target rules by F_p reconstruction declined again: {reason}; the box declines"))?;
+        declined = Some(reason);
+    }
+    Ok(Err(match declined {
+        Some(reason) => format!("{stopped}, and the F_p reconstruction declined ({reason})"),
+        None => stopped,
+    }))
 }
 
 /// Where the time went, for the stage line.
@@ -4226,7 +4585,10 @@ fn rules_of(
 
 /// Reconstruct the targets' rules of a final box (module notes), or say why
 /// not; `too_large` says how large the exact replay would be when it would
-/// not fit in memory.
+/// not fit in memory, and `priced` what the exact replay was priced at, once
+/// it is ([`Priced`], with the estimate where that declined). `over` says
+/// why the exact replay was stopped, when it was: the limit is then
+/// [`FORCED_SECS`] ([`Cost::over`]).
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn reconstruct<const N: usize>(
     cx: &Context<'_, N>,
@@ -4236,7 +4598,9 @@ fn reconstruct<const N: usize>(
     targets: &[[i16; N]],
     memory_budget: usize,
     mode: Mode,
+    over: Option<&str>,
     too_large: &mut Option<String>,
+    priced: &mut Option<Priced>,
 ) -> Result<Attempt> {
     let started = Instant::now();
     let length = |lead: u32| state.table.get(lead).map_or(0, |(c, _)| c.len());
@@ -4274,7 +4638,7 @@ fn reconstruct<const N: usize>(
     let room = (0.9 * ceiling as f64) as usize;
     let fit = fit_workers(cx);
     let available = available_threads(fit);
-    let cost = Cost::new(
+    let mut cost = Cost::new(
         fit,
         structural_workers(fit, fixed, per_worker, room),
         available,
@@ -4284,6 +4648,21 @@ fn reconstruct<const N: usize>(
         state.structural_bytes(),
         ceiling,
     );
+    cost.over = over.is_some();
+    *priced = Some(Priced {
+        exact_secs: cost.exact_latency,
+        exact_bytes: structural_terms as f64 * EXACT_BYTES_PER_TERM,
+        room: (EXACT_MEMORY_SHARE * ceiling as f64 - rss_bytes() as f64).max(0.0),
+        work,
+        terms: structural_terms,
+        rows: formation.len(),
+        estimate: None,
+    });
+    let declined_at = |priced: &mut Option<Priced>, estimate: f64| {
+        if let Some(priced) = priced {
+            priced.estimate = Some(estimate);
+        }
+    };
     if cost.memory_forced {
         *too_large = Some(format!(
             "an estimated {:.1} GB against a {:.1} GB ceiling",
@@ -4602,6 +4981,7 @@ fn reconstruct<const N: usize>(
             &if clock_prices() { PassPrice::measured(model_price, &timing, expand_scale) } else { model_price },
         );
         if mode != Mode::Force && bound > limit_secs {
+            declined_at(priced, bound);
             return Ok(Attempt::Declined(format!(
                 "after {probe_passes} probe passes ({:.1} s) its Thiele lengths are at least {lengths:?} in {}, an estimated reconstruction of at least {bound:.0} s beyond its limit of {}",
                 probe_started.elapsed().as_secs_f64(),
@@ -4687,6 +5067,7 @@ fn reconstruct<const N: usize>(
         },
     ))?;
     if !taken {
+        declined_at(priced, fr_secs);
         return Ok(Attempt::Declined(format!(
             "its estimate of {fr_secs:.0} s exceeds its limit of {}",
             cost.limit_reason(leaves, slots_estimate)
@@ -7393,5 +7774,192 @@ mod tests {
             assert!(matches!(cancelled.reduction, Err(crate::Error::Cancelled)), "{at}: {:?}", cancelled.stages);
             assert!(!reconstructed(&cancelled.stages));
         }
+    }
+
+    /// The exact replay's budget (E8a), on D0434's boundary child of E7:
+    /// three times its 255 s estimate and 60 s, twice its 4.78 GB of
+    /// structural terms and 1 GiB (at most the room beside the process, at
+    /// least the priced bytes); over it by its seconds, its bytes, or (from
+    /// 60 s on) the projections of either by the share of the work done or
+    /// of the structural terms kept.
+    #[test]
+    fn an_exact_replay_is_over_its_budget_by_time_bytes_or_their_projections() {
+        let priced = Priced {
+            exact_secs: 255.0,
+            exact_bytes: 5_979_302.0 * EXACT_BYTES_PER_TERM,
+            room: 15.5e9,
+            work: 168_016_755,
+            terms: 5_979_302,
+            rows: 358_217,
+            estimate: Some(3_029.0),
+        };
+        let budget = ExactBudget::of(&priced);
+        assert_eq!(budget.secs, 3.0 * 255.0 + 60.0);
+        assert!((budget.bytes - (2.0 * 5_979_302.0 * 800.0 + 1024.0 * 1024.0 * 1024.0)).abs() < 1.0);
+        assert_eq!(ExactBudget::of(&Priced { room: 1e9, ..priced }).bytes, priced.exact_bytes);
+        assert_eq!(ExactBudget::of(&Priced { room: 6e9, ..priced }).bytes, 6e9);
+        let at = |elapsed: f64, done: f64, live: f64, kept: f64, kept_share: f64| Standing {
+            elapsed,
+            done,
+            live,
+            kept,
+            kept_share,
+            projected: true,
+        };
+        assert_eq!(over_budget(&budget, &at(500.0, 0.7, 5e9, 4e9, 0.6)), None);
+        let why = over_budget(&budget, &at(826.0, 0.99, 1e9, 1e9, 0.99)).unwrap();
+        assert_eq!(why, "it ran 826 s, beyond its budget of 825 s");
+        let why = over_budget(&budget, &at(10.0, 0.5, 11e9, 1e9, 0.5)).unwrap();
+        assert_eq!(why, "its exact values held 11.00 GB, beyond its budget of 10.64 GB");
+        // 5% of the work after 60 s projects 1,200 s; not before 60 s, nor
+        // between the watch's ticks.
+        let why = over_budget(&budget, &at(60.0, 0.05, 1e9, 0.5e9, 0.05)).unwrap();
+        assert_eq!(
+            why,
+            "after 60 s it had done 5.0% of its formation work, a projected 1200 s beyond its budget of 825 s"
+        );
+        assert_eq!(over_budget(&budget, &at(59.0, 0.05, 1e9, 0.5e9, 0.05)), None);
+        let unprojected = Standing {
+            projected: false,
+            ..at(60.0, 0.05, 1e9, 0.5e9, 0.05)
+        };
+        assert_eq!(over_budget(&budget, &unprojected), None);
+        // 2 GB kept for 10% of the structural terms and 1 GB of helpers
+        // project 21 GB; below 2% of the terms nothing is projected.
+        let why = over_budget(&budget, &at(100.0, 0.5, 3e9, 2e9, 0.1)).unwrap();
+        assert_eq!(
+            why,
+            "after 100 s it kept 2.00 GB for 10.0% of its structural terms, a projected 21.00 GB beyond its budget of 10.64 GB"
+        );
+        assert_eq!(over_budget(&budget, &at(100.0, 0.5, 3e9, 0.1e9, 0.01)), None);
+    }
+
+    /// The watch counts the bytes of the rows formed, dropped and kept, and
+    /// once over its budget every check fails, whatever is dropped after.
+    #[test]
+    fn a_watch_counts_the_exact_values_and_stays_tripped() {
+        let priced = Priced {
+            exact_secs: 1.0,
+            exact_bytes: 1_000.0,
+            room: 1e12,
+            work: 100,
+            terms: 10,
+            rows: 4,
+            estimate: None,
+        };
+        TEST_EXACT_BUDGET.set(Some((1e9, 1_000.0)));
+        let watch = Watch::new(&priced);
+        TEST_EXACT_BUDGET.set(None);
+        let stage = |_: String| -> Result<()> { Ok(()) };
+        watch.formed(40, 600);
+        watch.kept(300, 5);
+        watch.release(600);
+        assert!(watch.check(&stage).is_ok());
+        assert_eq!(watch.standing(1.0, false).live, 300.0);
+        assert_eq!(watch.standing(1.0, false).kept_share, 0.5);
+        assert!((watch.standing(1.0, false).done - 0.4).abs() < 1e-12);
+        watch.formed(40, 800);
+        let error = watch.check(&stage).unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Limit(why) if why.starts_with("the exact replay ran over its budget: its exact values held")),
+            "{error:?}"
+        );
+        watch.release(800);
+        assert!(watch.check(&stage).is_err());
+        assert!(watch.tripped().unwrap().contains("beyond its budget of 0.00 GB"));
+        assert!(watch.progress().starts_with("2 of 4 rows formed (80.0% of its formation work, 50.0% of its structural terms kept)"));
+    }
+
+    /// A priced box's exact replay runs within its budget (E8a). Within it,
+    /// a stage line sets it against its price. Over it where the
+    /// reconstruction failed (a forced run's degree fault), the replay stops
+    /// and the box declines, by its seconds or its bytes: the closure then
+    /// reduces the targets to the same values.
+    #[test]
+    fn an_exact_replay_over_its_budget_declines_the_box_where_the_reconstruction_failed() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        EXACT_REPLAYS.set(0);
+        let within = run(&family, Mode::Force, Some(Fault::Degree), None);
+        assert!(EXACT_REPLAYS.get() > 0);
+        assert!(
+            within.stages.iter().any(|s| s.starts_with("envelope: the exact replay formed") && s.contains("against its estimate of")),
+            "{:?}",
+            within.stages
+        );
+        assert!(!within.stages.iter().any(|s| s.contains("the exact replay stopped")));
+        assert_alike(&exact, &within.reduction.unwrap());
+        for (budget, reason) in [((0.0, 1e18), "beyond its budget of 0 s"), ((1e9, 0.0), "beyond its budget of 0.00 GB")] {
+            TEST_EXACT_BUDGET.set(Some(budget));
+            EXACT_REPLAYS.set(0);
+            let over = run(&family, Mode::Force, Some(Fault::Degree), None);
+            TEST_EXACT_BUDGET.set(None);
+            assert!(EXACT_REPLAYS.get() > 0, "{:?}", over.stages);
+            let line = over
+                .stages
+                .iter()
+                .find(|s| s.starts_with("envelope: the exact replay stopped after"))
+                .unwrap_or_else(|| panic!("{budget:?}: {:?}", over.stages));
+            assert!(line.contains(reason) && line.ends_with("; the box declines"), "{line}");
+            assert!(!reconstructed(&over.stages));
+            assert!(!over.stages.iter().any(|s| s.starts_with("envelope: the exact replay formed")));
+            assert_equal_values(&exact, &over.reduction.unwrap());
+        }
+    }
+
+    /// An exact replay over its budget where the reconstruction's estimate
+    /// (or the probe's bound on it) declined it (`auto`) tries the
+    /// reconstruction again up to the forced cap: taken there when its
+    /// estimate fits, the box declines when it does not.
+    #[test]
+    fn an_exact_replay_over_its_budget_tries_the_declined_reconstruction_again_up_to_the_forced_cap() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        TEST_NOT_SMALL.set(true);
+        TEST_EXACT_BUDGET.set(Some((0.0, 1e18)));
+        // A second a pass: an estimate of a few seconds to minutes, beyond
+        // the tiny box's limit and within the cap.
+        TEST_PASS_SECS.set(Some((1.0, 0.0)));
+        let again = run(&family, Mode::Auto, None, None);
+        // A thousand seconds a pass: beyond the cap once measured.
+        TEST_PASS_SECS.set(Some((1_000.0, 0.0)));
+        let declined_run = run(&family, Mode::Auto, None, None);
+        TEST_PASS_SECS.set(None);
+        TEST_EXACT_BUDGET.set(None);
+        TEST_NOT_SMALL.set(false);
+        let first = declined(&again.stages).unwrap_or_else(|| panic!("{:?}", again.stages));
+        assert!(first.contains("the exact replay forms the structural pivots"), "{first}");
+        let stopped = again
+            .stages
+            .iter()
+            .find(|s| s.starts_with("envelope: the exact replay stopped after"))
+            .unwrap_or_else(|| panic!("{:?}", again.stages));
+        assert!(stopped.contains("is tried again, up to 1800 s"), "{stopped}");
+        assert!(
+            again.stages.iter().any(|s| s.contains("F_p reconstruction probe:")
+                && s.contains("the cap once the exact replay ran over its budget")
+                && s.ends_with(": taken")),
+            "{:?}",
+            again.stages
+        );
+        assert!(reconstructed(&again.stages) && again.descend, "{:?}", again.stages);
+        assert_alike(&exact, &again.reduction.unwrap());
+        // The probe declined the first attempt early, at a bound priced by
+        // the model before its passes were measured, so the reconstruction
+        // is tried again and declines at the cap.
+        assert!(
+            declined_run.stages.iter().any(|s| s.starts_with("envelope: the exact replay stopped after")),
+            "{:?}",
+            declined_run.stages
+        );
+        assert!(
+            declined_run.stages.iter().any(|s| s.starts_with("envelope: target rules by F_p reconstruction declined again:")
+                && s.contains("1800 s, the cap once the exact replay ran over its budget")
+                && s.ends_with("; the box declines")),
+            "{:?}",
+            declined_run.stages
+        );
+        assert!(!reconstructed(&declined_run.stages));
+        assert_equal_values(&exact, &declined_run.reduction.unwrap());
     }
 }

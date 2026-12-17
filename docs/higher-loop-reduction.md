@@ -857,6 +857,27 @@ the three below is an invalid-input error.
     Unsaturated, the total limit stays: the exact rules' per-sample
     replays, whose cost only the exact replay knows (up to 15 times `R`'s
     rate on D0247's `efdc98c98956`), would sit on every sample's path.
+  * the exact replay's runtime budget (E8a, `reconstruct::Watch`): once a
+    box is priced (not a small one), its exact replay is admitted by the
+    governor for its priced bytes and stops when it runs longer than
+    `3 X_a + 60 s` (`X_a` on the threads free when it was priced), when its
+    exact values (counted as it forms, drops and keeps rows) hold more than
+    twice their priced bytes and 1 GiB (at least the priced bytes, at most
+    what 85% of the memory ceiling leaves beside the process), or, from 60 s
+    on, when the share of its formation work done projects its time, or the
+    share of its structural terms kept projects its bytes, beyond those. The
+    price is structural and cannot see the exact functions' sizes: D0434's
+    boundary child (E7: 1 target onto 105 leaves, 37 depths, 5.98 M
+    structural terms) was priced at 255 s and 5.2 GB and still ran after
+    580 s while the process grew from 8.3 to 20.3 GB, whereas D2603's
+    2-target children of 25 depths, with like Thiele lengths and degrees,
+    replayed in a third of their price. A stopped replay frees its values;
+    the reconstruction is then tried again, with the 1,800 s cap as its
+    limit, where its estimate (or the probe's bound on it) had declined it
+    and fits that cap, and otherwise the box declines, as one whose exact
+    replay would not fit does. The watch reports the replay's progress every
+    60 s, and a finished replay reports its seconds and peak bytes against
+    its price.
 
   It takes the reconstruction when `F` is at most the limit. The probe
   follows the grid's first two lines in each parameter, at the other's
