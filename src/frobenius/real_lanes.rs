@@ -387,23 +387,40 @@ fn ahead(
         }
         state.slots[index] = Slot::Running;
     }
-    // Its eliminations and resonant solves, held while it evaluates.
-    let columns = lanes.prepared.eigenspaces[index].leading.len();
-    let cache = usize::try_from(helper.cache)
-        .unwrap_or(usize::MAX)
-        .saturating_add(crate::governor::estimate::stream_work(lanes.setup_n, columns, helper.p));
-    let charge = match governor {
-        Some(governor) => {
-            let bytes = cache.saturating_add(least_recording(lanes, index));
-            match governor.try_charge(Phase::FrobeniusStream, bytes) {
-                Some(charge) => Some(charge),
-                None => {
-                    shared.set(index, Slot::Open);
-                    return None;
-                }
-            }
+    // Its eliminations and resonant solves, held while it evaluates. The
+    // slot is running from here on: a panic while pricing or charging it
+    // marks it panicked, so the evaluating thread resumes the panic when it
+    // reaches the eigenspace instead of waiting for a slot that never
+    // finishes (Review E8 Low 9).
+    let charged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if hooks::CHARGE_PANIC_AT.with(std::cell::Cell::get) == Some(index) {
+            panic!("charge {index} panicked");
         }
-        None => None,
+        let columns = lanes.prepared.eigenspaces[index].leading.len();
+        let cache = usize::try_from(helper.cache)
+            .unwrap_or(usize::MAX)
+            .saturating_add(crate::governor::estimate::stream_work(lanes.setup_n, columns, helper.p));
+        match governor {
+            Some(governor) => {
+                let bytes = cache.saturating_add(least_recording(lanes, index));
+                governor
+                    .try_charge(Phase::FrobeniusStream, bytes)
+                    .map(|charge| (cache, Some(charge)))
+            }
+            None => Some((cache, None)),
+        }
+    }));
+    let (cache, charge) = match charged {
+        Ok(Some(charged)) => charged,
+        Ok(None) => {
+            shared.set(index, Slot::Open);
+            return None;
+        }
+        Err(panic) => {
+            shared.set(index, Slot::Panicked(panic));
+            return Some(());
+        }
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let recorder = Recorder {
@@ -593,6 +610,7 @@ struct TestHooks {
     mpfr_resonance: bool,
     range_at: Option<usize>,
     panic_at: Option<usize>,
+    charge_panic_at: Option<usize>,
     exact_resonances: bool,
     factored_resonances: bool,
 }
@@ -604,6 +622,7 @@ impl TestHooks {
             mpfr_resonance: hooks::MPFR_RESONANCE.with(std::cell::Cell::get),
             range_at: hooks::RANGE_AT.with(std::cell::Cell::get),
             panic_at: hooks::PANIC_AT.with(std::cell::Cell::get),
+            charge_panic_at: hooks::CHARGE_PANIC_AT.with(std::cell::Cell::get),
             exact_resonances: crate::frobenius::resonant::EXACT_RESONANCES.with(std::cell::Cell::get),
             factored_resonances: crate::frobenius::resonant::FACTORED_RESONANCES
                 .with(std::cell::Cell::get),
@@ -614,6 +633,7 @@ impl TestHooks {
         hooks::MPFR_RESONANCE.with(|cell| cell.set(self.mpfr_resonance));
         hooks::RANGE_AT.with(|cell| cell.set(self.range_at));
         hooks::PANIC_AT.with(|cell| cell.set(self.panic_at));
+        hooks::CHARGE_PANIC_AT.with(|cell| cell.set(self.charge_panic_at));
         crate::frobenius::resonant::EXACT_RESONANCES.with(|cell| cell.set(self.exact_resonances));
         crate::frobenius::resonant::FACTORED_RESONANCES.with(|cell| cell.set(self.factored_resonances));
     }

@@ -855,6 +855,42 @@ fn a_cancelled_evaluation_stops_its_helpers() -> Result<()> {
     Ok(())
 }
 
+/// Review E8 Low 9: a panic while a helper prices or charges an eigenspace
+/// it has marked running resumes on this thread when it reaches that
+/// eigenspace, rather than leaving it waiting for a slot that never
+/// finishes, with every byte returned and the board left to the next
+/// evaluation. The evaluating thread pauses before each eigenspace it
+/// evaluates, so the helpers reach the last one first.
+#[test]
+fn a_panicking_charge_resumes_on_the_evaluating_thread() -> Result<()> {
+    let p = Precision::decimal(60)?;
+    let order = 24;
+    let (board, _pool) = lane_board(4);
+    let prepared = lane_system(20).prepare_frobenius(&RunContext::default())?;
+    let values = ahash::HashMap::default();
+    let serial = stream_calls(&prepared, p, &values, order, &RunContext::default(), None)?;
+    let at = prepared.eigenspaces.len() - 1;
+    let (dags, context) = governed(1 << 30);
+    hooks::CHARGE_PANIC_AT.with(|panic| panic.set(Some(at)));
+    hooks::LANE_OWNER_PAUSE.with(|pause| pause.set(Some(std::time::Duration::from_millis(15))));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, None))
+    }));
+    hooks::LANE_OWNER_PAUSE.with(|pause| pause.set(None));
+    hooks::CHARGE_PANIC_AT.with(|panic| panic.set(None));
+    let panic = outcome.expect_err("the charge's panic resumes");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|m| m.to_string()))
+        .unwrap_or_default();
+    assert_eq!(message, format!("charge {at} panicked"));
+    assert_eq!(dags.governor().reserved(), 0);
+    let again = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &RunContext::default(), None))?;
+    assert_eq!(again, serial);
+    Ok(())
+}
+
 /// A panic in an eigenspace, on a helper or on this thread, resumes on this
 /// thread when it reaches that eigenspace, with every byte returned and
 /// the board left to the next evaluation.
