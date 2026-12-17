@@ -107,6 +107,20 @@ is retried as before. The estimate never decides how an evaluation fails: a
 flow without masters is not estimated, and one whose estimate fails starts
 unsized and reports its own error.
 
+A bucket within the ceiling that fails is projected again, with the same
+constants, on the endpoint basis at `pt + max(pt / 2, 64)` bits (`pt` the
+transport precision): an analytically zero basis entry is left at the
+rounding of the recurrence that built it, and times a nonzero constant looks
+like a pole. The bucket is zero if it shrank by at least half the added bits.
+The fixed-width sums can leave such an entry far below its precision's
+rounding: D2603's 36-master boundary flow (epsilon = -1/100000) had one of
+1.36e-312 at 518 bits and 3.66e-235 at 777. A bucket that grew on the first
+refinement, still within the ceiling, is projected once more at
+`pt + 2 max(pt / 2, 64)` bits and is zero if it shrank by at least half the
+bits added between the two refinements. A genuine entry is the same at every
+precision and passes neither. Before, those buckets took a retry at 108 to
+113 more working digits, still failed and failed their sample.
+
 A definite bucket (above the noise the tolerance on every constant allows,
 and cancelled through fewer than 20 digits among its terms) is a genuine
 divergence, unless it lies at least 20 digits below its weights at the
@@ -456,8 +470,8 @@ until its boundary match ends, and a full endpoint basis stays admitted
 until it is dropped. The streamed physical endpoint expansion, each of its
 passes at a retreated point, and the streams of further match candidates and
 of check points are admitted as Frobenius streams, and the prefix and digest
-they keep stay charged until the flow drops them; so does the refined
-endpoint basis of a divergent power until the projection ends. The estimate
+they keep stay charged until the flow drops them; so do the refined
+endpoint bases of a divergent power until the projection ends. The estimate
 of a Frobenius basis or stream counts the coefficients it keeps (a refined
 basis every order and logarithm power the endpoint basis has through the
 refined orders), the resonant eliminations of its evaluation, and the

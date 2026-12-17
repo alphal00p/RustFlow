@@ -107,7 +107,7 @@ fn the_sealed_projection_reads_the_exact_zeros_of_the_mpfr_sums() -> Result<()> 
             bits: bits + (bits / 2).max(64),
         };
         let refined = prepared.evaluate_with_fixed_sums(fine, &values, 6, &context)?;
-        let refine = || -> Result<&FrobeniusBasis> { Ok(&refined) };
+        let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(&refined) };
         let terms = project_limit_terms(
             &basis,
             &constants(p, &basis),

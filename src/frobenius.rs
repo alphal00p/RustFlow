@@ -1352,9 +1352,12 @@ pub(crate) struct ProjectedLimit {
     pub(crate) divergences: Vec<Divergence>,
 }
 
-/// The same endpoint basis evaluated at a higher precision, built on first
-/// use: a projection asks for it only when a divergent bucket fails.
-pub(crate) type RefinedBasis<'a> = &'a dyn Fn() -> Result<&'a FrobeniusBasis>;
+/// The same endpoint basis evaluated at higher precisions, each built on
+/// first use: refinement `1` at more bits, and refinement `2` at more again.
+/// A projection asks for the first only when a divergent bucket fails, and
+/// for the second only when the first did not settle it (see
+/// [`project_limit_terms`]).
+pub(crate) type RefinedBasis<'a> = &'a dyn Fn(u32) -> Result<&'a FrobeniusBasis>;
 
 /// The lowest series order at which [`PreparedFrobenius::evaluate`] gives a
 /// basis whose projection onto every target in `weights` is identical to
@@ -1447,10 +1450,21 @@ struct BucketSums {
 /// bucket that fails at the working precision yet lies within the check
 /// ceiling (`tol * max(scale, 1)`) is projected again on the basis evaluated
 /// at more bits, with the same constants: it is the basis's rounding, and
-/// zero, if it shrank by at least half the added bits. A bucket above the
-/// ceiling or a genuine pole (a nonzero entry, or a tiny nonzero constant)
-/// does not pass and is classified as before. Every remaining failing
-/// divergent bucket is reported in `divergences`.
+/// zero, if it shrank by at least half the added bits.
+///
+/// That presumes the rounding at the working precision is about its
+/// precision's. The fixed-width sums can leave it far below
+/// (`PreparedFrobenius::evaluate_with_fixed_sums`): D2603's 36-master
+/// boundary flow (epsilon = -1/100000) had an analytically zero entry of
+/// 1.36e-312 at 518 bits, about `2^-1037`, and 3.66e-235 at 777. A bucket
+/// that grew on the first refinement, still within the ceiling, is projected
+/// once more on the second, and is zero if it shrank by at least half the
+/// bits added between the two refinements. A genuine entry is the same at
+/// every precision and passes neither.
+///
+/// A bucket above the ceiling or a genuine pole (a nonzero entry, or a tiny
+/// nonzero constant) does not pass and is classified as before. Every
+/// remaining failing divergent bucket is reported in `divergences`.
 ///
 /// The constants' own uncertainty is the rounding of the basis precision:
 /// constants given exactly. See [`project_limit_terms_at_accuracy`] for
@@ -1541,6 +1555,34 @@ pub(crate) fn project_limit_terms_at_accuracy(
         basis, constants, reference, weights, epsilon, eta, parameters, accuracy,
     )?;
     let mut refined_terms: Option<(u32, BTreeMap<(Rational, usize), C>)> = None;
+    let mut further_terms: Option<(u32, BTreeMap<(Rational, usize), C>)> = None;
+    // The terms of `basis` refined to more bits: none (at `p.bits`) for a
+    // refinement no more precise than `bits` or with other columns.
+    let refined_sums = |fine: &FrobeniusBasis, bits: u32| -> Result<(u32, BTreeMap<(Rational, usize), C>)> {
+        Ok(
+            if fine.precision.bits >= bits + 2
+                && fine.columns.len() == basis.columns.len()
+                && fine
+                    .columns
+                    .iter()
+                    .zip(&basis.columns)
+                    .all(|(a, b)| a.exponent == b.exponent)
+            {
+                let sums = bucket_sums(fine, constants, None, weights, epsilon, eta, parameters, None)?;
+                (fine.precision.bits, sums.terms)
+            } else {
+                (p.bits, BTreeMap::new())
+            },
+        )
+    };
+    // Whether a bucket of norm `before` at `from` bits shrank by at least
+    // half the added bits at `to` bits, where it is `after` (`None`: no
+    // term entered it, an exact zero).
+    let shrank = |before: &Float, from: u32, after: Option<&C>, to: u32| -> bool {
+        let shrink = p.powi(&p.i(2), -i64::from((to - from) / 2)).re;
+        let after = after.map_or_else(|| p.real(0), |v| p.norm(v));
+        after <= before.clone() * &shrink
+    };
     // A divergent bucket is accepted as zero only if nothing entered it,
     // or its sum is within the tolerance of the physical value's scale (at
     // least one) and either
@@ -1586,32 +1628,29 @@ pub(crate) fn project_limit_terms_at_accuracy(
                 && let Some(refine) = refined
             {
                 if refined_terms.is_none() {
-                    let fine = refine()?;
-                    refined_terms = Some(
-                        if fine.precision.bits >= p.bits + 2
-                            && fine.columns.len() == basis.columns.len()
-                            && fine
-                                .columns
-                                .iter()
-                                .zip(&basis.columns)
-                                .all(|(a, b)| a.exponent == b.exponent)
-                        {
-                            let sums = bucket_sums(
-                                fine, constants, None, weights, epsilon, eta, parameters, None,
-                            )?;
-                            (fine.precision.bits, sums.terms)
-                        } else {
-                            (p.bits, BTreeMap::new())
-                        },
-                    );
+                    refined_terms = Some(refined_sums(refine(1)?, p.bits)?);
                 }
                 if let Some((bits, fine)) = &refined_terms
                     && *bits >= p.bits + 2
                 {
-                    let shrink = p.powi(&p.i(2), -i64::from((bits - p.bits) / 2)).re;
-                    let fine = fine.get(&key).map_or_else(|| p.real(0), |v| p.norm(v));
-                    if fine <= norm.clone() * &shrink {
+                    let fine = fine.get(&key);
+                    if shrank(&norm, p.bits, fine, *bits) {
                         continue;
+                    }
+                    // Grown on the first refinement: the rounding at `p` was
+                    // below its precision's. Judge the shrink between the
+                    // two refinements instead.
+                    let fine = fine.map_or_else(|| p.real(0), |v| p.norm(v));
+                    if fine > norm && fine <= ceiling {
+                        if further_terms.is_none() {
+                            further_terms = Some(refined_sums(refine(2)?, *bits)?);
+                        }
+                        if let Some((finer_bits, finer)) = &further_terms
+                            && *finer_bits >= bits + 2
+                            && shrank(&fine, *bits, finer.get(&key), *finer_bits)
+                        {
+                            continue;
+                        }
                     }
                 }
             }

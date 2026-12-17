@@ -1956,20 +1956,27 @@ impl PreparedFlow {
         let (accuracy_bits, endpoint_check_digits) = endpoint_thresholds(options, ambiguity)?;
         // The endpoint basis at more bits, built only if a divergent bucket
         // fails at `pt`: an analytically zero basis entry shrinks with the
-        // precision, a genuine pole does not.
-        let refined_endpoint = std::cell::OnceCell::new();
-        // The refined basis is read until the projection ends, after its
-        // evaluation's admission: what it holds stays charged until then
+        // precision, a genuine pole does not. Refinement `n` (1 or 2, the
+        // second only if the first did not settle a bucket) is at
+        // `pt + n max(pt / 2, 64)` bits.
+        let refined_endpoints = [std::cell::OnceCell::new(), std::cell::OnceCell::new()];
+        // The refined bases are read until the projection ends, after their
+        // evaluations' admissions: what they hold stays charged until then
         // (Review E6 H1: 93 MB a 142-master flow, uncounted).
-        let refined_charge = std::cell::RefCell::new(None);
-        let refine = || -> Result<&frobenius::FrobeniusBasis> {
+        let refined_charges = std::cell::RefCell::new(Vec::new());
+        let refine = |level: u32| -> Result<&frobenius::FrobeniusBasis> {
+            let refined_endpoint = level
+                .checked_sub(1)
+                .and_then(|index| refined_endpoints.get(index as usize))
+                .ok_or_else(|| Error::Limit(format!("no endpoint refinement {level}")))?;
             if let Some(basis) = refined_endpoint.get() {
                 return Ok(basis);
             }
             let fine = Precision {
-                bits: pt
-                    .bits
-                    .checked_add((pt.bits / 2).max(64))
+                bits: (pt.bits / 2)
+                    .max(64)
+                    .checked_mul(level)
+                    .and_then(|added| pt.bits.checked_add(added))
                     .ok_or_else(|| Error::Limit("refined endpoint precision overflow".into()))?,
             };
             let parameters =
@@ -1984,7 +1991,8 @@ impl PreparedFlow {
                 options.series_order,
             );
             stage(&format!(
-                "refining the physical endpoint expansion to check a divergent power (order {order} of {})",
+                "refining the physical endpoint expansion{} to check a divergent power (order {order} of {})",
+                if level > 1 { " again" } else { "" },
                 options.series_order
             ))?;
             // The preparation the endpoint basis was evaluated from, held
@@ -2005,11 +2013,11 @@ impl PreparedFlow {
             let mut basis =
                 endpoint_preparation.evaluate_with_fixed_sums(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
-            *refined_charge.borrow_mut() = admitted.map(|mut reservation| {
+            if let Some(mut reservation) = admitted {
                 let held = streamed_bases::held_values(&basis);
                 reservation.resize(crate::governor::estimate::retained(held, fine));
-                reservation.into_charge()
-            });
+                refined_charges.borrow_mut().push(reservation.into_charge());
+            }
             Ok(refined_endpoint.get_or_init(|| basis))
         };
         let values = if ordinary {
@@ -2083,8 +2091,8 @@ impl PreparedFlow {
                 .collect::<Result<Vec<_>>>()?
         };
         // The spectral arm needs neither endpoint basis.
-        drop(refined_endpoint);
-        drop(refined_charge);
+        drop(refined_endpoints);
+        drop(refined_charges);
         drop(streamed);
         drop(full_endpoint);
         drop(endpoint_admitted);

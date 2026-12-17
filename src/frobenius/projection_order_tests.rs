@@ -409,7 +409,7 @@ fn truncated_evaluation_projects_bit_identically() -> Result<()> {
             .collect::<Vec<_>>();
         for target in weights {
             let project = |fine: &FrobeniusBasis| {
-                let refine = || -> Result<&FrobeniusBasis> { Ok(fine) };
+                let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(fine) };
                 project_limit_terms(
                     &coarse,
                     &coarse_constants,

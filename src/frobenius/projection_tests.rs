@@ -262,7 +262,7 @@ fn a_lone_tiny_divergent_constant_beside_a_larger_one_is_not_discarded() -> Resu
             },
         ],
     };
-    let refine = || -> Result<&FrobeniusBasis> { Ok(&fine) };
+    let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(&fine) };
     let refined = project_limit_terms(
         &basis,
         &constants,
@@ -351,7 +351,7 @@ fn rounding_level_basis_entries_on_divergent_weights_shrink_on_a_refined_basis()
     assert!(!divergence.ambiguous, "{divergence:?}");
     let fine_precision = Precision::decimal(250)?;
     let fine = basis_at(fine_precision, rounding(fine_precision));
-    let refine = || -> Result<&FrobeniusBasis> { Ok(&fine) };
+    let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(&fine) };
     let refined = project(Some(&refine))?;
     assert!(refined.divergences.is_empty(), "{:?}", refined.divergences);
     // Finite part: 3 c_0 from the order-1 entry of component 1, plus c_1.
@@ -361,7 +361,7 @@ fn rounding_level_basis_entries_on_divergent_weights_shrink_on_a_refined_basis()
         fine_precision,
         C::new(rounding(p).re, fine_precision.real(0)),
     );
-    let refine = || -> Result<&FrobeniusBasis> { Ok(&genuine) };
+    let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(&genuine) };
     let persistent = project(Some(&refine))?;
     assert!(
         persistent
@@ -369,6 +369,113 @@ fn rounding_level_basis_entries_on_divergent_weights_shrink_on_a_refined_basis()
             .iter()
             .any(|d| d.bucket.0 == Rational::from(-1))
     );
+    Ok(())
+}
+
+/// The fixed-width sums can leave an analytically zero entry far below its
+/// precision's rounding (D2603's 36-master boundary flow: 1.36e-312 at 518
+/// bits, 3.66e-235 at 777). The first refinement then grows the bucket, and
+/// it is judged between the two refinements: zero if it shrank by at least
+/// half the bits added between them. An entry the second refinement leaves
+/// as it was stays a divergence, and so does one with no second refinement.
+#[test]
+fn a_rounding_below_its_precision_is_judged_between_two_refinements() -> Result<()> {
+    let eta = symbol!("projection_twice_refined_tests::eta");
+    let basis_at = |p: Precision, entry: C| FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(-1),
+                coefficients: vec![
+                    vec![vec![p.zero(), p.zero()]],
+                    vec![vec![entry, p.i(3)]],
+                    vec![vec![p.zero(), p.i(7)]],
+                ],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.zero(), p.i(1)]], vec![vec![p.zero(), p.zero()]]],
+            },
+        ],
+    };
+    // Summands of size 10^8 cancelled to `2^-bits` of them.
+    let rounding = |p: Precision, bits: u32| {
+        C::new(
+            p.powi(&p.i(2), -i64::from(bits)).re * p.powi(&p.i(10), 8).re,
+            p.real(0),
+        )
+    };
+    let p = Precision::decimal(150)?;
+    // At `p`, the square of its rounding; at each refinement, its own.
+    let basis = basis_at(p, rounding(p, 2 * p.bits));
+    let first = Precision {
+        bits: p.bits + p.bits / 2,
+    };
+    let second = Precision {
+        bits: p.bits + 2 * (p.bits / 2),
+    };
+    let once = basis_at(first, rounding(first, first.bits));
+    let twice = basis_at(second, rounding(second, second.bits));
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
+    let constants = [C::new(p.powi(&p.i(10), 7).re, p.real(0)), p.i(1)];
+    let project = |refined: Option<RefinedBasis<'_>>| {
+        project_limit_terms(
+            &basis,
+            &constants,
+            Some(&constants),
+            &weights,
+            symbol!("projection_twice_refined_tests::eps"),
+            eta,
+            &ahash::HashMap::default(),
+            50,
+            refined,
+        )
+    };
+    let divergent = |limit: &ProjectedLimit| {
+        limit
+            .divergences
+            .iter()
+            .any(|d| d.bucket.0 == Rational::from(-1))
+    };
+    // The first refinement alone (asked again for the second): the bucket
+    // grew, and stays a divergence.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let first_only = |level: u32| -> Result<&FrobeniusBasis> {
+        asked.borrow_mut().push(level);
+        Ok(&once)
+    };
+    assert!(divergent(&project(Some(&first_only))?));
+    assert_eq!(*asked.borrow(), vec![1, 2]);
+    // Both refinements: it shrank by 257 bits between them, zero.
+    let both = |level: u32| -> Result<&FrobeniusBasis> { Ok(if level == 1 { &once } else { &twice }) };
+    let refined = project(Some(&both))?;
+    assert!(refined.divergences.is_empty(), "{:?}", refined.divergences);
+    assert!(p.close(&refined.value, &p.i(30_000_001), 100));
+    // A second refinement that leaves it as it was: still divergent.
+    let steady = basis_at(second, C::new(rounding(first, first.bits).re, second.real(0)));
+    let unchanged = |level: u32| -> Result<&FrobeniusBasis> { Ok(if level == 1 { &once } else { &steady }) };
+    assert!(divergent(&project(Some(&unchanged))?));
+    // A bucket the first refinement settles never asks for the second.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let settled = basis_at(second, rounding(second, second.bits));
+    let coarse = basis_at(p, rounding(p, p.bits));
+    let single = |level: u32| -> Result<&FrobeniusBasis> {
+        asked.borrow_mut().push(level);
+        Ok(&settled)
+    };
+    let projected = project_limit_terms(
+        &coarse,
+        &constants,
+        Some(&constants),
+        &weights,
+        symbol!("projection_twice_refined_tests::eps"),
+        eta,
+        &ahash::HashMap::default(),
+        50,
+        Some(&single),
+    )?;
+    assert!(projected.divergences.is_empty(), "{:?}", projected.divergences);
+    assert_eq!(*asked.borrow(), vec![1]);
     Ok(())
 }
 
@@ -476,7 +583,7 @@ fn refined_basis_does_not_accept_a_bucket_above_the_check_ceiling() -> Result<()
         fine_precision,
         C::new(fine_precision.tolerance(100), fine_precision.real(0)),
     );
-    let refine = || -> Result<&FrobeniusBasis> { Ok(&fine) };
+    let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(&fine) };
     let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
     let constants = [p.i(1), p.i(1)];
     let projected = project_limit_terms(
