@@ -27,10 +27,12 @@
 //!   waiting worker might hold or produce. It may offer work and wait for
 //!   the helpers that took it; a helper never waits for the governor (next
 //!   rule), so every admitted phase finishes.
-//! - A thread that holds an admission, or helps with offered work while it
-//!   waits for one, is admitted at once (its estimate is still counted).
-//!   Admissions therefore never wait inside one another, and offered work
-//!   never waits for a reservation of the thread that runs it.
+//! - A thread that holds an admission (other than a tiny one that passed
+//!   the waiters, below), or helps with offered work while it waits for
+//!   one, is admitted at once (its estimate is still counted). Admissions
+//!   that count as running therefore never wait inside one another, and
+//!   offered work never waits for a reservation of the thread that runs
+//!   it.
 //! - Waiters are admitted in order: those whose threads hold a charge
 //!   (work under way, whose kept memory is returned only once it goes on)
 //!   before the others, each in arrival order. The first waiter is
@@ -47,7 +49,13 @@
 //!   once no admission that came through the queue runs, whatever the tiny
 //!   ones hold: it waits for none of them, and no waiter starves. (D0471's
 //!   151 kB equation compiles waited up to 171 s behind endpoint streams of
-//!   1.2 GB that did not fit.)
+//!   1.2 GB that did not fit.) Neither does it make its thread's later
+//!   admissions immediate: those queue as any other (and may wait while it
+//!   is held, which stalls nothing, since it does not run), so a tiny
+//!   admission never opens a large one past the waiters. One that
+//!   [grows](Reservation::resize) past [`TINY_ADMISSION`] or the tiny share
+//!   counts as running from then on, as if admitted through the queue, so
+//!   the tiny admissions never hold more than their share (Review E7 L1).
 //! - A waiter that is cancelled, or unwinds, leaves the queue; the next one
 //!   is woken. A reservation returns its bytes when dropped, on every path
 //!   and on the thread that took it.
@@ -263,6 +271,9 @@ thread_local! {
 thread_local! {
     /// Admissions this thread holds.
     static HELD: Cell<usize> = const { Cell::new(0) };
+    /// The tiny admissions among them that passed the waiters: they do not
+    /// make this thread's admissions immediate ([`nested`]).
+    static TINY: Cell<usize> = const { Cell::new(0) };
     /// The bytes of the [`Phase::Transport`] admissions among them
     /// ([`admitted_transport_bytes`]).
     static TRANSPORT: Cell<usize> = const { Cell::new(0) };
@@ -273,9 +284,17 @@ thread_local! {
     static CHARGED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Whether an admission on this thread is granted at once.
+/// Whether an admission on this thread is granted at once: it holds one
+/// that is not a tiny admission that passed the waiters, or helps while it
+/// waits for one.
 fn nested() -> bool {
-    HELD.with(Cell::get) > 0 || HELPING.with(Cell::get) > 0
+    HELD.with(Cell::get) > TINY.with(Cell::get) || HELPING.with(Cell::get) > 0
+}
+
+/// Count a held tiny admission this thread takes (`true`) or no longer
+/// holds as one.
+fn track_tiny(taken: bool) {
+    TINY.with(|count| count.set(if taken { count.get() + 1 } else { count.get() - 1 }));
 }
 
 /// Whether this thread holds a charge: work under way whose memory is
@@ -290,11 +309,13 @@ fn track_charge(taken: bool) {
 }
 
 /// Whether this thread holds an admission, or helps with offered work
-/// while it waits for one: its admissions are then immediate, so it must
-/// not run work whose phases take ordinary admissions (another worker's
-/// sibling families, `reduction::sibling_help`). Charges do not count.
+/// while it waits for one: its admissions are then immediate (but for a
+/// tiny one's, [`nested`]), so it must not run work whose phases take
+/// ordinary admissions (another worker's sibling families,
+/// `reduction::sibling_help`). A tiny admission counts here as any other.
+/// Charges do not count.
 pub(crate) fn holds_admission() -> bool {
-    nested()
+    HELD.with(Cell::get) > 0 || HELPING.with(Cell::get) > 0
 }
 
 /// The bytes of the [`Phase::Transport`] admissions this thread holds: the
@@ -658,7 +679,10 @@ impl Governor {
             });
         }
         let mut reservation = Reservation::new(self.clone(), phase, cost.get(), !passed, waited, true);
-        reservation.tiny = passed;
+        if passed {
+            reservation.tiny = true;
+            track_tiny(true);
+        }
         Ok(reservation)
     }
 
@@ -851,6 +875,9 @@ impl Reservation {
             }
             state.stats.charges += 1;
         }
+        if self.tiny && self.held {
+            track_tiny(false);
+        }
         self.tiny = false;
         if !self.charged {
             track_charge(true);
@@ -867,20 +894,44 @@ impl Reservation {
     }
 
     /// Replace the estimate with `bytes` (a measured size, or what is still
-    /// held); never waits. Part of the interface for the graph builds.
+    /// held); never waits. Part of the interface for the graph builds. A
+    /// tiny admission that passed the waiters and grows past
+    /// [`TINY_ADMISSION`], or past the tiny admissions' share of the budget
+    /// ([`TINY_SHARE`]), counts as running from then on, as if it had been
+    /// admitted through the queue (and as an overdraft if it takes the
+    /// reserved bytes past the budget): the tiny admissions never hold more
+    /// than their share (Review E7 L1).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resize(&mut self, bytes: usize) {
         let mut state = self.governor.lock();
+        let budget = self.governor.budget;
         state.reserved = state.reserved - self.bytes as u128 + bytes as u128;
         if self.charged {
             state.charged = state.charged - self.bytes as u128 + bytes as u128;
         }
+        let mut ran = false;
         if self.tiny {
-            state.tiny = state.tiny - self.bytes as u128 + bytes as u128;
+            let tiny = state.tiny - self.bytes as u128;
+            if bytes > TINY_ADMISSION || tiny + bytes as u128 > (budget / TINY_SHARE) as u128 {
+                state.tiny = tiny;
+                state.running += 1;
+                state.stats.peak_running = state.stats.peak_running.max(state.running);
+                if budget != 0 && state.reserved > budget as u128 {
+                    state.stats.overdrafts += 1;
+                }
+                self.tiny = false;
+                self.running = true;
+                ran = true;
+            } else {
+                state.tiny = tiny + bytes as u128;
+            }
         }
         state.note_largest(self.phase, bytes);
         state.note_peak();
         drop(state);
+        if ran && self.held {
+            track_tiny(false);
+        }
         if self.held {
             track_transport(self.phase, self.bytes, false);
             track_transport(self.phase, bytes, true);
@@ -898,6 +949,9 @@ impl Drop for Reservation {
         if self.held {
             HELD.with(|held| held.set(held.get() - 1));
             track_transport(self.phase, self.bytes, false);
+            if self.tiny {
+                track_tiny(false);
+            }
         }
         if self.charged {
             track_charge(false);

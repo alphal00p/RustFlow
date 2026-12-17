@@ -430,6 +430,90 @@ fn a_tiny_request_passes_waiters_without_starving_them() {
     assert_eq!(state.stats.overdrafts, 1);
 }
 
+/// Review E7 L1: a tiny admission that passed the waiters stays within the
+/// tiny share. It does not make its thread's later admissions immediate: a
+/// large one queues and waits for room as any other. Once it grows past
+/// [`TINY_ADMISSION`], or past the tiny share, it counts as running (an
+/// overdraft if it takes the reserved bytes past the budget), and its
+/// thread's admissions are immediate again; every byte is returned.
+#[test]
+fn a_tiny_admission_neither_opens_a_large_one_nor_grows_past_its_share() {
+    const MIB: usize = 1 << 20;
+    // A 4 MiB share for the tiny admissions.
+    let governor = Arc::new(Governor::new(256 * MIB, None));
+    let (release, later) = (AtomicBool::new(false), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let (governor, release, later) = (&governor, &release, &later);
+        let (sender, admitted) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let held = governor.admit(Phase::FrobeniusStream, || 250 * MIB, &token()).unwrap();
+            sender.send(()).unwrap();
+            until(|| release.load(Ordering::SeqCst));
+            drop(held);
+        });
+        admitted.recv().unwrap();
+        let mut tiny = governor.admit(Phase::Compile, || MIB, &token()).unwrap();
+        assert!(tiny.tiny && !tiny.running);
+        {
+            let state = governor.lock();
+            assert_eq!((state.running, state.tiny), (1, MIB as u128));
+        }
+        // Not immediate on its thread: 100 MiB does not fit next to the
+        // first admission, so it waits until that one ends.
+        assert!(!governor.admits_now(100 * MIB));
+        scope.spawn(move || {
+            until(|| governor.waiting() == 1);
+            release.store(true, Ordering::SeqCst);
+        });
+        let large = governor.admit(Phase::Replay, || 100 * MIB, &token()).unwrap();
+        assert!(large.waited());
+        drop(large);
+        // Two more tiny admissions fill the share; one of them grows past it.
+        let other = governor.admit(Phase::Compile, || 2 * MIB, &token()).unwrap();
+        let mut grown = governor.admit(Phase::Compile, || MIB, &token()).unwrap();
+        assert!(other.tiny && grown.tiny);
+        assert_eq!(governor.lock().tiny, 4 * MIB as u128);
+        grown.resize(MIB / 2);
+        assert!(grown.tiny);
+        assert_eq!(governor.lock().tiny, 7 * MIB as u128 / 2);
+        grown.resize(2 * MIB);
+        assert!(!grown.tiny && grown.running);
+        {
+            let state = governor.lock();
+            assert_eq!((state.tiny, state.running), (3 * MIB as u128, 1));
+        }
+        drop(grown);
+        drop(other);
+        // Past the tiny size and the budget: it runs, an overdraft.
+        let overdrafts = governor.stats().overdrafts;
+        let (sender, admitted) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let held = governor.admit(Phase::FrobeniusStream, || 250 * MIB, &token()).unwrap();
+            sender.send(()).unwrap();
+            until(|| later.load(Ordering::SeqCst));
+            drop(held);
+        });
+        admitted.recv().unwrap();
+        assert!(!governor.admits_now(usize::MAX));
+        tiny.resize(TINY_ADMISSION + 1);
+        assert!(!tiny.tiny && tiny.running);
+        {
+            let state = governor.lock();
+            assert_eq!((state.tiny, state.running), (0, 2));
+            assert_eq!(state.stats.overdrafts, overdrafts + 1);
+        }
+        // Running now: its thread's admissions are immediate again.
+        assert!(governor.admits_now(usize::MAX));
+        tiny.resize(MIB);
+        assert!(!tiny.tiny && tiny.running);
+        later.store(true, Ordering::SeqCst);
+        drop(tiny);
+    });
+    let state = governor.lock();
+    assert_eq!((state.reserved, state.running, state.tiny, state.queue.len()), (0, 0, 0, 0));
+    assert_eq!((HELD.with(Cell::get), TINY.with(Cell::get)), (0, 0));
+}
+
 #[test]
 fn admissions_inside_admissions_never_wait() {
     let governor = Arc::new(Governor::new(100, None));
@@ -1041,8 +1125,10 @@ fn concurrent_admissions_charges_cancellations_and_panics_return_every_byte() {
                             Ok(mut held) => {
                                 match next() % 6 {
                                     0 => {
+                                        // Immediate inside an admission that runs; inside a
+                                        // tiny one it queues as any other (Review E7 L1).
                                         let inner = governor.admit(Phase::Transport, || 900, &token()).unwrap();
-                                        assert!(!inner.waited());
+                                        assert!(held.tiny || !inner.waited());
                                         drop(inner);
                                     }
                                     1 => held.resize((next() % 2000) as usize),
