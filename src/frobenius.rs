@@ -958,7 +958,8 @@ impl PreparedFrobenius {
     /// accurate but round differently: one that `evaluate` leaves an exact
     /// zero can be a nonzero below the rounding. For a basis whose readers
     /// judge coefficients against tolerances or a refined basis, never for
-    /// one read by an exact-zero test such as [`project_limit`]'s.
+    /// one read by an exact-zero test such as [`project_limit`]'s, nor for
+    /// the refined basis itself ([`Self::evaluate_refined`]).
     pub(crate) fn evaluate_with_fixed_sums(
         &self,
         p: Precision,
@@ -967,6 +968,24 @@ impl PreparedFrobenius {
         context: &RunContext,
     ) -> Result<FrobeniusBasis> {
         self.evaluate_with_policy(p, values, order, context, false, true)
+    }
+
+    /// The basis a refined check of [`project_limit_terms`] reads: the MPFR
+    /// sums of [`Self::evaluate`]. The check judges an analytically zero
+    /// entry by how it shrinks with the precision, and the MPFR sums leave
+    /// one at an exact zero or at a residual that shrinks with `p`. The
+    /// fixed-width sums' residuals need not: D2603's 109-master single-mass
+    /// flow (`4c931b753bc1`, power -4, log 1) had one entry at 1.5e-458 at
+    /// 518 bits and 9.0e-477 at 777 on them, and 2.2e-693 at 777 on the
+    /// MPFR sums.
+    pub(crate) fn evaluate_refined(
+        &self,
+        p: Precision,
+        values: &ahash::HashMap<Atom, C>,
+        order: usize,
+        context: &RunContext,
+    ) -> Result<FrobeniusBasis> {
+        self.evaluate(p, values, order, context)
     }
 
     /// Endpoint admission must not erase a small divergent logarithmic sector.
@@ -1456,13 +1475,18 @@ struct BucketSums {
 /// precision's. The fixed-width sums can leave it far below
 /// (`PreparedFrobenius::evaluate_with_fixed_sums`): D2603's 36-master
 /// boundary flow (epsilon = -1/100000) had an analytically zero entry of
-/// 1.36e-312 at 518 bits, about `2^-1037`, and 3.66e-235 at 777. A bucket
-/// that more than doubled on the first refinement, still within the ceiling,
-/// is projected once more on the second, and is zero if it shrank by at
-/// least half the bits added between the two refinements. A genuine entry is
-/// the same at every precision and passes neither; one the transport
-/// precision resolved changes by far less than a factor of two, so it never
-/// builds the second refinement.
+/// 1.36e-312 at 518 bits, about `2^-1037`, and 3.66e-235 at 777. Its
+/// 109-master single-mass flow had one at about 1.5e-458 at 518 bits and
+/// 9.0e-477 at 777, both on the fixed-width sums: 60 bits less, not the 129
+/// the check asks. The refined bases take the MPFR sums
+/// (`PreparedFrobenius::evaluate_refined`), whose residuals shrink with the
+/// precision (2.2e-693 at 777 bits there). A bucket that more than doubled
+/// on the first refinement, still within the ceiling, is projected once more
+/// on the second, and is zero if it shrank by at least half the bits added
+/// between the two refinements. A genuine entry is the same at every
+/// precision and passes neither; one the transport precision resolved
+/// changes by far less than a factor of two, so it never builds the second
+/// refinement.
 ///
 /// A bucket above the ceiling or a genuine pole (a nonzero entry, or a tiny
 /// nonzero constant) does not pass and is classified as before. Every

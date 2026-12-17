@@ -1958,7 +1958,9 @@ impl PreparedFlow {
         // fails at `pt`: an analytically zero basis entry shrinks with the
         // precision, a genuine pole does not. Refinement `n` (1 or 2, the
         // second only if the first did not settle a bucket) is at
-        // `pt + n max(pt / 2, 64)` bits.
+        // `pt + n max(pt / 2, 64)` bits, on the MPFR sums: an analytically
+        // zero entry is an exact zero there or a residual that shrinks with
+        // the precision (`frobenius::PreparedFrobenius::evaluate_refined`).
         let refined_endpoints = [std::cell::OnceCell::new(), std::cell::OnceCell::new()];
         // The refined bases are read until the projection ends, after their
         // evaluations' admissions: what they hold stays charged until then
@@ -2010,8 +2012,7 @@ impl PreparedFlow {
             let admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
                 crate::governor::estimate::evaluated_basis(values, n, fine)
             })?;
-            let mut basis =
-                endpoint_preparation.evaluate_with_fixed_sums(fine, &parameters, order, context)?;
+            let mut basis = endpoint_preparation.evaluate_refined(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
             if let Some(mut reservation) = admitted {
                 let held = streamed_bases::held_values(&basis);

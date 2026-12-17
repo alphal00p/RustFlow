@@ -114,12 +114,18 @@ rounding of the recurrence that built it, and times a nonzero constant looks
 like a pole. The bucket is zero if it shrank by at least half the added bits.
 The fixed-width sums can leave such an entry far below its precision's
 rounding: D2603's 36-master boundary flow (epsilon = -1/100000) had one of
-1.36e-312 at 518 bits and 3.66e-235 at 777. A bucket that more than doubled
-on the first refinement, still within the ceiling, is projected once more at
+1.36e-312 at 518 bits and 3.66e-235 at 777. Nor do their residuals shrink
+steadily with the precision: its 109-master single-mass flow had one of
+1.5e-458 at 518 bits and 9.0e-477 at 777, 60 bits less where the check asks
+for 129. The refined bases therefore take the MPFR sums, on which that entry
+was 2.2e-693 at 777 bits; the endpoint basis at `pt` keeps the fixed-width
+sums. A bucket that more than doubled on the first refinement, still within
+the ceiling, is projected once more at
 `pt + 2 max(pt / 2, 64)` bits and is zero if it shrank by at least half the
 bits added between the two refinements. A genuine entry is the same at every
 precision and passes neither. Before, those buckets took a retry at 108 to
-113 more working digits, still failed and failed their sample.
+114 more working digits; the 25- and 36-master ones still failed and failed
+their sample.
 
 A definite bucket (above the noise the tolerance on every constant allows,
 and cancelled through fewer than 20 digits among its terms) is a genuine

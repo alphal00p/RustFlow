@@ -106,8 +106,15 @@ fn the_sealed_projection_reads_the_exact_zeros_of_the_mpfr_sums() -> Result<()> 
         let fine = Precision {
             bits: bits + (bits / 2).max(64),
         };
-        let refined = prepared.evaluate_with_fixed_sums(fine, &values, 6, &context)?;
-        let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(&refined) };
+        // The refined basis takes the MPFR sums: the entry is an exact zero
+        // there, and the first refinement settles the bucket.
+        let refined = prepared.evaluate_refined(fine, &values, 6, &context)?;
+        assert_eq!(residual(fine, &refined), fine.real(0), "{bits} bits");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let refine = |level: u32| -> Result<&FrobeniusBasis> {
+            asked.borrow_mut().push(level);
+            Ok(&refined)
+        };
         let terms = project_limit_terms(
             &basis,
             &constants(p, &basis),
@@ -121,12 +128,14 @@ fn the_sealed_projection_reads_the_exact_zeros_of_the_mpfr_sums() -> Result<()> 
         )?;
         assert!(terms.divergences.is_empty(), "{bits} bits");
         assert_eq!(terms.value, p.zero(), "{bits} bits");
+        assert!(asked.borrow().iter().all(|level| *level == 1), "{bits} bits: {:?}", asked.borrow());
     }
     Ok(())
 }
 
 /// With the native kernels the residual is there: the test above is not
-/// vacuous, and `evaluate` must not take the fixed-width sums.
+/// vacuous, and neither `evaluate` nor the refined basis may take the
+/// fixed-width sums.
 #[cfg(feature = "native")]
 #[test]
 fn the_fixed_width_sums_leave_a_residual_below_the_rounding() -> Result<()> {
@@ -137,6 +146,8 @@ fn the_fixed_width_sums_leave_a_residual_below_the_rounding() -> Result<()> {
         let p = Precision { bits };
         let basis = prepared.evaluate_with_fixed_sums(p, &values, 6, &context)?;
         assert!(residual(p, &basis) > p.real(0), "{bits} bits");
+        let refined = prepared.evaluate_refined(p, &values, 6, &context)?;
+        assert_eq!(residual(p, &refined), p.real(0), "{bits} bits");
     }
     Ok(())
 }
