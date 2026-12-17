@@ -1292,6 +1292,11 @@ impl RecursiveBoundary<'_> {
                             .as_ref()
                             .is_err_and(|error| !crate::reduction::is_busy_shared_graph(error))
                     },
+                    |outcome| {
+                        outcome
+                            .as_ref()
+                            .is_err_and(crate::reduction::is_busy_shared_graph)
+                    },
                 )
             },
             |request| evaluate(request, false),

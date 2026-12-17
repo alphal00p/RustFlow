@@ -73,6 +73,9 @@ thread_local! {
     static HELPING: Cell<usize> = const { Cell::new(0) };
     /// Coordinates started on this thread that have not returned yet.
     static STARTED_HERE: Cell<usize> = const { Cell::new(0) };
+    /// Whether the last item of [`map_until_failure`] this thread ran made
+    /// no progress: deferred (its graph busy) or skipped after a failure.
+    static UNPRODUCTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 type Job<'a> = dyn Fn(usize) + Sync + 'a;
@@ -224,24 +227,30 @@ pub(crate) struct SiblingBoard {
 /// workers may run items concurrently ([`SiblingBoard::map_at`] at
 /// recursion `depth`); a later item may fail first, but an earlier item it
 /// overtook still runs, so the earliest failure in item order, and every
-/// result before it, never depend on scheduling.
+/// result before it, never depend on scheduling. An item `deferred` says
+/// made no progress (its shared graph is busy) is not progress for a
+/// blocked walker that helped with it ([`SiblingBoard::help_blocked`]).
 pub(crate) fn map_until_failure<T: Sync, R: Send>(
     board: Option<&SiblingBoard>,
     depth: usize,
     items: &[T],
     f: impl Fn(&T) -> R + Sync,
     fails: impl Fn(&R) -> bool + Sync,
+    deferred: impl Fn(&R) -> bool + Sync,
 ) -> Vec<Option<R>> {
     let earliest = AtomicUsize::new(usize::MAX);
     let indices = (0..items.len()).collect::<Vec<_>>();
     let pass = |&index: &usize| {
         if index > earliest.load(Ordering::Acquire) {
+            UNPRODUCTIVE.set(true);
             return None;
         }
         let outcome = f(&items[index]);
         if fails(&outcome) {
             earliest.fetch_min(index, Ordering::AcqRel);
         }
+        // Set after `f`, so a nested item it ran does not decide.
+        UNPRODUCTIVE.set(deferred(&outcome));
         Some(outcome)
     };
     match board {
@@ -271,6 +280,12 @@ impl SiblingBoard {
         if items.len() < 2 {
             return items.iter().map(f).collect();
         }
+        // Its items take ordinary admissions on the helpers, which may wait
+        // (Review E7 L12).
+        debug_assert!(
+            !crate::governor::holds_admission(),
+            "a thread that holds a governor admission offers no siblings"
+        );
         type Slot<R> = Mutex<Option<std::thread::Result<R>>>;
         let slots: Vec<Slot<R>> = items.iter().map(|_| Mutex::new(None)).collect();
         let owner = std::thread::current().id();
@@ -334,7 +349,9 @@ impl SiblingBoard {
     }
 
     /// Run one item of an open share of at least `depth`, the deepest
-    /// first (its subtree is the smallest). Returns whether one ran.
+    /// first (its subtree is the smallest). Returns whether one ran and made
+    /// progress: an item [`map_until_failure`] found deferred (its graph is
+    /// busy too) or skipped counts as none.
     fn help_deeper(&self, depth: usize) -> bool {
         loop {
             let share = lock(&self.open)
@@ -343,8 +360,12 @@ impl SiblingBoard {
                 .max_by_key(|s| s.depth)
                 .cloned();
             match share {
-                Some(share) if share.help(true) => return true,
-                Some(_) => continue,
+                Some(share) => {
+                    UNPRODUCTIVE.set(false);
+                    if share.help(true) {
+                        return !UNPRODUCTIVE.replace(false);
+                    }
+                }
                 None => return false,
             }
         }
@@ -353,9 +374,12 @@ impl SiblingBoard {
     /// Called by a walker at recursion `depth` every remaining sibling of
     /// which waits for a shared graph another worker builds: run one offered
     /// item of a share at `depth` or deeper, if this thread may help (it
-    /// holds no governor admission), and return whether one ran. The walker
-    /// then looks at its own siblings again; when none was offered it waits
-    /// for the graph.
+    /// holds no governor admission), and return whether one ran and made
+    /// progress. The walker then looks at its own siblings again; otherwise
+    /// it waits for the graph. An offered item whose graph is busy too does
+    /// not count (Review E7 L3): two blocked walkers would otherwise trade
+    /// each other's busy siblings, each setting up the item's flow again
+    /// only to defer it, until the graphs were built.
     pub(crate) fn help_blocked(&self, depth: usize) -> bool {
         may_help() && self.help_deeper(depth)
     }
@@ -545,6 +569,7 @@ mod tests {
                         }
                     },
                     Result::is_err,
+                    |_| false,
                 )
             })
             .pop()
@@ -562,6 +587,7 @@ mod tests {
                 &items,
                 |&v| if v == 9 { Err(9) } else { Ok(v) },
                 Result::is_err,
+                |_| false,
             );
             assert!(alone[10..].iter().all(Option::is_none));
             assert_eq!(alone[9], Some(Err(9)));
@@ -790,6 +816,55 @@ mod tests {
                 1
             );
             assert_eq!(owner.join().unwrap(), (0..6).map(|w| w * 2).collect::<Vec<u64>>());
+        });
+        assert!(board.open.lock().unwrap().is_empty());
+    }
+
+    /// Review E7 L3: a blocked walker that helps with an item whose graph is
+    /// busy too (deferred) has made no progress, so it waits for its own
+    /// graph instead of looking at its siblings again; an item that ran
+    /// counts.
+    #[test]
+    fn a_blocked_walker_helping_with_a_busy_item_has_made_no_progress() {
+        let board = Arc::new(SiblingBoard::default());
+        let ran_on = Mutex::new(Vec::new());
+        let blocked = std::thread::current().id();
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let (board, ran_on, ready) = (&board, &ran_on, &ready);
+            let owner = scope.spawn(move || {
+                map_until_failure(
+                    Some(board),
+                    3,
+                    &(0..4).collect::<Vec<u64>>(),
+                    |w| {
+                        if *w == 0 {
+                            ready.wait();
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        ran_on.lock().unwrap().push((*w, std::thread::current().id()));
+                        if *w == 1 { Err("busy") } else { Ok(w * 2) }
+                    },
+                    |outcome| outcome.is_err_and(|e| e != "busy"),
+                    |outcome| *outcome == Err("busy"),
+                )
+            });
+            ready.wait();
+            // Item 1: busy, no progress; item 2: progress.
+            assert!(!board.help_blocked(3));
+            assert!(board.help_blocked(3));
+            let mine = ran_on
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, t)| *t == blocked)
+                .map(|(w, _)| *w)
+                .collect::<Vec<_>>();
+            assert_eq!(mine, vec![1, 2]);
+            assert_eq!(
+                owner.join().unwrap(),
+                vec![Some(Ok(0)), Some(Err("busy")), Some(Ok(4)), Some(Ok(6))]
+            );
         });
         assert!(board.open.lock().unwrap().is_empty());
     }
