@@ -1326,6 +1326,12 @@ pub(crate) struct Divergence {
     /// largest constant (`10^-100 / eta` on `y = 1`). Zero when the norm is
     /// at least that size.
     pub(crate) suppressed_digits: f64,
+    /// `log10` of the projection's scale, `max(scale, 1)` (the sum of the
+    /// magnitudes of the finite part's terms, at least one): the size the
+    /// check ceiling is relative to. A bucket far below it is negligible
+    /// beside the finite part, whatever its weights
+    /// (`engine::Ambiguity::resolve_definite`).
+    pub(crate) scale_digits: f64,
     /// The largest term of the bucket: its endpoint column and `log10` of
     /// its constant relative to the largest constant (`None` if no column
     /// entered). For diagnostics only.
@@ -1643,6 +1649,7 @@ pub(crate) fn project_limit_terms_at_accuracy(
                 amplitude_digits: digits(&norm, &p.real(1)),
                 bucket: key,
                 suppressed_digits,
+                scale_digits: digits(&finite_scale, &p.real(1)),
                 dominant,
             });
         }

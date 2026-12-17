@@ -118,6 +118,15 @@ epsilon = 1/50000 left a bucket of 1.35e-67 against an allowed 1.92e-63 that 36
 more arithmetic digits did not move. It then passes only if it fell by at
 least half the added digits, and is rejected if it persists again.
 
+A definite bucket at least 20 digits below the projection's scale
+(`max(scale, 1)`, the size of the finite part's terms) takes the same retry
+however close it lies to its weights. It is far below anything the finite
+part shows, so the retry costs less than the sample recomputation it replaces,
+and the bucket is judged just as strictly. D2603's flow at epsilon = 3/100000
+left a power-(-1) bucket of 2.38e-527 against an allowed 5.11e-594, only
+3.3 digits below its weights. A bucket within 20 digits of both the scale and
+its weights is rejected at once, as before.
+
 If large Frobenius coefficients leave a residual in a homogeneous region
 equation, the recursive provider can regenerate the infinity basis once
 at higher arithmetic precision. It reuses the evaluated region values

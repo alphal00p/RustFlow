@@ -25,6 +25,12 @@ pub(crate) const LOCAL_PRECISION_RETRIES: usize = 2;
 /// this many digits is attributed to arithmetic precision and retried; one
 /// with less cancellation is a genuine divergence and is rejected.
 pub(super) const PRECISION_LIMITED_CANCELLATION_DIGITS: f64 = 20.0;
+/// A definite endpoint bucket at least this many digits below its
+/// projection's scale (`max(scale, 1)`) is negligible beside the finite
+/// part: it takes the evaluation's one retry at more working digits however
+/// far below its weights it lies, and is judged as strictly after it
+/// (`engine::Ambiguity::resolve_definite`).
+pub(super) const NEGLIGIBLE_BUCKET_DIGITS: f64 = 20.0;
 
 /// Binary digits for `digits` decimal digits, at least 64.
 pub(super) fn bits_for_digits(digits: f64) -> u32 {

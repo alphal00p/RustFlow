@@ -103,6 +103,17 @@ impl Ambiguity {
     /// accuracy target that feeds the constants, while the projection keeps
     /// the thresholds of this attempt ([`Ambiguity::thresholds`]).
     ///
+    /// A bucket at least [`transport_profile::NEGLIGIBLE_BUCKET_DIGITS`]
+    /// below the projection's scale (`max(scale, 1)`,
+    /// `frobenius::Divergence::scale_digits`) asks for the same retry
+    /// however far below its weights it is: it is far below anything the
+    /// finite part can show, so the retry costs no more than the sample
+    /// retry it replaces, and the bucket is still judged as strictly. On
+    /// D2603 (epsilon = 3/100000) a power-(-1), log-0 bucket of 2.38e-527,
+    /// against an allowed 5.11e-594, lay only 3.3 digits below its weights
+    /// and was rejected, and the whole sample was recomputed at a higher
+    /// profile.
+    ///
     /// The bucket is recorded like an ambiguous one. If the retry leaves it
     /// at or below the same allowed noise, [`Ambiguity::resolve`] decides
     /// it: a numerical zero only if it fell by at least half the added
@@ -119,12 +130,13 @@ impl Ambiguity {
         let earlier = seen
             .iter()
             .any(|(t, bucket, _, b)| *t == target && *bucket == divergence.bucket && *b < bits);
+        let suppressed = divergence.suppressed_digits
+            >= transport_profile::PRECISION_LIMITED_CANCELLATION_DIGITS;
         if earlier
             || !self.working.get()
             || !self.retry.get()
             || self.working_taken.get()
-            || divergence.suppressed_digits
-                < transport_profile::PRECISION_LIMITED_CANCELLATION_DIGITS
+            || !(suppressed || negligible(divergence))
         {
             return Resolution::Reject;
         }
@@ -485,6 +497,14 @@ fn precision_retries<T>(
     unreachable!("the retry loop returns")
 }
 
+/// Whether `divergence` is negligible: at least
+/// [`transport_profile::NEGLIGIBLE_BUCKET_DIGITS`] below its projection's
+/// scale, `max(scale, 1)` ([`Ambiguity::resolve_definite`]).
+fn negligible(divergence: &frobenius::Divergence) -> bool {
+    divergence.amplitude_digits
+        <= divergence.scale_digits - transport_profile::NEGLIGIBLE_BUCKET_DIGITS
+}
+
 /// Extra working digits for a failure `excess` digits above its tolerance:
 /// its excess and eight more, so that what falls with the working digits ends
 /// below the tolerance with digits to spare. At most one thousand.
@@ -517,8 +537,16 @@ fn working_retry_context(divergence: &frobenius::Divergence) -> String {
             format!("; its largest term is endpoint column {column}, whose constant is 10^{digits:.1} of the largest")
         })
         .unwrap_or_default();
+    let below_scale = if negligible(divergence) {
+        format!(
+            ", {:.1} digits below the scale",
+            divergence.scale_digits - divergence.amplitude_digits
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{} [{:.1} digits below its weights at the largest constant{largest}]",
+        "{} [{:.1} digits below its weights at the largest constant{below_scale}{largest}]",
         divergence.message, divergence.suppressed_digits
     )
 }
@@ -2930,6 +2958,7 @@ mod ambiguity_tests {
             bucket: (Rational::from(-1), 0),
             amplitude_digits: target_digits,
             suppressed_digits: 0.0,
+            scale_digits: 0.0,
             dominant: None,
         }
     }
@@ -3065,6 +3094,7 @@ mod ambiguity_tests {
             bucket: (Rational::from(power), 0),
             amplitude_digits,
             suppressed_digits: 0.0,
+            scale_digits: 0.0,
             dominant: None,
         }
     }
@@ -3234,6 +3264,7 @@ mod ambiguity_tests {
             bucket: (Rational::zero(), 1),
             amplitude_digits,
             suppressed_digits,
+            scale_digits: 0.0,
             dominant: Some((3, amplitude_digits)),
         }
     }
@@ -3372,6 +3403,88 @@ mod ambiguity_tests {
             Err(Error::Accuracy(_))
         ));
         assert_eq!(mixed.take_working_digits(), None);
+        Ok(())
+    }
+
+    /// D2603 at epsilon = 3/100000: a definite power-(-1), log-0 bucket of
+    /// 2.38e-527 against an allowed 5.11e-594 lies only 3.3 digits below its
+    /// weights at the largest constant, but 526.6 below the projection's
+    /// scale. It asks once for more working digits, 75 (its 66.7 digits over
+    /// the allowed noise and eight), and is then accepted only as a
+    /// numerical zero below the allowed noise, fallen by at least half the
+    /// added digits; it is rejected if it persists. A bucket as far above
+    /// its allowed noise but within 20 digits of the scale (of one, or of a
+    /// larger finite part) is a genuine divergence, rejected at once.
+    #[test]
+    fn a_negligible_definite_bucket_asks_once_for_more_working_digits() -> Result<()> {
+        let p = Precision::decimal(40)?;
+        let first = || vec![limit_with(p, 7, vec![definite(-526.6, 66.67, 3.33)])];
+        let options = FlowOptions {
+            guard_digits: 83,
+            ..FlowOptions::default()
+        };
+        let retried = |ambiguity: &Ambiguity| -> Result<()> {
+            match resolve_projected_limits(first(), p, 500, Some(ambiguity)) {
+                Err(Error::InsufficientPrecision {
+                    minimum_bits,
+                    context,
+                }) => {
+                    assert_eq!(minimum_bits, 500);
+                    assert!(
+                        context.contains("[3.3 digits below its weights at the largest constant, 526.6 digits below the scale;"),
+                        "{context}"
+                    );
+                }
+                other => panic!("expected a working retry, got {other:?}"),
+            }
+            assert_eq!(ambiguity.take_working_digits(), Some(75));
+            ambiguity.take_working_retry(&options)
+        };
+        // A numerical zero at 75 more digits (249 bits): accepted.
+        let ambiguity = working(true);
+        retried(&ambiguity)?;
+        let mut zero = definite(-602.0, -8.0, 3.3);
+        zero.ambiguous = true;
+        assert_eq!(
+            resolve_projected_limits(vec![limit_with(p, 7, vec![zero])], p, 749, Some(&ambiguity))?,
+            vec![p.i(7)]
+        );
+        // Persisting above the allowed noise: rejected, never asks again.
+        let persistent = working(true);
+        retried(&persistent)?;
+        match resolve_projected_limits(
+            vec![limit_with(p, 7, vec![definite(-526.5, 66.7, 3.3)])],
+            p,
+            749,
+            Some(&persistent),
+        ) {
+            Err(Error::Accuracy(message)) => assert!(message.contains("persists"), "{message}"),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert_eq!(persistent.take_working_digits(), None);
+        // Below the allowed noise but fallen by less than half the added
+        // digits, with no retry left: rejected.
+        let stuck = working(true);
+        retried(&stuck)?;
+        stuck.retry.set(false);
+        let mut barely = definite(-560.0, -1.0, 3.3);
+        barely.ambiguous = true;
+        assert!(matches!(
+            resolve_projected_limits(vec![limit_with(p, 7, vec![barely])], p, 749, Some(&stuck)),
+            Err(Error::Accuracy(_))
+        ));
+        // Genuine: 1e-5 beside a unit scale, and 1 beside a scale of 1e15,
+        // are rejected at once and ask for nothing.
+        let mut large_scale = definite(0.0, 60.0, 3.3);
+        large_scale.scale_digits = 15.0;
+        for divergence in [definite(-5.0, 60.0, 3.3), large_scale] {
+            let genuine = working(true);
+            assert!(matches!(
+                resolve_projected_limits(vec![limit_with(p, 7, vec![divergence])], p, 500, Some(&genuine)),
+                Err(Error::Accuracy(_))
+            ));
+            assert_eq!(genuine.take_working_digits(), None);
+        }
         Ok(())
     }
 
