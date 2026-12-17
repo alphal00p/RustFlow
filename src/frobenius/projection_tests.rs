@@ -377,7 +377,8 @@ fn rounding_level_basis_entries_on_divergent_weights_shrink_on_a_refined_basis()
 /// bits, 3.66e-235 at 777). The first refinement then grows the bucket, and
 /// it is judged between the two refinements: zero if it shrank by at least
 /// half the bits added between them. An entry the second refinement leaves
-/// as it was stays a divergence, and so does one with no second refinement.
+/// as it was stays a divergence, and so does one with no second refinement
+/// or one the first did not double.
 #[test]
 fn a_rounding_below_its_precision_is_judged_between_two_refinements() -> Result<()> {
     let eta = symbol!("projection_twice_refined_tests::eta");
@@ -455,6 +456,19 @@ fn a_rounding_below_its_precision_is_judged_between_two_refinements() -> Result<
     let steady = basis_at(second, C::new(rounding(first, first.bits).re, second.real(0)));
     let unchanged = |level: u32| -> Result<&FrobeniusBasis> { Ok(if level == 1 { &once } else { &steady }) };
     assert!(divergent(&project(Some(&unchanged))?));
+    // One the first refinement left within a factor of two (half as large
+    // again) never asks for the second, and stays divergent.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let grown = basis_at(
+        first,
+        C::new(rounding(p, 2 * p.bits).re * first.real(3) / first.real(2), first.real(0)),
+    );
+    let little = |level: u32| -> Result<&FrobeniusBasis> {
+        asked.borrow_mut().push(level);
+        Ok(&grown)
+    };
+    assert!(divergent(&project(Some(&little))?));
+    assert_eq!(*asked.borrow(), vec![1]);
     // A bucket the first refinement settles never asks for the second.
     let asked = std::cell::RefCell::new(Vec::new());
     let settled = basis_at(second, rounding(second, second.bits));

@@ -114,8 +114,8 @@ rounding of the recurrence that built it, and times a nonzero constant looks
 like a pole. The bucket is zero if it shrank by at least half the added bits.
 The fixed-width sums can leave such an entry far below its precision's
 rounding: D2603's 36-master boundary flow (epsilon = -1/100000) had one of
-1.36e-312 at 518 bits and 3.66e-235 at 777. A bucket that grew on the first
-refinement, still within the ceiling, is projected once more at
+1.36e-312 at 518 bits and 3.66e-235 at 777. A bucket that more than doubled
+on the first refinement, still within the ceiling, is projected once more at
 `pt + 2 max(pt / 2, 64)` bits and is zero if it shrank by at least half the
 bits added between the two refinements. A genuine entry is the same at every
 precision and passes neither. Before, those buckets took a retry at 108 to

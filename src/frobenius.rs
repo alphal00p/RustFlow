@@ -1457,10 +1457,12 @@ struct BucketSums {
 /// (`PreparedFrobenius::evaluate_with_fixed_sums`): D2603's 36-master
 /// boundary flow (epsilon = -1/100000) had an analytically zero entry of
 /// 1.36e-312 at 518 bits, about `2^-1037`, and 3.66e-235 at 777. A bucket
-/// that grew on the first refinement, still within the ceiling, is projected
-/// once more on the second, and is zero if it shrank by at least half the
-/// bits added between the two refinements. A genuine entry is the same at
-/// every precision and passes neither.
+/// that more than doubled on the first refinement, still within the ceiling,
+/// is projected once more on the second, and is zero if it shrank by at
+/// least half the bits added between the two refinements. A genuine entry is
+/// the same at every precision and passes neither; one the transport
+/// precision resolved changes by far less than a factor of two, so it never
+/// builds the second refinement.
 ///
 /// A bucket above the ceiling or a genuine pole (a nonzero entry, or a tiny
 /// nonzero constant) does not pass and is classified as before. Every
@@ -1637,11 +1639,11 @@ pub(crate) fn project_limit_terms_at_accuracy(
                     if shrank(&norm, p.bits, fine, *bits) {
                         continue;
                     }
-                    // Grown on the first refinement: the rounding at `p` was
-                    // below its precision's. Judge the shrink between the
-                    // two refinements instead.
+                    // More than doubled on the first refinement: the
+                    // rounding at `p` was below its precision's. Judge the
+                    // shrink between the two refinements instead.
                     let fine = fine.map_or_else(|| p.real(0), |v| p.norm(v));
-                    if fine > norm && fine <= ceiling {
+                    if fine > norm.clone() * &p.real(2) && fine <= ceiling {
                         if further_terms.is_none() {
                             further_terms = Some(refined_sums(refine(2)?, *bits)?);
                         }
