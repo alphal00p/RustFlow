@@ -694,6 +694,21 @@ thread_local! {
     /// Test record: the seeds of `per_sector` boxes on this thread left out
     /// because the state they extend holds them already.
     pub(crate) static HELD_SEEDS_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: leaves added to the goal of the outliers' settlement
+    /// ([`settle_outlier_leaves`]) on this thread, as if the outliers'
+    /// rules reached them outside the box or on its face.
+    pub(crate) static OUTLIER_GOAL_EXTRA: std::cell::RefCell<Vec<Vec<i16>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test switch: leaves added to a box's leaves and interior (presumed
+    /// masters) on this thread before its outliers' settlement
+    /// ([`settle_outlier_leaves`]), as if the box had kept them unreduced.
+    pub(crate) static BOX_LEAF_EXTRA: std::cell::RefCell<Vec<Vec<i16>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Test record of the last outliers' settlement on this thread
+    /// ([`settle_outlier_leaves`]): the rules' targets it merged, the box's
+    /// leaves that are pivots of its extended state, the leaves not the
+    /// box's its rectangles checked, and the box's interior (presumed
+    /// masters) and leaves after it, each sorted.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static SETTLED: std::cell::RefCell<Option<[Vec<Vec<i16>>; 5]>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -4647,6 +4662,12 @@ struct Settled<const N: usize> {
     /// checked one dot beyond, at their own rank (with `masters`): kept as
     /// masters as the box's leaf rectangles keep theirs.
     checked: HashSet<[i16; N]>,
+    /// The box's leaves whose columns are pivots of the extended box: its
+    /// rows reduce them, so none is a presumed master, whether the rules
+    /// come from the F_p reconstruction (which gives rules for the reduced
+    /// leaves only) or the exact replay (which gives every structural
+    /// pivot's on the way) (Review E7 M2).
+    pivoted: HashSet<[i16; N]>,
     note: String,
 }
 
@@ -4842,6 +4863,12 @@ fn settle_outlier_leaves<const N: usize>(
             }
         );
     }
+    // Read before the caller undoes the rectangles.
+    let pivoted: HashSet<[i16; N]> = known
+        .iter()
+        .filter(|p| state.ids.get(*p).is_some_and(|&id| state.table.has(id)))
+        .copied()
+        .collect();
     let note = format!(
         "the outliers' {} leaves outside the box or on its face settled inside it by leaf rectangles at their own rank ({}; {taken} rounds, {added} seeds, {} rows): {} of them reduced, {how}; {} leaves not the box's checked by their rectangles, {level} go to the level loop; {:.1} s in all",
         goal.len(),
@@ -4857,6 +4884,7 @@ fn settle_outlier_leaves<const N: usize>(
         rule_guards,
         leaves: now.into_iter().collect(),
         checked,
+        pivoted,
         note,
     }))
 }
@@ -6261,8 +6289,18 @@ pub(super) fn reduce<const N: usize>(
                         (found.rules, found.rule_guards, found.guard_bases),
                         orders,
                     );
-                    let known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
+                    #[allow(unused_mut)]
+                    let mut known: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
                     let outside: Vec<[i16; N]> = found.leaves.iter().filter(|l| !known.contains(*l)).copied().collect();
+                    #[cfg(test)]
+                    BOX_LEAF_EXTRA.with_borrow(|extra| {
+                        for p in extra.iter().filter_map(|p| <[i16; N]>::try_from(p.as_slice()).ok()) {
+                            if known.insert(p) {
+                                leaf_powers.push(p);
+                                interior.push(p);
+                            }
+                        }
+                    });
                     leaf_powers.extend(&outside);
                     left.retain(|t| !found.reached.contains(t));
                     let note = format!("{}, {} of them not the box's", found.note, outside.len());
@@ -6277,11 +6315,20 @@ pub(super) fn reduce<const N: usize>(
                         (Some(_), Some(pre)) => &pre.budgets,
                         _ => &budgets,
                     };
-                    let goal: Vec<[i16; N]> = outside
+                    #[allow(unused_mut)]
+                    let mut goal: Vec<[i16; N]> = outside
                         .iter()
                         .filter(|p| !routed_leaf(p) && weight(p).2 <= seed_rank && (beyond_in(judge, p) || on_face(judge, p)))
                         .copied()
                         .collect();
+                    #[cfg(test)]
+                    OUTLIER_GOAL_EXTRA.with_borrow(|extra| {
+                        for p in extra.iter().filter_map(|p| <[i16; N]>::try_from(p.as_slice()).ok()) {
+                            if !goal.contains(&p) {
+                                goal.push(p);
+                            }
+                        }
+                    });
                     if !goal.is_empty() && !outlier_leaves_unsettled() {
                         let mark = state.mark();
                         let settling = settle_outlier_leaves(
@@ -6307,21 +6354,40 @@ pub(super) fn reduce<const N: usize>(
                                 // Every pivot the rules reduce: the outliers'
                                 // leaves, and any leaf of the box their rows
                                 // reduce on the way (exact, below it in the
-                                // order), which is then neither a leaf nor a
-                                // presumed master.
+                                // order), which is then not a leaf. No leaf of
+                                // the box the extended box's rows reduce is a
+                                // presumed master, whether it has a rule (the
+                                // exact replay's) or not (F_p's), so both give
+                                // the same masters (Review E7 M2).
                                 let ruled: HashSet<[i16; N]> = settled.rules.iter().map(|r| r.target).collect();
+                                #[cfg(test)]
+                                let merged: Vec<Vec<i16>> = ruled.iter().map(|p| p.to_vec()).collect();
                                 merge_rules(
                                     (&mut rules, &mut rule_guards, &mut guard_bases),
                                     (settled.rules, settled.rule_guards, settled.guard_bases),
                                     orders,
                                 );
                                 leaf_powers.retain(|p| !ruled.contains(p));
-                                interior.retain(|p| !ruled.contains(p));
+                                interior.retain(|p| !ruled.contains(p) && !settled.pivoted.contains(p));
                                 let have: HashSet<[i16; N]> = leaf_powers.iter().copied().collect();
                                 leaf_powers.extend(settled.leaves.iter().filter(|p| !have.contains(*p)));
                                 if options.masters {
                                     interior.extend(settled.checked.iter().filter(|p| !ruled.contains(*p)).copied());
                                 }
+                                #[cfg(test)]
+                                SETTLED.with_borrow_mut(|record| {
+                                    let sorted = |mut v: Vec<Vec<i16>>| {
+                                        v.sort_unstable();
+                                        v
+                                    };
+                                    *record = Some([
+                                        sorted(merged),
+                                        sorted(settled.pivoted.iter().map(|p| p.to_vec()).collect()),
+                                        sorted(settled.checked.iter().map(|p| p.to_vec()).collect()),
+                                        sorted(interior.iter().map(|p| p.to_vec()).collect()),
+                                        sorted(leaf_powers.iter().map(|p| p.to_vec()).collect()),
+                                    ]);
+                                });
                                 let level: Vec<[i16; N]> = settled
                                     .leaves
                                     .iter()
@@ -8928,6 +8994,102 @@ mod tests {
                     "{declined}"
                 );
                 assert_eq!(kept(&bare), 0);
+            }
+        }
+    }
+
+    /// Review E7 M3 and M2: Fix 1's merge of the settled leaves' rules. As
+    /// in [`an_outliers_leaves_at_the_box_rank_are_settled_inside_the_box`],
+    /// the outlier `[1, 1, 1, -2, -2]` beside `[1, 1, 1, 0, 0]` reaches the
+    /// sunrises' two-line masters, which no rectangle reduces; with the test
+    /// switch [`OUTLIER_GOAL_EXTRA`] its settlement's goal holds reducible
+    /// leaves as well, `[0, 2, 1, 0, 0]` alone or `[2, 2, 1, 0, 0]` and
+    /// `[1, 1, 3, 0, 0]`. Their rectangles reduce them, so the settlement's
+    /// rules are merged ([`merge_rules`]): the F_p reconstruction's
+    /// (`Mode::Force`) for the reduced leaves only, the exact replay's
+    /// (`Mode::Off`) for every structural pivot on the way (11 for the
+    /// pair). On both paths no rule's target is left a leaf or a presumed
+    /// master, the three dotted leaves the rectangles checked join the
+    /// interior, and the interior (the presumed masters) is the same. With
+    /// [`BOX_LEAF_EXTRA`], a leaf the box kept as a presumed master
+    /// (`[1, 2, 2, 0, 0]` or `[2, 1, 2, 0, 0]`) is a pivot of the extended
+    /// box, with a rule from the exact replay only: it is no presumed master
+    /// on either path (M2), the F_p path leaving it to the level loop, and
+    /// every call reduces as the closure does.
+    #[test]
+    fn an_outliers_settled_rules_are_merged_and_both_paths_keep_the_same_masters() {
+        use crate::Integral;
+        use reconstruct::Mode;
+        let targets = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -2, -2])];
+        let options = || EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings: 0,
+            max_equations: 3_000_000,
+            per_sector: true,
+            outlier_targets: 8,
+            outlier_equations: 0,
+            masters: true,
+            ..Default::default()
+        };
+        let masters: Vec<Vec<i16>> = vec![vec![1, 1, 1, 0, 0], vec![1, 1, 2, 0, 0], vec![1, 2, 1, 0, 0], vec![2, 1, 1, 0, 0]];
+        let pair = vec![vec![1, 1, 3, 0, 0], vec![2, 2, 1, 0, 0]];
+        let cases: [(Vec<Vec<i16>>, Vec<Vec<i16>>, usize); 4] = [
+            (vec![vec![0, 2, 1, 0, 0]], vec![], 1),
+            (pair.clone(), vec![], 11),
+            (pair.clone(), vec![vec![1, 2, 2, 0, 0]], 11),
+            (pair, vec![vec![2, 1, 2, 0, 0]], 11),
+        ];
+        let mut k = 0i64;
+        for (f, family) in [level_sunrise(), rank1_sunrise()].iter().enumerate() {
+            for (goal, boxed, exact_rules) in &cases {
+                let mut kept = Vec::new();
+                for mode in [Mode::Force, Mode::Off] {
+                    k += 1;
+                    let case = format!("f={f} goal={goal:?} boxed={boxed:?} {mode:?}");
+                    SETTLED.with_borrow_mut(|record| *record = None);
+                    OUTLIER_GOAL_EXTRA.with_borrow_mut(|extra| extra.clone_from(goal));
+                    BOX_LEAF_EXTRA.with_borrow_mut(|extra| extra.clone_from(boxed));
+                    reconstruct::TEST_MODE.set(Some(mode));
+                    let round = targets_round(family, &targets, &Rational::from((1, 7301 + k)), options());
+                    reconstruct::TEST_MODE.set(None);
+                    OUTLIER_GOAL_EXTRA.with_borrow_mut(Vec::clear);
+                    BOX_LEAF_EXTRA.with_borrow_mut(Vec::clear);
+                    let line = round
+                        .stages
+                        .iter()
+                        .find(|s| s.contains(" settled inside it by leaf rectangles at their own rank ("))
+                        .unwrap_or_else(|| panic!("{case}: {:?}", round.stages));
+                    let how = match mode {
+                        Mode::Force => format!("): {0} of them reduced, {0} rules by F_p reconstruction (", goal.len()),
+                        _ => format!("): {} of them reduced, {exact_rules} rules from exact rows (", goal.len()),
+                    };
+                    assert!(line.contains(&how) && line.contains("3 leaves not the box's checked by their rectangles"), "{case}: {line}");
+                    let [merged, pivoted, checked, interior, leaves] = SETTLED.with_borrow_mut(Option::take).unwrap_or_else(|| panic!("{case}"));
+                    // The rules merged: the goal's, and on the exact path
+                    // every structural pivot's on the way.
+                    match mode {
+                        Mode::Force => assert_eq!(&merged, goal, "{case}"),
+                        _ => {
+                            assert_eq!(merged.len(), *exact_rules, "{case}: {merged:?}");
+                            assert!(goal.iter().chain(boxed).all(|p| merged.contains(p)), "{case}: {merged:?}");
+                        }
+                    }
+                    assert!(!merged.iter().any(|p| leaves.contains(p) || interior.contains(p)), "{case}: {merged:?} against {leaves:?}");
+                    // The box's leaf the extended box reduces is a pivot on
+                    // both paths, and no presumed master on either (M2); the
+                    // F_p path leaves it to the level loop.
+                    assert_eq!(&pivoted, boxed, "{case}");
+                    assert!(!boxed.iter().any(|p| interior.contains(p)), "{case}: {interior:?}");
+                    assert_eq!(boxed.iter().all(|p| leaves.contains(p)), mode == Mode::Force || boxed.is_empty(), "{case}: {leaves:?}");
+                    // The checked leaves join the interior, a part of the
+                    // leaves.
+                    assert_eq!(checked, masters[1..], "{case}");
+                    assert!(checked.iter().all(|p| interior.contains(p)) && interior.iter().all(|p| leaves.contains(p)), "{case}: {interior:?} {leaves:?}");
+                    kept.push(interior);
+                }
+                assert_eq!(kept[0], masters, "f={f} goal={goal:?} boxed={boxed:?}");
+                assert_eq!(kept[0], kept[1], "f={f} goal={goal:?} boxed={boxed:?}");
             }
         }
     }
