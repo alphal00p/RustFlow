@@ -458,6 +458,12 @@ pub(crate) fn solve_constraints_at_digits(
 pub(crate) struct ConstraintFailure {
     pub error: Error,
     pub refined_precision: Option<Precision>,
+    /// For inconsistent constraints: the decimal digits by which their
+    /// largest relative residual lies below the terms of its equation
+    /// (`-log10` of the residual relative to `max(1, |b_k|, max_j |a_kj
+    /// x_j|)`), so that a caller can tell a residual the precision left from
+    /// a genuine inconsistency. `None` for every other failure.
+    pub residual_digits: Option<f64>,
 }
 
 impl From<Error> for ConstraintFailure {
@@ -465,6 +471,7 @@ impl From<Error> for ConstraintFailure {
         Self {
             error,
             refined_precision: None,
+            residual_digits: None,
         }
     }
 }
@@ -738,6 +745,7 @@ pub(crate) fn solve_sparse_constraints(
                 pivots.len()
             )),
             refined_precision,
+            residual_digits: None,
         });
     }
     let mut out = vec![p.zero(); columns];
@@ -848,6 +856,7 @@ fn solve_dense_constraints(
                 pivots.len()
             )),
             refined_precision,
+            residual_digits: None,
         });
     }
     let mut out = vec![p.zero(); columns];
@@ -904,6 +913,7 @@ fn finish_constraints(
     if violated > 0 {
         let max_relative = check.max_relative();
         let refined_precision = check.refinement_precision(&large(), rhs, tolerance);
+        let residual_digits = -max_relative.to_f64().log10();
         return Err(ConstraintFailure {
             error: Error::Numerical(format!(
                 "inconsistent asymptotic boundary constraints ({violated} of {} equations violated; \
@@ -917,6 +927,7 @@ fn finish_constraints(
                 p.bits
             )),
             refined_precision,
+            residual_digits: residual_digits.is_finite().then_some(residual_digits),
         });
     }
     Ok(out)

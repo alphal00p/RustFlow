@@ -48,6 +48,7 @@ fn compare(p: Precision, rows: &[ConstraintRow], rhs: &[ComplexFloat], columns: 
                     y.refined_precision.map(|p| p.bits),
                     "{label}: {name} refinement"
                 );
+                assert_eq!(x.residual_digits, y.residual_digits, "{label}: {name} residual");
             }
             _ => panic!("{label}: {name}: {:?} against {:?}", full.as_ref().err(), other.as_ref().err()),
         }
@@ -197,6 +198,7 @@ fn a_pivot_at_the_rounding_of_large_rows_is_rank_deficiency() {
             Err(ConstraintFailure {
                 error: Error::IncompleteReduction(message),
                 refined_precision,
+                residual_digits: None,
             }) => {
                 assert!(message.contains("fix 1 of 2"), "{message}");
                 assert_eq!(refined_precision.map(|q| q.bits), Some(p.bits + 64));
@@ -216,6 +218,32 @@ fn a_pivot_at_the_rounding_of_large_rows_is_rank_deficiency() {
         Err(ConstraintFailure {
             error: Error::IncompleteReduction(_),
             refined_precision: None,
+            residual_digits: None,
         })
     ));
+}
+
+/// Inconsistent constraints report how far their largest relative residual
+/// lies below the terms of its equation: about 68.3 digits for two values of
+/// one constant, 7, that differ by `5e-69` relative (a residual the
+/// precision could leave), 0.9 for 7 against 8 (a genuine inconsistency);
+/// a rank deficiency reports none.
+#[test]
+fn inconsistent_constraints_report_how_far_their_residual_lies_below_its_terms() {
+    let p = Precision::decimal(120).unwrap();
+    let rows: Vec<ConstraintRow> = vec![vec![(0, p.i(1))], vec![(0, p.i(1))]];
+    let near = p.mul(&p.i(7), &p.add(&p.i(1), &p.parse("5e-69", "0").unwrap()));
+    for (rhs, below) in [(vec![p.i(7), near], 68.3), (vec![p.i(7), p.i(8)], 0.9)] {
+        compare(p, &rows, &rhs, 1, "residual");
+        let failure = solve_sparse_constraints(p, rows.clone(), rhs, 1, 71).unwrap_err();
+        assert!(
+            matches!(&failure.error, Error::Numerical(m) if m.starts_with("inconsistent asymptotic boundary constraints (1 of 2 equations violated;")),
+            "{:?}",
+            failure.error
+        );
+        let digits = failure.residual_digits.expect("a residual");
+        assert!((digits - below).abs() < 0.05, "{digits} against {below}");
+    }
+    let deficient = solve_sparse_constraints(p, rows[..1].to_vec(), vec![p.i(7)], 2, 71).unwrap_err();
+    assert_eq!(deficient.residual_digits, None);
 }

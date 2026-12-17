@@ -123,6 +123,20 @@ equation, the recursive provider can regenerate the infinity basis once
 at higher arithmetic precision. It reuses the evaluated region values
 and checks every equation in the regenerated basis at the original tolerance.
 
+Inconsistent asymptotic boundary constraints whose largest relative residual
+lies at least 20 digits below the terms of its equation are taken to be a
+precision limit, not a missing region or a wrong boundary value. The ordinary
+evaluation repeats such a flow once at more working digits: the residual's
+excess over the tolerance and 8 more, with the series order of the per-digit
+law. Its children and region series are then planned at the higher precision,
+but the new match is judged at the check digits of the attempt before, with
+the same endpoint thresholds. D2603 at epsilon = 1/187500 violated 2 of 2,419
+equations by a relative residual of 1.67e-68 against a tolerance of 1e-71,
+and recomputed its whole sample for 44 minutes. This retry is the
+evaluation's one retry at more working digits, shared with the endpoint
+buckets. A residual that persists, or a match the flow cannot repeat, fails as
+before. A genuine inconsistency, within 20 digits of its terms, fails at once.
+
 When reducing at a fixed epsilon, a redundant differential system can contain
 homogeneous solutions outside the physical hard/soft expansion. At multiloop
 auxiliary-mass infinity, the recursive provider matches the full inventory

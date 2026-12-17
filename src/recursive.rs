@@ -986,12 +986,13 @@ impl RecursiveBoundary<'_> {
         };
         let data = replanned.as_deref().unwrap_or(data);
         let rhs = kept.precision;
+        let check_digits = match_digits(check_digits);
         match crate::boundary::match_regions_with_precision_hint(&kept, data, rhs, check_digits) {
             Ok(constants) => Ok(Some((constants, kept))),
             Err(_) if kept.missed() => Ok(None),
             Err(failure) => {
                 let Some(precision) = failure.refined_precision else {
-                    return Err(failure.error);
+                    return Err(match_error(failure, check_digits));
                 };
                 // As `match_region_constants`: regenerate only the basis and
                 // check the same region inventory at the original tolerance.
@@ -1007,7 +1008,7 @@ impl RecursiveBoundary<'_> {
                 ) {
                     Ok(constants) => Ok(Some((constants, refined))),
                     Err(_) if refined.missed() => Ok(None),
-                    Err(failure) => Err(failure.error),
+                    Err(failure) => Err(match_error(failure, check_digits)),
                 }
             }
         }
@@ -1407,17 +1408,125 @@ fn spread_sibling_offset(index: usize, total: usize, siblings: usize) -> usize {
     (index % total) * siblings / total
 }
 
-fn match_region_constants(
+/// Decimal digits by which the largest relative residual of an inconsistent
+/// boundary match must lie below the terms of its equation for the
+/// inconsistency to be the precision's ([`match_error`]): the residual left
+/// by data and a basis accurate only to the working digits. A genuine
+/// inconsistency (a missing region, a wrong boundary value) leaves a
+/// residual within a few digits of its terms.
+const PRECISION_LIMITED_RESIDUAL_DIGITS: f64 = 20.0;
+
+/// Prefix of the failure of a precision-limited boundary match
+/// ([`match_error`]).
+const PRECISION_LIMITED_MATCH: &str = "precision-limited boundary match";
+
+/// A precision-limited boundary match ([`match_shortfall`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MatchShortfall {
+    /// The check digits the match was judged at.
+    pub(crate) check_digits: u32,
+    /// Decimal digits by which its largest relative residual exceeded
+    /// their tolerance.
+    pub(crate) excess_digits: f64,
+}
+
+/// The error of a boundary match judged at `check_digits` that failed with
+/// `failure`. Inconsistent constraints whose largest relative residual lies
+/// at least [`PRECISION_LIMITED_RESIDUAL_DIGITS`] below the terms of its
+/// equation are marked as precision limited, with the check digits and the
+/// residual's excess over their tolerance ([`match_shortfall`]), so that the
+/// flow repeats its evaluation at more working digits and matches at the
+/// same check digits (`engine::precision_retries`,
+/// [`with_kept_match_digits`]); a flow that does not returns the
+/// inconsistency unmarked ([`unmarked`]). D2603 (epsilon = 1/187500): 2 of
+/// 2,419 equations violated, by a relative residual of 1.67e-68 against a
+/// tolerance of 1e-71, and the whole sample was recomputed for 44 minutes.
+/// Every other failure is returned as it is.
+fn match_error(failure: crate::numeric::ConstraintFailure, check_digits: u32) -> Error {
+    match (failure.error, failure.residual_digits) {
+        (Error::Numerical(message), Some(below)) if below >= PRECISION_LIMITED_RESIDUAL_DIGITS => {
+            let excess = (f64::from(check_digits) - below).max(0.0);
+            Error::Numerical(format!(
+                "{PRECISION_LIMITED_MATCH} [{check_digits} check digits, {excess:.2} digits over, {below:.1} digits below its terms]: {message}"
+            ))
+        }
+        (error, _) => error,
+    }
+}
+
+/// The precision-limited boundary match `error` reports ([`match_error`]),
+/// if it is one.
+pub(crate) fn match_shortfall(error: &Error) -> Option<MatchShortfall> {
+    let Error::Numerical(message) = error else {
+        return None;
+    };
+    let (digits, rest) = message
+        .strip_prefix(PRECISION_LIMITED_MATCH)?
+        .strip_prefix(" [")?
+        .split_once(" check digits, ")?;
+    let (excess, _) = rest.split_once(" digits over, ")?;
+    Some(MatchShortfall {
+        check_digits: digits.parse().ok()?,
+        excess_digits: excess.parse().ok()?,
+    })
+}
+
+/// `error` without the mark of a precision-limited boundary match
+/// ([`match_error`]): the inconsistency a flow returns when it did not
+/// repeat the match, so that no flow evaluating it takes it for its own.
+pub(crate) fn unmarked(error: Error) -> Error {
+    match error {
+        Error::Numerical(message) if message.starts_with(PRECISION_LIMITED_MATCH) => {
+            let plain = message.split_once("]: ").map(|(_, plain)| plain.to_string());
+            Error::Numerical(plain.unwrap_or(message))
+        }
+        error => error,
+    }
+}
+
+thread_local! {
+    /// The check digits the boundary match of the flow whose constants this
+    /// thread matches is judged at, if its evaluation keeps those of an
+    /// earlier attempt ([`with_kept_match_digits`]).
+    static KEPT_MATCH_DIGITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f`, the match of a flow's boundary constants, judging its boundary
+/// match at `digits` ([`match_digits`]); `None` judges it at the digits it
+/// plans. A flow's retry at more working digits for a precision-limited
+/// match keeps those of the attempt before (`engine::precision_retries`).
+/// Every flow evaluation sets its own (`engine::PreparedFlow::evaluate_once`),
+/// so the recursive children it evaluates on this thread meanwhile match at
+/// theirs; the previous value is restored afterwards, also when unwinding.
+pub(crate) fn with_kept_match_digits<R>(digits: Option<u32>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEPT_MATCH_DIGITS.with(|kept| kept.set(self.0));
+        }
+    }
+    let _restore = Restore(KEPT_MATCH_DIGITS.with(|kept| kept.replace(digits)));
+    f()
+}
+
+/// The check digits a boundary match planned at `planned` is judged at:
+/// those an evaluation kept ([`with_kept_match_digits`]), or `planned`.
+fn match_digits(planned: u32) -> u32 {
+    KEPT_MATCH_DIGITS.with(std::cell::Cell::get).unwrap_or(planned)
+}
+
+pub(crate) fn match_region_constants(
     solutions: &FrobeniusBasis,
     data: &[Vec<RegionBoundary>],
     check_digits: u32,
     refine: Option<&dyn Fn(Precision) -> Result<FrobeniusBasis>>,
 ) -> Result<(Vec<ComplexFloat>, Option<FrobeniusBasis>)> {
+    let check_digits = match_digits(check_digits);
     match solutions.match_regions_with_precision_hint(data, solutions.precision, check_digits) {
         Ok(constants) => Ok((constants, None)),
         Err(failure) => {
             let (Some(refine), Some(precision)) = (refine, failure.refined_precision) else {
-                return Err(failure.error);
+                return Err(match_error(failure, check_digits));
             };
             // Region values have already been collected at the original
             // precision. Regenerate only the differential-equation basis and
@@ -1426,7 +1535,7 @@ fn match_region_constants(
             let refined = refine(precision)?;
             let constants = refined
                 .match_regions_with_precision_hint(data, solutions.precision, check_digits)
-                .map_err(|failure| failure.error)?;
+                .map_err(|failure| match_error(failure, check_digits))?;
             Ok((constants, Some(refined)))
         }
     }

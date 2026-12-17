@@ -74,6 +74,11 @@ pub(crate) struct Ambiguity {
     /// The endpoint thresholds (accuracy bits and check digits) of the
     /// attempt whose bucket asked for more working digits.
     thresholds: std::cell::Cell<Option<(u32, u32)>>,
+    /// The check digits of the precision-limited boundary match whose
+    /// attempt took the retry at more working digits
+    /// (`recursive::match_shortfall`): the retry's boundary match is judged
+    /// at them, not at the more its working digits plan.
+    match_digits: std::cell::Cell<Option<u32>>,
     seen: std::cell::RefCell<Vec<(usize, (Rational, usize), f64, u32)>>,
 }
 
@@ -153,6 +158,12 @@ impl Ambiguity {
     /// The endpoint thresholds a retry at more working digits keeps.
     fn thresholds(&self) -> Option<(u32, u32)> {
         self.thresholds.get()
+    }
+
+    /// The check digits a retry at more working digits for a
+    /// precision-limited boundary match keeps for that match.
+    fn match_digits(&self) -> Option<u32> {
+        self.match_digits.get()
     }
 
     /// Decide an ambiguous bucket of `target` at `bits` of transport
@@ -367,8 +378,12 @@ fn endpoint_thresholds(options: &FlowOptions, ambiguity: Option<&Ambiguity>) -> 
 /// most `LOCAL_PRECISION_RETRIES` times: with more arithmetic digits and
 /// unchanged accuracy targets, or, once, where a suppressed definite bucket
 /// asked for it ([`Ambiguity::resolve_definite`]), with more working digits
-/// and the endpoint thresholds of the attempt that saw it. Any other
-/// failure, and a precision failure after the last retry, is returned.
+/// and the endpoint thresholds of the attempt that saw it. A boundary match
+/// whose residual the precision left (`recursive::match_shortfall`) takes
+/// that same one retry at more working digits, where it is still open: by
+/// its residual's excess over the tolerance and eight more, judged at the
+/// check digits of the attempt that saw it. Any other failure, and a
+/// precision failure after the last retry, is returned.
 /// `emit` reports each retry; `flow` names the flow (key, epsilon, masters)
 /// for the transport trace.
 fn precision_retries<T>(
@@ -424,10 +439,62 @@ fn precision_retries<T>(
                 })?;
                 current = std::borrow::Cow::Owned(next);
             }
+            Err(error)
+                if retry < transport_profile::LOCAL_PRECISION_RETRIES
+                    && ambiguity.working.get()
+                    && !ambiguity.working_taken.get()
+                    && crate::recursive::match_shortfall(&error).is_some() =>
+            {
+                let shortfall =
+                    crate::recursive::match_shortfall(&error).expect("a precision-limited match");
+                crate::path_ledger::count(crate::path_ledger::Path::EvaluationRetry);
+                let digits = working_digits_over(shortfall.excess_digits);
+                ambiguity.take_working_retry(&current)?;
+                ambiguity.match_digits.set(Some(shortfall.check_digits));
+                let next = transport_profile::working_retry_options(&current, digits, 0)?;
+                let reason = match &error {
+                    Error::Numerical(message) => message.clone(),
+                    other => other.to_string(),
+                };
+                crate::ode::transport_trace::record("retry", || {
+                    let (key, eps, masters) = flow();
+                    serde_json::json!({
+                        "key": key,
+                        "eps": eps,
+                        "masters": masters,
+                        "minimum_bits": 0,
+                        "reason": reason.chars().take(600).collect::<String>(),
+                        "arithmetic_guard_digits": next.arithmetic_guard_digits,
+                        "guard_digits": next.guard_digits,
+                        "working_digits": digits,
+                        "thresholds": ambiguity.thresholds(),
+                        "match_digits": shortfall.check_digits,
+                    })
+                });
+                emit(format!(
+                    "retrying the auxiliary-mass solution at {} working digits ({digits} more) with {} arithmetic guard digits, keeping the endpoint thresholds and the boundary match's {} check digits of the attempt before ({reason})",
+                    next.digits + next.guard_digits,
+                    next.arithmetic_guard_digits,
+                    shortfall.check_digits
+                ))?;
+                current = std::borrow::Cow::Owned(next);
+            }
             result => return result,
         }
     }
     unreachable!("the retry loop returns")
+}
+
+/// Extra working digits for a failure `excess` digits above its tolerance:
+/// its excess and eight more, so that what falls with the working digits ends
+/// below the tolerance with digits to spare. At most one thousand.
+fn working_digits_over(excess: f64) -> u32 {
+    let digits = excess.max(0.0).ceil() + 8.0;
+    if digits.is_finite() {
+        digits.min(1000.0) as u32
+    } else {
+        1000
+    }
 }
 
 /// Extra working digits for a suppressed bucket: a definite one's excess
@@ -436,17 +503,11 @@ fn precision_retries<T>(
 /// an ambiguous one, already below it, which must fall by four. At most one
 /// thousand.
 fn working_retry_digits(divergence: &frobenius::Divergence) -> u32 {
-    let over_allowed = if divergence.ambiguous {
+    working_digits_over(if divergence.ambiguous {
         0.0
     } else {
         divergence.excess_digits
-    };
-    let excess = over_allowed.max(0.0).ceil() + 8.0;
-    if excess.is_finite() {
-        excess.min(1000.0) as u32
-    } else {
-        1000
-    }
+    })
 }
 
 fn working_retry_context(divergence: &frobenius::Divergence) -> String {
@@ -790,7 +851,12 @@ impl PreparedFlow {
         context: &RunContext,
         spectral: Option<SpectralRequest<'_>>,
     ) -> Result<(Vec<ComplexFloat>, Option<SpectralArmValues>)> {
-        let result = self.evaluate_attempts(eps, options, boundary, context, spectral);
+        // A precision-limited boundary match this flow did not repeat is
+        // returned as the inconsistency it is, so that no flow evaluating
+        // this one takes it for its own match.
+        let result = self
+            .evaluate_attempts(eps, options, boundary, context, spectral)
+            .map_err(crate::recursive::unmarked);
         if self.epsilon_sample.is_some() {
             self.frobenius_preparations.release(false);
             self.frobenius_preparations.release(true);
@@ -1297,40 +1363,49 @@ impl PreparedFlow {
         let streams = !frobenius::stream::retention_stats::full(self.family.epsilon);
         #[cfg(not(test))]
         let streams = true;
-        let (constants, kept) = if planning.is_some() && spectral.is_none() && streams {
-            boundary.constants_with_retained_basis(
-                &self.family,
-                &self.reduced.basis,
-                &self.deformation_mask,
-                eps,
-                p,
-                &mut infinity,
-                &complete,
-                &retained,
-            )?
-        } else if planning.is_some() {
-            let constants = boundary.constants_with_planning_prefix(
-                &self.family,
-                &self.reduced.basis,
-                &self.deformation_mask,
-                eps,
-                p,
-                &mut infinity,
-                &complete,
-            )?;
-            (constants, None)
-        } else {
-            let constants = boundary.constants_with_refinement(
-                &self.family,
-                &self.reduced.basis,
-                &self.deformation_mask,
-                eps,
-                p,
-                &mut infinity,
-                &complete,
-            )?;
-            (constants, None)
-        };
+        // A retry at more working digits for a precision-limited boundary
+        // match judges it at the check digits of the attempt before
+        // (`precision_retries`); every other evaluation, including the
+        // recursive children its provider evaluates, at its own.
+        let (constants, kept) = crate::recursive::with_kept_match_digits(
+            ambiguity.and_then(Ambiguity::match_digits),
+            || -> Result<_> {
+                Ok(if planning.is_some() && spectral.is_none() && streams {
+                    boundary.constants_with_retained_basis(
+                        &self.family,
+                        &self.reduced.basis,
+                        &self.deformation_mask,
+                        eps,
+                        p,
+                        &mut infinity,
+                        &complete,
+                        &retained,
+                    )?
+                } else if planning.is_some() {
+                    let constants = boundary.constants_with_planning_prefix(
+                        &self.family,
+                        &self.reduced.basis,
+                        &self.deformation_mask,
+                        eps,
+                        p,
+                        &mut infinity,
+                        &complete,
+                    )?;
+                    (constants, None)
+                } else {
+                    let constants = boundary.constants_with_refinement(
+                        &self.family,
+                        &self.reduced.basis,
+                        &self.deformation_mask,
+                        eps,
+                        p,
+                        &mut infinity,
+                        &complete,
+                    )?;
+                    (constants, None)
+                })
+            },
+        )?;
         retained_charge.borrow_mut().take();
         // Constants matched on a retained basis leave `infinity` without
         // coefficients: its values are those streamed with the basis.
@@ -3297,6 +3372,145 @@ mod ambiguity_tests {
             Err(Error::Accuracy(_))
         ));
         assert_eq!(mixed.take_working_digits(), None);
+        Ok(())
+    }
+
+    /// The boundary match of one component whose two coefficients of the
+    /// same constant, 7, differ by `5 10^-(digits + 1)` relative, `digits`
+    /// following the working digits; judged at check digits that grow with
+    /// them too, as `recursive::boundary_constraint_digits` does.
+    fn boundary_match(options: &FlowOptions, accurate: Option<i64>) -> Result<Vec<ComplexFloat>> {
+        let p = Precision::decimal(160)?;
+        let basis = frobenius::FrobeniusBasis {
+            precision: p,
+            columns: vec![frobenius::FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.i(1)]], vec![vec![p.i(1)]]],
+            }],
+        };
+        let added = i64::from(options.guard_digits) - 83;
+        let digits = accurate.unwrap_or(68 + added);
+        let delta = p.mul(&p.i(5), &p.powi(&p.i(10), -(digits + 1)));
+        let data = vec![vec![crate::boundary::RegionBoundary {
+            exponent: Atom::num(0),
+            coefficients: vec![p.i(7), p.mul(&p.i(7), &p.add(&p.i(1), &delta))],
+        }]];
+        let planned = 71 + added as u32;
+        crate::recursive::match_region_constants(&basis, &data, planned, None).map(|(constants, _)| constants)
+    }
+
+    /// Step 3 (D2603 at epsilon = 1/187500, whose whole sample was
+    /// recomputed after "inconsistent asymptotic boundary constraints ... max
+    /// relative residual 1.670e-68, tolerance 1.000e-71"): a boundary match
+    /// whose residual lies far below its terms takes the evaluation's one
+    /// retry at more working digits, by its excess over the tolerance and
+    /// eight (11), and the retry's match is judged at the check digits of
+    /// the attempt before (71), not at the 82 its working digits plan, nor
+    /// fewer. A genuine inconsistency (7 against 8) fails at once, a
+    /// precision-limited match that persists after the retry fails, and
+    /// either returns from the flow as the plain inconsistency.
+    #[test]
+    fn a_precision_limited_boundary_match_is_repeated_at_more_working_digits() -> Result<()> {
+        let options = FlowOptions {
+            guard_digits: 83,
+            ..FlowOptions::default()
+        };
+        let run = |accurate: Option<i64>, genuine: bool| {
+            let ambiguity = Ambiguity::default();
+            ambiguity.working.set(true);
+            let attempts = std::cell::RefCell::new(Vec::new());
+            let messages = std::cell::RefCell::new(Vec::new());
+            let result = precision_retries(
+                std::borrow::Cow::Borrowed(&options),
+                &ambiguity,
+                |options, ambiguity| {
+                    attempts.borrow_mut().push((options.guard_digits, ambiguity.match_digits()));
+                    crate::recursive::with_kept_match_digits(ambiguity.match_digits(), || {
+                        if genuine {
+                            let p = Precision::decimal(160)?;
+                            let basis = frobenius::FrobeniusBasis {
+                                precision: p,
+                                columns: vec![frobenius::FrobeniusColumn {
+                                    exponent: Atom::num(0),
+                                    coefficients: vec![vec![vec![p.i(1)]], vec![vec![p.i(1)]]],
+                                }],
+                            };
+                            let data = vec![vec![crate::boundary::RegionBoundary {
+                                exponent: Atom::num(0),
+                                coefficients: vec![p.i(7), p.i(8)],
+                            }]];
+                            crate::recursive::match_region_constants(&basis, &data, 71, None)
+                                .map(|(constants, _)| constants)
+                        } else {
+                            boundary_match(options, accurate)
+                        }
+                    })
+                },
+                |message| {
+                    messages.borrow_mut().push(message);
+                    Ok(())
+                },
+                || ("boundary".into(), 0.0, 1),
+            );
+            (result, attempts.into_inner(), messages.into_inner())
+        };
+        // Repeated at 11 more working digits and matched at 71 check digits.
+        let (result, attempts, messages) = run(None, false);
+        let constants = result?;
+        let p = Precision::decimal(160)?;
+        assert!(p.close(&constants[0], &p.i(7), 75), "{constants:?}");
+        assert_eq!(attempts, vec![(83, None), (94, Some(71))]);
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].starts_with("retrying the auxiliary-mass solution at 114 working digits (11 more) with 0 arithmetic guard digits, keeping the endpoint thresholds and the boundary match's 71 check digits of the attempt before (precision-limited boundary match [71 check digits, 2.70 digits over, 68.3 digits below its terms]: inconsistent asymptotic boundary constraints (1 of 2 equations violated;"),
+            "{}",
+            messages[0]
+        );
+        // At the 82 digits the retry plans, its data would not match.
+        let retry = transport_profile::working_retry_options(&options, 11, 0)?;
+        assert!(crate::recursive::with_kept_match_digits(None, || boundary_match(&retry, None)).is_err());
+        assert!(crate::recursive::with_kept_match_digits(Some(71), || boundary_match(&retry, None)).is_ok());
+        // Persisting at the same residual: rejected after the retry, and
+        // returned unmarked from the flow.
+        let (result, attempts, messages) = run(Some(68), false);
+        assert_eq!(attempts, vec![(83, None), (94, Some(71))]);
+        assert_eq!(messages.len(), 1);
+        let error = result.expect_err("a persisting residual");
+        assert!(crate::recursive::match_shortfall(&error).is_some(), "{error}");
+        match crate::recursive::unmarked(error) {
+            Error::Numerical(message) => {
+                assert!(message.starts_with("inconsistent asymptotic boundary constraints (1 of 2 equations violated;"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // A genuine inconsistency fails at once, unmarked.
+        let (result, attempts, messages) = run(None, true);
+        assert_eq!(attempts, vec![(83, None)]);
+        assert!(messages.is_empty());
+        match result {
+            Err(Error::Numerical(message)) => {
+                assert!(message.starts_with("inconsistent asymptotic boundary constraints (1 of 2 equations violated;"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // Where the retry at more working digits was taken (by a bucket), or
+        // no retry is open, a precision-limited match fails at once.
+        let taken = Ambiguity::default();
+        taken.working.set(true);
+        taken.take_working_retry(&options)?;
+        let calls = std::cell::Cell::new(0);
+        let result = precision_retries(
+            std::borrow::Cow::Borrowed(&options),
+            &taken,
+            |options, _| {
+                calls.set(calls.get() + 1);
+                boundary_match(options, Some(68))
+            },
+            |_| Ok(()),
+            || ("boundary".into(), 0.0, 1),
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(crate::recursive::match_shortfall(&result.expect_err("no retry")).is_some());
         Ok(())
     }
 
