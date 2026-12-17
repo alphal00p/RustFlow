@@ -30,6 +30,49 @@ const ROOM_FACTOR: i64 = 2 * 8 * REFERENCE_FACTOR * RETREAT_FACTOR;
 /// least this many times nearer than the outer start it replaces.
 const ROOM_GAIN: i64 = 2;
 
+/// Radius of the nominal outer infinity start in largest poles or guard
+/// roots.
+pub(super) const NOMINAL_START_FACTOR: i64 = 8;
+/// Largest outer-source ratio [`outer_start_radius`] moves an ordinary
+/// flow's start out to: a series order too low for its check digits even at
+/// this ratio is not chased farther out, where every doubling costs about
+/// 1.5 more charts and a decaying component loses relative accuracy under
+/// the absolute part of the chart budget.
+pub(super) const MAXIMUM_START_RATIO: i64 = 64;
+
+/// Radius of an ordinary flow's outer infinity start: eight times the
+/// largest pole or guard root (`maximum`), or, where that is nearer, the
+/// matching radius [`matching_ratio`] sizes for `check_digits` at `order`,
+/// times the outer source radius (at most [`MAXIMUM_START_RATIO`] of them).
+///
+/// The start's infinity series of order `order` truncates at about
+/// `(source_outer / radius)^(order+1)`, and that error enters every
+/// transported value, the boundary constants of the endpoint match and every
+/// recursive parent. The per-digit order law sizes a child's order for a
+/// matching ratio of [`ORDER_LAW_RATIO`], where no nearer match fits between
+/// a start at ratio 8 and the match, so the start carried that order at ratio
+/// 8: 76 digits at order 83, 17 short of the 93 check digits. On D2603 the
+/// endpoint buckets of 65- and 66-master flows, 1e-54 against an allowed
+/// 5e-70, fell with the order, `log10(8)` digits per order (0.72 per working
+/// digit at 4/5 order per digit), instead of with the working digits, and
+/// eight small-radius samples failed after their retry at more working
+/// digits. The start's source-defect check ([`outer_start`]) is unchanged; a
+/// nearer match, where one fits, is planned from this start as before.
+pub(super) fn outer_start_radius(
+    maximum: &Float,
+    source_outer: &Float,
+    check_digits: u32,
+    order: usize,
+) -> Float {
+    let nominal = maximum.clone() * NOMINAL_START_FACTOR;
+    if order == 0 {
+        return nominal;
+    }
+    let ratio = matching_ratio(check_digits, order).min(MAXIMUM_START_RATIO);
+    let sized = source_outer.clone() * ratio;
+    if sized > nominal { sized } else { nominal }
+}
+
 /// The outer infinity start, kept only where the matched solution's source
 /// defect, every omitted power included, is within `tolerance`. A movable
 /// start retreats outward on its ray by [`RETREAT_FACTOR`], at most
@@ -604,6 +647,39 @@ pub(super) fn check_point(
 mod tests {
     use super::*;
     use crate::frobenius::FrobeniusColumn;
+
+    /// An ordinary flow's outer start is where its order meets the check
+    /// digits: at the order law's ratio 16 (order 83 at 93 check digits) its
+    /// truncation, 6 digits below the check digits there, is 25 digits below
+    /// the 8^-84 of a start at eight outer source radii. A guard root farther
+    /// out keeps eight times that root, and an order too low for its check
+    /// digits moves the start at most 64 source radii out.
+    #[test]
+    fn the_outer_start_is_sized_for_the_check_digits_at_the_flow_order() -> Result<()> {
+        let p = Precision::decimal(60)?;
+        let source = p.real(3);
+        let radius = |maximum: i64, digits: u32, order: usize| {
+            outer_start_radius(&p.real(maximum), &source, digits, order).to_f64()
+        };
+        let order = match_radius_order(93);
+        assert_eq!(order, 83);
+        assert_eq!(matching_ratio(93, order), 16);
+        assert_eq!(radius(3, 93, order), 48.0);
+        let truncation = |ratio: f64| -((order + 1) as f64) * ratio.log10();
+        assert!(truncation(16.0) <= -99.0);
+        assert!(truncation(8.0) > -76.0 && truncation(8.0) < -75.0);
+        // At ratio 8 or nearer, the nominal start is kept.
+        assert_eq!(radius(3, 93, 120), 24.0);
+        assert_eq!(radius(3, 0, 83), 24.0);
+        // A guard root at 32 keeps a start at 256.
+        assert_eq!(radius(32, 93, order), 256.0);
+        // Too low an order is not chased beyond 64 source radii.
+        assert_eq!(matching_ratio(93, 20), 89_126);
+        assert_eq!(radius(3, 93, 20), 192.0);
+        // No series order, no sizing.
+        assert_eq!(radius(3, 93, 0), 24.0);
+        Ok(())
+    }
 
     #[test]
     fn a_nearer_match_needs_agreement_and_cannot_hide_cancellation() -> Result<()> {

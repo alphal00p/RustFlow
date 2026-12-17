@@ -68,6 +68,26 @@ relative error inward. Supplied
 connections, spectral arms and providers that lack complete region matching
 use their original matching points.
 
+The outer start of an ordinary flow is placed where its infinity series meets
+the transport's check digits: at the matching radius the check digits and the
+series order size (the matching ratio above), when that is farther out than
+eight times the largest pole or exclusion root, and at most 64 connection pole
+radii out. An order-`N` series at `r` connection pole radii truncates at about
+`r^-(N+1)`, and that error enters every transported value, the boundary
+constants matched at the endpoint and every recursive parent. The recursive
+children's orders follow a per-digit law sized for a matching ratio of 16
+(order 83 at 93 check digits), and no nearer match fits between an outer
+start at ratio 8 and a match at ratio 16, so the start used to carry that
+order at ratio 8: 76 digits against 93 check digits. D2603's 65- and
+66-master boundary flows then left endpoint buckets of 1e-54 against an
+allowed 5e-70 that fell with the order (`log10 8` digits per order) rather
+than with the working digits. From the sized start the truncation is six
+digits below the check digits, about 25 digits below what ratio 8 gave. A
+start twice as far out costs about 1.5 charts and the `lambda log10 2` digits
+a component decaying like `eta^-lambda` loses under the absolute part of the
+chart budget. The start's own boundary check is unchanged, and a flow whose
+order already reaches the check digits at ratio 8 starts where it did.
+
 A divergent bucket of the physical endpoint projection (a negative power or
 a logarithm of the auxiliary mass) must cancel to the endpoint check ceiling,
 `10^-e max(scale, 1)` with `e` a fifth of the working bits and `scale` the
@@ -94,25 +114,34 @@ largest constant. Such a bucket is an analytically zero constant matched from
 transported values, which are checked at `digits + guard_digits - 10` digits
 and amplified by the endpoint match: D2603's 17-master five-loop flow left a
 bucket of 3.27e-67 against an allowed 1.26e-69, with nothing cancelled among
-its terms. The ordinary evaluation repeats such a flow once with the bucket's
-excess over its allowed noise and 8 digits more working digits, judging it
-by the first attempt's accuracy bits and check digits, so its tolerance,
-ceiling and allowed noise do not change. Its series order rises by the
+its terms. The ordinary evaluation repeats such a flow with 1.5 more working
+digits per digit of the bucket's excess over its allowed noise, and 8 more (at
+most 160), judging it by the first attempt's accuracy bits and check digits,
+so its tolerance, ceiling and allowed noise do not change. Such buckets fall
+by less than a digit per working digit: D2603's 9-, 65- and 66-master
+buckets fell 0.72, 0.70 and 0.55, and a retry sized one-to-one left eight
+66-master buckets 1.35 digits above their allowed noise. Its series order rises by the
 recursive children's per-digit law (4/5 of an order per digit): the physical
 endpoint is sized for the transport check digits at the series order, and at
 the same order the retry would match nearer the endpoint, where the constants
 of high-power columns are amplified more (D2603's bucket fell by 2.8 digits
 for 11 added at order 80). The bucket then passes only if it
 is at or below the allowed noise and fell by at least half the added digits.
-Still above the allowed noise, it is rejected, its message saying that it
-persisted; below it but fallen by less, it is treated like an unresolved
-bucket (retried at more arithmetic precision while a retry remains, then
-rejected).
+Still above the allowed noise, it takes one follow-up, sized from the fall
+`r` per working digit the retry measured: enough to end two digits below the
+allowed noise at that rate and to fall one digit more than half the added
+digits, at most 160 digits, judged again by the first attempt's thresholds.
+A bucket that fell by at most half a digit per working digit could never pass
+and is rejected at once, as is one still above the allowed noise after the
+follow-up or with no retry left; its message says that it persisted. Below
+the allowed noise but fallen by less than half the added digits, it is
+treated like an unresolved bucket (retried at more arithmetic precision while
+a retry remains, then rejected).
 
 An unresolved bucket that stays within a factor of ten at more arithmetic
 digits is not their rounding. If it lies at least 20 digits below its
 weights at the largest constant and the evaluation has not yet taken its
-retry at more working digits, it takes that retry (eight more digits, the
+retry at more working digits, it takes that retry (12 more digits, the
 same thresholds) instead of being rejected: D2603's 9-master flow at
 epsilon = 1/50000 left a bucket of 1.35e-67 against an allowed 1.92e-63 that 36
 more arithmetic digits did not move. It then passes only if it fell by at
@@ -135,14 +164,14 @@ and checks every equation in the regenerated basis at the original tolerance.
 Inconsistent asymptotic boundary constraints whose largest relative residual
 lies at least 20 digits below the terms of its equation are taken to be a
 precision limit, not a missing region or a wrong boundary value. The ordinary
-evaluation repeats such a flow once at more working digits: the residual's
-excess over the tolerance and 8 more, with the series order of the per-digit
-law. Its children and region series are then planned at the higher precision,
+evaluation repeats such a flow once at more working digits: 1.5 per digit of
+the residual's excess over the tolerance and 8 more, with the series order of
+the per-digit law. Its children and region series are then planned at the higher precision,
 but the new match is judged at the check digits of the attempt before, with
 the same endpoint thresholds. D2603 at epsilon = 1/187500 violated 2 of 2,419
 equations by a relative residual of 1.67e-68 against a tolerance of 1e-71,
 and recomputed its whole sample for 44 minutes. This retry is the
-evaluation's one retry at more working digits, shared with the endpoint
+evaluation's first retry at more working digits, shared with the endpoint
 buckets. A residual that persists, or a match the flow cannot repeat, fails as
 before. A genuine inconsistency, within 20 digits of its terms, fails at once.
 

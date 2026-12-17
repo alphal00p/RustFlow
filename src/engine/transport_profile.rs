@@ -27,10 +27,36 @@ pub(crate) const LOCAL_PRECISION_RETRIES: usize = 2;
 pub(super) const PRECISION_LIMITED_CANCELLATION_DIGITS: f64 = 20.0;
 /// A definite endpoint bucket at least this many digits below its
 /// projection's scale (`max(scale, 1)`) is negligible beside the finite
-/// part: it takes the evaluation's one retry at more working digits however
-/// far below its weights it lies, and is judged as strictly after it
+/// part: it takes the evaluation's retry at more working digits however far
+/// below its weights it lies, and is judged as strictly after it
 /// (`engine::Ambiguity::resolve_definite`).
 pub(super) const NEGLIGIBLE_BUCKET_DIGITS: f64 = 20.0;
+/// Working digits per digit an analytically zero endpoint bucket, or a
+/// precision-limited boundary match's residual, must fall by when the first
+/// retry at more working digits is sized (`engine::working_digits_over`): a
+/// fall of 2/3 digit per working digit is expected. The retry raises the
+/// series orders by
+/// only 4/5 per digit (`crate::recursive::law_orders`), and constants matched
+/// from transported values fall with whatever part of their accuracy rises
+/// slowest. On D2603 the buckets of its 9-, 65- and 66-master boundary flows
+/// fell 0.72, 0.70 and 0.55 digits per working digit from an outer start at
+/// eight source radii, and a retry sized one-to-one left eight 66-master
+/// buckets 1.35 digits above their allowed noise.
+pub(super) const WORKING_DIGITS_PER_FALLEN_DIGIT: f64 = 1.5;
+/// Retries at more working digits of one evaluation: the first, sized by
+/// [`WORKING_DIGITS_PER_FALLEN_DIGIT`], and one follow-up sized from the fall the first
+/// measured (`engine::Ambiguity::resolve_definite`).
+pub(super) const WORKING_RETRIES: u32 = 2;
+/// Most working digits one retry at more working digits adds. A larger
+/// shortfall is not chased in one step: a follow-up continues from the fall
+/// the capped retry measured.
+pub(super) const MAXIMUM_WORKING_RETRY_DIGITS: u32 = 160;
+/// Extra working digits for a suppressed ambiguous bucket, already below its
+/// allowed noise, which must then fall by half of them (six) to be a
+/// numerical zero (`engine::Ambiguity::resolve`): at 0.55 to 0.72 digits per
+/// working digit the fall clears that by 0.6 to 2.6 digits, where eight
+/// cleared it by 0.4 to 1.8.
+pub(super) const AMBIGUOUS_WORKING_DIGITS: u32 = 12;
 
 /// Binary digits for `digits` decimal digits, at least 64.
 pub(super) fn bits_for_digits(digits: f64) -> u32 {
