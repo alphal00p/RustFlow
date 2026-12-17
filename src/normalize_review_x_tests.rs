@@ -470,7 +470,11 @@ fn symbolic_and_irregular_block_systems_report_cleanly() {
 
 /// A cancellation requested from another thread while the context's
 /// normalization runs returns `Cancelled` (or the finished result, if it
-/// won the race), never a partial or wrong form.
+/// won the race), never a partial or wrong form. The first cancellation is
+/// requested before the normalization starts, so at least one returns
+/// `Cancelled` whatever the scheduling: on a loaded host the cancelling
+/// thread could start only after all four normalizations had finished
+/// (`cancelled 0/4` against a 132 ms normalization).
 #[test]
 fn a_cancellation_during_fuchsian_form_with_context_returns_cancelled() {
     let symbol = sym();
@@ -489,6 +493,9 @@ fn a_cancellation_during_fuchsian_form_with_context_returns_cancelled() {
             ..Default::default()
         };
         let delay = full * fraction / 32;
+        if fraction == 0 {
+            token.cancel();
+        }
         let handle = std::thread::spawn(move || {
             std::thread::sleep(delay);
             token.cancel();
