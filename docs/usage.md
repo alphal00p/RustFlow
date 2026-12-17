@@ -92,12 +92,17 @@ and cancelled through fewer than 20 digits among its terms) is a genuine
 divergence, unless it lies at least 20 digits below its weights at the
 largest constant. Such a bucket is an analytically zero constant matched from
 transported values, which are checked at `digits + guard_digits - 10` digits
-and amplified by the endpoint match: D2603's 109-master boundary child left a
+and amplified by the endpoint match: D2603's 17-master five-loop flow left a
 bucket of 3.27e-67 against an allowed 1.26e-69, with nothing cancelled among
 its terms. The ordinary evaluation repeats such a flow once with the bucket's
 excess over its allowed noise and 8 digits more working digits, judging it
 by the first attempt's accuracy bits and check digits, so its tolerance,
-ceiling and allowed noise do not change. The bucket then passes only if it
+ceiling and allowed noise do not change. Its series order rises by the
+recursive children's per-digit law (4/5 of an order per digit): the physical
+endpoint is sized for the transport check digits at the series order, and at
+the same order the retry would match nearer the endpoint, where the constants
+of high-power columns are amplified more (D2603's bucket fell by 2.8 digits
+for 11 added at order 80). The bucket then passes only if it
 is at or below the allowed noise and fell by at least half the added digits.
 Still above the allowed noise, it is rejected, its message saying that it
 persisted; below it but fallen by less, it is treated like an unresolved

@@ -1461,9 +1461,21 @@ fn child_numerical_options_from(parent: &FlowOptions, order: usize, p: Precision
     options.guard_digits = options
         .guard_digits
         .max(working_digits.saturating_sub(options.digits));
-    options.series_order = order + extra as usize * 4 / 5;
-    options.refine_rational_order(extra.div_ceil(20) as usize);
+    options.series_order = order + law_orders(extra);
+    options.refine_rational_order(law_rational_orders(extra));
     options
+}
+
+/// Series orders the per-digit law adds for `extra` working digits: 4/5 of
+/// an order per digit, as if the series ran at a fixed matching ratio.
+pub(crate) fn law_orders(extra: u32) -> usize {
+    extra as usize * 4 / 5
+}
+
+/// Rational (Padé) orders the per-digit law adds for `extra` working
+/// digits: one per twenty.
+pub(crate) fn law_rational_orders(extra: u32) -> usize {
+    extra.div_ceil(20) as usize
 }
 
 /// Options for a child flow whose infinity boundary is matched by complete

@@ -156,6 +156,17 @@ pub(super) fn retry_options(options: &FlowOptions, minimum_bits: u32) -> Result<
 /// recursive children. The caller keeps the endpoint thresholds of the
 /// attempt before (`Ambiguity::thresholds`), so no tolerance it is judged
 /// by changes.
+///
+/// The series order rises by the per-digit law of the recursive children
+/// (`crate::recursive::law_orders`, 4/5 of an order per digit). The
+/// physical endpoint is sized so its truncation meets the check digits
+/// (`endpoint_match`), so more check digits at the same order move the match
+/// inward, where the matched constants of high-power columns are amplified.
+/// On D2603 (17 masters, epsilon -1/562500) eleven more working digits at
+/// order 80 moved the match from radius 1.72e-2 to 1.22e-2 and its
+/// analytically zero bucket fell by 2.8 digits, not 11: the retry could not
+/// tell it from a pole. The law keeps the radius, so the bucket falls with
+/// the added digits.
 pub(super) fn working_retry_options(
     options: &FlowOptions,
     extra: u32,
@@ -164,6 +175,11 @@ pub(super) fn working_retry_options(
     let overflow = || Error::InvalidInput("precision overflow".into());
     let mut retry = options.clone();
     retry.guard_digits = retry.guard_digits.checked_add(extra).ok_or_else(overflow)?;
+    retry.series_order = retry
+        .series_order
+        .checked_add(crate::recursive::law_orders(extra))
+        .ok_or_else(overflow)?;
+    retry.refine_rational_order(crate::recursive::law_rational_orders(extra));
     let evaluation = retry
         .digits
         .checked_add(retry.guard_digits)
@@ -195,6 +211,8 @@ mod tests {
         assert_eq!(retry.digits, options.digits);
         assert_eq!(retry.guard_digits, 94);
         assert_eq!(retry.arithmetic_guard_digits, 12);
+        // The series order follows the recursive children's per-digit law.
+        assert_eq!(retry.series_order, options.series_order + 8);
         assert_eq!(
             crate::ode::transport_check_digits(Precision::decimal(200)?, &retry),
             crate::ode::transport_check_digits(Precision::decimal(200)?, &options) + 11
@@ -213,6 +231,55 @@ mod tests {
                 >= p.bits + 400
         );
         assert!(working_retry_options(&options, u32::MAX, 0).is_err());
+        Ok(())
+    }
+
+    /// The physical endpoint of a retry at more working digits stays where
+    /// the attempt before matched (D2603: order 80, 93 check digits, eleven
+    /// more digits). At the same order, the endpoint would move inward,
+    /// where the matched constants of high-power columns carry more of the
+    /// transport's noise.
+    #[test]
+    fn working_retries_keep_the_physical_endpoint_radius() -> Result<()> {
+        let options = FlowOptions {
+            guard_digits: 83,
+            arithmetic_guard_digits: 160,
+            series_order: 80,
+            ..FlowOptions::default()
+        };
+        use symbolica::prelude::RealLike;
+        let p = Precision::decimal(400)?;
+        let radius = |options: &FlowOptions| {
+            let source_inner = p.real(1);
+            let ray = |r: &symbolica::domains::float::Float| {
+                crate::ComplexFloat::new(r.clone(), p.real(0))
+            };
+            super::super::endpoint_match::endpoint_radius(
+                p,
+                &[],
+                &source_inner,
+                crate::ode::transport_check_digits(p, options),
+                options.series_order,
+                &ray,
+            )
+            .to_f64()
+        };
+        assert_eq!(crate::ode::transport_check_digits(p, &options), 93);
+        let attempt = radius(&options);
+        for extra in [11, 23, 67] {
+            let retry = working_retry_options(&options, extra, 0)?;
+            assert_eq!(crate::ode::transport_check_digits(p, &retry), 93 + extra);
+            assert!(
+                radius(&retry) >= attempt,
+                "{extra}: {} < {attempt}",
+                radius(&retry)
+            );
+            let same_order = FlowOptions {
+                series_order: options.series_order,
+                ..retry
+            };
+            assert!(radius(&same_order) < 0.7 * attempt);
+        }
         Ok(())
     }
 
