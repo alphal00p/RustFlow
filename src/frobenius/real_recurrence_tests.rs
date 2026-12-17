@@ -772,6 +772,63 @@ fn eigenspaces_are_evaluated_ahead_only_within_the_governors_budget() -> Result<
     Ok(())
 }
 
+/// Review E7 M1: a helper the governor refuses (here every lane charge,
+/// while the whole budget is charged elsewhere) declines its eigenspace and
+/// stops taking eigenspaces of the evaluation: one refusal, not a sweep of
+/// every remaining eigenspace to the evaluating thread. The declined and
+/// remaining eigenspaces stay open: once there is room, a later helper
+/// evaluates some of them ahead, and the sink still receives the serial
+/// calls.
+#[test]
+fn a_refused_helper_leaves_the_remaining_eigenspaces_to_later_helpers() -> Result<()> {
+    let p = Precision::decimal(60)?;
+    let order = 24;
+    // No pool: the only helper is the thread below, an idle sample worker.
+    let board = std::sync::Arc::new(crate::native::parallel::Board::default());
+    let (dags, context) = governed(1 << 30);
+    let governor = dags.governor().clone();
+    let prepared = lane_system(20).prepare_frobenius(&context)?;
+    let values = ahash::HashMap::default();
+    let serial = stream_calls(&prepared, p, &values, order, &RunContext::default(), None)?;
+    let full = governor
+        .try_charge(crate::governor::Phase::FrobeniusStream, 1 << 30)
+        .expect("an idle governor has room");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let before = replayed();
+    let (ahead, refused_once, helped) = std::thread::scope(|scope| {
+        let helper = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            // Until its first refusal: one join of the evaluation's share.
+            while governor.stats().refused == 0 {
+                assert!(std::time::Instant::now() < deadline, "no helper was refused");
+                board.help_idle();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let refused_once = governor.stats().refused;
+            drop(full);
+            // Room now: the later joins take eigenspaces ahead.
+            let mut helped = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                helped += usize::from(board.help_idle());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            (refused_once, helped)
+        });
+        hooks::LANE_OWNER_PAUSE.with(|pause| pause.set(Some(std::time::Duration::from_millis(15))));
+        let ahead = with_lanes(&board, || stream_calls(&prepared, p, &values, order, &context, None));
+        hooks::LANE_OWNER_PAUSE.with(|pause| pause.set(None));
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (refused_once, helped) = helper.join().expect("the helper");
+        (ahead, refused_once, helped)
+    });
+    assert_eq!(serial, ahead?);
+    assert_eq!(refused_once, 1, "a refused helper stopped draining the evaluation's eigenspaces");
+    assert_eq!(governor.stats().refused, 1);
+    assert!(helped > 0 && replayed() > before, "a later helper evaluated eigenspaces ahead");
+    assert_eq!(governor.reserved(), 0);
+    Ok(())
+}
+
 /// A cancellation while helpers evaluate ahead ends the evaluation with the
 /// cancellation, hands nothing on past it, returns every byte and leaves
 /// the board to the next evaluation.

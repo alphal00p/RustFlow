@@ -1505,6 +1505,9 @@ pub(crate) mod hooks {
         pub(crate) static LANES_REPLAYED: Cell<usize> = const { Cell::new(0) };
         /// An eigenspace whose evaluation panics.
         pub(crate) static PANIC_AT: Cell<Option<usize>> = const { Cell::new(None) };
+        /// How long the evaluating thread sleeps before each eigenspace it
+        /// evaluates itself (`lanes`).
+        pub(crate) static LANE_OWNER_PAUSE: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
     }
 
     #[inline]

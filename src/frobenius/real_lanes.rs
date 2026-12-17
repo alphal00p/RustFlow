@@ -39,9 +39,16 @@
 //! if the fit's governor has room now for its resonant eliminations, the
 //! transient storage of its resonant solves
 //! ([`crate::governor::estimate::stream_work`]) and its recording
-//! ([`crate::governor::Governor::try_charge`]), and leaves it to this
-//! thread otherwise; the recording's charge follows it until it is handed
-//! on. Helpers never wait for this thread, and this thread waits only for
+//! ([`crate::governor::Governor::try_charge`]); the recording's charge
+//! follows it until it is handed on. Without room it declines the
+//! eigenspace, which stays open for a later helper or this thread, and
+//! stops taking eigenspaces of this evaluation
+//! ([`crate::native::parallel::Workers::map_declining`]). (Review E7 M1:
+//! a refused helper used to leave its eigenspace to this thread and claim
+//! the next, so one refusal, which comes whenever any admission waits in
+//! the governor, swept every remaining eigenspace to this thread in
+//! microseconds.) This thread evaluates every open eigenspace it reaches
+//! itself. Helpers never wait for this thread, and this thread waits only for
 //! the eigenspaces helpers have started. A panic in a helper's eigenspace
 //! resumes on this thread when it reaches that eigenspace; after a failure,
 //! a panic or a cancellation no further eigenspace is handed on or started.
@@ -98,10 +105,12 @@ struct Recording {
 }
 
 enum Slot {
-    /// Claimed by a helper, which evaluates it.
+    /// Not taken by any thread: a helper may take it until this thread
+    /// reaches it and evaluates it itself.
+    Open,
+    /// Taken by a helper, which evaluates it (or declines it, opening it
+    /// again).
     Running,
-    /// Left to this thread.
-    Here,
     Recorded(Recording),
     Panicked(Box<dyn Any + Send>),
     /// Handed to the sink.
@@ -283,7 +292,7 @@ pub(super) fn eigenspaces(
     };
     let shared = Shared {
         state: Mutex::new(State {
-            slots: (0..count).map(|_| Slot::Running).collect(),
+            slots: (0..count).map(|_| Slot::Open).collect(),
             stopped: false,
         }),
         changed: Condvar::new(),
@@ -304,15 +313,15 @@ pub(super) fn eigenspaces(
     let hooks = TestHooks::here();
     let items = (0..count).collect::<Vec<_>>();
     let workers = crate::native::parallel::Workers::new(Some(&board), HELPERS);
-    workers.map_on(&items, |&index, on_helper| {
+    workers.map_declining(&items, |&index, on_helper| {
         if on_helper {
             #[cfg(test)]
             let _hooks = hooks.install();
-            ahead(&shared, &helper, lanes, index, governor.as_ref(), eigenspace);
+            ahead(&shared, &helper, lanes, index, governor.as_ref(), eigenspace)
         } else {
             let _stop = StopOnUnwind(&shared);
-            shared.set(index, Slot::Here);
             hand_on(&shared, &mut *owner.get().borrow_mut(), index + 1, lanes, eigenspace);
+            Some(())
         }
     });
     let mut owner = owner.value.into_inner();
@@ -358,9 +367,10 @@ fn least_recording(lanes: &Lanes<'_>, index: usize) -> usize {
         )
 }
 
-/// On a helper: evaluate eigenspace `index` into a recording, if nothing
-/// has stopped and the governor has room for it now; otherwise leave it to
-/// this thread.
+/// On a helper: evaluate eigenspace `index` into a recording, if it is
+/// still open, nothing has stopped and the governor has room for it now.
+/// `None` declines it: there is no room now, and it stays open for a later
+/// helper or this thread (Review E7 M1).
 fn ahead(
     shared: &Shared,
     helper: &HelperDomain<'_>,
@@ -368,9 +378,14 @@ fn ahead(
     index: usize,
     governor: Option<&Arc<Governor>>,
     eigenspace: &Eigenspace<'_>,
-) {
-    if shared.lock().stopped || lanes.context.cancellation.is_cancelled() {
-        return shared.set(index, Slot::Here);
+) -> Option<()> {
+    {
+        let mut state = shared.lock();
+        // This thread evaluates it (or no further eigenspace is handed on).
+        if state.stopped || lanes.context.cancellation.is_cancelled() || !matches!(state.slots[index], Slot::Open) {
+            return Some(());
+        }
+        state.slots[index] = Slot::Running;
     }
     // Its eliminations and resonant solves, held while it evaluates.
     let columns = lanes.prepared.eigenspaces[index].leading.len();
@@ -382,7 +397,10 @@ fn ahead(
             let bytes = cache.saturating_add(least_recording(lanes, index));
             match governor.try_charge(Phase::FrobeniusStream, bytes) {
                 Some(charge) => Some(charge),
-                None => return shared.set(index, Slot::Here),
+                None => {
+                    shared.set(index, Slot::Open);
+                    return None;
+                }
             }
         }
         None => None,
@@ -417,10 +435,12 @@ fn ahead(
             Err(panic) => Slot::Panicked(panic),
         },
     );
+    Some(())
 }
 
 /// On this thread: hand on every eigenspace before `until`, in order,
-/// waiting for those helpers still evaluate. Stops at the first failure.
+/// evaluating each open one itself and waiting for those helpers still
+/// evaluate. Stops at the first failure.
 fn hand_on(
     shared: &Shared,
     owner: &mut Owner<'_, '_, '_>,
@@ -457,7 +477,13 @@ fn hand_on(
         };
         let handed = match slot {
             Slot::Running | Slot::Handed => unreachable!("an eigenspace handed on twice"),
-            Slot::Here => eigenspace(index, owner.domain, &mut owner.words, owner.sink),
+            Slot::Open => {
+                #[cfg(test)]
+                if let Some(pause) = hooks::LANE_OWNER_PAUSE.with(std::cell::Cell::get) {
+                    std::thread::sleep(pause);
+                }
+                eigenspace(index, owner.domain, &mut owner.words, owner.sink)
+            }
             Slot::Recorded(recording) => replay(recording, owner, lanes, index, eigenspace),
             Slot::Panicked(panic) => std::panic::resume_unwind(panic),
         };

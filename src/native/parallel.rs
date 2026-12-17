@@ -22,6 +22,15 @@
 //! item runs under the searching thread's captured cooperative budgets, and
 //! results are returned in item order, so the merge is deterministic.
 //!
+//! A helper may decline an item it claimed ([`Workers::map_declining`]):
+//! the item goes back to the share unclaimed, for a later helper or the
+//! owner, and the helper stops draining that share. The share then offers
+//! no work to helpers for [`DECLINE_PAUSE`], so that helpers that would
+//! decline for the same reason (the fit's governor has no room now) neither
+//! sweep its items one after another nor spin on it; its owner still claims
+//! every item it reaches, and runs the declined items no thread claimed
+//! again before it closed the share.
+//!
 //! An item may offer independent parts of its own work to the same board:
 //! every item runs with RustRed's [`rustred::solver::InnerMap`] installed,
 //! through which an exact lift reduces its block's rows ahead (lanes that
@@ -39,14 +48,27 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symbolica::utils::resources::ResourceBudget;
 
 /// How long a blocked worker sleeps between looking for shared work and
 /// retrying its lock when no work is offered.
 const IDLE_POLL: Duration = Duration::from_millis(20);
+
+/// How long a share offers no work to helpers after one of them declined an
+/// item ([`Workers::map_declining`]): a helper declines when a resource the
+/// item needs has no room now, which is as likely for the next helper.
+const DECLINE_PAUSE: Duration = IDLE_POLL;
+
+/// Nanoseconds since this process first asked, never zero.
+fn clock() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
 
 fn poisoned() -> crate::Error {
     crate::Error::Reduction("a lock shared with helping workers was poisoned".into())
@@ -58,10 +80,12 @@ const SLOT_COPIES: usize = 8;
 /// Helper-held copies, by key, most recently used first.
 type CopySlot = VecDeque<([u8; 32], Arc<dyn Any + Send + Sync>)>;
 
-type Job<'a> = dyn Fn(usize) + Sync + 'a;
+/// Runs item `index`; `false` if a helper declined it (it then neither ran
+/// nor holds a result, see [`Share::drain`]).
+type Job<'a> = dyn Fn(usize) -> bool + Sync + 'a;
 
 /// The per-item closure of a share that owns its inputs ([`Ahead`]).
-type OwnedJob = dyn Fn(usize) + Send + Sync;
+type OwnedJob = dyn Fn(usize) -> bool + Send + Sync;
 
 #[derive(Default)]
 struct State {
@@ -90,6 +114,9 @@ struct Share {
     background: bool,
     /// A withdrawn background share starts no further item.
     withdrawn: std::sync::atomic::AtomicBool,
+    /// Until when ([`clock`]) helpers take no item, after one declined an
+    /// item; zero if none did.
+    paused_until: AtomicU64,
     /// Threads other than the owner allowed to run items concurrently.
     helpers: usize,
     state: Mutex<State>,
@@ -102,38 +129,64 @@ unsafe impl Send for Share {}
 unsafe impl Sync for Share {}
 
 impl Share {
+    /// Whether it has items no thread claimed that a helper may take now
+    /// (none while paused after a decline).
     fn has_work(&self) -> bool {
-        self.next.load(Ordering::Relaxed) < self.len
+        self.next.load(Ordering::Relaxed) < self.len && !self.paused()
     }
 
-    /// Claim items until none remain, or until `stop` holds between two
-    /// items (a cancelled helper finishes its current item, then leaves;
-    /// the owner claims what it leaves).
-    fn drain(&self, job: &Job<'_>, stop: &dyn Fn() -> bool) {
+    fn paused(&self) -> bool {
+        let until = self.paused_until.load(Ordering::Relaxed);
+        until != 0 && clock() < until
+    }
+
+    /// Claim items until none remain, until `stop` holds between two items
+    /// (a cancelled helper finishes its current item, then leaves; the
+    /// owner claims what it leaves), or until a helper declines one. A
+    /// declined item is left unclaimed, the claims are rewound to it (a
+    /// later helper or the owner claims it, and skips the items claimed
+    /// since), the share is paused for helpers ([`DECLINE_PAUSE`]) and this
+    /// thread stops draining it: Review E7 M1, where every lane helper the
+    /// fit's governor refused swept every remaining eigenspace back to the
+    /// evaluating thread in microseconds. Returns whether an item ran.
+    fn drain(&self, job: &Job<'_>, stop: &dyn Fn() -> bool) -> bool {
+        let mut ran = false;
         loop {
             if stop() {
-                return;
+                return ran;
             }
             let index = self.next.fetch_add(1, Ordering::Relaxed);
             if index >= self.len {
-                return;
+                return ran;
             }
             if self.claimed[index].swap(true, Ordering::AcqRel) {
                 continue;
             }
-            job(index);
+            if !job(index) {
+                self.claimed[index].store(false, Ordering::Release);
+                self.next.fetch_min(index, Ordering::AcqRel);
+                self.paused_until.store(
+                    clock().saturating_add(u64::try_from(DECLINE_PAUSE.as_nanos()).unwrap_or(u64::MAX)),
+                    Ordering::Relaxed,
+                );
+                #[cfg(test)]
+                tests::DECLINED.with(|declined| declined.set(declined.get() + 1));
+                return ran;
+            }
+            ran = true;
         }
     }
 
     /// Run items as a helper if the share is still open and admits one more,
-    /// until `stop` holds between two items.
-    fn help(&self, stop: &dyn Fn() -> bool) -> bool {
+    /// until `stop` holds between two items or this thread declines one.
+    /// `None` if it did not join; otherwise whether an item ran.
+    fn help(&self, stop: &dyn Fn() -> bool) -> Option<bool> {
         {
             let Ok(mut state) = self.state.lock() else {
-                return false;
+                return None;
             };
             if state.closed || state.active >= self.helpers || !self.has_work() {
-                return false;
+                return None;
             }
             state.active += 1;
         }
@@ -156,8 +209,7 @@ impl Share {
         // SAFETY: registered as active while open; see `Share::job`.
         let job = unsafe { &*self.job };
         let stop = || stop() || self.withdrawn.load(Ordering::Relaxed);
-        self.budget.run_captured(|| self.drain(job, &stop));
-        true
+        Some(self.budget.run_captured(|| self.drain(job, &stop)))
     }
 }
 
@@ -234,12 +286,15 @@ impl Board {
                     .cloned(),
                 Err(_) => None,
             };
-            match share {
-                Some(share) if share.help(stop) => {
+            match share.map(|share| share.help(stop)) {
+                Some(Some(true)) => {
                     #[cfg(test)]
                     self.helped.fetch_add(1, Ordering::Relaxed);
                     ran = true;
                 }
+                // Declined before any item ran (the share is paused now),
+                // or its items were claimed meanwhile: look again.
+                Some(Some(false)) => {}
                 _ => return ran,
             }
         }
@@ -434,22 +489,48 @@ impl<'a> Workers<'a> {
         items: &[T],
         f: impl Fn(&T, bool) -> R + Sync,
     ) -> Vec<R> {
+        self.map_declining(items, |item, helper| Some(f(item, helper)))
+    }
+
+    /// [`Self::map_on`], where `f` on a helper may decline an item, `None`:
+    /// the item is left unclaimed for a later helper or this thread, and
+    /// that helper stops draining this map ([`Share::drain`]). On this
+    /// thread `f` must return a value.
+    pub(crate) fn map_declining<T: Sync, R: Send>(
+        &self,
+        items: &[T],
+        f: impl Fn(&T, bool) -> Option<R> + Sync,
+    ) -> Vec<R> {
+        let here = |item: &T| f(item, false).expect("an item is declined only on a helper");
         let Some(board) = self.board.filter(|_| self.helpers > 0 && items.len() > 1) else {
             return items
                 .iter()
-                .map(|item| self.with_inner(|| f(item, false)))
+                .map(|item| self.with_inner(|| here(item)))
                 .collect();
         };
         type Slot<R> = Mutex<Option<Result<R, Box<dyn Any + Send>>>>;
         let slots: Vec<Slot<R>> = items.iter().map(|_| Mutex::new(None)).collect();
         let owner = std::thread::current().id();
-        let run = |index: usize| {
+        let run = |index: usize| -> bool {
             let helper = std::thread::current().id() != owner;
-            let outcome =
-                catch_unwind(AssertUnwindSafe(|| self.with_inner(|| f(&items[index], helper))));
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                self.with_inner(|| {
+                    if helper {
+                        f(&items[index], true)
+                    } else {
+                        Some(here(&items[index]))
+                    }
+                })
+            }));
+            let outcome = match outcome {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => return false,
+                Err(panic) => Err(panic),
+            };
             if let Ok(mut slot) = slots[index].lock() {
                 *slot = Some(outcome);
             }
+            true
         };
         let job: *const Job<'_> = &run;
         // SAFETY: see `Share::job`; `_close` below ends every use before
@@ -463,6 +544,7 @@ impl<'a> Workers<'a> {
             claimed: items.iter().map(|_| Default::default()).collect(),
             background: false,
             withdrawn: Default::default(),
+            paused_until: AtomicU64::new(0),
             helpers: self.helpers.min(items.len() - 1),
             state: Mutex::new(State::default()),
             idle: Condvar::new(),
@@ -476,6 +558,13 @@ impl<'a> Workers<'a> {
             board.offer(&share);
             // The owner claims every item a helper left.
             share.drain(&run, &|| false);
+        }
+        // The items a helper declined after this thread's last claim; no
+        // helper runs any more.
+        for (index, claimed) in share.claimed.iter().enumerate() {
+            if !claimed.swap(true, Ordering::AcqRel) {
+                run(index);
+            }
         }
         slots
             .into_iter()
@@ -550,6 +639,7 @@ impl Workers<'_> {
             let outcome = catch_unwind(AssertUnwindSafe(|| f(&run.items[index])));
             lock_ignoring_poison(&run.outcomes)[index] = Outcome::Done(outcome);
             run.finished.notify_all();
+            true
         });
         let job: *const OwnedJob = Arc::as_ptr(&owned);
         let job = job as *const Job<'static>;
@@ -562,6 +652,7 @@ impl Workers<'_> {
             claimed: (0..len).map(|_| Default::default()).collect(),
             background: true,
             withdrawn: Default::default(),
+            paused_until: AtomicU64::new(0),
             helpers: self.helpers,
             state: Mutex::new(State::default()),
             idle: Condvar::new(),
@@ -693,7 +784,8 @@ impl<T, R> Ahead<T, R> {
     pub(crate) fn take(&self, index: usize, cancellation: &crate::CancellationToken) -> Option<R> {
         if !self.share.claimed[index].swap(true, Ordering::AcqRel) {
             let job = self.share.owned.as_ref().expect("an ahead share owns its job");
-            (**job)(index);
+            let ran = (**job)(index);
+            debug_assert!(ran, "an item offered ahead is never declined");
         }
         let mut outcomes = lock_ignoring_poison(&self.state.outcomes);
         loop {
@@ -736,9 +828,28 @@ mod tests {
     use std::collections::HashSet;
     use std::thread::ThreadId;
 
+    type Flag = (Mutex<bool>, Condvar);
+
+    fn set(flag: &Flag) {
+        *flag.0.lock().unwrap() = true;
+        flag.1.notify_all();
+    }
+
+    /// Wait until `flag` is set, failing after 20 s.
+    fn wait(flag: &Flag) {
+        let guard = flag.0.lock().unwrap();
+        let (guard, _) = flag
+            .1
+            .wait_timeout_while(guard, Duration::from_secs(20), |set| !*set)
+            .unwrap();
+        assert!(*guard, "timed out");
+    }
+
     thread_local! {
         /// Shares this thread joined as a helper.
         pub(super) static HELPED: Cell<usize> = const { Cell::new(0) };
+        /// Items this thread declined as a helper.
+        pub(super) static DECLINED: Cell<usize> = const { Cell::new(0) };
     }
 
     fn pool(threads: usize) -> Arc<rayon::ThreadPool> {
@@ -1216,6 +1327,120 @@ mod tests {
         // The outcome is still there for a later, live take.
         let live = crate::CancellationToken::default();
         assert_eq!(ahead.take(0, &live), Some(7));
+    }
+
+    /// Review E7 M1: a helper that declines an item leaves it unclaimed and
+    /// stops draining the share: it runs no further item of it (it would
+    /// otherwise have swept every remaining item), the share offers helpers
+    /// nothing for [`DECLINE_PAUSE`], and a later helper then claims the
+    /// declined item and the rest. Results keep item order.
+    #[test]
+    fn a_declining_helper_stops_draining_and_leaves_its_item_to_a_later_helper() {
+        let board = Arc::new(Board::default());
+        let workers = Workers::new(Some(&board), 2);
+        let items = (0..6).collect::<Vec<u64>>();
+        let (owner_started, first_declined, late_ran): (Flag, Flag, Flag) = Default::default();
+        let first = Mutex::new(None::<ThreadId>);
+        let ran = Mutex::new(Vec::<(u64, ThreadId)>::new());
+        let declined = Mutex::new(Vec::<u64>::new());
+        std::thread::scope(|scope| {
+            // The first helper joins once the owner runs its first item.
+            let early = scope.spawn(|| {
+                wait(&owner_started);
+                let ran = board.help_idle();
+                let count = DECLINED.with(Cell::get);
+                set(&first_declined);
+                (ran, count)
+            });
+            // A later helper, after the pause.
+            let late = scope.spawn(|| {
+                wait(&first_declined);
+                std::thread::sleep(DECLINE_PAUSE + Duration::from_millis(10));
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !board.help_idle() {
+                    assert!(Instant::now() < deadline, "the later helper found no item");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::current().id()
+            });
+            let out = workers.map_declining(&items, |&item, helper| {
+                let me = std::thread::current().id();
+                if helper {
+                    let mut first = first.lock().unwrap();
+                    if first.is_none() {
+                        *first = Some(me);
+                        declined.lock().unwrap().push(item);
+                        return None;
+                    }
+                } else if item == 0 {
+                    // The owner holds its first item until a later helper ran one.
+                    set(&owner_started);
+                    wait(&late_ran);
+                }
+                ran.lock().unwrap().push((item, me));
+                if helper {
+                    set(&late_ran);
+                }
+                Some(item * 10)
+            });
+            assert_eq!(out, items.iter().map(|v| v * 10).collect::<Vec<_>>());
+            let (early_ran, early_declined) = early.join().unwrap();
+            let late = late.join().unwrap();
+            let early_id = first.lock().unwrap().expect("a helper declined");
+            assert!(!early_ran, "the declining helper ran no item");
+            assert_eq!(early_declined, 1);
+            assert_eq!(*declined.lock().unwrap(), vec![1]);
+            let ran = ran.lock().unwrap();
+            assert!(ran.iter().all(|(_, t)| *t != early_id), "{ran:?}");
+            // Every item ran exactly once; the declined one on the later helper.
+            let mut each = ran.iter().map(|(item, _)| *item).collect::<Vec<_>>();
+            each.sort_unstable();
+            assert_eq!(each, items);
+            assert!(ran.iter().any(|&(item, t)| item == 1 && t == late), "{ran:?}");
+        });
+        assert!(board.open.lock().unwrap().is_empty());
+    }
+
+    /// An item a helper declines after the owner's last claim runs on the
+    /// owner once its share is closed.
+    #[test]
+    fn an_item_declined_after_the_owners_last_claim_runs_on_the_owner() {
+        let board = Arc::new(Board::default());
+        let workers = Workers::new(Some(&board), 1);
+        let (owner_started, owner_done): (Flag, Flag) = Default::default();
+        let owner = std::thread::current().id();
+        let ran = Mutex::new(Vec::<(u64, ThreadId)>::new());
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| {
+                wait(&owner_started);
+                let ran = board.help_idle();
+                (ran, DECLINED.with(Cell::get))
+            });
+            let out = workers.map_declining(&[0u64, 1], |&item, on_helper| {
+                if on_helper {
+                    // Past the owner's last claim: it waits in its close.
+                    wait(&owner_done);
+                    std::thread::sleep(Duration::from_millis(50));
+                    return None;
+                }
+                if item == 0 {
+                    set(&owner_started);
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !board.open.lock().unwrap().iter().any(|s| s.state.lock().unwrap().active > 0) {
+                        assert!(Instant::now() < deadline, "no helper joined");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                ran.lock().unwrap().push((item, std::thread::current().id()));
+                if item == 0 {
+                    set(&owner_done);
+                }
+                Some(item + 7)
+            });
+            assert_eq!(out, vec![7, 8]);
+            assert_eq!(helper.join().unwrap(), (false, 1));
+        });
+        assert_eq!(*ran.lock().unwrap(), vec![(0, owner), (1, owner)]);
     }
 
     #[test]

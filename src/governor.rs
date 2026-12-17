@@ -340,6 +340,9 @@ pub(crate) struct GovernorStats {
     pub(crate) ahead: usize,
     /// Tiny admissions that passed earlier waiters ([`TINY_ADMISSION`]).
     pub(crate) passed: usize,
+    /// Charges for spare workers' work refused ([`Governor::try_charge`]):
+    /// the work was left to the thread that needs it.
+    pub(crate) refused: usize,
     /// Admissions that pushed the reserved bytes past the budget: alone,
     /// nested, or next to charges.
     pub(crate) overdrafts: usize,
@@ -722,6 +725,7 @@ impl Governor {
     pub(crate) fn try_charge(self: &Arc<Self>, phase: Phase, bytes: usize) -> Option<Charge> {
         let mut state = self.lock();
         if self.budget != 0 && !(state.queue.is_empty() && state.fits(bytes, self.budget)) {
+            state.stats.refused += 1;
             return None;
         }
         state.charged += bytes as u128;
@@ -1108,6 +1112,7 @@ impl GovernorStats {
         out.charges -= earlier.charges;
         out.ahead -= earlier.ahead;
         out.passed -= earlier.passed;
+        out.refused -= earlier.refused;
         out.overdrafts -= earlier.overdrafts;
         out
     }
@@ -1161,7 +1166,7 @@ impl Ledger {
             .map(|phase| format!("{} {:.1}", phase.name(), mib(stats.largest[phase.index()])))
             .collect::<Vec<_>>();
         Some(format!(
-            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}{}{}; at most {:.0} MiB reserved ({:.0} MiB charged) and {} phases admitted at once; {} admissions over the budget; largest estimates (MiB): {}",
+            "memory governor (budget {:.0} MiB): {admissions} admissions, {} waited{}{}{}{}; at most {:.0} MiB reserved ({:.0} MiB charged) and {} phases admitted at once; {} admissions over the budget; largest estimates (MiB): {}",
             mib(self.governor.budget()),
             stats.waits.iter().sum::<usize>(),
             if waited.is_empty() {
@@ -1178,6 +1183,11 @@ impl Ledger {
                 String::new()
             } else {
                 format!(", {} tiny admissions passed waiters", stats.passed)
+            },
+            if stats.refused == 0 {
+                String::new()
+            } else {
+                format!(", {} spare-worker charges refused", stats.refused)
             },
             mib(stats.peak_reserved),
             mib(stats.peak_charged),
