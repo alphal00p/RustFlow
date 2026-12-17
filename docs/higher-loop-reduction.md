@@ -732,7 +732,8 @@ it when it starts, whether or not a box reaches the replay. A value other than
 the three below is an invalid-input error.
 
 * `auto` (the default) tries the reconstruction only on a box with at least
-  5,000 structural pivots or 5 M formation work. Every input of its limit
+  5,000 structural pivots or 5 M formation work, the work weighed by the
+  depth factor `g(D)` below (so a deep box of little work is tried). Every input of its limit
   and of its point counts is structural: the formation work, the
   structural pivots and terms, the modular state's bytes counted by length
   (not by the allocator's capacities), the targets' expansion work at the
@@ -751,7 +752,22 @@ the three below is an invalid-input error.
   decline at the memory bound). Either decline falls back to the exact
   replay. With `c = 0.7 x workers` busy cores, formation work `W` over `D`
   depths, `E` structural terms, `L` leaves and `S` target-leaf functions:
-  * the exact replay: `X = 16e-6 s x W / c + 2.5e-6 s x E`;
+  * the exact replay: `X = 16e-6 s x g(D) x W / c + 2.5e-6 s x E`. Each
+    depth of the formation composes exact rational functions of the depths
+    below it, whose degrees, and with them a row's arithmetic, grow with the
+    depth: `g(D) = 1` up to 45 depths and `(D / 45)^4.85` above, up to 105
+    depths (`exact_depth_factor`: 6.0 at 65, 52.9 at 102, 60.9 at the cap).
+    E7a measured envelope boxes of up to 45 depths replayed in 5 to 12 s as
+    priced (D2603's 73-target child of 25 depths in 0.7 times its price),
+    and D2603's 297-target child box of 102 depths in 1,265.5 s on 15
+    helpers, 53 times its price of 24 s; the level loop's exact rows of
+    D0434 and D2603 grew alike a row (0.3 to 0.6 s a thousand rows at 40 to
+    55 depths, 0.7 to 1.9 s at 60 to 65, about 6 s at 70 to 95, 7 to 29 s
+    at 120 to 125). That child box (16.3 M formation work, 331,797
+    structural terms, 108 leaves) is now priced at about 1,230 s against
+    24 s, and its limit of about 1,800 s takes an F_p reconstruction it
+    declined at 774 s against 597 s; boxes of at most 45 depths are priced
+    as before. The stage line gives the factor beside the estimate;
   * the downstream replays it saves: the symbolic graph replays each
     structural rule onto at most the box's leaves at each of 16 ε samples,
     the reconstructed rules only their target-leaf terms,

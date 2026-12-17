@@ -45,8 +45,9 @@
 //!
 //! When it runs ([`exact_or_reconstructed`], `RUSTFLOW_ENVELOPE_RECONSTRUCT`
 //! = `auto`, the default): on a box whose exact replay is expensive (at least
-//! [`MIN_STRUCTURAL`] structural pivots or [`MIN_WORK`] formation work) with
-//! one or two parameters. A probe samples one line in each parameter
+//! [`MIN_STRUCTURAL`] structural pivots or [`MIN_WORK`] formation work, the
+//! work weighed by its formation depth, [`exact_depth_factor`]) with one or
+//! two parameters. A probe samples one line in each parameter
 //! (points that become the first prime's grid), which gives the Thiele
 //! lengths; the reconstruction is taken when its estimate is within its
 //! limit ([`Cost`]): the exact replay's estimate (formation work and the
@@ -77,7 +78,9 @@ type Lane = [u64; LANES];
 const CHECK: usize = 2;
 
 /// Boxes below both bounds go to the exact replay without a probe (`auto`):
-/// it forms them in well under a second.
+/// it forms them in well under a second. The work is weighed by the
+/// formation's depth ([`exact_depth_factor`]): a deep box of little work is
+/// no small box.
 pub(super) const MIN_STRUCTURAL: usize = 5_000;
 pub(super) const MIN_WORK: u64 = 5_000_000;
 
@@ -111,6 +114,23 @@ const EFFICIENCY: f64 = 0.7;
 /// part0: 16 s for 6.62 M terms).
 const EXACT_CPU_PER_WORK: f64 = 16e-6;
 const INSERT_PER_TERM: f64 = 2.5e-6;
+/// The exact replay's formation work costs more the deeper its formation:
+/// each depth composes exact rational functions of the depths below it, so
+/// their degrees grow with the depth, and with them the arithmetic of a row
+/// ([`exact_depth_factor`]). Up to [`EXACT_FLAT_DEPTHS`] depths the linear
+/// price holds (E7a: envelope boxes of up to 45 depths replayed in 5 to 12 s
+/// as priced, D2603's 73-target child of 25 depths in 0.7 times its price).
+/// Beyond it the work is weighed by `(depths / 45) ^` [`EXACT_DEPTH_POWER`],
+/// up to [`EXACT_DEPTH_CAP`] depths. Calibrated on D2603's 297-target child
+/// box (E7a): 102 depths, priced 24 s and replayed in 1,265.5 s on 15
+/// helpers, 53 times its price, where the power gives 52.9. The level loop's
+/// exact rows of D0434 and D2603 (E7a) grow alike a row: 0.3 to 0.6 s a
+/// thousand rows at 40 to 55 depths, 0.7 to 1.9 s at 60 to 65 (about four
+/// times; the power gives 6.0 at 65), about 6 s at 70 to 95, and 7 to 29 s at
+/// 120 to 125.
+const EXACT_FLAT_DEPTHS: usize = 45;
+const EXACT_DEPTH_POWER: f64 = 4.85;
+const EXACT_DEPTH_CAP: usize = 105;
 /// The exact replay's peak bytes per structural term, and the share of the
 /// memory ceiling beyond which it is taken not to fit.
 const EXACT_BYTES_PER_TERM: f64 = 800.0;
@@ -3289,7 +3309,8 @@ struct Cost {
     /// workers over those, and the wall-clock budget bounds the overrun.
     pass_cores: f64,
     /// The exact replay of the structural pivots (on [`EFFICIENCY`] of the
-    /// fit's workers) and the insertion of their rules.
+    /// fit's workers, its work weighed by [`Cost::depth_factor`]) and the
+    /// insertion of their rules.
     exact_build: f64,
     /// The same on the threads free now ([`available_threads`]): what a
     /// sample waiting on the box would wait for, the downstream replays
@@ -3304,17 +3325,58 @@ struct Cost {
     /// The threads free now and the fit's workers.
     available: usize,
     workers: usize,
+    /// The formation's depths and the weight they give its work in the
+    /// exact replay ([`exact_depth_factor`]).
+    depths: usize,
+    depth_factor: f64,
+}
+
+/// The weight of a formation's work in the exact replay's price for its
+/// `depths` ([`EXACT_DEPTH_POWER`]): one up to [`EXACT_FLAT_DEPTHS`], then
+/// `(depths / 45) ^ 4.85` up to [`EXACT_DEPTH_CAP`] depths (6.0 at 65,
+/// 52.9 at 102, 60.9 at the cap).
+fn exact_depth_factor(depths: usize) -> f64 {
+    if depths <= EXACT_FLAT_DEPTHS {
+        return 1.0;
+    }
+    (depths.min(EXACT_DEPTH_CAP) as f64 / EXACT_FLAT_DEPTHS as f64).powf(EXACT_DEPTH_POWER)
+}
+
+/// A box the exact replay forms without a probe (`auto`): fewer than
+/// [`MIN_STRUCTURAL`] structural pivots and less than [`MIN_WORK`]
+/// formation work weighed by its `depths` ([`exact_depth_factor`]).
+fn small_box(structural_pivots: usize, work: u64, depths: usize) -> bool {
+    structural_pivots < MIN_STRUCTURAL && (work as f64 * exact_depth_factor(depths)) < MIN_WORK as f64
+}
+
+/// The depths of `formation`, as [`Program::new`] levels it: a pivot formed
+/// from no other at depth zero, every other one above the deepest it uses;
+/// cheap, before the program is built.
+fn formation_depths<const N: usize>(state: &IncrementalEnvelope<N>, formation: &BTreeMap<u32, Vec<u32>>) -> usize {
+    let mut leads: Vec<u32> = formation.keys().copied().collect();
+    leads.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
+    let mut depth: HashMap<u32, u32> = HashMap::with_capacity(leads.len());
+    let mut deepest: Option<u32> = None;
+    for lead in leads {
+        let d = formation[&lead].iter().filter_map(|u| depth.get(u)).map(|d| d + 1).max().unwrap_or(0);
+        depth.insert(lead, d);
+        deepest = deepest.max(Some(d));
+    }
+    deepest.map_or(0, |d| d as usize + 1)
 }
 
 impl Cost {
     /// The exact replay runs on `workers` (the fit's), the passes on
     /// `pass_workers` ([`structural_workers`]); `available` threads are free
-    /// now ([`available_threads`]).
+    /// now ([`available_threads`]). The formation's `work` over `depths`
+    /// depths is weighed by [`exact_depth_factor`].
+    #[allow(clippy::too_many_arguments)]
     fn new(
         workers: usize,
         pass_workers: usize,
         available: usize,
         work: u64,
+        depths: usize,
         structural_terms: usize,
         state_bytes: usize,
         ceiling: usize,
@@ -3323,8 +3385,10 @@ impl Cost {
         let available = available.clamp(1, workers);
         let cores = |workers: usize| (workers.max(1) as f64 * EFFICIENCY).max(1.0);
         let insert = structural_terms as f64 * INSERT_PER_TERM;
-        let exact_build = work as f64 * EXACT_CPU_PER_WORK / cores(workers) + insert;
-        let exact_latency = work as f64 * EXACT_CPU_PER_WORK / cores(available) + insert;
+        let depth_factor = exact_depth_factor(depths);
+        let weighed = work as f64 * EXACT_CPU_PER_WORK * depth_factor;
+        let exact_build = weighed / cores(workers) + insert;
+        let exact_latency = weighed / cores(available) + insert;
         let exact_bytes = state_bytes as f64 + structural_terms as f64 * EXACT_BYTES_PER_TERM;
         let saturated = Self::saturates(available, workers);
         let pass_workers = if saturated { pass_workers.min(available) } else { pass_workers };
@@ -3337,6 +3401,18 @@ impl Cost {
             memory_forced: exact_bytes > EXACT_MEMORY_SHARE * ceiling as f64 || test_memory_forced(),
             available,
             workers,
+            depths,
+            depth_factor,
+        }
+    }
+
+    /// What the depths add to the exact replay's estimate, for the stage
+    /// lines: nothing up to [`EXACT_FLAT_DEPTHS`].
+    fn depth_note(&self) -> String {
+        if self.depth_factor > 1.0 {
+            format!(" ({:.1} times its work's price for its {} formation depths)", self.depth_factor, self.depths)
+        } else {
+            String::new()
         }
     }
 
@@ -4176,7 +4252,8 @@ fn reconstruct<const N: usize>(
         .iter()
         .map(|(lead, used)| used.iter().map(|&u| length(u) as u64).sum::<u64>() + length(*lead) as u64)
         .sum();
-    if mode == Mode::Auto && structural_pivots < MIN_STRUCTURAL && work < MIN_WORK {
+    let depths = formation_depths(state, formation);
+    if mode == Mode::Auto && small_box(structural_pivots, work, depths) {
         return Ok(Attempt::Skipped);
     }
     // ---- The cheap declines, before anything is built (Review E2b M3).
@@ -4202,6 +4279,7 @@ fn reconstruct<const N: usize>(
         structural_workers(fit, fixed, per_worker, room),
         available,
         work,
+        depths,
         structural_terms,
         state.structural_bytes(),
         ceiling,
@@ -4252,6 +4330,7 @@ fn reconstruct<const N: usize>(
         return Ok(Attempt::Declined(reason));
     }
     let program = program;
+    debug_assert_eq!(depths, program.levels.len(), "the priced depths are the program's");
     let _admitted = (cx.govern)(fixed + workers * per_worker)?;
     let helpers = AtomicUsize::new(0);
     let mut timing = Timing::default();
@@ -4371,13 +4450,14 @@ fn reconstruct<const N: usize>(
     let _admitted_slots = (cx.govern)(extra)?;
     let mut held = Held::new(cx.govern, rss + fixed + workers * per_worker + extra, room);
     (cx.stage)(format!(
-        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers, {available} threads free",
+        "envelope: reconstructing target rules over F_p: {n_targets} targets{} onto {leaves} leaves ({probe_slots} target-leaf functions nonzero at 8 points, {discovery_secs:.1} s) in {n_params} parameters ({}); formation {} rows over {} depths, {} work, a pass {expand_entries:.0} expansion entries besides, estimated {pass_secs:.2} s; the exact replay would form {structural_pivots} structural pivots ({structural_terms} terms), estimated {:.0} s{} and {downstream:.0} s of downstream replays, {:.1} GB of a {:.1} GB ceiling{}; {workers} workers, {available} threads free",
         if partial { format!(", the probe's {} of them", probe_targets.len()) } else { String::new() },
         names.join(", "),
         program.leads.len(),
         program.levels.len(),
         program.work,
         cost.exact_build,
+        cost.depth_note(),
         gb(cost.exact_bytes),
         gb(ceiling as f64),
         if cost.memory_forced { " (it would not fit)" } else { "" },
@@ -6758,7 +6838,7 @@ mod tests {
     #[test]
     fn the_cost_model_limits_by_the_exact_replay_its_downstream_replays_and_memory() {
         let cores = 16.0 * EFFICIENCY;
-        let small = Cost::new(16, 16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let small = Cost::new(16, 16, 16, 10_000_000, 30, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert!((small.exact_build - (1e7 * EXACT_CPU_PER_WORK / cores + 1e6 * INSERT_PER_TERM)).abs() < 1e-9);
         assert!(!small.memory_forced);
         let saved = |leaves: f64| REPLAYS * REPLAY_PER_TERM_LEAF * (1e6 * leaves - 1e4);
@@ -6773,14 +6853,14 @@ mod tests {
         assert!(small.limit_reason(1, 1e9).ends_with("the exact replay's"));
         // An exact replay beyond the cap still has its downstream savings
         // counted, up to the cap (Review E2b-r2 M1).
-        let large = Cost::new(16, 16, 16, 1_000_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let large = Cost::new(16, 16, 16, 1_000_000_000, 30, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert!(large.exact_build > SPECULATIVE_SECS);
         assert!((large.limit(100_000, 1e4) - (large.exact_build + SPECULATIVE_SECS)).abs() < 1e-9);
         assert!((large.limit(1, 1e4) - (large.exact_build + saved(1.0))).abs() < 1e-9);
         assert!(large.limit_reason(100_000, 1e4).contains("the cap for its downstream savings"));
         assert_eq!(large.limit(1, 1e9), large.exact_build);
         // Beyond 85% of the ceiling the exact replay would not fit.
-        let forced = Cost::new(16, 16, 16, 10_000_000, 40_000_000, 1_000_000_000, 28_000_000_000);
+        let forced = Cost::new(16, 16, 16, 10_000_000, 30, 40_000_000, 1_000_000_000, 28_000_000_000);
         assert!(forced.memory_forced);
         assert_eq!(forced.limit(1, 1.0), FORCED_SECS);
         assert!(forced.limit_reason(1, 1.0).contains("would not fit"));
@@ -6790,7 +6870,7 @@ mod tests {
         assert!((small.pass_price(1e9, 1e8, 100).of(1.0) - pass).abs() < 1e-9);
         // Passes on fewer structural workers cost more; the exact replay
         // keeps the fit's.
-        let narrow = Cost::new(16, 4, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let narrow = Cost::new(16, 4, 16, 10_000_000, 30, 1_000_000, 1_000_000_000, 28_000_000_000);
         assert_eq!(narrow.exact_build, small.exact_build);
         let pass4 = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / (4.0 * EFFICIENCY) + 100.0 * PASS_PER_DEPTH;
         assert!((narrow.pass_price(1e9, 1e8, 100).of(1.0) - pass4).abs() < 1e-9);
@@ -6914,7 +6994,7 @@ mod tests {
         assert_eq!(PassPrice::measured(model, &timed(4, 2.0, -1.0), 1.0), model);
         // The model's price by its parts: a Thiele pass is the pass of its
         // share of the expansion entries.
-        let cost = Cost::new(16, 16, 16, 10_000_000, 1_000_000, 1_000_000_000, 28_000_000_000);
+        let cost = Cost::new(16, 16, 16, 10_000_000, 30, 1_000_000, 1_000_000_000, 28_000_000_000);
         let price = cost.pass_price(1e9, 1e8, 100);
         assert!(!price.measured);
         assert!(close(price.of(0.25), cost.pass_price(1e9, 0.25e8, 100).of(1.0)));
@@ -6980,6 +7060,63 @@ mod tests {
         assert!(line.contains("a full pass by the model)"), "{line}");
     }
 
+    /// The exact replay is priced by its formation's depth (E7 merge): its
+    /// work at the linear price up to 45 depths, then weighed by
+    /// `(depths / 45) ^ 4.85` up to 105 depths. D2603's 297-target child
+    /// box (E7a: 16,292,395 work over 102 depths, 331,797 structural terms,
+    /// 108 leaves) was priced 24 s and replayed in 1,265.5 s; its F_p
+    /// reconstruction, priced 774 s (768 s in int6), was declined against a
+    /// limit of 597 s. Priced by its depths, its exact replay is about
+    /// 1,230 s and the limit about 1,800 s, which takes the reconstruction;
+    /// a box of the same work within 45 depths keeps its price and its
+    /// decision. The work of a box skipped as small is weighed alike.
+    #[test]
+    fn the_exact_replay_is_priced_by_its_formation_depth() {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        for depths in [0, 1, 25, 41, EXACT_FLAT_DEPTHS] {
+            assert_eq!(exact_depth_factor(depths), 1.0, "{depths}");
+        }
+        let at = exact_depth_factor;
+        assert!(at(46) > 1.0 && at(46) < 1.15, "{}", at(46));
+        assert!((5.5..6.5).contains(&at(65)), "{}", at(65));
+        assert!((50.0..56.0).contains(&at(102)), "{}", at(102));
+        assert!((1..=EXACT_DEPTH_CAP + 10).all(|d| at(d + 1) >= at(d)), "monotone");
+        assert_eq!(at(EXACT_DEPTH_CAP), at(EXACT_DEPTH_CAP + 1));
+        assert_eq!(at(EXACT_DEPTH_CAP), at(10_000));
+        assert!(at(EXACT_DEPTH_CAP) < 65.0);
+        // D2603's 297-target child, on a free fit of 16 workers.
+        let (work, terms, state, ceiling) = (16_292_395u64, 331_797usize, 200_000_000usize, 28_000_000_000usize);
+        let (leaves, slots) = (108usize, 13_858.0 * 297.0 / 256.0);
+        let cost = |depths: usize, available: usize| Cost::new(16, 16, available, work, depths, terms, state, ceiling);
+        let (shallow, deep) = (cost(45, 16), cost(102, 16));
+        let insert = terms as f64 * INSERT_PER_TERM;
+        let linear = work as f64 * EXACT_CPU_PER_WORK / (16.0 * EFFICIENCY);
+        assert!(close(shallow.exact_build, linear + insert) && close(cost(25, 16).exact_build, shallow.exact_build));
+        assert!((23.0..26.0).contains(&shallow.exact_build), "{}", shallow.exact_build);
+        assert!(close(deep.exact_build, linear * at(102) + insert));
+        assert!((1_150.0..1_350.0).contains(&deep.exact_build), "{}", deep.exact_build);
+        let (low, high) = (shallow.limit(leaves, slots), deep.limit(leaves, slots));
+        assert!((590.0..605.0).contains(&low), "{low}");
+        assert!((1_700.0..1_950.0).contains(&high), "{high}");
+        // Its F_p price: declined at the linear price, taken at the depths'.
+        let fp = 774.0;
+        assert!(fp > low && fp <= high, "{low} {fp} {high}");
+        // Saturated (one thread free): the latency grows alike.
+        let busy = cost(102, 1);
+        assert!(busy.saturated());
+        assert!(close(busy.exact_latency, linear * 16.0 * EFFICIENCY * at(102) + insert));
+        assert!(busy.limit(leaves, slots) > cost(45, 1).limit(leaves, slots) * 40.0);
+        // The stage line says why.
+        assert!(deep.depth_note().contains("times its work's price for its 102 formation depths"), "{}", deep.depth_note());
+        assert_eq!(shallow.depth_note(), "");
+        // Small boxes: the skip weighs the work by its depths.
+        assert!(small_box(4_999, 4_999_999, 45));
+        assert!(!small_box(5_000, 1, 0));
+        assert!(!small_box(10, 5_000_000, 0));
+        assert!(small_box(1_000, 1_000_000, 50) && !small_box(1_000, 1_000_000, 80));
+        assert!(!small_box(1_000, 4_000_000, 102));
+    }
+
     /// E7.3: a fit whose other samples hold most of the envelopes' helper
     /// threads limits a reconstruction by the latency of a sample waiting
     /// on the box: the exact replay on the threads free and one sample's
@@ -6992,7 +7129,7 @@ mod tests {
     fn a_saturated_fit_limits_the_reconstruction_by_a_waiting_samples_latency() {
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
         let (work, terms, state) = (15_000_000u64, 1_000_000usize, 1_000_000_000usize);
-        let cost = |available: usize| Cost::new(16, 16, available, work, terms, state, 28_000_000_000);
+        let cost = |available: usize| Cost::new(16, 16, available, work, 30, terms, state, 28_000_000_000);
         let (free, half, busy) = (cost(16), cost(8), cost(1));
         assert!(!free.saturated() && !half.saturated() && busy.saturated());
         assert!(cost(7).saturated());
@@ -7025,7 +7162,7 @@ mod tests {
         let one = (1e9 * FORM_CPU_PER_ENTRY + 1e8 * EXPAND_CPU_PER_ENTRY) / 1.0 + 100.0 * PASS_PER_DEPTH;
         assert!(close(pass(&busy), one), "{} {one}", pass(&busy));
         // The memory-forced cap stands either way.
-        let forced = Cost::new(16, 16, 1, work, 40_000_000, state, 28_000_000_000);
+        let forced = Cost::new(16, 16, 1, work, 30, 40_000_000, state, 28_000_000_000);
         assert_eq!(forced.limit(leaves, slots), FORCED_SECS);
         // The threads free: the caller's and the free helpers, within the
         // fit's workers.
