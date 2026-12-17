@@ -1548,7 +1548,8 @@ impl PreparedFlow {
                 )?;
                 match streamed {
                     Some(basis) => Ok(basis),
-                    None => regenerate(precision, order).map(streamed_bases::CheckBasis::Full),
+                    None => regenerate(precision, order)
+                        .map(|basis| streamed_bases::CheckBasis::full(basis, context)),
                 }
             },
             rest,

@@ -179,7 +179,7 @@ fn check_points(fixed: bool) -> Result<()> {
             let mut basis = prepared.evaluate_with_fixed_sums(p, &values, order, &context)?;
             basis.precision = w;
             let orders = basis.orders()?;
-            let full = CheckBasis::Full(basis.clone());
+            let full = CheckBasis::Full { basis: basis.clone(), _charge: None };
             assert_eq!(streamed.exponents(), full.exponents(), "{label}");
             for (i, z) in z.iter().enumerate() {
                 let label = format!("{label}, point {i}");
@@ -298,6 +298,18 @@ fn endpoint_and_check_streams_are_admitted_and_their_digests_charged() -> Result
     drop(checked);
     assert_eq!(governor.reserved(), 0, "the points' charge ends with them");
     assert_eq!(governor.stats().charges, 2);
+    // A full regenerated basis held past its admission is charged for what
+    // it holds until it is dropped (Review E7 L6).
+    let basis = prepared.evaluate_with_fixed_sums(p, &values, order, &ungoverned)?;
+    let bytes = estimate::retained(held_values(&basis), p);
+    assert!(bytes > 0);
+    let full = CheckBasis::full(basis.clone(), &context);
+    assert_eq!(governor.reserved(), bytes);
+    assert_eq!(governor.stats().charges, 3);
+    assert_eq!(full.exponents(), CheckBasis::Full { basis, _charge: None }.exponents());
+    drop(full);
+    assert_eq!(governor.reserved(), 0, "the full basis's charge ends with it");
+    assert!(matches!(CheckBasis::full(prepared.evaluate(p, &values, order, &ungoverned)?, &ungoverned), CheckBasis::Full { _charge: None, .. }));
     Ok(())
 }
 

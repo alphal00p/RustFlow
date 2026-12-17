@@ -354,7 +354,12 @@ impl EndpointBasis for StreamedEndpoint<'_> {
 /// A regenerated basis as a nearer infinity match reads it: its exponents
 /// and its values at the candidate points, or the full basis.
 pub(super) enum CheckBasis {
-    Full(FrobeniusBasis),
+    /// The full basis, and the charge of what it holds while it is held
+    /// past the admission that evaluated it ([`Self::full`]).
+    Full {
+        basis: FrobeniusBasis,
+        _charge: Option<crate::governor::Reservation>,
+    },
     Points {
         exponents: Vec<Atom>,
         digest: Digest,
@@ -364,9 +369,23 @@ pub(super) enum CheckBasis {
 }
 
 impl CheckBasis {
+    /// A full regenerated basis held by the nearer match past the
+    /// admission that evaluated it, its coefficients charged in the fit's
+    /// governor ([`crate::governor::Phase::FrobeniusBasis`]) for as long as
+    /// it is held, as a streamed one's digest is (Review E7 L6).
+    pub(super) fn full(basis: FrobeniusBasis, context: &RunContext) -> Self {
+        let _charge = context.symbolic_dags().map(|dags| {
+            dags.governor().charge(
+                crate::governor::Phase::FrobeniusBasis,
+                crate::governor::estimate::retained(held_values(&basis), basis.precision),
+            )
+        });
+        Self::Full { basis, _charge }
+    }
+
     pub(super) fn exponents(&self) -> Vec<&Atom> {
         match self {
-            Self::Full(basis) => basis.columns.iter().map(|c| &c.exponent).collect(),
+            Self::Full { basis, .. } => basis.columns.iter().map(|c| &c.exponent).collect(),
             Self::Points { exponents, .. } => exponents.iter().collect(),
         }
     }
@@ -380,7 +399,7 @@ impl CheckBasis {
         parameters: &ahash::HashMap<Atom, C>,
     ) -> Result<Vec<Vec<C>>> {
         match self {
-            Self::Full(basis) => basis.evaluate(z, parameters),
+            Self::Full { basis, .. } => basis.evaluate(z, parameters),
             Self::Points { digest, .. } => digest.matrix(index),
         }
     }

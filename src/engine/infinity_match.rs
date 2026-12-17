@@ -454,7 +454,7 @@ pub(super) fn check_point_at(
                     return Ok(None);
                 }
                 let held = match &mut basis {
-                    CheckBasis::Full(basis) => {
+                    CheckBasis::Full { basis, .. } => {
                         basis.precision = w;
                         0..candidates.len()
                     }
@@ -595,7 +595,7 @@ pub(super) fn check_point(
         epsilon,
         options,
         rows,
-        |high, order, _| regenerate(high, order).map(CheckBasis::Full),
+        |high, order, _| regenerate(high, order).map(|basis| CheckBasis::Full { basis, _charge: None }),
         |_| Err(Error::Numerical("a full outer basis holds every candidate".into())),
     )
 }
@@ -1135,7 +1135,7 @@ mod tests {
                 |high, _, _| {
                     prepared
                         .evaluate(high, &parameters, 80, &context)
-                        .map(CheckBasis::Full)
+                        .map(|basis| CheckBasis::Full { basis, _charge: None })
                 },
                 |index| {
                     rests += 1;
