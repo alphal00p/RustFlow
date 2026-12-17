@@ -139,12 +139,12 @@ impl BasisStream<'_> {
             .collect()
     }
 
-    /// The number of orders of every column.
     /// [`PreparedFrobenius::widest_eigenspace`] of the streamed basis.
     pub(crate) fn widest_eigenspace(&self) -> usize {
         self.prepared.widest_eigenspace()
     }
 
+    /// The number of orders of every column.
     pub(crate) fn len(&self) -> usize {
         self.order + 1 + self.terms.span()
     }
