@@ -448,48 +448,68 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::thread::ThreadId;
 
-    fn pool(threads: usize) -> rayon::ThreadPool {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap()
-    }
-
     fn slow(value: &u64) -> (u64, ThreadId) {
         std::thread::sleep(Duration::from_millis(3));
         (value * value, std::thread::current().id())
     }
 
     /// One slow coordinate walks `items`; the others finish at once and help.
+    /// Each coordinate has a thread of its own, and none returns before every
+    /// coordinate has started: a worker whose coordinate returns while
+    /// another is unstarted does not help ([`Grid::help_remaining`]), and a
+    /// pool under load may start a coordinate late or run two on one thread,
+    /// so that the slow one walked every item alone.
     fn straggler<R: Send>(
         board: &SiblingBoard,
         workers: usize,
         items: &[u64],
         f: impl Fn(&u64) -> R + Sync,
     ) -> Vec<R> {
-        use rayon::prelude::*;
         let grid = board.grid(workers);
+        let started = std::sync::Barrier::new(workers);
         let out = Mutex::new(None);
-        pool(workers).install(|| {
-            (0..workers).into_par_iter().for_each(|index| {
-                let running = grid.start();
-                if index == 0 {
-                    // Let the other coordinates finish and start helping.
-                    std::thread::sleep(Duration::from_millis(20));
-                    *out.lock().unwrap() = Some(board.map(items, &f));
-                }
-                drop(running);
-                grid.help_remaining(|| false);
-            })
+        std::thread::scope(|scope| {
+            for index in 0..workers {
+                let (grid, started, out, f) = (&grid, &started, &out, &f);
+                scope.spawn(move || {
+                    let running = grid.start();
+                    started.wait();
+                    if index == 0 {
+                        // Let the other coordinates finish and start helping.
+                        std::thread::sleep(Duration::from_millis(20));
+                        *out.lock().unwrap() = Some(board.map(items, f));
+                    }
+                    drop(running);
+                    grid.help_remaining(|| false);
+                });
+            }
         });
         out.into_inner().unwrap().unwrap()
     }
 
+    /// Wait until `done` holds; fail after a minute.
+    fn until(done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Item 0 waits until a helper has taken an item (`helped` counts it as
+    /// the helper starts it; a helper that took item 0 itself has): under
+    /// load the helpers could get no time slice before the slow coordinate
+    /// had walked all 64 items alone, and the test failed now and then.
     #[test]
     fn finished_workers_help_a_straggler_and_results_keep_item_order() {
         let board = SiblingBoard::default();
         let items = (0..64).collect::<Vec<u64>>();
-        let out = straggler(&board, 4, &items, slow);
+        let out = straggler(&board, 4, &items, |v| {
+            if *v == 0 {
+                until(|| board.helped.load(Ordering::Relaxed) > 0);
+            }
+            slow(v)
+        });
         assert_eq!(
             out.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
             items.iter().map(|v| v * v).collect::<Vec<_>>()
