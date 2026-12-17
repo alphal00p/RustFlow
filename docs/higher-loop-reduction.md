@@ -824,9 +824,34 @@ the three below is an invalid-input error.
     to the lifted denominators on the corner of the probed numerators'
     largest degrees plus two once the denominators lift with 20 bits to
     spare: up to `D = 40` that is the second prime, beyond it the last, and
-    each prime before it samples the first prime's points again. With `G =
-    1` up to 40 degrees and `G = P - 1` beyond, `N = G x first + (P - G) x
-    corner + 16` (the verification's 16 points). When a share `s` of the
+    each prime before it samples the first prime's points again. Beyond 40
+    degrees a denominator that the lift does not give yet is lifted factor
+    by factor from one prime (E9a, Fix C, `reconstruct::factor_lift`): its
+    factorization modulo the prime (Symbolica's finite-field factorization),
+    each factor normalized as the image is (its leading term by the inner
+    parameter's degree, then the outer one's, one) and its coefficients
+    lifted by Wang's reconstruction with 20 bits to spare, and their
+    product, which must give the prime's denominator again. A reduction's
+    denominators are products of a few factors of small coefficients raised
+    to powers, while their expansion has about a bit a degree (D0434's
+    105-master boundary box: 101 degrees, beyond one prime's lift), so the
+    next prime fits the numerators on the corner alone. A factor whose
+    coefficients one prime does not lift (beyond about `2^30`) waits with
+    its residues, and the next prime combines them with its own factor of
+    the same terms and power (one alone) by the Chinese remainder theorem.
+    A factor that is irreducible over the rationals but splits modulo the
+    prime gives factors of its power that do not lift alone; the product of
+    those that make it up does (products of two to all of at most eight
+    such factors of one power, fewest first). A denominator gets three
+    primes' tries, and a wrong lift only costs a fit, whose checks then
+    fail. With `G = 1` up to 40 degrees and
+    `G = 1 + (P - 2)(1 - f)` beyond, where `f` is the share of denominators
+    the process lifted factor by factor after their first prime once it
+    tried 64 (none before), `N = G x first + (P - G) x corner + 16` (the
+    verification's 16 points). The reconstruction's time budget (three times
+    its estimate) bounds a share that does not carry over to a box: with
+    none of its denominators lifted, a box of four primes samples about twice
+    the points priced. When a share `s` of the
     probe's targets has a function whose denominator is not separable,
     those targets also take the Thiele grid on the first `G` primes, `N_T
     = G (outer + 2)(inner + 1)` points of passes that expand only a share

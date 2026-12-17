@@ -211,6 +211,19 @@ const DEGREES_PER_PRIME: usize = 45;
 /// 48 to 252 points at 11 to 32 degrees, all corners; at 46 to 103 degrees
 /// 0.89 to 1.0 times the first prime's points in 10 of 11 boxes).
 const KNOWN_DEGREES: usize = 40;
+/// The primes after which a function's denominator that its own lift does
+/// not give yet ([`Lift::known`]) is lifted factor by factor from the
+/// prime's image alone ([`factor_lift`], E9a, Fix C): its factors' small
+/// coefficients lift from one prime where the expanded denominator's take
+/// every prime of the lift. Above [`KNOWN_DEGREES`] each prime before the
+/// last sampled the first prime's whole grid again (D0434's 105-master box:
+/// three full grids of 2,877 points and a corner of 546 at 101 degrees);
+/// with its denominator lifted after the first, every later prime samples
+/// the corner alone. A later prime tries again with the factors whose
+/// coefficients the earlier primes did not lift together with their
+/// residues there, or where an earlier prime split a factor that is
+/// irreducible over the rationals.
+const FACTOR_PRIMES: usize = 3;
 /// The reconstruction is taken when its estimate is at most the exact
 /// replay's; up to this many seconds when the downstream replays it saves
 /// make up the difference; and up to [`FORCED_SECS`] when the exact replay
@@ -327,6 +340,15 @@ thread_local! {
     /// The downstream replays' seconds ([`Cost::downstream`]) of every box
     /// on this thread, in place of the model's.
     pub(super) static TEST_DOWNSTREAM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// The share of denominators lifted factor by factor that prices a
+    /// reconstruction's points ([`factored_share`]) on this thread.
+    pub(super) static TEST_FACTORED_SHARE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// The bits a lift's own denominator must spare before a later prime
+    /// knows it ([`Lift::known`], [`KNOWN_MARGIN`]) on this thread: more
+    /// than any prime spares holds every function's own lift back, as
+    /// above [`KNOWN_DEGREES`], so that only the lifts factor by factor
+    /// give the denominators.
+    pub(super) static TEST_KNOWN_MARGIN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Every point this thread's reconstructions sampled ([`sample`]), by
     /// prime and point: its values, or none where it failed.
     pub(super) static SAMPLED: std::cell::RefCell<BTreeMap<(u64, [u64; 2]), Option<Vec<u64>>>> =
@@ -1742,10 +1764,225 @@ fn crt(a: &rug::Integer, m: &rug::Integer, b: u64, q: u64) -> rug::Integer {
     a + rug::Integer::from(m * t)
 }
 
+/// The bits a lift's own denominator spares before a later prime knows it
+/// ([`KNOWN_MARGIN`]; in the tests, [`TEST_KNOWN_MARGIN`] if set).
+fn own_margin() -> u32 {
+    #[cfg(test)]
+    if let Some(margin) = TEST_KNOWN_MARGIN.with(std::cell::Cell::get) {
+        return margin;
+    }
+    KNOWN_MARGIN
+}
+
 /// `r mod q`, if its denominator is not divisible by `q`.
 fn rational_mod(z: Zp, r: &rug::Rational) -> Option<u64> {
     let d = z.big(r.denom());
     (d != 0).then(|| z.mul(z.big(r.numer()), z.inv(d)))
+}
+
+/// A denominator's factors whose coefficients did not lift yet (E9a, Fix
+/// C, [`factor_lift`]): each factor's terms' exponents, its power, and its
+/// coefficients' residues modulo the primes it was seen at (normalized as
+/// the images are), with their product.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FactorResidues {
+    factors: Vec<(Vec<[u16; 2]>, usize, Vec<rug::Integer>, rug::Integer)>,
+}
+
+/// What [`factor_lift`] made of a denominator.
+#[derive(Clone, Debug, PartialEq)]
+enum FactorLift {
+    /// Every factor lifted: their product over the rationals.
+    Lifted(Vec<([u16; 2], rug::Rational)>),
+    /// Some factors' coefficients need more primes: their residues so far.
+    Pending(FactorResidues),
+    /// No factorization, or a product that is not the denominator.
+    Failed,
+}
+
+/// A denominator modulo `q` (`terms` by exponents, normalized as
+/// [`image_of_fraction`] normalizes it: its leading term by the inner
+/// parameter's degree, then the outer one's, one) lifted over the rationals
+/// factor by factor (E9a, Fix C): its factorization modulo `q`, each factor
+/// normalized alike and its coefficients lifted by Wang's reconstruction
+/// with [`KNOWN_MARGIN`] bits to spare, and their product. A denominator of
+/// a reduction's coefficient is a product of a few factors of small
+/// coefficients raised to powers, whose expansion has coefficients of about
+/// a bit a degree (D0434's 105-master box: 101 degrees, beyond one prime's
+/// lift); its factors lift from one prime. A factor irreducible over the
+/// rationals that splits modulo `q` gives factors of its power whose
+/// coefficients look random; the product of those that make it up lifts
+/// (products of two to all of at most eight factors of one power that do
+/// not lift alone, fewest first). A factor whose coefficients one prime
+/// does not lift is combined with the factor of the same terms and power
+/// that did not lift at the earlier primes (`earlier`, one alone; their
+/// residues by the Chinese remainder theorem), and lifted modulo their
+/// product; one still short is [`FactorLift::Pending`], for the next prime.
+/// The product is the denominator modulo `q`
+/// again, so a wrong lift only costs a later prime its fit
+/// ([`Plan::Known`]: its checks fail and Thiele takes the function).
+fn factor_lift(q: u64, terms: &[([u16; 2], u64)], outer: usize, earlier: Option<&FactorResidues>) -> FactorLift {
+    use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
+    use symbolica::poly::factor::Factorize;
+    use symbolica::poly::polynomial::MultivariatePolynomial;
+    static VARIABLES: std::sync::OnceLock<Arc<Vec<symbolica::poly::PolyVariable>>> = std::sync::OnceLock::new();
+    let variables = VARIABLES.get_or_init(|| {
+        Arc::new(vec![
+            symbolica::poly::PolyVariable::Symbol(symbolica::symbol!("rustflow_reconstruct::x0")),
+            symbolica::poly::PolyVariable::Symbol(symbolica::symbol!("rustflow_reconstruct::x1")),
+        ])
+    });
+    if terms.is_empty() || terms.iter().any(|&(_, c)| c == 0 || c >= q) {
+        return FactorLift::Failed;
+    }
+    let field = Zp64::new(q);
+    let mut polynomial = MultivariatePolynomial::<Zp64, u16>::new(&field, Some(terms.len()), variables.clone());
+    for &(e, c) in terms {
+        polynomial.append_monomial(field.to_element(c), &e);
+    }
+    let Ok(factors) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| polynomial.factor())) else {
+        return FactorLift::Failed;
+    };
+    let z = Zp { q };
+    let inner = 1 - outer;
+    let lead = |e: &[u16; 2]| (e[inner], e[outer]);
+    // Coefficients lifted modulo `modulus` with the margin to spare.
+    let lift_all = |residues: &[rug::Integer], modulus: &rug::Integer| -> Option<Vec<rug::Rational>> {
+        let mut need = 0u32;
+        let mut out = Vec::with_capacity(residues.len());
+        for r in residues {
+            let lifted = wang(r, modulus)?;
+            need = need.max(lifted.numer().significant_bits() + lifted.denom().significant_bits());
+            out.push(lifted);
+        }
+        (modulus.significant_bits().checked_sub(1 + need)? >= KNOWN_MARGIN).then_some(out)
+    };
+    let modulus = rug::Integer::from(q);
+    let residues_of = |terms: &[([u16; 2], u64)]| -> Vec<rug::Integer> { terms.iter().map(|&(_, c)| rug::Integer::from(c)).collect() };
+    let mut lifted: Vec<(Vec<[u16; 2]>, Vec<rug::Rational>, usize)> = Vec::new();
+    // The factors whose coefficients do not lift from this prime alone.
+    let mut short: Vec<(Vec<([u16; 2], u64)>, usize)> = Vec::new();
+    for (factor, power) in &factors {
+        if factor.is_constant() {
+            continue;
+        }
+        let mut monomials: Vec<([u16; 2], u64)> =
+            factor.into_iter().map(|m| ([m.exponents[0], m.exponents[1]], field.from_element(m.coefficient))).collect();
+        monomials.sort_unstable();
+        let Some(&(_, top)) = monomials.iter().max_by_key(|(e, _)| lead(e)) else {
+            return FactorLift::Failed;
+        };
+        let scale = z.inv(top);
+        for term in &mut monomials {
+            term.1 = z.mul(term.1, scale);
+        }
+        match lift_all(&residues_of(&monomials), &modulus) {
+            Some(coefficients) => lifted.push((monomials.iter().map(|(e, _)| *e).collect(), coefficients, *power)),
+            None => short.push((monomials, *power)),
+        }
+    }
+    // A factor irreducible over the rationals that splits modulo `q` gives
+    // factors of its power whose coefficients look random; the product of
+    // the few that make it up lifts. Products of two to all of at most
+    // `RECOMBINED` factors of one power that do not lift alone, fewest
+    // first (the leading terms of normalized factors multiply to the
+    // product's, one).
+    const RECOMBINED: usize = 8;
+    let product_of = |members: &[&[([u16; 2], u64)]]| -> Option<Vec<([u16; 2], u64)>> {
+        let mut product: BTreeMap<[u16; 2], u64> = BTreeMap::from([([0, 0], 1)]);
+        for member in members {
+            let mut next: BTreeMap<[u16; 2], u64> = BTreeMap::new();
+            for (a, x) in &product {
+                for &(b, y) in *member {
+                    let e = [a[0].checked_add(b[0])?, a[1].checked_add(b[1])?];
+                    let entry = next.entry(e).or_insert(0);
+                    *entry = z.add(*entry, z.mul(*x, y));
+                }
+            }
+            next.retain(|_, c| *c != 0);
+            product = next;
+        }
+        Some(product.into_iter().collect())
+    };
+    let mut recombined = vec![false; short.len()];
+    let powers: BTreeSet<usize> = short.iter().map(|(_, power)| *power).collect();
+    for power in powers {
+        let group: Vec<usize> = (0..short.len()).filter(|&i| short[i].1 == power).collect();
+        if !(2..=RECOMBINED).contains(&group.len()) {
+            continue;
+        }
+        let mut taken = 0u32;
+        for size in 2..=group.len() as u32 {
+            for mask in 1u32..(1 << group.len()) {
+                if mask.count_ones() != size || mask & taken != 0 {
+                    continue;
+                }
+                let members: Vec<&[([u16; 2], u64)]> =
+                    (0..group.len()).filter(|k| mask >> k & 1 == 1).map(|k| short[group[k]].0.as_slice()).collect();
+                let Some(product) = product_of(&members) else {
+                    return FactorLift::Failed;
+                };
+                if let Some(coefficients) = lift_all(&residues_of(&product), &modulus) {
+                    lifted.push((product.iter().map(|(e, _)| *e).collect(), coefficients, power));
+                    taken |= mask;
+                }
+            }
+        }
+        for k in 0..group.len() {
+            recombined[group[k]] = taken >> k & 1 == 1;
+        }
+    }
+    let mut used = vec![false; earlier.map_or(0, |e| e.factors.len())];
+    let mut pending = FactorResidues::default();
+    for ((monomials, power), _) in short.iter().zip(&recombined).filter(|(_, r)| !**r) {
+        let support: Vec<[u16; 2]> = monomials.iter().map(|(e, _)| *e).collect();
+        let residues = residues_of(monomials);
+        // The same factor at the earlier primes: one of its terms and power.
+        let matches: Vec<usize> = earlier.map_or(Vec::new(), |e| {
+            (0..e.factors.len()).filter(|&i| !used[i] && e.factors[i].0 == support && e.factors[i].1 == *power).collect()
+        });
+        if let ([i], Some(earlier)) = (matches.as_slice(), earlier) {
+            let i = *i;
+            used[i] = true;
+            let (_, _, before, m) = &earlier.factors[i];
+            let combined: Vec<rug::Integer> =
+                before.iter().zip(&residues).map(|(r, t)| crt(r, m, z.big(t), q)).collect();
+            let modulus = rug::Integer::from(m * q);
+            if let Some(coefficients) = lift_all(&combined, &modulus) {
+                lifted.push((support, coefficients, *power));
+            } else {
+                pending.factors.push((support, *power, combined, modulus));
+            }
+            continue;
+        }
+        pending.factors.push((support, *power, residues, modulus.clone()));
+    }
+    if !pending.factors.is_empty() {
+        return FactorLift::Pending(pending);
+    }
+    let mut product: BTreeMap<[u16; 2], rug::Rational> = BTreeMap::from([([0, 0], rug::Rational::from(1))]);
+    for (support, coefficients, power) in &lifted {
+        for _ in 0..*power {
+            let mut next: BTreeMap<[u16; 2], rug::Rational> = BTreeMap::new();
+            for (a, x) in &product {
+                for (b, y) in support.iter().zip(coefficients) {
+                    let (Some(e0), Some(e1)) = (a[0].checked_add(b[0]), a[1].checked_add(b[1])) else {
+                        return FactorLift::Failed;
+                    };
+                    *next.entry([e0, e1]).or_default() += rug::Rational::from(x * y);
+                }
+            }
+            next.retain(|_, r| *r != 0);
+            product = next;
+        }
+    }
+    // The product is the denominator modulo `q` (a factorization's
+    // constant aside, which the normalization fixes).
+    let back: Option<Vec<([u16; 2], u64)>> =
+        product.iter().map(|(e, r)| Some((*e, rational_mod(z, r)?))).filter(|t| t.is_none_or(|(_, c)| c != 0)).collect();
+    let mut expected = terms.to_vec();
+    expected.sort_unstable();
+    if back.as_ref() == Some(&expected) { FactorLift::Lifted(product.into_iter().collect()) } else { FactorLift::Failed }
 }
 
 /// One slot lifted over the primes so far.
@@ -1760,6 +1997,13 @@ struct Lift {
     /// The grid its last image needed.
     outer_points: usize,
     inner_points: usize,
+    /// Its denominator lifted factor by factor from one prime's image
+    /// ([`factor_lift`], E9a, Fix C), its terms over the rationals.
+    factored: Option<Vec<([u16; 2], rug::Rational)>>,
+    /// The primes its denominator was lifted factor by factor at.
+    factor_tries: usize,
+    /// Its denominator's factors whose coefficients did not lift yet.
+    factor_pending: Option<FactorResidues>,
 }
 
 impl Lift {
@@ -1768,6 +2012,9 @@ impl Lift {
         self.residues = image.terms.iter().map(|t| rug::Integer::from(t.2)).collect();
         self.modulus = rug::Integer::from(q);
         self.primes = 1;
+        self.factored = None;
+        self.factor_tries = 0;
+        self.factor_pending = None;
         self.lift();
     }
 
@@ -1802,22 +2049,53 @@ impl Lift {
             return None;
         }
         let z = Zp { q };
-        let mut need = 0u32;
-        let mut denominator = Vec::new();
-        for (&(side, e), r) in self.shape.iter().zip(&self.residues) {
-            if side == 1 {
-                let lifted = wang(r, &self.modulus)?;
-                need = need.max(lifted.numer().significant_bits() + lifted.denom().significant_bits());
-                denominator.push((e, rational_mod(z, &lifted)?));
+        let degrees = side_degrees(self.shape.iter().copied(), 0);
+        let lifted = || -> Option<(Vec<([u16; 2], u64)>, u32)> {
+            let mut need = 0u32;
+            let mut denominator = Vec::new();
+            for (&(side, e), r) in self.shape.iter().zip(&self.residues) {
+                if side == 1 {
+                    let lifted = wang(r, &self.modulus)?;
+                    need = need.max(lifted.numer().significant_bits() + lifted.denom().significant_bits());
+                    denominator.push((e, rational_mod(z, &lifted)?));
+                }
+            }
+            Some((denominator, need))
+        };
+        // The test fault: a term the denominator does not have.
+        let spoiled = |mut denominator: Vec<([u16; 2], u64)>| {
+            if wrong {
+                let top = denominator.iter().map(|(e, _)| e[0]).max().unwrap_or(0);
+                denominator.push(([top + 1, 0], 1));
+            }
+            Some((denominator, degrees))
+        };
+        if let Some((denominator, need)) = lifted() {
+            if wrong || self.modulus.significant_bits().checked_sub(1 + need).is_some_and(|m| m >= own_margin()) {
+                return spoiled(denominator);
             }
         }
-        if wrong {
-            let top = denominator.iter().map(|(e, _)| e[0]).max().unwrap_or(0);
-            denominator.push(([top + 1, 0], 1));
-            return Some((denominator, side_degrees(self.shape.iter().copied(), 0)));
+        // Lifted factor by factor (E9a, Fix C).
+        let factored = self.factored.as_ref()?;
+        spoiled(factored.iter().map(|(e, r)| Some((*e, rational_mod(z, r)?))).collect::<Option<Vec<_>>>()?)
+    }
+
+    /// Whether its denominator is to be lifted factor by factor after a
+    /// prime ([`factor_lift`]): open, its own lift too short for its
+    /// denominator ([`Lift::known`]), not lifted so yet and tried at fewer
+    /// than [`FACTOR_PRIMES`] primes.
+    fn wants_factors(&self) -> bool {
+        if self.done || self.factored.is_some() || self.factor_tries >= FACTOR_PRIMES || self.shape.is_empty() {
+            return false;
         }
-        let margin = self.modulus.significant_bits().checked_sub(1 + need)?;
-        (margin >= KNOWN_MARGIN).then(|| (denominator, side_degrees(self.shape.iter().copied(), 0)))
+        let mut need = 0u32;
+        for (&(side, _), r) in self.shape.iter().zip(&self.residues) {
+            if side == 1 {
+                let Some(lifted) = wang(r, &self.modulus) else { return true };
+                need = need.max(lifted.numer().significant_bits() + lifted.denom().significant_bits());
+            }
+        }
+        self.modulus.significant_bits().checked_sub(1 + need).is_none_or(|m| m < own_margin())
     }
 
     /// Take `image` modulo `q`: accept the lift if it agrees, else combine.
@@ -3840,8 +4118,9 @@ fn primes_estimate(degrees: usize) -> usize {
 /// degrees and two ([`Plan::Known`]) once the denominators lift with
 /// [`KNOWN_MARGIN`] bits to spare; above [`KNOWN_DEGREES`] that takes every
 /// prime but the last, each sampling the first's points (lines and the
-/// Thiele share) again. With the fits off, every prime's grid is the
-/// first's Thiele grid.
+/// Thiele share) again, but for the share of denominators lifted factor by
+/// factor after the first prime ([`factored_grids`], E9a, Fix C). With the
+/// fits off, every prime's grid is the first's Thiele grid.
 fn points_for(probed: &Probed, univariate: bool) -> (usize, usize, f64) {
     let lengths = probed.lengths;
     let degrees = probed_degrees(lengths, univariate);
@@ -3859,8 +4138,46 @@ fn points_for(probed: &Probed, univariate: bool) -> (usize, usize, f64) {
         _ => (no * ni, 0, 0.0),
     };
     let corner = (probed.numerator[0] + 2) * if univariate { 1 } else { probed.numerator[1] + 2 };
-    let grids = if degrees > KNOWN_DEGREES { primes - 1 } else { 1 };
+    let grids = if degrees > KNOWN_DEGREES { factored_grids(primes, factored_share()) } else { 1 };
     (grids * first + (primes - grids) * corner + 2 * LANES, grids * thiele, share)
+}
+
+/// The grids of the first prime's points a reconstruction of `primes`
+/// primes above [`KNOWN_DEGREES`] samples (E9a, Fix C): the first prime's
+/// and, for the share of functions whose denominators do not lift factor
+/// by factor after it (`1 - factored`, [`factored_share`]), every later
+/// prime's but the last.
+fn factored_grids(primes: usize, factored: f64) -> usize {
+    let later = primes.saturating_sub(2) as f64 * (1.0 - factored.clamp(0.0, 1.0));
+    (1 + later.round() as usize).min(primes.max(1))
+}
+
+/// The denominators this process lifted factor by factor after their first
+/// prime ([`factor_lift`]), and those it tried (E9a, Fix C).
+static FACTORED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// The denominators tried before their share prices the points
+/// ([`factored_share`]).
+const FACTORED_MIN_TRIED: usize = 64;
+
+/// The share of denominators this process lifted factor by factor after
+/// their first prime, once it tried [`FACTORED_MIN_TRIED`] ([`FACTORED`]);
+/// none before (the points priced as without the factor lifts), and in the
+/// tests none unless [`TEST_FACTORED_SHARE`] says otherwise. The run's
+/// families share their denominators' factors (a five-loop diagram's
+/// boundary families are its subtopologies'), and the reconstruction's time
+/// budget (three times its estimate) bounds a share that does not carry
+/// over: with none lifted, a box takes about twice the points priced.
+fn factored_share() -> f64 {
+    #[cfg(test)]
+    return TEST_FACTORED_SHARE.with(std::cell::Cell::get).unwrap_or(0.0);
+    #[cfg(not(test))]
+    share_of(FACTORED[0].load(Atomic::Relaxed), FACTORED[1].load(Atomic::Relaxed))
+}
+
+/// The share of `tried` denominators `lifted` factor by factor, once there
+/// are [`FACTORED_MIN_TRIED`]; none before ([`factored_share`]).
+fn share_of(lifted: usize, tried: usize) -> f64 {
+    if tried < FACTORED_MIN_TRIED { 0.0 } else { lifted.min(tried) as f64 / tried as f64 }
 }
 
 #[cfg(test)]
@@ -5739,6 +6056,59 @@ fn reconstruct<const N: usize>(
                 lifts[s].feed(image, q);
                 not_separated[s] |= separated[k] && plans[k] == Plan::Thiele;
             }
+            // Denominators the lifts do not give yet, lifted factor by
+            // factor from this prime's images (E9a, Fix C): once for each
+            // distinct denominator.
+            let factored_note = if fits && !fault(Fault::Known) {
+                let factor_started = Instant::now();
+                let wanted: Vec<(usize, Vec<([u16; 2], u64)>)> = open
+                    .iter()
+                    .zip(&images)
+                    .filter(|&(&s, image)| lifts[s].wants_factors() && image.shape().eq(lifts[s].shape.iter().copied()))
+                    .map(|(&s, image)| (s, image.terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2)).collect()))
+                    .collect();
+                let mut distinct: HashMap<&[([u16; 2], u64)], usize> = HashMap::new();
+                let mut unique: Vec<(&[([u16; 2], u64)], Option<FactorResidues>)> = Vec::new();
+                for (s, denominator) in &wanted {
+                    distinct.entry(denominator.as_slice()).or_insert_with(|| {
+                        unique.push((denominator.as_slice(), lifts[*s].factor_pending.clone()));
+                        unique.len() - 1
+                    });
+                }
+                let lifted_factors =
+                    par_map(workers, unique.len(), cx.check, &|u| factor_lift(q, unique[u].0, outer, unique[u].1.as_ref()))?;
+                let distinct_count = unique.len();
+                drop(unique);
+                let mut lifted_now = 0usize;
+                for (s, denominator) in &wanted {
+                    let first_try = lifts[*s].factor_tries == 0;
+                    lifts[*s].factor_tries += 1;
+                    let outcome = &lifted_factors[distinct[denominator.as_slice()]];
+                    lifts[*s].factor_pending = None;
+                    match outcome {
+                        FactorLift::Lifted(factored) => {
+                            lifts[*s].factored = Some(factored.clone());
+                            lifted_now += 1;
+                        }
+                        FactorLift::Pending(pending) => lifts[*s].factor_pending = Some(pending.clone()),
+                        FactorLift::Failed => {}
+                    }
+                    if first_try {
+                        FACTORED[0].fetch_add(usize::from(matches!(outcome, FactorLift::Lifted(_))), Atomic::Relaxed);
+                        FACTORED[1].fetch_add(1, Atomic::Relaxed);
+                    }
+                }
+                (!wanted.is_empty()).then(|| {
+                    format!(
+                        ", {lifted_now} of {} denominators lifted factor by factor ({} distinct, {:.1} s)",
+                        wanted.len(),
+                        distinct_count,
+                        factor_started.elapsed().as_secs_f64()
+                    )
+                })
+            } else {
+                None
+            };
             used_primes.push(q);
             plan_totals.known += planned.known;
             plan_totals.separated += planned.separated;
@@ -5758,6 +6128,9 @@ fn reconstruct<const N: usize>(
             }
             if share < 1.0 {
                 text.push_str(&format!(", forming {:.0}% of the rows", 100.0 * share));
+            }
+            if let Some(note) = factored_note {
+                text.push_str(&note);
             }
             text.push(')');
             prime_grids.push(text);
@@ -6733,6 +7106,201 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// A product of factors over the rationals by exponents.
+    fn expand_factors(factors: &[(Vec<([u16; 2], i64)>, usize)]) -> BTreeMap<[u16; 2], rug::Rational> {
+        let mut product: BTreeMap<[u16; 2], rug::Rational> = BTreeMap::from([([0, 0], rug::Rational::from(1))]);
+        for (factor, power) in factors {
+            for _ in 0..*power {
+                let mut next: BTreeMap<[u16; 2], rug::Rational> = BTreeMap::new();
+                for (a, x) in &product {
+                    for (b, y) in factor {
+                        *next.entry([a[0] + b[0], a[1] + b[1]]).or_default() += rug::Rational::from(x * *y);
+                    }
+                }
+                next.retain(|_, r| *r != 0);
+                product = next;
+            }
+        }
+        product
+    }
+
+    /// `numerator / denominator` normalized as an image's (the
+    /// denominator's leading term by the inner parameter, then the outer
+    /// one, one), as exact terms.
+    fn normalized(
+        numerator: &BTreeMap<[u16; 2], rug::Rational>,
+        denominator: &BTreeMap<[u16; 2], rug::Rational>,
+        outer: usize,
+    ) -> Vec<(u8, [u16; 2], rug::Rational)> {
+        let inner = 1 - outer;
+        let lead = denominator.iter().max_by_key(|(e, _)| (e[inner], e[outer])).unwrap().1.clone();
+        numerator
+            .iter()
+            .map(|(e, r)| (0u8, *e, rug::Rational::from(r / &lead)))
+            .chain(denominator.iter().map(|(e, r)| (1u8, *e, rug::Rational::from(r / &lead))))
+            .collect()
+    }
+
+    /// E9a (Fix C): above 40 degrees the points priced sample the first
+    /// prime's points again on the later primes but the last only for the
+    /// share of denominators that do not lift factor by factor; none lifted
+    /// (or none tried yet) prices as before. D0434's rank-first box (Thiele
+    /// lengths 76/31, numerators 37/12, every denominator mixed, 101
+    /// degrees, four primes): three grids of the first prime's points before,
+    /// one with every denominator lifted.
+    #[test]
+    fn the_points_priced_above_40_degrees_follow_the_denominators_lifted_factor_by_factor() {
+        for (primes, factored, grids) in
+            [(4, 0.0, 3), (4, 1.0, 1), (4, 0.5, 2), (2, 0.0, 1), (3, 0.9, 1), (3, 0.4, 2), (5, -1.0, 4), (5, 2.0, 1), (0, 0.0, 1)]
+        {
+            assert_eq!(factored_grids(primes, factored), grids, "{primes} primes, {factored}");
+        }
+        assert_eq!(share_of(63, 63), 0.0);
+        assert_eq!(share_of(48, 64), 0.75);
+        assert_eq!(share_of(0, 1_000), 0.0);
+        assert_eq!(share_of(2_000, 1_000), 1.0);
+        let d0434 = Probed {
+            lengths: [76, 31],
+            numerator: [37, 12],
+            separated: Some(([19, 9], 1.0)),
+            thiele_only: false,
+        };
+        assert_eq!(primes_estimate(probed_degrees(d0434.lengths, false)), 4);
+        let before = points_for(&d0434, false);
+        TEST_FACTORED_SHARE.set(Some(1.0));
+        let lifted = points_for(&d0434, false);
+        TEST_FACTORED_SHARE.set(Some(0.0));
+        assert_eq!(points_for(&d0434, false), before);
+        TEST_FACTORED_SHARE.set(None);
+        assert_eq!(points_for(&d0434, false), before);
+        let corner = (37 + 2) * (12 + 2);
+        let first = (before.0 - corner - 2 * LANES) / 3;
+        assert_eq!(before.0, 3 * first + corner + 2 * LANES);
+        assert_eq!(lifted.0, first + 3 * corner + 2 * LANES);
+        assert_eq!(3 * lifted.1, before.1);
+        // At 40 degrees or fewer the second prime knows the denominators.
+        let low = Probed {
+            lengths: [30, 10],
+            numerator: [10, 3],
+            separated: Some(([5, 2], 1.0)),
+            thiele_only: false,
+        };
+        TEST_FACTORED_SHARE.set(Some(1.0));
+        let low_lifted = points_for(&low, false);
+        TEST_FACTORED_SHARE.set(None);
+        assert_eq!(points_for(&low, false), low_lifted);
+    }
+
+    /// E9a (Fix C): a denominator whose expansion's coefficients one prime
+    /// cannot lift (101 bits and more) lifts factor by factor from that
+    /// prime, and the next prime knows it ([`Plan::Known`]); the lift's
+    /// own candidate does not. A factor of large coefficients, or one that
+    /// splits modulo the prime, does not lift.
+    #[test]
+    fn a_denominator_lifts_factor_by_factor_from_one_prime() {
+        let primes: Vec<u64> = sampling_primes().take(3).collect();
+        for outer in [0usize, 1] {
+            let denominator = expand_factors(&[
+                (vec![([0, 0], 1), ([1, 0], 2)], 20),
+                (vec![([0, 0], 3), ([0, 1], 1)], 12),
+                (vec![([0, 0], 7), ([1, 0], 1), ([0, 1], -2)], 8),
+                (vec![([1, 1], 3), ([0, 0], -5), ([2, 0], 1)], 3),
+            ]);
+            let numerator = expand_factors(&[(vec![([0, 0], 11), ([2, 1], -4), ([1, 3], 9)], 2)]);
+            let bits = denominator.values().map(|r| r.numer().significant_bits() + r.denom().significant_bits()).max().unwrap();
+            assert!(bits > 62, "{bits}");
+            let terms = normalized(&numerator, &denominator, outer);
+            let mut lift = Lift::default();
+            lift.feed(&image_of(&terms, primes[0]), primes[0]);
+            assert!(lift.wants_factors());
+            let z = Zp { q: primes[1] };
+            assert!(lift.known(primes[1], false).is_none());
+            let image = image_of(&terms, primes[0]);
+            let den: Vec<([u16; 2], u64)> = image.terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2)).collect();
+            let FactorLift::Lifted(factored) = factor_lift(primes[0], &den, outer, None) else {
+                panic!("the factors lift, outer {outer}");
+            };
+            let exact: Vec<([u16; 2], rug::Rational)> = terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2.clone())).collect();
+            assert_eq!(factored, exact, "outer {outer}");
+            lift.factored = Some(factored);
+            lift.factor_tries = 1;
+            assert!(!lift.wants_factors());
+            let (known, degrees) = lift.known(primes[1], false).expect("known from the factors");
+            let expected: Vec<([u16; 2], u64)> = exact.iter().map(|(e, r)| (*e, rational_mod(z, r).unwrap())).collect();
+            assert_eq!(known, expected);
+            assert_eq!(degrees, side_degrees(terms.iter().map(|t| (t.0, t.1)), 0));
+            // A restarted lift forgets them.
+            let bigger: Vec<_> = terms.iter().cloned().chain([(0u8, [9, 9], rug::Rational::from(1))]).collect();
+            lift.factor_pending = Some(FactorResidues::default());
+            lift.feed(&image_of(&bigger, primes[2]), primes[2]);
+            assert!(lift.factored.is_none() && lift.factor_tries == 0 && lift.factor_pending.is_none());
+        }
+        // A factor of coefficients too large for one prime with 20 bits to
+        // spare stays pending, and lifts with the next prime's residues;
+        // x^4 + 1 of its power, split modulo every prime, recombines beside
+        // it.
+        let large = expand_factors(&[
+            (vec![([0, 0], 1), ([1, 0], 2)], 3),
+            (vec![([1, 1], 1), ([1, 0], 205_891_132_094_649), ([0, 0], 95_367_431_640_625)], 1),
+            (vec![([4, 0], 1), ([0, 0], 1)], 1),
+        ]);
+        let one = BTreeMap::from([([0, 0], rug::Rational::from(1))]);
+        let terms = normalized(&one, &large, 0);
+        let image = image_of(&terms, primes[0]);
+        let den: Vec<([u16; 2], u64)> = image.terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2)).collect();
+        let FactorLift::Pending(pending) = factor_lift(primes[0], &den, 0, None) else {
+            panic!("the large factor is pending");
+        };
+        // Only the large factor waits; x + 1/2 lifted.
+        assert_eq!(pending.factors.len(), 1);
+        assert_eq!(pending.factors[0].0, vec![[0, 0], [1, 0], [1, 1]]);
+        assert_eq!(pending.factors[0].3, rug::Integer::from(primes[0]));
+        let exact: Vec<([u16; 2], rug::Rational)> = terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2.clone())).collect();
+        let next = image_of(&terms, primes[1]);
+        let den1: Vec<([u16; 2], u64)> = next.terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2)).collect();
+        assert!(matches!(factor_lift(primes[1], &den1, 0, None), FactorLift::Pending(_)));
+        assert_eq!(factor_lift(primes[1], &den1, 0, Some(&pending)), FactorLift::Lifted(exact.clone()));
+        // Residues of another factor (other terms or power) do not combine.
+        let other = FactorResidues {
+            factors: vec![(vec![[0, 0], [1, 0], [1, 1]], 2, pending.factors[0].2.clone(), pending.factors[0].3.clone())],
+        };
+        assert!(matches!(factor_lift(primes[1], &den1, 0, Some(&other)), FactorLift::Pending(_)));
+        // Nor do two candidates for one factor.
+        let twice = FactorResidues { factors: vec![pending.factors[0].clone(), pending.factors[0].clone()] };
+        assert!(matches!(factor_lift(primes[1], &den1, 0, Some(&twice)), FactorLift::Pending(_)));
+        // Factors irreducible over the rationals split modulo some primes
+        // into factors that do not lift alone: x^2 - 2 where 2 is a square
+        // (p = 1 or 7 modulo 8), x^4 + 1 modulo every prime (into two
+        // quadratics, or four linear factors where p = 1 modulo 8). The
+        // products of the factors of one power that make them up lift, at
+        // every prime.
+        let split = expand_factors(&[
+            (vec![([4, 0], 1), ([0, 0], 1)], 2),
+            (vec![([2, 0], 1), ([0, 0], -2)], 1),
+            (vec![([1, 0], 1), ([0, 0], 3)], 1),
+        ]);
+        let terms = normalized(&one, &split, 0);
+        let exact: Vec<([u16; 2], rug::Rational)> = terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2.clone())).collect();
+        let mut seen = [false; 3];
+        for q in sampling_primes().take(40) {
+            let image = image_of(&terms, q);
+            let den: Vec<([u16; 2], u64)> = image.terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2)).collect();
+            assert_eq!(factor_lift(q, &den, 0, None), FactorLift::Lifted(exact.clone()), "{q}");
+            seen[match q % 8 {
+                1 => 0,
+                7 => 1,
+                _ => 2,
+            }] = true;
+        }
+        assert_eq!(seen, [true; 3]);
+        // A constant or a single term: itself.
+        assert_eq!(factor_lift(primes[0], &[([0, 0], 1)], 0, None), FactorLift::Lifted(vec![([0, 0], rug::Rational::from(1))]));
+        assert_eq!(factor_lift(primes[0], &[([2, 1], 1)], 0, None), FactorLift::Lifted(vec![([2, 1], rug::Rational::from(1))]));
+        assert_eq!(factor_lift(primes[0], &[], 0, None), FactorLift::Failed);
+        assert_eq!(factor_lift(primes[0], &[([0, 0], 0)], 0, None), FactorLift::Failed);
+        assert_eq!(factor_lift(primes[0], &[([0, 0], primes[0])], 0, None), FactorLift::Failed);
+    }
+
     #[test]
     fn wang_recovers_small_rationals_and_refuses_large_ones() {
         let q: Vec<u64> = sampling_primes().take(2).collect();
@@ -7015,6 +7583,64 @@ mod tests {
     fn number_before(line: &str, text: &str) -> usize {
         let head = &line[..line.find(text).unwrap_or_else(|| panic!("{text:?} not in {line}"))];
         head.rsplit([' ', '(']).find(|w| !w.is_empty()).unwrap().parse().unwrap_or_else(|_| panic!("{line}"))
+    }
+
+    /// E9a (Fix C) end to end, in one and two parameters: with every lift's
+    /// own denominator held back (as above 40 degrees), the later primes
+    /// fit the numerators to the denominators lifted factor by factor after
+    /// the first, and the forced reconstruction reduces like the exact
+    /// replay; a denominator with a factor of large coefficients does not
+    /// lift and takes Thiele or a separable fit again; held back without the
+    /// lifts (`Fault::Known`), no numerator is fitted to a lifted
+    /// denominator.
+    #[test]
+    fn later_primes_fit_the_numerators_to_denominators_lifted_factor_by_factor() {
+        let lines = |run: &Run| -> Vec<String> {
+            let lines: Vec<String> = run.stages.iter().filter(|s| s.contains("by F_p reconstruction in")).cloned().collect();
+            assert!(!lines.is_empty(), "{:?}", run.stages);
+            lines
+        };
+        let total = |run: &Run, text: &str| lines(run).iter().map(|l| number_before(l, text)).sum::<usize>();
+        for eta in [None, Some(symbol!("reconstruct::eta"))] {
+            let family = sunrise(eta);
+            let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+            TEST_KNOWN_MARGIN.set(Some(u32::MAX));
+            let factored = run(&family, Mode::Force, None, None);
+            let without = run(&family, Mode::Force, Some(Fault::Known), None);
+            TEST_KNOWN_MARGIN.set(None);
+            for r in [&factored, &without] {
+                assert!(reconstructed(&r.stages) && r.descend, "{:?}", r.stages);
+                assert_alike(&exact, r.reduction.as_ref().unwrap());
+            }
+            assert!(total(&factored, " numerators fitted to a lifted denominator") > 0, "{:?}", lines(&factored));
+            assert!(lines(&factored).iter().any(|l| l.contains(" denominators lifted factor by factor (")), "{:?}", lines(&factored));
+            // Every denominator lifts after the first prime: in one
+            // parameter products of linear factors (and one); in two also a
+            // quartic in the first parameter, irreducible over the
+            // rationals, that splits modulo the primes into two quadratics
+            // of coefficients that do not lift alone but recombine. The
+            // later primes then sample the corner, fewer points than
+            // without the lifts in two parameters.
+            let counts: Vec<(usize, usize)> = lines(&factored)
+                .iter()
+                .flat_map(|l| {
+                    l.match_indices(" denominators lifted factor by factor").map(move |(i, _)| {
+                        let head = &l[..i];
+                        let k = head.rfind(" of ").unwrap();
+                        let word = |h: &str| h.rsplit([' ', '(']).next().unwrap().parse::<usize>().unwrap();
+                        (word(&head[..k]), word(head))
+                    })
+                })
+                .collect();
+            assert!(!counts.is_empty() && counts.iter().all(|(_, wanted)| *wanted > 0), "{counts:?}: {:?}", lines(&factored));
+            assert!(counts.iter().all(|(lifted, wanted)| lifted == wanted), "{counts:?}: {:?}", lines(&factored));
+            let points = |run: &Run| total(run, " points in ");
+            if eta.is_some() {
+                assert!(points(&factored) < points(&without), "{:?} against {:?}", lines(&factored), lines(&without));
+            }
+            assert_eq!(total(&without, " numerators fitted to a lifted denominator"), 0);
+            assert!(!lines(&without).iter().any(|l| l.contains("lifted factor by factor")));
+        }
     }
 
     /// E6.2 end to end, in one and two parameters: with the numerator fits
