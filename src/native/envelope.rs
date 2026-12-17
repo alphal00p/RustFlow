@@ -7603,101 +7603,106 @@ mod tests {
     /// admits, and removes it, with the rank-first state kept beside it.
     #[test]
     fn review_w_kept_cache_isolation() {
-        let fam = |b: u8| [b; 32];
-        let s1 = [true, false, false];
-        let s2 = [true, true, false];
-        let s3 = [false, true, true];
-        // The orders of the boxes' sectors, and one sector ordered
-        // differently (as a bubble permutation would).
-        let plain = |s: [bool; 3]| IntegralOrder::new(s, [false; 3]);
-        let orders: HashMap<[bool; 3], IntegralOrder<3>> = [s1, s2, s3].map(|s| (s, plain(s))).into();
-        let mut permuted = orders.clone();
-        permuted.insert(s2, plain(s2).with_permutation([1, 0, 2]).unwrap());
-        assert_ne!(orders[&s2], permuted[&s2]);
-        let mk = |rows: usize| {
-            let mut e = IncrementalEnvelope::<3>::new(vec![1, 2, 3]);
-            e.rows = rows;
-            e.orders = [s1, s2].map(|s| (s, plain(s))).into();
-            Arc::new(e)
-        };
-        let cap = kept::KEPT_BYTES;
-        kept::store(fam(201), vec![s1, s2], vec![(1, 0), (1, 0)], false, mk(10), None, cap);
-        kept::store(fam(202), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(20), None, cap);
-        // Other family / other bounds / other sectors / incremental: no hit.
-        assert!(kept::find::<3>(&fam(203), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
-        assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(2, 0), (1, 0)], &orders).is_none());
-        assert!(kept::find::<3>(&fam(201), &[s1], &vec![(1, 0)], &orders).is_none());
-        assert!(kept::find::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
-        // Another N never matches.
-        assert!(kept::find::<4>(&fam(201), &[[true, false, false, false]], &vec![(1, 0)], &HashMap::new()).is_none());
-        // Review W B1: a sector ordered differently never matches.
-        assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted).is_none());
-        let any = |_: &[[bool; 3]], _: &Budgets| true;
-        assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &permuted, any).is_none());
-        assert!(kept::take::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted, any).is_none());
-        let held = kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).expect("same box");
-        // Held elsewhere: not taken.
-        assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders, any).is_none());
-        drop(held);
-        // More dots than the call's at another rank bound: not taken (the
-        // raised dots would bring seeds at the call's rank).
-        assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 1), (0, 1), (2, 0)], &orders, any).is_none());
-        // A sector the call lacks: not taken.
-        assert!(kept::take::<3>(&fam(201), &[s2, s3], &vec![(2, 0), (2, 0)], &orders, any).is_none());
-        // Refused by the call (its box would exceed `max_equations`, say).
-        assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders, |_, _| false).is_none());
-        // More dots at the same rank bound, up to `RAISED_DOTS`: taken, with
-        // the box's own bounds.
-        let (state, sectors, budgets, rank_first) = kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(0, 0), (2, 0), (2, 0)], &orders, any)
-            .expect("one more dot at rank 0");
-        assert_eq!(state.rows, 10);
-        assert!(rank_first.is_none());
-        assert_eq!(sectors, vec![s1, s2]);
-        assert_eq!(budgets, vec![(1, 0), (1, 0)]);
-        // Taken out: gone.
-        assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
-        // Incremental boxes may be taken (largest first).
-        let (state, ..) = kept::take::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).expect("incremental inside");
-        assert_eq!(state.rows, 20);
-        // A box's rank-first state is kept in the box's entry: taken with
-        // it, never apart, and never found.
-        let rank_first = |rows: usize| {
-            let mut e = IncrementalEnvelope::<3>::new_rank_first(vec![1, 2, 3]);
-            e.rows = rows;
-            e.orders = [s1, s2].map(|s| (s, plain(s))).into();
-            let boxed = e.mark();
-            kept::RankFirst { state: e, boxed }
-        };
-        kept::store(fam(204), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(30), Some(rank_first(40)), cap);
-        kept::store(fam(205), vec![s1, s2], vec![(1, 0), (1, 0)], false, mk(50), Some(rank_first(60)), cap);
-        let found = kept::find::<3>(&fam(205), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).expect("the box alone");
-        assert_eq!((found.rows, found.rank_first), (50, false));
-        let (state, _, _, beside) = kept::take::<3>(&fam(204), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).expect("the box");
-        assert_eq!((state.rows, state.rank_first), (30, false));
-        assert_eq!(beside.map(|b| (b.state.rows, b.state.rank_first)), Some((40, true)));
-        assert!(kept::take::<3>(&fam(204), &[s1, s2], &vec![(3, 0), (1, 0)], &orders, any).is_none());
-        // At most `RAISED_DOTS` more dots, and never a higher rank bound.
-        kept::store(fam(206), vec![s1], vec![(3, 0)], true, mk(60), None, cap);
-        kept::store(fam(206), vec![s2], vec![(1, 1)], true, mk(70), None, cap);
-        assert!(kept::take::<3>(&fam(206), &[s1, s2], &vec![(0, 0), (1, 0)], &orders, any).is_none());
-        assert_eq!(kept::take::<3>(&fam(206), &[s1, s2], &vec![(1, 0), (1, 1)], &orders, any).map(|t| t.0.rows), Some(70));
-        assert_eq!(kept::take::<3>(&fam(206), &[s1, s2], &vec![(1, 0), (0, 1)], &orders, any).map(|t| t.0.rows), Some(60));
-        assert!(kept::takes((3, 0), (1, 0)) && !kept::takes((4, 0), (1, 0)));
-        assert!(kept::takes((1, 0), (2, 1)) && !kept::takes((3, 0), (2, 1)) && !kept::takes((1, 1), (2, 0)));
-        // Review E3 L4: the call's `admit` (run outside the store's lock)
-        // sees the boxes largest first; one it refuses stays kept, and the
-        // next is taken.
-        kept::store(fam(207), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(90), None, cap);
-        kept::store(fam(207), vec![s1, s2], vec![(0, 0), (1, 0)], true, mk(80), None, cap);
-        let seen = Mutex::new(Vec::new());
-        let refuse_larger = |_: &[[bool; 3]], b: &Budgets| {
-            seen.lock().unwrap().push(b.clone());
-            b[0] != (1, 0)
-        };
-        let taken = kept::take::<3>(&fam(207), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, refuse_larger);
-        assert_eq!(taken.map(|t| t.0.rows), Some(80));
-        assert_eq!(*seen.lock().unwrap(), vec![vec![(1, 0), (1, 0)], vec![(0, 0), (1, 0)]]);
-        assert_eq!(kept::take::<3>(&fam(207), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).map(|t| t.0.rows), Some(90));
+        // A store of the test thread's own: the tests running beside it
+        // churn the process-wide one, whose 16 entries they share, and could
+        // evict the boxes it stores before it finds them.
+        kept::private(|| {
+            let fam = |b: u8| [b; 32];
+            let s1 = [true, false, false];
+            let s2 = [true, true, false];
+            let s3 = [false, true, true];
+            // The orders of the boxes' sectors, and one sector ordered
+            // differently (as a bubble permutation would).
+            let plain = |s: [bool; 3]| IntegralOrder::new(s, [false; 3]);
+            let orders: HashMap<[bool; 3], IntegralOrder<3>> = [s1, s2, s3].map(|s| (s, plain(s))).into();
+            let mut permuted = orders.clone();
+            permuted.insert(s2, plain(s2).with_permutation([1, 0, 2]).unwrap());
+            assert_ne!(orders[&s2], permuted[&s2]);
+            let mk = |rows: usize| {
+                let mut e = IncrementalEnvelope::<3>::new(vec![1, 2, 3]);
+                e.rows = rows;
+                e.orders = [s1, s2].map(|s| (s, plain(s))).into();
+                Arc::new(e)
+            };
+            let cap = kept::KEPT_BYTES;
+            kept::store(fam(201), vec![s1, s2], vec![(1, 0), (1, 0)], false, mk(10), None, cap);
+            kept::store(fam(202), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(20), None, cap);
+            // Other family / other bounds / other sectors / incremental: no hit.
+            assert!(kept::find::<3>(&fam(203), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
+            assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(2, 0), (1, 0)], &orders).is_none());
+            assert!(kept::find::<3>(&fam(201), &[s1], &vec![(1, 0)], &orders).is_none());
+            assert!(kept::find::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
+            // Another N never matches.
+            assert!(kept::find::<4>(&fam(201), &[[true, false, false, false]], &vec![(1, 0)], &HashMap::new()).is_none());
+            // Review W B1: a sector ordered differently never matches.
+            assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted).is_none());
+            let any = |_: &[[bool; 3]], _: &Budgets| true;
+            assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &permuted, any).is_none());
+            assert!(kept::take::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted, any).is_none());
+            let held = kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).expect("same box");
+            // Held elsewhere: not taken.
+            assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders, any).is_none());
+            drop(held);
+            // More dots than the call's at another rank bound: not taken (the
+            // raised dots would bring seeds at the call's rank).
+            assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 1), (0, 1), (2, 0)], &orders, any).is_none());
+            // A sector the call lacks: not taken.
+            assert!(kept::take::<3>(&fam(201), &[s2, s3], &vec![(2, 0), (2, 0)], &orders, any).is_none());
+            // Refused by the call (its box would exceed `max_equations`, say).
+            assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders, |_, _| false).is_none());
+            // More dots at the same rank bound, up to `RAISED_DOTS`: taken, with
+            // the box's own bounds.
+            let (state, sectors, budgets, rank_first) = kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(0, 0), (2, 0), (2, 0)], &orders, any)
+                .expect("one more dot at rank 0");
+            assert_eq!(state.rows, 10);
+            assert!(rank_first.is_none());
+            assert_eq!(sectors, vec![s1, s2]);
+            assert_eq!(budgets, vec![(1, 0), (1, 0)]);
+            // Taken out: gone.
+            assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).is_none());
+            // Incremental boxes may be taken (largest first).
+            let (state, ..) = kept::take::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).expect("incremental inside");
+            assert_eq!(state.rows, 20);
+            // A box's rank-first state is kept in the box's entry: taken with
+            // it, never apart, and never found.
+            let rank_first = |rows: usize| {
+                let mut e = IncrementalEnvelope::<3>::new_rank_first(vec![1, 2, 3]);
+                e.rows = rows;
+                e.orders = [s1, s2].map(|s| (s, plain(s))).into();
+                let boxed = e.mark();
+                kept::RankFirst { state: e, boxed }
+            };
+            kept::store(fam(204), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(30), Some(rank_first(40)), cap);
+            kept::store(fam(205), vec![s1, s2], vec![(1, 0), (1, 0)], false, mk(50), Some(rank_first(60)), cap);
+            let found = kept::find::<3>(&fam(205), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).expect("the box alone");
+            assert_eq!((found.rows, found.rank_first), (50, false));
+            let (state, _, _, beside) = kept::take::<3>(&fam(204), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).expect("the box");
+            assert_eq!((state.rows, state.rank_first), (30, false));
+            assert_eq!(beside.map(|b| (b.state.rows, b.state.rank_first)), Some((40, true)));
+            assert!(kept::take::<3>(&fam(204), &[s1, s2], &vec![(3, 0), (1, 0)], &orders, any).is_none());
+            // At most `RAISED_DOTS` more dots, and never a higher rank bound.
+            kept::store(fam(206), vec![s1], vec![(3, 0)], true, mk(60), None, cap);
+            kept::store(fam(206), vec![s2], vec![(1, 1)], true, mk(70), None, cap);
+            assert!(kept::take::<3>(&fam(206), &[s1, s2], &vec![(0, 0), (1, 0)], &orders, any).is_none());
+            assert_eq!(kept::take::<3>(&fam(206), &[s1, s2], &vec![(1, 0), (1, 1)], &orders, any).map(|t| t.0.rows), Some(70));
+            assert_eq!(kept::take::<3>(&fam(206), &[s1, s2], &vec![(1, 0), (0, 1)], &orders, any).map(|t| t.0.rows), Some(60));
+            assert!(kept::takes((3, 0), (1, 0)) && !kept::takes((4, 0), (1, 0)));
+            assert!(kept::takes((1, 0), (2, 1)) && !kept::takes((3, 0), (2, 1)) && !kept::takes((1, 1), (2, 0)));
+            // Review E3 L4: the call's `admit` (run outside the store's lock)
+            // sees the boxes largest first; one it refuses stays kept, and the
+            // next is taken.
+            kept::store(fam(207), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(90), None, cap);
+            kept::store(fam(207), vec![s1, s2], vec![(0, 0), (1, 0)], true, mk(80), None, cap);
+            let seen = Mutex::new(Vec::new());
+            let refuse_larger = |_: &[[bool; 3]], b: &Budgets| {
+                seen.lock().unwrap().push(b.clone());
+                b[0] != (1, 0)
+            };
+            let taken = kept::take::<3>(&fam(207), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, refuse_larger);
+            assert_eq!(taken.map(|t| t.0.rows), Some(80));
+            assert_eq!(*seen.lock().unwrap(), vec![vec![(1, 0), (1, 0)], vec![(0, 0), (1, 0)]]);
+            assert_eq!(kept::take::<3>(&fam(207), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).map(|t| t.0.rows), Some(90));
+        });
     }
 
     /// Review E1 (E3): five alternating `per_sector` + `masters` calls on
