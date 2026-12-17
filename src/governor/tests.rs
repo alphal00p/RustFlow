@@ -358,41 +358,57 @@ fn a_tiny_request_passes_waiters_without_starving_them() {
     let governor = Arc::new(Governor::new(1024 * MIB, None));
     let first = governor.admit(Phase::FrobeniusStream, || 900 * MIB, &token()).unwrap();
     let (streamed, release) = (AtomicBool::new(false), AtomicBool::new(false));
+    // Reads of each admission's estimate, one per admission check: a request
+    // is queued before its first check, so the test goes on only once that
+    // check is made (on a loaded host a thread may make it late).
+    let reads: [AtomicUsize; 5] = Default::default();
     std::thread::scope(|scope| {
-        let (governor, streamed, release) = (&governor, &streamed, &release);
-        // An admission of `bytes` on a thread of its own, held until
-        // released; it sends whether it waited.
-        let admit = move |phase: Phase, bytes: usize| {
+        let (governor, streamed, release, reads) = (&governor, &streamed, &release, &reads);
+        // An admission of `bytes` on a thread of its own, its estimate's
+        // reads counted at `k`, held until released; it sends whether it
+        // waited.
+        let admit = move |phase: Phase, bytes: usize, k: usize| {
             let (sender, receiver) = std::sync::mpsc::channel();
             scope.spawn(move || {
-                let held = governor.admit(phase, || bytes, &token()).unwrap();
+                let estimate = || {
+                    reads[k].fetch_add(1, Ordering::SeqCst);
+                    bytes
+                };
+                let held = governor.admit(phase, estimate, &token()).unwrap();
                 sender.send(held.waited()).unwrap();
                 until(|| release.load(Ordering::SeqCst));
                 drop(held);
             });
             receiver
         };
+        let checked = |k: usize| until(|| reads[k].load(Ordering::SeqCst) > 0);
         // A stream that fits neither next to the first one nor, later, next
         // to the tiny admissions.
         scope.spawn(move || {
-            let held = governor.admit(Phase::FrobeniusStream, || 1020 * MIB, &token()).unwrap();
+            let estimate = || {
+                reads[0].fetch_add(1, Ordering::SeqCst);
+                1020 * MIB
+            };
+            let held = governor.admit(Phase::FrobeniusStream, estimate, &token()).unwrap();
             assert!(held.waited());
             streamed.store(true, Ordering::SeqCst);
             until(|| release.load(Ordering::SeqCst));
         });
-        until(|| governor.waiting() == 1);
+        checked(0);
+        assert_eq!(governor.waiting(), 1);
         assert!(elsewhere(governor, TINY_ADMISSION) && !elsewhere(governor, TINY_ADMISSION + 1));
         // Two tiny compiles pass the stream at once and fill the share.
-        assert!(!admit(Phase::Compile, TINY_ADMISSION).recv().unwrap());
-        assert!(!admit(Phase::Compile, TINY_ADMISSION).recv().unwrap());
+        assert!(!admit(Phase::Compile, TINY_ADMISSION, 1).recv().unwrap());
+        assert!(!admit(Phase::Compile, TINY_ADMISSION, 2).recv().unwrap());
         assert_eq!(governor.lock().tiny, 16 * MIB as u128);
         assert!(!elsewhere(governor, 1));
         // The share is full: a third tiny request waits its turn, as does a
         // request above the tiny size that would fit.
-        let third = admit(Phase::Compile, MIB);
-        until(|| governor.waiting() == 2);
-        let small = admit(Phase::Replay, TINY_ADMISSION + 1);
-        until(|| governor.waiting() == 3);
+        let third = admit(Phase::Compile, MIB, 3);
+        checked(3);
+        let small = admit(Phase::Replay, TINY_ADMISSION + 1, 4);
+        checked(4);
+        assert_eq!(governor.waiting(), 3);
         std::thread::sleep(Duration::from_millis(50));
         assert!(third.try_recv().is_err() && small.try_recv().is_err());
         assert!(!streamed.load(Ordering::SeqCst));
@@ -1094,13 +1110,24 @@ fn only_large_builds_take_reservations() {
     });
     assert!(small);
     let admitted = AtomicBool::new(false);
+    // The estimate's reads: `admit_build`'s own, then one per admission
+    // check. The build is queued before its first check, so the replay is
+    // returned only once that check has refused it (were it returned
+    // between the two, the build would start at its first check without
+    // waiting, as it did now and then on a loaded host).
+    let reads = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let held = admit_build(&context, || LARGE_BUILD).unwrap().expect("governed");
+            let estimate = || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                LARGE_BUILD
+            };
+            let held = admit_build(&context, estimate).unwrap().expect("governed");
             assert_eq!(held.phase(), Phase::Build);
             admitted.store(true, Ordering::SeqCst);
         });
-        until(|| governor.waiting() == 1);
+        until(|| reads.load(Ordering::SeqCst) >= 2);
+        assert_eq!(governor.waiting(), 1);
         assert!(!admitted.load(Ordering::SeqCst));
         drop(replay);
         until(|| admitted.load(Ordering::SeqCst));

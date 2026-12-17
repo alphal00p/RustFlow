@@ -1930,21 +1930,38 @@ fn prefetched_reductions_are_bounded_across_backends() {
 
 /// Large replays wait for the estimated working sets of the running ones;
 /// small ones never wait; a replay estimated above the whole budget runs
-/// alone, and every share returns.
+/// alone, and every share returns. A replay keeps its share until some
+/// replay has been refused (its estimate read a second time, which happens
+/// only after a check that refused it): on a loaded host the eight threads
+/// could start so far apart that none ever waited.
 #[test]
 fn large_replays_share_a_bounded_budget() {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     let dags = SymbolicDags::new(1, usize::MAX).with_replay_budget(100);
     let context = RunContext::default();
     let running = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
+    let refused = AtomicBool::new(false);
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
-                let _permit = dags.admit_replay(LARGE_REPLAY, || 30, &context).unwrap();
+                let reads = std::cell::Cell::new(0);
+                let estimate = || {
+                    reads.set(reads.get() + 1);
+                    if reads.get() >= 2 {
+                        refused.store(true, Ordering::SeqCst);
+                    }
+                    30
+                };
+                let _permit = dags.admit_replay(LARGE_REPLAY, estimate, &context).unwrap();
                 let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !refused.load(Ordering::SeqCst) {
+                    assert!(std::time::Instant::now() < deadline, "no replay was refused");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
                 running.fetch_sub(1, Ordering::SeqCst);
             });
         }
