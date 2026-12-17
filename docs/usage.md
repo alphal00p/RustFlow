@@ -138,14 +138,21 @@ the allowed noise but fallen by less than half the added digits, it is
 treated like an unresolved bucket (retried at more arithmetic precision while
 a retry remains, then rejected).
 
-An unresolved bucket that stays within a factor of ten at more arithmetic
-digits is not their rounding. If it lies at least 20 digits below its
-weights at the largest constant and the evaluation has not yet taken its
-retry at more working digits, it takes that retry (12 more digits, the
-same thresholds) instead of being rejected: D2603's 9-master flow at
-epsilon = 1/50000 left a bucket of 1.35e-67 against an allowed 1.92e-63 that 36
-more arithmetic digits did not move. It then passes only if it fell by at
-least half the added digits, and is rejected if it persists again.
+An unresolved bucket that lies at least 20 digits below its weights at the
+largest constant takes the evaluation's retry at more working digits (12 more
+digits, the same thresholds) when first seen, where that retry is still open,
+rather than a retry at more arithmetic digits. Its constants were matched from
+transported values, whose accuracy the working digits set, and the working
+retry raises the arithmetic precision by as many digits, so rounding falls
+with it too. D2603's 9-master flow at epsilon = 1/50000 left a bucket of
+1.35e-67 against an allowed 1.92e-63 that 36 more arithmetic digits did not
+move, and all 27 of that flow's arithmetic retries in one D2603 run were
+followed by the working retry that resolved them. The bucket then passes only
+if it fell by at least half the added digits, and is rejected if it persists.
+Any other unresolved bucket is first retried at more arithmetic digits; if it
+stays within a factor of ten there it is not their rounding, and if it is
+then suppressed and the working retry is open it takes that retry instead of
+being rejected.
 
 A definite bucket at least 20 digits below the projection's scale
 (`max(scale, 1)`, the size of the finite part's terms) takes the same retry
