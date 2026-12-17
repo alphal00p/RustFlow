@@ -87,6 +87,23 @@ is retried as before. The estimate never decides how an evaluation fails: a
 flow without masters is not estimated, and one whose estimate fails starts
 unsized and reports its own error.
 
+A definite bucket (above the noise the tolerance on every constant allows,
+and cancelled through fewer than 20 digits among its terms) is a genuine
+divergence, unless it lies at least 20 digits below its weights at the
+largest constant. Such a bucket is an analytically zero constant matched from
+transported values, which are checked at `digits + guard_digits - 10` digits
+and amplified by the endpoint match: D2603's 109-master boundary child left a
+bucket of 3.27e-67 against an allowed 1.26e-69, with nothing cancelled among
+its terms. The ordinary evaluation repeats such a flow once with the bucket's
+excess over its allowed noise and 8 digits more working digits, judging it
+by the first attempt's accuracy bits and check digits, so its tolerance,
+ceiling and allowed noise do not change. The bucket then passes only if it
+is at or below the allowed noise and fell by at least half the added digits.
+Still above the allowed noise, it is rejected, its message saying that it
+persisted; below it but fallen by less, it is treated like an unresolved
+bucket (retried at more arithmetic precision while a retry remains, then
+rejected).
+
 If large Frobenius coefficients leave a residual in a homogeneous region
 equation, the recursive provider can regenerate the infinity basis once
 at higher arithmetic precision. It reuses the evaluated region values

@@ -1316,6 +1316,20 @@ pub(crate) struct Divergence {
     /// compare across precision retries.
     pub(crate) bucket: (Rational, usize),
     pub(crate) amplitude_digits: f64,
+    /// Decimal digits by which the coefficient norm lies below `|w f|
+    /// max|c|`, what the bucket's weights give at the largest constant: the
+    /// cancellation that happened while matching its constants rather than
+    /// among its terms. An analytically zero constant matched from values
+    /// accurate only to the transport tolerance leaves its bucket many
+    /// digits below that size; a pole of a constant of the largest
+    /// constants' size does not, and neither does a tiny weight on the
+    /// largest constant (`10^-100 / eta` on `y = 1`). Zero when the norm is
+    /// at least that size.
+    pub(crate) suppressed_digits: f64,
+    /// The largest term of the bucket: its endpoint column and `log10` of
+    /// its constant relative to the largest constant (`None` if no column
+    /// entered). For diagnostics only.
+    pub(crate) dominant: Option<(usize, f64)>,
 }
 
 /// A physical limit together with the same projection of an independent
@@ -1408,6 +1422,9 @@ struct BucketSums {
     magnitudes: BTreeMap<(Rational, usize), Float>,
     factors: BTreeMap<(Rational, usize), Float>,
     uncertainties: BTreeMap<(Rational, usize), Float>,
+    /// Per divergent bucket, its largest term: the column, the term's
+    /// magnitude and its constant's norm (diagnostics only).
+    dominant: BTreeMap<(Rational, usize), (usize, Float, Float)>,
     largest: Float,
     reference_value: C,
     scale: Float,
@@ -1510,6 +1527,7 @@ pub(crate) fn project_limit_terms_at_accuracy(
         magnitudes,
         factors,
         uncertainties,
+        dominant,
         largest,
         reference_value,
         scale,
@@ -1602,6 +1620,14 @@ pub(crate) fn project_limit_terms_at_accuracy(
                 allowed.clone()
             };
             let digits = crate::frobenius::defect::log10_ratio;
+            let suppressed_digits = if noise > zero {
+                digits(&noise, &norm).max(0.0)
+            } else {
+                0.0
+            };
+            let dominant = dominant.get(&key).map(|(column, _, constant)| {
+                (*column, digits(constant, &largest))
+            });
             divergences.push(Divergence {
                 message: format!(
                     "{} physical endpoint divergence at power {power}, log {log}: coefficient norm {norm:.3e}, cancelled to {cancelled:.3e}, own uncertainty {own:.3e}, allowed {allowed:.3e} (tolerance {tolerance:.3e})",
@@ -1616,6 +1642,8 @@ pub(crate) fn project_limit_terms_at_accuracy(
                 ambiguous,
                 amplitude_digits: digits(&norm, &p.real(1)),
                 bucket: key,
+                suppressed_digits,
+                dominant,
             });
         }
     }
@@ -1693,6 +1721,7 @@ fn bucket_sums(
     // to the largest constant, or its change from the reference constants
     // (the truncation it carries), whichever is larger.
     let mut uncertainties: BTreeMap<(Rational, usize), Float> = BTreeMap::new();
+    let mut dominant: BTreeMap<(Rational, usize), (usize, Float, Float)> = BTreeMap::new();
     let largest = constants
         .iter()
         .map(|c| p.norm(c))
@@ -1804,6 +1833,16 @@ fn bucket_sums(
                             *factors
                                 .entry((exponent.clone(), l))
                                 .or_insert_with(|| p.real(0)) += size;
+                            match dominant.entry((exponent.clone(), l)) {
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    entry.insert((j, magnitude.clone(), p.norm(constant)));
+                                }
+                                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                    if magnitude > entry.get().1 {
+                                        entry.insert((j, magnitude.clone(), p.norm(constant)));
+                                    }
+                                }
+                            }
                         }
                         *magnitudes
                             .entry((exponent.clone(), l))
@@ -1822,6 +1861,7 @@ fn bucket_sums(
         magnitudes,
         factors,
         uncertainties,
+        dominant,
         largest,
         reference_value,
         scale,

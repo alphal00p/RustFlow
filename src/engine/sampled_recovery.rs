@@ -450,7 +450,18 @@ impl SampleRetry<'_> {
                 reason,
             };
             receipt.report("Retrying", context)?;
-            let values = compute(&higher)?;
+            // The caller reports the first failure; name this one too, or
+            // the log shows only the error the retry set out to repair.
+            let values = compute(&higher).inspect_err(|error| {
+                if !matches!(error, Error::Cancelled) {
+                    let _ = context.emit(Progress::Stage {
+                        name: format!(
+                            "Recovery of sampled AMF coordinate epsilon={} failed: {error:?}",
+                            receipt.epsilon
+                        ),
+                    });
+                }
+            })?;
             receipt.report("Recovered", context)?;
             Ok((values, receipt))
         })())

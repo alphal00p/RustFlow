@@ -89,9 +89,13 @@ pub(crate) enum Path {
     /// A divergent bucket of a sealed projection (no precision retry):
     /// always an accuracy failure.
     DivergenceSealed,
+    /// A definite divergent endpoint bucket far below its weights at the
+    /// largest constant, repeated at more working digits with unchanged
+    /// endpoint thresholds.
+    DivergenceWorkingRetry,
 }
 
-const PATHS: usize = Path::DivergenceSealed as usize + 1;
+const PATHS: usize = Path::DivergenceWorkingRetry as usize + 1;
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -155,7 +159,8 @@ impl PathLedger {
              infinity starts {} outer (checked to digits+8), {} nearer (checked to the transport tolerance); \
              {} region plans (at most {} regions from {} routing candidates), {} refined boundary matches, {} pivots at rounding noise; \
              {} Feynman-parameter integrals ({} repeated with more guard digits; {} systems reduced, {} waits for a system in reduction); \
-             {} evaluation precision retries; ambiguous endpoint buckets {} zero, {} retried, {} rejected, {} sealed failures",
+             {} evaluation precision retries; ambiguous endpoint buckets {} zero, {} retried, {} rejected, {} sealed failures; \
+             {} suppressed definite buckets repeated at more working digits",
             c(TaylorFixed),
             c(TaylorMpfrWidth) + c(TaylorMpfrRange),
             c(TaylorMpfrWidth),
@@ -190,6 +195,7 @@ impl PathLedger {
             c(DivergenceRetry),
             c(DivergenceReject),
             c(DivergenceSealed),
+            c(DivergenceWorkingRetry),
         ))
     }
 }

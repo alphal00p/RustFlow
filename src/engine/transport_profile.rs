@@ -148,9 +148,73 @@ pub(super) fn retry_options(options: &FlowOptions, minimum_bits: u32) -> Result<
     Ok(retry)
 }
 
+/// Options for a retry at `extra` more working digits (`guard_digits`)
+/// with at least `minimum_bits` of transport precision, the arithmetic
+/// guard digits of `options` kept. Every accuracy target that feeds the
+/// matched endpoint constants tightens with the working digits: the
+/// transport and infinity-match check digits, the boundary data and the
+/// recursive children. The caller keeps the endpoint thresholds of the
+/// attempt before (`Ambiguity::thresholds`), so no tolerance it is judged
+/// by changes.
+pub(super) fn working_retry_options(
+    options: &FlowOptions,
+    extra: u32,
+    minimum_bits: u32,
+) -> Result<FlowOptions> {
+    let overflow = || Error::InvalidInput("precision overflow".into());
+    let mut retry = options.clone();
+    retry.guard_digits = retry.guard_digits.checked_add(extra).ok_or_else(overflow)?;
+    let evaluation = retry
+        .digits
+        .checked_add(retry.guard_digits)
+        .and_then(|digits| digits.checked_add(retry.arithmetic_guard_digits))
+        .ok_or_else(overflow)?;
+    if Precision::decimal(transport_digits(&retry, evaluation))?.bits < minimum_bits {
+        retry = retry_options(&retry, minimum_bits)?;
+    }
+    retry.validate()?;
+    Ok(retry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retry at more working digits raises the transport check digits by
+    /// as many, keeps the arithmetic guard unless more bits are asked for,
+    /// and leaves the digits requested by the caller alone.
+    #[test]
+    fn working_retries_raise_the_check_digits_and_keep_the_target() -> Result<()> {
+        let options = FlowOptions {
+            guard_digits: 83,
+            arithmetic_guard_digits: 12,
+            ..FlowOptions::default()
+        };
+        let p = Precision::decimal(20 + 83 + 12)?;
+        let retry = working_retry_options(&options, 11, 0)?;
+        assert_eq!(retry.digits, options.digits);
+        assert_eq!(retry.guard_digits, 94);
+        assert_eq!(retry.arithmetic_guard_digits, 12);
+        assert_eq!(
+            crate::ode::transport_check_digits(Precision::decimal(200)?, &retry),
+            crate::ode::transport_check_digits(Precision::decimal(200)?, &options) + 11
+        );
+        assert!(working_precision(&retry)?.bits > working_precision(&options)?.bits);
+        // Bits another bucket asked for are added as arithmetic digits.
+        let more = working_retry_options(&options, 11, p.bits + 400)?;
+        assert_eq!(more.guard_digits, 94);
+        assert!(more.arithmetic_guard_digits > 12);
+        assert!(
+            Precision::decimal(transport_digits(
+                &more,
+                more.digits + more.guard_digits + more.arithmetic_guard_digits
+            ))?
+            .bits
+                >= p.bits + 400
+        );
+        assert!(working_retry_options(&options, u32::MAX, 0).is_err());
+        Ok(())
+    }
 
     #[test]
     fn automatic_transport_precision_keeps_targets_and_explicit_guards() {
