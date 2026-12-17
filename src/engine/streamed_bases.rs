@@ -83,7 +83,9 @@ fn digest_values(columns: usize, prefix: usize, points: usize, defects: usize, t
 
 /// Admit a stream of `columns` columns over `orders` orders whose digest
 /// keeps [`digest_values`] in the fit's governor
-/// ([`crate::governor::Phase::FrobeniusStream`]).
+/// ([`crate::governor::Phase::FrobeniusStream`]), at the peak of its
+/// transient storage and its digest
+/// ([`crate::governor::estimate::digest_stream`]).
 fn admit_stream(
     context: &RunContext,
     stream: &crate::frobenius::stream::BasisStream<'_>,
@@ -94,7 +96,7 @@ fn admit_stream(
 ) -> Result<Option<crate::governor::Reservation>> {
     let widest = stream.widest_eigenspace();
     crate::governor::admit_in(context, crate::governor::Phase::FrobeniusStream, || {
-        crate::governor::estimate::stream(values, columns, orders, widest, precision)
+        crate::governor::estimate::digest_stream(values, columns, orders, widest, precision)
     })
 }
 

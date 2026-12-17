@@ -882,7 +882,8 @@ fn optional_work_is_charged_only_while_the_budget_has_room() {
 /// five-loop endpoint bases (the most bytes allocated, glibc's `mallinfo2`,
 /// in `frobenius::stream::tests::endpoint_profile_on_a_cached_system`):
 /// streams at 884 bits and order 81, refined bases at 1326 bits and order 9,
-/// each within a fifth.
+/// each within a fifth; the streams with their digests covered, within a
+/// half ([`estimate::digest_stream`]).
 #[cfg(feature = "native")]
 #[test]
 fn frobenius_estimates_cover_the_measured_five_loop_endpoints() {
@@ -904,6 +905,29 @@ fn frobenius_estimates_cover_the_measured_five_loop_endpoints() {
         let counted = estimate::basis(n, n, 10, refined) as f64 / 1e6;
         assert!(counted < refine / 2.0, "{n} masters: {counted:.0} MB");
     }
+    // The same endpoint streams with their digests (values, MB allocated at
+    // most): the larger of the digest and the transient storage whole and
+    // half the smaller covers the peak, within half of it again, where the
+    // sum counted 1.6 and 1.7 times it; without a digest, a stream.
+    for (n, widest, digest, measured) in [(148, 15, 1_954_192u128, 847.0), (142, 17, 2_279_668, 951.0)] {
+        let estimated = estimate::digest_stream(digest, n, 82, widest, streamed) as f64 / 1e6;
+        let summed = estimate::stream(digest, n, 82, widest, streamed) as f64 / 1e6;
+        assert!(
+            (1.0..1.5).contains(&(estimated / measured)) && estimated < 0.85 * summed,
+            "{n} masters: {estimated:.0} MB with the digest, measured {measured} MB, summed {summed:.0} MB"
+        );
+        assert_eq!(
+            estimate::digest_stream(0, n, 82, widest, streamed),
+            estimate::stream(0, n, 82, widest, streamed)
+        );
+    }
+    // D0471's endpoint streams: admitted at 1.20 GB, now 1.01 GB.
+    let (summed, estimated) = (
+        estimate::stream(1_051_084, 142, 82, 17, streamed),
+        estimate::digest_stream(1_051_084, 142, 82, 17, streamed),
+    );
+    assert_eq!(summed, 1_197_670_600);
+    assert!((1_000_000_000..1_050_000_000).contains(&estimated), "{estimated}");
 }
 
 /// A waiter that helps with offered work looks at its admission again

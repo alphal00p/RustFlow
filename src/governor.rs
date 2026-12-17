@@ -1022,6 +1022,35 @@ pub(crate) mod estimate {
         )
     }
 
+    /// A streamed basis whose digest keeps `digest` coefficient values
+    /// beside its running column of `components` components over `orders`
+    /// orders, the resonant eliminations of its evaluation and the transient
+    /// storage of its widest eigenspace, of `widest` leading vectors
+    /// ([`stream_work`]). The digest is filled over the stream's orders
+    /// while the transient storage is taken by the resonant solves, so the
+    /// two peaks do not coincide: the larger is counted whole and half the
+    /// smaller ([`stream`] counts both whole). Measured on the five-loop
+    /// endpoint streams at 884 bits and order 81 (allocated at most): with
+    /// digests of 1,954,192 and 2,279,668 values (684 and 798 MB at 350 B a
+    /// value; their words, of fixed width in the top orders, allocate 429
+    /// and 511 MB), 847 MB for 148 masters and 951 MB for 142, 98 and 71 MB
+    /// above the same streams without a digest (749 and 880 MB). The sum
+    /// estimates 1,508 and 1,628 MB; this 1,221 and 1,328 MB. D0471's
+    /// endpoint streams, of 142 masters with digests of about 1.05 M values,
+    /// were admitted at 1.20 GB (E7b's trace) and are 1.01 GB here.
+    pub(crate) fn digest_stream(digest: u128, components: usize, orders: usize, widest: usize, p: Precision) -> usize {
+        let held = digest.saturating_mul(complex(p));
+        let work = stream_work(components, widest, p) as u128;
+        bytes(
+            (components as u128)
+                .saturating_mul(orders as u128)
+                .saturating_mul(complex(p))
+                .saturating_add(resonant_cache(components, p))
+                .saturating_add(held.max(work))
+                .saturating_add(held.min(work) / 2),
+        )
+    }
+
     /// A Frobenius basis held whole that holds `values` coefficient values
     /// (every order and logarithm power of its columns, which
     /// [`basis`] counts one each), and its evaluation of `components`

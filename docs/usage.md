@@ -368,7 +368,11 @@ basis every order and logarithm power the endpoint basis has through the
 refined orders), the resonant eliminations of its evaluation, and the
 transient storage of its resonant solves, which grows with the leading
 vectors of the system's widest eigenspace (about 600 MB of the 880 MB a
-142-master endpoint stream at 884 bits allocates). A worker that is idle, or
+142-master endpoint stream at 884 bits allocates). A stream's digest fills
+over its orders while that storage is taken by the resonant solves, so a
+stream with a digest counts the larger of the two whole and half the
+smaller (a 142-master endpoint stream with its digest allocates at most
+951 MB; D0471's were estimated at 1.20 GB as a sum and are at 1.01 GB). A worker that is idle, or
 blocked on work other workers do, evaluates eigenspaces of another worker's
 fixed-width Frobenius basis ahead of it only while the budget has room for
 its resonant eliminations and solves and its recording, and leaves them to that
