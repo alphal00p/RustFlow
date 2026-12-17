@@ -2,11 +2,21 @@ use super::*;
 
 const GLIBC: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
+/// The resident set is read on every Linux target, glibc or not (review E6
+/// L4), and is unknown elsewhere.
+#[test]
+fn the_resident_set_is_read_on_every_linux_target() {
+    if cfg!(target_os = "linux") {
+        assert!(resident_bytes().is_some_and(|b| b > 0));
+    } else {
+        assert!(resident_bytes().is_none());
+    }
+}
+
 #[test]
 fn trimmer_trims_on_growth_and_stops_when_dropped() {
     if !GLIBC {
         assert!(Trimmer::start().is_none());
-        assert!(resident_bytes().is_none());
         return;
     }
     assert!(resident_bytes().is_some_and(|b| b > 0));

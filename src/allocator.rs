@@ -186,9 +186,13 @@ pub(crate) fn map_large_allocations() -> bool {
     }
 }
 
-/// The resident set in bytes, if the platform reports it.
+/// The resident set in bytes, if the platform reports it: on every Linux
+/// target (glibc or not), from `/proc/self/statm`. Elsewhere `None`, which
+/// its callers read as unknown (the F_p reconstruction's room check,
+/// `native::envelope::reconstruct`, then counts no resident memory; review
+/// E6 L4).
 pub(crate) fn resident_bytes() -> Option<usize> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(target_os = "linux")]
     {
         unsafe extern "C" {
             fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
@@ -200,7 +204,7 @@ pub(crate) fn resident_bytes() -> Option<usize> {
         let pages = statm.split_whitespace().nth(1)?.parse::<usize>().ok()?;
         pages.checked_mul(page)
     }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(not(target_os = "linux"))]
     {
         None
     }
