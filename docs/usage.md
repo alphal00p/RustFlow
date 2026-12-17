@@ -109,6 +109,15 @@ persisted; below it but fallen by less, it is treated like an unresolved
 bucket (retried at more arithmetic precision while a retry remains, then
 rejected).
 
+An unresolved bucket that stays within a factor of ten at more arithmetic
+digits is not their rounding. If it lies at least 20 digits below its
+weights at the largest constant and the evaluation has not yet taken its
+retry at more working digits, it takes that retry (eight more digits, the
+same thresholds) instead of being rejected: D2603's 9-master flow at
+epsilon = 1/50000 left a bucket of 1.35e-67 against an allowed 1.92e-63 that 36
+more arithmetic digits did not move. It then passes only if it fell by at
+least half the added digits, and is rejected if it persists again.
+
 If large Frobenius coefficients leave a residual in a homogeneous region
 equation, the recursive provider can regenerate the infinity basis once
 at higher arithmetic precision. It reuses the evaluated region values

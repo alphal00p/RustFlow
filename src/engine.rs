@@ -40,6 +40,9 @@ enum Resolution {
     Zero,
     /// Repeat at higher precision.
     Retry,
+    /// It persisted at more arithmetic digits: repeat once at more working
+    /// digits ([`Ambiguity::resolve`]).
+    Working,
     /// It persisted, or no retry remains: a divergence that cannot be shown
     /// to vanish.
     Reject,
@@ -50,14 +53,15 @@ enum Resolution {
 /// transport precision they were seen at.
 ///
 /// It also holds the one retry at more working digits that a suppressed
-/// definite bucket may ask for ([`Ambiguity::resolve_definite`]), and the
-/// endpoint thresholds that retry keeps.
+/// definite bucket ([`Ambiguity::resolve_definite`]), or an ambiguous one that
+/// persisted at more arithmetic digits ([`Ambiguity::resolve`]), may ask for,
+/// and the endpoint thresholds that retry keeps.
 #[derive(Default)]
 pub(crate) struct Ambiguity {
     /// Whether a failure of this attempt is retried at higher precision.
     pub(crate) retry: std::cell::Cell<bool>,
-    /// Whether a suppressed definite bucket may ask for a retry at more
-    /// working digits. Only a caller whose retry loop applies
+    /// Whether a suppressed bucket may ask for a retry at more working
+    /// digits. Only a caller whose retry loop applies
     /// [`Ambiguity::take_working_digits`] and keeps
     /// [`Ambiguity::thresholds`] sets it (the ordinary evaluation); every
     /// other projection keeps definite buckets final.
@@ -68,7 +72,7 @@ pub(crate) struct Ambiguity {
     /// evaluation.
     working_taken: std::cell::Cell<bool>,
     /// The endpoint thresholds (accuracy bits and check digits) of the
-    /// attempt whose definite bucket asked for more working digits.
+    /// attempt whose bucket asked for more working digits.
     thresholds: std::cell::Cell<Option<(u32, u32)>>,
     seen: std::cell::RefCell<Vec<(usize, (Rational, usize), f64, u32)>>,
 }
@@ -157,6 +161,18 @@ impl Ambiguity {
     /// if its norm fell by at least half the added decimal digits (and at
     /// least one), and rejected if it stayed within a factor of ten.
     ///
+    /// A bucket that stayed within a factor of ten at more arithmetic digits
+    /// is not their rounding. An analytically zero constant matched from
+    /// transported values falls with the working digits instead (see
+    /// [`Ambiguity::resolve_definite`]), so where the retry at more working
+    /// digits is still open, the bucket is suppressed and a retry remains, it
+    /// asks for that retry rather than being rejected. The retry keeps this
+    /// attempt's thresholds; the bucket is then decided by the same rule
+    /// against the norm it persisted at, and rejected if it persists again.
+    /// On D2603 (17 masters, 9 for epsilon = 1/50000) such buckets of
+    /// 1.35e-67 against an allowed 1.92e-63 persisted at 36 more arithmetic
+    /// digits, and the whole sample was recomputed at a higher profile.
+    ///
     /// The retry is sized by the bucket's excess over its own uncertainty,
     /// which on the ordinary path is floored at the working precision. A
     /// bucket whose first attempt was dominated by arithmetic rounding `e`
@@ -178,6 +194,15 @@ impl Ambiguity {
                 return Resolution::Zero;
             }
             if amplitude >= before - 1.0 {
+                if self.working.get()
+                    && self.retry.get()
+                    && !self.working_taken.get()
+                    && divergence.suppressed_digits
+                        >= transport_profile::PRECISION_LIMITED_CANCELLATION_DIGITS
+                {
+                    seen.push((target, divergence.bucket.clone(), amplitude, bits));
+                    return Resolution::Working;
+                }
                 return Resolution::Reject;
             }
         }
@@ -234,6 +259,17 @@ pub(crate) fn resolve_projected_limits(
                     Resolution::Retry => {
                         crate::path_ledger::count(crate::path_ledger::Path::DivergenceRetry);
                         record_retry(divergence)
+                    }
+                    Resolution::Working => {
+                        // Persisted at more arithmetic digits: once more at
+                        // more working digits, with this attempt's thresholds.
+                        crate::path_ledger::count(
+                            crate::path_ledger::Path::DivergenceWorkingRetry,
+                        );
+                        let digits = working_retry_digits(divergence);
+                        if working.as_ref().is_none_or(|(d, _)| digits > *d) {
+                            working = Some((digits, working_retry_context(divergence)));
+                        }
                     }
                     Resolution::Reject => {
                         crate::path_ledger::count(crate::path_ledger::Path::DivergenceReject);
@@ -394,12 +430,18 @@ fn precision_retries<T>(
     unreachable!("the retry loop returns")
 }
 
-/// Extra working digits for a suppressed definite bucket: its excess over
-/// the allowed noise and eight more, so a numerical zero that falls with the
-/// transport accuracy ends below it with digits to spare. At most one
+/// Extra working digits for a suppressed bucket: a definite one's excess
+/// over the allowed noise and eight more, so a numerical zero that falls
+/// with the transport accuracy ends below it with digits to spare; eight for
+/// an ambiguous one, already below it, which must fall by four. At most one
 /// thousand.
 fn working_retry_digits(divergence: &frobenius::Divergence) -> u32 {
-    let excess = divergence.excess_digits.max(0.0).ceil() + 8.0;
+    let over_allowed = if divergence.ambiguous {
+        0.0
+    } else {
+        divergence.excess_digits
+    };
+    let excess = over_allowed.max(0.0).ceil() + 8.0;
     if excess.is_finite() {
         excess.min(1000.0) as u32
     } else {
@@ -2872,6 +2914,67 @@ mod ambiguity_tests {
         );
     }
 
+    /// An ambiguous bucket far below its weights that persists at more
+    /// arithmetic digits (D2603, epsilon = 1/50000) asks once for more
+    /// working digits instead of being rejected; it is then a numerical zero
+    /// only if it falls by half the added digits, and rejected if it
+    /// persists again. Without that retry it is rejected as before.
+    #[test]
+    fn persistent_suppressed_ambiguous_buckets_ask_once_for_more_working_digits() {
+        let suppressed = |amplitude: f64| frobenius::Divergence {
+            suppressed_digits: 67.0,
+            ..divergence(amplitude)
+        };
+        let asked = || {
+            let ambiguity = Ambiguity::default();
+            ambiguity.working.set(true);
+            ambiguity.retry.set(true);
+            assert_eq!(
+                ambiguity.resolve(0, &suppressed(-66.9), 900),
+                Resolution::Retry
+            );
+            assert_eq!(
+                ambiguity.resolve(0, &suppressed(-66.9), 1010),
+                Resolution::Working
+            );
+            // The retry loop takes it; it is the last attempt.
+            ambiguity.working_taken.set(true);
+            ambiguity.retry.set(false);
+            ambiguity
+        };
+        // Eight more working digits (27 bits): a fall of eight is a zero,
+        // one of three is not, and a persistent bucket is rejected.
+        assert_eq!(
+            asked().resolve(0, &suppressed(-74.9), 1037),
+            Resolution::Zero
+        );
+        assert_eq!(
+            asked().resolve(0, &suppressed(-69.9), 1037),
+            Resolution::Reject
+        );
+        assert_eq!(
+            asked().resolve(0, &suppressed(-67.0), 1037),
+            Resolution::Reject
+        );
+        // Rejected at once: a bucket not far below its weights, an
+        // evaluation without the retry, one that took it already, and the
+        // last attempt.
+        for (working, taken, last, divergence) in [
+            (true, false, false, divergence(-66.9)),
+            (false, false, false, suppressed(-66.9)),
+            (true, true, false, suppressed(-66.9)),
+            (true, false, true, suppressed(-66.9)),
+        ] {
+            let ambiguity = Ambiguity::default();
+            ambiguity.working.set(working);
+            ambiguity.retry.set(true);
+            assert_eq!(ambiguity.resolve(0, &divergence, 900), Resolution::Retry);
+            ambiguity.working_taken.set(taken);
+            ambiguity.retry.set(!last);
+            assert_eq!(ambiguity.resolve(0, &divergence, 1010), Resolution::Reject);
+        }
+    }
+
     fn bucket_divergence(
         power: i64,
         ambiguous: bool,
@@ -3296,6 +3399,46 @@ mod ambiguity_tests {
             other => panic!("expected an accuracy failure, got {other:?}"),
         }
         assert_eq!(tolerances, vec!["1.00e-71", "1.00e-71"]);
+    }
+
+    /// A numerical zero below the allowed noise but far above the working
+    /// precision's rounding (ambiguous), which more arithmetic digits leave
+    /// where it is: the retry at more arithmetic digits sees it persist, the
+    /// one at eight more working digits sees it fall by eight, and the
+    /// evaluation succeeds. Every attempt is judged by the first one's
+    /// tolerance.
+    #[test]
+    fn an_ambiguous_numerical_zero_persisting_at_more_arithmetic_digits_passes_after_more_working_digits()
+    -> Result<()> {
+        let (result, tolerances) = evaluate_divergent_flow(|options| {
+            i64::from(options.digits + options.guard_digits - 10) - 15
+        });
+        let values = result?;
+        let p = Precision::decimal(40)?;
+        assert!(p.close(&values[0], &p.i(1), 30), "{values:?}");
+        assert_eq!(tolerances, vec!["1.00e-71", "1.00e-71", "1.00e-71"]);
+        Ok(())
+    }
+
+    /// A genuine pole below the allowed noise (a constant of `10^-80` at any
+    /// precision) persists at more arithmetic digits and at more working
+    /// digits, and is rejected after the last retry.
+    #[test]
+    fn an_ambiguous_genuine_pole_persists_at_more_working_digits_and_fails() {
+        let (result, tolerances) = evaluate_divergent_flow(|_| 80);
+        match result {
+            Err(Error::Accuracy(message)) => {
+                assert!(
+                    message.starts_with(
+                        "unresolved physical endpoint divergence at power -1, log 0: coefficient norm 1.00e-80"
+                    ),
+                    "{message}"
+                );
+                assert!(message.contains("persists at"), "{message}");
+            }
+            other => panic!("expected an accuracy failure, got {other:?}"),
+        }
+        assert_eq!(tolerances, vec!["1.00e-71", "1.00e-71", "1.00e-71"]);
     }
 }
 
