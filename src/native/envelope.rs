@@ -716,6 +716,20 @@ thread_local! {
     /// masters) and leaves after it, each sorted.
     #[allow(clippy::type_complexity)]
     pub(crate) static SETTLED: std::cell::RefCell<Option<[Vec<Vec<i16>>; 5]>> = const { std::cell::RefCell::new(None) };
+    /// Test switch: the equation bound of the outliers' settlement
+    /// ([`settle_outlier_leaves`]) on this thread, in place of
+    /// `max_equations` (the box's and the outliers' extension's stay).
+    pub(crate) static TEST_SETTLE_EQUATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The equation bound of the outliers' settlement: `max_equations`, or the
+/// tests' [`TEST_SETTLE_EQUATIONS`] on this thread.
+fn settle_equations(max_equations: usize) -> usize {
+    #[cfg(test)]
+    if let Some(bound) = TEST_SETTLE_EQUATIONS.get() {
+        return bound;
+    }
+    max_equations
 }
 
 #[cfg(test)]
@@ -4780,6 +4794,33 @@ fn merge_rules<const N: usize>(
     let _ = orders;
 }
 
+/// E11 (Fix 2): the leaves a settlement round takes when the rectangles of
+/// all of `leaves` together would not fit ([`settle_outlier_leaves`]):
+/// cheapest first by what each one's rectangle `alone` adds (ties in the
+/// leaves' order), the longest such prefix whose rectangles `together`
+/// (seeded at once, with their overlaps) `fit`, with what they add. Their
+/// union only grows with the prefix, so the scan stops at the first prefix
+/// that does not fit. `None` when not even the cheapest leaf's fits.
+fn cheapest_first<L: Copy + Ord, T>(
+    leaves: &[L],
+    alone: &dyn Fn(L) -> usize,
+    together: &dyn Fn(&[L]) -> T,
+    fit: &dyn Fn(&T) -> bool,
+) -> Option<(Vec<L>, T)> {
+    let mut order: Vec<(usize, L)> = leaves.iter().map(|&leaf| (alone(leaf), leaf)).collect();
+    order.sort_unstable();
+    let mut best = None;
+    for k in 1..=order.len() {
+        let prefix: Vec<L> = order[..k].iter().map(|&(_, leaf)| leaf).collect();
+        let added = together(&prefix);
+        if !fit(&added) {
+            break;
+        }
+        best = Some((prefix, added));
+    }
+    best
+}
+
 /// The rounds of own-rank leaf rectangles that settle a rank outlier's
 /// leaves inside its box ([`settle_outlier_leaves`]), as the box's own leaf
 /// rectangles widen it at most `widenings` times.
@@ -4817,7 +4858,10 @@ struct Settled<const N: usize> {
 /// rectangles ([`leaf_rectangles`]) seeded beside the bounds it holds
 /// (`held`), for up to [`SETTLE_ROUNDS`] rounds while the leaves going to
 /// the level loop get fewer, each round's leaves outside the box or on its
-/// face, not checked, rectangles of their own in the next. The leaves the
+/// face, not checked, rectangles of their own in the next. A round whose
+/// rectangles together would exceed `max_equations` takes its leaves
+/// cheapest first, as many as fit ([`cheapest_first`], E11), and leaves the
+/// others open (before E11 it gave up the round). The leaves the
 /// rectangles reduce get their rules from the F_p reconstruction or the
 /// exact replay of their structural pivots in the extended box
 /// ([`reconstruct::exact_or_reconstructed`]); the leaves still outside, not
@@ -4849,6 +4893,7 @@ fn settle_outlier_leaves<const N: usize>(
     memory_budget: usize,
 ) -> Result<std::result::Result<Settled<N>, String>> {
     let started = Instant::now();
+    let max_equations = settle_equations(max_equations);
     let templates = cx.rows.templates.len();
     let sector_of = |p: &[i16; N]| index_of[&p.map(|n| n > 0)];
     let routed = |p: &[i16; N]| !seeded[sector_of(p)];
@@ -4873,16 +4918,60 @@ fn settle_outlier_leaves<const N: usize>(
         if seeded_for.is_empty() {
             break;
         }
-        let rectangles = leaf_rectangles(sectors, judge, index_of, seeded_for.iter(), routes);
-        let bounds: Budgets = rectangles.iter().zip(held).map(|(r, b)| r.unwrap_or(*b)).collect();
+        // The rectangles of some leaves and the seeds they add beside the
+        // bounds held and the state's seeds.
         let have: HashSet<&[i16; N]> = state.seeds.iter().collect();
-        let extra: Vec<[i16; N]> = seeds(sectors, &bounds, Some(&previous), seeded)
-            .into_iter()
-            .filter(|s| !have.contains(s))
-            .collect();
+        let rectangles_of = |leaves: &[[i16; N]]| -> (Vec<Option<(usize, usize)>>, Vec<[i16; N]>) {
+            let rectangles = leaf_rectangles(sectors, judge, index_of, leaves.iter(), routes);
+            let bounds: Budgets = rectangles.iter().zip(held).map(|(r, b)| r.unwrap_or(*b)).collect();
+            let extra: Vec<[i16; N]> = seeds(sectors, &bounds, Some(&previous), seeded)
+                .into_iter()
+                .filter(|s| !have.contains(s))
+                .collect();
+            (rectangles, extra)
+        };
+        let fits = |count: usize| (state.seeds.len() + count) * templates <= max_equations;
+        let all: Vec<[i16; N]> = seeded_for.iter().copied().collect();
+        let (mut rectangles, mut extra) = rectangles_of(&all);
+        // E11 (Fix 2): when the rectangles of every leaf together exceed
+        // `max_equations`, the round takes the leaves cheapest first, as
+        // many as fit ([`cheapest_first`]), and leaves the others open
+        // (to a later round, then the level loop), instead of dropping the
+        // whole round. D2096 (Diag E11): its 20 rank-3 outliers reached 39
+        // leaves that are not the box's, whose 38 settle rectangles needed
+        // 898,521 seeds (22.9 M equations) together; cheapest first, 26 of
+        // them fit in 56,101 seeds (1,825,600 equations with the box). A
+        // leaf the round takes is judged as before, and a leaf it leaves
+        // open is checked only if the rectangles taken hold its own.
+        let mut partial = String::new();
+        if !extra.is_empty() && !fits(extra.len()) {
+            let union = (extra.len(), (state.seeds.len() + extra.len()) * templates);
+            let taken = cheapest_first(&all, &|leaf| rectangles_of(&[leaf]).1.len(), &|leaves| rectangles_of(leaves), &|(_, extra)| {
+                fits(extra.len())
+            });
+            let Some((leaves, (some_rectangles, some_extra))) = taken else {
+                notes.push(format!(
+                    "round {round}: {} seeds in {} sectors, {} equations, above max_equations = {max_equations}, as is each of its {} leaves' rectangles alone",
+                    union.0,
+                    rectangles.iter().filter(|r| r.is_some()).count(),
+                    union.1,
+                    all.len()
+                ));
+                break;
+            };
+            partial = format!(
+                "cheapest first, the rectangles of {} of {} leaves (all {}: {} seeds, {} equations, above max_equations = {max_equations}), ",
+                leaves.len(),
+                all.len(),
+                all.len(),
+                union.0,
+                union.1
+            );
+            (rectangles, extra) = (some_rectangles, some_extra);
+        }
         drop(have);
         if extra.is_empty() {
-            notes.push(format!("round {round}: no new seeds"));
+            notes.push(format!("round {round}: {partial}no new seeds"));
             break;
         }
         let count = extra.len();
@@ -4933,7 +5022,7 @@ fn settle_outlier_leaves<const N: usize>(
         };
         let to_level = after.iter().filter(|p| !known.contains(*p) && !here.contains(*p)).count();
         let text = format!(
-            "round {round}: {count} seeds in {grown} sectors, {equations} equations, {:.1} s; {level} -> {to_level} leaves for the level loop, {} checked by their rectangles",
+            "round {round}: {partial}{count} seeds in {grown} sectors, {equations} equations, {:.1} s; {level} -> {to_level} leaves for the level loop, {} checked by their rectangles",
             begun.elapsed().as_secs_f64(),
             here.len()
         );
@@ -5857,14 +5946,50 @@ pub(super) fn reduce<const N: usize>(
                 next
             };
             let equations = seed_count(sectors, &next, &seeded) * templates;
+            // E11 (Fix 1): the rank outliers' rectangles take the bounds the
+            // box holds ([`rectangle_seeds`]: the sector's held dots), so a
+            // widening raises their extension of the box too, which
+            // [`reduce_outliers`] declines above `max_equations`. A widening
+            // is taken only if the widened box and the outliers' extension of
+            // it fit together; otherwise the leaf rectangles below run, which
+            // keep the box's bounds and with them the outliers' extension.
+            // D2096 (Wave 8): 31 one-dot leaves outside its first box of
+            // 126,450 equations widened 401 sectors from dots 0 to 2, a box
+            // of 2,891,625 equations (968 s to eliminate), and its 20 rank-3
+            // outliers' rectangles grew from 6,283 seeds to 157,160, an
+            // extension of 6,826,775 equations that declined, so the outliers
+            // went to a level loop that never converged. Refusing the
+            // widening (2,891,625 + 3,929,000 > 3 M), the leaf rectangles
+            // took 416,925 equations, and the envelope reduced all 20
+            // outliers in 605 s at 8 workers (Diag E11).
+            let outlier_equations: u128 = match &outliers {
+                Some(o) if per_sector && !o.left.is_empty() && equations <= options.max_equations as u128 => {
+                    let boxed: Vec<[i16; N]> = self::seeds(sectors, &next, None, &seeded);
+                    let have: HashSet<&[i16; N]> = boxed.iter().collect();
+                    let (extra, _) = rectangle_seeds(sectors, &seeded, &next, &o.left, routes, 0, &have);
+                    extra.len() as u128 * templates
+                }
+                _ => 0,
+            };
+            let with_outliers = |what: &str| {
+                if outlier_equations > 0 {
+                    format!(
+                        "{what}the rank outliers' rectangles at its bounds {outlier_equations} more, {} in all",
+                        equations + outlier_equations
+                    )
+                } else {
+                    String::new()
+                }
+            };
             let example = outside.first().or(boundary.first()).expect("a leaf");
-            if equations <= options.max_equations as u128 {
+            if equations + outlier_equations <= options.max_equations as u128 {
                 let grown = next.iter().zip(&budgets).filter(|(a, b)| a != b).count();
                 emit(format!(
-                    "envelope widened from dots <= {seed_dots}, rank <= {seed_rank}: {} leaves lie outside the box and {} on its face in the targets' sectors, e.g. {example:?}; the next box has {equations} equations{}",
+                    "envelope widened from dots <= {seed_dots}, rank <= {seed_rank}: {} leaves lie outside the box and {} on its face in the targets' sectors, e.g. {example:?}; the next box has {equations} equations{}{}",
                     outside.len(),
                     boundary.len(),
                     if per_sector { format!(" ({grown} sectors grow)") } else { String::new() },
+                    with_outliers("; "),
                 ))?;
                 widenings += 1;
                 budgets = next;
@@ -5873,7 +5998,8 @@ pub(super) fn reduce<const N: usize>(
                 continue 'boxes;
             }
             emit(format!(
-                "envelope not widened from dots <= {seed_dots}, rank <= {seed_rank}: the next box has {equations} equations, above max_equations = {}; {} leaves outside the box and {} on its face go to the level loop{}",
+                "envelope not widened from dots <= {seed_dots}, rank <= {seed_rank}: the next box has {equations} equations{}, above max_equations = {}; {} leaves outside the box and {} on its face go to the level loop{}",
+                with_outliers(" and "),
                 options.max_equations,
                 outside.len(),
                 boundary.len(),
@@ -9337,6 +9463,280 @@ mod tests {
                 assert_eq!(kept[0], kept[1], "f={f} goal={goal:?} boxed={boxed:?}");
             }
         }
+    }
+
+    /// E11 (Fix 2): [`cheapest_first`] orders the leaves by what each one's
+    /// rectangle adds alone (ties in the leaves' order) and takes the
+    /// longest prefix whose rectangles fit together, their overlaps counted
+    /// once; `None` when not even the cheapest fits.
+    #[test]
+    fn cheapest_first_takes_the_longest_prefix_of_the_cheapest_leaves_that_fits() {
+        // Each leaf's rectangle as a set of seeds; leaf 3's holds 0's and 1's.
+        let seeds_of = |leaf: u32| -> Vec<u32> {
+            match leaf {
+                0 => (0..10).collect(),
+                1 => (5..8).collect(),
+                2 => vec![100],
+                3 => (0..30).collect(),
+                4 => (200..240).collect(),
+                5 | 6 => vec![300 + leaf],
+                _ => Vec::new(),
+            }
+        };
+        let alone = |leaf: u32| seeds_of(leaf).len();
+        let together = |leaves: &[u32]| leaves.iter().flat_map(|&leaf| seeds_of(leaf)).collect::<HashSet<u32>>().len();
+        let leaves = [4, 3, 0, 1, 2];
+        let take = |cap: usize| cheapest_first(&leaves, &alone, &together, &|&n: &usize| n <= cap);
+        // Cheapest first: 2 (1 seed), 1 (3), 0 (10), 3 (30), 4 (40); the
+        // prefixes add 1, 4, 11, 31 (3 holds 0 and 1) and 71 seeds.
+        assert_eq!(take(71), Some((vec![2, 1, 0, 3, 4], 71)));
+        assert_eq!(take(70), Some((vec![2, 1, 0, 3], 31)));
+        assert_eq!(take(31), Some((vec![2, 1, 0, 3], 31)));
+        assert_eq!(take(30), Some((vec![2, 1, 0], 11)));
+        assert_eq!(take(4), Some((vec![2, 1], 4)));
+        assert_eq!(take(1), Some((vec![2], 1)));
+        assert_eq!(take(0), None);
+        // Ties in the leaves' order.
+        assert_eq!(cheapest_first(&[6, 5, 2], &alone, &together, &|&n: &usize| n <= 2), Some((vec![2, 5], 2)));
+        assert_eq!(cheapest_first(&[] as &[u32], &alone, &together, &|_: &usize| true), None);
+    }
+
+    /// E11 (Fix 2): a settlement round whose rectangles together exceed its
+    /// equation bound takes its leaves cheapest first, as many as fit
+    /// ([`cheapest_first`]), instead of giving the round up. As in
+    /// [`an_outliers_settled_rules_are_merged_and_both_paths_keep_the_same_masters`],
+    /// the outlier `[1, 1, 1, -2, -2]` beside `[1, 1, 1, 0, 0]` reaches the
+    /// sunrises' three dotted three-line masters outside the box, and
+    /// [`OUTLIER_GOAL_EXTRA`] adds the reducible `[1, 1, 3, 0, 0]` and
+    /// `[2, 2, 1, 0, 0]`, five leaves to settle in all. With the
+    /// settlement's bound ([`TEST_SETTLE_EQUATIONS`]) one equation below the
+    /// round's, the round takes the rectangles of the three cheapest leaves
+    /// only, with fewer seeds than all five, and settles as the full round
+    /// does: both added leaves are reduced (by the F_p reconstruction's rules
+    /// or the exact replay's) and the three masters are checked by the
+    /// rectangles taken. On both paths no merged rule's target is a leaf or
+    /// a presumed master, the masters checked are presumed masters, the
+    /// interior is a part of the leaves, and the checked leaves and the
+    /// interior are the full settlement's and the same on both paths (Review
+    /// E7 M2, M3); the box offered for keeping is the unsettled call's (the
+    /// round's rows are undone, `mark`/`rollback`); and every call reduces as
+    /// the closure does. Below the cheapest rectangle the round is given up,
+    /// and the leaves go to the level loop, as before.
+    #[test]
+    fn a_settlement_above_its_bound_takes_the_cheapest_leaves_that_fit() {
+        use crate::Integral;
+        use reconstruct::Mode;
+        let targets = [Integral(vec![1, 1, 1, 0, 0]), Integral(vec![1, 1, 1, -2, -2])];
+        let options = || EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings: 0,
+            max_equations: 3_000_000,
+            per_sector: true,
+            outlier_targets: 8,
+            outlier_equations: 0,
+            masters: true,
+            ..Default::default()
+        };
+        let number_after = |line: &str, prefix: &str| -> usize {
+            let rest = &line[line.find(prefix).unwrap_or_else(|| panic!("{prefix:?} in {line}")) + prefix.len()..];
+            rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        };
+        let extra: Vec<Vec<i16>> = vec![vec![1, 1, 3, 0, 0], vec![2, 2, 1, 0, 0]];
+        let dotted: Vec<Vec<i16>> = vec![vec![1, 1, 2, 0, 0], vec![1, 2, 1, 0, 0], vec![2, 1, 1, 0, 0]];
+        let mut k = 0i64;
+        for (f, family) in [level_sunrise(), rank1_sunrise()].iter().enumerate() {
+            let mut interiors = Vec::new();
+            for mode in [Mode::Force, Mode::Off] {
+                let mut round_at = |bound: Option<usize>, unsettled: bool| {
+                    k += 1;
+                    SETTLED.with_borrow_mut(|record| *record = None);
+                    OUTLIER_GOAL_EXTRA.with_borrow_mut(|goal| goal.clone_from(&extra));
+                    TEST_SETTLE_EQUATIONS.set(bound);
+                    OUTLIER_LEAVES_UNSETTLED.set(unsettled);
+                    reconstruct::TEST_MODE.set(Some(mode));
+                    let round = targets_round(family, &targets, &Rational::from((1, 7501 + k)), options());
+                    reconstruct::TEST_MODE.set(None);
+                    OUTLIER_LEAVES_UNSETTLED.set(false);
+                    TEST_SETTLE_EQUATIONS.set(None);
+                    OUTLIER_GOAL_EXTRA.with_borrow_mut(Vec::clear);
+                    (round, SETTLED.with_borrow_mut(Option::take))
+                };
+                let case = format!("f={f} {mode:?}");
+                let settled_line = |round: &Round| {
+                    round
+                        .stages
+                        .iter()
+                        .find(|s| s.starts_with("envelope: the outliers' 5 leaves outside the box or on its face settled inside it by leaf rectangles at their own rank ("))
+                        .cloned()
+                        .unwrap_or_else(|| panic!("{case}: {:?}", round.stages))
+                };
+                let settled = "; 5 -> 4 leaves for the level loop, 3 checked by their rectangles";
+                let reduced = "): 2 of them reduced, ";
+                let checked_line = "; 3 leaves not the box's checked by their rectangles, 4 go to the level loop; ";
+                // Unbounded: one round takes all five rectangles.
+                let (full, full_record) = round_at(None, false);
+                let line = settled_line(&full);
+                assert!(
+                    line.contains("round 1: ")
+                        && !line.contains("cheapest first")
+                        && line.contains(settled)
+                        && line.contains(reduced)
+                        && line.contains(checked_line),
+                    "{case}: {line}"
+                );
+                let (union, equations) = (number_after(&line, "round 1: "), number_after(&line, " sectors, "));
+                let [_, _, full_checked, full_interior, _] = full_record.unwrap_or_else(|| panic!("{case}"));
+                assert!(dotted.iter().all(|p| full_checked.contains(p) && full_interior.contains(p)), "{case}: {full_interior:?}");
+                // One equation short: the three cheapest rectangles.
+                let bound = equations - 1;
+                let (partial, record) = round_at(Some(bound), false);
+                let line = settled_line(&partial);
+                let head = format!(
+                    "round 1: cheapest first, the rectangles of 3 of 5 leaves (all 5: {union} seeds, {equations} equations, above max_equations = {bound}), "
+                );
+                assert!(
+                    line.contains(&head) && line.contains(settled) && line.contains(reduced) && line.contains(checked_line),
+                    "{case}: {line}"
+                );
+                let (some, some_equations) = (number_after(&line, &head), number_after(&line[line.find(&head).unwrap() + head.len()..], " sectors, "));
+                assert!(some < union && some_equations <= bound, "{case}: {line}");
+                let [merged, pivoted, checked, interior, leaves] = record.unwrap_or_else(|| panic!("{case}"));
+                match mode {
+                    Mode::Force => assert_eq!(merged, extra, "{case}"),
+                    _ => assert!(extra.iter().all(|p| merged.contains(p)), "{case}: {merged:?}"),
+                }
+                assert!(!merged.iter().any(|p| leaves.contains(p) || interior.contains(p)), "{case}: {merged:?} against {leaves:?}");
+                assert!(pivoted.iter().all(|p| !interior.contains(p)), "{case}: {pivoted:?} {interior:?}");
+                assert!(checked.iter().all(|p| interior.contains(p)), "{case}: {checked:?} {interior:?}");
+                assert!(interior.iter().all(|p| leaves.contains(p)), "{case}: {interior:?} {leaves:?}");
+                assert_eq!((&checked, &interior), (&full_checked, &full_interior), "{case}");
+                interiors.push(interior);
+                // The round's rows are undone: the box kept is the
+                // unsettled call's.
+                let (unsettled, _) = round_at(None, true);
+                assert!(!unsettled.stages.iter().any(|s| s.contains("settled inside it")), "{case}: {:?}", unsettled.stages);
+                assert_eq!(partial.stored, unsettled.stored, "{case}");
+                assert_eq!(full.stored, unsettled.stored, "{case}");
+                // Below the cheapest rectangle: given up, as before.
+                let (given_up, _) = round_at(Some(1), false);
+                let line = given_up
+                    .stages
+                    .iter()
+                    .find(|s| s.starts_with("envelope: the outliers' 5 leaves outside the box or on its face are not settled inside it ("))
+                    .unwrap_or_else(|| panic!("{case}: {:?}", given_up.stages));
+                assert!(
+                    line.contains(&format!("round 1: {union} seeds in "))
+                        && line.contains("above max_equations = 1, as is each of its 5 leaves' rectangles alone); they go to the level loop"),
+                    "{case}: {line}"
+                );
+            }
+            assert_eq!(interiors[0], interiors[1], "f={f}");
+        }
+    }
+
+    /// Kept targets and a rank outlier above them of
+    /// [`a_widening_that_would_crowd_out_the_outliers_extension_is_refused`].
+    const OUTLIER_WIDENING_CANDIDATES: &[(&[[i16; 5]], [i16; 5])] = &[
+        (&[[1, 1, 1, -1, 0]], [1, 1, 1, -2, -1]),
+        (&[[1, 1, 1, -2, 0]], [1, 1, 1, -2, -2]),
+        (&[[1, 1, 1, -1, -1]], [1, 1, 1, -2, -2]),
+        (&[[1, 1, 1, -1, 0]], [1, 1, 1, -2, -2]),
+        (&[[1, 1, 1, -2, -1]], [1, 1, 1, -3, -2]),
+    ];
+
+    /// E11 (Fix 1): a `per_sector` widening is taken only if the widened box
+    /// and its rank outliers' extension of it ([`rectangle_seeds`] at the
+    /// widened bounds, as [`reduce_outliers`] counts it) fit `max_equations`
+    /// together. The outliers' rectangles take the dots the box holds, so a
+    /// widening grows them too (D2096: from 6,283 seeds to 157,160, an
+    /// extension that declined, after a widening that fit alone). With the
+    /// bound one equation below the widened box and the outliers' extension
+    /// together, the widening is refused and says so, the leaf rectangles
+    /// run instead (taken in at least one case), and the outlier is reduced
+    /// over an extension of the unwidened box; the kept targets alone widen
+    /// at that bound (no outlier to count). The calls with the outlier, the
+    /// refused as the widened, reduce as the closure does, so they keep the
+    /// closure's masters. Of the candidate target sets
+    /// on the two massive sunrises, those whose widening counted an outlier
+    /// are tested (one must be).
+    #[test]
+    fn a_widening_that_would_crowd_out_the_outliers_extension_is_refused() {
+        use crate::Integral;
+        let options = |max_equations: usize| EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings: 2,
+            max_equations,
+            masters: true,
+            per_sector: true,
+            outlier_targets: 8,
+            outlier_equations: 0,
+            ..Default::default()
+        };
+        let number_after = |line: &str, prefix: &str| -> usize {
+            let rest = &line[line.find(prefix).unwrap_or_else(|| panic!("{prefix:?} in {line}")) + prefix.len()..];
+            rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        };
+        let counted = "; the rank outliers' rectangles at its bounds ";
+        let (mut tested, mut rectangles) = (0, 0);
+        let mut seen = Vec::new();
+        for (f, family) in [level_sunrise(), rank1_sunrise()].iter().enumerate() {
+            for (c, (kept, outlier)) in OUTLIER_WIDENING_CANDIDATES.iter().enumerate() {
+                let case = format!("f={f} c={c}");
+                let kept: Vec<Integral> = kept.iter().map(|t| Integral(t.to_vec())).collect();
+                let targets: Vec<Integral> = kept.iter().cloned().chain([Integral(outlier.to_vec())]).collect();
+                let at = |k: i64| Rational::from((1, 3901 + 80 * f as i64 + 8 * c as i64 + k));
+                let plain = targets_round(family, &targets, &at(0), options(3_000_000));
+                if !plain.stages.iter().any(|s| s.contains(" are left out of the box, ")) {
+                    seen.push(format!("{case}: no outlier"));
+                    continue;
+                }
+                let Some(line) = plain.stages.iter().find(|s| s.starts_with("envelope widened from") && s.contains(counted)) else {
+                    seen.push(format!("{case}: no widening counted an outlier: {:?}", plain.stages));
+                    continue;
+                };
+                let alone = number_after(line, "the next box has ");
+                let more = number_after(line, counted);
+                let all = number_after(line, &format!("{counted}{more} more, "));
+                assert!(more > 0 && all == alone + more, "{case}: {line}");
+                let bound = all - 1;
+                let gated = targets_round(family, &targets, &at(1), options(bound));
+                let refused = format!(
+                    "the next box has {alone} equations and the rank outliers' rectangles at its bounds {more} more, {all} in all, above max_equations = {bound}; "
+                );
+                assert!(
+                    gated.stages.iter().any(|s| s.starts_with("envelope not widened from ") && s.contains(&refused)),
+                    "{case}: {refused}: {:?}",
+                    gated.stages
+                );
+                assert!(
+                    !gated.stages.iter().any(|s| s.starts_with("envelope widened from") && s.contains(&format!("the next box has {alone} equations"))),
+                    "{case}: {:?}",
+                    gated.stages
+                );
+                assert!(
+                    gated.stages.iter().any(|s| s.starts_with("envelope: 1 of 1 outliers reduced over an extension of the box by their rectangles (")),
+                    "{case}: {:?}",
+                    gated.stages
+                );
+                if gated.stages.iter().any(|s| s.starts_with("envelope widened by leaf rectangles from ")) {
+                    rectangles += 1;
+                }
+                // The kept targets alone widen at that bound (no outlier to
+                // count).
+                let widened = envelope_round_options(family, &kept, &at(2), options(bound), false);
+                assert!(
+                    widened.stages.iter().any(|s| s.starts_with("envelope widened from")
+                        && s.contains(&format!("the next box has {alone} equations"))
+                        && !s.contains(counted)),
+                    "{case}: {:?}",
+                    widened.stages
+                );
+                tested += 1;
+            }
+        }
+        assert!(tested > 0 && rectangles > 0, "tested {tested}, leaf rectangles taken {rectangles}: {seen:#?}");
     }
 
     /// E7.4: an outlier's rectangle holds the numerators of its sectors

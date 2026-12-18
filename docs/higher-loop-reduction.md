@@ -381,8 +381,18 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   holds, for up to three rounds (`SETTLE_ROUNDS`) within `max_equations`,
   each round taken only if fewer leaves then go to the level loop (else
   undone); a round's leaves still outside, not checked, take rectangles of
-  their own in the next. The leaves the rectangles reduce get their rules
-  from the F_p reconstruction or the exact replay of the extended box
+  their own in the next. A round whose rectangles together would exceed
+  `max_equations` takes its leaves cheapest first (E11, `cheapest_first`):
+  by the seeds each leaf's rectangle adds alone, ties in the leaves' order,
+  the longest such prefix whose rectangles fit together; the other leaves
+  stay open for a later round, then the level loop (before E11 the round
+  was given up). Each leaf it takes is judged as before, and a leaf left
+  open is checked only if the rectangles taken hold its own. On `D2096` the
+  20 rank-3 outliers' rules reached 39 leaves that are not the box's, and
+  the 38 at most at its rank needed 898,521 seeds (22.9 M equations)
+  together; cheapest first, 26 of them fit in 56,101 seeds, 1,825,600
+  equations with the box (Diag E11). The leaves the rectangles reduce get
+  their rules from the F_p reconstruction or the exact replay of the extended box
   (`reconstruct::exact_or_reconstructed`), merged with the box's (the box's
   rule wins on a shared pivot); a pivot these rules reduce, a leaf of the
   box among them, is then neither a leaf nor a presumed master. With
@@ -405,7 +415,11 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   rectangles, B go to the level loop; T s in all` and a histogram of the
   leaves going on, or `envelope: the outliers' N leaves outside the box or
   on its face are not settled inside it (<why>); they go to the level
-  loop`.
+  loop`. A round that took its leaves cheapest first starts `round K:
+  cheapest first, the rectangles of P of Q leaves (all Q: S seeds, E
+  equations, above max_equations = M), ...` (tests
+  `cheapest_first_takes_the_longest_prefix_of_the_cheapest_leaves_that_fits`,
+  `a_settlement_above_its_bound_takes_the_cheapest_leaves_that_fit`).
 
   E7.4's size probe on `D0434` part0 (4 workers, the box at dots <= 0,
   rank <= 3): the rectangle reduces the outlier unwidened, 5,089 seeds in 99
@@ -489,8 +503,28 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   reaching outside the sectors, routes past `max_routes`), is not taken: its
   extension is rolled back and the box before it stands. Only the first box
   declines the envelope;
-* a `per_sector` box whose widening is above `max_equations` takes leaf
-  rectangles beside it instead (E6.4a, `leaf_rectangles`), its bounds kept.
+* a `per_sector` box with rank outliers (above) widens only if the widened
+  box and the outliers' extension of it fit `max_equations` together (E11,
+  Fix 1). The outliers' rectangles take the dots each sector holds
+  (`rectangle_seeds`), so a widening grows them as well: on `D2096` (Wave
+  8) 31 one-dot leaves outside its first box of 126,450 equations widened
+  401 sectors from dots 0 to 2, a box of 2,891,625 equations that took
+  968 s to eliminate, and its 20 rank-3 outliers' rectangles grew from
+  6,283 seeds to 157,160, an extension of 6,826,775 equations, which
+  declined; the outliers then went to a level loop that did not converge
+  in the hour. Counted together (2,891,625 + 3,929,000 > 3 M), the widening
+  is refused, the leaf rectangles below take 416,925 equations, and the
+  envelope reduced all 20 outliers in 605 s at 8 workers with a peak of
+  4.43 GB (Diag E11). The line then reads `envelope not widened from dots
+  <= D, rank <= R: the next box has E equations and the rank outliers'
+  rectangles at its bounds X more, T in all, above max_equations = M; ...`,
+  and a taken widening's line ends `; the rank outliers' rectangles at its
+  bounds X more, T in all` (test
+  `a_widening_that_would_crowd_out_the_outliers_extension_is_refused`). A
+  box without outliers widens as before;
+* a `per_sector` box whose widening is above `max_equations` (or refused
+  for its rank outliers, above) takes leaf rectangles beside it instead
+  (E6.4a, `leaf_rectangles`), its bounds kept.
   Each leaf outside the box or on its face gets a rectangle in its sector
   and their subsectors that reaches one dot (rank) beyond the leaf on an
   axis where it lies outside or on a face, as the widening does, and on the
