@@ -3752,9 +3752,10 @@ fn gb(bytes: f64) -> f64 {
 /// [`MEASURED_PROBE_FLOOR`]), the reconstruction's passes are priced at
 /// their measured rate ([`PassPrice::measured`]) instead of
 /// [`Cost::pass_price`]; and when the fit's other work holds most of the
-/// envelopes' helper threads ([`Cost::saturated`], from
-/// [`available_threads`]), the passes are priced on the threads free and
-/// the limit is a waiting sample's latency (E7.3). So a box near
+/// envelopes' helper threads ([`available_threads`]) and keeps most of its
+/// cores busy ([`cpu_free_threads`], E11) ([`Cost::saturated`]), the passes
+/// are priced on the threads free and the limit is a waiting sample's
+/// latency (E7.3). So a box near
 /// its limit may decide differently from run to run. The runtime safety
 /// nets are not deterministic either:
 /// the wall-clock budget of a taken reconstruction (`3F + 60 s`, [`Budget`])
@@ -3771,6 +3772,10 @@ struct Cost {
     /// be fewer: its passes then run longer than priced, by at most this many
     /// workers over those, and the wall-clock budget bounds the overrun.
     pass_cores: f64,
+    /// Those structural workers, at most the fit's: [`Cost::contended`]
+    /// prices the passes again once the CPU reading says whether the fit is
+    /// saturated.
+    pass_workers: usize,
     /// The exact replay of the structural pivots (on [`EFFICIENCY`] of the
     /// fit's workers, its work weighed by [`Cost::depth_factor`]) and the
     /// insertion of their rules.
@@ -3795,7 +3800,9 @@ struct Cost {
     workers: usize,
     /// The threads the fit's other work leaves free by the CPU it uses
     /// ([`cpu_free_threads`], E9a, Fix A), when measured: the exact replay's
-    /// latency is priced on at most these ([`Cost::contended`]).
+    /// latency is priced on at most these ([`Cost::contended`]), and the fit
+    /// is saturated only if these are fewer than half its workers too (E11,
+    /// [`Cost::saturated`]).
     cpu_free: Option<usize>,
     /// The exact replay's CPU seconds (its work weighed by its depths) and
     /// its insertion's wall seconds.
@@ -3880,10 +3887,9 @@ impl Cost {
         let exact_build = weighed / cores(workers) + insert;
         let exact_latency = weighed / cores(available) + insert;
         let exact_bytes = state_bytes as f64 + structural_terms as f64 * EXACT_BYTES_PER_TERM;
-        let saturated = Self::saturates(available, workers);
-        let pass_workers = if saturated { pass_workers.min(available) } else { pass_workers };
-        Cost {
-            pass_cores: cores(pass_workers.min(workers)),
+        let mut cost = Cost {
+            pass_cores: 1.0,
+            pass_workers: pass_workers.min(workers),
             exact_build,
             exact_latency,
             structural_terms: structural_terms as f64,
@@ -3897,24 +3903,38 @@ impl Cost {
             insert,
             depths,
             depth_factor,
-        }
+        };
+        cost.pass_cores = cost.priced_pass_cores();
+        cost
+    }
+
+    /// [`EFFICIENCY`] of the threads the passes are priced on: the
+    /// structural workers, at most the threads free when the fit is
+    /// saturated ([`Cost::saturated`]).
+    fn priced_pass_cores(&self) -> f64 {
+        let threads = if self.saturated() { self.pass_workers.min(self.available) } else { self.pass_workers };
+        (threads.max(1) as f64 * EFFICIENCY).max(1.0)
     }
 
     /// The fit's other work leaves `cpu_free` threads free by the CPU it
     /// uses (E9a, Fix A): the exact replay a waiting sample would wait for
     /// runs on at most these ([`Cost::exact_latency`], its watch's budget
-    /// and a saturated fit's limit). Whether the fit is saturated stays the
-    /// envelopes' helper count's: a fit whose samples are busy with their
-    /// own flows will wait on a shared box as soon as they reach it, and the
-    /// reconstruction then gets their threads (D0434's 105-master box, E8a:
-    /// its passes ran on about 2.9 cores while the samples had work, and the
-    /// samples all parked behind the box within minutes).
+    /// and a saturated fit's limit). The fit is saturated only if the CPU
+    /// leaves fewer than half its workers free as well as the helper count
+    /// (E11, [`Cost::saturated`]), and its passes are priced again
+    /// accordingly. A fit whose samples are busy with their own flows while
+    /// the helper count has threads free stays unsaturated: its samples will
+    /// wait on a shared box as soon as they reach it, and the reconstruction
+    /// then gets their threads (D0434's 105-master box, E8a: its passes ran
+    /// on about 2.9 cores while the samples had work, and the samples all
+    /// parked behind the box within minutes).
     fn contended(&mut self, cpu_free: Option<usize>) {
         let Some(free) = cpu_free else { return };
         let free = free.clamp(1, self.workers);
         self.cpu_free = Some(free);
         let threads = self.available.min(free);
         self.exact_latency = self.exact_cpu / (threads as f64 * EFFICIENCY).max(1.0) + self.insert;
+        self.pass_cores = self.priced_pass_cores();
     }
 
     /// The threads free, for the stage lines.
@@ -3923,6 +3943,10 @@ impl Cost {
             Some(free) if free < self.available => {
                 format!("{} threads free ({free} by the CPU the fit's other work leaves)", self.available)
             }
+            Some(free) if Self::saturates(self.available, self.workers) && !self.saturated() => format!(
+                "{} threads free ({free} by the CPU the fit's other work leaves: the helpers held are mostly idle, so not saturated)",
+                self.available
+            ),
             _ => format!("{} threads free", self.available),
         }
     }
@@ -3945,9 +3969,19 @@ impl Cost {
         2 * available < workers
     }
 
-    /// Whether the fit's helper threads are mostly taken ([`Cost::saturates`]).
+    /// Whether the fit's helper threads are mostly taken ([`Cost::saturates`])
+    /// and, where the CPU was measured ([`Cost::contended`]), its cores are
+    /// mostly busy too (E11). A helper slot is held for as long as the call
+    /// that took it runs, also while its thread waits: D0434's 1,163-target
+    /// boundary call (E10, `a4c5ad3f85da`) saw "1 of 16 threads free" while
+    /// the process ran on 4 to 12 cores, behind samples parked on shared
+    /// boxes; its saturated limit of 104 s declined a 208 s F_p, and the
+    /// exact rules' first sample replay then took 1,197 s (e9-merged, with
+    /// 16 threads free, took the F_p in 214 s). Unmeasured, the helper count
+    /// alone decides, as before.
     fn saturated(&self) -> bool {
         Self::saturates(self.available, self.workers)
+            && self.cpu_free.is_none_or(|free| Self::saturates(free, self.workers))
     }
 
     /// The downstream replays the reconstruction saves: the symbolic graph
@@ -9375,6 +9409,123 @@ mod tests {
         let workers = 8.min(threads);
         let note = format!("; {workers} workers, {workers} threads free (2 by the CPU the fit's other work leaves)");
         assert!(busy.stages.iter().any(|s| s.contains(&note)), "{note}: {:?}", busy.stages);
+    }
+
+    /// E11: helper slots held while the CPU is mostly idle (samples parked
+    /// on shared boxes) do not saturate the fit; helper slots held and cores
+    /// genuinely busy still do. D0434's 1,163-target boundary call (E10,
+    /// `a4c5ad3f85da`): 988 targets of its box onto 221 leaves, a formation
+    /// of 55,182 rows over 36 depths and 3,641,961 work, 206,635 structural
+    /// terms and about 730 s of downstream replays; it saw 1 of 16 threads
+    /// free by the helper count while the process ran on 4 to 12 cores, and
+    /// its saturated limit of 104 s declined an F_p estimate of 208 s (the
+    /// exact rules' first sample replay then took 1,197 s). Its total limit
+    /// is about 736 s.
+    #[test]
+    fn parked_helper_slots_do_not_saturate_a_fit_whose_cores_are_idle() {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        let (work, depths, terms) = (3_641_961u64, 36usize, 206_635usize);
+        let (leaves, slots) = (221usize, 12_502.0 * 988.0 / 256.0);
+        let estimate = 208.0;
+        let on_helpers = |available: usize, cpu_free: Option<usize>| {
+            let mut cost = Cost::new(16, 16, available, work, depths, terms, 200_000_000, 28_000_000_000);
+            cost.contended(cpu_free);
+            cost
+        };
+        let free = on_helpers(16, None);
+        let total = free.limit(leaves, slots);
+        assert!((700.0..760.0).contains(&total), "{total}");
+        assert!(close(total, free.exact_build + free.downstream(leaves, slots)));
+        // Unmeasured, the helper count alone decides, as before: saturated,
+        // a waiting sample's latency of about 104 s, the F_p declined.
+        let unmeasured = on_helpers(1, None);
+        assert!(unmeasured.saturated());
+        let latency = unmeasured.limit(leaves, slots);
+        assert!((95.0..115.0).contains(&latency) && estimate > latency, "{latency}");
+        // Parked: one helper free, but half the workers or more free by the
+        // CPU. Not saturated: the total limit, which takes the F_p.
+        for idle in [8, 11, 12, 16] {
+            let parked = on_helpers(1, Some(idle));
+            assert!(!parked.saturated(), "{idle}");
+            assert!(close(parked.limit(leaves, slots), total) && estimate <= parked.limit(leaves, slots), "{idle}");
+            let reason = parked.limit_reason(leaves, slots);
+            assert!(!reason.contains("latency"), "{reason}");
+            assert_eq!(
+                parked.threads_note(),
+                format!(
+                    "1 threads free ({idle} by the CPU the fit's other work leaves: the helpers held are mostly idle, so not saturated)"
+                )
+            );
+            // The exact replay's own helpers still come from the held count:
+            // its latency (the watch's budget) stays on the one thread free.
+            assert!(close(parked.exact_latency, unmeasured.exact_latency), "{idle}");
+            // Its passes are priced on the structural workers, as a free
+            // fit's.
+            let pass = |cost: &Cost| cost.pass_price(1e9, 1e8, 100).of(1.0);
+            assert!(close(pass(&parked), pass(&free)) && pass(&unmeasured) > pass(&free), "{idle}");
+        }
+        // Genuinely busy: fewer than half the workers free by the CPU as
+        // well. Saturated, the latency limit and its decline stand.
+        for busy in [1, 4, 7] {
+            let saturated = on_helpers(1, Some(busy));
+            assert!(saturated.saturated(), "{busy}");
+            assert!(close(saturated.limit(leaves, slots), latency) && estimate > saturated.limit(leaves, slots), "{busy}");
+            let reason = saturated.limit_reason(leaves, slots);
+            assert!(reason.contains("a waiting sample's latency on 1 of 16 threads free"), "{reason}");
+            assert_eq!(saturated.threads_note(), "1 threads free");
+            let pass = |cost: &Cost| cost.pass_price(1e9, 1e8, 100).of(1.0);
+            assert!(close(pass(&saturated), pass(&unmeasured)), "{busy}");
+        }
+        // Half the helpers free or more is never saturated, however busy the
+        // CPU (E9a: the samples park behind a shared box within minutes).
+        let contended = on_helpers(8, Some(1));
+        assert!(!contended.saturated() && close(contended.limit(leaves, slots), total));
+        // From the CPU reading: 4.5 cores busy of 16 leaves 11 free (parked),
+        // 12.5 cores busy leaves 3 (busy).
+        let threads = super::super::helper_cap() + 1;
+        if threads >= 16 {
+            for (others, saturated) in [(threads as f64 - 11.5, false), (threads as f64 - 3.5, true)] {
+                super::super::TEST_CPU_BUSY.set(Some(others));
+                let cost = on_helpers(1, cpu_free_threads(16));
+                super::super::TEST_CPU_BUSY.set(None);
+                assert_eq!(cost.saturated(), saturated, "{others}");
+            }
+        }
+    }
+
+    /// E11, end to end: a probe whose fit holds most helper slots names the
+    /// CPU it leaves, and is limited by a waiting sample's latency only when
+    /// the CPU is mostly busy too; both reconstruct the same rules.
+    #[test]
+    fn a_probe_beside_parked_helpers_is_not_limited_by_a_waiting_samples_latency() {
+        let family = sunrise(Some(symbol!("reconstruct::eta")));
+        let exact = run(&family, Mode::Off, None, None).reduction.unwrap();
+        let threads = super::super::helper_cap() + 1;
+        if threads < 8 {
+            return;
+        }
+        let probe_of = |others: f64| {
+            TEST_WORKERS.set(Some(8));
+            TEST_FREE_HELPERS.set(Some(2));
+            super::super::TEST_CPU_BUSY.set(Some(threads as f64 - others));
+            let outcome = run(&family, Mode::Force, None, None);
+            super::super::TEST_CPU_BUSY.set(None);
+            TEST_FREE_HELPERS.set(None);
+            TEST_WORKERS.set(None);
+            assert!(reconstructed(&outcome.stages), "{:?}", outcome.stages);
+            assert_alike(&exact, outcome.reduction.as_ref().unwrap());
+            let probe = outcome.stages.iter().find(|s| s.contains("F_p reconstruction probe:")).expect("a probe").clone();
+            (outcome.stages, probe)
+        };
+        // 6 of 8 threads free by the CPU: the helpers held are idle.
+        let (stages, probe) = probe_of(6.0);
+        let note = "; 8 workers, 3 threads free (6 by the CPU the fit's other work leaves: the helpers held are mostly idle, so not saturated)";
+        assert!(stages.iter().any(|s| s.contains(note)), "{stages:?}");
+        assert!(!probe.contains("a waiting sample's latency"), "{probe}");
+        // 2 of 8 free by the CPU: genuinely busy, saturated as before.
+        let (stages, probe) = probe_of(2.0);
+        assert!(stages.iter().any(|s| s.contains("; 8 workers, 3 threads free (2 by the CPU the fit's other work leaves)")), "{stages:?}");
+        assert!(probe.contains("a waiting sample's latency on 3 of 8 threads free"), "{probe}");
     }
 
     /// E9a (Fix B): the passes run at once follow the cores a pass that ran

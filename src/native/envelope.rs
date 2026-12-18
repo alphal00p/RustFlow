@@ -1091,7 +1091,11 @@ fn helper_cap() -> usize {
 /// envelopes' helper count ([`free_helpers`]) sees only their own
 /// reservations, so it told D0434's 105-master box (E8a) "16 threads free"
 /// while the fit's sample workers kept about 11.5 cores busy and the box's
-/// passes got about 2.9. `None` where the threads' run times cannot be read
+/// passes got about 2.9. Nor does it see whether the threads holding its
+/// slots run: the F_p reconstruction calls a fit saturated only when both
+/// leave fewer than half its workers free (E11), since D0434's 1,163-target
+/// boundary call (E10) saw one slot of 16 free while the process ran on 4
+/// to 12 cores. `None` where the threads' run times cannot be read
 /// (not Linux), or in the tests unless [`TEST_CPU_BUSY`] gives the other
 /// work's cores.
 pub(super) fn cpu_free_threads(workers: usize) -> Option<usize> {
@@ -1195,7 +1199,8 @@ mod cpu_meter {
 /// The helper threads a call with `workers` workers would find free in
 /// [`HELPERS`] now (a hint: no reservation), within the same bounds as
 /// [`Reserved::take`]. The F_p reconstruction prices its passes on them
-/// when the fit's other work holds most of them (E7.3).
+/// when the fit's other work holds most of them (E7.3) and keeps most of
+/// its cores busy ([`cpu_free_threads`], E11).
 pub(super) fn free_helpers(workers: usize) -> usize {
     let (count, cap) = {
         #[cfg(test)]

@@ -753,9 +753,9 @@ the three below is an invalid-input error.
   guards. Two readings do: the price of a pass is the probe's measured
   rate once it has timed two passes of at least 0.02 s a full pass and
   0.05 s together (below), and the threads free in the envelopes' shared
-  helper bound when it starts decide whether the fit is saturated (below),
-  so such a box can decide differently from run to run when its estimate
-  is near its limit. Two safety nets act at run time and are not
+  helper bound and by the CPU the fit's other work uses when it starts
+  decide whether the fit is saturated (below), so such a box can decide
+  differently from run to run when its estimate is near its limit. Two safety nets act at run time and are not
   deterministic either: a taken reconstruction declines once it has
   run `3F + 60 s` by the wall clock, and its workers and samples are
   admitted against the process's resident memory (fewer workers, or a
@@ -884,8 +884,9 @@ the three below is an invalid-input error.
     and 800 bytes per structural term) exceeds 85% of the memory ceiling,
     the limit is `X + R` within 1,800 s and 7,200 s instead. When the fit is
     saturated (E7.3: fewer than half its workers' threads free, the
-    caller's and the free helpers of the envelopes' shared bound), the limit
-    is the latency of a sample waiting on the box instead, `X_a + R / 16`,
+    caller's and the free helpers of the envelopes' shared bound; E11: and
+    fewer than half free by the CPU the fit's other work uses, below), the
+    limit is the latency of a sample waiting on the box instead, `X_a + R / 16`,
     with `X_a` the exact replay on the `a` threads free (`c = 0.7 x a`, at
     least one core; E9a, Fix A: `a` at most the threads the fit's other work
     leaves by the CPU it uses, below): the
@@ -931,9 +932,19 @@ the three below is an invalid-input error.
     thread of it ran on over 25 ms (`/proc/self/task/*/schedstat`, a
     reading up to 1 s old reused) bound the threads of `X_a` (the exact
     replay's latency, its watch's budget and a saturated fit's limit).
-    Whether the fit is saturated stays the helper count's: busy samples
-    park behind a shared box within minutes, and the reconstruction then
-    has their threads;
+    A fit whose helper count has half its threads free or more is not
+    saturated however busy its CPU: busy samples park behind a shared box
+    within minutes, and the reconstruction then has their threads. Since
+    E11, neither is a fit whose helper slots are mostly held while its CPU
+    leaves half its workers free or more: a slot stays held while the call
+    that took it waits, and D0434's 1,163-target boundary call (E10) saw
+    "1 of 16 threads free" while the process ran on 4 to 12 cores behind
+    parked samples, so its saturated limit of 104 s declined an F_p
+    estimate of 208 s, and the exact rules' first sample replay then took
+    1,197 s. Such a fit's passes are priced on the structural workers and
+    its limit is the total one; the exact replay's latency (its watch's
+    budget) stays on the helpers free, from which its own helpers come.
+    Unmeasured (not Linux), the helper count alone decides;
   * a rank-1 copy or rank-first box declined on its price (E9a, Fix F: an
     estimate over its limit, a Thiele cap, an exact replay that would not
     fit or ran over its budget) leaves no dot check box of at least its
