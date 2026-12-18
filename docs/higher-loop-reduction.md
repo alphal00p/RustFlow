@@ -558,6 +558,16 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   its own bounds, so the bounds do not grow from call to call. A larger box
   only enlarges the box a call reduces over: its reductions are exact, its
   leaves those of that box.
+  A kept box of at least twice the equations of the call's own box
+  (`kept::OVERSIZED`) is declined when it has at least the pivots of a box
+  whose targets the F_p reconstruction may take (`MIN_STRUCTURAL`, none with
+  the reconstruction `off`): every reconstruction pass forms the targets over
+  the box the call gets, so a larger box costs it on every pass to save the
+  one elimination of the call's own (`envelope: declined a box kept from an
+  earlier call ...`). D0434's boundary family took round 0's 1,249,275-row
+  box in its derivative round, whose own box has 458,120 equations: 671 s of
+  F_p over 236 M formation work a pass, against 235 s over 60 M on its own
+  box, which takes 16 s to eliminate.
 
 In any echelon form with distinct leads, the leads are the leading columns of
 the row space in the fixed column order, which are unique. So the leaves and

@@ -3923,6 +3923,9 @@ pub(super) mod kept {
     /// The most dots a kept box may hold above a call's own bound in one of
     /// its sectors, at that sector's rank bound, and still be taken ([`take`]).
     pub(crate) const RAISED_DOTS: usize = 2;
+    /// A kept box of this many times a call's own box's equations or more is
+    /// declined where the F_p reconstruction may pass over it ([`oversized`]).
+    pub(crate) const OVERSIZED: u128 = 2;
 
     /// The kept boxes' byte bound for a fit with the memory budget `budget`:
     /// [`KEPT_BYTES`], or half a budget the request or environment set if
@@ -4073,6 +4076,20 @@ pub(super) mod kept {
         })
     }
 
+    /// Whether a kept box of `rows` rows and `pivots` pivots is too large for
+    /// a call whose own box has `own` equations (E10, D0434): at least
+    /// [`OVERSIZED`] times them, with at least `priced` pivots, the fewest of
+    /// a box whose targets the F_p reconstruction may take
+    /// (`reconstruct::kept_box_pivots`). Each of a reconstruction's passes
+    /// forms what the targets need over the box the call gets, so a larger
+    /// box costs it on every pass, against the one elimination of its own
+    /// box it saves: D0434's family round 1 extended round 0's 1,249,275-row
+    /// box (236 M formation work a pass, 671 s of F_p) where its own box of
+    /// 458,120 equations (60 M a pass, 235 s) took 16 s to eliminate.
+    pub(super) fn oversized(rows: usize, pivots: usize, own: u128, priced: usize) -> bool {
+        pivots >= priced && rows as u128 >= OVERSIZED.saturating_mul(own)
+    }
+
     /// Whether a call with the bound `call` in a sector may take a kept box
     /// holding `kept` there: within it, or at the same rank bound with at
     /// most [`RAISED_DOTS`] more dots.
@@ -4094,17 +4111,18 @@ pub(super) mod kept {
     /// add (Review E3 L5), and a box is taken again only by a call within
     /// [`RAISED_DOTS`] of it: bounds do not creep from call to call.
     /// The box comes with the rank-first state it was kept with
-    /// ([`RankFirst`]), if any. `admit` may refuse a box by its sectors and
-    /// bounds (one that would raise the call's box above `max_equations` or
-    /// raise a rank bound, say); it runs outside the store's lock (Review E3
-    /// L4), largest box first, and a refused box stays kept.
+    /// ([`RankFirst`]), if any. `admit` may refuse a box by its sectors,
+    /// bounds, rows and pivots (one that would raise the call's box above
+    /// `max_equations` or raise a rank bound, or one [`oversized`] for it,
+    /// say); it runs outside the store's lock (Review E3 L4), largest box
+    /// first, and a refused box stays kept.
     #[allow(clippy::type_complexity)]
     pub(super) fn take<const N: usize>(
         family: &[u8; 32],
         sectors: &[[bool; N]],
         budgets: &Budgets,
         orders: &HashMap<[bool; N], IntegralOrder<N>>,
-        admit: impl Fn(&[[bool; N]], &Budgets) -> bool,
+        admit: impl Fn(&[[bool; N]], &Budgets, usize, usize) -> bool,
     ) -> Option<(IncrementalEnvelope<N>, Vec<[bool; N]>, Budgets, Option<RankFirst<N>>)> {
         let fits = |kept: &Kept<N>| {
             kept.sectors.iter().zip(&kept.budgets).all(|(sector, bound)| {
@@ -4117,19 +4135,19 @@ pub(super) mod kept {
         let free = |kept: &Kept<N>| Arc::strong_count(&kept.state) == 1;
         // The boxes the call may take by their family, sectors, bounds and
         // orders, largest first: the cheap tests, under the lock.
-        let mut candidates: Vec<(usize, u64, Vec<[bool; N]>, Budgets)> = with(|_, entries| {
+        let mut candidates: Vec<(usize, u64, Vec<[bool; N]>, Budgets, usize)> = with(|_, entries| {
             entries
                 .iter()
                 .filter_map(|entry| {
                     let kept = entry.kept.downcast_ref::<Kept<N>>()?;
                     (&kept.family == family && free(kept) && fits(kept) && same_orders(&kept.state, orders))
-                        .then(|| (kept.state.rows, entry.id, kept.sectors.clone(), kept.budgets.clone()))
+                        .then(|| (kept.state.rows, entry.id, kept.sectors.clone(), kept.budgets.clone(), kept.state.table.count))
                 })
                 .collect()
         });
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        for (_, id, old_sectors, old_budgets) in candidates {
-            if !admit(&old_sectors, &old_budgets) {
+        for (rows, id, old_sectors, old_budgets, pivots) in candidates {
+            if !admit(&old_sectors, &old_budgets, rows, pivots) {
                 continue;
             }
             // Taken if no other call took it meanwhile.
@@ -5138,12 +5156,34 @@ pub(super) fn reduce<const N: usize>(
     // call (along the routes too): [`kept::takes`] admits no higher rank
     // bound, and this checks it in release builds as well (Review E3 L3),
     // leaving such a box kept rather than building rank boxes from it.
-    let fits = |old_sectors: &[[bool; N]], old_budgets: &Budgets| {
+    // Nor is one [`kept::oversized`] for this call's own box (E10, D0434): at
+    // least twice its equations, of a size the F_p reconstruction may take,
+    // whose passes would form the targets over the larger box's rows to save
+    // the elimination of this call's own; it stays kept, and the call says
+    // so (the first such box, the largest).
+    let own_equations = seed_count(sectors, &budgets, &seeded) * templates;
+    let priced_pivots = reconstruct::kept_box_pivots();
+    let declined_kept: std::cell::Cell<Option<(usize, usize)>> = std::cell::Cell::new(None);
+    let fits = |old_sectors: &[[bool; N]], old_budgets: &Budgets, rows: usize, pivots: usize| {
         let raised = raise(&budgets, old_sectors, old_budgets);
-        raised.iter().zip(&budgets).all(|(raised, own)| raised.1 == own.1)
-            && seed_count(sectors, &raised, &seeded) * templates <= options.max_equations as u128
+        let admitted = raised.iter().zip(&budgets).all(|(raised, own)| raised.1 == own.1)
+            && seed_count(sectors, &raised, &seeded) * templates <= options.max_equations as u128;
+        if admitted && kept::oversized(rows, pivots, own_equations, priced_pivots) {
+            if declined_kept.get().is_none() {
+                declined_kept.set(Some((rows, pivots)));
+            }
+            return false;
+        }
+        admitted
     };
-    if per_sector && let Some((state, old_sectors, old_budgets, rank_first)) = kept::take::<N>(&family, sectors, &budgets, orders, fits) {
+    let taken = if per_sector { kept::take::<N>(&family, sectors, &budgets, orders, fits) } else { None };
+    if let Some((rows, pivots)) = declined_kept.get() {
+        emit(format!(
+            "envelope: declined a box kept from an earlier call ({rows} rows, {pivots} pivots): at least {}x this call's own box of {own_equations} equations, whose formation the F_p reconstruction would pass over instead",
+            kept::OVERSIZED
+        ))?;
+    }
+    if let Some((state, old_sectors, old_budgets, rank_first)) = taken {
         let mut held = vec![None; sectors.len()];
         let raised = raise(&budgets, &old_sectors, &old_budgets);
         let (mut more, mut most) = (0usize, 0usize);
@@ -7862,7 +7902,7 @@ mod tests {
             assert!(kept::find::<4>(&fam(201), &[[true, false, false, false]], &vec![(1, 0)], &HashMap::new()).is_none());
             // Review W B1: a sector ordered differently never matches.
             assert!(kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted).is_none());
-            let any = |_: &[[bool; 3]], _: &Budgets| true;
+            let any = |_: &[[bool; 3]], _: &Budgets, _: usize, _: usize| true;
             assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &permuted, any).is_none());
             assert!(kept::take::<3>(&fam(202), &[s1, s2], &vec![(1, 0), (1, 0)], &permuted, any).is_none());
             let held = kept::find::<3>(&fam(201), &[s1, s2], &vec![(1, 0), (1, 0)], &orders).expect("same box");
@@ -7875,7 +7915,7 @@ mod tests {
             // A sector the call lacks: not taken.
             assert!(kept::take::<3>(&fam(201), &[s2, s3], &vec![(2, 0), (2, 0)], &orders, any).is_none());
             // Refused by the call (its box would exceed `max_equations`, say).
-            assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders, |_, _| false).is_none());
+            assert!(kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(2, 0), (2, 0), (2, 0)], &orders, |_, _, _, _| false).is_none());
             // More dots at the same rank bound, up to `RAISED_DOTS`: taken, with
             // the box's own bounds.
             let (state, sectors, budgets, rank_first) = kept::take::<3>(&fam(201), &[s1, s2, s3], &vec![(0, 0), (2, 0), (2, 0)], &orders, any)
@@ -7920,7 +7960,7 @@ mod tests {
             kept::store(fam(207), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(90), None, cap);
             kept::store(fam(207), vec![s1, s2], vec![(0, 0), (1, 0)], true, mk(80), None, cap);
             let seen = Mutex::new(Vec::new());
-            let refuse_larger = |_: &[[bool; 3]], b: &Budgets| {
+            let refuse_larger = |_: &[[bool; 3]], b: &Budgets, _: usize, _: usize| {
                 seen.lock().unwrap().push(b.clone());
                 b[0] != (1, 0)
             };
@@ -7928,7 +7968,47 @@ mod tests {
             assert_eq!(taken.map(|t| t.0.rows), Some(80));
             assert_eq!(*seen.lock().unwrap(), vec![vec![(1, 0), (1, 0)], vec![(0, 0), (1, 0)]]);
             assert_eq!(kept::take::<3>(&fam(207), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).map(|t| t.0.rows), Some(90));
+            // E10 (D0434): `admit` sees each box's rows and pivots; one
+            // `oversized` for the call's own box of 100 equations (here at any
+            // pivots) is declined and stays kept, and the smaller is taken.
+            kept::store(fam(208), vec![s1, s2], vec![(1, 0), (1, 0)], true, mk(400), None, cap);
+            kept::store(fam(208), vec![s1, s2], vec![(0, 0), (1, 0)], true, mk(150), None, cap);
+            let sizes = Mutex::new(Vec::new());
+            let decline = |_: &[[bool; 3]], _: &Budgets, rows: usize, pivots: usize| {
+                sizes.lock().unwrap().push((rows, pivots));
+                !kept::oversized(rows, pivots, 100, 0)
+            };
+            let taken = kept::take::<3>(&fam(208), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, decline);
+            assert_eq!(taken.map(|t| t.0.rows), Some(150));
+            assert_eq!(*sizes.lock().unwrap(), vec![(400, 0), (150, 0)]);
+            assert_eq!(kept::take::<3>(&fam(208), &[s1, s2], &vec![(1, 0), (1, 0)], &orders, any).map(|t| t.0.rows), Some(400));
         });
+    }
+
+    /// E10 (D0434): a kept box is [`kept::oversized`] for a call's own box at
+    /// [`kept::OVERSIZED`] times its equations or more, and only with the
+    /// pivots of a box whose targets the F_p reconstruction may take
+    /// ([`reconstruct::kept_box_pivots`]: none with it `off`).
+    #[test]
+    fn an_oversized_kept_box_is_one_the_reconstruction_would_pass_over() {
+        let priced = reconstruct::MIN_STRUCTURAL;
+        assert!(kept::oversized(200, priced, 100, priced));
+        assert!(!kept::oversized(199, priced, 100, priced));
+        assert!(!kept::oversized(10_000, priced - 1, 100, priced));
+        // D0434's family round 1 (e9-merged): round 0's box of 1,249,275 rows
+        // and 964,639 pivots against its own of 458,120 equations.
+        assert!(kept::oversized(1_249_275, 964_639, 458_120, priced));
+        assert!(!kept::oversized(1_249_275, 964_639, 458_120, usize::MAX));
+        assert!(!kept::oversized(1_249_275, 964_639, 700_000, priced));
+        for (mode, pivots) in [
+            (reconstruct::Mode::Auto, priced),
+            (reconstruct::Mode::Force, priced),
+            (reconstruct::Mode::Off, usize::MAX),
+        ] {
+            reconstruct::TEST_MODE.set(Some(mode));
+            assert_eq!(reconstruct::kept_box_pivots(), pivots);
+        }
+        reconstruct::TEST_MODE.set(None);
     }
 
     /// Review E1 (E3): five alternating `per_sector` + `masters` calls on
@@ -11388,6 +11468,51 @@ mod tests {
         for round in [&first, &second] {
             assert!(round.stored.iter().all(|s| s.seeds == s.distinct), "{:?}", round.stored);
         }
+    }
+
+    /// E10 (D0434): a smaller call after a larger one in a store of the
+    /// test's own. Where the F_p reconstruction may take boxes of the larger
+    /// box's pivots (here every box, [`reconstruct::TEST_KEPT_BOX_PIVOTS`]),
+    /// the larger kept box, at least twice the smaller call's own box, is
+    /// declined: the call builds its own box, says so, and reduces as the
+    /// closure does; the box stays kept, and the same call with the
+    /// reconstruction's threshold for these small boxes extends it.
+    #[test]
+    fn an_oversized_kept_box_is_declined_where_the_reconstruction_would_pass_over_it() {
+        use crate::Integral;
+        let gram = vec![vec![Atom::num(7)]];
+        let mut family = level_sunrise();
+        family.propagators[2] = crate::Propagator::quadratic(&[1, 1], &[-1], Atom::num(29), &gram).unwrap();
+        family.name = "envelope_oversized_kept_sunrise".into();
+        let large = [Integral(vec![3, 2, 1, 0, 0]), Integral(vec![2, 2, 2, 0, 0])];
+        let small = [Integral(vec![2, 1, 1, 0, 0])];
+        let options = EnvelopeOptions {
+            dots: 0,
+            rank: 0,
+            widenings: 0,
+            max_equations: 3_000_000,
+            masters: true,
+            per_sector: true,
+            ..Default::default()
+        };
+        let epsilon = Rational::from((1, 3709));
+        let extending = |stages: &[String]| stages.iter().any(|s| s.starts_with("envelope: extending a box kept from an earlier call ("));
+        let declining = |stages: &[String]| {
+            stages.iter().find(|s| s.starts_with("envelope: declined a box kept from an earlier call (")).cloned()
+        };
+        let (first, declined, extended) = kept::private(|| {
+            let first = closure_round_options(&family, &large, &epsilon, options.clone());
+            reconstruct::TEST_KEPT_BOX_PIVOTS.set(Some(0));
+            let declined = closure_round_options(&family, &small, &epsilon, options.clone());
+            reconstruct::TEST_KEPT_BOX_PIVOTS.set(None);
+            let extended = closure_round_options(&family, &small, &epsilon, options.clone());
+            (first, declined, extended)
+        });
+        let line = declining(&declined.stages).unwrap_or_else(|| panic!("{:?} then {:?}", first.stages, declined.stages));
+        assert!(line.contains("at least 2x this call's own box of "), "{line}");
+        assert!(!extending(&declined.stages), "{:?}", declined.stages);
+        assert!(extending(&extended.stages), "{:?}", extended.stages);
+        assert!(declining(&extended.stages).is_none(), "{:?}", extended.stages);
     }
 
     /// `D0434::part0`'s rank outlier: one rank-4 target of 711 raises its

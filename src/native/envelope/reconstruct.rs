@@ -312,6 +312,9 @@ thread_local! {
     pub(super) static TEST_EXACT_BUDGET: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
     /// No box is small ([`small_box`]) on this thread.
     pub(super) static TEST_NOT_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The fewest pivots of a kept box the reconstruction may pass over
+    /// ([`kept_box_pivots`]) on this thread.
+    pub(super) static TEST_KEPT_BOX_PIVOTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Exact replays (`exact_pivots`) this thread's envelopes ran.
     pub(super) static EXACT_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The formation's inline bound ([`INLINE_WORK`]) on this thread.
@@ -552,6 +555,25 @@ fn mode() -> Result<Mode> {
         return Ok(mode);
     }
     parse_mode(std::env::var(MODE_VARIABLE).ok().as_deref())
+}
+
+/// The fewest pivots of a box whose targets the F_p reconstruction may take
+/// rather than the exact replay ([`MIN_STRUCTURAL`]: a box below it and
+/// [`MIN_WORK`] goes to the exact replay unpriced, [`small_box`]), and none
+/// (`usize::MAX`) with the reconstruction `off` or its switch invalid. A
+/// call declines a kept box of at least this many pivots that is much larger
+/// than its own box (E10, D0434; `envelope::kept::oversized`): a
+/// reconstruction passes over the whole formation of the box it gets, which a
+/// larger box's rows lengthen, to save only a smaller box's elimination.
+pub(super) fn kept_box_pivots() -> usize {
+    #[cfg(test)]
+    if let Some(pivots) = TEST_KEPT_BOX_PIVOTS.with(std::cell::Cell::get) {
+        return pivots;
+    }
+    match mode() {
+        Ok(Mode::Auto | Mode::Force) => MIN_STRUCTURAL,
+        Ok(Mode::Off) | Err(_) => usize::MAX,
+    }
 }
 
 // ---------------------------------------------------------------------------

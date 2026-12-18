@@ -1266,7 +1266,12 @@ impl RecursiveBoundary<'_> {
         // coordinates start at evenly spread siblings, so cold shared
         // reduction graphs of different families build in parallel. A sibling
         // whose graph another worker is building is deferred while other
-        // siblings remain; only then does this worker wait (and help).
+        // siblings remain; only then does this worker wait (and help). The
+        // siblings are walked heaviest first ([`heaviest_first`], E10 lever
+        // H): the first coordinate starts the family most likely to block
+        // every coordinate at once, the others start spread over the rest.
+        let mut requests = requests;
+        heaviest_first(&mut requests);
         let start = match self.coordinate {
             Some((index, total)) => spread_sibling_offset(index, total, requests.len()),
             None => hashed_sibling_offset(epsilon, requests.len()),
@@ -1387,6 +1392,30 @@ fn walk_siblings<'r, R, T>(
         queue = deferred;
     }
     Ok(out)
+}
+
+/// The structural weight a sibling boundary family is walked by
+/// ([`heaviest_first`]): its loops, the most lines a target of it has
+/// active (positive indices among the physical propagators), its
+/// propagators, then its targets.
+fn sibling_weight(request: &BoundaryRequestFamily) -> (usize, usize, usize, usize) {
+    let family = &request.family;
+    let lines = request
+        .targets
+        .keys()
+        .map(|target| target.0.iter().take(family.physical_propagators).filter(|&&a| a > 0).count())
+        .max()
+        .unwrap_or(0);
+    (family.loops.len(), lines, family.propagators.len(), request.targets.len())
+}
+
+/// Orders sibling boundary families heaviest first by [`sibling_weight`],
+/// ties in their key order (E10, lever H): the coordinate that starts at
+/// the first sibling starts the family most likely to block every
+/// coordinate (D0434's 105-master boundary family beside 332 small ones)
+/// at once. Pure scheduling: the values are stored by key.
+fn heaviest_first(requests: &mut [BoundaryRequestFamily]) {
+    requests.sort_by_cached_key(|request| std::cmp::Reverse(sibling_weight(request)));
 }
 
 /// A deterministic starting sibling for a coordinate without a grid index.
@@ -2268,6 +2297,43 @@ mod arithmetic_guard_tests {
         assert_eq!(few.len(), 5);
         assert_eq!(spread_sibling_offset(3, 1, 52), 0);
         assert_eq!(spread_sibling_offset(3, 16, 1), 0);
+    }
+
+    /// E10 (lever H): sibling families are walked heaviest first by loops,
+    /// then the most lines a target has active, then propagators, then
+    /// targets; equal weights keep their key order.
+    #[test]
+    fn sibling_families_are_walked_heaviest_first() {
+        let family = |name: &str, loops: usize, propagators: usize| {
+            let unit = |j: usize| (0..loops).map(|l| i64::from(l == j % loops)).collect::<Vec<_>>();
+            Arc::new(IntegralFamily {
+                name: name.into(),
+                loops: (0..loops).map(|l| format!("k{l}")).collect(),
+                external: vec![],
+                external_gram: vec![],
+                propagators: (0..propagators)
+                    .map(|j| Propagator::quadratic(&unit(j), &[], Atom::num(j as i64 + 1), &[]).unwrap())
+                    .collect(),
+                physical_propagators: propagators,
+                epsilon: symbol!("sibling_order_tests::eps"),
+                dimension: 4,
+            })
+        };
+        let request = |name: &str, loops: usize, propagators: usize, targets: &[&[i16]]| BoundaryRequestFamily {
+            family: family(name, loops, propagators),
+            targets: targets.iter().enumerate().map(|(k, t)| (Integral(t.to_vec()), format!("{name}{k}"))).collect(),
+        };
+        let mut requests = vec![
+            request("tadpole", 1, 1, &[&[1]]),
+            request("sunrise", 2, 3, &[&[1, 1, 0], &[2, 0, 1]]),
+            request("sunrise_full", 2, 3, &[&[1, 1, 1]]),
+            request("sunrise_more", 2, 3, &[&[1, 0, 1], &[0, 1, 1], &[2, 1, 0]]),
+            request("three_loop", 3, 4, &[&[1, 0, 0, 1]]),
+            request("sunrise_tie", 2, 3, &[&[1, 1, 0], &[0, 2, 1]]),
+        ];
+        heaviest_first(&mut requests);
+        let order: Vec<&str> = requests.iter().map(|r| r.family.name.as_str()).collect();
+        assert_eq!(order, ["three_loop", "sunrise_full", "sunrise_more", "sunrise", "sunrise_tie", "tadpole"]);
     }
 
     #[test]
