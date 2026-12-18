@@ -945,3 +945,212 @@ fn an_analytically_zero_constant_at_the_transport_accuracy_is_zero() -> Result<(
     assert!(p.close(&after.value, &p.i(1), 120));
     Ok(())
 }
+
+/// The basis of the refined-check tests below: the column of exponent -1
+/// puts `entry` (component 0, order 1, logarithm power 0) and `log` (the
+/// same at logarithm power 1, when given) into the `eta^-1` buckets of the
+/// weight `1/eta`.
+fn refined_check_basis(p: Precision, entry: C, log: Option<C>) -> FrobeniusBasis {
+    let mut order_one = vec![vec![entry, p.i(3)]];
+    if let Some(log) = log {
+        order_one.push(vec![log, p.zero()]);
+    }
+    FrobeniusBasis {
+        precision: p,
+        columns: vec![
+            FrobeniusColumn {
+                exponent: Atom::num(-1),
+                coefficients: vec![vec![vec![p.zero(), p.zero()]], order_one, vec![vec![p.zero(), p.i(7)]]],
+            },
+            FrobeniusColumn {
+                exponent: Atom::num(0),
+                coefficients: vec![vec![vec![p.zero(), p.i(1)]], vec![vec![p.zero(), p.zero()]]],
+            },
+        ],
+    }
+}
+
+/// `2^-bits` of summands of size 10^8 at `p`.
+fn refined_check_rounding(p: Precision, bits: u32) -> C {
+    C::new(p.powi(&p.i(2), -i64::from(bits)).re * p.powi(&p.i(10), 8).re, p.real(0))
+}
+
+/// Review E9 L3 (a): the second refinement is built only for a bucket the
+/// first left within the check ceiling. One the first refinement lifted
+/// above it (by more than a factor of two) is a divergence at once; one it
+/// grew as much within the ceiling asks for the second refinement.
+#[test]
+fn a_bucket_the_first_refinement_lifts_above_the_ceiling_never_asks_for_the_second() -> Result<()> {
+    let eta = symbol!("projection_refined_gate_tests::eta");
+    let eps = symbol!("projection_refined_gate_tests::eps");
+    let p = Precision::decimal(150)?;
+    let first = Precision { bits: p.bits + p.bits / 2 };
+    let second = Precision { bits: p.bits + 2 * (p.bits / 2) };
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
+    let constants = [C::new(p.powi(&p.i(10), 7).re, p.real(0)), p.i(1)];
+    let small = |q: Precision, exponent: i64| C::new(q.powi(&q.i(10), exponent).re, q.real(0));
+    // At `p` the bucket is 10^7 10^-60 = 10^-53, within the ceiling of about
+    // 3 10^-43 (50 check digits of the finite part's scale, 3 10^7).
+    let basis = refined_check_basis(p, small(p, -60), None);
+    // The second refinement would settle it.
+    let settled = refined_check_basis(second, small(second, -300), None);
+    let divergent = |limit: &ProjectedLimit| limit.divergences.iter().any(|d| d.bucket == (Rational::from(-1), 0));
+    for (exponent, above) in [(-40, true), (-56, false)] {
+        // The first refinement grows it to 10^7 10^exponent: 10^-33 is
+        // above the ceiling, 10^-49 within it; both by more than two.
+        let grown = refined_check_basis(first, small(first, exponent), None);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let refine = |level: u32| -> Result<&FrobeniusBasis> {
+            asked.borrow_mut().push(level);
+            Ok(if level == 1 { &grown } else { &settled })
+        };
+        let projected = project_limit_terms(
+            &basis,
+            &constants,
+            Some(&constants),
+            &weights,
+            eps,
+            eta,
+            &ahash::HashMap::default(),
+            50,
+            Some(&refine),
+        )?;
+        if above {
+            assert!(divergent(&projected), "{:?}", projected.divergences);
+            assert_eq!(*asked.borrow(), vec![1], "never asks for the second refinement");
+        } else {
+            // Within the ceiling the shrink is judged between the two
+            // refinements, and the second settles it.
+            assert!(projected.divergences.is_empty(), "{:?}", projected.divergences);
+            assert_eq!(*asked.borrow(), vec![1, 2]);
+        }
+    }
+    Ok(())
+}
+
+/// Review E9 L3 (b): a genuine entry `V` below the rounding of the basis at
+/// `p` (which shows its rounding there, about `2^-p` of its summands) is
+/// resolved by the first refinement (`F ~ V`), which changes the bucket by
+/// far more than a factor of two without shrinking it by half its added
+/// bits; the second refinement resolves it again (`G ~ V`), so it did not
+/// shrink between the two refinements and stays a divergence.
+#[test]
+fn a_genuine_entry_below_the_rounding_at_p_stays_a_divergence_on_two_refinements() -> Result<()> {
+    let eta = symbol!("projection_refined_genuine_tests::eta");
+    let eps = symbol!("projection_refined_genuine_tests::eps");
+    let p = Precision::decimal(150)?;
+    let first = Precision { bits: p.bits + p.bits / 2 };
+    let second = Precision { bits: p.bits + 2 * (p.bits / 2) };
+    // `V = 2^-(p + 100)` of the summands: below the rounding at `p`, above
+    // that of either refinement.
+    let genuine = |q: Precision| refined_check_rounding(q, p.bits + 100);
+    let basis = refined_check_basis(p, refined_check_rounding(p, p.bits), None);
+    let once = refined_check_basis(first, genuine(first), None);
+    let twice = refined_check_basis(
+        second,
+        C::new(genuine(second).re * (second.real(1) + second.powi(&second.i(2), -200).re), second.real(0)),
+        None,
+    );
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
+    let constants = [C::new(p.powi(&p.i(10), 7).re, p.real(0)), p.i(1)];
+    let asked = std::cell::RefCell::new(Vec::new());
+    let refine = |level: u32| -> Result<&FrobeniusBasis> {
+        asked.borrow_mut().push(level);
+        Ok(if level == 1 { &once } else { &twice })
+    };
+    let projected = project_limit_terms(
+        &basis,
+        &constants,
+        Some(&constants),
+        &weights,
+        eps,
+        eta,
+        &ahash::HashMap::default(),
+        50,
+        Some(&refine),
+    )?;
+    assert!(
+        projected.divergences.iter().any(|d| d.bucket == (Rational::from(-1), 0)),
+        "{:?}",
+        projected.divergences
+    );
+    assert_eq!(*asked.borrow(), vec![1, 2]);
+    // An analytically zero entry, at each basis's own rounding, is accepted
+    // on the same two refinements' judgement of its shrink.
+    let zero_once = refined_check_basis(first, refined_check_rounding(first, p.bits + 100), None);
+    let zero_twice = refined_check_basis(second, refined_check_rounding(second, second.bits + 100), None);
+    let zero = |level: u32| -> Result<&FrobeniusBasis> { Ok(if level == 1 { &zero_once } else { &zero_twice }) };
+    let accepted = project_limit_terms(
+        &basis,
+        &constants,
+        Some(&constants),
+        &weights,
+        eps,
+        eta,
+        &ahash::HashMap::default(),
+        50,
+        Some(&zero),
+    )?;
+    assert!(accepted.divergences.is_empty(), "{:?}", accepted.divergences);
+    Ok(())
+}
+
+/// Review E9 L1: a refined basis is compared bucket by bucket only if it has
+/// the structure of the basis (its columns' exponents and components); one
+/// of another structure settles no bucket. The same entries on a refined
+/// basis of the same structure that shrank are accepted, and so is a bucket
+/// whose only entry sits in a trailing logarithm row the refined basis
+/// trimmed (the recurrence trims one only once it is certified zero).
+#[test]
+fn a_refined_basis_of_another_structure_never_settles_a_bucket() -> Result<()> {
+    let eta = symbol!("projection_refined_structure_tests::eta");
+    let eps = symbol!("projection_refined_structure_tests::eps");
+    let p = Precision::decimal(150)?;
+    let fine = Precision::decimal(250)?;
+    let weights = [Atom::num(1) / Atom::var(eta), Atom::num(1)];
+    let constants = [C::new(p.powi(&p.i(10), 7).re, p.real(0)), p.i(1)];
+    let project = |basis: &FrobeniusBasis, refined: &FrobeniusBasis| {
+        let refine = |_: u32| -> Result<&FrobeniusBasis> { Ok(refined) };
+        project_limit_terms(
+            basis,
+            &constants,
+            Some(&constants),
+            &weights,
+            eps,
+            eta,
+            &ahash::HashMap::default(),
+            50,
+            Some(&refine),
+        )
+    };
+    let at = |power: i64, log: usize| (Rational::from(power), log);
+    // A rounding-level entry at logarithm power 1 (and none at power 0).
+    let basis = refined_check_basis(p, p.zero(), Some(refined_check_rounding(p, p.bits)));
+    let coarse = project(&basis, &basis)?;
+    assert!(coarse.divergences.iter().any(|d| d.bucket == at(-1, 1)), "{:?}", coarse.divergences);
+    // Shrunk on a refined basis of the same structure: zero.
+    let shrunk = refined_check_basis(fine, fine.zero(), Some(refined_check_rounding(fine, fine.bits)));
+    let settled = project(&basis, &shrunk)?;
+    assert!(settled.divergences.is_empty(), "{:?}", settled.divergences);
+    // A refined basis that trimmed that logarithm row as certified zero: the
+    // bucket has no term there, an exact zero.
+    let without = refined_check_basis(fine, fine.zero(), None);
+    let trimmed = project(&basis, &without)?;
+    assert!(trimmed.divergences.is_empty(), "{:?}", trimmed.divergences);
+    // ... but not when it also has entries of other components.
+    let mut trimmed_unlike = without.clone();
+    trimmed_unlike.columns[0].coefficients[1][0].pop();
+    let unlike_trimmed = project(&basis, &trimmed_unlike)?;
+    assert!(unlike_trimmed.divergences.iter().any(|d| d.bucket == at(-1, 1)), "{:?}", unlike_trimmed.divergences);
+    // A refined basis whose entries have other components: not compared.
+    let mut other = shrunk.clone();
+    other.columns[0].coefficients[1][1].pop();
+    let unlike = project(&basis, &other)?;
+    assert!(unlike.divergences.iter().any(|d| d.bucket == at(-1, 1)), "{:?}", unlike.divergences);
+    // ... and one whose columns have other exponents.
+    let mut shifted = shrunk.clone();
+    shifted.columns[1].exponent = Atom::num(1);
+    let moved = project(&basis, &shifted)?;
+    assert!(moved.divergences.iter().any(|d| d.bucket == at(-1, 1)), "{:?}", moved.divergences);
+    Ok(())
+}

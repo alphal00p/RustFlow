@@ -553,7 +553,9 @@ fn stream_profile_on_a_cached_system() -> Result<()> {
 /// preparation, then each run of `RUSTFLOW_ENDPOINT_PROFILE_RUNS`
 /// (`stream:BITS:ORDER` streams the basis into a sink that only records
 /// arrivals, `full:BITS:ORDER` evaluates the whole basis with fixed-width
-/// sums, as the refinement of a divergent power does), with its time, the
+/// sums, `refined:BITS:ORDER` on the MPFR sums, as the refinement of a
+/// divergent power does, and reports what the governor admits it for), with
+/// its time, the
 /// stages that took longer than a fifth of a second, and the peak resident
 /// growth over the run (Linux).
 #[test]
@@ -840,6 +842,32 @@ fn endpoint_profile_on_a_cached_system() -> Result<()> {
                     .map(Vec::len)
                     .sum::<usize>();
                 format!("{} columns, {values} complex values", basis.columns.len())
+            }
+            // `refined:bits:order`: the basis a refined endpoint check reads
+            // (`evaluate_refined`, on the MPFR sums), and what the governor
+            // admits its evaluation for (`estimate::evaluated_basis`).
+            "refined" => {
+                let basis = prepared.evaluate_refined(p, &values, order, &context)?;
+                let held = basis
+                    .columns
+                    .iter()
+                    .flat_map(|c| &c.coefficients)
+                    .flatten()
+                    .map(Vec::len)
+                    .sum::<usize>();
+                let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
+                let complex = crate::series_limits::complex_bytes(p) as f64;
+                let eliminations = crate::frobenius::resonant_cache_bytes(system.matrix.len(), p) as f64;
+                let admitted =
+                    crate::governor::estimate::evaluated_basis(held as u128, system.matrix.len(), p) as f64;
+                format!(
+                    "{} columns, {held} complex values ({:.0} MiB at {complex} B); admitted for {:.0} MiB, \
+                     of which the resonant eliminations at most {:.0} MiB",
+                    basis.columns.len(),
+                    mib(held as f64 * complex),
+                    mib(admitted),
+                    mib(eliminations),
+                )
             }
             other => panic!("unknown run kind {other}"),
         };

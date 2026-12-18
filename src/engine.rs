@@ -1904,8 +1904,9 @@ impl PreparedFlow {
         } else {
             None
         };
-        // Admitted for as long as the full basis is held.
-        let mut endpoint_admitted = None;
+        // Admitted while the full basis is evaluated, then charged for what
+        // it holds for as long as it is held (Review E9 M-1).
+        let mut endpoint_charge = None;
         let full_endpoint = if streamed.is_some() {
             None
         } else {
@@ -1913,7 +1914,7 @@ impl PreparedFlow {
             // refined basis. The sealed projection of the other flows skips
             // a divergent bucket only when it is exactly empty, which needs
             // the exact zeros of the MPFR sums.
-            endpoint_admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+            let admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
                 crate::governor::estimate::basis(n, n, options.series_order + 1, pt)
             })?;
             let mut endpoint = if ordinary {
@@ -1933,6 +1934,14 @@ impl PreparedFlow {
             };
             self.lift_exponents(&mut endpoint, false)?;
             ensure_generic_indicial(&endpoint, &transport_parameters)?;
+            // Built, the basis is held while the match and the projection
+            // read it: keep its admission as a charge of what it holds, so
+            // that the transports of a retreat and the refined bases the
+            // projection asks for queue for the budget (work under way
+            // first), as a streamed endpoint's do. Kept as a running
+            // admission, it made theirs nested: admitted at once, whatever
+            // the budget held (Review E9 M-1).
+            endpoint_charge = streamed_bases::charge_full_endpoint(admitted, &endpoint);
             Some(endpoint)
         };
         // The basis a projection reads: the full basis, or the streamed
@@ -2010,15 +2019,11 @@ impl PreparedFlow {
                 .orders()?
                 .saturating_sub(options.series_order + 1);
             let values = streamed_bases::values_through(endpoint, order + 1 + span);
-            let admitted = crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
-                crate::governor::estimate::evaluated_basis(values, n, fine)
-            })?;
+            let admitted = streamed_bases::admit_refined(context, values, n, fine)?;
             let mut basis = endpoint_preparation.evaluate_refined(fine, &parameters, order, context)?;
             self.lift_exponents(&mut basis, false)?;
-            if let Some(mut reservation) = admitted {
-                let held = streamed_bases::held_values(&basis);
-                reservation.resize(crate::governor::estimate::retained(held, fine));
-                refined_charges.borrow_mut().push(reservation.into_charge());
+            if let Some(charge) = streamed_bases::charge_full_endpoint(admitted, &basis) {
+                refined_charges.borrow_mut().push(charge);
             }
             Ok(refined_endpoint.get_or_init(|| basis))
         };
@@ -2097,7 +2102,7 @@ impl PreparedFlow {
         drop(refined_charges);
         drop(streamed);
         drop(full_endpoint);
-        drop(endpoint_admitted);
+        drop(endpoint_charge);
         let arm = spectral
             .map(|prepared| {
                 stage("transporting along the spectral arm")?;

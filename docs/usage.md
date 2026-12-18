@@ -125,7 +125,13 @@ two without settling it, still within the ceiling, is projected once more at
 bits added between the two refinements. A genuine entry is the same at every
 precision and passes neither. Before, those buckets took a retry at 108 to
 114 more working digits; the 25- and 36-master ones still failed and failed
-their sample.
+their sample. A refined basis settles a bucket only if it has the structure
+of the endpoint basis (the same columns, exponents and components at every
+order and logarithm power both have); a bucket it has no term in is zero only
+where it trimmed a trailing logarithm row, which the recurrence does only
+once the row is certified zero. Each refined basis is admitted for the memory
+budget like any other phase and charged for what it holds while the
+projection reads it, and so is a full endpoint basis once built.
 
 A definite bucket (above the noise the tolerance on every constant allows,
 and cancelled through fewer than 20 digits among its terms) is a genuine

@@ -1580,30 +1580,37 @@ pub(crate) fn project_limit_terms_at_accuracy(
     } = bucket_sums(
         basis, constants, reference, weights, epsilon, eta, parameters, accuracy,
     )?;
-    let mut refined_terms: Option<(u32, BTreeMap<(Rational, usize), C>)> = None;
-    let mut further_terms: Option<(u32, BTreeMap<(Rational, usize), C>)> = None;
+    let mut refined_terms: Option<RefinedSums> = None;
+    let mut further_terms: Option<RefinedSums> = None;
     // The terms of `basis` refined to more bits: none (at `p.bits`) for a
-    // refinement no more precise than `bits` or with other columns.
-    let refined_sums = |fine: &FrobeniusBasis, bits: u32| -> Result<(u32, BTreeMap<(Rational, usize), C>)> {
+    // refinement no more precise than `bits` or of another structure
+    // ([`same_structure`]), and whether it trimmed a trailing logarithm row
+    // that `basis` keeps ([`trimmed_logs`]).
+    let refined_sums = |fine: &FrobeniusBasis, bits: u32| -> Result<RefinedSums> {
         Ok(
-            if fine.precision.bits >= bits + 2
-                && fine.columns.len() == basis.columns.len()
-                && fine
-                    .columns
-                    .iter()
-                    .zip(&basis.columns)
-                    .all(|(a, b)| a.exponent == b.exponent)
-            {
+            if fine.precision.bits >= bits + 2 && same_structure(fine, basis) {
                 let sums = bucket_sums(fine, constants, None, weights, epsilon, eta, parameters, None)?;
-                (fine.precision.bits, sums.terms)
+                (fine.precision.bits, sums.terms, trimmed_logs(fine, basis))
             } else {
-                (p.bits, BTreeMap::new())
+                (p.bits, BTreeMap::new(), false)
             },
         )
     };
+    // A bucket's sum on a refined basis (Review E9 L1): its terms' sum, or
+    // an exact zero (`Some(None)`) when no term entered it and the refined
+    // basis trimmed a trailing logarithm row as certified zero, the only way
+    // a refined basis of the structure of `basis` misses one of its
+    // buckets. Without such a row a missing bucket is not judged (`None`),
+    // never taken for an exact zero.
+    let entered = |sums: &RefinedSums, key: &(Rational, usize)| -> Option<Option<C>> {
+        match sums.1.get(key) {
+            Some(value) => Some(Some(value.clone())),
+            None => sums.2.then_some(None),
+        }
+    };
     // Whether a bucket of norm `before` at `from` bits shrank by at least
-    // half the added bits at `to` bits, where it is `after` (`None`: no
-    // term entered it, an exact zero).
+    // half the added bits at `to` bits, where it is `after` (`None`: an
+    // exact zero).
     let shrank = |before: &Float, from: u32, after: Option<&C>, to: u32| -> bool {
         let shrink = p.powi(&p.i(2), -i64::from((to - from) / 2)).re;
         let after = after.map_or_else(|| p.real(0), |v| p.norm(v));
@@ -1656,26 +1663,28 @@ pub(crate) fn project_limit_terms_at_accuracy(
                 if refined_terms.is_none() {
                     refined_terms = Some(refined_sums(refine(1)?, p.bits)?);
                 }
-                if let Some((bits, fine)) = &refined_terms
-                    && *bits >= p.bits + 2
+                if let Some(sums) = &refined_terms
+                    && sums.0 >= p.bits + 2
+                    && let Some(fine) = entered(sums, &key)
                 {
-                    let fine = fine.get(&key);
-                    if shrank(&norm, p.bits, fine, *bits) {
+                    let bits = sums.0;
+                    if shrank(&norm, p.bits, fine.as_ref(), bits) {
                         continue;
                     }
                     // Changed by more than a factor of two on the first
                     // refinement, yet not shrunk by half its bits: the
                     // rounding at `p` was not about its precision's. Judge
                     // the shrink between the two refinements instead.
-                    let fine = fine.map_or_else(|| p.real(0), |v| p.norm(v));
+                    let fine = fine.map_or_else(|| p.real(0), |v| p.norm(&v));
                     let two = p.real(2);
                     if (fine > norm.clone() * &two || fine.clone() * &two < norm) && fine <= ceiling {
                         if further_terms.is_none() {
-                            further_terms = Some(refined_sums(refine(2)?, *bits)?);
+                            further_terms = Some(refined_sums(refine(2)?, bits)?);
                         }
-                        if let Some((finer_bits, finer)) = &further_terms
-                            && *finer_bits >= bits + 2
-                            && shrank(&fine, *bits, finer.get(&key), *finer_bits)
+                        if let Some(finer) = &further_terms
+                            && finer.0 >= bits + 2
+                            && let Some(value) = entered(finer, &key)
+                            && shrank(&fine, bits, value.as_ref(), finer.0)
                         {
                             continue;
                         }
@@ -1764,6 +1773,44 @@ pub(crate) fn divergent_factor_digits(
         }
     }
     Ok(largest)
+}
+
+/// A refined basis's bucket sums for [`project_limit_terms_at_accuracy`]:
+/// its precision's bits, the sums by bucket, and whether it trimmed a
+/// trailing logarithm row that the basis at `p` keeps ([`trimmed_logs`]).
+type RefinedSums = (u32, BTreeMap<(Rational, usize), C>, bool);
+
+/// Whether a refined basis `fine` has the structure of `basis`, so that
+/// their buckets compare (Review E9 L1): the same columns with the same
+/// exponents and, at every order and logarithm power both have, the same
+/// components. A refined basis is evaluated from the same preparation in
+/// the same order, to fewer orders (those a projection reads, which
+/// [`bucket_sums`] checks it reaches), so it has that structure. Their
+/// logarithm powers at an order may differ only by trailing rows that the
+/// recurrence trimmed as certified zero at one precision and kept at the
+/// other ([`trimmed_logs`]).
+fn same_structure(fine: &FrobeniusBasis, basis: &FrobeniusBasis) -> bool {
+    fine.columns.len() == basis.columns.len()
+        && fine.columns.iter().zip(&basis.columns).all(|(a, b)| {
+            a.exponent == b.exponent
+                && a.coefficients.iter().zip(&b.coefficients).all(|(x, y)| {
+                    x.iter().zip(y).all(|(u, v)| u.len() == v.len())
+                })
+        })
+}
+
+/// Whether a refined basis `fine` of the structure of `basis`
+/// ([`same_structure`]) has fewer logarithm rows than `basis` at some order
+/// of a column: the recurrence trims a trailing logarithm row only once it
+/// is certified zero (an exact zero, or zero against its tight scales), so
+/// a bucket that every term of `basis` enters from such rows alone is an
+/// exact zero on `fine`. Without such a row every bucket of `basis` has a
+/// term of `fine` (Review E9 L1).
+fn trimmed_logs(fine: &FrobeniusBasis, basis: &FrobeniusBasis) -> bool {
+    fine.columns
+        .iter()
+        .zip(&basis.columns)
+        .any(|(a, b)| a.coefficients.iter().zip(&b.coefficients).any(|(x, y)| x.len() < y.len()))
 }
 
 #[allow(clippy::too_many_arguments)]

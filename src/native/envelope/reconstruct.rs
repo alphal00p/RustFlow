@@ -2088,6 +2088,13 @@ impl Lift {
         if self.done || self.factored.is_some() || self.factor_tries >= FACTOR_PRIMES || self.shape.is_empty() {
             return false;
         }
+        self.own_short()
+    }
+
+    /// Whether its own lift is too short for its denominator: some
+    /// denominator residue does not lift, or the lift spares fewer than
+    /// [`own_margin`] bits ([`Lift::known`] then takes `factored`).
+    fn own_short(&self) -> bool {
         let mut need = 0u32;
         for (&(side, _), r) in self.shape.iter().zip(&self.residues) {
             if side == 1 {
@@ -2096,6 +2103,50 @@ impl Lift {
             }
         }
         self.modulus.significant_bits().checked_sub(1 + need).is_none_or(|m| m < own_margin())
+    }
+
+    /// Whether a denominator lifted factor by factor (`factored`, terms over
+    /// the rationals) agrees with this lift's own denominator residues
+    /// modulo its modulus, every prime of the lift so far: each of its terms
+    /// congruent to the lift's residue of the same exponents, and a term of
+    /// either that the other lacks zero modulo it (Review E9 L4). The
+    /// product of the factors is the denominator modulo the prime they were
+    /// lifted at by construction ([`factor_lift`]); the lift's earlier
+    /// primes check it as well.
+    fn agrees(&self, factored: &[([u16; 2], rug::Rational)]) -> bool {
+        let modulus = &self.modulus;
+        if *modulus <= 1 {
+            return false;
+        }
+        let own: BTreeMap<[u16; 2], &rug::Integer> =
+            self.shape.iter().zip(&self.residues).filter(|((side, _), _)| *side == 1).map(|((_, e), r)| (*e, r)).collect();
+        let reduced = |r: &rug::Rational| -> Option<rug::Integer> {
+            let inverse = r.denom().clone().invert(modulus).ok()?;
+            Some((r.numer().clone() * inverse).rem_euc(modulus))
+        };
+        let residue = |r: &rug::Integer| r.clone().rem_euc(modulus);
+        for (e, value) in factored {
+            let Some(value) = reduced(value) else { return false };
+            let expected = own.get(e).map_or_else(rug::Integer::new, |r| residue(r));
+            if value != expected {
+                return false;
+            }
+        }
+        own.iter().all(|(e, r)| factored.iter().any(|(f, _)| f == e) || residue(r) == 0)
+    }
+
+    /// Its numerator fit to a known denominator failed at a prime, and
+    /// Thiele took the function. If that denominator was the one lifted
+    /// factor by factor (its own lift too short, [`Lift::known`]), forget
+    /// it: a wrong product would cost every later prime a fit and a Thiele
+    /// grid again (Review E9 L5). It may be lifted factor by factor again,
+    /// within [`FACTOR_PRIMES`] tries. Returns whether it was forgotten.
+    fn known_fit_failed(&mut self) -> bool {
+        if self.factored.is_some() && self.own_short() {
+            self.factored = None;
+            return true;
+        }
+        false
     }
 
     /// Take `image` modulo `q`: accept the lift if it agrees, else combine.
@@ -3925,7 +3976,8 @@ impl Cost {
     /// 13,489 s had a limit of 1,036 s); [`Cost::forced_limit`] when the
     /// exact replay would not fit or ran over its budget. When the fit's
     /// helpers are saturated ([`Cost::saturated`]), the latency of a sample
-    /// waiting on the box instead ([`Cost::latency`], E7.3): the fit's other
+    /// waiting on the box instead ([`Cost::latency`], E7.3; at most
+    /// [`ABSURD_SECS`] as well, Review E9 L6): the fit's other
     /// samples then hold its threads, the exact replay and the
     /// reconstruction (priced on the threads free, [`Cost::new`]) both sit
     /// on the waiting sample's path, and the downstream replays run in
@@ -3945,7 +3997,7 @@ impl Cost {
         if self.memory_forced || self.over.is_some() {
             self.forced_limit(leaves, slots)
         } else if self.saturated() {
-            self.latency(leaves, slots)
+            self.latency(leaves, slots).min(ABSURD_SECS)
         } else {
             let room = (ABSURD_SECS - self.exact_build).max(SPECULATIVE_SECS);
             self.exact_build + self.downstream(leaves, slots).min(room)
@@ -3972,9 +4024,13 @@ impl Cost {
         } else if let Some(secs) = self.over {
             forced(format!("once the exact replay ran over its budget ({secs:.0} s or more)"))
         } else if self.saturated() {
+            let latency = self.latency(leaves, slots);
             format!(
-                "{limit:.0} s, a waiting sample's latency on {} of {} threads free (the exact replay's {:.0} s and its share of the downstream replays)",
-                self.available, self.workers, self.exact_latency
+                "{limit:.0} s, a waiting sample's latency on {} of {} threads free (the exact replay's {:.0} s and its share of the downstream replays{})",
+                self.available,
+                self.workers,
+                self.exact_latency,
+                if latency > limit + 1e-6 { format!(", up to the sanity bound: {latency:.0} s modelled") } else { String::new() }
             )
         } else if downstream <= 0.0 {
             format!("{limit:.0} s, the exact replay's")
@@ -5989,6 +6045,7 @@ fn reconstruct<const N: usize>(
             // after the fits, by those slots.
             let mut only_targets: Option<(Vec<usize>, Vec<bool>, Vec<bool>)> = None;
             let separated: Vec<bool> = plans.iter().map(|plan| *plan == Plan::Separated).collect();
+            let known: Vec<bool> = plans.iter().map(|plan| matches!(plan, Plan::Known { .. })).collect();
             let filled = fill(
                 &mut grid,
                 &open,
@@ -6052,9 +6109,15 @@ fn reconstruct<const N: usize>(
                 }
                 Ok(Filled::Images(images)) => images,
             };
+            let mut forgotten = 0usize;
             for (k, (&s, image)) in open.iter().zip(&images).enumerate() {
                 lifts[s].feed(image, q);
                 not_separated[s] |= separated[k] && plans[k] == Plan::Thiele;
+                // A fit to a denominator lifted factor by factor that
+                // failed: forget the denominator (Review E9 L5).
+                if known[k] && plans[k] == Plan::Thiele {
+                    forgotten += usize::from(lifts[s].known_fit_failed());
+                }
             }
             // Denominators the lifts do not give yet, lifted factor by
             // factor from this prime's images (E9a, Fix C): once for each
@@ -6079,31 +6142,41 @@ fn reconstruct<const N: usize>(
                     par_map(workers, unique.len(), cx.check, &|u| factor_lift(q, unique[u].0, outer, unique[u].1.as_ref()))?;
                 let distinct_count = unique.len();
                 drop(unique);
-                let mut lifted_now = 0usize;
+                let (mut lifted_now, mut disagreed) = (0usize, 0usize);
                 for (s, denominator) in &wanted {
                     let first_try = lifts[*s].factor_tries == 0;
                     lifts[*s].factor_tries += 1;
                     let outcome = &lifted_factors[distinct[denominator.as_slice()]];
                     lifts[*s].factor_pending = None;
+                    let mut taken = false;
                     match outcome {
-                        FactorLift::Lifted(factored) => {
+                        FactorLift::Lifted(factored) if lifts[*s].agrees(factored) => {
                             lifts[*s].factored = Some(factored.clone());
                             lifted_now += 1;
+                            taken = true;
                         }
+                        // Its product is not the lift's denominator modulo
+                        // the earlier primes (Review E9 L4): not taken.
+                        FactorLift::Lifted(_) => disagreed += 1,
                         FactorLift::Pending(pending) => lifts[*s].factor_pending = Some(pending.clone()),
                         FactorLift::Failed => {}
                     }
                     if first_try {
-                        FACTORED[0].fetch_add(usize::from(matches!(outcome, FactorLift::Lifted(_))), Atomic::Relaxed);
+                        FACTORED[0].fetch_add(usize::from(taken), Atomic::Relaxed);
                         FACTORED[1].fetch_add(1, Atomic::Relaxed);
                     }
                 }
                 (!wanted.is_empty()).then(|| {
                     format!(
-                        ", {lifted_now} of {} denominators lifted factor by factor ({} distinct, {:.1} s)",
+                        ", {lifted_now} of {} denominators lifted factor by factor ({} distinct, {:.1} s{})",
                         wanted.len(),
                         distinct_count,
-                        factor_started.elapsed().as_secs_f64()
+                        factor_started.elapsed().as_secs_f64(),
+                        if disagreed > 0 {
+                            format!("; {disagreed} not the denominator modulo the earlier primes")
+                        } else {
+                            String::new()
+                        }
                     )
                 })
             } else {
@@ -6128,6 +6201,9 @@ fn reconstruct<const N: usize>(
             }
             if share < 1.0 {
                 text.push_str(&format!(", forming {:.0}% of the rows", 100.0 * share));
+            }
+            if forgotten > 0 {
+                text.push_str(&format!(", {forgotten} denominators lifted factor by factor forgotten after their fits failed"));
             }
             if let Some(note) = factored_note {
                 text.push_str(&note);
@@ -7301,6 +7377,94 @@ mod tests {
         assert_eq!(factor_lift(primes[0], &[([0, 0], primes[0])], 0, None), FactorLift::Failed);
     }
 
+    /// Review E9 L4: a denominator lifted factor by factor from the current
+    /// prime is taken only if it is the lift's denominator modulo every
+    /// prime so far. A product the current prime cannot tell from the
+    /// denominator (a coefficient off by that prime) but an earlier prime
+    /// can, a term missing, or a term not invertible modulo the primes, is
+    /// not taken.
+    #[test]
+    fn a_denominator_lifted_factor_by_factor_must_agree_with_the_earlier_primes() {
+        let primes: Vec<u64> = sampling_primes().take(2).collect();
+        let denominator = expand_factors(&[
+            (vec![([0, 0], 1), ([1, 0], 2)], 20),
+            (vec![([0, 0], 3), ([0, 1], 1)], 12),
+            (vec![([0, 0], 7), ([1, 0], 1), ([0, 1], -2)], 8),
+        ]);
+        let numerator = expand_factors(&[(vec![([0, 0], 11), ([2, 1], -4)], 1)]);
+        let terms = normalized(&numerator, &denominator, 0);
+        let exact: Vec<([u16; 2], rug::Rational)> = terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2.clone())).collect();
+        assert!(!Lift::default().agrees(&exact), "no prime yet");
+        let mut lift = Lift::default();
+        lift.feed(&image_of(&terms, primes[0]), primes[0]);
+        lift.feed(&image_of(&terms, primes[1]), primes[1]);
+        assert!(!lift.done && lift.primes == 2, "the denominator needs more than two primes");
+        assert_eq!(lift.modulus, rug::Integer::from(primes[0]) * primes[1]);
+        assert!(lift.agrees(&exact));
+        // The current prime cannot tell it; the first can.
+        let mut shifted = exact.clone();
+        shifted[3].1 += rug::Integer::from(primes[1]);
+        let z = Zp { q: primes[1] };
+        assert_eq!(rational_mod(z, &shifted[3].1), rational_mod(z, &exact[3].1));
+        assert!(!lift.agrees(&shifted));
+        // A term missing, or one more of a value not zero modulo the primes.
+        assert!(!lift.agrees(&exact[1..]));
+        let mut more = exact.clone();
+        more.push(([40, 40], rug::Rational::from(1)));
+        assert!(!lift.agrees(&more));
+        // Zero modulo the primes, a term more agrees.
+        more.last_mut().unwrap().1 = rug::Rational::from(lift.modulus.clone());
+        assert!(lift.agrees(&more));
+        // A coefficient whose denominator a prime divides.
+        let mut singular = exact.clone();
+        singular[0].1 = rug::Rational::from((1, primes[0]));
+        assert!(!lift.agrees(&singular));
+    }
+
+    /// Review E9 L5: after its fit to a denominator lifted factor by factor
+    /// fails, the lift forgets that denominator (and may lift it factor by
+    /// factor again, within [`FACTOR_PRIMES`] tries), so the next prime does
+    /// not plan a [`Plan::Known`] fit to it again. A denominator its own lift
+    /// gives keeps nothing to forget.
+    #[test]
+    fn a_failed_fit_forgets_the_denominator_lifted_factor_by_factor() {
+        let primes: Vec<u64> = sampling_primes().take(2).collect();
+        let denominator = expand_factors(&[
+            (vec![([0, 0], 1), ([1, 0], 2)], 20),
+            (vec![([0, 0], 3), ([0, 1], 1)], 12),
+            (vec![([0, 0], 7), ([1, 0], 1), ([0, 1], -2)], 8),
+            (vec![([1, 1], 3), ([0, 0], -5), ([2, 0], 1)], 3),
+        ]);
+        let numerator = expand_factors(&[(vec![([0, 0], 11), ([2, 1], -4)], 1)]);
+        let terms = normalized(&numerator, &denominator, 0);
+        let exact: Vec<([u16; 2], rug::Rational)> = terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2.clone())).collect();
+        let mut lift = Lift::default();
+        lift.feed(&image_of(&terms, primes[0]), primes[0]);
+        assert!(lift.wants_factors());
+        // A wrong product (the fault Known plans make): its fit fails.
+        let mut wrong = exact.clone();
+        wrong[0].1 += 1;
+        lift.factored = Some(wrong);
+        lift.factor_tries = 1;
+        assert!(lift.known(primes[1], false).is_some());
+        assert!(lift.known_fit_failed());
+        assert!(lift.factored.is_none());
+        assert!(lift.known(primes[1], false).is_none(), "no Known plan from the forgotten product");
+        assert!(lift.wants_factors(), "lifted factor by factor again at the next prime");
+        assert!(!lift.known_fit_failed(), "nothing more to forget");
+        lift.factor_tries = FACTOR_PRIMES;
+        assert!(!lift.wants_factors());
+        // A denominator its own lift gives: a failed fit keeps the lift.
+        let small = expand_factors(&[(vec![([0, 0], 1), ([1, 0], 2)], 2)]);
+        let terms = normalized(&numerator, &small, 0);
+        let mut own = Lift::default();
+        own.feed(&image_of(&terms, primes[0]), primes[0]);
+        assert!(!own.own_short() && !own.wants_factors());
+        own.factored = Some(terms.iter().filter(|t| t.0 == 1).map(|t| (t.1, t.2.clone())).collect());
+        assert!(!own.known_fit_failed());
+        assert!(own.factored.is_some());
+    }
+
     #[test]
     fn wang_recovers_small_rationals_and_refuses_large_ones() {
         let q: Vec<u64> = sampling_primes().take(2).collect();
@@ -8454,7 +8618,11 @@ mod tests {
         let busy = cost(102, 1);
         assert!(busy.saturated());
         assert!(close(busy.exact_latency, linear * 16.0 * EFFICIENCY * at(102) + insert));
-        assert!(busy.limit(leaves, slots) > cost(45, 1).limit(leaves, slots) * 40.0);
+        assert!(busy.latency(leaves, slots) > cost(45, 1).latency(leaves, slots) * 40.0);
+        // Its limit stops at the sanity bound (Review E9 L6).
+        assert!(busy.latency(leaves, slots) > ABSURD_SECS);
+        assert_eq!(busy.limit(leaves, slots), ABSURD_SECS);
+        assert!(close(cost(45, 1).limit(leaves, slots), cost(45, 1).latency(leaves, slots)));
         // The stage line says why.
         assert!(deep.depth_note().contains("times its work's price for its 102 formation depths"), "{}", deep.depth_note());
         assert_eq!(shallow.depth_note(), "");
@@ -8504,6 +8672,14 @@ mod tests {
         // thread waits longer than the fit's whole replay.
         let (none, none_busy) = (free.limit(1, 1e9), busy.limit(1, 1e9));
         assert!(close(none, exact16) && close(none_busy, exact1) && none_busy > none);
+        // Review E9 L6: the latency is capped at the sanity bound, as the
+        // total is.
+        let many = 100_000_000;
+        assert!(busy.latency(many, 0.0) > 2.0 * ABSURD_SECS, "{}", busy.latency(many, 0.0));
+        assert_eq!(busy.limit(many, 0.0), ABSURD_SECS);
+        let capped = busy.limit_reason(many, 0.0);
+        assert!(capped.contains("a waiting sample's latency") && capped.contains("up to the sanity bound"), "{capped}");
+        assert!(!reason.contains("sanity bound"), "{reason}");
         // The passes are priced on the threads free, the structural workers
         // at most.
         let pass = |cost: &Cost| cost.pass_price(1e9, 1e8, 100).of(1.0);

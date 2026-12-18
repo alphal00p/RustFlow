@@ -1116,7 +1116,14 @@ pub(crate) mod estimate {
     /// of about one and a quarter times the basis. Measured on the refined
     /// endpoint bases of 148 and 142 masters at 1326 bits and order 9
     /// (690,864 and 859,526 values): 841 and 1203 MB allocated at most,
-    /// 1.8 and 2.4 times the basis beside the eliminations.
+    /// 1.8 and 2.4 times the basis beside the eliminations, on the
+    /// fixed-width sums. Measured again on the MPFR sums the refined bases
+    /// take (Review E9 M-1, `evaluate_refined`): the same 840 and 1203 MB at
+    /// 1326 bits, and 769 and 905 MB at 777 bits (696,044 and 867,052
+    /// values), 2.4 and 2.5 times the basis beside the eliminations. The
+    /// estimate is within 0.93 to 1.17 of all four; a factor of 5/2, which
+    /// covers the 777-bit peaks, would price the 148-master basis at 1326
+    /// bits 26% above its peak.
     pub(crate) fn evaluated_basis(values: u128, components: usize, p: Precision) -> usize {
         bytes(
             values

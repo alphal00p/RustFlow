@@ -113,6 +113,39 @@ fn charge_digest(
     })
 }
 
+/// The admission of an evaluated basis held whole (a full endpoint basis, a
+/// refined one) kept as a charge of what the basis holds, for as long as it
+/// is read. A charge no longer makes the thread's later admissions nested:
+/// the transports of an endpoint retreat and the refined bases a projection
+/// asks for queue for the budget, ahead of the threads that hold no charge,
+/// as a streamed endpoint's do. Held as a running admission, a full
+/// endpoint basis had its two refinements admitted at once beside it, never
+/// checked against the budget (Review E9 M-1).
+pub(super) fn charge_full_endpoint(
+    admitted: Option<crate::governor::Reservation>,
+    basis: &FrobeniusBasis,
+) -> Option<crate::governor::Reservation> {
+    admitted.map(|mut reservation| {
+        reservation.resize(crate::governor::estimate::retained(held_values(basis), basis.precision));
+        reservation.into_charge()
+    })
+}
+
+/// Admit the evaluation of a refined endpoint basis that holds `values`
+/// coefficient values ([`values_through`] of the endpoint basis) of
+/// `components` components at `fine`
+/// ([`crate::governor::estimate::evaluated_basis`]).
+pub(super) fn admit_refined(
+    context: &RunContext,
+    values: u128,
+    components: usize,
+    fine: Precision,
+) -> Result<Option<crate::governor::Reservation>> {
+    crate::governor::admit_in(context, crate::governor::Phase::FrobeniusBasis, || {
+        crate::governor::estimate::evaluated_basis(values, components, fine)
+    })
+}
+
 /// The physical endpoint basis streamed at each matching point of a checked
 /// match: the values there split at the match's cut, the per-column parts of
 /// its source defect, and (from the first pass) the orders the projection

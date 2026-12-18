@@ -981,7 +981,8 @@ fn optional_work_is_charged_only_while_the_budget_has_room() {
 /// The Frobenius estimates against the working sets measured on the
 /// five-loop endpoint bases (the most bytes allocated, glibc's `mallinfo2`,
 /// in `frobenius::stream::tests::endpoint_profile_on_a_cached_system`):
-/// streams at 884 bits and order 81, refined bases at 1326 bits and order 9,
+/// streams at 884 bits and order 81, refined bases at 1326 bits and order 9
+/// (on the fixed-width and the MPFR sums, and at 777 bits on the latter),
 /// each within a fifth; the streams with their digests covered, within a
 /// half ([`estimate::digest_stream`]).
 #[cfg(feature = "native")]
@@ -1004,6 +1005,22 @@ fn frobenius_estimates_cover_the_measured_five_loop_endpoints() {
         // What the basis estimate counted before: a third to a half.
         let counted = estimate::basis(n, n, 10, refined) as f64 / 1e6;
         assert!(counted < refine / 2.0, "{n} masters: {counted:.0} MB");
+    }
+    // Review E9 M-1: the refined bases on the MPFR sums they take
+    // (`evaluate_refined`), at the first refinements of 884 and 518 bits
+    // (masters, bits, values, MB allocated at most).
+    let mpfr = [
+        (148, 1326, 690_864u128, 840.0),
+        (142, 1326, 859_526, 1203.0),
+        (148, 777, 696_044, 769.0),
+        (142, 777, 867_052, 905.0),
+    ];
+    for (n, bits, values, refine) in mpfr {
+        let estimated = estimate::evaluated_basis(values, n, crate::Precision { bits }) as f64 / 1e6;
+        assert!(
+            (0.9..1.2).contains(&(estimated / refine)),
+            "{n} masters at {bits} bits: refine estimated at {estimated:.0} MB, measured {refine} MB on the MPFR sums"
+        );
     }
     // The same endpoint streams with their digests (values, MB allocated at
     // most): the larger of the digest and the transient storage whole and

@@ -358,3 +358,102 @@ fn a_refined_basis_holds_the_values_its_endpoint_counts() -> Result<()> {
     assert!(compared > 10);
     Ok(())
 }
+
+/// Review E9 M-1: a full endpoint basis (a flow whose endpoint does not
+/// stream) is admitted while it is evaluated and then charged for what it
+/// holds, so the refined bases its projection asks for queue for the budget
+/// as a streamed endpoint's do. Held as a running admission, as before, it
+/// made each refinement nested: admitted at once beside it, whatever the
+/// budget held.
+#[test]
+fn refinements_of_a_full_endpoint_basis_queue_for_the_budget() -> Result<()> {
+    use crate::governor::{Phase, estimate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let budget = 1usize << 30;
+    let dags = crate::reduction::SymbolicDags::for_workers(
+        2,
+        crate::MemoryBudget {
+            bytes: budget,
+            source: crate::MemoryBudgetSource::Request,
+        },
+    );
+    let ungoverned = RunContext::default();
+    let context = ungoverned.with_symbolic_dags(&dags);
+    let governor = dags.governor();
+    let (system, parameter) = systems().into_iter().next().expect("a system");
+    let prepared = system.prepare_frobenius(&ungoverned)?;
+    let (digits, order) = (50, 20);
+    let p = Precision::decimal(digits)?;
+    let fine = Precision { bits: p.bits + p.bits / 2 };
+    let values = samples(parameter, p).into_iter().next().expect("a sample");
+    let n = system.matrix.len();
+    let until = |done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    // The endpoint basis, admitted and evaluated as the engine does: above
+    // a tiny admission, as a production endpoint's (hundreds of MB) is,
+    // whose admission makes this thread's later ones nested while it runs.
+    let admitted = crate::governor::admit_in(&context, Phase::FrobeniusBasis, || {
+        estimate::basis(n, n, order + 1, p).max(2 * crate::governor::TINY_ADMISSION)
+    })?;
+    assert!(crate::governor::holds_admission());
+    let basis = prepared.evaluate_with_fixed_sums(p, &values, order, &ungoverned)?;
+    let refined_values = values_through(&basis, 4);
+    // Kept as a running admission (before Review E9 M-1): a refinement is
+    // nested, admitted at once beside it without a look at the budget.
+    let nested = governor.stats().nested;
+    let beside = admit_refined(&context, refined_values, n, fine)?.expect("governed");
+    assert!(!beside.waited());
+    assert_eq!(governor.stats().nested, nested + 1);
+    drop(beside);
+    // Charged for what it holds once built.
+    let charge = charge_full_endpoint(admitted, &basis);
+    assert!(charge.is_some());
+    assert!(!crate::governor::holds_admission());
+    let held = estimate::retained(held_values(&basis), p);
+    assert!(held > 0);
+    assert_eq!(governor.reserved(), held, "the basis is charged for what it holds");
+    // Another worker's phase takes the whole budget: the refinement waits
+    // for it, and is admitted once it ends.
+    let released = AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result<()> {
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let other = scope.spawn(move || {
+            let reservation = governor
+                .admit(Phase::Transport, || budget, &RunContext::default().cancellation)
+                .expect("admitted next to a charge");
+            taken_tx.send(()).expect("the test waits");
+            release_rx.recv().expect("released");
+            drop(reservation);
+        });
+        taken_rx.recv().expect("the other phase runs");
+        let released = &released;
+        let watcher = scope.spawn(move || {
+            until(&|| governor.waiting() == 1);
+            released.store(true, Ordering::SeqCst);
+            release_tx.send(()).expect("the other phase waits");
+        });
+        let nested = governor.stats().nested;
+        let refinement = admit_refined(&context, refined_values, n, fine)?.expect("governed");
+        assert!(refinement.waited(), "the refinement queued for the budget");
+        assert!(released.load(Ordering::SeqCst), "admitted only after the other phase ended");
+        assert_eq!(governor.stats().nested, nested, "not nested");
+        // Kept, it is charged for what it holds too.
+        let refined = prepared.evaluate_refined(p, &values, 4, &ungoverned)?;
+        let refined_charge = charge_full_endpoint(Some(refinement), &refined).expect("a charge");
+        assert_eq!(refined_charge.bytes(), estimate::retained(held_values(&refined), p));
+        assert_eq!(governor.reserved(), held + refined_charge.bytes());
+        drop(refined_charge);
+        other.join().expect("the other phase");
+        watcher.join().expect("the watcher");
+        Ok(())
+    })?;
+    drop(charge);
+    assert_eq!(governor.reserved(), 0, "every charge ends with what it covers");
+    Ok(())
+}
