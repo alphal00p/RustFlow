@@ -385,14 +385,19 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   `max_equations` takes its leaves cheapest first (E11, `cheapest_first`):
   by the seeds each leaf's rectangle adds alone, ties in the leaves' order,
   the longest such prefix whose rectangles fit together; the other leaves
-  stay open for a later round, then the level loop (before E11 the round
-  was given up). Each leaf it takes is judged as before, and a leaf left
+  stay open (before E11 the round was given up): a later round, taken only
+  when this one seeds new leaves, tries them again, and otherwise they go to
+  the level loop. Each leaf it takes is judged as before, and a leaf left
   open is checked only if the rectangles taken hold its own. On `D2096` the
   20 rank-3 outliers' rules reached 39 leaves that are not the box's, and
   the 38 at most at its rank needed 898,521 seeds (22.9 M equations)
   together; cheapest first, 26 of them fit in 56,101 seeds, 1,825,600
-  equations with the box (Diag E11). The leaves the rectangles reduce get
-  their rules from the F_p reconstruction or the exact replay of the extended box
+  equations with the box (Diag E11). In the E11 run (`1327f39f`) the round
+  took 24 of the 38 in 78,460 seeds, 2,384,575 equations and 556.6 s; 23 of
+  them were reduced, 38 -> 14 leaves went to the level loop, and no second
+  round was taken, since the 14 are leaves it left open. The leaves the
+  rectangles reduce get their rules from the F_p reconstruction or the exact
+  replay of the extended box
   (`reconstruct::exact_or_reconstructed`), merged with the box's (the box's
   rule wins on a shared pivot); a pivot these rules reduce, a leaf of the
   box among them, is then neither a leaf nor a presumed master. With
@@ -514,10 +519,14 @@ With `per_sector`, every sector has its own bounds on dots and rank:
   declined; the outliers then went to a level loop that did not converge
   in the hour. Counted together (2,891,625 + 3,929,000 > 3 M), the widening
   is refused, the leaf rectangles below take 416,925 equations, and the
-  envelope reduced all 20 outliers in 605 s at 8 workers with a peak of
-  4.43 GB (Diag E11). The line then reads `envelope not widened from dots
-  <= D, rank <= R: the next box has E equations and the rank outliers'
-  rectangles at its bounds X more, T in all, above max_equations = M; ...`,
+  envelope reduced all 20 outliers in 605 s at 8 workers with a peak of 4.43
+  GB (Diag E11). In the E11 run (`1327f39f`, 16 workers) the widening was
+  refused twice (6,820,625, then 4,179,825 equations in all), the leaf
+  rectangles took 416,925 equations in 40.0 s, and all 20 outliers were
+  reduced over 580,150 equations in 194.5 s. The line then reads `envelope
+  not widened from dots <= D, rank <= R: the next box has E equations and
+  the rank outliers' rectangles at its bounds X more, T in all, above
+  max_equations = M; ...`,
   and a taken widening's line ends `; the rank outliers' rectangles at its
   bounds X more, T in all` (test
   `a_widening_that_would_crowd_out_the_outliers_extension_is_refused`). A

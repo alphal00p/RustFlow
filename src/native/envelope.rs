@@ -4935,14 +4935,19 @@ fn settle_outlier_leaves<const N: usize>(
         let (mut rectangles, mut extra) = rectangles_of(&all);
         // E11 (Fix 2): when the rectangles of every leaf together exceed
         // `max_equations`, the round takes the leaves cheapest first, as
-        // many as fit ([`cheapest_first`]), and leaves the others open
-        // (to a later round, then the level loop), instead of dropping the
-        // whole round. D2096 (Diag E11): its 20 rank-3 outliers reached 39
-        // leaves that are not the box's, whose 38 settle rectangles needed
-        // 898,521 seeds (22.9 M equations) together; cheapest first, 26 of
-        // them fit in 56,101 seeds (1,825,600 equations with the box). A
-        // leaf the round takes is judged as before, and a leaf it leaves
-        // open is checked only if the rectangles taken hold its own.
+        // many as fit ([`cheapest_first`]), and leaves the others open,
+        // instead of dropping the whole round: a later round, taken only
+        // when this one seeds new leaves, tries them again (they stay in
+        // `seeded_for`); otherwise they go to the level loop. D2096 (Diag
+        // E11): its 20 rank-3 outliers reached 39 leaves that are not the
+        // box's, whose 38 settle rectangles needed 898,521 seeds (22.9 M
+        // equations) together; cheapest first, 26 of them fit in 56,101
+        // seeds (1,825,600 equations with the box). In the E11 run, 24 of
+        // the 38 took 78,460 seeds (2,384,575 equations): 23 reduced, 38
+        // -> 14 leaves for the level loop, and no second round (the 14 are
+        // all leaves it left open). A leaf the round takes is judged as
+        // before, and a leaf it leaves open is checked only if the
+        // rectangles taken hold its own.
         let mut partial = String::new();
         if !extra.is_empty() && !fits(extra.len()) {
             let union = (extra.len(), (state.seeds.len() + extra.len()) * templates);
