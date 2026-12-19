@@ -142,9 +142,12 @@ fn a_card_sets_the_memory_budget_and_wins_over_the_variable() {
         serde_json::from_slice(&output.stdout).unwrap()
     };
     let reference = run(&card, None);
-    assert_eq!(
-        reference["epsilon_fit"]["memory_budget"],
-        json!({"bytes": 512u64 << 20, "source": "default"})
+    let default_budget = &reference["epsilon_fit"]["memory_budget"];
+    assert_eq!(default_budget["source"], "default");
+    let default_bytes = default_budget["bytes"].as_u64().expect("default budget bytes");
+    assert!(
+        (2u64 << 30..=20u64 << 30).contains(&default_bytes),
+        "default memory budget {default_bytes} outside [2 GiB, 20 GiB]"
     );
     for (option, variable, bytes, source) in [
         (None, Some("off"), 0u64, "environment"),

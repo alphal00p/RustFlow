@@ -49,7 +49,11 @@ fn verified_routing_runs_through_native_reduction_and_isolates_restarts() {
     };
     assert_eq!(
         symmetric.identity(),
-        format!("{}:symmetry-v1:sector-routes-v1", baseline.identity())
+        baseline.identity().replacen(
+            ":raw-frontier-support-v1",
+            ":raw-frontier-support-v1:symmetry-v1:sector-routes-v1",
+            1,
+        )
     );
     let expected = baseline
         .reduce_at_epsilon(&deformed, &targets, &epsilon, &RunContext::default())
