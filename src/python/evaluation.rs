@@ -291,6 +291,8 @@ impl PyIntegralEvaluator {
                     use rayon::prelude::*;
                     rayon::ThreadPoolBuilder::new()
                         .num_threads(self.options.workers)
+                        .thread_name(|i| format!("rustflow-sample-{i}"))
+                        .stack_size(64 << 20)
                         .build()
                         .map_err(|e| crate::Error::InvalidInput(e.to_string()))?
                         .install(|| samples.par_iter().enumerate().map(evaluate).collect())

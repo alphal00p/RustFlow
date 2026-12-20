@@ -696,6 +696,7 @@ fn envelope_pool(helpers: usize) -> Option<&'static rayon::ThreadPool> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(helpers + 1)
             .thread_name(|i| format!("envelope-{i}"))
+            .stack_size(64 << 20)
             .build()
             .ok()
     })
@@ -2095,6 +2096,8 @@ fn solve<const N: usize>(
         Some(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(options.native_workers)
+                .thread_name(|i| format!("rustflow-native-{i}"))
+                .stack_size(64 << 20)
                 .build()
                 .map_err(|e| Error::Reduction(format!("native worker pool: {e}")))?,
         )

@@ -2229,8 +2229,14 @@ impl SampleWorkers {
                 _trimmer: None,
             });
         }
+        // Sample workers run symbolic matrix assembly, normalization, and
+        // recursive boundary calls directly on their thread stacks; Linux's
+        // default 2 MiB Rayon stack overflows on deep five-loop expressions
+        // (matching `symbolic_dag::detached`'s 64 MiB stack).
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
+            .thread_name(|index| format!("rustflow-sample-{index}"))
+            .stack_size(64 << 20)
             .build()
             .map(|pool| Self {
                 pool: Some(std::sync::Arc::new(pool)),
@@ -4504,6 +4510,31 @@ mod tests {
                 assert_eq!(ran, caller);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sample_workers_have_deep_stacks_and_names() -> Result<()> {
+        fn touch_stack(depth: usize) -> usize {
+            let buf = std::hint::black_box([depth as u8; 4096]);
+            if depth == 0 {
+                usize::from(buf[0])
+            } else {
+                usize::from(buf[0]).wrapping_add(touch_stack(depth - 1))
+            }
+        }
+        let workers = SampleWorkers::new(2)?;
+        let samples = vec![Rational::from((1, 10)), Rational::from((2, 10))];
+        // 1,024 frames * 4 KiB = 4 MiB > Linux's default 2 MiB thread stack.
+        let results = workers.map(&samples, |_| {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("")
+                .to_string();
+            assert!(name.starts_with("rustflow-sample-"), "unexpected worker name: {name}");
+            Ok(touch_stack(1024))
+        })?;
+        assert_eq!(results.len(), 2);
         Ok(())
     }
 }
