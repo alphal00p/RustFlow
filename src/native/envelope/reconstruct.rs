@@ -2600,6 +2600,10 @@ struct Program {
     level_work: Vec<u64>,
     /// By column: its position, or `u32::MAX`.
     position: Vec<u32>,
+    /// By column: whether expansions descend through this pivot (true for
+    /// structural pivots; false for formation-only pivots, subsector pivots,
+    /// and already-ruled level-loop pivots).
+    structural: Vec<bool>,
     sources: Vec<Source>,
     /// By position (seed rows): the row's terms as (term of the template,
     /// column), `u32::MAX` for a term without a modular column.
@@ -2621,6 +2625,7 @@ impl Program {
         cx: &Context<'_, N>,
         state: &IncrementalEnvelope<N>,
         formation: &BTreeMap<u32, Vec<u32>>,
+        structural: &[bool],
     ) -> std::result::Result<Self, String> {
         let mut leads: Vec<u32> = formation.keys().copied().collect();
         leads.sort_unstable_by_key(|&lead| state.row_of_pivot[lead as usize]);
@@ -2697,6 +2702,7 @@ impl Program {
             levels,
             level_work,
             position,
+            structural: structural.to_vec(),
             sources,
             terms_start,
             terms,
@@ -2751,6 +2757,7 @@ impl Program {
         let mut need = vec![false; self.leads.len()];
         let mut stack: Vec<u32> = columns
             .into_iter()
+            .filter(|&c| self.structural.get(c as usize).copied().unwrap_or(false))
             .map(|c| self.position[c as usize])
             .filter(|&k| k != u32::MAX)
             .collect();
@@ -2760,10 +2767,15 @@ impl Program {
                 continue;
             }
             stack.extend(self.uses[self.uses_start[k]..self.uses_start[k + 1]].iter().filter(|&&u| !need[u as usize]));
-            for &c in &self.cols[self.starts[k] + 1..self.starts[k + 1]] {
-                let u = self.position[c as usize];
-                if u != u32::MAX && !need[u as usize] {
-                    stack.push(u);
+            if self.structural.get(self.leads[k] as usize).copied().unwrap_or(false) {
+                for &c in &self.cols[self.starts[k] + 1..self.starts[k + 1]] {
+                    if !self.structural.get(c as usize).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let u = self.position[c as usize];
+                    if u != u32::MAX && !need[u as usize] {
+                        stack.push(u);
+                    }
                 }
             }
         }
@@ -3659,7 +3671,11 @@ impl<'a, const N: usize> Sampler<'a, N> {
             let value = std::mem::replace(&mut acc.vals[c], zero);
             acc.marks.unmark(c);
             if value != zero {
-                let k = program.position[c];
+                let k = if program.structural.get(c).copied().unwrap_or(false) {
+                    program.position[c]
+                } else {
+                    u32::MAX
+                };
                 if k == u32::MAX {
                     leaf(c, value);
                 } else {
@@ -4639,7 +4655,33 @@ pub(super) fn exact_or_reconstructed<const N: usize>(
     targets: &[[i16; N]],
     memory_budget: usize,
 ) -> Result<std::result::Result<Replayed, String>> {
-    Ok(exact_or_reconstructed_typed(cx, state, formation, structural, targets, memory_budget)?.map_err(|d| d.reason))
+    exact_or_reconstructed_with_guards(cx, state, formation, structural, targets, memory_budget, true)
+}
+
+/// As [`exact_or_reconstructed`], controlling whether an exact fallback
+/// factors guard denominators (`false` for [`reduce_sector`], whose caller
+/// reads denominators directly from each rule coefficient).
+pub(super) fn exact_or_reconstructed_with_guards<const N: usize>(
+    cx: &Context<'_, N>,
+    state: &IncrementalEnvelope<N>,
+    formation: &BTreeMap<u32, Vec<u32>>,
+    structural: &[bool],
+    targets: &[[i16; N]],
+    memory_budget: usize,
+    collect_guards: bool,
+) -> Result<std::result::Result<Replayed, String>> {
+    Ok(
+        exact_or_reconstructed_typed_with_guards(
+            cx,
+            state,
+            formation,
+            structural,
+            targets,
+            memory_budget,
+            collect_guards,
+        )?
+        .map_err(|d| d.reason),
+    )
 }
 
 /// [`exact_or_reconstructed`], saying whether a decline was on the box's
@@ -4662,6 +4704,18 @@ pub(super) fn exact_or_reconstructed_typed<const N: usize>(
     targets: &[[i16; N]],
     memory_budget: usize,
 ) -> Result<std::result::Result<Replayed, Declined>> {
+    exact_or_reconstructed_typed_with_guards(cx, state, formation, structural, targets, memory_budget, true)
+}
+
+fn exact_or_reconstructed_typed_with_guards<const N: usize>(
+    cx: &Context<'_, N>,
+    state: &IncrementalEnvelope<N>,
+    formation: &BTreeMap<u32, Vec<u32>>,
+    structural: &[bool],
+    targets: &[[i16; N]],
+    memory_budget: usize,
+    collect_guards: bool,
+) -> Result<std::result::Result<Replayed, Declined>> {
     let mode = mode()?;
     let mut priced = None;
     let mut declined = None;
@@ -4669,7 +4723,19 @@ pub(super) fn exact_or_reconstructed_typed<const N: usize>(
     let weighed = |priced: &Option<Priced>| priced.as_ref().map(|p| p.weighed_work);
     if mode != Mode::Off {
         let mut too_large = None;
-        let attempt = reconstruct(cx, state, formation, structural, targets, memory_budget, mode, None, &mut too_large, &mut priced)?;
+        let attempt = reconstruct(
+            cx,
+            state,
+            formation,
+            structural,
+            targets,
+            memory_budget,
+            collect_guards,
+            mode,
+            None,
+            &mut too_large,
+            &mut priced,
+        )?;
         let (reason, on_price) = match attempt {
             Attempt::Rules(replayed) => return Ok(Ok(replayed)),
             Attempt::Declined(reason) => (Some(reason), false),
@@ -4697,7 +4763,7 @@ pub(super) fn exact_or_reconstructed_typed<const N: usize>(
     #[cfg(test)]
     EXACT_REPLAYS.with(|c| c.set(c.get() + 1));
     let Some(priced) = priced else {
-        return Ok(exact_pivots(cx, state, formation, structural, true, None)?.map_err(|reason| Declined {
+        return Ok(exact_pivots(cx, state, formation, structural, collect_guards, None)?.map_err(|reason| Declined {
             reason,
             priced: false,
             weighed_work: None,
@@ -4709,7 +4775,7 @@ pub(super) fn exact_or_reconstructed_typed<const N: usize>(
     let (watch, replayed) = {
         let _admitted = (cx.govern)(priced.exact_bytes as usize)?;
         let watch = Watch::new(&priced);
-        let replayed = exact_pivots(cx, state, formation, structural, true, Some(&watch));
+        let replayed = exact_pivots(cx, state, formation, structural, collect_guards, Some(&watch));
         (watch, replayed)
     };
     if matches!(replayed, Ok(Ok(_))) {
@@ -4760,6 +4826,7 @@ pub(super) fn exact_or_reconstructed_typed<const N: usize>(
             structural,
             targets,
             memory_budget,
+            collect_guards,
             mode,
             Some(seen),
             &mut too_large,
@@ -5337,6 +5404,7 @@ fn reconstruct<const N: usize>(
     structural: &[bool],
     targets: &[[i16; N]],
     memory_budget: usize,
+    collect_guards: bool,
     mode: Mode,
     over: Option<f64>,
     too_large: &mut Option<String>,
@@ -5445,7 +5513,7 @@ fn reconstruct<const N: usize>(
     }
     // ---- The compiled formation and its exact route rows.
     (cx.check)()?;
-    let mut program = match Program::new(cx, state, formation) {
+    let mut program = match Program::new(cx, state, formation, structural) {
         Ok(program) => program,
         Err(reason) => return Ok(Attempt::Declined(reason)),
     };
@@ -6377,7 +6445,7 @@ fn reconstruct<const N: usize>(
     let point = [exact.point[0], exact.point.get(1).copied().unwrap_or(0)];
     let modular = match check_modular(
         unknowns,
-        &|acc, target| state.expand(acc, target),
+        &|acc, target| state.expand_structural(acc, target, structural),
         &|column| format!("{:?}", state.keys[column as usize]),
         &support,
         &lifted,
@@ -6417,24 +6485,27 @@ fn reconstruct<const N: usize>(
             true,
         ))
     })?;
-    // Guards: the irreducible factors of every nonconstant denominator.
-    let mut seen: HashSet<&CoefficientPolynomial> = HashSet::new();
-    let denominators: Vec<&CoefficientPolynomial> = coefficients
-        .iter()
-        .flatten()
-        .map(|c| &c.denominator)
-        .filter(|d| !d.is_constant() && seen.insert(d))
-        .collect();
-    let factored = par_map(workers, denominators.len(), cx.check, &|i| denominators[i].factor())?;
+    // Guards: the irreducible factors of every nonconstant denominator, when
+    // requested (`collect_guards`; skipped by `reduce_sector`).
     let mut guard_table = GuardTable::default();
     let mut guards_of: HashMap<&CoefficientPolynomial, Vec<u32>> = HashMap::new();
-    for (den, factors) in denominators.iter().zip(factored) {
-        let ids: Vec<u32> = factors
-            .into_iter()
-            .filter(|(f, _)| !f.is_constant())
-            .map(|(f, _)| guard_table.intern(f))
+    if collect_guards {
+        let mut seen: HashSet<&CoefficientPolynomial> = HashSet::new();
+        let denominators: Vec<&CoefficientPolynomial> = coefficients
+            .iter()
+            .flatten()
+            .map(|c| &c.denominator)
+            .filter(|d| !d.is_constant() && seen.insert(d))
             .collect();
-        guards_of.insert(*den, ids);
+        let factored = par_map(workers, denominators.len(), cx.check, &|i| denominators[i].factor())?;
+        for (den, factors) in denominators.iter().zip(factored) {
+            let ids: Vec<u32> = factors
+                .into_iter()
+                .filter(|(f, _)| !f.is_constant())
+                .map(|(f, _)| guard_table.intern(f))
+                .collect();
+            guards_of.insert(*den, ids);
+        }
     }
     let descends = |target: u32, leaf: u32| -> std::result::Result<(), String> {
         let (key, leaf_key) = (state.keys[target as usize], state.keys[leaf as usize]);
@@ -8069,6 +8140,7 @@ mod tests {
             terms: Vec::new(),
             route_leads: Vec::new(),
             route_rows: Vec::new(),
+            structural: Vec::new(),
             work: 0,
         }
     }

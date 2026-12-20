@@ -3005,7 +3005,11 @@ fn solve<const N: usize>(
                                 workers: threads,
                                 govern: &govern,
                                 kept_bytes: 0,
-                                memory_budget: 0,
+                                memory_budget: context
+                                    .symbolic_dags()
+                                    .map(|d| d.governor().memory_budget())
+                                    .filter(|b| b.source != crate::MemoryBudgetSource::Default)
+                                    .map_or(0, |b| b.bytes),
                             };
                             let powers = rustred_cases(cases);
                             let frozen: [bool; N] = std::array::from_fn(|axis| axis >= sources.active_arity());
@@ -3028,6 +3032,7 @@ fn solve<const N: usize>(
                                 &zero,
                                 &has_rule,
                                 &runtime,
+                                &|name| context.emit(Progress::Stage { name }),
                             )? {
                                 Ok(found) => {
                                     let (_, after) = parametric::memo::solve_numeric_cases_checked(

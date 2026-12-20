@@ -2000,6 +2000,39 @@ fn expand(table: &PivotTable, acc: &mut Accumulator, first: u32) -> Vec<(u32, u6
     out
 }
 
+/// As [`expand`], expanding only through pivots marked in `structural` so
+/// columns left to subsector searches or already-ruled level-loop pivots
+/// remain leaves (matching `Program::walk` in [`reconstruct`]).
+fn expand_structural(
+    table: &PivotTable,
+    structural: &[bool],
+    acc: &mut Accumulator,
+    first: u32,
+) -> Vec<(u32, u64)> {
+    let mut out = Vec::new();
+    acc.values[first as usize] = 1;
+    acc.mark(first as usize);
+    let mut current = Some(first as usize);
+    while let Some(c) = current {
+        let value = std::mem::take(&mut acc.values[c]);
+        acc.unmark(c);
+        if value != 0 {
+            match structural.get(c).copied().unwrap_or(false).then(|| table.get(c as u32)).flatten() {
+                Some((columns, values)) => {
+                    for (&child, &p) in columns[1..].iter().zip(&values[1..]) {
+                        let slot = &mut acc.values[child as usize];
+                        *slot = sub(*slot, mul(value, p));
+                        acc.mark(child as usize);
+                    }
+                }
+                None => out.push((c as u32, value)),
+            }
+        }
+        current = acc.next(c + 1);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Rows of a box.
 
@@ -2728,6 +2761,10 @@ impl<const N: usize> IncrementalEnvelope<N> {
 
     fn expand(&self, acc: &mut Accumulator, first: u32) -> Vec<(u32, u64)> {
         expand(&self.table, acc, first)
+    }
+
+    fn expand_structural(&self, acc: &mut Accumulator, first: u32, structural: &[bool]) -> Vec<(u32, u64)> {
+        expand_structural(&self.table, structural, acc, first)
     }
 
     /// Test audit of a rank-first state ([`Self::rank_first`]) for scalar
@@ -7053,6 +7090,7 @@ pub(super) fn reduce_sector<const N: usize>(
     zero: &[[bool; N]],
     has_rule: &dyn Fn(&[i16; N]) -> bool,
     runtime: &Runtime<'_>,
+    emit: &(dyn Fn(String) -> Result<()> + Sync),
 ) -> Result<std::result::Result<SectorSearch<N>, String>> {
     let started = Instant::now();
     let numeric = cases
@@ -7094,7 +7132,7 @@ pub(super) fn reduce_sector<const N: usize>(
         max_routes: 0,
         cutoff: Some(cutoff),
         parallel_rows: SECTOR_PARALLEL_ROWS,
-        stage: &|_| Ok(()),
+        stage: emit,
     };
     let templates = cx.rows.templates.len();
     let seed_count = seeds.len();
@@ -7296,12 +7334,27 @@ pub(super) fn reduce_sector<const N: usize>(
         Ok(formation) => formation,
         Err(reason) => return Ok(Err(reason)),
     };
+    let reached: Vec<[i16; N]> = cases
+        .iter()
+        .zip(&unreached)
+        .filter(|(_, u)| !**u)
+        .map(|(case, _)| *case)
+        .collect();
     let Replayed {
         pivots,
         rows: replayed,
         depths,
+        reconstructed,
         ..
-    } = match exact_pivots(&cx, &state, &formation, &structural, false, None)? {
+    } = match reconstruct::exact_or_reconstructed_with_guards(
+        &cx,
+        &state,
+        &formation,
+        &structural,
+        &reached,
+        runtime.memory_budget,
+        false,
+    )? {
         Ok(replayed) => replayed,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -7324,7 +7377,19 @@ pub(super) fn reduce_sector<const N: usize>(
     if ruled > 0 {
         let _ = write!(summary, ", {ruled} tail pivots left to the level loop's rules");
     }
-    let _ = write!(summary, ", exact rows {:.2} s ({replayed} rows, {depths} depths)", exact.as_secs_f64());
+    match &reconstructed {
+        Some(how) => {
+            let _ = write!(
+                summary,
+                ", {} rules by F_p reconstruction ({how}) in {:.2} s ({replayed} rows, {depths} depths)",
+                rules.len(),
+                exact.as_secs_f64()
+            );
+        }
+        None => {
+            let _ = write!(summary, ", exact rows {:.2} s ({replayed} rows, {depths} depths)", exact.as_secs_f64());
+        }
+    }
     Ok(Ok(searched(RawBatch { rules, residuals }, ruled, replayed, exact, summary)))
 }
 
@@ -8401,9 +8466,102 @@ mod tests {
             memory_budget: 0,
         };
         UNSTEPPED.with(|u| u.set(unstepped));
-        let found = reduce_sector(sources, order, cases, seeds, depth, frozen, zero, has_rule, &runtime);
+        let found = reduce_sector(sources, order, cases, seeds, depth, frozen, zero, has_rule, &runtime, &|_| Ok(()));
         UNSTEPPED.with(|u| u.set(false));
         found.unwrap().unwrap_or_else(|reason| panic!("declined: {reason}"))
+    }
+
+    #[test]
+    fn parallel_sector_search_reconstructs_direct_rules_over_fp_and_respects_ruled_tail_pivots() {
+        let epsilon = Rational::from((1, 4129));
+        let family = level_sunrise().convert_at_epsilon(Some(&epsilon)).unwrap().family;
+        let sources = SourceSystem::<5>::from_family_with_lorentz(&family, false).unwrap();
+        let top = [true, true, true, false, false];
+        let zero = vec![[false; 5], [true, false, false, false, false]];
+        let solver = sector_solver(&sources, top, None, &zero);
+        let cases = rustred_order(&[[3, 1, 1, 0, 0], [2, 2, 1, 0, 0], [1, 1, 1, -2, 0], [2, 1, 1, -1, -1]]);
+
+        let expand_batch = |batch: &RawBatch<5>, start: [i16; 5]| -> BTreeMap<[i16; 5], Coefficient> {
+            let map: HashMap<[i16; 5], &Vec<([i16; 5], Coefficient)>> =
+                batch.rules.iter().map(|r| (r.target, &r.rhs)).collect();
+            let mut work: BTreeMap<[i16; 5], Coefficient> = BTreeMap::new();
+            let mut leaves: BTreeMap<[i16; 5], Coefficient> = BTreeMap::new();
+            let sample = &batch.rules[0].rhs[0].1;
+            let one = <Coefficient as FromNumeratorAndDenominator<IntegerRing, IntegerRing, u16>>::from_num_den(
+                sample.numerator.one(),
+                sample.denominator.one(),
+                &Z,
+                false,
+            );
+            work.insert(start, one);
+            while let Some((node, coeff)) = work.pop_last() {
+                if coeff.is_zero() {
+                    continue;
+                }
+                if let Some(rhs) = map.get(&node) {
+                    for (child, c) in *rhs {
+                        let prod = &coeff * c;
+                        work.entry(*child)
+                            .and_modify(|e| *e = &*e + &prod)
+                            .or_insert(prod);
+                    }
+                } else {
+                    leaves
+                        .entry(node)
+                        .and_modify(|e| *e = &*e + &coeff)
+                        .or_insert(coeff);
+                }
+            }
+            leaves.retain(|_, c| !c.is_zero());
+            leaves
+        };
+
+        // First: no pre-existing level-loop rules.
+        reconstruct::TEST_MODE.set(Some(reconstruct::Mode::Off));
+        let exact = sector_search_ruled(&sources, solver.ordering(), &cases, 2, &zero, false, &|_| false);
+        reconstruct::TEST_MODE.set(Some(reconstruct::Mode::Force));
+        let fp = sector_search_ruled(&sources, solver.ordering(), &cases, 2, &zero, false, &|_| false);
+        reconstruct::TEST_MODE.set(None);
+
+        assert!(fp.summary.contains("by F_p reconstruction"), "{}", fp.summary);
+        assert_eq!(fp.batch.residuals, exact.batch.residuals);
+        assert_sector_rules(&fp, solver.ordering(), top, &zero);
+        let reached: Vec<[i16; 5]> = cases.iter().copied().filter(|c| !exact.batch.residuals.contains(c)).collect();
+        assert!(!reached.is_empty());
+        assert_eq!(fp.batch.rules.len(), reached.len());
+        for &c in &reached {
+            assert_eq!(expand_batch(&fp.batch, c), expand_batch(&exact.batch, c), "mismatch for {c:?}");
+        }
+
+        // Second: mark one non-target tail pivot as already ruled in the level loop;
+        // both exact and F_p must stop at that ruled tail pivot and agree identically.
+        let case_set: HashSet<[i16; 5]> = cases.iter().copied().collect();
+        let tail_pivot = exact
+            .batch
+            .rules
+            .iter()
+            .map(|r| r.target)
+            .find(|t| !case_set.contains(t))
+            .expect("expected at least one tail pivot in sunrise sector search");
+        let is_ruled = |p: &[i16; 5]| *p == tail_pivot;
+        reconstruct::TEST_MODE.set(Some(reconstruct::Mode::Off));
+        let exact_ruled = sector_search_ruled(&sources, solver.ordering(), &cases, 2, &zero, false, &is_ruled);
+        reconstruct::TEST_MODE.set(Some(reconstruct::Mode::Force));
+        let fp_ruled = sector_search_ruled(&sources, solver.ordering(), &cases, 2, &zero, false, &is_ruled);
+        reconstruct::TEST_MODE.set(None);
+
+        assert!(fp_ruled.summary.contains("by F_p reconstruction"), "{}", fp_ruled.summary);
+        assert_eq!(fp_ruled.ruled, exact_ruled.ruled);
+        assert!(fp_ruled.ruled >= 1);
+        assert!(!fp_ruled.batch.rules.iter().any(|r| r.target == tail_pivot));
+        assert_sector_rules(&fp_ruled, solver.ordering(), top, &zero);
+        for &c in &reached {
+            assert_eq!(
+                expand_batch(&fp_ruled.batch, c),
+                expand_batch(&exact_ruled.batch, c),
+                "ruled-tail mismatch for {c:?}"
+            );
+        }
     }
 
     /// The sector solver of `sector` with a `permutation` and `zero` sectors.
