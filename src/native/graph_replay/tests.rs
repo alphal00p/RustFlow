@@ -1032,4 +1032,16 @@ fn large_coefficient_tables_skip_modular_and_scale_working_set() {
         prepared_big.working_set(ReplayMode::Exact, budget),
         prepared_big.used_bytes * 2
     );
+
+    // Above MODULAR_MAX_BYTES, exact replays charge 6x used_bytes so multi-GB
+    // graphs serialize cleanly inside tight memory budgets (e.g. 24-40 GB).
+    let huge_bytes = 3usize << 30;
+    assert_eq!(
+        replay_working_set_bytes(300_000, 300_000, huge_bytes, false),
+        huge_bytes * 6
+    );
+    assert_eq!(
+        replay_working_set_bytes(300_000, 300_000, MODULAR_MAX_BYTES, false),
+        MODULAR_MAX_BYTES * 2
+    );
 }

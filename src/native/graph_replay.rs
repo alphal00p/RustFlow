@@ -566,6 +566,33 @@ fn layout(
     Ok(Arc::new(Shape::new(graph, targets, context)?))
 }
 
+/// Working-set byte estimate from retained node/coefficient counts and retained
+/// atom bytes. Above `MODULAR_MAX_BYTES` (256 MiB), exact forward substitution
+/// sits atop a multi-hundred-MB/multi-GB resident DAG and `ReplayCache` and
+/// expands intermediate rational polynomials several-fold; charging `6x`
+/// prevents admitting 2-3 concurrent multi-GB replays inside a tight cgroup.
+fn replay_working_set_bytes(
+    retained: usize,
+    used: usize,
+    used_bytes: usize,
+    modular: bool,
+) -> usize {
+    let units = retained.saturating_add(used);
+    let by_count = units.saturating_mul(if modular {
+        MODULAR_UNIT_BYTES
+    } else {
+        EXACT_UNIT_BYTES
+    });
+    let by_bytes = used_bytes.saturating_mul(if modular {
+        3
+    } else if used_bytes > MODULAR_MAX_BYTES {
+        6
+    } else {
+        2
+    });
+    by_count.max(by_bytes)
+}
+
 impl PreparedReplay<'_> {
     /// Whether [`Self::replay`] in `mode` with `budget` attempts a modular
     /// replay first.
@@ -599,14 +626,7 @@ impl PreparedReplay<'_> {
             mode,
             budget,
         );
-        let units = self.retained.saturating_add(self.used);
-        let by_count = units.saturating_mul(if modular {
-            MODULAR_UNIT_BYTES
-        } else {
-            EXACT_UNIT_BYTES
-        });
-        let by_bytes = self.used_bytes.saturating_mul(if modular { 3 } else { 2 });
-        by_count.max(by_bytes)
+        replay_working_set_bytes(self.retained, self.used, self.used_bytes, modular)
     }
 
     /// Release the layout until [`Self::replay`] lays it out again, the
