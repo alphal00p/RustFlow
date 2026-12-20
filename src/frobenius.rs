@@ -196,8 +196,19 @@ mod high_order_memory_tests {
             row[i] = Atom::num(i as i64) / Atom::var(x);
         }
         let resonant = prepare(resonant)?;
+        // Per-column widths for eigenvalues 0, 1, 2, 3 are 4 + 3 + 2 + 1 = 10,
+        // strictly tighter than a single 4x4 Jordan block (16) yet still bounded
+        // once order pushes total columns past the 32 GiB cap.
         assert!(
             resonant.estimated_numerical_peak_bytes(p, 27_000, false)
+                < prepare(vec![vec![Atom::new(); 4]; 4])?.estimated_numerical_peak_bytes(p, 27_000, true)
+        );
+        assert!(
+            simple.estimated_numerical_peak_bytes(p, 45_000, false)
+                < crate::series_limits::MAX_ESTIMATED_BYTES
+        );
+        assert!(
+            resonant.estimated_numerical_peak_bytes(p, 45_000, false)
                 > crate::series_limits::MAX_ESTIMATED_BYTES
         );
         let mut jordan = vec![vec![Atom::new(); 4]; 4];
@@ -209,6 +220,39 @@ mod high_order_memory_tests {
             jordan.estimated_numerical_peak_bytes(p, 27_000, false)
                 > crate::series_limits::MAX_ESTIMATED_BYTES
         );
+        Ok(())
+    }
+
+    #[test]
+    fn large_sparse_resonance_system_admits_without_inflating_span_or_nonresonant_columns() -> Result<()> {
+        let x = symbol!("frobenius_memory::large_sparse");
+        let inv = Atom::one() / Atom::var(x);
+        let n = 60;
+        let mut matrix = vec![vec![Atom::new(); n]; n];
+        // One resonant chain of length 6 (eigenvalues 0..=5), 54 semisimple nonresonant columns at 1/3.
+        for (i, row) in matrix.iter_mut().enumerate().take(6) {
+            row[i] = Atom::num(i as i64) * &inv;
+        }
+        for (i, row) in matrix.iter_mut().enumerate().skip(6) {
+            row[i] = &inv / Atom::num(3);
+        }
+        let prepared = DifferentialSystem {
+            variable: x,
+            matrix,
+        }
+        .prepare_frobenius(&RunContext::default())?;
+        let p = Precision::decimal(150)?;
+        assert_eq!(prepared.transform_span(80), 0);
+        // Resonant chain widths: 6+5+4+3+2+1 = 21, plus 54 semisimple columns of width 1 = 75
+        // (vs n * max_width = 60 * 6 = 360).
+        let total: u128 = prepared
+            .eigenspace_log_widths(80, false)
+            .into_iter()
+            .map(|(cols, w)| (cols as u128) * (w as u128))
+            .sum();
+        assert_eq!(total, 75);
+        let est = prepared.estimated_numerical_peak_bytes(p, 80, false);
+        assert!(est < 512 * 1024 * 1024, "unexpectedly large estimate: {est}");
         Ok(())
     }
 
@@ -264,9 +308,11 @@ mod high_order_memory_tests {
         let mut admission = FullBasisAdmission {
             p: Precision::decimal(116)?,
             order: 80,
+            transform_span: 0,
             dimension: 66,
             retained_solvers: 81 * (66 * 66 + 66),
             log_width: std::cell::Cell::new(2),
+            total_log_columns: std::cell::Cell::new(2 * 66),
             source_values: 0,
         };
         admission.matrix(2 * 66)?;
@@ -776,17 +822,19 @@ impl DifferentialSystem {
 
 /// Per-evaluation budget for the materialized basis. Keep the greatest
 /// observed log width across all columns, since earlier columns stay live.
-struct FullBasisAdmission {
+pub(super) struct FullBasisAdmission {
     p: Precision,
     order: usize,
+    transform_span: usize,
     dimension: u128,
     retained_solvers: u128,
     log_width: std::cell::Cell<usize>,
+    total_log_columns: std::cell::Cell<u128>,
     source_values: u128,
 }
 
 impl FullBasisAdmission {
-    fn new(prepared: &PreparedFrobenius, p: Precision, order: usize, strict: bool) -> Self {
+    pub(super) fn new(prepared: &PreparedFrobenius, p: Precision, order: usize, strict: bool) -> Self {
         let n = prepared.source.matrix.len() as u128;
         let blocks = prepared
             .blocks
@@ -801,12 +849,20 @@ impl FullBasisAdmission {
         {
             solvers = solvers.saturating_mul(order as u128 + 1);
         }
+        let widths = prepared.eigenspace_log_widths(order, strict);
+        let max_width = widths.iter().map(|&(_, w)| w).max().unwrap_or(1);
+        let total_log_columns: u128 = widths
+            .iter()
+            .map(|&(cols, w)| (cols as u128).saturating_mul(w as u128))
+            .sum();
         Self {
             p,
             order,
+            transform_span: prepared.transform_span(order),
             dimension: n,
             retained_solvers: solvers,
-            log_width: std::cell::Cell::new(prepared.full_log_width(order, strict)),
+            log_width: std::cell::Cell::new(max_width),
+            total_log_columns: std::cell::Cell::new(total_log_columns),
             source_values: 0,
         }
     }
@@ -817,17 +873,24 @@ impl FullBasisAdmission {
     fn peak_bytes(&self, coupled: usize) -> u128 {
         let n = self.dimension;
         let matrix = n.saturating_pow(2);
-        let length = self.order as u128 + 257;
+        let span = self.transform_span as u128;
+        let length = (self.order as u128).saturating_add(1).saturating_add(span);
         let column = length
             .saturating_mul(n)
             .saturating_mul(self.log_width.get() as u128);
-        let all_columns = column.saturating_mul(n);
+        let all_columns = length
+            .saturating_mul(n)
+            .saturating_mul(self.total_log_columns.get());
         let solve = (coupled as u128)
             .saturating_pow(2)
             .saturating_mul(8)
             .max(matrix.saturating_mul(2));
         let recurrence = self.retained_solvers.saturating_add(solve);
-        let transformation = column.saturating_add(matrix.saturating_mul(257));
+        let transformation = if span == 0 {
+            0
+        } else {
+            column.saturating_add(matrix.saturating_mul(span.saturating_add(1)))
+        };
         self.source_values
             .saturating_add(all_columns)
             .saturating_add(recurrence.max(transformation))
@@ -844,13 +907,20 @@ impl FullBasisAdmission {
 
     fn column(&self, logs: usize) -> Result<()> {
         if logs > self.log_width.get() {
-            let previous = self.log_width.replace(logs);
+            let previous_width = self.log_width.replace(logs);
+            let extra = (logs - previous_width) as u128;
+            let previous_total = self.total_log_columns.replace(
+                self.total_log_columns
+                    .get()
+                    .saturating_add(extra.saturating_mul(self.dimension)),
+            );
             if let Err(error) = crate::series_limits::admit_bytes(
                 self.order,
                 self.peak_bytes(0),
                 "full Frobenius log growth",
             ) {
-                self.log_width.set(previous);
+                self.log_width.set(previous_width);
+                self.total_log_columns.set(previous_total);
                 return Err(error);
             }
         }
@@ -871,17 +941,50 @@ impl PreparedFrobenius {
         })
     }
 
-    /// At a positive resonant order k, forcing a Jordan block of size m at
-    /// lambda+k can add at most m logarithms: solving (d/dlog(x)+N)y=f
-    /// requires at most m integrations before N^m vanishes. Nonresonant
-    /// orders cannot increase polynomial log degree. The prepared leading
-    /// vectors span each generalized eigenspace, hence their maximal log
-    /// width is the block's nilpotency index. This bounds the retained basis;
-    /// each actual coupled allocation is checked as well, including retries.
-    fn full_log_width(&self, order: usize, strict: bool) -> usize {
+    /// Exact power span `high - low` of the basis transformation truncated at
+    /// `order`, capped at 256 (matching `TransformTerms::span`). Avoids
+    /// expanding huge series when `order > 256` by falling back to 256 if any
+    /// entry reaches power 256.
+    fn transform_span(&self, order: usize) -> usize {
+        if self.identity_transformation() {
+            return 0;
+        }
+        let probe_order = order.min(256);
+        let (mut low, mut high) = (0_i64, 0_i64);
+        for row in &self.transformation {
+            for entry in row.iter().filter(|entry| !entry.is_zero()) {
+                let Ok(series) = entry.series(self.source.variable, 0, probe_order as i64 + 1)
+                else {
+                    return 256;
+                };
+                for (power, _) in series.terms() {
+                    let Ok(shift) = power.to_string().parse::<i64>() else {
+                        return 256;
+                    };
+                    if order > 256 && shift >= 256 {
+                        return 256;
+                    }
+                    low = low.min(shift);
+                    high = high.max(shift);
+                    if high - low >= 256 {
+                        return 256;
+                    }
+                }
+            }
+        }
+        (high - low) as usize
+    }
+
+    /// Per-eigenspace `(columns, reachable_log_width)` bounds up to `order`.
+    fn eigenspace_log_widths(&self, order: usize, strict: bool) -> Vec<(usize, usize)> {
         if strict {
             // Strict endpoint evaluation does not enforce generic exponents.
-            return self.source.matrix.len();
+            let n = self.source.matrix.len();
+            return self
+                .eigenspaces
+                .iter()
+                .map(|space| (space.leading.len(), n))
+                .collect();
         }
         let widths = self
             .eigenspaces
@@ -892,7 +995,8 @@ impl PreparedFrobenius {
             .iter()
             .zip(&widths)
             .map(|(space, &initial)| {
-                self.eigenspaces
+                let width = self
+                    .eigenspaces
                     .iter()
                     .zip(&widths)
                     .filter(|(other, _)| {
@@ -904,8 +1008,24 @@ impl PreparedFrobenius {
                     })
                     .fold(initial, |width, (_, &additional)| {
                         width.saturating_add(additional)
-                    })
+                    });
+                (space.leading.len(), width)
             })
+            .collect()
+    }
+
+    /// At a positive resonant order k, forcing a Jordan block of size m at
+    /// lambda+k can add at most m logarithms: solving (d/dlog(x)+N)y=f
+    /// requires at most m integrations before N^m vanishes. Nonresonant
+    /// orders cannot increase polynomial log degree. The prepared leading
+    /// vectors span each generalized eigenspace, hence their maximal log
+    /// width is the block's nilpotency index. This bounds the retained basis;
+    /// each actual coupled allocation is checked as well, including retries.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn full_log_width(&self, order: usize, strict: bool) -> usize {
+        self.eigenspace_log_widths(order, strict)
+            .into_iter()
+            .map(|(_, w)| w)
             .max()
             .unwrap_or(1)
     }
