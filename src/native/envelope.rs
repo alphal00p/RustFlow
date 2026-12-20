@@ -4563,7 +4563,7 @@ fn rectangle_seeds<const N: usize>(
         let represented: HashSet<[bool; N]> = routes
             .map(|r| r.representative.iter().filter(|(routed, _)| below(routed)).map(|(_, &rep)| rep).collect())
             .unwrap_or_default();
-        let (_, _, rank) = weight(t);
+        let (_, outlier_dots, rank) = weight(t);
         // The outlier's rectangle: its own numerator power on each slot, at
         // least one, and `widen` more.
         let cap: [usize; N] = std::array::from_fn(|a| usize::from((-t[a]).max(1).unsigned_abs()) + widen);
@@ -4573,28 +4573,44 @@ fn rectangle_seeds<const N: usize>(
                 continue;
             }
             let (dots, held_rank) = held[index];
-            if held_rank >= rank {
+            let target_dots = dots.max(outlier_dots);
+            if held_rank >= rank && dots >= target_dots {
                 continue;
             }
             let on: Vec<usize> = (0..N).filter(|&a| sector[a]).collect();
             let off: Vec<usize> = (0..N).filter(|&a| !sector[a]).collect();
             let caps: Vec<usize> = off.iter().map(|&a| cap[a]).collect();
-            let (mut d, mut r) = (Vec::new(), Vec::new());
-            compositions(on.len(), dots, &mut d);
-            bounded(&caps, held_rank + 1, rank, &mut r);
-            for d in &d {
-                for r in &r {
-                    let mut powers = [0i16; N];
-                    for (i, &a) in on.iter().enumerate() {
-                        powers[a] = 1 + i16::from(d[i]);
-                    }
-                    for (i, &a) in off.iter().enumerate() {
-                        powers[a] = -i16::from(r[i]);
-                    }
-                    if !have.contains(&powers) && seen.insert(powers) {
-                        out.push(powers);
+            let mut emit_layer = |d_list: &[Vec<u8>], r_list: &[Vec<u8>]| {
+                for d in d_list {
+                    for r in r_list {
+                        let mut powers = [0i16; N];
+                        for (i, &a) in on.iter().enumerate() {
+                            powers[a] = 1 + i16::from(d[i]);
+                        }
+                        for (i, &a) in off.iter().enumerate() {
+                            powers[a] = -i16::from(r[i]);
+                        }
+                        if !have.contains(&powers) && seen.insert(powers) {
+                            out.push(powers);
+                        }
                     }
                 }
+            };
+            if held_rank < rank {
+                let (mut d, mut r) = (Vec::new(), Vec::new());
+                compositions(on.len(), dots, &mut d);
+                bounded(&caps, held_rank + 1, rank, &mut r);
+                emit_layer(&d, &r);
+            }
+            if target_dots > dots {
+                // Dotted rank outliers may carry more dots than the kept
+                // targets of `sector`; seed the missing dot layers inside
+                // the outlier's numerator rectangle so the outlier can lead
+                // a pivot instead of falling back to the level loop.
+                let (mut d, mut r) = (Vec::new(), Vec::new());
+                bounded(&vec![target_dots; on.len()], dots + 1, target_dots, &mut d);
+                bounded(&caps, 0, rank, &mut r);
+                emit_layer(&d, &r);
             }
         }
     }
@@ -6054,12 +6070,50 @@ pub(super) fn reduce<const N: usize>(
             let mut note: Option<String> = None;
             let mut taken: Option<(String, Vec<[i16; N]>, HashSet<[i16; N]>, usize)> = None;
             'rectangles: {
-                let rectangles = leaf_rectangles(sectors, &budgets, &index_of, open.iter(), routes);
-                let bounds: Budgets = rectangles.iter().zip(&budgets).map(|(r, b)| r.unwrap_or(*b)).collect();
-                let extra: Vec<[i16; N]> = self::seeds(sectors, &bounds, Some(previous.as_slice()), &seeded)
-                    .into_iter()
-                    .filter(|s| !have.contains(s))
-                    .collect();
+                let rectangles_of = |leaves: &[[i16; N]]| -> (Vec<Option<(usize, usize)>>, Vec<[i16; N]>) {
+                    let rectangles = leaf_rectangles(sectors, &budgets, &index_of, leaves.iter(), routes);
+                    let bounds: Budgets = rectangles.iter().zip(&budgets).map(|(r, b)| r.unwrap_or(*b)).collect();
+                    let extra: Vec<[i16; N]> = self::seeds(sectors, &bounds, Some(previous.as_slice()), &seeded)
+                        .into_iter()
+                        .filter(|s| !have.contains(s))
+                        .collect();
+                    (rectangles, extra)
+                };
+                let fits = |count: usize| (state.seeds.len() + count) as u128 * templates <= options.max_equations as u128;
+                let (mut rectangles, mut extra) = rectangles_of(&open);
+                let mut partial = String::new();
+                if !extra.is_empty() && !fits(extra.len()) {
+                    let union = (extra.len(), (state.seeds.len() + extra.len()) as u128 * templates);
+                    let selected = cheapest_first(
+                        &open,
+                        &|leaf| rectangles_of(&[leaf]).1.len(),
+                        &|leaves| rectangles_of(leaves),
+                        &|(_, extra)| fits(extra.len()),
+                    );
+                    let Some((leaves, (some_rectangles, some_extra))) = selected else {
+                        let grown = rectangles
+                            .iter()
+                            .zip(&budgets)
+                            .filter(|(r, b)| r.is_some_and(|r| r.0 > b.0 || r.1 > b.1))
+                            .count();
+                        note = Some(format!(
+                            "{} seeds in {grown} sectors, {} equations, above max_equations, as is each of its {} leaves' rectangles alone",
+                            union.0,
+                            union.1,
+                            open.len()
+                        ));
+                        break 'rectangles;
+                    };
+                    partial = format!(
+                        "cheapest first, the rectangles of {} of {} leaves (all {}: {} seeds, {} equations, above max_equations), ",
+                        leaves.len(),
+                        open.len(),
+                        open.len(),
+                        union.0,
+                        union.1
+                    );
+                    (rectangles, extra) = (some_rectangles, some_extra);
+                }
                 if extra.is_empty() {
                     break 'rectangles;
                 }
@@ -6104,7 +6158,7 @@ pub(super) fn reduce<const N: usize>(
                 };
                 let after = out.iter().chain(&face).filter(|p| !checked_here.contains(*p)).collect::<HashSet<_>>().len();
                 let text = format!(
-                    "at the leaves' own rank: {count} seeds in {grown} sectors, {equations} equations; {} -> {} leaves outside the box, {} -> {} on its face, {} of them checked by their rectangles; {before} -> {after} go to the level loop ({:.1} s)",
+                    "at the leaves' own rank: {partial}{count} seeds in {grown} sectors, {equations} equations; {} -> {} leaves outside the box, {} -> {} on its face, {} of them checked by their rectangles; {before} -> {after} go to the level loop ({:.1} s)",
                     outside.len(),
                     out.len(),
                     boundary.len(),
@@ -9813,6 +9867,29 @@ mod tests {
         let (thrice, whole_thrice) = rectangle_seeds(&sectors, &seeded, &held, &[outlier], None, 3, &none);
         assert_eq!((in_top_of(&thrice), whole_thrice), (15, true));
         assert_eq!(thrice.iter().filter(|s| s.map(|n| n > 0) == sub).count(), whole(1));
+    }
+
+    #[test]
+    fn a_dotted_outliers_rectangle_seeds_its_missing_dot_layers() {
+        let top = [true, true, true, false, false];
+        let sub = [true, true, false, false, false];
+        let sectors = [top, sub];
+        let seeded = [true, true];
+        // Kept box holds dots <= 0, rank <= 2 in top and dots <= 1, rank <= 2 in sub.
+        let held = [(0, 2), (1, 2)];
+        // Outlier in top has dots = 1, rank = 3: exceeds top's held dots (0) and rank (2).
+        let outlier = [2i16, 1, 1, -2, -1];
+        let none = HashSet::new();
+        let (rect, whole_rank) = rectangle_seeds(&sectors, &seeded, &held, &[outlier], None, 0, &none);
+        assert!(!whole_rank);
+        // The outlier itself (dots=1, rank=3) must be seeded in top.
+        assert!(rect.contains(&outlier), "dotted outlier missing from its own rectangle: {rect:?}");
+        // Also includes missing dots=1 layer at rank <= 2 in top (e.g. [2, 1, 1, 0, 0]).
+        assert!(rect.contains(&[2, 1, 1, 0, 0]));
+        // Subsector already held dots=1, so only rank=3 seeds appear there.
+        let in_sub: Vec<&[i16; 5]> = rect.iter().filter(|s| s.map(|n| n > 0) == sub).collect();
+        assert!(!in_sub.is_empty());
+        assert!(in_sub.iter().all(|s| weight(s).2 == 3 && weight(s).1 <= 1));
     }
 
     /// Review D5 H-1: an envelope that declines (every box above
