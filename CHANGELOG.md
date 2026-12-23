@@ -118,12 +118,12 @@
 
 ### Changed
 - Dependencies: the manifest names branches instead of revisions: `main` of GammaLoop (HEPKit, Linnet, Spenso, Idenso) and of
-  RustRed, and `community` of Symbolica (Symbolica, Numerica, Graphica). `Cargo.lock` holds the commits `8e703406`, `898609a5`
-  and `dcaa7f76`. The last is not the branch head: the next community commit makes `Ring::nth` generic, and RustRed `main` does
-  not compile with that yet, so build with `--locked`. An embedding workspace must declare GammaLoop and RustRed with the same
-  branches: with a `rev`, even of the same commit, Cargo builds a second copy of those crates with incompatible types. For
-  Symbolica the crates.io patch table of that workspace decides, and it may name the branch or a `rev`. See
-  `docs/dependency-embedding.md`.
+  RustRed, and `community` of Symbolica (Symbolica, Numerica, Graphica). `Cargo.lock` holds the commits `8e703406`, `df9060ce`
+  and `04c35556`. Symbolica made `Ring::nth` generic in `efde0861`; RustRed follows from `5d36be2f` on, and RustFlow with this
+  lock (`fixed_series::FixedComplexRing`). RustFlow, RustRed and Symbolica must therefore move in one step, also in an
+  embedding workspace. Such a workspace must declare GammaLoop and RustRed with the same branches: with a `rev`, even of the
+  same commit, Cargo builds a second copy of those crates with incompatible types. For Symbolica the crates.io patch table of
+  that workspace decides, and it may name the branch or a `rev`. See `docs/dependency-embedding.md`.
   - The Higgs-jet amplitude uses HEPKit's staged generation (`Process::amplitude`, `Request::build`,
     `BuiltDiagramSet::into_amplitude`), which replaced `GenerationOptions`. It still names its graphs `D<n>`, but HEPKit now
     numbers graphs in canonical order and computes `DiagramId` from the structure alone, so names and ids stored with

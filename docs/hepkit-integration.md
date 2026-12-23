@@ -6,8 +6,8 @@ The standalone build takes HEPKit, Linnet, Spenso and Idenso from GammaLoop's
 `main` branch, Symbolica/Numerica/Graphica from Symbolica's `community` branch and
 RustRed from its `main` branch. `Cargo.lock` holds the commits:
 [`8e703406f3780138247c878e6bb855696e88be79`](https://github.com/alphal00p/gammaloop/commit/8e703406f3780138247c878e6bb855696e88be79),
-[`dcaa7f760fff73b05425c36151dfee608389830b`](https://github.com/symbolica-dev/symbolica/commit/dcaa7f760fff73b05425c36151dfee608389830b) and
-[`898609a594170857f23052eca4d3afb7025e147f`](https://github.com/alphal00p/rustred/commit/898609a594170857f23052eca4d3afb7025e147f).
+[`04c35556ce91528d27195e1875d59b22007d0974`](https://github.com/symbolica-dev/symbolica/commit/04c35556ce91528d27195e1875d59b22007d0974) and
+[`df9060ce364d007157c702a9edd95bd67cd2ab00`](https://github.com/alphal00p/rustred/commit/df9060ce364d007157c702a9edd95bd67cd2ab00).
 [Dependency embedding](dependency-embedding.md) says what an embedding workspace must declare.
 The standalone and community manifests each own their shared-owner patch tables.
 

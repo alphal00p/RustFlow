@@ -97,8 +97,8 @@ impl Ring for FixedComplexRing {
     fn one(&self) -> C {
         self.precision().i(1)
     }
-    fn nth(&self, n: Integer) -> C {
-        self.precision().rational(&Rational::from(n))
+    fn nth(&self, n: impl Into<Integer>) -> C {
+        self.precision().rational(&Rational::from(n.into()))
     }
     fn pow(&self, a: &C, mut n: u64) -> C {
         let p = self.precision();
