@@ -100,6 +100,80 @@ fn backward_strategy_changes_complete_cache_identity_but_reuses_native_work() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// Display of an expression has colours in a terminal. The child processes
+/// switch them off and on; the keys must not notice.
+#[test]
+fn keys_do_not_depend_on_the_terminal() {
+    const CHILD: &str = "RUSTFLOW_KEY_TEXT_DIRECTORY";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let directory = std::path::PathBuf::from(directory);
+        let constant = parse!("-m2^2-s*eps");
+        let family = IntegralFamily {
+            name: "key_text_tadpole".into(),
+            loops: vec!["l".into()],
+            external: vec![],
+            external_gram: vec![],
+            propagators: vec![Propagator {
+                constant: constant.clone(),
+                scalar_products: vec![Atom::num(1)],
+            }],
+            physical_propagators: 1,
+            epsilon: symbol!("eps"),
+            dimension: 4,
+        };
+        let target = Integral(vec![1]);
+        cache::CachedBackend {
+            backend: CountBackend(AtomicUsize::new(0)),
+            directory: directory.join("reductions"),
+        }
+        .reduce(
+            &family,
+            std::slice::from_ref(&target),
+            &RunContext::default(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("integral-key"),
+            family.integral_key(&target).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(directory.join("display"), constant.to_string()).unwrap();
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!("rustflow-key-text-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let [plain, coloured] = ["0", "1"].map(|colour| {
+        let directory = directory.join(colour);
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "keys_do_not_depend_on_the_terminal",
+                "--nocapture",
+            ])
+            .env(CHILD, &directory)
+            .env("SYMBOLICA_COLOR", colour)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let entries = std::fs::read_dir(directory.join("reductions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        let text = |name| std::fs::read_to_string(directory.join(name)).unwrap();
+        (entries, text("integral-key"), text("display"))
+    });
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_ne!(plain.2, coloured.2, "the colours are not switched on");
+    assert_eq!(plain.0, coloured.0, "file name of the stored reduction");
+    assert_eq!(plain.1, coloured.1, "integral key");
+}
+
 #[test]
 fn restart_invalidation_and_corruption() {
     let directory = std::env::temp_dir().join(format!(

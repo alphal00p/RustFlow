@@ -57,15 +57,17 @@ digits on the target masters at 0.57x its CPU time.
 
 Requires Rust 1.96 or newer. The standalone manifest takes Symbolica and its
 companion crates from the official `community` branch, and the lock holds commit
-[`dcaa7f760fff73b05425c36151dfee608389830b`](https://github.com/symbolica-dev/symbolica/commit/dcaa7f760fff73b05425c36151dfee608389830b)
+[`04c35556ce91528d27195e1875d59b22007d0974`](https://github.com/symbolica-dev/symbolica/commit/04c35556ce91528d27195e1875d59b22007d0974)
 (Symbolica 3.0.2, Numerica 3.1.0, Graphica 3.0.1), including the root convergence,
-exact division and complex C++ export fixes. Build with `--locked`: later community
-commits change `Ring::nth`, which RustRed `main` does not follow yet. The embedding
-host owns its corresponding shared dependency graph; the frozen notebook wheel
-retains its recorded revision. See
+exact division and complex C++ export fixes. `--locked` builds with the commits in
+`Cargo.lock`, which were tested; `cargo update` moves to the heads of the branches. A crate
+that depends on RustFlow has to copy its patch table, otherwise Cargo finds no versions, and
+to set `RUSTFLOW_WORKSPACE_MANIFEST`, otherwise the build fails or records the wrong sources.
+The embedding host owns its corresponding shared dependency graph; the frozen notebook
+wheel retains its recorded revision. See
 [embedding and source fingerprints](docs/dependency-embedding.md).
 
-RustRed is a Git dependency on its `main` branch, locked at `898609a5`; its
+RustRed is a Git dependency on its `main` branch, locked at `df9060ce`; its
 experimental reconstruction feature is disabled. The high-level multiloop solver defaults to
 exact rational epsilon specialization before IBP elimination;
 `sampled_reduction: false` selects fully symbolic epsilon reduction. Upstream

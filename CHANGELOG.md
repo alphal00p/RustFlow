@@ -118,12 +118,12 @@
 
 ### Changed
 - Dependencies: the manifest names branches instead of revisions: `main` of GammaLoop (HEPKit, Linnet, Spenso, Idenso) and of
-  RustRed, and `community` of Symbolica (Symbolica, Numerica, Graphica). `Cargo.lock` holds the commits `8e703406`, `898609a5`
-  and `dcaa7f76`. The last is not the branch head: the next community commit makes `Ring::nth` generic, and RustRed `main` does
-  not compile with that yet, so build with `--locked`. An embedding workspace must declare GammaLoop and RustRed with the same
-  branches: with a `rev`, even of the same commit, Cargo builds a second copy of those crates with incompatible types. For
-  Symbolica the crates.io patch table of that workspace decides, and it may name the branch or a `rev`. See
-  `docs/dependency-embedding.md`.
+  RustRed, and `community` of Symbolica (Symbolica, Numerica, Graphica). `Cargo.lock` holds the commits `8e703406`, `df9060ce`
+  and `04c35556`. Symbolica made `Ring::nth` generic in `efde0861`; RustRed follows from `5d36be2f` on, and RustFlow with this
+  lock (`fixed_series::FixedComplexRing`). RustFlow, RustRed and Symbolica must therefore move in one step, also in an
+  embedding workspace. Such a workspace must declare GammaLoop and RustRed with the same branches: with a `rev`, even of the
+  same commit, Cargo builds a second copy of those crates with incompatible types. For Symbolica the crates.io patch table of
+  that workspace decides, and it may name the branch or a `rev`. See `docs/dependency-embedding.md`.
   - The Higgs-jet amplitude uses HEPKit's staged generation (`Process::amplitude`, `Request::build`,
     `BuiltDiagramSet::into_amplitude`), which replaced `GenerationOptions`. It still names its graphs `D<n>`, but HEPKit now
     numbers graphs in canonical order and computes `DiagramId` from the structure alone, so names and ids stored with
@@ -135,6 +135,11 @@
     compact DOT graph whose file gives no name has the empty name, as before.
   - The new sources give persistent caches a new identity. Stored reductions, systems and samples are computed again. A boundary
     cache or a transport checkpoint of an earlier build is refused with an error and needs a new directory.
+- The keys of stored reductions (`cache::CachedBackend`) and `IntegralFamily::integral_key` no longer depend on whether standard
+  output is a terminal. They used Symbolica's `Display`, which writes colours and superscripts there, so a run in a terminal
+  did not find the reductions that a batch job had stored, and stored them again. Values were not affected. The keys now use
+  the canonical text, which also names the namespace of every symbol. For a family with symbols
+  `integral_key` therefore returns another key than before, also without a terminal; keys that a program stored do not match.
 - Parametric reduction rules (`parametric_rules`) are also refused at index values where a weight of their derivation has a
   pole, even if the rule itself is regular there (RustRed's `hidden_poles`). Such targets go to another
   rule or to the concrete solver.

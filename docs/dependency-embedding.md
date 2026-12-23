@@ -17,7 +17,7 @@ and Idenso from the canonical `https://github.com/alphal00p/gammaloop`
 repository. The standalone manifest declares every GammaLoop crate and RustRed
 with `branch = "main"`; `Cargo.lock` holds the exact commits, GammaLoop
 `8e703406f3780138247c878e6bb855696e88be79` and RustRed
-`898609a594170857f23052eca4d3afb7025e147f`. An embedding workspace must
+`df9060ce364d007157c702a9edd95bd67cd2ab00`. An embedding workspace must
 declare the same `branch`: Cargo treats `branch = "main"` and a `rev` as different
 sources of the same crates, even where both name one commit, and would build the
 crates declared by `rev`, and those they need from that repository, twice with
@@ -26,24 +26,29 @@ RustFlow was tested with, give them to `cargo update --precise`:
 
 ```sh
 cargo update feynkit-graph --precise 8e703406f3780138247c878e6bb855696e88be79
-cargo update rustred --precise 898609a594170857f23052eca4d3afb7025e147f
-cargo update symbolica --precise dcaa7f760fff73b05425c36151dfee608389830b
+cargo update rustred --precise df9060ce364d007157c702a9edd95bd67cd2ab00
+cargo update symbolica --precise 04c35556ce91528d27195e1875d59b22007d0974
 ```
 
-Each command moves all packages of its repository. The third is required at present.
-Later commits of the community branch, from `efde0861` on, make `Ring::nth` generic,
-and RustRed `main` at `898609a5` does not compile with them. A workspace without a lock takes
-the branch head and fails there; so does a plain `cargo update`, until RustRed follows.
-Instead of the third command, the three Symbolica lines of the patch table below may say
-`rev = "dcaa7f760fff73b05425c36151dfee608389830b"` in place of `branch = "community"`. RustFlow,
-GammaLoop and RustRed ask for these crates by version, so only the patch table of the
-workspace root selects their source, and there is no second copy.
+Each command moves all packages of its repository. RustFlow, RustRed and Symbolica must
+move together: the community branch made `Ring::nth` generic in `efde0861`, and RustRed
+follows from `5d36be2f` on. An older RustFlow or RustRed does not compile with a newer
+Symbolica, nor the other way round.
+
+A workspace without a lock takes the heads of the branches, and so does a plain
+`cargo update`. The heads move often: during 23 December 2026 GammaLoop went from `eabee2a7`
+to `f59b3681` and Symbolica from `04c35556` to `bea92f65`. RustFlow's tests were run with the
+commits in `Cargo.lock` only. To hold Symbolica at the tested commit, the three Symbolica
+lines of the patch table below may say `rev = "04c35556ce91528d27195e1875d59b22007d0974"` in place of
+`branch = "community"`. RustFlow, GammaLoop and RustRed ask for these crates by version, so
+only the patch table of the workspace root selects their source, and there is no second copy.
+
 The former fork-based package overrides have been
 removed. Historical validation reports
 retain their original owner revisions.
 
 The current lock selects Symbolica 3.0.2, Numerica 3.1.0 and Graphica 3.0.1
-from commit `dcaa7f760fff73b05425c36151dfee608389830b` of the official `community`
+from commit `04c35556ce91528d27195e1875d59b22007d0974` of the official `community`
 branch, which GammaLoop's own manifest also names. RustRed's rules exclude the
 index values at which a weight of their derivation has a pole, even where the
 rule itself is regular. RustRed's core Cargo package is
