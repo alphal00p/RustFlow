@@ -9,7 +9,7 @@ RustFlow now uses (see
 Use an upstream revision with the fix instead of the local owner patch below.
 The patch and failing-version instructions are retained to reproduce the
 original bug. All four modes of the Cargo example pass against `c3408e4b` and
-against the current pin. The original nonplanar 4-by-4 matrix also passes its
+against `4b15efef`, which RustFlow pinned at the time of this check. The original nonplanar 4-by-4 matrix also passes its
 exact equality assertion when linked against the `c3408e4b` release artifact,
 returning
 `(lambda - 2*eps)^3 * (lambda - 2*eps + 1/2)`.

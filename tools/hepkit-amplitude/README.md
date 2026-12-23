@@ -9,7 +9,8 @@ input conversion. The dependency layout expects `../hepkit` beside this checkout
 The workspace stays pinned to the HEPKit checkout of its recorded validation,
 `a33254faf0ac960c0589891ffdd2d8f38d334b05`, with Symbolica `75f8350`. It is not
 part of the RustFlow build and does not build against GammaLoop `main`, which
-RustFlow now uses. On `main`, `Amplitude::expression` and the state-summed
+RustFlow now uses. On `main`, staged requests (`Process::amplitude`, `Request::build`)
+replaced `GenerationOptions` and `generate_amplitude`, and `Amplitude::expression` and the state-summed
 expression are typed `SymbolicTensor` values rather than atoms. `main` also
 refuses covariant polarization sums on more than one colored massless vector
 leg, and `native-amplitude` and the shared scalar preparation sum all four

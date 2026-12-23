@@ -120,19 +120,24 @@
 - Dependencies: the manifest names branches instead of revisions: `main` of GammaLoop (HEPKit, Linnet, Spenso, Idenso) and of
   RustRed, and `community` of Symbolica (Symbolica, Numerica, Graphica). `Cargo.lock` holds the commits `8e703406`, `898609a5`
   and `dcaa7f76`. The last is not the branch head: the next community commit makes `Ring::nth` generic, and RustRed `main` does
-  not compile with that yet, so build with `--locked`. An embedding workspace must declare the same branches: with a `rev`,
-  even of the same commit, Cargo builds a second copy of these crates with incompatible types. See
+  not compile with that yet, so build with `--locked`. An embedding workspace must declare GammaLoop and RustRed with the same
+  branches: with a `rev`, even of the same commit, Cargo builds a second copy of those crates with incompatible types. For
+  Symbolica the crates.io patch table of that workspace decides, and it may name the branch or a `rev`. See
   `docs/dependency-embedding.md`.
   - The Higgs-jet amplitude uses HEPKit's staged generation (`Process::amplitude`, `Request::build`,
     `BuiltDiagramSet::into_amplitude`), which replaced `GenerationOptions`. It still names its graphs `D<n>`, but HEPKit now
     numbers graphs in canonical order and computes `DiagramId` from the structure alone, so names and ids stored with
-    earlier versions denote other graphs or none.
-  - HEPKit corrected the ghost-gluon vertex of its Standard Model (`UUV1`): the momentum is now that of the other ghost. Graphs
-    with ghost lines have other numerators than before.
-  - HEPKit graph names are optional. `GraphIntegral` labels the families of an unnamed graph by its `DiagramId`.
-  - The new sources give persistent caches a new identity, so existing cache entries are computed again.
+    earlier versions denote other graphs or none. HEPKit also computes model fingerprints differently and refuses serialized
+    (annotated) DOT from earlier versions.
+  - HEPKit corrected the vertices of two ghosts and a vector boson in its Standard Model (`UUV1`, QCD and electroweak): the
+    momentum is now that of the other ghost. Graphs with ghost lines have other numerators than before.
+  - HEPKit graph names are optional. `GraphIntegral` labels the families of a graph without a name by its `DiagramId`. A
+    compact DOT graph whose file gives no name has the empty name, as before.
+  - The new sources give persistent caches a new identity. Stored reductions, systems and samples are computed again. A boundary
+    cache or a transport checkpoint of an earlier build is refused with an error and needs a new directory.
 - Parametric reduction rules (`parametric_rules`) are also refused at index values where a weight of their derivation has a
-  pole, even if the rule itself is regular there (RustRed's `hidden_poles`). Such targets go to the concrete solver.
+  pole, even if the rule itself is regular there (RustRed's `hidden_poles`). Such targets go to another
+  rule or to the concrete solver.
 - Dependencies, earlier in this cycle: the HEPKit, Linnet, Spenso and Idenso crates moved to GammaLoop `main` commit
   `cd79757a`; the deleted `feynkit` branch was merged into `main`; Spenso's `shadowing` feature is now `symbolica`, Linnet no
   longer has `nodestore-vec`, and `python_stubgen` enables `feynkit-py/python-stubs`.

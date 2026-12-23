@@ -19,9 +19,10 @@ with `branch = "main"`; `Cargo.lock` holds the exact commits, GammaLoop
 `8e703406f3780138247c878e6bb855696e88be79` and RustRed
 `898609a594170857f23052eca4d3afb7025e147f`. An embedding workspace must
 declare the same `branch`: Cargo treats `branch = "main"` and a `rev` as different
-sources of the same crates, even where both name one commit, and would build every
-crate twice with incompatible types. The workspace's own lock decides the commits.
-To use the ones RustFlow was tested with, give them to `cargo update --precise`:
+sources of the same crates, even where both name one commit, and would build the
+crates declared by `rev`, and those they need from that repository, twice with
+incompatible types. The workspace's own lock decides the commits. To use the ones
+RustFlow was tested with, give them to `cargo update --precise`:
 
 ```sh
 cargo update feynkit-graph --precise 8e703406f3780138247c878e6bb855696e88be79
@@ -33,6 +34,10 @@ Each command moves all packages of its repository. The third is required at pres
 Later commits of the community branch, from `efde0861` on, make `Ring::nth` generic,
 and RustRed `main` at `898609a5` does not compile with them. A workspace without a lock takes
 the branch head and fails there; so does a plain `cargo update`, until RustRed follows.
+Instead of the third command, the three Symbolica lines of the patch table below may say
+`rev = "dcaa7f760fff73b05425c36151dfee608389830b"` in place of `branch = "community"`. RustFlow,
+GammaLoop and RustRed ask for these crates by version, so only the patch table of the
+workspace root selects their source, and there is no second copy.
 The former fork-based package overrides have been
 removed. Historical validation reports
 retain their original owner revisions.
@@ -190,6 +195,12 @@ that does not contain the actual current crate. Dependencies must already be
 fetched, as with any offline build. Source overrides must be declared in Cargo
 configuration or the manifest, not exclusively in transient `--config` command
 arguments, so the nested metadata invocation sees the same graph.
+
+A host has to set `RUSTFLOW_WORKSPACE_MANIFEST`, otherwise the digests describe the lock of
+RustFlow and not the lock of the host. The two can differ, because RustFlow's manifest names
+branches: hosts with different RustRed commits then have the same cache identity and can share
+stored reductions. `cargo install` needs `--locked` for the same reason, because it ignores the
+lock otherwise.
 
 The fingerprint incorporates the owning workspace manifest and lock, Cargo
 configuration (including `$CARGO_HOME/config.toml`), resolved package identities and features, and actual Git/path dependency

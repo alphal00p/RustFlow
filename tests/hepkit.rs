@@ -104,6 +104,24 @@ fn native_graph_roundtrip_weights_and_edge_powers_are_preserved_once() {
 }
 
 #[test]
+fn an_unnamed_graph_is_labelled_by_its_structural_id() {
+    let kin = kinematics(Atom::num(-1));
+    let label = |dot: &str| {
+        let graph = GraphIntegral::from_dot(model(), dot, &kin).unwrap();
+        let family = groups(&graph, &KinematicPoint::default()).remove(0).0;
+        (family.name, graph.diagram().id().unwrap().to_string())
+    };
+    let (named, id) = label(BUBBLE);
+    assert_eq!(named, "massless_bubble::part0");
+    let unnamed = BUBBLE.replace(
+        "digraph massless_bubble {",
+        "digraph massless_bubble {\n feynkit_name=\"null\";",
+    );
+    // The id depends on the structure alone, not on the name.
+    assert_eq!(label(&unnamed), (format!("{id}::part0"), id));
+}
+
+#[test]
 fn scalar_product_identity_controls_the_native_to_rustred_permutation() {
     let k = [
         symbols::loop_momentum().call(0),

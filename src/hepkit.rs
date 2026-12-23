@@ -461,7 +461,8 @@ impl GraphIntegral {
                     _ => input_error(error),
                 })?
         };
-        // HEPKit names are optional. An unnamed graph is labelled by its structural id.
+        // HEPKit names are optional. A graph without one is labelled by its structural id.
+        // An anonymous compact DOT digraph has the empty name, not none.
         let label = match self.diagram.name() {
             Some(name) => name.to_owned(),
             None => self.diagram.id().map_err(input_error)?.to_string(),

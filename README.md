@@ -105,12 +105,12 @@ runs keep completed samples separate from verified boundary values.
 ```sh
 nix develop
 # Configure SYMBOLICA_LICENSE in your own shell; never commit a license key.
-cargo test --release
-cargo run --release --example massless_bubble
-cargo run --release --bin rustflow -- graph examples/cli/massless-bubble.json
-cargo run --release --bin rustflow -- transport examples/cli/physical-transport.json
-cargo run --release --bin rustflow -- transport examples/cli/prescribed-transport.json
-cargo run --release --example two_loop_acceptance -- \
+cargo test --release --locked
+cargo run --release --locked --example massless_bubble
+cargo run --release --locked --bin rustflow -- graph examples/cli/massless-bubble.json
+cargo run --release --locked --bin rustflow -- transport examples/cli/physical-transport.json
+cargo run --release --locked --bin rustflow -- transport examples/cli/prescribed-transport.json
+cargo run --release --locked --example two_loop_acceptance -- \
   --symmetry-rules --parametric-rules --depth 3 --case-batch 32 \
   --max-targets 262144 --max-exact-frontier 512 \
   --max-backward-frontier 4096 --workers 4
