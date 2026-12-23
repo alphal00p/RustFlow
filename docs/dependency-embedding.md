@@ -7,26 +7,41 @@ crate does not build a second Python extension. PyO3 0.28 and the Symbolica
 
 For a fresh consumer checkout, follow the [published-input setup
 recipe](clean-community-build.md). The checked-in manifests and locks fetch the
-native owners directly from public Git pins. They require no local patch
+native owners directly from public Git sources. They require no local patch
 application or sibling checkout. The community manifest and lock select its
 RustFlow runtime revision.
 
 The standalone root and community host each own their Cargo patch tables;
 Cargo ignores a dependency's patch table. Both source HEPKit, Linnet, Spenso
 and Idenso from the canonical `https://github.com/alphal00p/gammaloop`
-repository. The standalone manifest pins every GammaLoop crate by revision to
-`main` commit `cd79757a5285b44dbe29feed37040a731ace795e`; the former `feynkit`
-branch was merged into `main` before its deletion. An embedding workspace must
-declare the same `rev`: Cargo treats `branch = "main"` and a `rev` as different
-sources of the same crates. The former fork-based package overrides have been
+repository. The standalone manifest declares every GammaLoop crate and RustRed
+with `branch = "main"`; `Cargo.lock` holds the exact commits, GammaLoop
+`8e703406f3780138247c878e6bb855696e88be79` and RustRed
+`898609a594170857f23052eca4d3afb7025e147f`. An embedding workspace must
+declare the same `branch`: Cargo treats `branch = "main"` and a `rev` as different
+sources of the same crates, even where both name one commit, and would build every
+crate twice with incompatible types. The workspace's own lock decides the commits.
+To use the ones RustFlow was tested with, give them to `cargo update --precise`:
+
+```sh
+cargo update feynkit-graph --precise 8e703406f3780138247c878e6bb855696e88be79
+cargo update rustred --precise 898609a594170857f23052eca4d3afb7025e147f
+cargo update symbolica --precise dcaa7f760fff73b05425c36151dfee608389830b
+```
+
+Each command moves all packages of its repository. The third is required at present.
+Later commits of the community branch, from `efde0861` on, make `Ring::nth` generic,
+and RustRed `main` at `898609a5` does not compile with them. A workspace without a lock takes
+the branch head and fails there; so does a plain `cargo update`, until RustRed follows.
+The former fork-based package overrides have been
 removed. Historical validation reports
 retain their original owner revisions.
 
-The current lock selects Symbolica 3.0.2, Numerica 3.0.2 and Graphica 3.0.1
-from community revision `4b15efef7baa286e41eddf02f72b1088eed0a26b`, and RustRed
-`7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa`. RustRed is pinned by revision: its
-main branch has since moved to a vendored Symbolica with sparse-solver APIs that
-the shared revision lacks. RustRed's core Cargo package is
+The current lock selects Symbolica 3.0.2, Numerica 3.1.0 and Graphica 3.0.1
+from commit `dcaa7f760fff73b05425c36151dfee608389830b` of the official `community`
+branch, which GammaLoop's own manifest also names. RustRed's rules exclude the
+index values at which a weight of their derivation has a pole, even where the
+rule itself is regular. RustRed's core Cargo package is
 `rustred`; its experimental `reconstruction` feature remains disabled. Native
 and Pyodide consumers select one shared arithmetic backend. `python` enables
 the native automatic evaluator; `python_wasm` enables its serial portable
@@ -48,18 +63,18 @@ Symbolica's checked division and inversion. The [minimal reproducer and
 validation](symbolica-exact-division-mre.md) explain the failure. The correction
 was first published in community commit `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`.
 That commit is no longer on any branch of the rewritten community history; the
-same patch is `07fc5edf`, an ancestor of the current shared revision `4b15efef`.
-The shared revision retains that fix and the earlier polynomial
+same patch is `07fc5edf`, an ancestor of the current `community` branch.
+The branch retains that fix and the earlier polynomial
 root-convergence correction (`473f49a6`), and adds the generic C++
-complex-constant export fix (`8fddba9e`). The community branch was rewritten
-after `4b15efef`, so the owning manifests pin all three algebra crates to it by
-revision. An embedding workspace copies this whole table:
+complex-constant export fix (`8fddba9e`). Upstream has rewritten this branch
+before; `Cargo.lock` keeps the tested commit until `cargo update` selects a new
+branch head. An embedding workspace copies this whole table:
 
 ```toml
 [patch.crates-io]
-symbolica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
-numerica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
-graphica = { git = "https://github.com/symbolica-dev/symbolica", rev = "4b15efef7baa286e41eddf02f72b1088eed0a26b" }
+symbolica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
+numerica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
+graphica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
 symbolica-typst-plugin = { git = "https://github.com/symbolica-dev/symbolica-typst-plugin", rev = "57b7455b37c30f4f87353c0073e49f5225e937ab" }
 ```
 
@@ -68,14 +83,14 @@ Spynso3 declare `symbolica-typst-plugin` as a crates.io dependency, which is not
 published there, and Cargo resolves optional dependencies when it writes a
 lock. GammaLoop's own patch table supplies it only inside GammaLoop's workspace.
 
-`4b15efef` is on no branch or tag of symbolica-dev/symbolica; Cargo fetches it
-from that repository by hash. It stays reachable through the annotated tag
+The former shared revision `4b15efef` is on no branch or tag of
+symbolica-dev/symbolica. It stays reachable through the annotated tag
 `rustflow-4b15efef` and the branch `loop_me_pyamplicol` of the fork
 `https://github.com/ValentinHirschi/symbolica`, in the same GitHub repository
 network, and as an ancestor of `refs/pull/163/head` (`3e2317a6`) of
 symbolica-dev/symbolica, the head of the closed pull request #163.
 
-Each checked-in lock selects that immutable commit. Once dependencies are
+Each checked-in lock selects one immutable commit. Once dependencies are
 fetched, `cargo metadata --locked --offline --format-version 1` checks the graph
 without rebuilding. Exactly one instance of each of these three packages must
 resolve from that upstream revision. The two-line local patch and isolated
@@ -131,9 +146,9 @@ through the host's patch table. Replacing Vakint with the crate from the HEPKit
 owner revision would discard that distinct implementation.
 
 For a custom embedding workspace, carry this crate's crates.io patch table
-into the owning workspace and use the same pinned GammaLoop revision,
-`cd79757a5285b44dbe29feed37040a731ace795e`, for every companion crate (and RustRed
-`7142e80e` if the host declares it directly). Verify the resolved graph and lock
+into the owning workspace and declare every companion crate from GammaLoop with
+`branch = "main"` (and RustRed likewise if the host declares it directly). Verify
+the resolved graph and lock
 contain one source and revision per owner. The community host's package checks validate native and
 browser dependency ownership, including disabled RustRed reconstruction.
 

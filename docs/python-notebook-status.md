@@ -205,8 +205,8 @@ It documents a defect of official community `c3408e4`: registering a coefficient
 domain from the writer callback during native export produced streams that native
 import could not read. The proposed owner fix
 [Symbolica PR #52](https://github.com/symbolica-dev/symbolica/pull/52) was closed
-unmerged, but the defect is fixed in the Symbolica that RustFlow now pins
-(community `4b15efef`): the unchanged reproducer imports both mutated streams
+unmerged, but the defect is fixed in community `4b15efef`, which RustFlow pinned
+at the time of this check: the unchanged reproducer imports both mutated streams
 exactly (it then stops at its own "race unexpectedly did not fail" assertion,
 which is written for the defective baseline). The directory is kept as the record
 of the defect and of its measured baseline.

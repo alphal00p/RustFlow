@@ -117,11 +117,25 @@
   tool's sample on the five target masters, 0.57x its CPU time; thread-count and kill/resume identity controls.
 
 ### Changed
-- Dependencies: the HEPKit, Linnet, Spenso and Idenso crates come from GammaLoop `main` commit `cd79757a`, pinned by `rev`; the
-  deleted `feynkit` branch was merged into `main`; Spenso's `shadowing` feature is now `symbolica`, Linnet no longer has
-  `nodestore-vec`, and `python_stubgen` enables `feynkit-py/python-stubs`. Symbolica, Numerica and Graphica stay on community
-  commit `4b15efef`, now pinned by `rev` because the community branch was rewritten after it. RustRed stays on `7142e80e`, now
-  pinned by `rev`: later RustRed main uses Symbolica sparse-solver APIs that are not in `4b15efef`.
+- Dependencies: the manifest names branches instead of revisions: `main` of GammaLoop (HEPKit, Linnet, Spenso, Idenso) and of
+  RustRed, and `community` of Symbolica (Symbolica, Numerica, Graphica). `Cargo.lock` holds the commits `8e703406`, `898609a5`
+  and `dcaa7f76`. The last is not the branch head: the next community commit makes `Ring::nth` generic, and RustRed `main` does
+  not compile with that yet, so build with `--locked`. An embedding workspace must declare the same branches: with a `rev`,
+  even of the same commit, Cargo builds a second copy of these crates with incompatible types. See
+  `docs/dependency-embedding.md`.
+  - The Higgs-jet amplitude uses HEPKit's staged generation (`Process::amplitude`, `Request::build`,
+    `BuiltDiagramSet::into_amplitude`), which replaced `GenerationOptions`. It still names its graphs `D<n>`, but HEPKit now
+    numbers graphs in canonical order and computes `DiagramId` from the structure alone, so names and ids stored with
+    earlier versions denote other graphs or none.
+  - HEPKit corrected the ghost-gluon vertex of its Standard Model (`UUV1`): the momentum is now that of the other ghost. Graphs
+    with ghost lines have other numerators than before.
+  - HEPKit graph names are optional. `GraphIntegral` labels the families of an unnamed graph by its `DiagramId`.
+  - The new sources give persistent caches a new identity, so existing cache entries are computed again.
+- Parametric reduction rules (`parametric_rules`) are also refused at index values where a weight of their derivation has a
+  pole, even if the rule itself is regular there (RustRed's `hidden_poles`). Such targets go to the concrete solver.
+- Dependencies, earlier in this cycle: the HEPKit, Linnet, Spenso and Idenso crates moved to GammaLoop `main` commit
+  `cd79757a`; the deleted `feynkit` branch was merged into `main`; Spenso's `shadowing` feature is now `symbolica`, Linnet no
+  longer has `nodestore-vec`, and `python_stubgen` enables `feynkit-py/python-stubs`.
 - Higgs-jet amplitude (`gg_hg::amplitude::HiggsJetAmplitude::new`): HEPKit on `main` refuses covariant polarization sums on more
   than one colored massless vector leg. The two incoming gluons now use each other's momentum as axial reference and the
   outgoing gluon keeps the covariant sum, and the massless gluon momenta are squared to zero before contraction. The

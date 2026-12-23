@@ -136,7 +136,7 @@ upstream parity is not established by process-specific benchmark success.
 |---|---|---|
 | AMFlow 2.0 | `26005517a288086c4cb4d1b26d829691bc088485` | Automatic auxiliary-mass boundaries, AMF/FT recursion, oracle |
 | DiffExp 1.1 | `784c8229bf92369a03f011a48e161522c8c54bbd` | Physical-variable transport, examples, oracle |
-| Symbolica community | `4b15efef7baa286e41eddf02f72b1088eed0a26b` | Current shared algebra and arbitrary-precision dependency, pinned by revision; older benchmark reports retain their measured revisions |
+| Symbolica community | `dcaa7f760fff73b05425c36151dfee608389830b` | Current shared algebra and arbitrary-precision dependency, `community` branch at the commit in `Cargo.lock`; older benchmark reports retain their measured revisions |
 
 DiffExp is checked out at `/common/dev/diffexp`. Its source is GPL-3.0-or-later;
 the Rust algorithms are implemented independently on this project's existing

@@ -1,22 +1,23 @@
 # OPTIONAL: standalone RustFlow development against a local GammaLoop checkout.
-# Normal builds use the GammaLoop revision pinned in Cargo.toml; no config copy
-# is needed. Start the checkout at that revision
-# (cd79757a5285b44dbe29feed37040a731ace795e) and replace all paths. The table
+# Normal builds use the GammaLoop commit in Cargo.lock; no config copy
+# is needed. Start the checkout at that commit
+# (8e703406f3780138247c878e6bb855696e88be79) and replace all paths. The table
 # lists every package Cargo.lock takes from GammaLoop.
 # Keep this machine-local file out of Git and deliberately update the local lock.
 # Do not copy it over a community host's fingerprint configuration: that host
 # owns its direct dependencies and its separate Vakint pin.
 # Symbolica/Numerica/Graphica and RustRed continue to use the manifest and lock.
 [patch."https://github.com/alphal00p/gammaloop"]
-dot-parser = { path = "/path/to/gammaloop/vendor/dot-parser" }
 feynkit-amplitude = { path = "/path/to/gammaloop/crates/feynkit-amplitude" }
 feynkit-cff = { path = "/path/to/gammaloop/crates/feynkit-cff" }
 feynkit-generator = { path = "/path/to/gammaloop/crates/feynkit-generator" }
 feynkit-graph = { path = "/path/to/gammaloop/crates/feynkit-graph" }
 feynkit-kinematics = { path = "/path/to/gammaloop/crates/feynkit-kinematics" }
 feynkit-model = { path = "/path/to/gammaloop/crates/feynkit-model" }
+feynkit-observables = { path = "/path/to/gammaloop/crates/feynkit-observables" }
 feynkit-py = { path = "/path/to/gammaloop/crates/feynkit-py" }
 feynkit-tensor = { path = "/path/to/gammaloop/crates/feynkit-tensor" }
+feynkit-ufo = { path = "/path/to/gammaloop/crates/feynkit-ufo" }
 gammaloop-workspace-hack = { path = "/path/to/gammaloop/crates/gammaloop-workspace-hack" }
 idenso = { path = "/path/to/gammaloop/crates/idenso" }
 kurvst = { path = "/path/to/gammaloop/crates/kurvst" }

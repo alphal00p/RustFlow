@@ -1,5 +1,5 @@
-use feynkit_graph::{EdgeId, IntegralFamily as NativeFamily, symbols};
-use feynkit_kinematics::Kinematics;
+use feynkit_graph::{EdgeId, IntegralFamily as NativeFamily};
+use feynkit_kinematics::{Kinematics, symbols};
 use feynkit_model::Model;
 use idenso::tensor::SymbolicTensor;
 use spenso::structure::representation::{Minkowski, RepName};

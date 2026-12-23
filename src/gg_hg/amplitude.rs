@@ -4,7 +4,7 @@
 //! tensor contraction. This module supplies the physical scalar products and
 //! uses Symbolica to separate coupling orders and propagate input uncertainty.
 use crate::{ComplexFloat, Error, Precision, Result, RunContext};
-use feynkit_generator::{GenerationOptions, Process};
+use feynkit_generator::{Loops, Naming, NumeratorOptions, Process, Restrict, Run};
 use feynkit_graph::FeynmanDiagram;
 use feynkit_kinematics::Kinematics;
 use feynkit_model::Model;
@@ -157,31 +157,22 @@ impl HiggsJetAmplitude {
         {
             model.parameter(&name).map_err(native_error)?;
         }
-        let process = Process::new([21_i64, 21], [21_i64, 25]).with_filters(
-            vec![],
-            Some(vec![
-                "GGGHEWZZ".into(),
-                "GGGHEWWW".into(),
-                "GGGHHEFT".into(),
-            ]),
-            vec![],
-        );
-        let amplitude = process
-            .generate_amplitude(
+        let amplitude = Process::new([21_i64, 21], [21_i64, 25])
+            .amplitude(Loops::total(0..=0))
+            .with_restrict(Restrict::new().only_vertices(["GGGHEWZZ", "GGGHEWWW", "GGGHHEFT"]))
+            .build(
                 model.clone(),
-                &GenerationOptions::default()
-                    .with_loop_count(0, 0)
-                    .map_err(native_error)?
-                    .threads(1),
-                Default::default(),
+                &NumeratorOptions::default().with_naming(Naming::prefix("D")),
+                &Run::default().threads(1),
             )
+            .and_then(|diagrams| diagrams.into_amplitude(Default::default()))
             .map_err(native_error)?;
         context.emit(crate::Progress::Stage {
             name: "summing native Higgs-jet spin and color states".into(),
         })?;
         let diagrams = amplitude.diagrams().to_vec();
         let momenta = (0..4)
-            .map(|i| feynkit_graph::symbols::external_momentum().call(i))
+            .map(|i| feynkit_kinematics::symbols::external_momentum().call(i))
             .collect::<Vec<_>>();
         // HEPKit allows the covariant sum on at most one colored massless
         // vector: the two incoming gluons use each other's momentum as axial

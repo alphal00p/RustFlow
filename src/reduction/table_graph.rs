@@ -1,17 +1,13 @@
 //! Per-call native graph planning for exact caller-supplied reduction tables.
 use super::{LinearCombination, Reduction};
 use crate::{Error, Integral, Result};
-use linnet::{
-    half_edge::{
-        HedgeGraph, NoData, NodeIndex, algorithms::DirectionBasis, builder::HedgeGraphBuilder,
-        involution::Flow,
-    },
-    tree::{Forest, child_vec::ChildVecStore},
+use linnet::half_edge::{
+    HedgeGraph, NodeIndex, algorithms::DirectionBasis, builder::HedgeGraphBuilder, involution::Flow,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 
-type Graph<'a> = HedgeGraph<(), &'a Integral, NoData, Forest<&'a Integral, ChildVecStore<()>>>;
+type Graph<'a> = HedgeGraph<(), &'a Integral>;
 
 /// Expand all requested roots through one current snapshot of the table.
 /// Duplicate targets share an output. Mutable public rules are never cached
@@ -149,8 +145,8 @@ fn plan<'a>(reduction: &'a Reduction, targets: &'a [Integral]) -> Result<Plan<'a
             builder.add_edge(nodes[key], nodes[child], (), true);
         }
     }
-    // The default bitset-per-node store is quadratic in large dependency DAGs;
-    // the owner's sparse forest store keeps incidence proportional to edges.
+    // Large dependency DAGs need the owner's default store: it keeps incidence
+    // proportional to edges.
     let graph: Graph<'_> = builder.build();
     let components = graph.strongly_connected_components(DirectionBasis::Underlying);
     let mut component_of = vec![usize::MAX; nodes.len()];

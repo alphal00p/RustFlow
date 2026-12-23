@@ -1,5 +1,7 @@
 use super::*;
-use rustred::solver::{Case, ExceptionalConditions, Power, RuleCandidate, SectorConfig};
+use rustred::solver::{
+    Case, ExceptionalConditions, Power, RuleCandidate, SectorConfig, extract_exceptions,
+};
 fn native_family() -> rustred::family::IntegralFamily {
     let (family, _) = crate::benchmarks::paper_two_loop().unwrap();
     let (family, _) = family
@@ -54,6 +56,7 @@ fn rule(sources: &SourceSystem<9>, delta: i16) -> SectorRule<9> {
             }],
             sources: vec![],
             stats: Default::default(),
+            hidden_poles: vec![],
         },
         exceptions: ExceptionalConditions::default(),
         dispatch_policy: RuleDispatchPolicy::Partition,
@@ -83,6 +86,24 @@ fn fixed_indices_and_exception_conjunction_are_checked() {
             .unwrap()
             .is_none()
     );
+}
+#[test]
+fn hidden_witness_poles_exclude_their_index_zeros() {
+    let sources = setup();
+    let solver = SectorSolver::new(&sources, sector(), SectorConfig::default()).unwrap();
+    let mut rule = rule(&sources, -1);
+    let covers = |rule: &mut SectorRule<9>, n: i16| {
+        rule.exceptions =
+            extract_exceptions(&rule.candidate, sources.index_variables(), &sector()).unwrap();
+        apply(rule, [0, n, 0, 0, 3, 0, 2, 0, 0], &sources, &solver)
+            .unwrap()
+            .is_some()
+    };
+    // The coefficients on the right are regular, so only the pole can exclude n = 3.
+    assert!(covers(&mut rule, 3));
+    rule.candidate.hidden_poles = vec![polynomial(&sources, Some(1), -3)];
+    assert!(!covers(&mut rule, 3));
+    assert!(covers(&mut rule, 4));
 }
 #[test]
 fn affine_equalities_and_original_denominators_are_checked() {
@@ -266,6 +287,10 @@ fn budget_exhausted_domain_preserves_exact_rules_and_fallbacks() {
     let partial = generic_rules(&solver, 3, 1);
     assert_eq!(partial.len(), 1);
     assert!(!partial[0].candidate.sources.is_empty());
+    // The copied rule keeps the hidden poles that its guards were extracted from.
+    assert!(!partial[0].candidate.hidden_poles.is_empty());
+    let guards = extract_exceptions(&partial[0].candidate, sources.index_variables(), &[true; 2]);
+    assert_eq!(guards.unwrap().branches, partial[0].exceptions.branches);
 
     // A one-case budget deliberately leaves exceptional faces uncovered.
     // Find one covered target and one genuinely reducible excluded target.
