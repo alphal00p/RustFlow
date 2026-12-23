@@ -186,7 +186,13 @@ impl IntegralFamily {
             Atom::var(self.epsilon),
             Atom::var(symbol!("symbolica_amflow::canonical_epsilon")),
         )]);
-        let canonical = |a: &Atom| substitute(a, &substitution).together().cancel().to_string();
+        // Display writes other characters in a terminal than in a file.
+        let canonical = |a: &Atom| {
+            substitute(a, &substitution)
+                .together()
+                .cancel()
+                .to_canonical_string()
+        };
         let mut factors = BTreeMap::<Vec<String>, i64>::new();
         for (propagator, &power) in self.propagators.iter().zip(&integral.0) {
             if power == 0 {

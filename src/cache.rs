@@ -213,17 +213,18 @@ impl<B: ReductionBackend> CachedBackend<B> {
         let mut targets = targets.iter().map(|i| i.0.clone()).collect::<Vec<_>>();
         targets.sort();
         targets.dedup();
+        // Display writes other characters in a terminal than in a file.
         let mut atoms = Vec::new();
         for p in &family.propagators {
-            atoms.push(p.constant.to_string());
-            atoms.extend(p.scalar_products.iter().map(ToString::to_string));
+            atoms.push(p.constant.to_canonical_string());
+            atoms.extend(p.scalar_products.iter().map(AtomCore::to_canonical_string));
         }
         atoms.extend(
             family
                 .external_gram
                 .iter()
                 .flatten()
-                .map(ToString::to_string),
+                .map(AtomCore::to_canonical_string),
         );
         let value = serde_json::json!([
             VERSION,
@@ -233,7 +234,7 @@ impl<B: ReductionBackend> CachedBackend<B> {
             self.backend.identity(),
             fingerprint,
             family.physical_propagators,
-            Atom::var(family.epsilon).to_string(),
+            Atom::var(family.epsilon).to_canonical_string(),
             atoms,
             targets
         ]);
