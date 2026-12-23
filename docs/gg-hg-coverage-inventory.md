@@ -60,7 +60,8 @@ the same `1e-26` envelope for every permutation and does not establish their
 actual errors.
 
 Native HEPKit already owns the amplitude machinery. Load one shared
-`Arc<Model>` from JSON, use `ModelProcessExt` and `Process::generate_amplitude`,
+`Arc<Model>` from JSON, use `ModelProcessExt`, `Process::amplitude`,
+`Request::build` and `BuiltDiagramSet::into_amplitude`,
 then `Amplitude::squared`, `SquaredAmplitude::sum_spins` and `sum_colors` with
 Idenso/Spenso contraction. This supports coherent W/Z tensor interference,
 Ward checks, and spin/color averaging without new tensor algebra. Raw UFO

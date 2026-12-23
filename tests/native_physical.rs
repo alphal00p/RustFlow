@@ -1,5 +1,4 @@
-use feynkit_graph::symbols;
-use feynkit_kinematics::Kinematics;
+use feynkit_kinematics::{Kinematics, symbols};
 use feynkit_model::Model;
 use std::{collections::BTreeMap, sync::Arc};
 use symbolica::prelude::*;

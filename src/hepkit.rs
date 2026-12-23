@@ -390,8 +390,9 @@ impl GraphIntegral {
         let projected = self
             .diagram
             .numerator()
-            .multiply(self.diagram.projector())
-            .and_then(|t| t.multiply(self.diagram.numerator_prefactor()))
+            .map_err(input_error)?
+            .try_mul(self.diagram.projector())
+            .and_then(|t| t.try_mul(self.diagram.numerator_prefactor()))
             .map_err(input_error)?;
         let factor = feynkit_graph::expressions::evaluate_overall_factor(
             self.diagram.overall_factor().as_view(),
@@ -460,6 +461,12 @@ impl GraphIntegral {
                     _ => input_error(error),
                 })?
         };
+        // HEPKit names are optional. A graph without one is labelled by its structural id.
+        // An anonymous compact DOT digraph has the empty name, not none.
+        let label = match self.diagram.name() {
+            Some(name) => name.to_owned(),
+            None => self.diagram.id().map_err(input_error)?.to_string(),
+        };
         let mut groups = Vec::new();
         for (index, (factor, powers)) in parts.into_iter().enumerate() {
             context.cancellation.check()?;
@@ -521,7 +528,7 @@ impl GraphIntegral {
             // Retain an empty term map for a vanishing numerator: the weighted
             // solver returns its exact zero with the family's Laurent range.
             let mut converted = converted;
-            converted.name = format!("{}::part{index}", self.diagram.name());
+            converted.name = format!("{label}::part{index}");
             groups.push((converted, terms));
         }
         Ok(groups)

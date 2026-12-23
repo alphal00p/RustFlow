@@ -23,7 +23,7 @@ GF = π α MZ² / (sqrt(2) MW² (MZ² - MW²)).
 
 Momentum labels are `G0,G1` incoming and `G2,H3` outgoing, with `t=(P0-P2)²` and metric `+---`. Form factors already include `-MV^(-4)/(4π)^4`; native model couplings are applied once. Native model `value` fields containing binary64 defaults are never used in the evaluation. Original analytic parameter definitions and coupling definitions are expanded, and every supplied decimal form factor is parsed as an exact rational before MPFR evaluation.
 
-The calculation uses native `Process::generate_amplitude`, `Amplitude::squared`, spin/color sums, Idenso `SymbolicTensor::expanded` and `simplify_algebra`, native SU(3) Casimir formulas, and `Kinematics::apply`. Symbolica owns scalar differentiation, polynomial conversion, and the 256/384-bit evaluations. No tensor or color contraction algorithm is reimplemented here. The native 256/384-bit change is `4.055674264672502e-84` absolute.
+The calculation uses native `Process::amplitude`, `Request::build`, `BuiltDiagramSet::into_amplitude`, `Amplitude::squared`, spin/color sums, Idenso `SymbolicTensor::expanded` and `simplify_algebra`, native SU(3) Casimir formulas, and `Kinematics::apply`. Symbolica owns scalar differentiation, polynomial conversion, and the 256/384-bit evaluations. No tensor or color contraction algorithm is reimplemented here. The native 256/384-bit change is `4.055674264672502e-84` absolute.
 
 Native polynomial grouping certifies that the final expression is homogeneous quadratic in the 16 real form-factor components. The conditional source-error estimate uses
 

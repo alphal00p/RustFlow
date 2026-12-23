@@ -28,7 +28,7 @@ fn cut_bindings_share_native_objects_preserve_precision_and_cancel_without_the_g
         local.set_item("hep", &hep)?;
         local.set_item("diagram", PyFeynmanDiagram::from(native_cut_graph::diagram()))?;
         local.set_item("D", PythonExpression::from(native_cut_graph::kinematics().dimension().to_symbolic()))?;
-        local.set_item("P", PythonExpression::from(feynkit_graph::symbols::external_momentum().call(0)))?;
+        local.set_item("P", PythonExpression::from(feynkit_kinematics::symbols::external_momentum().call(0)))?;
         local.set_item("s", PythonExpression::from(Atom::num(25)))?;
         local.set_item("eps", PythonExpression::from(Atom::var(symbol!("native_cut_python::eps"))))?;
         local.set_item("one", PythonExpression::from(Atom::one()))?;
@@ -118,7 +118,7 @@ fn selection_only_diagrams_are_refused_by_both_python_workflows() {
         local.set_item("diagram", PyFeynmanDiagram::from(native_cut_graph::selection_only_diagram()))?;
         for (name, value) in [
             ("D", native_cut_graph::kinematics().dimension().to_symbolic()),
-            ("P", feynkit_graph::symbols::external_momentum().call(0)),
+            ("P", feynkit_kinematics::symbols::external_momentum().call(0)),
             ("s", Atom::num(25)),
             ("eps", Atom::var(symbol!("native_cut_python_selection::eps"))),
             ("one", Atom::one()),
@@ -162,7 +162,7 @@ fn explicit_slot_options_roundtrip_and_evaluate_native_partial_cut_flow() {
         local.set_item("terminal", PyFeynmanDiagram::from(native_cut_graph::diagram()))?;
         for (name, value) in [
             ("D", native_cut_graph::kinematics().dimension().to_symbolic()),
-            ("P", feynkit_graph::symbols::external_momentum().call(0)),
+            ("P", feynkit_kinematics::symbols::external_momentum().call(0)),
             ("s", Atom::num(25)),
             ("M", Atom::var(symbol!("UFO::M"))),
             ("eps", Atom::var(symbol!("native_cut_python_slots::eps"))),

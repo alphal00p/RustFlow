@@ -2,14 +2,13 @@
 
 RustFlow accepts HEPKit's model JSON and native compact or serialized DOT directly through `FeynmanDiagram::from_dot`. HEPKit/Linnet own parsing, edge identities, graph validation, routing, denominator construction and partial fractions. Spenso/Idenso own scalar numerator contraction. This crate translates the resulting complete denominator basis into `IntegralFamily` and exact `LinearCombination` values. The application owns one loaded UFO model at a time and shares its `Arc<Model>` with all graph inputs; RustFlow does not maintain a competing model registry. Python bindings are optional modules in this crate, registered by the shared community extension under `symbolica.community.hep.integration`; the library and CLI remain usable without Python. See [dependency-embedding.md](dependency-embedding.md) for the current shared dependency graph and source fingerprint configuration.
 
-The standalone build takes HEPKit, Linnet, Spenso and Idenso from GammaLoop
-`main` commit
-[`cd79757a5285b44dbe29feed37040a731ace795e`](https://github.com/alphal00p/gammaloop/commit/cd79757a5285b44dbe29feed37040a731ace795e),
-and Symbolica/Numerica/Graphica from community commit
-[`4b15efef7baa286e41eddf02f72b1088eed0a26b`](https://github.com/symbolica-dev/symbolica/commit/4b15efef7baa286e41eddf02f72b1088eed0a26b),
-both pinned by revision. RustRed is pinned by revision to
-[`7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa`](https://github.com/alphal00p/rustred/commit/7142e80ed8b5cd7eeaf5b7ddde5ae1e6080a51fa).
-[Dependency embedding](dependency-embedding.md) gives the reasons for these pins.
+The standalone build takes HEPKit, Linnet, Spenso and Idenso from GammaLoop's
+`main` branch, Symbolica/Numerica/Graphica from Symbolica's `community` branch and
+RustRed from its `main` branch. `Cargo.lock` holds the commits:
+[`8e703406f3780138247c878e6bb855696e88be79`](https://github.com/alphal00p/gammaloop/commit/8e703406f3780138247c878e6bb855696e88be79),
+[`dcaa7f760fff73b05425c36151dfee608389830b`](https://github.com/symbolica-dev/symbolica/commit/dcaa7f760fff73b05425c36151dfee608389830b) and
+[`898609a594170857f23052eca4d3afb7025e147f`](https://github.com/alphal00p/rustred/commit/898609a594170857f23052eca4d3afb7025e147f).
+[Dependency embedding](dependency-embedding.md) says what an embedding workspace must declare.
 The standalone and community manifests each own their shared-owner patch tables.
 
 Earlier sources, kept for provenance:
@@ -71,7 +70,7 @@ new dependency graph's full notebook acceptance.
 let model = std::sync::Arc::new(feynkit_model::Model::from_json(&model_json)?);
 let dimension = symbolica::parse!("feynkit_graph::D");
 let kinematics = feynkit_kinematics::Kinematics::in_dimension(&dimension)?
-    .with_mass_squared(&feynkit_graph::symbols::external_momentum().call(1),
+    .with_mass_squared(&feynkit_kinematics::symbols::external_momentum().call(1),
                        symbolica::Atom::num(-1))?;
 let graph = symbolica_amflow::hepkit::GraphIntegral::from_dot(
     model, &dot, &kinematics,
@@ -169,6 +168,6 @@ does not reset the registry.
 
 ## Remaining numerical specialization
 
-Exact matrix determinant, multiplication and inversion already use Symbolica's matrix facilities. Since Symbolica/Numerica community revision `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`, and at the pinned `4b15efef`, native `Float::{add,sub,mul,div}_round` accepts an explicit precision and rounding direction. `numeric.rs` uses those primitives with `RoundingDirection::Nearest` for the real components of complex arithmetic, retaining the order and working precision of each intermediate operation. Output accuracy continues to come from independent checks, not from the working precision.
+Exact matrix determinant, multiplication and inversion already use Symbolica's matrix facilities. Since Symbolica/Numerica community revision `c3408e4ba1d3bdd4ea55678fad50e27009be13d4`, and in the current `community` branch, native `Float::{add,sub,mul,div}_round` accepts an explicit precision and rounding direction. `numeric.rs` uses those primitives with `RoundingDirection::Nearest` for the real components of complex arithmetic, retaining the order and working precision of each intermediate operation. Output accuracy continues to come from independent checks, not from the working precision.
 
 Floating matching and reusable Frobenius block solves still require numerical policies absent from the native matrix APIs. Numerica's `lib/numerica/src/tensors/matrix.rs::partial_row_reduce`/`solve` selects the first nonzero pivot, whereas these solves use magnitude pivoting. `FloatField` delegates to ordinary `Float` arithmetic, whose `fixed_precision()` remains false; it does not select the explicit rounding primitives above. The sparse native row reducer exposes LU/RREF factors, but no magnitude-pivot policy or reusable numerical right-hand-side solver. Replacing these routines therefore needs an owner-level field/pivot policy and reusable-factor solve API, followed by ill-conditioned matching and resonance validation. A generic field adapter alone would not preserve their behavior.

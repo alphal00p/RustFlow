@@ -826,6 +826,8 @@ fn solve<const N: usize>(
                                     rhs: terms,
                                     sources: Vec::new(),
                                     stats: Default::default(),
+                                    // Every index is fixed: no guard is left to extract.
+                                    hidden_poles: Vec::new(),
                                 }],
                                 residuals: Vec::new(),
                                 stats: Default::default(),
@@ -901,6 +903,8 @@ fn solve<const N: usize>(
                                     rhs: applied.terms,
                                     sources: Vec::new(),
                                     stats: Default::default(),
+                                    // Every index is fixed: no guard is left to extract.
+                                    hidden_poles: Vec::new(),
                                 }],
                                 residuals: Vec::new(),
                                 stats: Default::default(),

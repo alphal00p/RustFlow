@@ -60,6 +60,8 @@ fn generic_rules<const N: usize>(
                         rhs: rule.candidate.rhs.clone(),
                         sources: rule.candidate.sources.clone(),
                         stats: rule.candidate.stats,
+                        // `rule.exceptions` already guards their index zeros.
+                        hidden_poles: rule.candidate.hidden_poles.clone(),
                     },
                     exceptions: rule.exceptions.clone(),
                     dispatch_policy: rule.dispatch_policy,
