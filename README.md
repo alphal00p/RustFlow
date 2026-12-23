@@ -60,9 +60,11 @@ companion crates from the official `community` branch, and the lock holds commit
 [`04c35556ce91528d27195e1875d59b22007d0974`](https://github.com/symbolica-dev/symbolica/commit/04c35556ce91528d27195e1875d59b22007d0974)
 (Symbolica 3.0.2, Numerica 3.1.0, Graphica 3.0.1), including the root convergence,
 exact division and complex C++ export fixes. `--locked` builds with the commits in
-`Cargo.lock`, which were tested; `cargo update` moves to the heads of the branches. The
-embedding host owns its corresponding shared dependency graph; the frozen notebook wheel
-retains its recorded revision. See
+`Cargo.lock`, which were tested; `cargo update` moves to the heads of the branches. A crate
+that depends on RustFlow has to copy its patch table, otherwise Cargo finds no versions, and
+to set `RUSTFLOW_WORKSPACE_MANIFEST`, otherwise the build fails or records the wrong sources.
+The embedding host owns its corresponding shared dependency graph; the frozen notebook
+wheel retains its recorded revision. See
 [embedding and source fingerprints](docs/dependency-embedding.md).
 
 RustRed is a Git dependency on its `main` branch, locked at `df9060ce`; its

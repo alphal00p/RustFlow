@@ -36,10 +36,10 @@ follows from `5d36be2f` on. An older RustFlow or RustRed does not compile with a
 Symbolica, nor the other way round.
 
 A workspace without a lock takes the heads of the branches, and so does a plain
-`cargo update`. On 23 December 2026 these were GammaLoop `eabee2a7`, RustRed `df9060ce` and
-Symbolica `04c35556`. RustFlow compiles with them; its tests were run with the commits in
-`Cargo.lock`. To hold Symbolica at the tested commit, the three Symbolica lines of the patch
-table below may say `rev = "04c35556ce91528d27195e1875d59b22007d0974"` in place of
+`cargo update`. The heads move often: during 23 December 2026 GammaLoop went from `eabee2a7`
+to `f59b3681` and Symbolica from `04c35556` to `bea92f65`. RustFlow's tests were run with the
+commits in `Cargo.lock` only. To hold Symbolica at the tested commit, the three Symbolica
+lines of the patch table below may say `rev = "04c35556ce91528d27195e1875d59b22007d0974"` in place of
 `branch = "community"`. RustFlow, GammaLoop and RustRed ask for these crates by version, so
 only the patch table of the workspace root selects their source, and there is no second copy.
 

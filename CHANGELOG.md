@@ -138,7 +138,8 @@
 - The keys of stored reductions (`cache::CachedBackend`) and `IntegralFamily::integral_key` no longer depend on whether standard
   output is a terminal. They used Symbolica's `Display`, which writes colours and superscripts there, so a run in a terminal
   did not find the reductions that a batch job had stored, and stored them again. Values were not affected. The keys now use
-  the canonical text, which also names the namespace of every symbol.
+  the canonical text, which also names the namespace of every symbol. For a family with symbols
+  `integral_key` therefore returns another key than before, also without a terminal; keys that a program stored do not match.
 - Parametric reduction rules (`parametric_rules`) are also refused at index values where a weight of their derivation has a
   pole, even if the rule itself is regular there (RustRed's `hidden_poles`). Such targets go to another
   rule or to the concrete solver.
