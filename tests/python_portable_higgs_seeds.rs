@@ -168,15 +168,15 @@ assert isinstance(extended.coupling('GGGH_HEFT_C1').expression, core.Expression)
 for name in ['GGGHEWWW', 'GGGHEWZZ', 'GGGHHEFT']:
     assert extended.vertex_rule(name).particles == ['g', 'g', 'g', 'H']
 # The returned object is accepted directly by the native process owner.
-effective = hep.Restrict().only_vertices(['GGGHEWWW', 'GGGHEWZZ', 'GGGHHEFT'])
+effective = hep.diagram.Restrict().only_vertices(['GGGHEWWW', 'GGGHEWZZ', 'GGGHHEFT'])
 process = extended.process(['g', 'g'], ['g', 'H'])
 assert isinstance(process, hep.Process)
-request = process.amplitude(loops=hep.Loops.total(0), restrict=effective)
-assert isinstance(request, hep.Request)
+request = process.amplitude_request(loops=hep.diagram.Loops.total(0), restrict=effective)
+assert isinstance(request, hep.diagram.AmplitudeRequest)
 try:
-    model.process(['g', 'g'], ['g', 'H']).amplitude(loops=hep.Loops.total(0), restrict=effective)
+    model.process(['g', 'g'], ['g', 'H']).amplitude_request(loops=hep.diagram.Loops.total(0), restrict=effective)
     raise AssertionError('the unextended model accepted the effective vertices')
-except hep.GenerationError:
+except hep.diagram.GenerationError:
     pass
 extended_json = extended.to_json()
 try:
