@@ -59,6 +59,8 @@ pub mod kinematic_derivative;
 pub mod kinematics;
 #[cfg(feature = "automatic")]
 pub mod linear;
+#[cfg(feature = "native")]
+pub mod linear_source;
 pub mod local_coordinates;
 #[cfg(feature = "automatic")]
 mod massless_banana;
