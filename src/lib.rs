@@ -17,6 +17,8 @@ mod bubble;
 #[cfg(feature = "automatic")]
 pub mod cache;
 mod coefficient;
+#[cfg(feature = "native")]
+pub mod collocation;
 #[cfg(feature = "automatic")]
 pub mod common_mass;
 pub mod contour;
@@ -31,8 +33,6 @@ pub mod cuts;
 pub mod diffexp;
 #[cfg(feature = "native")]
 pub mod dispersive;
-#[cfg(feature = "native")]
-pub mod pflow;
 #[cfg(feature = "automatic")]
 pub mod engine;
 pub mod epsilon;
@@ -68,6 +68,8 @@ pub mod ode;
 pub mod options;
 #[cfg(feature = "native")]
 pub mod patch_kernel;
+#[cfg(feature = "native")]
+pub mod pflow;
 #[cfg(feature = "automatic")]
 pub mod phase_space;
 mod physical_conditions;

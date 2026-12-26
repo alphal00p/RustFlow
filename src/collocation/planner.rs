@@ -1,0 +1,343 @@
+//! Exact tests of the way, its cells and their points.
+use super::arithmetic::words_for;
+use super::grid::{Cell, Map, free_points, nested_order};
+use super::{ConnectionSource, ExactPoint, LaneBoundary, LaneSet, Line, LineConnection, Wall};
+use crate::algebraic::segment_zeros;
+use crate::family::{encode_complex, imaginary_parameter};
+use crate::{Error, Result, RunContext};
+use rug::Rational;
+use std::sync::Arc;
+use symbolica::prelude::{
+    Atom, AtomCore, IntegerRing, PolyVariable, Q, RationalPolynomial, Symbol, Z, symbol,
+};
+
+/// Digits per point below which a cell is split.
+const LEAST_RATE: f64 = 0.4;
+/// Digits per point that are assumed where no wall is known.
+const LARGEST_RATE: f64 = 1.2;
+
+/// Request of a transport.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollocationOptions {
+    /// Requested relative digits: the error of every function, over its largest
+    /// modulus on the way, below `10^-digits`.
+    pub digits: u32,
+    /// Further decimal digits of the samples and of the arithmetic. They have to
+    /// cover the growth of errors on the way, which [`super::transport`] measures;
+    /// it takes more by itself, at the price of new samples.
+    pub guard_digits: u32,
+    /// Digits beyond the requested ones for the first number of points,
+    /// `(digits + reserve_digits)` over the digits per point: for the growth of
+    /// errors on the way. More points follow only if these do not suffice.
+    pub reserve_digits: u32,
+    /// Largest number of points of one cell.
+    pub max_points: usize,
+    /// Points of every cell at which the equations are tested only.
+    pub check_points: usize,
+    /// Largest number of cells of the way.
+    pub max_cells: usize,
+    /// Worker threads. The result does not depend on them, bit by bit.
+    pub threads: usize,
+}
+
+impl Default for CollocationOptions {
+    fn default() -> Self {
+        Self {
+            digits: 20,
+            guard_digits: 10,
+            reserve_digits: 9,
+            max_points: 120,
+            check_points: 2,
+            max_cells: 16,
+            threads: 1,
+        }
+    }
+}
+
+impl CollocationOptions {
+    /// Bits of the arithmetic.
+    pub(super) fn bits(&self) -> u32 {
+        (f64::from(self.digits + self.guard_digits) * std::f64::consts::LOG2_10).ceil() as u32 + 12
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.digits == 0 || self.digits > 300 || self.guard_digits > 300 {
+            return Err(Error::InvalidInput(
+                "collocation needs 1 to 300 digits and at most 300 guard digits".into(),
+            ));
+        }
+        if words_for(self.bits()).is_none() {
+            return Err(Error::Limit("collocation holds at most 1024 bits".into()));
+        }
+        if self.max_points < 4 || self.check_points == 0 || self.max_cells == 0 || self.threads == 0
+        {
+            return Err(Error::InvalidInput(
+                "collocation needs at least 4 points, one check point, one cell and one thread"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A cell and the points it starts with.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PlannedCell {
+    pub(super) cell: Cell,
+    /// Digits per point of the rule.
+    pub(super) rate: f64,
+    /// Points after the start, without those of the check.
+    pub(super) points: usize,
+}
+
+/// The way of one transport: its cells, their variables and numbers of points.
+#[derive(Clone, Debug)]
+pub struct CollocationPlan {
+    pub(super) identity: String,
+    pub(super) line: Line,
+    pub(super) lanes: LaneSet,
+    pub(super) options: CollocationOptions,
+    pub(super) cells: Vec<PlannedCell>,
+    /// Zeros of the walls in the parameter of the line.
+    pub(super) zeros: Arc<Vec<(f64, f64)>>,
+}
+
+impl CollocationPlan {
+    /// Ends of the cells on the way, from 0 to 1.
+    pub fn cells(&self) -> Vec<(Rational, Rational)> {
+        self.cells
+            .iter()
+            .map(|c| (c.cell.from.clone(), c.cell.to.clone()))
+            .collect()
+    }
+
+    /// The points of the line at which the transport takes its first samples,
+    /// for suppliers that compute them in advance. `extra` more for every cell
+    /// are those that it adds next if the first are not enough. A supplier with
+    /// stored points uses its own.
+    pub fn points(&self, extra: usize) -> Vec<Rational> {
+        self.cells
+            .iter()
+            .flat_map(|c| free_points(&c.cell, c.points + self.options.check_points + extra))
+            .collect()
+    }
+
+    /// Smallest number of digits per point that the known walls allow; an
+    /// assumption where there are none.
+    pub fn digits_per_point(&self) -> f64 {
+        self.cells.iter().map(|c| c.rate).fold(f64::MAX, f64::min)
+    }
+}
+
+/// The restriction of a wall to the line: Gaussian rational coefficients of the
+/// powers of `x`.
+fn restriction(
+    wall: &Wall,
+    line: &Line,
+) -> Result<Vec<(symbolica::prelude::Rational, symbolica::prelude::Rational)>> {
+    let invalid = |why: String| Error::InvalidInput(format!("wall {}: {why}", wall.name));
+    let x: Symbol = symbol!("symbolica_amflow::collocation_parameter");
+    let unit = Atom::var(imaginary_parameter());
+    let number = |value: &(Rational, Rational)| {
+        Atom::num(value.0.clone()) + Atom::num(value.1.clone()) * &unit
+    };
+    let rules = line
+        .from
+        .0
+        .iter()
+        .zip(line.to.0.values())
+        .map(|((&variable, a), b)| {
+            let step = (Rational::from(&b.0 - &a.0), Rational::from(&b.1 - &a.1));
+            (
+                Atom::var(variable),
+                number(a) + Atom::var(x) * number(&step),
+            )
+        })
+        .collect();
+    let form = crate::family::substitute(&encode_complex(&wall.form), &rules);
+    let variables = Arc::new(vec![
+        PolyVariable::Symbol(x),
+        PolyVariable::Symbol(imaginary_parameter()),
+    ]);
+    let fraction: RationalPolynomial<IntegerRing, u16> = form
+        .try_to_rational_polynomial(&Q, &Z, variables)
+        .map_err(|e| invalid(e.to_string()))?;
+    if fraction.numerator.nvars() != 2 || !fraction.denominator.is_constant() {
+        return Err(invalid(
+            "a polynomial in the variables of the line is required".into(),
+        ));
+    }
+    let zero = symbolica::prelude::Rational::zero;
+    let mut line = vec![(zero(), zero())];
+    for term in &fraction.numerator {
+        let (power, unit) = (term.exponents[0] as usize, term.exponents[1]);
+        if line.len() <= power {
+            line.resize(power + 1, (zero(), zero()));
+        }
+        let mut value = symbolica::prelude::Rational::from(term.coefficient.clone());
+        if unit % 4 >= 2 {
+            value = -value;
+        }
+        let target = if unit % 2 == 1 {
+            &mut line[power].1
+        } else {
+            &mut line[power].0
+        };
+        *target = &*target + &value;
+    }
+    Ok(line)
+}
+
+/// The zeros of all walls in the parameter of the line, after the exact test
+/// that none lies on the way, ends included.
+fn wall_zeros(walls: &[Wall], line: &Line) -> Result<Vec<(f64, f64)>> {
+    let mut zeros = Vec::new();
+    for wall in walls {
+        let restricted = restriction(wall, line)?;
+        zeros.extend(segment_zeros(
+            &format!("wall {}", wall.name),
+            restricted,
+            &RunContext::default(),
+        )?);
+    }
+    Ok(zeros)
+}
+
+/// The cell with the variable that promises the most digits per point.
+fn best_cell(from: Rational, to: Rational, zeros: &[(f64, f64)]) -> (Cell, f64) {
+    let (low, high) = (from.to_f64(), to.to_f64());
+    let real = |z: &&(f64, f64)| z.1.abs() <= 1e-13 * z.0.abs();
+    let left = zeros
+        .iter()
+        .filter(real)
+        .map(|z| z.0)
+        .filter(|&x| x < low)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let right = zeros
+        .iter()
+        .filter(real)
+        .map(|z| z.0)
+        .filter(|&x| x > high)
+        .fold(f64::INFINITY, f64::min);
+    let left = Rational::from_f64(left).filter(|a| *a < from);
+    let right = Rational::from_f64(right).filter(|b| *b > to);
+    let maps = [
+        Some(Map::Linear),
+        left.clone().map(Map::Left),
+        right.clone().map(Map::Right),
+        left.zip(right).map(|(a, b)| Map::Both(a, b)),
+    ];
+    let mut best: Option<(Cell, f64)> = None;
+    for map in maps.into_iter().flatten() {
+        let cell = Cell {
+            from: from.clone(),
+            to: to.clone(),
+            map,
+        };
+        let rate = cell.digits_per_point(zeros);
+        if best.as_ref().is_none_or(|(_, largest)| rate > *largest) {
+            best = Some((cell, rate));
+        }
+    }
+    best.expect("the linear variable is always possible")
+}
+
+/// Halves of a cell in its variable.
+pub(super) fn halves(cell: &Cell, zeros: &[(f64, f64)]) -> [(Cell, f64); 2] {
+    let middle = cell.point(0.5);
+    [
+        best_cell(cell.from.clone(), middle.clone(), zeros),
+        best_cell(middle, cell.to.clone(), zeros),
+    ]
+}
+
+/// First number of points for a cell of the given rate.
+pub(super) fn first_points(rate: f64, options: &CollocationOptions) -> usize {
+    let digits = f64::from(options.digits.saturating_add(options.reserve_digits));
+    let points = (digits / rate.min(LARGEST_RATE)).ceil() as usize;
+    points.min(options.max_points)
+}
+
+/// The points of a cell in the order of use: free ones, or those the supplier
+/// has.
+pub(super) fn cell_points(
+    cell: &Cell,
+    connection: &dyn LineConnection,
+    count: usize,
+) -> Vec<Rational> {
+    match connection.points() {
+        None => free_points(cell, count),
+        Some(points) => {
+            let mut points = points
+                .iter()
+                .filter(|x| **x > cell.from && **x <= cell.to)
+                .cloned()
+                .collect::<Vec<_>>();
+            points.sort_unstable();
+            points.dedup();
+            let mut points = nested_order(cell, &points);
+            points.truncate(count);
+            points
+        }
+    }
+}
+
+/// Plan the transport of `start` to `target`: test exactly that no wall has a
+/// zero on the way (an error names the wall), choose the variable and split
+/// the way where the walls allow too few digits per point.
+pub fn plan(
+    source: &dyn ConnectionSource,
+    start: &LaneBoundary,
+    target: &ExactPoint,
+    options: &CollocationOptions,
+) -> Result<CollocationPlan> {
+    options.validate()?;
+    let line = Line {
+        from: start.point.clone(),
+        to: target.clone(),
+    };
+    line.validate()?;
+    if start.identity != source.identity() {
+        return Err(Error::InvalidInput(
+            "the start values belong to other equations or another basis".into(),
+        ));
+    }
+    let zeros = wall_zeros(source.walls(), &line)?;
+    let connection = source.on_line(&line, &start.lanes)?;
+    let mut cells = Vec::new();
+    let mut waiting = vec![best_cell(Rational::new(), Rational::from(1), &zeros)];
+    while let Some((cell, rate)) = waiting.pop() {
+        // Stored points are not divided among cells.
+        if rate < LEAST_RATE && connection.points().is_none() {
+            if cells.len() + waiting.len() + 2 > options.max_cells {
+                return Err(Error::Limit(format!(
+                    "the walls next to the way need more than {} cells",
+                    options.max_cells
+                )));
+            }
+            let [first, second] = halves(&cell, &zeros);
+            waiting.extend([second, first]);
+            continue;
+        }
+        let mut points = first_points(rate, options);
+        if let Some(stored) = connection.points() {
+            let available = stored.iter().filter(|x| **x > 0 && **x <= 1).count();
+            if available < options.check_points + 3 {
+                return Err(Error::InvalidInput(format!(
+                    "{available} stored points are too few for a transport"
+                )));
+            }
+            points = points.min(available - options.check_points);
+        }
+        let rate = rate.min(LARGEST_RATE);
+        cells.push(PlannedCell { cell, rate, points });
+    }
+    Ok(CollocationPlan {
+        identity: start.identity.clone(),
+        line,
+        lanes: start.lanes.clone(),
+        options: options.clone(),
+        cells,
+        zeros: Arc::new(zeros),
+    })
+}

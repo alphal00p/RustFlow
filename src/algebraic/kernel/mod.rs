@@ -63,6 +63,8 @@ pub use general::{
     AlgebraicKernel, ImaginaryDirection, PathPrescription, PlannedCrossing, PlannedPath, SideRule,
 };
 use series::*;
+#[cfg(feature = "native")]
+pub(crate) use singular::segment_zeros;
 use singular::*;
 
 /// Largest fraction of the distance to the nearest singular point covered by

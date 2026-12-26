@@ -8,7 +8,7 @@
 //! shared Frobenius treatment exposed by [`AlgebraicSystem::prepare_frobenius`].
 mod analytic_origin;
 mod canonical;
-mod connection;
+pub(crate) mod connection;
 mod frobenius;
 mod kernel;
 mod prepared;
@@ -38,6 +38,8 @@ use crate::{
 };
 pub use canonical::CanonicalAlgebraicSystem;
 pub(crate) use connection::check_orders;
+#[cfg(feature = "native")]
+pub(crate) use kernel::segment_zeros;
 pub(crate) use kernel::{ALGEBRAIC_KERNEL_PROVENANCE, KERNEL_PROVENANCE};
 pub use kernel::{
     AlgebraicKernel, CanonicalKernel, ImaginaryDirection, KernelDiagnostics, KernelRequest,

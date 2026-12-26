@@ -1,0 +1,1155 @@
+//! The collocation equations of one cell in one lane, block after block.
+//!
+//! For the nodes `x_0 < ... ` of a cell, with `x_0` its start, the values of the
+//! functions satisfy `sum_j D_ij y_c(x_j) - sum_c' A_cc'(x_i) y_c'(x_i) = 0` at
+//! every node but the first. A coupled block is solved with a factorisation in
+//! binary64 numbers and corrections: a correction has 53 bits, so the residual
+//! `r - M d` needs only products of a long and a short number, and it is formed
+//! without loss. The factorisation is repeated in long arithmetic if the
+//! corrections do not converge.
+use super::arithmetic::{Sum, Words, largest_product, scaled};
+use super::grid::Grid;
+use super::{BlockPattern, SampleValues};
+use crate::{Error, Result};
+use rug::{Complex, ops::CompleteRound};
+
+/// Solves with random signs that measure the propagation of errors.
+pub(super) const PROBES: usize = 4;
+/// Factor on the largest of them, for errors that add up.
+const PROBE_FACTOR: f64 = 8.0;
+/// Bits that every correction must gain.
+const LEAST_GAIN: i32 = 3;
+const MAX_CORRECTIONS: usize = 400;
+
+/// One coupled block with its entries inside and those to blocks before it.
+struct Block {
+    components: Vec<usize>,
+    /// Row, column (both within the block) and entry of the pattern.
+    inside: Vec<(usize, usize, usize)>,
+    /// Row within the block, component and entry of the pattern.
+    outside: Vec<(usize, usize, usize)>,
+}
+
+/// The pattern sorted by blocks.
+pub(super) struct Layout {
+    blocks: Vec<Block>,
+}
+
+impl Layout {
+    pub(super) fn new(pattern: &BlockPattern) -> Self {
+        let mut place = vec![(0, 0); pattern.dimension()];
+        for (index, block) in pattern.blocks().iter().enumerate() {
+            for (local, &component) in block.iter().enumerate() {
+                place[component as usize] = (index, local);
+            }
+        }
+        let mut blocks = pattern
+            .blocks()
+            .iter()
+            .map(|block| Block {
+                components: block.iter().map(|&c| c as usize).collect(),
+                inside: Vec::new(),
+                outside: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        for (entry, &(row, column)) in pattern.entries().iter().enumerate() {
+            let ((block, row), (other, local)) = (place[row as usize], place[column as usize]);
+            if block == other {
+                blocks[block].inside.push((row, local, entry));
+            } else {
+                blocks[block].outside.push((row, column as usize, entry));
+            }
+        }
+        for block in &mut blocks {
+            block.inside.sort_unstable();
+            block.outside.sort_unstable();
+        }
+        Self { blocks }
+    }
+}
+
+/// Real and imaginary parts.
+#[derive(Clone, Debug)]
+pub(super) struct Vector {
+    pub(super) real: Words,
+    pub(super) imaginary: Words,
+}
+
+impl Vector {
+    pub(super) fn new(words: usize, length: usize) -> Self {
+        Self {
+            real: Words::new(words, length),
+            imaginary: Words::new(words, length),
+        }
+    }
+
+    pub(super) fn set(&mut self, index: usize, value: &Complex) {
+        self.real.set(index, value.real());
+        self.imaginary.set(index, value.imag());
+    }
+
+    pub(super) fn get(&self, index: usize) -> Complex {
+        let bits = 64 * self.real.words() as u32;
+        Complex::with_val(bits, (self.real.float(index), self.imaginary.float(index)))
+    }
+
+    fn exponent(&self, index: usize) -> i32 {
+        self.real
+            .exponent(index)
+            .max(self.imaginary.exponent(index))
+    }
+
+    pub(super) fn modulus(&self, index: usize) -> f64 {
+        self.real
+            .binary64(index, 0)
+            .hypot(self.imaginary.binary64(index, 0))
+    }
+
+    fn pair(&self, index: usize) -> Pair {
+        (
+            self.real.binary64(index, 0),
+            self.imaginary.binary64(index, 0),
+        )
+    }
+}
+
+type Pair = (f64, f64);
+
+/// A product `+- a[i] b[j]` of a long number and another one.
+#[derive(Clone, Copy)]
+struct Product<'a> {
+    a: &'a Words,
+    i: usize,
+    b: &'a Words,
+    j: usize,
+    negate: bool,
+}
+
+/// `start + sum of products` of long numbers, into `target[index]`.
+fn long_sum<const K: usize, const W: usize>(
+    products: &[Product<'_>],
+    target: &mut Words,
+    index: usize,
+) {
+    let top = products
+        .iter()
+        .map(|p| largest_product(p.a, p.i, p.b, p.j))
+        .max();
+    let mut sum = Sum::<K, W>::below(top.unwrap_or(i32::MIN / 2));
+    for p in products {
+        sum.add_long(p.a, p.i, p.b, p.j, p.negate);
+    }
+    sum.store(target, index);
+}
+
+/// The two parts of `sum_k +- A_k y_k` as products, for an entry of a sample.
+fn entry_products<'a>(
+    sample: &'a SampleValues,
+    index: usize,
+    y: &'a Vector,
+    j: usize,
+    negate: bool,
+    real: &mut Vec<Product<'a>>,
+    imaginary: &mut Vec<Product<'a>>,
+) {
+    let product = |a, b, negate| Product {
+        a,
+        i: index,
+        b,
+        j,
+        negate,
+    };
+    if !sample.real.is_zero(index) {
+        real.push(product(&sample.real, &y.real, negate));
+        imaginary.push(product(&sample.real, &y.imaginary, negate));
+    }
+    if let Some(a) = sample.imaginary.as_ref().filter(|a| !a.is_zero(index)) {
+        real.push(product(a, &y.imaginary, !negate));
+        imaginary.push(product(a, &y.real, negate));
+    }
+}
+
+/// Dense factors with row exchanges.
+enum Factors {
+    Real(Vec<f64>),
+    Complex(Vec<f64>, Vec<f64>),
+    Long(Vec<Complex>),
+}
+
+/// The factorised equations of a block.
+struct Factorisation {
+    size: usize,
+    factors: Factors,
+    /// Row `i` of the factors is row `order[i]` of the equations.
+    order: Vec<usize>,
+    /// Row `i` of the equations was multiplied by `2^-scales[i]`.
+    scales: Vec<i32>,
+    /// Whether an unknown is `i` times a real solution of real equations.
+    turned: Vec<bool>,
+}
+
+/// `z_c` with `y_c = i^turned_c z_c` such that the equations for `z` are real:
+/// possible when every entry is real or imaginary and these fit together.
+fn real_form(
+    block: &Block,
+    samples: &[&SampleValues],
+    lane: usize,
+    lanes: usize,
+) -> Option<Vec<bool>> {
+    let n = block.components.len();
+    let mut neighbours = vec![Vec::new(); n];
+    for &(row, column, entry) in &block.inside {
+        let index = entry * lanes + lane;
+        let present = |part: fn(&SampleValues) -> Option<&Words>| {
+            samples
+                .iter()
+                .any(|s| part(s).is_some_and(|words| !words.is_zero(index)))
+        };
+        let imaginary = match (
+            present(|s| Some(&s.real)),
+            present(|s| s.imaginary.as_ref()),
+        ) {
+            (true, true) => return None,
+            (false, false) => continue,
+            (_, imaginary) => imaginary,
+        };
+        neighbours[row].push((column, imaginary));
+        neighbours[column].push((row, imaginary));
+    }
+    let mut turned = vec![None; n];
+    for root in 0..n {
+        if turned[root].is_some() {
+            continue;
+        }
+        turned[root] = Some(false);
+        let mut waiting = vec![root];
+        while let Some(c) = waiting.pop() {
+            for &(other, imaginary) in &neighbours[c] {
+                let expected = turned[c].map(|t| t != imaginary);
+                if turned[other].is_none() {
+                    turned[other] = expected;
+                    waiting.push(other);
+                } else if turned[other] != expected {
+                    return None;
+                }
+            }
+        }
+    }
+    turned.into_iter().collect()
+}
+
+impl Factorisation {
+    /// Factorise the equations of a block; `None` for a vanishing pivot.
+    fn new(
+        block: &Block,
+        grid: &Grid,
+        samples: &[&SampleValues],
+        lane: usize,
+        lanes: usize,
+        long: bool,
+    ) -> Option<Self> {
+        let (n, m) = (grid.len(), block.components.len());
+        let size = (n - 1) * m;
+        // Scales from the largest entry of every row.
+        let mut scales = Vec::with_capacity(size);
+        for i in 1..n {
+            let largest = (1..n)
+                .map(|j| grid.derivative.exponent(i * n + j))
+                .max()
+                .unwrap_or(0);
+            scales.extend(std::iter::repeat_n(largest, m));
+            for &(row, _, entry) in &block.inside {
+                let index = entry * lanes + lane;
+                let sample = samples[i - 1];
+                let scale = &mut scales[(i - 1) * m + row];
+                *scale = (*scale).max(sample.real.exponent(index));
+                if let Some(a) = &sample.imaginary {
+                    *scale = (*scale).max(a.exponent(index));
+                }
+            }
+        }
+        let turned = if long {
+            None
+        } else {
+            real_form(block, samples, lane, lanes)
+        };
+        let factors = if long {
+            Factors::Long(Self::long_matrix(block, grid, samples, lane))
+        } else {
+            let complex = turned.is_none();
+            let mut real = vec![0.0; size * size];
+            let mut imaginary = vec![0.0; if complex { size * size } else { 0 }];
+            for i in 1..n {
+                let sample = samples[i - 1];
+                for c in 0..m {
+                    let row = (i - 1) * m + c;
+                    for j in 1..n {
+                        real[row * size + (j - 1) * m + c] =
+                            grid.derivative.binary64(i * n + j, scales[row]);
+                    }
+                }
+                for &(c, column, entry) in &block.inside {
+                    let row = (i - 1) * m + c;
+                    let place = row * size + (i - 1) * m + column;
+                    let index = entry * lanes + lane;
+                    let a = sample.real.binary64(index, scales[row]);
+                    let b = sample
+                        .imaginary
+                        .as_ref()
+                        .map_or(0.0, |b| b.binary64(index, scales[row]));
+                    match &turned {
+                        // i^(t' - t) (a + i b), of which one part vanishes.
+                        Some(turned) => {
+                            real[place] -= if turned[c] == turned[column] {
+                                a
+                            } else if turned[c] {
+                                b
+                            } else {
+                                -b
+                            }
+                        }
+                        None => {
+                            real[place] -= a;
+                            imaginary[place] -= b;
+                        }
+                    }
+                }
+            }
+            if complex {
+                Factors::Complex(real, imaginary)
+            } else {
+                Factors::Real(real)
+            }
+        };
+        let mut result = Self {
+            size,
+            factors,
+            order: (0..size).collect(),
+            scales,
+            turned: turned.unwrap_or_default(),
+        };
+        let regular = match &mut result.factors {
+            Factors::Real(a) => factorise_real(a, &mut result.order),
+            Factors::Complex(a, b) => factorise_complex(a, b, &mut result.order),
+            Factors::Long(a) => factorise_long(a, &mut result.order),
+        };
+        regular.then_some(result)
+    }
+
+    fn long_matrix(
+        block: &Block,
+        grid: &Grid,
+        samples: &[&SampleValues],
+        lane: usize,
+    ) -> Vec<Complex> {
+        let (n, m) = (grid.len(), block.components.len());
+        let size = (n - 1) * m;
+        let bits = 64 * grid.derivative.words() as u32;
+        let mut matrix = vec![Complex::new(bits); size * size];
+        for i in 1..n {
+            for c in 0..m {
+                for j in 1..n {
+                    *matrix[((i - 1) * m + c) * size + (j - 1) * m + c].mut_real() +=
+                        grid.derivative.float(i * n + j);
+                }
+            }
+            for &(c, column, entry) in &block.inside {
+                matrix[((i - 1) * m + c) * size + (i - 1) * m + column] -=
+                    samples[i - 1].get(entry, lane);
+            }
+        }
+        matrix
+    }
+
+    /// Solve in place for `count` right-hand sides, `rhs[row * count + k]`, whose
+    /// rows were already multiplied by the scales.
+    fn solve(&self, real: &mut [f64], imaginary: &mut [f64], count: usize) {
+        let m = self.turned.len().max(1);
+        let turn = |real: &mut [f64], imaginary: &mut [f64], back: bool| {
+            for row in (0..self.size).filter(|row| *self.turned.get(row % m).unwrap_or(&false)) {
+                for k in row * count..(row + 1) * count {
+                    // Times -i before and i after.
+                    (real[k], imaginary[k]) = if back {
+                        (-imaginary[k], real[k])
+                    } else {
+                        (imaginary[k], -real[k])
+                    };
+                }
+            }
+        };
+        turn(real, imaginary, false);
+        let permuted = |values: &[f64]| {
+            self.order
+                .iter()
+                .flat_map(|&row| values[row * count..(row + 1) * count].iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let (mut a, mut b) = (permuted(real), permuted(imaginary));
+        match &self.factors {
+            Factors::Real(matrix) => {
+                substitute_real(matrix, self.size, &mut a, count);
+                substitute_real(matrix, self.size, &mut b, count);
+            }
+            Factors::Complex(re, im) => {
+                substitute_complex(re, im, self.size, &mut a, &mut b, count);
+            }
+            Factors::Long(matrix) => {
+                let bits = matrix[0].prec().0;
+                for k in 0..count {
+                    let mut x = (0..self.size)
+                        .map(|row| {
+                            Complex::with_val(bits, (a[row * count + k], b[row * count + k]))
+                        })
+                        .collect::<Vec<_>>();
+                    substitute_long(matrix, &mut x);
+                    for (row, x) in x.iter().enumerate() {
+                        a[row * count + k] = x.real().to_f64();
+                        b[row * count + k] = x.imag().to_f64();
+                    }
+                }
+            }
+        }
+        real.copy_from_slice(&a);
+        imaginary.copy_from_slice(&b);
+        turn(real, imaginary, true);
+    }
+}
+
+fn factorise_real(a: &mut [f64], order: &mut [usize]) -> bool {
+    let n = order.len();
+    for c in 0..n {
+        let mut pivot = c;
+        for i in c + 1..n {
+            if a[i * n + c].abs() > a[pivot * n + c].abs() {
+                pivot = i;
+            }
+        }
+        if pivot != c {
+            order.swap(c, pivot);
+            let (above, below) = a.split_at_mut(pivot * n);
+            above[c * n..(c + 1) * n].swap_with_slice(&mut below[..n]);
+        }
+        let inverse = a[c * n + c].recip();
+        if !inverse.is_finite() {
+            return false;
+        }
+        let (above, below) = a.split_at_mut((c + 1) * n);
+        let row = &above[c * n + c + 1..(c + 1) * n];
+        for other in below.chunks_exact_mut(n) {
+            if other[c] == 0.0 {
+                continue;
+            }
+            let factor = other[c] * inverse;
+            other[c] = factor;
+            for (x, y) in other[c + 1..].iter_mut().zip(row) {
+                *x -= factor * y;
+            }
+        }
+    }
+    true
+}
+
+fn factorise_complex(a: &mut [f64], b: &mut [f64], order: &mut [usize]) -> bool {
+    let n = order.len();
+    for c in 0..n {
+        let size = |a: &[f64], b: &[f64], i: usize| {
+            let (x, y) = (a[i * n + c], b[i * n + c]);
+            x * x + y * y
+        };
+        let mut pivot = c;
+        for i in c + 1..n {
+            if size(a, b, i) > size(a, b, pivot) {
+                pivot = i;
+            }
+        }
+        if pivot != c {
+            order.swap(c, pivot);
+            for part in [&mut *a, &mut *b] {
+                let (above, below) = part.split_at_mut(pivot * n);
+                above[c * n..(c + 1) * n].swap_with_slice(&mut below[..n]);
+            }
+        }
+        let inverse = size(a, b, c).recip();
+        if !inverse.is_finite() {
+            return false;
+        }
+        let (p, q) = (a[c * n + c] * inverse, -b[c * n + c] * inverse);
+        let (above, below) = a.split_at_mut((c + 1) * n);
+        let (above_b, below_b) = b.split_at_mut((c + 1) * n);
+        let row = &above[c * n + c + 1..(c + 1) * n];
+        let row_b = &above_b[c * n + c + 1..(c + 1) * n];
+        for (other, other_b) in below.chunks_exact_mut(n).zip(below_b.chunks_exact_mut(n)) {
+            let (x, y) = (other[c], other_b[c]);
+            if x == 0.0 && y == 0.0 {
+                continue;
+            }
+            let (f, g) = (x * p - y * q, x * q + y * p);
+            (other[c], other_b[c]) = (f, g);
+            let targets = other[c + 1..].iter_mut().zip(&mut other_b[c + 1..]);
+            for ((x, y), (u, v)) in targets.zip(row.iter().zip(row_b)) {
+                *x -= f * u - g * v;
+                *y -= f * v + g * u;
+            }
+        }
+    }
+    true
+}
+
+fn factorise_long(a: &mut [Complex], order: &mut [usize]) -> bool {
+    let n = order.len();
+    for c in 0..n {
+        let size = |a: &[Complex], i: usize| {
+            a[i * n + c]
+                .norm_ref()
+                .complete(a[0].prec())
+                .into_real_imag()
+                .0
+        };
+        let mut pivot = c;
+        for i in c + 1..n {
+            if size(a, i) > size(a, pivot) {
+                pivot = i;
+            }
+        }
+        if a[pivot * n + c].is_zero() {
+            return false;
+        }
+        if pivot != c {
+            order.swap(c, pivot);
+            for j in 0..n {
+                a.swap(c * n + j, pivot * n + j);
+            }
+        }
+        let inverse = a[c * n + c].clone().recip();
+        for i in c + 1..n {
+            if a[i * n + c].is_zero() {
+                continue;
+            }
+            a[i * n + c] *= &inverse;
+            let factor = a[i * n + c].clone();
+            let (above, below) = a.split_at_mut(i * n);
+            for j in c + 1..n {
+                below[j] -= &factor * &above[c * n + j];
+            }
+        }
+    }
+    true
+}
+
+/// `x[row] -= factor x[other]` for rows of `count` numbers.
+fn eliminate(x: &mut [f64], row: usize, other: usize, count: usize, factor: f64) {
+    if factor != 0.0 {
+        for k in 0..count {
+            x[row * count + k] -= factor * x[other * count + k];
+        }
+    }
+}
+
+fn substitute_real(a: &[f64], n: usize, x: &mut [f64], count: usize) {
+    for i in 0..n {
+        for j in 0..i {
+            eliminate(x, i, j, count, a[i * n + j]);
+        }
+    }
+    for i in (0..n).rev() {
+        for j in i + 1..n {
+            eliminate(x, i, j, count, a[i * n + j]);
+        }
+        for value in &mut x[i * count..(i + 1) * count] {
+            *value /= a[i * n + i];
+        }
+    }
+}
+
+fn substitute_complex(a: &[f64], b: &[f64], n: usize, x: &mut [f64], y: &mut [f64], count: usize) {
+    let subtract = |x: &mut [f64], y: &mut [f64], i: usize, j: usize| {
+        let (f, g) = (a[i * n + j], b[i * n + j]);
+        if f == 0.0 && g == 0.0 {
+            return;
+        }
+        for k in 0..count {
+            let (u, v) = (x[j * count + k], y[j * count + k]);
+            x[i * count + k] -= f * u - g * v;
+            y[i * count + k] -= f * v + g * u;
+        }
+    };
+    for i in 0..n {
+        for j in 0..i {
+            subtract(x, y, i, j);
+        }
+    }
+    for i in (0..n).rev() {
+        for j in i + 1..n {
+            subtract(x, y, i, j);
+        }
+        let (p, q) = (a[i * n + i], b[i * n + i]);
+        let norm = p * p + q * q;
+        let (p, q) = (p / norm, -q / norm);
+        for k in i * count..(i + 1) * count {
+            (x[k], y[k]) = (x[k] * p - y[k] * q, x[k] * q + y[k] * p);
+        }
+    }
+}
+
+fn substitute_long(a: &[Complex], x: &mut [Complex]) {
+    let n = x.len();
+    for i in 0..n {
+        let (done, rest) = x.split_at_mut(i);
+        for (j, value) in done.iter().enumerate() {
+            rest[0] -= &a[i * n + j] * value;
+        }
+    }
+    for i in (0..n).rev() {
+        let (rest, done) = x.split_at_mut(i + 1);
+        for (j, value) in done.iter().enumerate() {
+            rest[i] -= &a[i * n + i + 1 + j] * value;
+        }
+        rest[i] /= &a[i * n + i];
+    }
+}
+
+/// Work of one solve that the report states.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Work {
+    /// Largest number of corrections of a block.
+    pub(super) corrections: usize,
+    /// Blocks factorised in long arithmetic.
+    pub(super) long_blocks: usize,
+}
+
+/// A point at which the equations are tested only.
+pub(super) struct Check<'a> {
+    pub(super) sample: &'a SampleValues,
+    /// `l_j` and `dl_j/dx` there.
+    pub(super) values: Words,
+    pub(super) derivatives: Words,
+    /// `dx/dt` there, which turns the defect into one of `dy/dt`.
+    pub(super) slope: f64,
+}
+
+/// Input of the solution of one cell in one lane.
+pub(super) struct Problem<'a> {
+    pub(super) layout: &'a Layout,
+    pub(super) grid: &'a Grid,
+    /// Samples at the nodes after the start.
+    pub(super) samples: &'a [&'a SampleValues],
+    /// `dx/dt` at every node.
+    pub(super) slopes: &'a [f64],
+    pub(super) checks: &'a [Check<'a>],
+    pub(super) lane: usize,
+    pub(super) lanes: usize,
+    /// Start values, and their errors from the boundary and from earlier cells.
+    pub(super) start: &'a [Complex],
+    pub(super) inherited: &'a [f64],
+    pub(super) earlier: &'a [f64],
+    /// Working bits.
+    pub(super) bits: u32,
+    /// Relative error of the samples.
+    pub(super) sample_error: f64,
+    /// Factorise in long arithmetic from the start.
+    pub(super) long: bool,
+}
+
+/// The solution of one cell in one lane; index `component * nodes + node`.
+#[derive(Clone, Debug)]
+pub(super) struct Solution {
+    pub(super) values: Vector,
+    /// Absolute errors from the boundary's errors.
+    pub(super) inherited: Vec<f64>,
+    /// Absolute errors from the defects, the samples and earlier cells.
+    pub(super) defect: Vec<f64>,
+    /// Sum of the moduli of the last three Chebyshev coefficients, by component.
+    pub(super) tail: Vec<f64>,
+    /// Largest modulus over the nodes, by component.
+    pub(super) scale: Vec<f64>,
+    pub(super) work: Work,
+}
+
+/// Signs that do not depend on anything but their place.
+fn sign(seed: u64) -> f64 {
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    if (z ^ (z >> 31)) >> 63 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Solve one cell in one lane. `K` words, `W = K + 2`.
+pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Result<Solution> {
+    let n = problem.grid.len();
+    let dimension = problem.start.len();
+    let mut state = State::<K, W> {
+        values: Vector::new(K, dimension * n),
+        checked: problem
+            .checks
+            .iter()
+            .map(|_| Vector::new(K, dimension))
+            .collect(),
+        errors: [
+            vec![0.0; dimension * n * 2 * PROBES],
+            vec![0.0; dimension * n * 2 * PROBES],
+        ],
+        inherited: vec![0.0; dimension * n],
+        defect: vec![0.0; dimension * n],
+        tail: vec![0.0; dimension],
+        scale: vec![0.0; dimension],
+        work: Work::default(),
+        problem,
+    };
+    for (component, value) in problem.start.iter().enumerate() {
+        state.values.set(component * n, value);
+    }
+    for block in &problem.layout.blocks {
+        let factorisation = state.block(block)?;
+        state.measure(block, &factorisation);
+    }
+    Ok(Solution {
+        values: state.values,
+        inherited: state.inherited,
+        defect: state.defect,
+        tail: state.tail,
+        scale: state.scale,
+        work: state.work,
+    })
+}
+
+struct State<'a, const K: usize, const W: usize> {
+    problem: &'a Problem<'a>,
+    values: Vector,
+    /// Values at the points of the checks.
+    checked: Vec<Vector>,
+    /// Real and imaginary parts of the propagated random errors:
+    /// `[(component * n + node) * 2 PROBES + probe]`, first those of the
+    /// boundary, then the others.
+    errors: [Vec<f64>; 2],
+    inherited: Vec<f64>,
+    defect: Vec<f64>,
+    tail: Vec<f64>,
+    scale: Vec<f64>,
+    work: Work,
+}
+
+impl<const K: usize, const W: usize> State<'_, K, W> {
+    /// Solve a block and return its factorised equations.
+    fn block(&mut self, block: &Block) -> Result<Factorisation> {
+        let singular = || {
+            Error::Numerical(
+                "the collocation equations are singular at the working precision".into(),
+            )
+        };
+        let mut long = self.problem.long;
+        loop {
+            let factorisation = Factorisation::new(
+                block,
+                self.problem.grid,
+                self.problem.samples,
+                self.problem.lane,
+                self.problem.lanes,
+                long,
+            );
+            if let Some(factorisation) = factorisation
+                && let Some(corrections) = self.correct(block, &factorisation)
+            {
+                self.work.corrections = self.work.corrections.max(corrections);
+                self.work.long_blocks += usize::from(long);
+                return Ok(factorisation);
+            }
+            if long {
+                return Err(singular());
+            }
+            long = true;
+        }
+    }
+
+    /// Right-hand side of a block: the start values and the blocks before it.
+    fn right_hand_side(&self, block: &Block) -> Vector {
+        let problem = self.problem;
+        let (n, m) = (problem.grid.len(), block.components.len());
+        let mut result = Vector::new(K, (n - 1) * m);
+        let (mut real, mut imaginary) = (Vec::new(), Vec::new());
+        for i in 1..n {
+            let mut outside = block.outside.iter().peekable();
+            for (c, &component) in block.components.iter().enumerate() {
+                real.clear();
+                imaginary.clear();
+                for (part, y) in [
+                    (&mut real, &self.values.real),
+                    (&mut imaginary, &self.values.imaginary),
+                ] {
+                    part.push(Product {
+                        a: &problem.grid.derivative,
+                        i: i * n,
+                        b: y,
+                        j: component * n,
+                        negate: true,
+                    });
+                }
+                while let Some(&&(_, column, entry)) = outside.peek().filter(|e| e.0 == c) {
+                    outside.next();
+                    entry_products(
+                        problem.samples[i - 1],
+                        entry * problem.lanes + problem.lane,
+                        &self.values,
+                        column * n + i,
+                        false,
+                        &mut real,
+                        &mut imaginary,
+                    );
+                }
+                let row = (i - 1) * m + c;
+                long_sum::<K, W>(&real, &mut result.real, row);
+                long_sum::<K, W>(&imaginary, &mut result.imaginary, row);
+            }
+        }
+        result
+    }
+
+    /// Corrections until every component of the block is good to the working
+    /// bits; `None` if they gain too little.
+    fn correct(&mut self, block: &Block, factorisation: &Factorisation) -> Option<usize> {
+        let problem = self.problem;
+        let (n, m) = (problem.grid.len(), block.components.len());
+        let size = factorisation.size;
+        let bits = problem.bits as i32;
+        for &component in &block.components {
+            for node in 1..n {
+                self.values.real.clear(component * n + node);
+                self.values.imaginary.clear(component * n + node);
+            }
+        }
+        let mut residual = self.right_hand_side(block);
+        let mut one = Words::new(K, 1);
+        one.set_binary64(0, 1.0, 0);
+        let mut delta = Vector::new(1, size);
+        let (mut real, mut imaginary) = (vec![0.0; size], vec![0.0; size]);
+        let mut previous = i32::MAX;
+        for count in 0..MAX_CORRECTIONS {
+            // Common exponent of the scaled residual.
+            let largest = (0..size)
+                .map(|row| {
+                    residual
+                        .exponent(row)
+                        .saturating_sub(factorisation.scales[row])
+                })
+                .max()?;
+            if largest < i32::MIN / 8 {
+                return Some(count);
+            }
+            if previous != i32::MAX && previous - largest < LEAST_GAIN {
+                return None;
+            }
+            previous = largest;
+            for row in 0..size {
+                let shift = factorisation.scales[row] + largest;
+                real[row] = residual.real.binary64(row, shift);
+                imaginary[row] = residual.imaginary.binary64(row, shift);
+            }
+            factorisation.solve(&mut real, &mut imaginary, 1);
+            if !real.iter().chain(&imaginary).all(|x| x.is_finite()) {
+                return None;
+            }
+            for row in 0..size {
+                delta.real.set_binary64(row, real[row], largest);
+                delta.imaginary.set_binary64(row, imaginary[row], largest);
+            }
+            // y += delta
+            let mut done = true;
+            let mut sizes = vec![(i32::MIN / 4, i32::MIN / 4); m];
+            for (c, &component) in block.components.iter().enumerate() {
+                for node in 1..n {
+                    let (row, place) = ((node - 1) * m + c, component * n + node);
+                    for (y, d) in [
+                        (&mut self.values.real, &delta.real),
+                        (&mut self.values.imaginary, &delta.imaginary),
+                    ] {
+                        let top = y.exponent(place).max(d.exponent(row) + 1);
+                        let mut sum = Sum::<K, W>::below(top);
+                        sum.add(y, place, false);
+                        sum.add_short(&one, 0, d, row, false);
+                        sum.store(y, place);
+                    }
+                    sizes[c].0 = sizes[c].0.max(self.values.exponent(place));
+                    sizes[c].1 = sizes[c].1.max(delta.exponent(row));
+                }
+            }
+            let whole = sizes.iter().map(|s| s.0).max()?;
+            for &(value, change) in &sizes {
+                done &= change <= value - bits || change <= whole - bits - 64;
+            }
+            if done {
+                return Some(count + 1);
+            }
+            self.subtract(block, &delta, &mut residual);
+        }
+        None
+    }
+
+    /// `residual -= M delta` for the equations `M` of a block.
+    fn subtract(&self, block: &Block, delta: &Vector, residual: &mut Vector) {
+        let problem = self.problem;
+        let (n, m) = (problem.grid.len(), block.components.len());
+        let derivative = &problem.grid.derivative;
+        // The entries of a row with the part of the correction they multiply.
+        let mut entries: Vec<[Product<'_>; 2]> = Vec::new();
+        for i in 1..n {
+            let sample = problem.samples[i - 1];
+            let mut inside = block.inside.iter().peekable();
+            for c in 0..m {
+                let row = (i - 1) * m + c;
+                entries.clear();
+                while let Some(&&(_, column, entry)) = inside.peek().filter(|e| e.0 == c) {
+                    inside.next();
+                    let index = entry * problem.lanes + problem.lane;
+                    let j = (i - 1) * m + column;
+                    let product = |a, b, negate| Product {
+                        a,
+                        i: index,
+                        b,
+                        j,
+                        negate,
+                    };
+                    if !sample.real.is_zero(index) {
+                        entries.push([
+                            product(&sample.real, &delta.real, false),
+                            product(&sample.real, &delta.imaginary, false),
+                        ]);
+                    }
+                    if let Some(a) = sample.imaginary.as_ref().filter(|a| !a.is_zero(index)) {
+                        entries.push([
+                            product(a, &delta.imaginary, true),
+                            product(a, &delta.real, false),
+                        ]);
+                    }
+                }
+                for (part, (r, d)) in [
+                    (&mut residual.real, &delta.real),
+                    (&mut residual.imaginary, &delta.imaginary),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut top = r.exponent(row);
+                    for j in 1..n {
+                        let product = largest_product(derivative, i * n + j, d, (j - 1) * m + c);
+                        top = top.max(product);
+                    }
+                    for product in &entries {
+                        let p = &product[part];
+                        top = top.max(largest_product(p.a, p.i, p.b, p.j));
+                    }
+                    let mut sum = Sum::<K, W>::below(top);
+                    sum.add(r, row, false);
+                    for j in 1..n {
+                        sum.add_short(derivative, i * n + j, d, (j - 1) * m + c, true);
+                    }
+                    for product in &entries {
+                        let p = &product[part];
+                        sum.add_short(p.a, p.i, p.b, p.j, p.negate);
+                    }
+                    sum.store(r, row);
+                }
+            }
+        }
+    }
+
+    /// Sizes, last coefficients, defects at the checks and propagated errors of
+    /// a block that has been solved.
+    fn measure(&mut self, block: &Block, factorisation: &Factorisation) {
+        let problem = self.problem;
+        let (grid, lanes, lane) = (problem.grid, problem.lanes, problem.lane);
+        let (n, m) = (grid.len(), block.components.len());
+        let mut part = Words::new(K, 1);
+        // sum_j row_j y_j for a row over the nodes.
+        let mut along = |row: &Words, offset: usize, y: &Words, component: usize| {
+            let products = (0..n)
+                .map(|j| Product {
+                    a: row,
+                    i: offset + j,
+                    b: y,
+                    j: component * n + j,
+                    negate: false,
+                })
+                .collect::<Vec<_>>();
+            long_sum::<K, W>(&products, &mut part, 0);
+            part.float(0)
+        };
+        for &component in &block.components {
+            self.scale[component] = (0..n)
+                .map(|node| self.values.modulus(component * n + node))
+                .fold(0.0, f64::max);
+            self.tail[component] = (0..3.min(n))
+                .map(|row| {
+                    let re = along(&grid.coefficients, row * n, &self.values.real, component);
+                    let im = along(
+                        &grid.coefficients,
+                        row * n,
+                        &self.values.imaginary,
+                        component,
+                    );
+                    re.to_f64().hypot(im.to_f64())
+                })
+                .sum();
+            for (check, values) in problem.checks.iter().zip(&mut self.checked) {
+                let real = along(&check.values, 0, &self.values.real, component);
+                values.real.set(component, &real);
+                let imaginary = along(&check.values, 0, &self.values.imaginary, component);
+                values.imaginary.set(component, &imaginary);
+            }
+        }
+        // Defects of dy/dt at the checks.
+        let mut defects = vec![0.0_f64; m];
+        for (check, values) in problem.checks.iter().zip(&self.checked) {
+            let mut sums = (0..m)
+                .map(|_| (Vec::new(), Vec::new()))
+                .collect::<Vec<(Vec<Product<'_>>, Vec<Product<'_>>)>>();
+            for (c, &component) in block.components.iter().enumerate() {
+                for j in 0..n {
+                    let product = |b| Product {
+                        a: &check.derivatives,
+                        i: j,
+                        b,
+                        j: component * n + j,
+                        negate: false,
+                    };
+                    sums[c].0.push(product(&self.values.real));
+                    sums[c].1.push(product(&self.values.imaginary));
+                }
+            }
+            let inside = block
+                .inside
+                .iter()
+                .map(|&(c, column, entry)| (c, block.components[column], entry));
+            for (c, column, entry) in inside.chain(block.outside.iter().copied()) {
+                let (real, imaginary) = &mut sums[c];
+                let index = entry * lanes + lane;
+                entry_products(check.sample, index, values, column, true, real, imaginary);
+            }
+            for (defect, (real, imaginary)) in defects.iter_mut().zip(&sums) {
+                let mut value = Vector::new(K, 1);
+                long_sum::<K, W>(real, &mut value.real, 0);
+                long_sum::<K, W>(imaginary, &mut value.imaginary, 0);
+                *defect = defect.max(value.modulus(0) * check.slope);
+            }
+        }
+        self.propagate(block, factorisation, &defects);
+    }
+
+    /// Carry errors of random signs through a block: those of the boundary, and
+    /// those of earlier cells, defects, samples and rounding.
+    fn propagate(&mut self, block: &Block, factorisation: &Factorisation, defects: &[f64]) {
+        const COUNT: usize = 2 * PROBES;
+        let problem = self.problem;
+        let (grid, lanes, lane) = (problem.grid, problem.lanes, problem.lane);
+        let (n, m) = (grid.len(), block.components.len());
+        let size = factorisation.size;
+        let rounding = scaled(1.0, 2 - problem.bits as i32);
+        let mut right = [vec![0.0; size * COUNT], vec![0.0; size * COUNT]];
+        for (c, &component) in block.components.iter().enumerate() {
+            for probe in 0..COUNT {
+                let error = if probe < PROBES {
+                    problem.inherited[component]
+                } else {
+                    problem.earlier[component]
+                };
+                let seed = ((component * COUNT + probe) as u64) << 24;
+                self.errors[0][component * n * COUNT + probe] = error * sign(seed);
+            }
+            self.inherited[component * n] = problem.inherited[component];
+            self.defect[component * n] = problem.earlier[component];
+            for i in 1..n {
+                let row = (i - 1) * m + c;
+                let mut whole = 0.0;
+                for j in 0..n {
+                    whole += grid.derivative.binary64(i * n + j, 0).abs();
+                }
+                let own = defects[c] / problem.slopes[i] + whole * self.scale[component] * rounding;
+                let coupling = grid.derivative.binary64(i * n, 0);
+                for probe in 0..COUNT {
+                    let mut value = -coupling * self.errors[0][component * n * COUNT + probe];
+                    if probe >= PROBES {
+                        let seed = (((component * COUNT + probe) as u64) << 24) | i as u64;
+                        value += own * sign(seed);
+                    }
+                    right[0][row * COUNT + probe] = value;
+                }
+            }
+        }
+        for i in 1..n {
+            let sample = problem.samples[i - 1];
+            let entry_value = |entry: usize| -> Pair {
+                let index = entry * lanes + lane;
+                let imaginary = sample.imaginary.as_ref();
+                (
+                    sample.real.binary64(index, 0),
+                    imaginary.map_or(0.0, |b| b.binary64(index, 0)),
+                )
+            };
+            let mut sample_errors = vec![0.0; m];
+            for &(c, column, entry) in &block.inside {
+                let (a, b) = entry_value(entry);
+                let y = self.values.modulus(block.components[column] * n + i);
+                sample_errors[c] += a.hypot(b) * y;
+            }
+            for &(c, column, entry) in &block.outside {
+                let (a, b) = entry_value(entry);
+                let place = column * n + i;
+                let y = self.values.pair(place);
+                sample_errors[c] += a.hypot(b) * y.0.hypot(y.1);
+                let row = ((i - 1) * m + c) * COUNT;
+                let range = place * COUNT..(place + 1) * COUNT;
+                let from = self.errors[0][range.clone()]
+                    .iter()
+                    .zip(&self.errors[1][range]);
+                let [re, im] = &mut right;
+                let into = re[row..row + COUNT]
+                    .iter_mut()
+                    .zip(&mut im[row..row + COUNT]);
+                for ((x, y), (u, v)) in into.zip(from) {
+                    *x += a * u - b * v;
+                    *y += a * v + b * u;
+                }
+            }
+            for (c, error) in sample_errors.iter().enumerate() {
+                let row = (i - 1) * m + c;
+                for probe in PROBES..COUNT {
+                    let seed = ((row * COUNT + probe) as u64) | (1 << 60);
+                    right[0][row * COUNT + probe] += error * problem.sample_error * sign(seed);
+                }
+            }
+        }
+        for row in 0..size {
+            for part in &mut right {
+                for value in &mut part[row * COUNT..(row + 1) * COUNT] {
+                    *value = scaled(*value, -factorisation.scales[row]);
+                }
+            }
+        }
+        let [re, im] = &mut right;
+        factorisation.solve(re, im, COUNT);
+        for (c, &component) in block.components.iter().enumerate() {
+            for node in 1..n {
+                let row = ((node - 1) * m + c) * COUNT;
+                let place = component * n + node;
+                let mut largest = [0.0_f64; 2];
+                for probe in 0..COUNT {
+                    let (a, b) = (re[row + probe], im[row + probe]);
+                    self.errors[0][place * COUNT + probe] = a;
+                    self.errors[1][place * COUNT + probe] = b;
+                    let size = a.hypot(b);
+                    let kind = &mut largest[probe / PROBES];
+                    // A failed estimate must not look small.
+                    *kind = if size.is_nan() {
+                        f64::INFINITY
+                    } else {
+                        kind.max(size)
+                    };
+                }
+                self.inherited[place] = PROBE_FACTOR * largest[0];
+                self.defect[place] = PROBE_FACTOR * largest[1];
+            }
+        }
+    }
+}

@@ -27,7 +27,7 @@ use super::*;
 use symbolica::domains::float::RoundingDirection;
 
 /// A Gaussian rational `re + i im`.
-pub(super) type Gaussian = (Rational, Rational);
+pub(crate) type Gaussian = (Rational, Rational);
 
 /// Bits at which the approximate zeros near the segment are kept at least.
 const ZERO_BITS: u32 = 256;
@@ -940,4 +940,17 @@ impl CanonicalKernel {
         });
         Singularities::of_lines("canonical connection", lines, false, context)
     }
+}
+
+/// Binary64 images of the zeros of one polynomial on a line with the parameter
+/// `x`, from its exact Gaussian rational coefficients of ascending powers. A
+/// zero on the closed segment `[0, 1]` is an error that names the `surface`;
+/// that decision is exact.
+#[cfg(feature = "native")]
+pub(crate) fn segment_zeros(
+    surface: &str,
+    line: Vec<Gaussian>,
+    context: &RunContext,
+) -> Result<Vec<(f64, f64)>> {
+    Ok(Singularities::of_lines(surface, std::iter::once(line), true, context)?.points)
 }

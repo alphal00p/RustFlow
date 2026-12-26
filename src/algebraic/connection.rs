@@ -355,7 +355,10 @@ fn parallel<T: Sync, R: Send>(
 /// The coefficients of the powers of `epsilon` of an expression that is
 /// polynomial in it, without expanding anything that is free of it. `None`
 /// when epsilon occurs in another way.
-fn epsilon_coefficients(value: AtomView<'_>, epsilon: Symbol) -> Option<BTreeMap<u32, Atom>> {
+pub(crate) fn epsilon_coefficients(
+    value: AtomView<'_>,
+    epsilon: Symbol,
+) -> Option<BTreeMap<u32, Atom>> {
     if !value.contains_symbol(epsilon) {
         return Some(BTreeMap::from([(0, value.to_owned())]));
     }

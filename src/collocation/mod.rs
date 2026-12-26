@@ -1,0 +1,323 @@
+//! Transport of a linear system `dy/dx = A(x) y` between two regular points by
+//! collocation on the whole way, from values of `A` at a few points.
+//!
+//! A Taylor series stops at the nearest pole of the matrix, also where the
+//! solution is regular (false poles, which a change of basis would remove). A
+//! polynomial on the whole way is limited only by the singular points of the
+//! solution itself. [`transport`] therefore needs no series and no closed form
+//! of the matrix: it takes `A` at 30 to 80 points and solves one linear system
+//! for every coupled block. `docs/collocation.md` describes the method, its
+//! error estimate and its limits; the other engines stay as they are, and this
+//! one is chosen by name.
+//!
+//! * A [`ConnectionSource`] supplies the matrix: [`ExplicitSource`] from exact
+//!   rational or algebraic systems, [`SampleSource`] from a function,
+//!   [`TabulatedSource`] from stored values.
+//! * [`LaneSet`] names one parameter whose values are carried side by side,
+//!   for example several fixed values of the dimensional regulator.
+//! * [`Wall`]s are the true singular surfaces known to the caller. [`plan`]
+//!   refuses a way that meets one, by an exact test.
+//! * The [`CollocationReport`] states errors as estimates, not as bounds.
+//!   `target_met` is true only if their sum is below the target.
+//!
+//! **No check on one line can see a start value that is wrong in a way the
+//! equations allow.** Only a second start or a relation outside the equations can.
+use crate::{Error, Result};
+use rug::{Complex, Float, Rational};
+use std::collections::BTreeMap;
+use symbolica::prelude::{Atom, Symbol};
+
+mod arithmetic;
+mod grid;
+mod pattern;
+mod planner;
+mod solver;
+mod source;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use arithmetic::Words;
+pub use pattern::BlockPattern;
+pub use planner::{CollocationOptions, CollocationPlan, plan};
+pub use source::{ExplicitSource, SampleSource, TabulatedSource};
+pub use transport::{
+    CollocationReport, LaneTransport, LineSolution, required_start_digits, transport,
+};
+
+/// Exact coordinates, real and imaginary part, by variable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExactPoint(pub BTreeMap<Symbol, (Rational, Rational)>);
+
+impl ExactPoint {
+    /// A point with real coordinates.
+    pub fn real(coordinates: impl IntoIterator<Item = (Symbol, Rational)>) -> Self {
+        Self(
+            coordinates
+                .into_iter()
+                .map(|(variable, value)| (variable, (value, Rational::new())))
+                .collect(),
+        )
+    }
+}
+
+/// The straight way `from + x (to - from)`, `0 <= x <= 1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    /// Start, `x = 0`.
+    pub from: ExactPoint,
+    /// End, `x = 1`.
+    pub to: ExactPoint,
+}
+
+impl Line {
+    /// The point at the parameter `x`.
+    pub fn at(&self, x: &Rational) -> ExactPoint {
+        let part = |a: &Rational, b: &Rational| Rational::from(b - a) * x + a;
+        ExactPoint(
+            self.from
+                .0
+                .iter()
+                .zip(self.to.0.values())
+                .map(|((&variable, a), b)| (variable, (part(&a.0, &b.0), part(&a.1, &b.1))))
+                .collect(),
+        )
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.from.0.is_empty() || !self.from.0.keys().eq(self.to.0.keys()) {
+            return Err(Error::InvalidInput(
+                "a line needs two points with the same variables".into(),
+            ));
+        }
+        if self.from == self.to {
+            return Err(Error::InvalidInput(
+                "a line needs two different points".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether all coordinates are real on the whole way.
+    fn is_real(&self) -> bool {
+        let real = |point: &ExactPoint| point.0.values().all(|value| value.1 == 0);
+        real(&self.from) && real(&self.to)
+    }
+}
+
+/// Values of one parameter that are carried side by side; the transports of
+/// different lanes share the points and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneSet {
+    /// The parameter, for example the dimensional regulator.
+    pub parameter: Symbol,
+    /// Its value in every lane.
+    pub values: Vec<Rational>,
+}
+
+/// A true singular surface of the solution, `form = 0`.
+#[derive(Clone, Debug)]
+pub struct Wall {
+    /// Name used in refusals.
+    pub name: String,
+    /// Polynomial in the variables of the line with exact coefficients.
+    pub form: Atom,
+}
+
+/// Values of the solution at one point, in every lane.
+#[derive(Clone, Debug)]
+pub struct LaneBoundary {
+    /// [`ConnectionSource::identity`] of the equations it belongs to.
+    pub identity: String,
+    /// Where the values hold.
+    pub point: ExactPoint,
+    /// The lanes, in the order of `values`.
+    pub lanes: LaneSet,
+    /// `values[lane][component]`.
+    pub values: Vec<Vec<Complex>>,
+    /// Absolute errors of the values.
+    pub errors: Vec<Vec<f64>>,
+}
+
+impl LaneBoundary {
+    /// Start values for `source` that are good to `digits` relative digits.
+    pub fn supplied(
+        source: &dyn ConnectionSource,
+        point: ExactPoint,
+        lanes: LaneSet,
+        values: Vec<Vec<Complex>>,
+        digits: u32,
+    ) -> Self {
+        let tolerance = 10_f64.powi(-(digits as i32));
+        let errors = values
+            .iter()
+            .map(|lane| lane.iter().map(|v| tolerance * modulus(v)).collect())
+            .collect();
+        Self {
+            identity: source.identity().to_owned(),
+            point,
+            lanes,
+            values,
+            errors,
+        }
+    }
+}
+
+/// Modulus of a complex number in binary64.
+fn modulus(value: &Complex) -> f64 {
+    Float::with_val(53, value.abs_ref()).to_f64()
+}
+
+/// The equations of one basis of functions.
+pub trait ConnectionSource: Send + Sync {
+    /// Digest of everything the values of the solution depend on: equations,
+    /// basis and normalisation. Start values of another identity are refused.
+    fn identity(&self) -> &str;
+
+    /// Number of functions.
+    fn dimension(&self) -> usize;
+
+    /// The known singular surfaces of the solution. A way that meets one is
+    /// refused; the others set the variable and the number of points.
+    fn walls(&self) -> &[Wall];
+
+    /// The matrix on one line, for the given lanes. Work that does not depend
+    /// on the point belongs here.
+    fn on_line<'a>(&'a self, line: &Line, lanes: &LaneSet) -> Result<Box<dyn LineConnection + 'a>>;
+}
+
+/// The matrix `A(x)` of `dy/dx = A(x) y` in the parameter `x` of one line.
+///
+/// Samples are taken from several threads at once. A supplier with a large work
+/// space keeps it between samples in itself, for example in a pool of as many
+/// spaces as there are threads.
+pub trait LineConnection: Sync {
+    /// Which entries can differ from zero, the same at every point.
+    fn pattern(&self) -> &BlockPattern;
+
+    /// The only points `0 < x <= 1` at which samples exist, if the supplier
+    /// cannot take others.
+    fn points(&self) -> Option<&[Rational]> {
+        None
+    }
+
+    /// Write every entry of the pattern in every lane at `x`, accurate to
+    /// `bits` bits relative to its own size as far as the supplier can. The
+    /// result must depend on `x` and `bits` only. A pole at `x`, which a false
+    /// pole can have anywhere, is reported and not an error.
+    fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport>;
+}
+
+/// What a supplier states about one sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SampleReport {
+    /// Bits below the requested accuracy that cancellations have cost, in the
+    /// worst entry.
+    pub lost_bits: u32,
+    /// Whether the matrix has a pole at the point, so that there are no values.
+    /// The transport then takes a point next to it.
+    pub pole: bool,
+}
+
+/// The entries of a [`BlockPattern`] at one point, in every lane.
+#[derive(Clone, Debug)]
+pub struct SampleValues {
+    lanes: usize,
+    real: Words,
+    /// Allocated with the first entry that is not real.
+    imaginary: Option<Words>,
+}
+
+impl SampleValues {
+    /// Zeros for `entries` entries and `lanes` lanes that hold at least `bits`
+    /// bits; an error beyond the largest supported precision.
+    pub fn new(entries: usize, lanes: usize, bits: u32) -> Result<Self> {
+        let words = arithmetic::words_for(bits).ok_or_else(|| {
+            Error::Limit(format!("collocation holds at most 1024 bits, not {bits}"))
+        })?;
+        Ok(Self {
+            lanes,
+            real: Words::new(words, entries * lanes),
+            imaginary: None,
+        })
+    }
+
+    /// Set an entry, by its index in the pattern. It must be finite.
+    pub fn set(&mut self, entry: usize, lane: usize, value: &Complex) -> Result<()> {
+        self.set_parts(entry, lane, value.real(), Some(value.imag()))
+    }
+
+    /// Set an entry to a real number, which must be finite.
+    pub fn set_real(&mut self, entry: usize, lane: usize, value: &Float) -> Result<()> {
+        self.set_parts(entry, lane, value, None)
+    }
+
+    fn set_parts(
+        &mut self,
+        entry: usize,
+        lane: usize,
+        real: &Float,
+        imaginary: Option<&Float>,
+    ) -> Result<()> {
+        let index = entry * self.lanes + lane;
+        if lane >= self.lanes || index >= self.real.len() {
+            return Err(Error::InvalidInput(format!(
+                "no entry {entry} in lane {lane} of the sample"
+            )));
+        }
+        let imaginary = imaginary.filter(|value| !value.is_zero());
+        for value in std::iter::once(real).chain(imaginary) {
+            // Exponents stay far inside those of the inner products.
+            if !value.is_finite() || value.get_exp().is_some_and(|e| e.abs() > 1 << 26) {
+                return Err(Error::Numerical(format!(
+                    "entry {entry} of a sample of the connection is not a finite number of moderate size"
+                )));
+            }
+        }
+        self.real.set(index, real);
+        match (imaginary, &mut self.imaginary) {
+            (Some(value), parts) => {
+                let (words, length) = (self.real.words(), self.real.len());
+                parts
+                    .get_or_insert_with(|| Words::new(words, length))
+                    .set(index, value);
+            }
+            (None, Some(parts)) => parts.clear(index),
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
+    /// The same values with another number of words.
+    fn resized(self, words: usize) -> Self {
+        let resize = |old: Words| {
+            if old.words() == words {
+                return old;
+            }
+            let mut new = Words::new(words, old.len());
+            for index in 0..old.len() {
+                new.set(index, &old.float(index));
+            }
+            new
+        };
+        Self {
+            lanes: self.lanes,
+            real: resize(self.real),
+            imaginary: self.imaginary.map(resize),
+        }
+    }
+
+    /// The stored entry.
+    pub fn get(&self, entry: usize, lane: usize) -> Complex {
+        let index = entry * self.lanes + lane;
+        let bits = 64 * self.real.words() as u32;
+        let imaginary = self.imaginary.as_ref().map(|parts| parts.float(index));
+        Complex::with_val(
+            bits,
+            (
+                self.real.float(index),
+                imaginary.unwrap_or_else(|| Float::new(bits)),
+            ),
+        )
+    }
+}
