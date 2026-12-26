@@ -38,7 +38,7 @@ impl<T> Lists<T> {
 /// The operations of one elimination without its numbers.
 ///
 /// Columns are numbered by elimination: column `i` is the pivot of row `i`, and
-/// the free unknowns follow after the last pivot. A row contains only columns
+/// the free unknowns follow after the last pivot, then the open ones. A row contains only columns
 /// that are eliminated later than its own, so the rows that a row needs are
 /// subtracted in increasing order. After the pivot rows come the target rows,
 /// which are reduced to the free unknowns and have no pivot.
@@ -48,6 +48,9 @@ pub(crate) struct Program {
     pub pivots: usize,
     /// Number of free unknowns.
     pub free: usize,
+    /// Number of open unknowns: not free, and no row removes them. They occur in
+    /// rows that only words need, and a word is good if they cancel in it.
+    pub open: usize,
     /// Start of every row: column and number of the coefficient.
     pub terms: Lists<(u32, u32)>,
     /// Pivot rows that are subtracted from every row, increasing.
@@ -55,7 +58,7 @@ pub(crate) struct Program {
     /// Columns that stay in every row, without the pivot.
     pub entries: Lists<u32>,
     /// Terms of every row whose unknowns the record found to cancel wherever the
-    /// row is used. They are numbered after the free unknowns, take no part in
+    /// row is used. They are numbered after the open unknowns, take no part in
     /// the replay and serve the control only.
     pub others: Lists<(u32, u32)>,
     /// Number of these unknowns.
@@ -66,6 +69,15 @@ pub(crate) struct Program {
     /// Pivot rows that do not depend on the point: neither do their terms nor
     /// the rows that they need. They are formed once for a line.
     pub fixed: Vec<bool>,
+}
+
+/// A target row for [`Program::with_targets`]: its start, the pivot rows that are
+/// subtracted from it and the columns that stay, both increasing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub terms: Vec<(u32, u32)>,
+    pub steps: Vec<u32>,
+    pub entries: Vec<u32>,
 }
 
 /// Where the numbers of a replay lie and in which order the rows are formed.
@@ -103,17 +115,46 @@ pub(crate) trait Engine {
 }
 
 impl Program {
+    /// Number of columns that take part in the replay.
+    pub(crate) fn known(&self) -> usize {
+        self.pivots + self.free + self.open
+    }
+
     /// Number of target rows.
     pub(crate) fn targets(&self) -> usize {
         self.terms.len() - self.pivots
     }
 
-    /// The same pivot rows with other targets, given by column and coefficient.
-    /// `None` if a target needs a column that no kept row removes.
-    pub(crate) fn with_targets(&self, targets: Vec<Vec<(u32, u32)>>) -> Option<Self> {
+    /// How the pivot rows reduce a new target that starts with `terms`. The error
+    /// is a column whose row the record keeps for its own targets only.
+    pub(crate) fn reduction(&self, terms: Vec<(u32, u32)>) -> Result<Target, u32> {
+        let mut open: std::collections::BTreeSet<u32> = terms.iter().map(|t| t.0).collect();
+        let (mut steps, mut entries) = (vec![], vec![]);
+        // A pivot row brings in only columns that are removed later.
+        while let Some(column) = open.pop_first() {
+            let row = column as usize;
+            if row >= self.pivots {
+                entries.push(column);
+            } else if self.complete[row] {
+                steps.push(column);
+                open.extend(self.entries.get(row));
+            } else {
+                return Err(column);
+            }
+        }
+        Ok(Target {
+            terms,
+            steps,
+            entries,
+        })
+    }
+
+    /// The same pivot rows with other targets.
+    pub(crate) fn with_targets(&self, targets: &[Target]) -> Self {
         let mut out = Self {
             pivots: self.pivots,
             free: self.free,
+            open: self.open,
             left_out: self.left_out,
             fixed: self.fixed.clone(),
             complete: self.complete.clone(),
@@ -125,28 +166,13 @@ impl Program {
             out.entries.push(self.entries.get(row).iter().copied());
             out.others.push(self.others.get(row).iter().copied());
         }
-        for terms in targets {
-            let mut open: std::collections::BTreeSet<u32> = terms.iter().map(|t| t.0).collect();
-            let (mut steps, mut entries) = (vec![], vec![]);
-            // A pivot row brings in only columns that are removed later.
-            while let Some(column) = open.pop_first() {
-                let row = column as usize;
-                if row >= self.pivots {
-                    entries.push(column);
-                    continue;
-                }
-                if !self.complete[row] {
-                    return None;
-                }
-                steps.push(column);
-                open.extend(self.entries.get(row));
-            }
-            out.terms.push(terms);
-            out.steps.push(steps);
-            out.entries.push(entries);
+        for target in targets {
+            out.terms.push(target.terms.iter().copied());
+            out.steps.push(target.steps.iter().copied());
+            out.entries.push(target.entries.iter().copied());
             out.others.push([]);
         }
-        Some(out)
+        out
     }
 
     /// Order of the work and places in the store, with `extra` items per row.
@@ -244,7 +270,7 @@ impl Program {
         engine: &mut impl Engine,
         place: &mut Vec<u32>,
     ) {
-        place.resize(self.pivots + self.free, 0);
+        place.resize(self.known(), 0);
         for &row in [&layout.schedule, &layout.fixed][usize::from(fixed)] {
             self.run_row(row as usize, layout, engine, place);
         }

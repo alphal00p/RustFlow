@@ -98,6 +98,12 @@ impl ModularReplay {
         }
     }
 
+    /// Which entries of the targets are zero, for all targets in one list.
+    pub(crate) fn vanishing(&self, field: &Zp64) -> Vec<bool> {
+        let entries = self.targets.iter().flatten();
+        entries.map(|value| field.is_zero(value)).collect()
+    }
+
     /// Whether the program states every entry of the targets. `random` gives one
     /// independent residue for every target.
     pub(crate) fn is_complete(
@@ -108,7 +114,7 @@ impl ModularReplay {
         random: impl Fn(usize) -> Residue,
     ) -> bool {
         let rows = program.terms.len();
-        let columns = program.pivots + program.free + program.left_out as usize;
+        let columns = program.known() + program.left_out as usize;
         let mut weights = vec![field.zero(); rows];
         let mut sums = vec![field.zero(); columns];
         for row in (0..rows).rev() {

@@ -870,6 +870,7 @@ fn words_are_reduced_at_one_point() {
     let rows = source
         .reduce_words(&point(&way[0]), &lanes, &words, 200)
         .unwrap();
+    let rows: Vec<LaneRow> = rows.into_iter().map(|row| row.unwrap()).collect();
     for (l, lane) in lanes.values.iter().enumerate() {
         let at = [way[0][0].clone(), way[0][1].clone(), lane.clone()];
         let exact = words.iter().map(|word| {
@@ -906,12 +907,232 @@ fn words_are_reduced_at_one_point() {
     let zero = source
         .reduce_words(&point(&way[0]), &one, &[Word(word)], 100)
         .unwrap();
-    assert!(zero[0].values.iter().flatten().all(|value| value.is_zero()));
-    let unknown = Word(vec![(35, vec![1.into()])]);
-    let error = source
-        .reduce_words(&point(&way[0]), &lanes, &[unknown], 100)
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+    let zero = zero[0].as_ref().unwrap();
+    assert!(zero.values.iter().flatten().all(|value| value.is_zero()));
+}
+
+/// The unknowns 2, 3 and 4 contain 5, 6 and 7, which no equation removes.
+/// 5 and 6 are related, 8 is in no equation.
+fn open_unknowns() -> Example {
+    let equation = |terms: Vec<(u32, Terms)>| BTreeMap::from_iter(terms);
+    Example {
+        rows: vec![
+            equation(vec![
+                (2, linear(2, [0, 1, 0])),
+                (5, linear(3, [1, 0, 0])),
+                (0, linear(0, [1, 0, 1])),
+            ]),
+            equation(vec![
+                (3, constant(1)),
+                (6, linear(1, [0, 1, 1])),
+                (1, linear(0, [1, 1, 0])),
+            ]),
+            equation(vec![
+                (5, linear(1, [0, 0, 1])),
+                (6, linear(0, [1, 0, 0])),
+                (1, constant(-7)),
+            ]),
+            equation(vec![
+                (4, linear(1, [1, 0, 0])),
+                (7, linear(0, [0, 1, 0])),
+                (0, constant(3)),
+            ]),
+        ],
+        order: vec![0, 1, 8, 7, 6, 5, 4, 3, 2],
+        free: vec![0, 1],
+        denominators: vec![linear(3, [1, 0, 0]), linear(1, [1, 1, 0])],
+        derivatives: vec![vec![(0, 1, constant(1))], vec![(1, 0, constant(5))]],
+    }
+}
+
+#[test]
+fn a_word_may_reduce_only_as_a_whole() {
+    let example = open_unknowns();
+    let options = RecordOptions {
+        words: vec![2, 3, 4, 8],
+        ..Default::default()
+    };
+    let source = SystemSource::record(&example.system(), &options).unwrap();
+    // One of 5 and 6 is reduced to the other.
+    let open = &source.report().open;
+    assert!(*open == [5, 7, 8] || *open == [6, 7, 8], "{open:?}");
+    let (way, lanes) = (some_way(), lanes(9, 601));
+    let [x, y] = way[0].clone();
+    let at = |lane: &Rational| [x.clone(), y.clone(), lane.clone()];
+    // I_2 = -(x + 3) / (y + 2) I_5 + .. = x (x + 3) / ((y + 2) (eps + 1)) I_6 + ..
+    // and I_3 = -(1 + y + eps) I_6 + ..
+    let factor = |lane: &Rational| {
+        let above = value(
+            &times(&linear(0, [1, 0, 0]), &linear(3, [1, 0, 0])),
+            &at(lane),
+        );
+        let below = times(&linear(2, [0, 1, 0]), &linear(1, [0, 0, 1]));
+        above / value(&times(&below, &linear(1, [0, 1, 1])), &at(lane))
+    };
+    let whole = |change: &dyn Fn(usize, &mut Rational)| {
+        let mut factors: Vec<Rational> = lanes.values.iter().map(factor).collect();
+        for (lane, factor) in factors.iter_mut().enumerate() {
+            change(lane, factor);
+        }
+        Word(vec![(2, vec![1.into()]), (3, factors), (0, vec![4.into()])])
+    };
+    let good = whole(&|_, _| {});
+    let tiny = Rational::from((1, rug::Integer::from(10).pow(60)));
+    let words = [
+        good.clone(),
+        // One factor is wrong by a tiny number, then in one lane only.
+        whole(&|_, factor| *factor += &tiny),
+        whole(&|lane, factor| {
+            if lane == 8 {
+                *factor += &tiny;
+            }
+        }),
+        whole(&|lane, factor| {
+            if lane == 0 {
+                *factor += &tiny;
+            }
+        }),
+        // Unknowns that the equations leave, that no equation contains, that the
+        // record was not told, and that do not exist.
+        Word(vec![(4, vec![1.into()])]),
+        Word(vec![(1, vec![1.into()]), (8, vec![1.into()])]),
+        Word(vec![(9, vec![1.into()])]),
+        // A wrong number of factors.
+        Word(vec![(2, vec![1.into(); 2])]),
+        // Unknowns that cancel by themselves.
+        Word(vec![
+            (4, vec![1.into()]),
+            (0, vec![2.into()]),
+            (4, vec![(-1).into()]),
+        ]),
+        good,
+    ];
+    let rows = source
+        .reduce_words(&point(&way[0]), &lanes, &words, 200)
+        .unwrap();
+    let refused = |row: &Result<LaneRow>| match row {
+        Ok(_) => "given",
+        Err(Error::Reduction(_)) => "does not reduce",
+        Err(Error::InvalidInput(_)) => "not known",
+        Err(_) => "other",
+    };
+    let expected = [
+        "given",
+        "does not reduce",
+        "does not reduce",
+        "does not reduce",
+        "does not reduce",
+        "does not reduce",
+        "not known",
+        "not known",
+        "given",
+        "given",
+    ];
+    assert_eq!(rows.iter().map(refused).collect::<Vec<_>>(), expected);
+    let given: Vec<(usize, &LaneRow)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(word, row)| Some((word, row.as_ref().ok()?)))
+        .collect();
+    for (l, lane) in lanes.values.iter().enumerate() {
+        for (word, row) in &given {
+            let word = words[*word].0.iter();
+            let word = word.map(|(unknown, v)| (*unknown, v[l.min(v.len() - 1)].clone()));
+            // This elimination stops if anything else than free unknowns is left.
+            let exact = example.reduce(&at(lane), &[word.collect()]).remove(0);
+            for (value, exact) in row.values.iter().zip(exact) {
+                assert!(agreement(&value[l], &Float::with_val(400, exact)) >= 200);
+            }
+        }
+    }
+    // The samples of the matrix do not see the open unknowns.
+    let x = Rational::from((2, 5));
+    let (_, values) = sample(&source, &way, &lanes, &x, 160).unwrap();
+    assert!(good_bits(&example, &source, &way, &lanes, &x, &values) >= 160);
+    let read = SystemSource::from_bytes(&source.to_bytes().unwrap()).unwrap();
+    assert_eq!(read.stored, source.stored);
+}
+
+#[test]
+fn unknowns_that_only_the_derivatives_need_are_refused_in_words() {
+    // 4 cancels in the derivative, and the record forgets it.
+    let (a, b) = (linear(1, [1, 0, 1]), linear(2, [0, 1, 0]));
+    let example = Example {
+        rows: vec![
+            BTreeMap::from([(2, constant(1)), (4, a.clone()), (0, constant(3))]),
+            BTreeMap::from([(3, constant(1)), (4, b.clone()), (1, linear(0, [1, 0, 0]))]),
+        ],
+        order: vec![0, 1, 4, 3, 2],
+        free: vec![0, 1],
+        denominators: vec![linear(3, [1, 0, 0]), linear(1, [1, 1, 0])],
+        derivatives: vec![
+            vec![(0, 2, b.clone()), (0, 3, times(&a, &constant(-1)))],
+            vec![(1, 0, constant(5))],
+        ],
+    };
+    let (way, lanes) = (some_way(), lanes(1, 601));
+    let at = [
+        way[0][0].clone(),
+        way[0][1].clone(),
+        lanes.values[0].clone(),
+    ];
+    let pair = [(2, value(&b, &at)), (3, -value(&a, &at))];
+    let words = [vec![(2, 1.into())], vec![(3, 1.into())], pair.to_vec()];
+    let words = words.map(|word: Vec<(u32, Rational)>| {
+        Word(
+            word.into_iter()
+                .map(|(u, factor)| (u, vec![factor]))
+                .collect(),
+        )
+    });
+    let reduce = |words_of_the_record: Vec<u32>| {
+        let options = RecordOptions {
+            words: words_of_the_record,
+            ..Default::default()
+        };
+        let source = SystemSource::record(&example.system(), &options).unwrap();
+        source
+            .reduce_words(&point(&way[0]), &lanes, &words, 200)
+            .unwrap()
+    };
+    for row in reduce(vec![]) {
+        assert!(matches!(row, Err(Error::InvalidInput(_))));
+    }
+    let rows = reduce(vec![2, 3]);
+    assert!(matches!(rows[0], Err(Error::Reduction(_))));
+    assert!(matches!(rows[1], Err(Error::Reduction(_))));
+    let exact = example.reduce(&at, &[pair.to_vec()]).remove(0);
+    for (value, exact) in rows[2].as_ref().unwrap().values.iter().zip(exact) {
+        assert!(agreement(&value[0], &Float::with_val(400, exact)) >= 200);
+    }
+}
+
+#[test]
+fn an_unknown_that_a_word_needs_and_that_was_left_out_is_seen() {
+    let example = open_unknowns();
+    let options = RecordOptions {
+        words: vec![2, 3],
+        ..Default::default()
+    };
+    let source = SystemSource::record(&example.system(), &options).unwrap();
+    let word = Word(vec![(2, vec![1.into()])]);
+    let reduce = |source: &SystemSource| {
+        source.reduce_words(&point(&some_way()[0]), &lanes(8, 601), &[word.clone()], 100)
+    };
+    assert!(reduce(&source).unwrap()[0].is_err());
+    // The same record without the entries of the open unknown.
+    let mut wrong = source.clone();
+    let program = &mut wrong.stored.program;
+    let open = (program.pivots + program.free) as u32;
+    let entries: Vec<Vec<u32>> = (0..program.entries.len())
+        .map(|row| program.entries.get(row).to_vec())
+        .collect();
+    program.entries = Default::default();
+    for row in entries {
+        let kept = row.into_iter().filter(|&column| column < open);
+        program.entries.push(kept);
+    }
+    assert!(matches!(reduce(&wrong), Err(Error::Numerical(_))));
 }
 
 #[test]

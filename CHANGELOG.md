@@ -104,8 +104,8 @@
   for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
   fixed-point numbers of 3 to 8 limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
   has it, the same bits without it); beyond that length in MPFR. Exact control of the record on every line, digits measured
-  and not bounded, files with a digest, `reduce_words` for linear combinations at one point. Real points only. See
-  `docs/linear-system-source.md`.
+  and not bounded, files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
+  as a whole. Real points only. See `docs/linear-system-source.md`.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one

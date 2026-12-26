@@ -2,7 +2,7 @@
 use super::coefficient::{Coefficient, OnLine, evaluate};
 use super::lengths::{DOUBTFUL, Lost, MOST, Plan, Values, bits_of, limbs_for};
 use super::limbs::LIMB_BITS;
-use super::program::Program;
+use super::program::{Program, Target};
 use super::{Random, SystemSource};
 use crate::collocation::{
     BlockPattern, ConnectionSource, ExactPoint, LaneSet, Line, LineConnection, SampleReport,
@@ -112,18 +112,61 @@ impl SystemSource {
         Plan::new(program, fixed, lanes, numbers)
     }
 
+    /// The target of a word. Its factors get the numbers from `next` on and go
+    /// to `numbers`. The error says why the word cannot be reduced.
+    fn target(
+        &self,
+        word: &Word,
+        columns: &std::collections::HashMap<u32, u32>,
+        lanes: usize,
+        next: usize,
+        numbers: &mut Values,
+    ) -> Result<Target> {
+        let kept = |unknown: u32| {
+            Error::InvalidInput(format!(
+                "the record did not keep unknown {unknown} for words"
+            ))
+        };
+        let (mut terms, mut factors) = (vec![], vec![]);
+        for (unknown, values) in &word.0 {
+            let column = *columns.get(unknown).ok_or_else(|| kept(*unknown))?;
+            if values.len() != 1 && values.len() != lanes {
+                return Err(Error::InvalidInput(
+                    "a word needs one factor for all lanes or one for each".into(),
+                ));
+            }
+            let number = (next + numbers.len() + factors.len()) as u32;
+            factors.push((number, values.clone()));
+            terms.push((column, number));
+        }
+        let target = self.stored.program.reduction(terms);
+        let target = target.map_err(|column| kept(self.stored.unknowns[column as usize]))?;
+        numbers.extend(factors);
+        Ok(target)
+    }
+
     /// Rows for `words` in terms of the free unknowns at one point, good to
     /// `bits` bits relative to every value: what the elimination gives for the
     /// coefficients of an amplitude, for example. The words may contain the free
     /// unknowns, those named in [`RecordOptions::words`](super::RecordOptions)
     /// and all that they need.
+    ///
+    /// A word need not reduce term by term. What the equations leave of its
+    /// unknowns may contain [others](super::RecordReport::open) than the free
+    /// ones if these cancel in the word. This is decided modulo a prime with the
+    /// exact numbers of the point, the lane and the word, for every lane; so the
+    /// factors must be exact, a rounded one does not cancel. The same replay
+    /// controls that the record left out nothing that the words need.
+    ///
+    /// The result has one item for every word, in the same order: its row, or
+    /// the reason why this word is refused. The other words do not suffer.
     pub fn reduce_words(
         &self,
         at: &ExactPoint,
         lanes: &LaneSet,
         words: &[Word],
         bits: u32,
-    ) -> Result<Vec<LaneRow>> {
+    ) -> Result<Vec<Result<LaneRow>>> {
         self.check_lanes(lanes)?;
         let line = Line {
             from: at.clone(),
@@ -131,68 +174,80 @@ impl SystemSource {
         };
         let (from, step) = self.way(&line)?;
         let stored = &self.stored;
-        let start = stored.coefficients.len() as u32;
-        let mut fixed_numbers = vec![];
-        let mut targets = vec![];
-        let mut column = vec![None; stored.dimension as usize];
-        let known = stored.program.pivots + stored.program.free;
-        for (index, &unknown) in stored.unknowns[..known].iter().enumerate() {
-            column[unknown as usize] = Some(index as u32);
-        }
-        for word in words {
-            let mut target = vec![];
-            for (unknown, values) in &word.0 {
-                let column = column.get(*unknown as usize).copied().flatten();
-                let column = column.ok_or_else(|| {
-                    Error::InvalidInput(format!("unknown {unknown} was not kept by the record"))
-                })?;
-                if values.len() != 1 && values.len() != lanes.values.len() {
-                    return Err(Error::InvalidInput(
-                        "a word needs one factor for all lanes or one for each".into(),
-                    ));
-                }
-                let number = start + fixed_numbers.len() as u32;
-                fixed_numbers.push((number, values.clone()));
-                target.push((column, number));
-            }
-            targets.push(target);
-        }
-        let program = stored.program.with_targets(targets).ok_or_else(|| {
-            Error::InvalidInput("a word contains unknowns that the record did not keep".into())
-        })?;
+        let known = &stored.unknowns[..stored.program.known()];
+        let columns = known.iter().copied().zip(0..).collect();
+        let (start, count) = (stored.coefficients.len(), lanes.values.len());
+        // The numbers of the words are values that belong to the point.
+        let mut numbers = vec![];
+        let mut targets: Vec<Result<Target>> = words
+            .iter()
+            .map(|word| self.target(word, &columns, count, start, &mut numbers))
+            .collect();
+        let good = |targets: &[Result<Target>]| -> Vec<Target> {
+            targets.iter().flatten().cloned().collect()
+        };
         let coefficients: Vec<OnLine> = stored
             .coefficients
             .iter()
             .map(|coefficient| coefficient.on_line(&from, &step, &lanes.values))
             .collect();
-        let numbers = start as usize + fixed_numbers.len();
-        let plan = self.plan(&program, &coefficients, lanes.values.len(), numbers);
-        let first = limbs_for(bits + MARGIN);
-        for limbs in [0, 1, 2, 4, 8, 16].map(|more| first + more) {
-            // The numbers of the words are values that belong to the point.
-            let compared = plan.compare(limbs, &fixed_numbers);
-            let Some(compared) = compared.filter(|compared| compared.agreement >= bits) else {
-                continue;
-            };
-            let values = compared.values;
-            let zero = Float::new(bits_of(limbs));
-            let empty = vec![vec![zero; lanes.values.len()]; program.free];
-            let mut rows = vec![LaneRow { values: empty }; words.len()];
-            let mut item = 0;
-            for (word, row) in rows.iter_mut().enumerate() {
-                for &column in program.entries.get(program.pivots + word) {
-                    let start = item * lanes.values.len();
-                    let values = &values[start..start + lanes.values.len()];
-                    row.values[column as usize - program.pivots] = values.to_vec();
-                    item += 1;
-                }
+        let all = start + numbers.len();
+
+        // Which columns stay, exactly.
+        let program = stored.program.with_targets(&good(&targets));
+        let plan = self.plan(&program, &coefficients, count, all);
+        let mut stays = vec![false; plan.entries()];
+        let random = Random::new(stored.seed);
+        for lane in 0..count {
+            let zero = plan.controlled(lane, &numbers, &random).ok_or_else(|| {
+                Error::Numerical(
+                    "the record does not reproduce the words modulo a prime, or a pivot vanishes \
+                     at the point"
+                        .into(),
+                )
+            })?;
+            for (stays, zero) in stays.iter_mut().zip(zero) {
+                *stays |= !zero;
             }
-            return Ok(rows);
         }
-        Err(Error::Accuracy(format!(
-            "cancellations leave less than {bits} good bits of a word, or a pivot vanishes at the \
-             point"
-        )))
+        let mut stays = stays.into_iter();
+        let open = stored.program.pivots + stored.program.free;
+        for result in &mut targets {
+            let Ok(target) = result else { continue };
+            target.entries.retain(|_| stays.next() == Some(true));
+            if let Some(&column) = target
+                .entries
+                .last()
+                .filter(|&&column| column as usize >= open)
+            {
+                *result = Err(Error::Reduction(format!(
+                    "the equations do not reduce the word to the free unknowns, unknown {} stays",
+                    stored.unknowns[column as usize]
+                )));
+            }
+        }
+
+        let program = stored.program.with_targets(&good(&targets));
+        let plan = self.plan(&program, &coefficients, count, all);
+        let first = limbs_for(bits + MARGIN);
+        let values = verified(&plan, first + 1, first + 16, bits, &numbers).ok_or_else(|| {
+            Error::Accuracy(format!(
+                "cancellations leave less than {bits} good bits of a word, or a pivot vanishes at \
+                 the point"
+            ))
+        })?;
+        let mut values = values.chunks(count);
+        let mut row = |target: Target| {
+            let mut row = vec![vec![Float::new(LIMB_BITS); count]; stored.program.free];
+            for (column, values) in target.entries.iter().zip(&mut values) {
+                row[*column as usize - stored.program.pivots] = values.to_vec();
+            }
+            LaneRow { values: row }
+        };
+        Ok(targets
+            .into_iter()
+            .map(|target| target.map(&mut row))
+            .collect())
     }
 
     pub(super) fn line<'a>(&'a self, line: &Line, lanes: &LaneSet) -> Result<SystemLine<'a>> {
@@ -320,20 +375,35 @@ impl SystemLine<'_> {
             single,
         }))
     }
+}
 
-    /// Entries at a point where the loss is not the usual one: longer and longer
-    /// numbers, until two lengths agree well enough. `None` near a pole.
-    fn verified(&self, first: usize, bits: u32, values: &Values) -> Option<Vec<Float>> {
-        let lengths = [0, 1, 2, 4, 8].map(|more| first + more);
-        let mut lengths = lengths.into_iter().filter(|&n| n <= (2 * first).max(MOST));
-        lengths.find_map(|limbs| {
-            let compared = self.plan.compare(limbs, values)?;
-            // The longer numbers are better by one limb.
-            let good = compared.agreement >= CONCLUSIVE
-                && compared.agreement.saturating_add(LIMB_BITS) >= bits + MARGIN;
-            good.then_some(compared.values)
-        })
+/// Entries at a point where the loss is not known, or not the usual one: longer
+/// and longer numbers, up to `most` limbs, until two lengths agree well enough.
+/// `None` near a pole.
+fn verified(
+    plan: &Plan,
+    first: usize,
+    most: usize,
+    bits: u32,
+    values: &Values,
+) -> Option<Vec<Float>> {
+    let (mut limbs, mut step) = (first, 1);
+    while limbs <= most {
+        let compared = plan.compare(limbs, values);
+        let agreement = compared.as_ref().map_or(0, |compared| compared.agreement);
+        // The longer numbers are better by one limb.
+        let missing = (bits + MARGIN).saturating_sub(agreement.saturating_add(LIMB_BITS));
+        if agreement < CONCLUSIVE {
+            limbs += step;
+            step *= 2;
+        } else if missing == 0 {
+            return compared.map(|compared| compared.values);
+        } else {
+            // The loss is known now.
+            limbs += missing.div_ceil(LIMB_BITS) as usize;
+        }
     }
+    None
 }
 
 impl ConnectionSource for SystemSource {
@@ -379,7 +449,8 @@ impl LineConnection for SystemLine<'_> {
         result?;
         let lanes = self.plan.lanes;
         let Some(lost) = lost.filter(|lost| lost.excess(&loss.single) <= USUAL) else {
-            let Some(verified) = self.verified(limbs, bits, &values) else {
+            let most = (2 * limbs).max(MOST);
+            let Some(verified) = verified(&self.plan, limbs, most, bits, &values) else {
                 return Ok(POLE);
             };
             for (index, value) in verified.iter().enumerate() {

@@ -134,7 +134,7 @@ pub struct DerivativeTerm {
 #[derive(Clone, Debug, Default)]
 pub struct RecordOptions {
     /// Unknowns that words given to [`SystemSource::reduce_words`] may contain,
-    /// besides the free ones.
+    /// besides the free ones. The equations need not reduce each of them.
     pub words: Vec<u32>,
     /// Start of the random numbers.
     pub seed: u64,
@@ -149,6 +149,9 @@ pub struct RecordReport {
     /// basis exists if there are any, or the equations contain an error. The
     /// matrix is then one of several, right for functions with these relations.
     pub dependent_free: Vec<u32>,
+    /// Unknowns that are not free and that the equations leave in the unknowns
+    /// of [`RecordOptions::words`]. A word is refused unless they cancel in it.
+    pub open: Vec<u32>,
     /// Products of one sample whose result is constant, depends on the lane, on
     /// the point, and on both.
     pub products: [usize; 4],
@@ -305,6 +308,7 @@ impl SystemSource {
         let report = RecordReport {
             rows: [system.rows.len(), program.pivots],
             dependent_free: first.dependent,
+            open: recorded.open,
             products: recorded.products,
             fixed_rows: program.fixed.iter().filter(|&&fixed| fixed).count(),
             entries: (program.pivots..program.terms.len())
@@ -488,7 +492,7 @@ impl Stored {
     fn is_consistent(&self) -> bool {
         let program = &self.program;
         let rows = program.terms.len();
-        let known = program.pivots + program.free;
+        let known = program.known();
         let numbers = self.coefficients.len() + self.derived.len();
         let lists = program.terms.consistent()
             && program.steps.consistent()
@@ -511,10 +515,13 @@ impl Stored {
                 .iter()
                 .all(|&unknown| unknown < self.dimension)
             && (0..rows).all(|row| {
-                let entry = |&column: &u32| {
-                    let column = column as usize;
-                    column < known && (row >= program.pivots || column > row)
+                // The rows of the matrix contain free unknowns only.
+                let columns = if row < program.pivots {
+                    row + 1..known
+                } else {
+                    program.pivots..program.pivots + program.free
                 };
+                let entry = |column: &u32| columns.contains(&(*column as usize));
                 program.steps.get(row).is_sorted_by(|a, b| a < b)
                     && program
                         .steps

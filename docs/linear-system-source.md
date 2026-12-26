@@ -38,12 +38,32 @@ let mut values = SampleValues::new(on_line.pattern().entries().len(), lanes.valu
 let report = on_line.sample(&x, 160, &mut values)?;
 
 // Linear combinations of unknowns at one point, for example an amplitude.
-let rows = source.reduce_words(&point, &lanes, &words, 160)?;
+for row in source.reduce_words(&point, &lanes, &words, 160)? {
+    match row {
+        Ok(row) => { /* row.values[free][lane] */ }
+        Err(why) => { /* this word is refused, the others are given */ }
+    }
+}
 ```
 
-A `Word` has one factor for every lane or one for all, so coefficients of an
-amplitude may depend on the parameter in any way. `RecordOptions::words` names
-the unknowns outside the derivatives that later words may contain.
+## Words
+
+A `Word` is a linear combination of unknowns that is wanted in terms of the free
+ones, for example the integrand of an amplitude after its projection. It has one
+factor for every lane or one for all, so the factors may depend on the parameter
+in any way. `RecordOptions::words` names the unknowns outside the derivatives
+that later words may contain. One record then serves both: the matrix of the
+transport and the coefficients of the amplitude at its end.
+
+A word need not reduce term by term. The equations at hand may leave further
+unknowns in a single integral that cancel in the amplitude. The record keeps
+these *open* unknowns (`RecordReport::open`), and `reduce_words` looks at each
+word as a whole: it replays the elimination modulo the prime with the exact
+numbers of the point, of every lane and of the word. If an open unknown stays
+with a factor that is not zero, the word is refused, its place in the result
+holds the reason, and the other words are given. Therefore the factors must be
+exact; a rounded one does not cancel. The same replay controls that the record
+left out nothing that a word needs.
 
 ## The record
 
@@ -110,7 +130,9 @@ size.
   points, in the middle and near both ends, with two lengths. The length of all
   samples follows from the larger loss and a margin of eight bits. At the first
   of these points one lane is compared with a replay in ordinary multi-precision
-  numbers, which shares no arithmetic with the limbs.
+  numbers, which shares no arithmetic with the limbs. These points are not those
+  of the transport: that would save a small part of its time, but the samples
+  would then be judged by themselves.
 * Every replay notes how much each pivot has lost. If one lost more than 16 bits
   beyond the measured points, for example near a false pole, the sample is
   repeated with longer numbers until two lengths agree. If that fails with twice
@@ -125,6 +147,31 @@ An unknown whose size differs from that of the others by many orders of magnitud
 makes its pivots small in every row, and each of them costs digits with limbs.
 The loss is then seen, and longer numbers are used. It is better to normalise the
 unknowns to similar size.
+
+## When a transport misses its target
+
+`CollocationReport::target_met` is false if the estimated error of some function
+is above the target. The values are given all the same, with their errors in
+`LaneBoundary::errors`. Three lists of the report tell the reason.
+
+| What is too large | Reason | What to do |
+| --- | --- | --- |
+| `inherited` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or accept the stated errors. |
+| `defect`, but not `last_coefficients` | Rounding, or errors of the samples. The transport has already repeated itself once with longer numbers. | More `guard_digits`. |
+| `last_coefficients`, or the error *no convergence* | The solution has a singular point on the way or next to it. | Another way; more `max_cells` or `max_points` if the point is only near. |
+
+The transport cannot see start values that are worse than stated. If the
+functions depend on each other, the relations between them are a test: name the
+functions in `RecordReport::dependent_free` as words, reduce them at the start
+and compare.
+
+Such functions are also a reason for slow or missing convergence. A small
+violation of the relations by the start values is a solution of the matrix at
+hand that the functions themselves do not have. It may be singular at false poles
+on the way, where the functions are smooth, and then grows by many orders of
+magnitude. The remedy is a smaller basis: record the system without the functions
+in `dependent_free`, transport the others, and take the rest at the end from
+`reduce_words`.
 
 ## Files
 
@@ -151,6 +198,9 @@ the choices of the record: two records of one system describe the same functions
 | two ways to compute the matrix do not agree | The limbs and ordinary numbers give different matrices. | An error of the module. More digits do not help. |
 | cancellations leave no digits of the matrix on this line | Even 48 limbs do not suffice, or a pivot vanishes everywhere on the line. | Normalise the unknowns to similar size, or choose another line. |
 | cancellations leave less than the requested bits of a word | The same at one point. | Another point. |
+| the equations do not reduce the word to the free unknowns | This word contains an open unknown that does not cancel. | Exact factors, more equations with the unknown that is named, or it as a function of the connection. |
+| the record did not keep an unknown for words | The word contains an unknown that `RecordOptions::words` did not name. | Record once more with its name. |
+| the record does not reproduce the words modulo a prime, or a pivot vanishes at the point | The control of the words failed. | Another point; if it fails there too, another seed. |
 
 A sample that reports a pole is no refusal: a pivot or a denominator vanishes at
 this point only, and the transport takes a point next to it.

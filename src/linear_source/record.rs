@@ -93,7 +93,8 @@ pub(crate) struct SecondPass {
 
 impl ModularSystem {
     /// Eliminate in the order of the unknowns with the residues `q`, for the
-    /// targets and for the unknowns `words`.
+    /// targets and for the unknowns `words`. What the equations leave of a word
+    /// may contain unknowns that are not free, what they leave of a target not.
     pub(crate) fn first_pass(&self, words: &[u32], q: usize) -> Result<FirstPass> {
         const NONE: u32 = u32::MAX;
         let field = &self.field;
@@ -153,11 +154,10 @@ impl ModularSystem {
             }
             let unknown = |entry: &(u32, Residue)| by_rank[entry.0 as usize];
             if target {
-                open.extend(
-                    rest.iter()
-                        .map(unknown)
-                        .filter(|&unknown| !self.free[unknown as usize]),
-                );
+                if index < self.rows.len() + self.targets.len() {
+                    let left = rest.iter().map(unknown);
+                    open.extend(left.filter(|&unknown| !self.free[unknown as usize]));
+                }
                 needed.extend(used);
             } else if let Some(&(rank, value)) = rest.first() {
                 if self.free[by_rank[rank as usize] as usize] {
@@ -445,10 +445,13 @@ pub(crate) struct Recorded {
     pub unknowns: Vec<u32>,
     /// Products by the class of the product, in the order of [`Class`].
     pub products: [usize; 4],
+    /// Open unknowns, increasing.
+    pub open: Vec<u32>,
 }
 
 impl SecondPass {
     /// Keep what the targets need, and what words of the unknowns `words` need.
+    /// The unknowns without a pivot that these bring in become open columns.
     /// `terms(row)` lists the entries of a row or, after the rows, of a target by
     /// unknown and coefficient; `fixed` tells whether a coefficient is the same
     /// at every point.
@@ -465,12 +468,6 @@ impl SecondPass {
         for (time, &(_, unknown)) in self.pivots.iter().enumerate() {
             pivot_of[unknown as usize] = time as u32;
         }
-        let reduced = |unknown: u32| {
-            let pivot = pivot_of[unknown as usize];
-            (pivot != NONE).then_some(pivot).ok_or_else(|| {
-                Error::Reduction(format!("no row reduces unknown {unknown} to the free ones"))
-            })
-        };
         // A target lists all its steps. A word also needs the steps that the
         // entries of its pivot rows bring in.
         let mut open: Vec<(u32, bool)> = self.steps[rows..]
@@ -478,8 +475,20 @@ impl SecondPass {
             .flatten()
             .map(|&(step, _)| (step, false))
             .collect();
-        for &unknown in words.iter().filter(|&&word| !system.free[word as usize]) {
-            open.push((reduced(unknown)?, true));
+        let mut left_open = BTreeSet::new();
+        let mut need = |unknown: u32, open: &mut Vec<(u32, bool)>| {
+            if system.free[unknown as usize] {
+                return;
+            }
+            match pivot_of[unknown as usize] {
+                NONE => {
+                    left_open.insert(unknown);
+                }
+                pivot => open.push((pivot, true)),
+            }
+        };
+        for &unknown in words {
+            need(unknown, &mut open);
         }
         let mut keep = vec![(false, false); self.pivots.len()];
         while let Some((pivot, word)) = open.pop() {
@@ -491,10 +500,9 @@ impl SecondPass {
             let row = self.pivots[pivot as usize].0 as usize;
             open.extend(self.steps[row].iter().map(|&(step, _)| (step, false)));
             if word {
-                let entries = self.result[row].iter().map(|entry| entry.0);
-                for unknown in entries.filter(|&unknown| !system.free[unknown as usize]) {
+                for &(unknown, _) in &self.result[row] {
                     if pivot_of[unknown as usize] != pivot {
-                        open.push((reduced(unknown)?, true));
+                        need(unknown, &mut open);
                     }
                 }
             }
@@ -511,7 +519,7 @@ impl SecondPass {
                 unknowns.push(unknown);
             }
         }
-        for &unknown in &system.free_list {
+        for &unknown in system.free_list.iter().chain(&left_open) {
             column[unknown as usize] = unknowns.len() as u32;
             unknowns.push(unknown);
         }
@@ -519,6 +527,7 @@ impl SecondPass {
         let mut program = Program {
             pivots: kept.len(),
             free: system.free_list.len(),
+            open: left_open.len(),
             ..Program::default()
         };
         let mut products = [0; 4];
@@ -587,6 +596,7 @@ impl SecondPass {
             program,
             unknowns,
             products,
+            open: left_open.into_iter().collect(),
         })
     }
 }

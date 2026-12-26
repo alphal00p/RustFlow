@@ -1,10 +1,11 @@
 //! Replays of one program on one line with numbers of any length.
+use super::Random;
 use super::coefficient::residue;
 use super::control::ModularReplay;
 use super::floats;
 use super::limbs::{LANES, LIMB_BITS, Lanes, Number, join, settled};
 use super::program::{Layout, Program};
-use super::record::PRIME;
+use super::record::{PRIME, Residue};
 use super::replay::{PIVOT_ITEMS, Replay, Sink, Space};
 use rug::{Float, Rational};
 use std::sync::{Mutex, OnceLock};
@@ -153,7 +154,8 @@ impl<'a> Plan<'a> {
         }
     }
 
-    fn entries(&self) -> usize {
+    /// Number of entries of all targets.
+    pub(super) fn entries(&self) -> usize {
         let targets = self.program.pivots..self.program.terms.len();
         targets.map(|row| self.program.entries.get(row).len()).sum()
     }
@@ -283,16 +285,35 @@ impl<'a> Plan<'a> {
     /// a prime. That is wrong with a probability of about `2^-62`.
     pub(super) fn vanishing(&self, lane: usize, values: &Values) -> Vec<bool> {
         let field = Zp64::new(PRIME);
+        let Some(numbers) = self.residues(&field, lane, values) else {
+            return vec![false; self.entries()];
+        };
+        ModularReplay::new(&field, self.program, &numbers, &numbers).vanishing(&field)
+    }
+
+    /// The same after a control that the program states all entries: `None` if it
+    /// does not, or if a pivot vanishes.
+    pub(super) fn controlled(
+        &self,
+        lane: usize,
+        values: &Values,
+        random: &Random,
+    ) -> Option<Vec<bool>> {
+        let field = Zp64::new(PRIME);
+        let numbers = self.residues(&field, lane, values)?;
+        let replay = ModularReplay::new(&field, self.program, &numbers, &numbers);
+        let factor = |target: usize| random.residue(&field, &[10, lane as u64, target as u64]);
+        let complete = replay.is_complete(&field, self.program, &numbers, factor);
+        complete.then(|| replay.vanishing(&field))
+    }
+
+    /// The numbers of one lane modulo the prime.
+    fn residues(&self, field: &Zp64, lane: usize, values: &Values) -> Option<Vec<Residue>> {
         let mut numbers = vec![field.zero(); self.numbers];
         for (number, values) in self.fixed.iter().chain(values) {
-            match residue(&field, &values[lane.min(values.len() - 1)]) {
-                Some(value) => numbers[*number as usize] = value,
-                None => return vec![false; self.entries()],
-            }
+            numbers[*number as usize] = residue(field, &values[lane.min(values.len() - 1)])?;
         }
-        let replay = ModularReplay::new(&field, self.program, &numbers, &numbers);
-        let targets = replay.targets.iter().flatten();
-        targets.map(|value| field.is_zero(value)).collect()
+        Some(numbers)
     }
 }
 
