@@ -1,33 +1,38 @@
 # Collocation transport: measured times
 
 Times of [`collocation`](collocation.md) and of the engines that existed before it, on
-the same input, the same requested digits and the same core. One thread; wall time of
-the transport with its planning, without the preparation of the equations; median of
-five after one run that does not count, or as stated. The host (two AMD EPYC 9754) had a
-load of 200 to 360 on 384 hardware threads: the same case varies by a factor of up to
-1.7 between runs, so smaller differences mean nothing. Every pair of times in a row
-comes from one process, except where a note says otherwise.
+the same input, the same requested digits and the same core. All times here are from a
+**loaded machine**: two AMD EPYC 9754, load 210 to 270 on 384 hardware threads. Each
+program had **one core**. The same case varies by a factor of up to 2 between runs, so
+smaller differences between rows mean nothing; the times in one row come from one
+process, except where a note says otherwise. Wall time of the transport with its
+planning, without the preparation of the equations; median of five after one run that
+does not count, or as stated.
 
 `AlgebraicKernel` has the guard digits of the tables, `DifferentialSystem` the 40 of
 `scripts/benchmark_de.py`; with 10 it refuses both the 12- and the 27-integral system for
 lack of precision. The error estimates differ in kind: `AlgebraicKernel` propagates bounds,
 the collocation estimates.
 
-## Systems in one variable, 20 digits
+## Systems in one variable
+
+Loaded machine, one core, 20 digits, one value of epsilon:
 
 | System | Samples | Collocation | `AlgebraicKernel` (10 guard digits) | `DifferentialSystem` |
 |---|---:|---:|---:|---:|
-| synthetic, 6 functions, no false pole | 34 | 0.017 s | 0.023 s | 0.25 s (a) |
-| synthetic, 6 functions, 12 false poles | 34 | 0.018 s | refused | failed after 57 s (b) |
-| synthetic, 6 functions, 36 false poles | 41 | 0.041 s | refused | failed after 115 s (b) |
-| synthetic, 4 functions, 52 false poles | 69 | 0.051 s | refused | failed after 129 s (b) |
-| 12 integrals of [performance.md](performance.md) | 47 | 0.036 s | 0.14 s | 6.0 s (a) |
-| 27 integrals of [performance.md](performance.md) | 43 | 0.072 s | 0.18 s | 5.8 s (a) |
+| synthetic, 6 functions, no false pole | 34 | 0.009 s | 0.023 s (a) | 0.25 s (a) |
+| synthetic, 6 functions, 12 false poles | 34 | 0.011 s | refused | failed after 57 s (b) |
+| synthetic, 6 functions, 36 false poles | 41 | 0.025 s | refused | failed after 115 s (b) |
+| synthetic, 4 functions, 52 false poles | 69 | 0.032 s | refused | failed after 129 s (b) |
+| 12 integrals of [performance.md](performance.md) | 47 | 0.030 s | 0.12 s | 3.8 s |
+| 27 integrals of [performance.md](performance.md) | 43 | 0.043 s | 0.11 s | 4.4 s |
 
-(a) Another process, on another core or at another time. (b) The same, median of one.
+(a) Another process at another time; the collocation then took 0.017 s. (b) The same,
+median of one.
 
-The 27-integral system was measured six more times, median of 15 each: 0.040, 0.042,
-0.042, 0.043, 0.043 and 0.069 s; the 12-integral one 0.029 to 0.031 s.
+For the 27 integrals the gain over the fastest engine that existed, `AlgebraicKernel`, is
+a factor of 2.5. In eleven runs (one core each, medians of 5 or 15) the collocation
+took 0.040 to 0.072 s; it stayed below 0.06 s in nine of them.
 
 The synthetic solutions are products of powers, mixed by polynomials, and known in
 closed form. Against them the errors of the collocation are below `4e-25`; for the 12 and 27
@@ -44,29 +49,34 @@ Both engines start from the same values, the sums of the recorded Laurent series
 `AlgebraicKernel` gets the system at `epsilon = 1/1000`, one epsilon order. Guard digits
 of `AlgebraicKernel`: 4 for 16 digits; 10, with series order 120, for 30.
 
-| Segment, one value of epsilon | Digits | Samples | Collocation | Charts | `AlgebraicKernel` |
+Loaded machine, one core, one value of epsilon:
+
+| Segment | Digits | Samples | Collocation | Charts | `AlgebraicKernel` |
 |---|---:|---:|---:|---:|---:|
-| 42 integrals, top, 999 to 1002 GeV | 16 | 23 | 0.026 s | 1 | 0.0042 s |
-| 42 integrals, top, corner 129 to 132 GeV | 16 | 23 | 0.026 s | 3 | 0.026 s |
-| 42 integrals, bottom, the same corner | 16 | 23 | 0.026 s | 3 | 0.026 s |
-| 42 integrals, top, 999 to 1002 GeV | 30 | 35 | 0.045 s | 1 | 0.010 s |
-| 42 integrals, top, corner | 30 | 35 | 0.046 s | 3 | 0.086 s |
-| 42 integrals, bottom, corner | 30 | 35 | 0.043 s | 3 | 0.089 s |
-| 447 integrals, top, 999 to 1002 GeV | 16 | 23 | 1.40 s | 1 | 0.49 s |
-| 447 integrals, top, 999 to 1002 GeV | 30 | 35 | 2.06 s | 1 | 0.74 s |
-| 447 integrals, top, corner 129 to 132 GeV | 16 | 28 | 2.91 s | 5 | 1.30 s |
-| 447 integrals, bottom, corner (median of three) | 16 | 92 | 10.7 s | 15 | 3.26 s |
+| 42 integrals, top, 999 to 1002 GeV | 16 | 23 | 0.030 s | 1 | 0.0044 s |
+| 42 integrals, top, corner 129 to 132 GeV | 16 | 23 | 0.033 s | 3 | 0.027 s |
+| 42 integrals, bottom, the same corner | 16 | 23 | 0.027 s | 3 | 0.027 s |
+| 42 integrals, top, 999 to 1002 GeV | 30 | 35 | 0.048 s | 1 | 0.010 s |
+| 42 integrals, top, corner | 30 | 35 | 0.048 s | 3 | 0.090 s |
+| 42 integrals, bottom, corner | 30 | 35 | 0.047 s | 3 | 0.108 s |
+| 447 integrals, top, 999 to 1002 GeV | 16 | 23 | 1.42 s | 1 | 0.52 s |
+| 447 integrals, top, 999 to 1002 GeV | 30 | 35 | 2.38 s | 1 | 0.73 s |
+| 447 integrals, top, corner 129 to 132 GeV | 16 | 28 | 3.19 s | 5 | 1.26 s |
+| 447 integrals, bottom, corner (median of three) | 16 | 92 | 19.7 s | 15 | 6.14 s |
 
-**For one value of epsilon the collocation is slower on the large system everywhere.** It
-spends most of the time on the samples, 0.04 to 0.1 s each. Several values share a
-part of that work:
+**For one value of epsilon the collocation is slower on the large system everywhere**, by
+a factor of 2.5 to 3.3. It spends most of the time on the samples, 0.06 to 0.2 s each. The
+last row was 10.7 and 3.26 s in another run. Several values share a part of that work.
+Loaded machine, one core, 16 digits, eight values of epsilon, median of three:
 
-| 447 integrals, 16 digits, eight values of epsilon (median of three) | Collocation, all | per value | `AlgebraicKernel`, one value, from above |
+| 447 integrals | Collocation, all eight | per value | `AlgebraicKernel`, one value, from above |
 |---|---:|---:|---:|
-| top, 999 to 1002 GeV | 2.49 s | 0.31 s | 0.49 s |
-| top, corner | 5.19 s | 0.65 s | 1.30 s |
-| bottom, corner | 29.6 s | 3.7 s | 3.26 s |
+| top, 999 to 1002 GeV | 2.90 s | 0.36 s | 0.52 s |
+| top, corner | 5.04 s | 0.63 s | 1.26 s |
+| bottom, corner | 41.0 s | 5.1 s | 6.1 s |
 
+In another run the times per value were 0.31, 0.65 and 3.7 s against 0.49, 1.30 and
+3.26 s: in the bottom corner neither engine is clearly faster.
 `AlgebraicKernel` can also carry six Laurent orders in one transport, which is not
 compared here; [its table](algebraic-kernel.md#cost) has times for that.
 
@@ -81,7 +91,8 @@ corner, 18 in the median. Start values for 16 digits at the end need 27 there.
 In the bottom corner a zero of the discriminant of an elliptic block lies at
 `x = 0.043 +- 0.098 i`, next to the way. This is why 92 samples are needed. Declared as a
 wall, together with the surfaces of the corner, it makes the planner divide the way
-into three cells, and the transport takes 279 samples and 26.6 s (one run).
+into three cells, and the transport takes 138 samples and 16.2 s (one run on another core
+than the 19.7 s above, so the times do not compare).
 
 ## Commands
 

@@ -54,10 +54,10 @@ and take up the errors of every cell; the largest of them times 8 is stated. The
 estimates and no bounds. If the target is missed at the end although every cell was good
 by itself, the transport is repeated once with more digits everywhere.
 
-`growth` states how much the equations enlarge
-relative errors of the start, function by function; for small functions next to large
-ones factors of `1e8` and more occur. `required_start_digits` gives the digits that the
-start values need before the transport is made.
+`growth` states how much the equations enlarge relative errors of the start, function by
+function; for small functions next to large ones factors of `1e8` and more occur.
+`required_start_digits` gives the digits that the start values need before the transport
+is made.
 
 ## What it cannot see
 
@@ -74,16 +74,32 @@ start values need before the transport is made.
 
 ## When to use it
 
-Use it where the matrix has false poles on or next to the way, where several values of
-a parameter are needed, or where the matrix is expensive or known only at points. For
-one value of epsilon and a large explicit system without such poles, `AlgebraicKernel`
-is faster. A wall *on* the way must be declared; one next to it can cost more samples
+| Case | Mode |
+|---|---|
+| many values of epsilon at once | collocation |
+| many false poles, or false poles on the way | collocation |
+| the matrix is known only at points | collocation |
+| one value of epsilon, some hundred functions, a system that `AlgebraicKernel` accepts | `AlgebraicKernel`, faster by 2 to 3 |
+| the same with some ten functions | either; the [measured times](collocation-benchmarks.md) differ in both directions |
+| several Laurent orders in epsilon, or proven error bounds | `AlgebraicKernel` |
+| start or end at a singular point | the other engines |
+
+"Many values" is measured for eight on one system with 447 functions (loaded machine, one
+core, 16 digits): per value the collocation was faster than `AlgebraicKernel` with one
+value on two segments; on the third the difference was within the variation of the times. A wall *on* the way must be declared; one next to it can cost more samples
 declared than not, because the way is divided there.
 
 Do not use it to start or end at a singular point, to go around a branch point (choose
 complex points and one call for every line), for Laurent coefficients in epsilon (take
 several values as lanes), where a proof of the error is needed, or beyond 1024 bits.
 Lines with complex coordinates are refused for explicit systems with square roots.
+
+## Open point
+
+Singular points beside the way limit the number of digits per point. In one corner of a
+447-integral system an elliptic singularity at a distance of 0.1 of the way makes 92
+points necessary; a way bent through complex points, or a variable that moves this
+singularity away, could help. Neither is built or tried.
 
 ## Example
 
