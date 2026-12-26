@@ -155,7 +155,10 @@ row, the row to which it is added gets a larger unit first.
 
 The instructions of AVX-512 with IFMA are used if the processor has them. The
 portable version gives the same bits, and so does any number of threads and any
-grouping of the lanes. In whole samples of 3 * 10^5 to 4 * 10^6 products
+grouping of the lanes and points. Lanes that do not fill a vector share it with
+those of other points if the transport asks for several samples at once
+(`sample_many`): with 11 lanes, two points take three vectors and not four. With 8
+or 16 lanes there is nothing to share. In whole samples of 3 * 10^5 to 4 * 10^6 products
 at 160 good bits, five or six limbs, one product for all eight lanes took 40 to
 60 ns with these instructions, everything included (measured on one core of a
 server processor). The portable version is many times slower. Beyond eight limbs,

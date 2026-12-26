@@ -43,7 +43,9 @@ struct LimbEngine<'a, V, S, const K: usize, const N: usize> {
     sink: &'a mut S,
     slots: usize,
     unit: [i32; LANES],
-    /// Products since the last carries.
+    /// Products since the last carries that are taken in every lane at the same
+    /// steps. Those of a rescaling do not count, or a lane would depend on its
+    /// neighbours.
     products: usize,
 }
 
@@ -54,7 +56,6 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> LimbEngine<'_, V, S,
         for (l, unit) in self.unit.iter_mut().enumerate() {
             *unit += i32::from(mask >> l & 1) * RESCALE_BITS as i32;
         }
-        self.products = 0;
     }
 }
 

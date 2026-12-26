@@ -23,9 +23,9 @@ pub(super) type Values = Vec<(u32, Vec<Rational>)>;
 /// Agreement of two lengths below which an entry may be zero.
 pub(super) const DOUBTFUL: u32 = 40;
 
-/// The entries of the targets go to `out(entry, lane, value)`, where `entry`
-/// counts the entries of all targets.
-type Output<'a> = &'a mut dyn FnMut(usize, usize, Float);
+/// The entries of the targets go to `out(point, entry, lane, value)`, where
+/// `entry` counts the entries of all targets.
+type Output<'a> = &'a mut dyn FnMut(usize, usize, usize, Float);
 
 /// Leading bits that cancellations cost in a replay: how far every pivot and
 /// every entry of a target lies below the largest number that its row has
@@ -90,8 +90,17 @@ fn below(largest: i32, exponent: Option<i32>) -> u16 {
 
 /// Replays with one number of limbs.
 trait Length: Send + Sync {
-    /// Replay with the lanes `8 group ..`.
-    fn replay(&self, plan: &Plan, group: usize, values: &Values, out: Output, lost: &mut Lost);
+    /// Replay with the lanes `8 group ..` of a few points, of which the first is
+    /// number `first` for `out`. All of them fit into one vector.
+    fn replay(
+        &self,
+        plan: &Plan,
+        group: usize,
+        first: usize,
+        values: &[Values],
+        out: Output,
+        lost: &mut [Lost],
+    );
 }
 
 /// What all replays of one program on one line share.
@@ -160,17 +169,43 @@ impl<'a> Plan<'a> {
         targets.map(|row| self.program.entries.get(row).len()).sum()
     }
 
-    /// Replay all lanes. `None` if a pivot has less than one good limb: it
-    /// vanishes, or the numbers are too short.
-    pub(super) fn replay(&self, limbs: usize, values: &Values, out: Output) -> Option<Lost> {
-        let mut lost = Lost {
+    /// How many points share the vector with the lanes that do not fill one.
+    pub(super) fn points_together(&self) -> usize {
+        LANES.checked_div(self.lanes % LANES).unwrap_or(1)
+    }
+
+    /// Replay all lanes at one point, see [`Self::replay_many`].
+    pub(super) fn replay(
+        &self,
+        limbs: usize,
+        values: &Values,
+        out: &mut dyn FnMut(usize, usize, Float),
+    ) -> Option<Lost> {
+        let mut out = |_: usize, entry: usize, lane: usize, value: Float| out(entry, lane, value);
+        let mut lost = self.replay_many(limbs, std::slice::from_ref(values), &mut out);
+        lost.pop().flatten()
+    }
+
+    /// Replay all lanes at several points. A point gives `None` if a pivot has
+    /// less than one good limb there: it vanishes, or the numbers are too short.
+    /// The numbers of a point do not depend on the others.
+    pub(super) fn replay_many(
+        &self,
+        limbs: usize,
+        values: &[Values],
+        out: Output,
+    ) -> Vec<Option<Lost>> {
+        let none = Lost {
             pivots: vec![0; self.program.pivots * self.lanes],
             entries: vec![0; self.entries() * self.lanes],
         };
+        let mut lost = vec![none; values.len()];
         if limbs > MOST {
-            for lane in 0..self.lanes {
-                let mut out = |entry: usize, value: Float| out(entry, lane, value);
-                self.replay_lane(limbs, lane, values, &mut out, &mut lost);
+            for (point, (values, lost)) in values.iter().zip(&mut lost).enumerate() {
+                for lane in 0..self.lanes {
+                    let mut out = |entry: usize, value: Float| out(point, entry, lane, value);
+                    self.replay_lane(limbs, lane, values, &mut out, lost);
+                }
             }
         } else {
             let length = self.lengths[limbs - FEWEST].get_or_init(|| match limbs {
@@ -182,10 +217,18 @@ impl<'a> Plan<'a> {
                 _ => Box::new(WithLimbs::<8, 9>(Mutex::default())),
             });
             for group in 0..self.lanes.div_ceil(LANES) {
-                length.replay(self, group, values, out, &mut lost);
+                let full = LANES * (group + 1) <= self.lanes;
+                let together = if full { 1 } else { self.points_together() };
+                let points = values.chunks(together).zip(lost.chunks_mut(together));
+                for (index, (values, lost)) in points.enumerate() {
+                    length.replay(self, group, index * together, values, out, lost);
+                }
             }
         }
-        (lost.worst(self.lanes).0 <= bits_of(limbs - 1)).then_some(lost)
+        let good = |lost: &Lost| lost.worst(self.lanes).0 <= bits_of(limbs - 1);
+        lost.into_iter()
+            .map(|lost| good(&lost).then_some(lost))
+            .collect()
     }
 
     /// Replay one lane with ordinary numbers.
@@ -339,15 +382,25 @@ struct Workspace<const K: usize, const N: usize> {
 /// workspace of its own, which keeps the fixed rows.
 struct WithLimbs<const K: usize, const N: usize>(Mutex<Vec<Workspace<K, N>>>);
 
-fn write<const K: usize>(numbers: &mut [Number<K>], values: &Values, group: usize) {
+/// Set the numbers whose values at some points are given, the same numbers at
+/// each. `place` gives the point and the lane of a lane of the vector.
+fn write<const K: usize>(
+    numbers: &mut [Number<K>],
+    values: &[&Values],
+    place: impl Fn(usize) -> (usize, usize),
+) {
     let float = |value: &Rational| Float::with_val(LIMB_BITS * K as u32 + 8, value);
-    for (number, values) in values {
-        // The last group repeats its last lane.
-        let lane = |l: usize| (LANES * group + l).min(values.len() - 1);
-        numbers[*number as usize] = if values.len() == 1 {
-            Number::same(&float(&values[0]))
+    for (index, (number, first)) in values.first().copied().into_iter().flatten().enumerate() {
+        numbers[*number as usize] = if first.len() > 1 {
+            Number::new(&std::array::from_fn(|l| {
+                let (point, lane) = place(l);
+                float(&values[point][index].1[lane])
+            }))
+        } else if values.len() > 1 {
+            let points: Vec<Float> = values.iter().map(|v| float(&v[index].1[0])).collect();
+            Number::new(&std::array::from_fn(|l| points[place(l).0].clone()))
         } else {
-            Number::new(&std::array::from_fn(|l| float(&values[lane(l)])))
+            Number::same(&float(&first[0]))
         };
     }
 }
@@ -355,10 +408,13 @@ fn write<const K: usize>(numbers: &mut [Number<K>], values: &Values, group: usiz
 /// Finished targets as ordinary numbers.
 struct Out<'a> {
     first: Vec<usize>,
-    lanes: std::ops::Range<usize>,
+    /// Lanes of one point in the vector: the first of them and their number.
+    lanes: (usize, usize),
     /// Lanes of all groups.
     all: usize,
-    lost: &'a mut [u16],
+    /// Number of the first point.
+    point: usize,
+    lost: &'a mut [Lost],
     out: Output<'a>,
 }
 
@@ -367,29 +423,46 @@ impl<const N: usize> Sink<N> for Out<'_> {
         let bits = LIMB_BITS * N as u32;
         for (item, entry) in work.iter_mut().enumerate() {
             settled(entry);
-            for (l, lane) in self.lanes.clone().enumerate() {
+            let (first, count) = self.lanes;
+            for l in 0..count * self.lost.len() {
+                let (point, lane) = (l / count, first + l % count);
                 let mut value = Float::with_val(bits + 12, join(entry, l));
                 value <<= unit[l] - bits as i32;
                 let entry = self.first[target] + item;
-                self.lost[entry * self.all + lane] = below(unit[l], value.get_exp());
-                (self.out)(entry, lane, value);
+                self.lost[point].entries[entry * self.all + lane] = below(unit[l], value.get_exp());
+                (self.out)(self.point + point, entry, lane, value);
             }
         }
     }
 }
 
 impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
-    fn replay(&self, plan: &Plan, group: usize, values: &Values, out: Output, lost: &mut Lost) {
+    fn replay(
+        &self,
+        plan: &Plan,
+        group: usize,
+        first: usize,
+        values: &[Values],
+        out: Output,
+        lost: &mut [Lost],
+    ) {
         let mut pool = self.0.lock().expect("no replay panics");
         let mine = pool.iter().position(|work| work.group == group);
         let workspace = mine.map(|index| pool.swap_remove(index));
         drop(pool);
-        let first = LANES * group;
+        let first_lane = LANES * group;
+        let count = (plan.lanes - first_lane).min(LANES);
+        // The rest of a vector repeats the lanes of the last point.
+        let place = |l: usize| {
+            let point = (l / count).min(values.len() - 1);
+            (point, first_lane + l % count)
+        };
         let mut sink = Out {
             first: first_entries(plan.program),
-            lanes: first..plan.lanes.min(first + LANES),
+            lanes: (first_lane, count),
             all: plan.lanes,
-            lost: &mut lost.entries,
+            point: first,
+            lost,
             out,
         };
         let replay = |fixed: bool, workspace: &mut Workspace<K, N>, sink: &mut Out| {
@@ -407,19 +480,21 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
                 numbers: vec![Number::zero(); plan.numbers],
                 space: Space::new(plan.program.pivots, plan.layout.size),
             };
-            write(&mut new.numbers, &plan.fixed, group);
+            write(&mut new.numbers, &[&plan.fixed], |l| (0, place(l).1));
             replay(true, &mut new, &mut sink);
             new
         });
-        write(&mut workspace.numbers, values, group);
+        write(
+            &mut workspace.numbers,
+            &values.iter().collect::<Vec<_>>(),
+            place,
+        );
         replay(false, &mut workspace, &mut sink);
-        for (lost, all) in lost
-            .pivots
-            .chunks_mut(plan.lanes)
-            .zip(&workspace.space.lost)
-        {
-            for (lost, all) in lost[first..].iter_mut().zip(all) {
-                *lost = *all;
+        for (point, lost) in sink.lost.iter_mut().enumerate() {
+            let rows = lost.pivots.chunks_mut(plan.lanes);
+            for (lost, all) in rows.zip(&workspace.space.lost) {
+                let all = &all[point * count..];
+                lost[first_lane..first_lane + count].copy_from_slice(&all[..count]);
             }
         }
         self.0.lock().expect("no replay panics").push(workspace);

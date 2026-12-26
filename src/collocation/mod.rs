@@ -30,7 +30,7 @@ use symbolica::prelude::{Atom, Symbol};
 
 mod arithmetic;
 mod grid;
-mod parallel;
+pub(crate) mod parallel;
 mod pattern;
 mod planner;
 mod solver;

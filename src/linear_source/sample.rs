@@ -6,11 +6,11 @@ use super::program::{Program, Target};
 use super::{Random, SystemSource};
 use crate::collocation::{
     BlockPattern, ConnectionSource, ExactPoint, LaneSet, Line, LineConnection, SampleReport,
-    SampleValues, Wall,
+    SampleValues, Wall, parallel,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, RunContext};
 use rug::{Float, Rational};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Bits kept beyond those that are asked for, since the loss is measured at a
 /// few points only.
@@ -30,6 +30,11 @@ const POINTS: [[(u32, u32); 3]; 3] = [
     [(1, 300), (2, 377), (5, 987)],
     [(299, 300), (375, 377), (982, 987)],
 ];
+
+const POLE: SampleReport = SampleReport {
+    lost_bits: 0,
+    pole: true,
+};
 
 /// A linear combination of unknowns: every unknown with one factor for all
 /// lanes, or with one for each.
@@ -430,27 +435,85 @@ impl LineConnection for SystemLine<'_> {
     }
 
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {
-        const POLE: SampleReport = SampleReport {
-            lost_bits: 0,
-            pole: true,
-        };
+        let (points, out) = (std::slice::from_ref(x), std::slice::from_mut(out));
+        self.together(points, bits, out).map(|reports| reports[0])
+    }
+
+    /// Lanes that do not fill a vector share it with those of other points.
+    fn sample_many(
+        &self,
+        points: &[Rational],
+        bits: u32,
+        threads: usize,
+        context: &RunContext,
+        out: &mut [SampleValues],
+    ) -> Result<Vec<SampleReport>> {
+        if points.len() != out.len() {
+            return Err(Error::InvalidInput(
+                "every point needs its own values".into(),
+            ));
+        }
+        let most = points.len().div_ceil(threads.max(1)).max(1);
+        let together = self.plan.points_together().min(most);
+        let groups = points.chunks(together).zip(out.chunks_mut(together));
+        let groups: Vec<_> = groups.map(Mutex::new).collect();
+        let reports = parallel::map(threads, groups.len(), |index| {
+            context.cancellation.check()?;
+            let mut group = groups[index].lock().unwrap_or_else(PoisonError::into_inner);
+            let (points, out) = &mut *group;
+            self.together(points, bits, out)
+        });
+        let reports = reports.into_iter().collect::<Result<Vec<_>>>()?;
+        Ok(reports.into_iter().flatten().collect())
+    }
+}
+
+impl SystemLine<'_> {
+    /// Samples at a few points in one replay.
+    fn together(
+        &self,
+        points: &[Rational],
+        bits: u32,
+        out: &mut [SampleValues],
+    ) -> Result<Vec<SampleReport>> {
         let loss = self.loss()?;
-        let Some(values) = self.values(x) else {
-            return Ok(POLE);
-        };
         let limbs = limbs_for(bits + loss.bits + MARGIN).max(loss.fewest);
+        let mut reports = vec![POLE; points.len()];
+        let (mut regular, mut values) = (vec![], vec![]);
+        for (point, x) in points.iter().enumerate() {
+            if let Some(here) = self.values(x) {
+                regular.push(point);
+                values.push(here);
+            }
+        }
         let mut result = Ok(());
-        let mut set = |entry: usize, lane: usize, value: Float| {
+        let mut set = |point: usize, entry: usize, lane: usize, value: Float| {
             if result.is_ok() {
-                result = out.set_real(entry, lane, &value);
+                result = out[regular[point]].set_real(entry, lane, &value);
             }
         };
-        let lost = self.plan.replay(limbs, &values, &mut set);
+        let lost = self.plan.replay_many(limbs, &values, &mut set);
         result?;
-        let lanes = self.plan.lanes;
+        for ((point, values), lost) in regular.into_iter().zip(&values).zip(lost) {
+            reports[point] = self.judge(limbs, bits, values, lost, &mut out[point])?;
+        }
+        Ok(reports)
+    }
+
+    /// Whether a replay with `limbs` limbs at one point is good, and a better one
+    /// if not.
+    fn judge(
+        &self,
+        limbs: usize,
+        bits: u32,
+        values: &Values,
+        lost: Option<Lost>,
+        out: &mut SampleValues,
+    ) -> Result<SampleReport> {
+        let (loss, lanes) = (self.loss()?, self.plan.lanes);
         let Some(lost) = lost.filter(|lost| lost.excess(&loss.single) <= USUAL) else {
             let most = (2 * limbs).max(MOST);
-            let Some(verified) = verified(&self.plan, limbs, most, bits, &values) else {
+            let Some(verified) = verified(&self.plan, limbs, most, bits, values) else {
                 return Ok(POLE);
             };
             for (index, value) in verified.iter().enumerate() {
@@ -465,7 +528,7 @@ impl LineConnection for SystemLine<'_> {
         for (entry, lane, more) in lost.entries_beyond(&loss.single, room, lanes) {
             let vanishes = more > DOUBTFUL && {
                 let lane = vanishing.entry(lane);
-                lane.or_insert_with_key(|&lane| self.plan.vanishing(lane, &values))[entry]
+                lane.or_insert_with_key(|&lane| self.plan.vanishing(lane, values))[entry]
             };
             if vanishes {
                 out.set_real(entry, lane, &Float::new(LIMB_BITS))?;

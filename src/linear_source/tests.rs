@@ -537,6 +537,112 @@ fn groups_threads_and_instructions_do_not_change_a_bit() {
 }
 
 #[test]
+fn points_together_give_the_bits_of_single_points() {
+    // A pivot vanishes at 1/2 on the first line, a denominator on the second.
+    let source = with_a_pole().record();
+    let ways = [
+        way([(2, 1), (1, 1), (3, 1), (2, 1)]),
+        way([(2, 1), (1, 1), (2, 1), (-1, 1)]),
+    ];
+    let near = |k: i32| Rational::from((1, 2)) + (Rational::from(1) >> k);
+    let mut xs: Vec<Rational> = vec![Rational::from((1, 2))];
+    xs.extend((1..8).map(|k| Rational::from((k, 9))));
+    xs.extend([near(1), near(20), near(300), near(60)]);
+    for (count, way) in [1, 1, 3, 4, 4, 3, 8, 8, 11, 13]
+        .into_iter()
+        .zip(ways.iter().cycle())
+    {
+        let lanes = lanes(count, 601);
+        let line = source.line(&line(way), &lanes).unwrap();
+        let [one, vectors] = [count % 8, 8].map(|lanes| lanes as usize);
+        assert_eq!(
+            line.plan.points_together(),
+            if one == 0 { 1 } else { vectors / one }
+        );
+        let entries = line.pattern().entries().len();
+        let read = |out: &SampleValues| -> Vec<Complex> {
+            let all = (0..entries).flat_map(|e| (0..lanes.values.len()).map(move |l| (e, l)));
+            all.map(|(entry, lane)| out.get(entry, lane)).collect()
+        };
+        let empty = || SampleValues::new(entries, lanes.values.len(), 220).unwrap();
+        let single = |x: &Rational| {
+            let mut out = empty();
+            let report = line.sample(x, 160, &mut out).unwrap();
+            (report, read(&out))
+        };
+        let single: Vec<_> = xs.iter().map(single).collect();
+        assert!(single[0].0.pole);
+        for (size, threads) in [(1, 1), (3, 1), (3, 2), (8, 1), (8, 3), (12, 1), (12, 5)] {
+            let context = RunContext::default();
+            for (xs, single) in xs.chunks(size).zip(single.chunks(size)) {
+                let mut out = vec![empty(); xs.len()];
+                let reports = line.sample_many(xs, 160, threads, &context, &mut out);
+                for ((report, out), (one, values)) in reports.unwrap().iter().zip(&out).zip(single)
+                {
+                    assert_eq!(report, one);
+                    assert!(
+                        report.pole || read(out) == *values,
+                        "{count} lanes, {size} points"
+                    );
+                }
+            }
+            context.cancellation.cancel();
+            let mut out = vec![empty(); xs.len()];
+            assert!(
+                line.sample_many(&xs, 160, threads, &context, &mut out)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lane_that_needs_a_larger_unit_does_not_change_the_others() {
+    // The derivative is sum_k I_k with I_k = q_k I_0 / p_k, about 5 I_0. The
+    // sum outgrows its unit late in every lane, and at once in the first one,
+    // where one p_k is small.
+    const TERMS: u32 = 2800;
+    let row = |k: u32| {
+        let (p, q) = if k == 40 {
+            (linear(-999, [0, 0, 601_000]), constant(2000))
+        } else {
+            let k = i64::from(k);
+            let about = linear(7 + k % 5, [1, 0, k % 3]);
+            let (p, mut q) = (about.clone(), times(&about, &constant(5)));
+            add(&mut q, &linear(k % 7, [0, 0, 1]));
+            (p, q)
+        };
+        BTreeMap::from([(k, p), (0, times(&q, &constant(-1)))])
+    };
+    let example = Example {
+        rows: (1..=TERMS).map(row).collect(),
+        order: (0..=TERMS).collect(),
+        free: vec![0],
+        denominators: vec![constant(1), constant(1)],
+        derivatives: vec![(1..=TERMS).map(|k| (0, k, constant(1))).collect()],
+    };
+    let source = example.record();
+    let (way, all, x) = (some_way(), lanes(8, 601), Rational::from((3, 7)));
+    let (_, values) = sample(&source, &way, &all, &x, 120).unwrap();
+    assert!(good_bits(&example, &source, &way, &all, &x, &values) >= 120);
+    // All bits of the replay: a sample is rounded.
+    let replay = |lanes: &LaneSet| {
+        let line = source.line(&line(&way), lanes).unwrap();
+        let mut all = vec![];
+        let mut out = |_: usize, _: usize, value: Float| all.push(value);
+        let values = line.values(&x).unwrap();
+        line.plan.replay(4, &values, &mut out).unwrap();
+        all
+    };
+    let together = replay(&all);
+    for lane in [0, 1, 6] {
+        let mut one = all.clone();
+        one.values = vec![all.values[lane].clone()];
+        assert_eq!(together[lane], replay(&one)[0], "lane {lane}");
+    }
+}
+
+#[test]
 fn every_lane_belongs_to_its_value() {
     let example = triangle(4);
     let source = example.record();
