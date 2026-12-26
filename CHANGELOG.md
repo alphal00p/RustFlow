@@ -57,6 +57,11 @@
   The canonical kernel and the checked `evaluate_to` are unchanged. See `docs/algebraic-kernel.md` and
   `examples/algebraic_kernel_benchmark.rs`. Its test data in `fixtures/qcd-hj` are licensed under 0BSD, see
   `fixtures/qcd-hj/LICENSE.md`.
+- Collocation transport (`collocation`, `docs/collocation.md`): linear systems between regular points by one polynomial on the
+  whole way, from some tens of samples of the matrix. False poles of the matrix may lie on the way; true singular surfaces are
+  given as walls and tested exactly. Several values of one parameter side by side; suppliers from exact rational and
+  algebraic systems, functions and stored samples (`ConnectionSource`); error estimates from last coefficients, defects
+  and start values. The other engines are unchanged and do not use it.
 - Complex paths in the algebraic kernel (`docs/complex-paths.md`): `AlgebraicKernel::transport_path` takes points with
   Gaussian rational coordinates. A complex segment is restricted exactly (Gaussian integer polynomials in the segment
   parameter); a factor that is complex there enters the charts as `|q^d F|^2` with the conjugates of its powers in the

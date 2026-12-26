@@ -190,6 +190,9 @@ supports persistent transport caches across processes.
   estimates follow the connection's own propagators. A two-loop transport with 447
   masters takes about half a second. `AlgebraicKinematicSystem::prepare_connection`
   gives the general route the same one-time preparation.
+- [`collocation`](docs/collocation.md) transports a linear system between regular points
+  by one polynomial on the whole way, from samples of its matrix at some tens of points; poles
+  of the matrix that the solution does not have may lie on the way.
 - [`contour::PrescribedContour`](docs/prescribed-contours.md) constructs real-axis
   detours from explicit polynomial prescriptions, retaining exact root identities
   and certified isolation disks from Symbolica.

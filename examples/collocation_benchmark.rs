@@ -9,15 +9,16 @@
 //! ```
 //!
 //! `matrix` takes systems in one variable from `scripts/benchmark_collocation.py`
-//! and compares with `DifferentialSystem`. `system` takes a system in the format
+//! and compares with `AlgebraicKernel` and `DifferentialSystem`. `system` takes a system in the format
 //! of `fixtures/qcd-hj`, optionally with its singular polynomials as `factors`,
 //! and compares with `AlgebraicKernel`: at every fixed value of the lanes, from
 //! the same start values, which are the sums of the recorded Laurent series.
 //! Factors not named by `--wall` count as false poles. A target `NAME@A/B` is the
 //! point at that fraction of the way from the source to `NAME`, also beyond it.
 //!
-//! `--guard` sets the guard digits of the existing engine, `--collocation-guard`
-//! those of the collocation (10), `--order` the series order of the existing one.
+//! `--guard` sets the guard digits of the existing engines, `--collocation-guard`
+//! those of the collocation (10), `--start-digits` the digits that it ascribes to the
+//! start values of `system` (70: its own errors only), `--order` the series order of the existing one.
 //!
 //! Every line of the output is a JSON object with the median of the wall times.
 use rug::{Complex, Float, Rational};
@@ -123,6 +124,7 @@ fn timed<T>(repeat: usize, mut run: impl FnMut() -> T) -> (f64, T) {
 fn report(line: &mut Value, report: &CollocationReport) {
     line["samples"] = report.samples.into();
     line["cells"] = report.cells.into();
+    line["digits_per_point"] = report.digits_per_point.into();
     line["corrections"] = report.corrections.into();
     line["long_blocks"] = report.long_blocks.into();
     line["bits"] = report.working_bits.into();
@@ -147,6 +149,8 @@ struct Arguments {
     guard_digits: Option<u32>,
     /// Guard digits of the collocation.
     own_guard_digits: u32,
+    /// Digits that the collocation ascribes to the start values of `system`.
+    start_digits: u32,
     skip_existing: bool,
 }
 
@@ -161,6 +165,7 @@ fn arguments() -> Arguments {
         series_order: 80,
         guard_digits: None,
         own_guard_digits: 10,
+        start_digits: 70,
         skip_existing: false,
     };
     let mut remaining = std::env::args().skip(1);
@@ -180,6 +185,9 @@ fn arguments() -> Arguments {
             "--guard" => result.guard_digits = Some(value().parse().expect("a number of digits")),
             "--collocation-guard" => {
                 result.own_guard_digits = value().parse().expect("a number of digits");
+            }
+            "--start-digits" => {
+                result.start_digits = value().parse().expect("a number of digits");
             }
             "--collocation-only" => result.skip_existing = true,
             _ => result.names.push(argument),
@@ -278,6 +286,7 @@ fn matrix(path: &str, arguments: &Arguments) -> Result<()> {
     if arguments.skip_existing {
         return Ok(());
     }
+    kernel_on_matrix(&input, &entries, digits, arguments, &reference);
     // By default with the guard digits of scripts/benchmark_de.py.
     let guard_digits = arguments.guard_digits.unwrap_or(40);
     let p = Precision::decimal(digits + guard_digits)?;
@@ -321,6 +330,71 @@ fn matrix(path: &str, arguments: &Arguments) -> Result<()> {
     }
     println!("{line}");
     Ok(())
+}
+
+/// `AlgebraicKernel` on a system in one variable.
+fn kernel_on_matrix(
+    input: &Value,
+    entries: &[Vec<Atom>],
+    digits: u32,
+    arguments: &Arguments,
+    reference: &[Complex],
+) {
+    let context = RunContext::default();
+    let system = AlgebraicKinematicSystem {
+        epsilon: symbol("eps"),
+        derivatives: BTreeMap::from([(symbol("eta"), entries.to_vec())]),
+        roots: Vec::new(),
+    };
+    let mut line = json!({"case": input["name"], "digits": digits, "engine": "AlgebraicKernel"});
+    let clock = Instant::now();
+    match system.prepare_connection(0, 1, &context) {
+        Err(error) => line["error"] = error.to_string().into(),
+        Ok(prepared) => {
+            let kernel = AlgebraicKernel::from_prepared(&prepared);
+            line["prepare_seconds"] = clock.elapsed().as_secs_f64().into();
+            let place = |value: &Value| {
+                let part = |index: usize| Atom::num(rational(text(&value[index])));
+                let point = part(0) + part(1) * Atom::i();
+                BTreeMap::from([(symbol("eta"), point)])
+            };
+            let (from, to) = (place(&input["start"]), place(&input["end"]));
+            let p = Precision { bits: 400 };
+            let values = list(&input["boundary"])
+                .iter()
+                .map(|v| p.parse(text(&v[0]), text(&v[1])).expect("a number"))
+                .collect::<Vec<_>>();
+            let errors = vec![vec![
+                symbolica::prelude::Float::with_val(64, 0);
+                values.len()
+            ]];
+            let coefficients = vec![values];
+            let request = KernelRequest::new(&from, &to, None, &coefficients, &errors, 100);
+            let options = FlowOptions {
+                digits,
+                guard_digits: arguments.guard_digits.unwrap_or(10),
+                series_order: arguments.series_order,
+                ..Default::default()
+            };
+            let (seconds, result) = timed(arguments.repeat, || {
+                kernel.transport(&request, &options, &context)
+            });
+            line["transport_seconds"] = seconds.into();
+            match result {
+                Err(error) => line["error"] = error.to_string().into(),
+                Ok(result) => {
+                    let values = result.coefficients[0]
+                        .iter()
+                        .map(to_rug)
+                        .collect::<Vec<_>>();
+                    line["charts"] = result.diagnostics.steps.into();
+                    line["bits"] = result.diagnostics.working_bits.into();
+                    line["distance"] = json!(distance(&values, reference));
+                }
+            }
+        }
+    }
+    println!("{line}");
 }
 
 fn to_rug(value: &ComplexFloat) -> Complex {
@@ -453,7 +527,7 @@ fn kinematic(arguments: &Arguments) -> Result<()> {
             ExactPoint::real(first.clone()),
             lanes.clone(),
             vector.clone(),
-            70,
+            arguments.start_digits,
         );
         let target = ExactPoint::real(end.clone());
         let options = CollocationOptions {

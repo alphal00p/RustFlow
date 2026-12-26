@@ -1,0 +1,111 @@
+# Collocation transport
+
+`symbolica_amflow::collocation` carries the solution of a linear system between two
+regular points of a straight line. It is a separate mode, called by name; nothing
+else in RustFlow uses it.
+
+## Method
+
+On the line `v(x) = v_0 + x (v_1 - v_0)`, `0 <= x <= 1`, the system is
+`y'(x) = A(x) y(x)`. Poles of `A` where `y` is regular (false poles, which another
+basis would not have) limit every power series, because the series of `A` stops
+there. They do not limit a polynomial in `x` that approximates `y` itself. They are not free:
+in the [measured](collocation-benchmarks.md) synthetic systems 34 samples became 69 with
+52 false poles.
+
+With a variable `u(x)`, points `x_0 = 0, x_1, ..., x_N` and the derivative `D` of the
+polynomial through the points (barycentric weights), `y` solves
+
+```text
+sum_j D_ij y(x_j) - A(x_i) y(x_i) = 0,   i = 1 ... N,   y(x_0) given.
+```
+
+* **Digits per point.** `r = log10(rho)`, where `rho` is the sum of the half axes of
+  the largest ellipse with foci at the ends in `u` that contains no true singular
+  point of `y`. The planner takes the best of `u = x`, `log(x - a)`, `-log(b - x)` and
+  `log((x - a)/(b - x))` for the walls `a`, `b` next to the ends, divides the way where
+  `r < 0.4`, and starts with `(digits + reserve_digits)/r` points. They are nested
+  (Leja order, exact fractions): more points reuse all samples.
+* **Walls** are the true singular surfaces, polynomials with exact coefficients. An
+  exact test refuses a way that meets one and names it.
+* **Solution.** Coupled blocks are solved one after the other. The factors are in
+  binary64; corrections with residuals in full length give every digit. A block that
+  gains too little per correction is factorised and solved in longer numbers.
+* **Lanes** are fixed values of one parameter, for example epsilon. They share the
+  points of the line and nothing else.
+
+## Errors
+
+The report gives three relative errors for every function, over its largest modulus
+on the way, and `target_met` is true only if their sum is below the target:
+
+* `last_coefficients`: the last three Chebyshev coefficients of the polynomial;
+* `defect`: `|y' - A y|` at points that the solution did not use, with the rounding
+  and the errors of the samples, carried to the end;
+* `inherited`: the errors of the start values, carried to the end.
+
+"Carried" means: four solutions with errors of random signs, the largest of them times
+8. These are estimates and no bounds. The factor applies in every cell, so with several
+cells the estimate is much too large. `growth` states how much the equations enlarge
+relative errors of the start, function by function; for small functions next to large
+ones factors of `1e8` and more occur. `required_start_digits` gives the digits that the
+start values need before the transport is made.
+
+## What it cannot see
+
+* **A start value that is wrong in a way the equations allow.** Such an error is
+  another solution, and no check on the line finds it. Use a second start, or a
+  relation that is not part of the equations.
+* **Lanes exchanged everywhere.** Two lanes exchanged in one sample leave a defect.
+  Exchanged in all samples, or in the start values together with their labels, they
+  do not. Every boundary therefore carries its lane values and the identity of its
+  equations, and others are refused.
+* **Singular points smaller than the target.** A true branch point that is no wall
+  shows itself as missing convergence, and the way is refused. If its part of the
+  solution is below the target, it is not noticed.
+
+## When to use it
+
+Use it where the matrix has false poles on or next to the way, where several values of
+a parameter are needed, or where the matrix is expensive or known only at points. For
+one value of epsilon and a large explicit system without such poles, `AlgebraicKernel`
+is faster. A wall *on* the way must be declared; one next to it can cost more samples
+declared than not, because the way is divided there.
+
+Do not use it to start or end at a singular point, to go around a branch point (choose
+complex points and one call for every line), for Laurent coefficients in epsilon (take
+several values as lanes), where a proof of the error is needed, or beyond 1024 bits.
+Lines with complex coordinates are refused for explicit systems with square roots.
+
+## Example
+
+```rust
+use rug::{Complex, Rational};
+use symbolica::prelude::*;
+use symbolica_amflow::{Result, RunContext};
+use symbolica_amflow::collocation::*;
+
+fn example(source: &ExplicitSource, eps: Symbol, x: Symbol) -> Result<()> {
+    let lanes = LaneSet { parameter: eps, values: vec![Rational::from((1, 100))] };
+    let start = LaneBoundary::supplied(
+        source,
+        ExactPoint::real([(x, Rational::from((1, 3)))]),
+        lanes,
+        vec![vec![Complex::with_val(200, 1); source.dimension()]],
+        50, // good digits of the start values
+    );
+    let target = ExactPoint::real([(x, Rational::from(2))]);
+    let options = CollocationOptions { digits: 25, ..Default::default() };
+    let plan = plan(source, &start, &target, &options)?;
+    let result = transport(source, &start, &plan, &RunContext::default())?;
+    assert!(result.report.target_met, "{:?}", result.report);
+    // The same solution at a point inside the line, without new samples.
+    let _middle = result.solution.at(&Rational::from((1, 2)))?;
+    Ok(())
+}
+```
+
+`ExplicitSource` takes exact rational and algebraic systems, `SampleSource` a function,
+`TabulatedSource` stored samples; other suppliers implement `ConnectionSource`.
+[Measured times](collocation-benchmarks.md) include cases where the other engines are
+faster.
