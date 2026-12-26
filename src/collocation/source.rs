@@ -685,6 +685,10 @@ struct ConnectionLine<'a> {
     numerators: Forms,
     /// Distinct products of powers of factors, and whether they are denominators.
     products: Vec<(Vec<(usize, u32)>, bool)>,
+    /// Distinct products of the step in a variable and an integer.
+    steps: Vec<(usize, Integer)>,
+    /// Distinct prefactors: constant, monomial of roots and power of `i`.
+    prefactors: Vec<(Rational, usize, usize)>,
     /// Entry of the pattern of every position.
     places: Vec<usize>,
     terms: Vec<LineTerm>,
@@ -693,11 +697,12 @@ struct ConnectionLine<'a> {
 }
 
 struct LineTerm {
-    constant: Rational,
+    /// Index of the constant with the roots and the power of `i`.
+    prefactor: usize,
     /// Index of the product in the denominator.
     denominator: usize,
-    /// Variable, multiplier, numerator and complementary product.
-    parts: Vec<(usize, Integer, usize, usize)>,
+    /// Step, numerator and complementary product.
+    parts: Vec<(usize, usize, usize)>,
 }
 
 fn integer(value: &symbolica::prelude::Integer) -> Integer {
@@ -709,6 +714,18 @@ fn rational(value: &symbolica::prelude::Rational) -> Rational {
         integer(value.numerator_ref()),
         integer(value.denominator_ref()),
     ))
+}
+
+/// The index of a value in a list without repetitions.
+fn distinct<T: Clone + Eq + std::hash::Hash>(
+    list: &mut Vec<T>,
+    index: &mut HashMap<T, usize>,
+    value: T,
+) -> usize {
+    *index.entry(value).or_insert_with_key(|value| {
+        list.push(value.clone());
+        list.len() - 1
+    })
 }
 
 impl<'a> ConnectionLine<'a> {
@@ -776,12 +793,22 @@ impl<'a> ConnectionLine<'a> {
             products[index].1 |= below;
             index
         };
+        let (mut steps, mut step_index) = (Vec::new(), HashMap::new());
+        let (mut prefactors, mut prefactor_index) = (Vec::new(), HashMap::new());
         let mut used = vec![false; connection.numerators.len()];
         let terms = connection
             .terms
             .iter()
             .map(|term| LineTerm {
-                constant: rational(&term.constant),
+                prefactor: distinct(
+                    &mut prefactors,
+                    &mut prefactor_index,
+                    (
+                        rational(&term.constant),
+                        term.monomial,
+                        usize::from(term.imaginary),
+                    ),
+                ),
                 parts: term
                     .parts
                     .iter()
@@ -789,8 +816,11 @@ impl<'a> ConnectionLine<'a> {
                     .map(|part| {
                         used[part.numerator] = true;
                         (
-                            part.variable,
-                            integer(&part.multiplier),
+                            distinct(
+                                &mut steps,
+                                &mut step_index,
+                                (part.variable, integer(&part.multiplier)),
+                            ),
                             part.numerator,
                             product(&part.complement, false),
                         )
@@ -830,6 +860,8 @@ impl<'a> ConnectionLine<'a> {
                     .map(|(polynomial, &used)| used.then_some(polynomial)),
             ),
             products,
+            steps,
+            prefactors,
             places: place
                 .into_iter()
                 .map(|key| key.map_or(usize::MAX, |key| index[&key]))
@@ -893,11 +925,12 @@ impl<'a> ConnectionLine<'a> {
             })
             .collect::<Vec<_>>();
         let steps = self
-            .coordinates
+            .steps
             .iter()
-            .map(|coordinate| match coordinate {
-                Some([_, step]) => N::from_rational(&step.0, &step.1, bits),
-                None => N::zero(bits),
+            .map(|(variable, multiplier)| {
+                let [_, step] = self.coordinates[*variable].as_ref().expect("it moves");
+                let part = |value: &Rational| Rational::from(value * multiplier);
+                N::from_rational(&part(&step.0), &part(&step.1), bits)
             })
             .collect::<Vec<_>>();
         let one = N::from_rational(&Rational::from(1), &zero, bits);
@@ -969,6 +1002,20 @@ impl<'a> ConnectionLine<'a> {
                 (value, turns)
             })
             .collect::<Vec<_>>();
+        let prefactors = self
+            .prefactors
+            .iter()
+            .map(|(constant, monomial, imaginary)| {
+                let (root, turns) = &root_products[*monomial];
+                let turns = (turns + imaginary) % 4;
+                let mut value = root.clone();
+                value.scale(constant);
+                if turns >= 2 {
+                    value.negate();
+                }
+                (value, turns % 2)
+            })
+            .collect::<Vec<_>>();
         let mut values = vec![vec![None; connection.orders]; self.pattern.entries().len()];
         let mut value = N::zero(bits);
         for (position, &place) in connection.positions.iter().zip(&self.places) {
@@ -977,19 +1024,14 @@ impl<'a> ConnectionLine<'a> {
             }
             let mut parts = [Watched::<N>::new(bits), Watched::<N>::new(bits)];
             for index in position.terms.clone() {
-                let (term, own) = (&connection.terms[index], &self.terms[index]);
+                let own = &self.terms[index];
                 let mut sum = (own.parts.len() > 1).then(|| Watched::<N>::new(bits));
-                for (variable, multiplier, numerator, complement) in &own.parts {
+                for (step, numerator, complement) in &own.parts {
                     value.clone_from(&numerators[*numerator]);
                     if *complement != 0 {
                         value.mul_ref(&products[*complement].0);
                     }
-                    value.mul_ref(&steps[*variable]);
-                    if *multiplier == -1 {
-                        value.negate();
-                    } else if *multiplier != 1 {
-                        value.scale(&Rational::from(multiplier));
-                    }
+                    value.mul_ref(&steps[*step]);
                     if let Some(sum) = &mut sum {
                         sum.add(&value);
                     }
@@ -1002,20 +1044,9 @@ impl<'a> ConnectionLine<'a> {
                 if own.denominator != 0 {
                     value.mul_ref(products[own.denominator].1.as_ref()?);
                 }
-                let (root, turns) = &root_products[term.monomial];
-                if term.monomial != 0 {
-                    value.mul_ref(root);
-                }
-                if own.constant == -1 {
-                    value.negate();
-                } else if own.constant != 1 {
-                    value.scale(&own.constant);
-                }
-                let turns = (turns + usize::from(term.imaginary)) % 4;
-                if turns >= 2 {
-                    value.negate();
-                }
-                parts[turns % 2].add(&value);
+                let (prefactor, part) = &prefactors[own.prefactor];
+                value.mul_ref(prefactor);
+                parts[*part].add(&value);
             }
             let [real, imaginary] = parts.map(|part| part.finish(bits, account));
             values[place][position.order] = Some([real, imaginary]);
