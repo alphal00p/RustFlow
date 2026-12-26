@@ -385,6 +385,58 @@ fn one_wrong_entry_at_one_point_is_covered_by_the_stated_error() {
 }
 
 #[test]
+fn lanes_exchanged_at_one_point_are_seen_and_everywhere_are_not() {
+    // Expected: at one point no convergence or an error that covers the change;
+    // everywhere target_met with the solution of the other lane's equations. The
+    // documentation states this limit.
+    let system = &systems()[1];
+    let good = system.source(system.walls());
+    let lanes = lanes(2);
+    let start = system.start(&good, &lanes, 60);
+    let place = plan(&good, &start, &point(1), &options(20))
+        .unwrap()
+        .points(0)[7]
+        .clone();
+    let undisturbed = run(&good, &start, &point(1), &options(20)).unwrap().report;
+    for (everywhere, max_cells) in [(false, 1), (false, 16), (true, 16)] {
+        let (values, place, own) = (lanes.values.clone(), place.clone(), system.clone());
+        let bad = system.faulty_source(system.walls(), move |x, lane, matrix| {
+            if everywhere || *x == place {
+                *matrix = own.matrix(x, &values[1 - lane]).expect("no pole");
+            }
+            0
+        });
+        let options = CollocationOptions {
+            max_cells,
+            ..options(20)
+        };
+        // Both lanes start at x = 0 from the same values.
+        match run(&bad, &start, &point(1), &options) {
+            Err(Error::Accuracy(message)) => {
+                println!("everywhere {everywhere}, {max_cells} cells: {message}");
+                assert!(!everywhere);
+            }
+            Err(error) => panic!("{error}"),
+            Ok(result) => {
+                let (violations, _, worst) = compare(system, &result.boundary, &q(1, 1));
+                let report = &result.report;
+                println!(
+                    "everywhere {everywhere}, {max_cells} cells: {} samples instead of {}, met {}, true/stated {worst:.1e}",
+                    report.samples, undisturbed.samples, report.target_met
+                );
+                assert_eq!(violations > 0, everywhere);
+                if everywhere {
+                    assert!(report.target_met);
+                } else {
+                    // Seen: the way was divided, which leaves the point out.
+                    assert!(!report.target_met || report.samples > undisturbed.samples);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_wrong_start_value_is_seen_from_a_second_start_only() {
     // Expected: target_met, although the end is wrong by about 1e-15. The
     // documentation states this limit.
