@@ -1,6 +1,6 @@
 //! The matrix on one line, and rows for given linear combinations at one point.
 use super::coefficient::{Coefficient, OnLine, evaluate};
-use super::lengths::{DOUBTFUL, Lost, MOST, Plan, Values, bits_of, limbs_for};
+use super::lengths::{DOUBTFUL, Lost, MOST, Plan, Table, Values, bits_of, limbs_for};
 use super::limbs::LIMB_BITS;
 use super::program::{Program, Target};
 use super::{Random, SystemSource};
@@ -22,7 +22,7 @@ const USUAL: u32 = 16;
 /// Agreement of two lengths that is enough to measure the loss of the shorter.
 const CONCLUSIVE: u32 = 40;
 /// Numbers of limbs with which the loss on a line is measured.
-const MEASURED: [usize; 7] = [4, 5, 6, 7, 12, 24, 48];
+const MEASURED: [usize; 8] = [4, 5, 6, 7, 9, 12, 24, 48];
 /// Points at which the loss is measured, in the middle and near both ends. The
 /// others of a list are used if there is a pole at the first.
 const POINTS: [[(u32, u32); 3]; 3] = [
@@ -235,7 +235,7 @@ impl SystemSource {
         let program = stored.program.with_targets(&good(&targets));
         let plan = self.plan(&program, &coefficients, count, all);
         let first = limbs_for(bits + MARGIN);
-        let values = verified(&plan, first + 1, first + 16, bits, &numbers).ok_or_else(|| {
+        let values = verified(&plan, first + 1, first + 17, bits, &numbers).ok_or_else(|| {
             Error::Accuracy(format!(
                 "cancellations leave less than {bits} good bits of a word, or a pivot vanishes at \
                  the point"
@@ -392,21 +392,28 @@ fn verified(
     bits: u32,
     values: &Values,
 ) -> Option<Vec<Float>> {
-    let (mut limbs, mut step) = (first, 1);
+    let mut limbs = first;
+    let mut before: Option<Table> = None;
     while limbs <= most {
-        let compared = plan.compare(limbs, values);
-        let agreement = compared.as_ref().map_or(0, |compared| compared.agreement);
-        // The longer numbers are better by one limb.
-        let missing = (bits + MARGIN).saturating_sub(agreement.saturating_add(LIMB_BITS));
+        let mut table = plan.table(limbs, values);
+        let agreement = match (&before, &mut table) {
+            (Some(before), Some(table)) => plan.agreement(before, table, values),
+            _ => 0,
+        };
+        let more = before.map_or(0, |before| limbs - before.limbs);
+        // What this length has beyond the agreement with the shorter one.
+        let missing = (bits + MARGIN).saturating_sub(agreement.saturating_add(bits_of(more)));
         if agreement < CONCLUSIVE {
-            limbs += step;
-            step *= 2;
+            // The longest limbs are tried before ordinary numbers.
+            let next = limbs + limbs / 3;
+            limbs = if limbs < MOST { next.min(MOST) } else { next };
         } else if missing == 0 {
-            return compared.map(|compared| compared.values);
+            return table.map(|table| table.values);
         } else {
             // The loss is known now.
             limbs += missing.div_ceil(LIMB_BITS) as usize;
         }
+        before = table;
     }
     None
 }
@@ -512,7 +519,7 @@ impl SystemLine<'_> {
     ) -> Result<SampleReport> {
         let (loss, lanes) = (self.loss()?, self.plan.lanes);
         let Some(lost) = lost.filter(|lost| lost.excess(&loss.single) <= USUAL) else {
-            let most = (2 * limbs).max(MOST);
+            let most = (2 * limbs).max(MOST) + 1;
             let Some(verified) = verified(&self.plan, limbs, most, bits, values) else {
                 return Ok(POLE);
             };

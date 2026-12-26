@@ -102,7 +102,7 @@
   systems) and `evaluate` with the three nonplanar boundaries that carry weight (`uses_first_nonplanar_crossing`).
 - Differential equations from an unreduced linear system (`linear_source::{LinearSystem, SystemSource}`): a source of `A(x)`
   for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
-  fixed-point numbers of 3 to 8 limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
+  fixed-point numbers of 3 to 12 limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
   has it, the same bits without it); beyond that length in MPFR. Exact control of the record on every line, digits measured
   and not bounded, files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
   as a whole. Functions that the equations express by others are taken out of the matrix; their relations test the start

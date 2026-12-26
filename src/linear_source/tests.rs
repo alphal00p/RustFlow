@@ -520,7 +520,7 @@ fn groups_threads_and_instructions_do_not_change_a_bit() {
             .for_each(|thread| thread.join().unwrap());
     });
     // Without special instructions, for every number of limbs.
-    for limbs in 3..=8 {
+    for limbs in 3..=lengths::MOST {
         let [fast, portable] = [false, true].map(|portable| {
             let mut one = source.line(&line(&way), &lanes).unwrap();
             one.plan.portable = portable;
@@ -554,11 +554,12 @@ fn points_together_give_the_bits_of_single_points() {
     {
         let lanes = lanes(count, 601);
         let line = source.line(&line(way), &lanes).unwrap();
-        let [one, vectors] = [count % 8, 8].map(|lanes| lanes as usize);
-        assert_eq!(
-            line.plan.points_together(),
-            if one == 0 { 1 } else { vectors / one }
-        );
+        let together = match count {
+            1 => 8,
+            3 | 4 | 11 => 2,
+            _ => 1,
+        };
+        assert_eq!(line.plan.points_together(), together);
         let entries = line.pattern().entries().len();
         let read = |out: &SampleValues| -> Vec<Complex> {
             let all = (0..entries).flat_map(|e| (0..lanes.values.len()).map(move |l| (e, l)));
@@ -1228,7 +1229,12 @@ fn an_unknown_that_a_word_needs_and_that_was_left_out_is_seen() {
     let source = SystemSource::record(&example.system(), &options).unwrap();
     let word = Word(vec![(2, vec![1.into()])]);
     let reduce = |source: &SystemSource| {
-        source.reduce_words(&point(&some_way()[0]), &lanes(8, 601), &[word.clone()], 100)
+        source.reduce_words(
+            &point(&some_way()[0]),
+            &lanes(8, 601),
+            std::slice::from_ref(&word),
+            100,
+        )
     };
     assert!(reduce(&source).unwrap()[0].is_err());
     // The same record without the entries of the open unknown.
@@ -1298,7 +1304,7 @@ fn a_fault_of_the_arithmetic_is_seen_by_the_second_one() {
     // should: all lengths of the limbs agree on wrong values.
     let mut faulty = source.line(&line(&way), &lanes).unwrap();
     let values = faulty.values(&x).unwrap();
-    for limbs in 3..=8 {
+    for limbs in 3..=lengths::MOST {
         faulty
             .plan
             .replay(limbs, &values, &mut |_, _, _| {})
@@ -1505,7 +1511,7 @@ fn a_relation_removes_a_false_pole_from_the_way() {
     assert_eq!(source.dimension(), 2);
     let at = point(&[from.clone(), 1.into()]);
     let start = LaneBoundary::supplied(&source, at.clone(), lanes.clone(), values.clone(), 32);
-    let error = go(&source, &start).err().expect("a transport over a pole");
+    let error = go(&source, &start).expect_err("a transport over a pole");
     assert!(error.to_string().contains("no convergence"), "{error}");
     let source = related(true).record();
     let (start, report) = source.start(&at, &lanes, &values, 32).unwrap();

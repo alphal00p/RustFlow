@@ -14,7 +14,7 @@ use symbolica::domains::{Ring, finite_field::Zp64};
 /// Numbers of limbs with an arithmetic of their own. Longer replays use ordinary
 /// numbers.
 const FEWEST: usize = 3;
-pub(super) const MOST: usize = 8;
+pub(super) const MOST: usize = 12;
 
 /// Exact values of coefficients at one point: number, and the value in every
 /// lane, or one for all lanes.
@@ -119,6 +119,14 @@ pub(super) struct Plan<'a> {
     lengths: [OnceLock<Box<dyn Length>>; MOST - FEWEST + 1],
 }
 
+/// All entries of one replay.
+pub(super) struct Table {
+    pub limbs: usize,
+    pub lost: Lost,
+    /// All lanes of the first entry, then of the next.
+    pub values: Vec<Float>,
+}
+
 /// Two replays of different length.
 pub(super) struct Compared {
     /// Bits to which the worst entry agrees, without those that vanish exactly.
@@ -214,7 +222,11 @@ impl<'a> Plan<'a> {
                 5 => Box::new(WithLimbs::<5, 6>(Mutex::default())),
                 6 => Box::new(WithLimbs::<6, 7>(Mutex::default())),
                 7 => Box::new(WithLimbs::<7, 8>(Mutex::default())),
-                _ => Box::new(WithLimbs::<8, 9>(Mutex::default())),
+                8 => Box::new(WithLimbs::<8, 9>(Mutex::default())),
+                9 => Box::new(WithLimbs::<9, 10>(Mutex::default())),
+                10 => Box::new(WithLimbs::<10, 11>(Mutex::default())),
+                11 => Box::new(WithLimbs::<11, 12>(Mutex::default())),
+                _ => Box::new(WithLimbs::<12, 13>(Mutex::default())),
             });
             for group in 0..self.lanes.div_ceil(LANES) {
                 let full = LANES * (group + 1) <= self.lanes;
@@ -291,16 +303,34 @@ impl<'a> Plan<'a> {
 
     /// Compare the length `limbs` with the next one.
     pub(super) fn compare(&self, limbs: usize, values: &Values) -> Option<Compared> {
-        let mut tables = [(); 2].map(|_| vec![Float::new(LIMB_BITS); self.entries() * self.lanes]);
-        let mut lost = Lost::default();
-        for (more, table) in tables.iter_mut().enumerate().rev() {
-            let mut set = |entry: usize, lane: usize, value: Float| {
-                table[entry * self.lanes + lane] = value;
-            };
-            lost = self.replay(limbs + more, values, &mut set)?;
-        }
-        let [short, mut long] = tables;
-        let mut worst_agreement = u32::MAX;
+        let mut long = self.table(limbs + 1, values)?;
+        let short = self.table(limbs, values)?;
+        Some(Compared {
+            agreement: self.agreement(&short, &mut long, values),
+            lost: short.lost,
+            values: long.values,
+        })
+    }
+
+    /// All entries of a replay.
+    pub(super) fn table(&self, limbs: usize, values: &Values) -> Option<Table> {
+        let mut table = vec![Float::new(LIMB_BITS); self.entries() * self.lanes];
+        let mut set = |entry: usize, lane: usize, value: Float| {
+            table[entry * self.lanes + lane] = value;
+        };
+        let lost = self.replay(limbs, values, &mut set)?;
+        Some(Table {
+            limbs,
+            lost,
+            values: table,
+        })
+    }
+
+    /// Bits to which the worst entry of `short` agrees with `long`. Entries that
+    /// vanish exactly do not count, and are set to zero in `long`.
+    pub(super) fn agreement(&self, short: &Table, long: &mut Table, values: &Values) -> u32 {
+        let (short, long) = (&short.values, &mut long.values);
+        let mut worst = u32::MAX;
         for lane in 0..self.lanes {
             let entries = || (0..self.entries()).map(|entry| entry * self.lanes + lane);
             let agree = |i: usize| agreement(&short[i], &long[i]);
@@ -315,13 +345,9 @@ impl<'a> Plan<'a> {
                 let agreements = others.map(|i| agreement(&short[i], &long[i]));
                 lowest = agreements.min().unwrap_or(u32::MAX);
             }
-            worst_agreement = worst_agreement.min(lowest);
+            worst = worst.min(lowest);
         }
-        Some(Compared {
-            agreement: worst_agreement,
-            lost,
-            values: long,
-        })
+        worst
     }
 
     /// Whether the entries of one lane are exactly zero: whether they are modulo
@@ -424,12 +450,12 @@ impl<const N: usize> Sink<N> for Out<'_> {
         for (item, entry) in work.iter_mut().enumerate() {
             settled(entry);
             let (first, count) = self.lanes;
-            for l in 0..count * self.lost.len() {
+            for (l, unit) in unit.iter().enumerate().take(count * self.lost.len()) {
                 let (point, lane) = (l / count, first + l % count);
                 let mut value = Float::with_val(bits + 12, join(entry, l));
-                value <<= unit[l] - bits as i32;
+                value <<= unit - bits as i32;
                 let entry = self.first[target] + item;
-                self.lost[point].entries[entry * self.all + lane] = below(unit[l], value.get_exp());
+                self.lost[point].entries[entry * self.all + lane] = below(*unit, value.get_exp());
                 (self.out)(self.point + point, entry, lane, value);
             }
         }

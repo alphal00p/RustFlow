@@ -10,7 +10,7 @@
 //! [`SystemSource::record`] eliminates once modulo a prime. It chooses the
 //! pivots, drops all rows that the derivatives do not need and stores the order
 //! of the operations. Every sample then repeats these operations with real
-//! numbers of 3 to 8 limbs of 52 bits, eight values of the lane parameter at a
+//! numbers of 3 to 12 limbs of 52 bits, eight values of the lane parameter at a
 //! time, or with longer ordinary numbers where these do not suffice.
 //! `docs/linear-system-source.md` describes the method, its accuracy and its
 //! limits.

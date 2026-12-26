@@ -216,6 +216,14 @@ fn operations_with_seven_and_eight_limbs_match_integers() {
 }
 
 #[test]
+fn operations_with_nine_to_twelve_limbs_match_integers() {
+    rounds::<9, 10>();
+    rounds::<10, 10>();
+    rounds::<11, 12>();
+    rounds::<12, 13>();
+}
+
+#[test]
 fn a_unit_that_is_too_small_is_reported() {
     // Sums above the range are seen before a column can overflow.
     let mut work = [[Lanes::default(); 5]; 2];
@@ -224,7 +232,7 @@ fn a_unit_that_is_too_small_is_reported() {
     let entries = [[large; 4]];
     let mut products = 0;
     loop {
-        for _ in 0..PRODUCTS_BETWEEN_CARRIES {
+        for _ in 0..products_between_carries(4) {
             add_products(Portable, &mut work, &[1], &entries, &[0], &factor, &entries);
             products += 1;
         }

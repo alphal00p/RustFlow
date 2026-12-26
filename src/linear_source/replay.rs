@@ -1,7 +1,7 @@
 //! Replay of a recorded elimination with limbs.
 use super::limbs::{
-    self, HEADROOM, LANES, Lanes, NO_EXPONENT, Number, PRODUCTS_BETWEEN_CARRIES, RESCALE_BITS,
-    Vector,
+    self, HEADROOM, LANES, Lanes, NO_EXPONENT, Number, RESCALE_BITS, Vector,
+    products_between_carries,
 };
 use super::program::{Engine, Layout, Program};
 
@@ -118,7 +118,7 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> Engine for LimbEngin
             &self.space.store[next..],
         );
         self.products += 1;
-        if self.products == PRODUCTS_BETWEEN_CARRIES {
+        if self.products == const { products_between_carries(K) } {
             self.products = 0;
             loop {
                 let full = limbs::settle(self.v, &mut self.space.work[..self.slots]);

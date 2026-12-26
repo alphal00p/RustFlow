@@ -1,4 +1,4 @@
-//! Fixed-point numbers of 3 to 8 limbs of 52 bits in eight lanes, for one
+//! Fixed-point numbers of 3 to 12 limbs of 52 bits in eight lanes, for one
 //! purpose: rows of a sparse elimination.
 //!
 //! A row has one common unit per lane, so its entries carry neither an exponent
@@ -31,13 +31,17 @@ pub(crate) use convert::{NO_EXPONENT, Number, add_number, join};
 pub(crate) use vector::*;
 
 /// Largest number of limbs of a stored number.
-pub(crate) const MAX_LIMBS: usize = 8;
+pub(crate) const MAX_LIMBS: usize = 12;
 /// Limbs of the longest intermediate number: a working row with its guard limb
 /// and one more for the values above its range.
 const LONG: usize = MAX_LIMBS + 2;
-/// Products after which carries must be taken: one product adds less than
-/// `2 MAX_LIMBS` times `2^52` to a column.
-pub(crate) const PRODUCTS_BETWEEN_CARRIES: usize = 100;
+/// Products after which carries must be taken: one product of numbers with
+/// `limbs` limbs adds less than `2 limbs` times `2^52` to a column, which must
+/// stay below `2^63`.
+pub(crate) const fn products_between_carries(limbs: usize) -> usize {
+    let most = ((1 << 11) - 1) / (2 * limbs);
+    if most < 100 { most } else { 100 }
+}
 /// Bits by which [`rescale`] enlarges the unit of a working row.
 pub(crate) const RESCALE_BITS: u32 = 10;
 /// Leading zeros of a pivot that its reciprocal takes up. A smaller pivot needs

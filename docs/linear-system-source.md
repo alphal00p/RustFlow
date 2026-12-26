@@ -148,7 +148,7 @@ costs a small part of a sample. It says nothing about rounding.
 ## Samples
 
 Eight values of the parameter are computed side by side. A row has one unit
-(a power of two) per lane, and its entries are integers of 3 to 8 limbs of 52
+(a power of two) per lane, and its entries are integers of 3 to 12 limbs of 52
 bits in two's complement. The working row has one guard limb. If a sum outgrows
 the unit, a larger unit is taken on the spot; if a pivot is much smaller than its
 row, the row to which it is added gets a larger unit first.
@@ -161,7 +161,7 @@ those of other points if the transport asks for several samples at once
 or 16 lanes there is nothing to share. In whole samples of 3 * 10^5 to 4 * 10^6 products
 at 160 good bits, five or six limbs, one product for all eight lanes took 40 to
 60 ns with these instructions, everything included (measured on one core of a
-server processor). The portable version is many times slower. Beyond eight limbs,
+server processor). The portable version is many times slower. Beyond twelve limbs,
 or if limbs cannot hold the numbers, the program runs with ordinary
 multi-precision numbers, one lane after the other. That is slower by more than
 an order of magnitude, but has no limit.
