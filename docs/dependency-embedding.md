@@ -16,8 +16,8 @@ Cargo ignores a dependency's patch table. Both source HEPKit, Linnet, Spenso
 and Idenso from the canonical `https://github.com/alphal00p/gammaloop`
 repository. The standalone manifest declares every GammaLoop crate and RustRed
 with `branch = "main"`; `Cargo.lock` holds the exact commits, GammaLoop
-`8e703406f3780138247c878e6bb855696e88be79` and RustRed
-`df9060ce364d007157c702a9edd95bd67cd2ab00`. An embedding workspace must
+`6f218a3535c04bd32f7cae93be612b00a727b306` and RustRed
+`4ae61fd93bb7e6ec7d80f7bafeaa8191edaa0a99`. An embedding workspace must
 declare the same `branch`: Cargo treats `branch = "main"` and a `rev` as different
 sources of the same crates, even where both name one commit, and would build the
 crates declared by `rev`, and those they need from that repository, twice with
@@ -25,31 +25,29 @@ incompatible types. The workspace's own lock decides the commits. To use the one
 RustFlow was tested with, give them to `cargo update --precise`:
 
 ```sh
-cargo update feynkit-graph --precise 8e703406f3780138247c878e6bb855696e88be79
-cargo update rustred --precise df9060ce364d007157c702a9edd95bd67cd2ab00
-cargo update symbolica --precise 04c35556ce91528d27195e1875d59b22007d0974
+cargo update feynkit-graph --precise 6f218a3535c04bd32f7cae93be612b00a727b306
+cargo update rustred --precise 4ae61fd93bb7e6ec7d80f7bafeaa8191edaa0a99
+cargo update symbolica --precise 1548cdd3b9457cf28e09f403b79e89525ec45297
 ```
 
-Each command moves all packages of its repository. RustFlow, RustRed and Symbolica must
-move together: the community branch made `Ring::nth` generic in `efde0861`, and RustRed
-follows from `5d36be2f` on. An older RustFlow or RustRed does not compile with a newer
-Symbolica, nor the other way round.
+Each command moves all packages of its repository. Symbolica 3.1 takes an
+`Integer` in `Ring::nth`. Both RustFlow and RustRed must implement this signature.
 
 A workspace without a lock takes the heads of the branches, and so does a plain
 `cargo update`. The heads move often: during 23 December 2026 GammaLoop went from `eabee2a7`
 to `f59b3681` and Symbolica from `04c35556` to `bea92f65`. RustFlow's tests were run with the
 commits in `Cargo.lock` only. To hold Symbolica at the tested commit, the three Symbolica
-lines of the patch table below may say `rev = "04c35556ce91528d27195e1875d59b22007d0974"` in place of
-`branch = "community"`. RustFlow, GammaLoop and RustRed ask for these crates by version, so
+lines of the patch table below may say `rev = "1548cdd3b9457cf28e09f403b79e89525ec45297"` in place of
+`branch = "main"`. RustFlow, GammaLoop and RustRed ask for these crates by version, so
 only the patch table of the workspace root selects their source, and there is no second copy.
 
 The former fork-based package overrides have been
 removed. Historical validation reports
 retain their original owner revisions.
 
-The current lock selects Symbolica 3.0.2, Numerica 3.1.0 and Graphica 3.0.1
-from commit `04c35556ce91528d27195e1875d59b22007d0974` of the official `community`
-branch, which GammaLoop's own manifest also names. RustRed's rules exclude the
+The current lock selects Symbolica 3.1.0, Numerica 3.1.0 and Graphica 3.0.1
+from commit `1548cdd3b9457cf28e09f403b79e89525ec45297` of the official `main`
+branch. RustRed's rules exclude the
 index values at which a weight of their derivation has a pole, even where the
 rule itself is regular. RustRed's core Cargo package is
 `rustred`; its experimental `reconstruction` feature remains disabled. Native
@@ -82,9 +80,9 @@ branch head. An embedding workspace copies this whole table:
 
 ```toml
 [patch.crates-io]
-symbolica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-numerica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-graphica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
+symbolica = { git = "https://github.com/symbolica-dev/symbolica", branch = "main" }
+numerica = { git = "https://github.com/symbolica-dev/symbolica", branch = "main" }
+graphica = { git = "https://github.com/symbolica-dev/symbolica", branch = "main" }
 symbolica-typst-plugin = { git = "https://github.com/symbolica-dev/symbolica-typst-plugin", rev = "57b7455b37c30f4f87353c0073e49f5225e937ab" }
 ```
 

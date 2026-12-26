@@ -56,9 +56,9 @@ digits on the target masters at 0.57x its CPU time.
 ## Build
 
 Requires Rust 1.96 or newer. The standalone manifest takes Symbolica and its
-companion crates from the official `community` branch, and the lock holds commit
-[`04c35556ce91528d27195e1875d59b22007d0974`](https://github.com/symbolica-dev/symbolica/commit/04c35556ce91528d27195e1875d59b22007d0974)
-(Symbolica 3.0.2, Numerica 3.1.0, Graphica 3.0.1), including the root convergence,
+companion crates from the official `main` branch, and the lock holds commit
+[`1548cdd3b9457cf28e09f403b79e89525ec45297`](https://github.com/symbolica-dev/symbolica/commit/1548cdd3b9457cf28e09f403b79e89525ec45297)
+(Symbolica 3.1.0, Numerica 3.1.0, Graphica 3.0.1), including the root convergence,
 exact division and complex C++ export fixes. `--locked` builds with the commits in
 `Cargo.lock`, which were tested; `cargo update` moves to the heads of the branches. A crate
 that depends on RustFlow has to copy its patch table, otherwise Cargo finds no versions, and
@@ -67,7 +67,7 @@ The embedding host owns its corresponding shared dependency graph; the frozen no
 wheel retains its recorded revision. See
 [embedding and source fingerprints](docs/dependency-embedding.md).
 
-RustRed is a Git dependency on its `main` branch, locked at `df9060ce`; its
+RustRed is a Git dependency on its `main` branch, locked at `4ae61fd9`; its
 experimental reconstruction feature is disabled. The high-level multiloop solver defaults to
 exact rational epsilon specialization before IBP elimination;
 `sampled_reduction: false` selects fully symbolic epsilon reduction. Upstream
@@ -81,7 +81,7 @@ reduction so that dimension-dependent denominator factors can be identified.
 
 The manifest takes the public HEPKit/Linnet/Spenso/Idenso owner from GammaLoop's
 `main` branch, locked at
-[`8e703406f3780138247c878e6bb855696e88be79`](https://github.com/alphal00p/gammaloop/commit/8e703406f3780138247c878e6bb855696e88be79),
+[`6f218a3535c04bd32f7cae93be612b00a727b306`](https://github.com/alphal00p/gammaloop/commit/6f218a3535c04bd32f7cae93be612b00a727b306),
 including its native rendering components. Normal builds need no sibling checkout
 or local patch configuration. The community host keeps Vakint at its separate
 [`6203c6cbba6ae5e90329ba5081fad55319e678db`](https://github.com/ValentinHirschi/gammaloop/commit/6203c6cbba6ae5e90329ba5081fad55319e678db)

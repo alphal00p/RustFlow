@@ -26,7 +26,7 @@ path = "src/bin/rustflow.rs"
 required-features = ["automatic"]
 
 [dependencies]
-symbolica = { version = "3.0.2", default-features = false, features = ["bincode", "serde", "tracing_max_level_info"] }
+symbolica = { version = "3.1.0", default-features = false, features = ["bincode", "serde", "tracing_max_level_info"] }
 rustred = { git = "https://github.com/alphal00p/rustred", branch = "main", default-features = false, optional = true }
 rug = { version = "1.28", default-features = false, features = ["float", "integer", "rational", "complex"], optional = true }
 rayon = { version = "1.11", optional = true }
@@ -65,11 +65,11 @@ blake3 = "1"
 serde_json = "1"
 
 # Standalone default; an embedding workspace owns its own patch table.
-# Symbolica comes from its official community branch, as in GammaLoop's own manifest.
+# Symbolica comes from its official main branch.
 [patch.crates-io]
-symbolica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-numerica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
-graphica = { git = "https://github.com/symbolica-dev/symbolica", branch = "community" }
+symbolica = { git = "https://github.com/symbolica-dev/symbolica", branch = "main" }
+numerica = { git = "https://github.com/symbolica-dev/symbolica", branch = "main" }
+graphica = { git = "https://github.com/symbolica-dev/symbolica", branch = "main" }
 
 symbolica-typst-plugin = { git = "https://github.com/symbolica-dev/symbolica-typst-plugin", rev = "57b7455b37c30f4f87353c0073e49f5225e937ab" }
 
