@@ -31,8 +31,8 @@ Loaded machine, one core, 20 digits, one value of epsilon:
 median of one.
 
 For the 27 integrals the gain over the fastest engine that existed, `AlgebraicKernel`, is
-a factor of 2.5. In eleven runs (one core each, medians of 5 or 15) the collocation
-took 0.040 to 0.072 s; it stayed below 0.06 s in nine of them.
+a factor of 2.5. In twelve runs (one core each, medians of 5 or 15) the collocation
+took 0.040 to 0.080 s; it stayed below 0.06 s in nine of them.
 
 The synthetic solutions are products of powers, mixed by polynomials, and known in
 closed form. Against them the errors of the collocation are below `4e-25`; for the 12 and 27
@@ -93,6 +93,8 @@ In the bottom corner a zero of the discriminant of an elliptic block lies at
 wall, together with the surfaces of the corner, it makes the planner divide the way
 into three cells, and the transport takes 138 samples and 16.2 s (one run on another core
 than the 19.7 s above, so the times do not compare).
+
+With 24 digits the same way takes 246 samples in two cells and 24.4 s (one run).
 
 ## Commands
 
