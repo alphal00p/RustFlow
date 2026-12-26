@@ -308,6 +308,116 @@ fn the_reserve_of_one_transport_plans_the_next() {
 }
 
 #[test]
+fn a_cell_with_too_few_points_is_divided() {
+    // Expected: the target is met for every limit of points, unless all 16 cells
+    // are used, and then the report asks for more points.
+    // An earlier version stopped at nine of these limits with the target missed,
+    // when the last coefficients were small and the defects still fell.
+    let mut met = 0;
+    for system in &systems()[1..] {
+        let source = system.source(system.walls());
+        let mut start = system.start(&source, &lanes(1), 60);
+        start.errors = vec![vec![0.0; system.n]];
+        for max_points in (24..=48).step_by(2) {
+            let options = CollocationOptions {
+                max_points,
+                ..options(20)
+            };
+            let report = run(&source, &start, &point(1), &options).unwrap().report;
+            if report.target_met {
+                assert_eq!(report.shortfall, None);
+                met += 1;
+            } else {
+                assert_eq!(report.cells, 16, "{max_points} points: {report:?}");
+                assert_eq!(report.shortfall, Some(Shortfall::Points));
+            }
+        }
+    }
+    println!("target met for {met} of 39 limits");
+    assert!(met >= 38);
+}
+
+#[test]
+fn a_missed_target_says_what_helps() {
+    // Expected: every kind of failure is named, and what the name asks for cures
+    // it.
+    let system = &systems()[3];
+    let source = system.source(system.walls());
+    let mut exact = system.start(&source, &lanes(1), 60);
+    exact.errors = vec![vec![0.0; system.n]];
+    let shortfall = |source: &SampleSource, start: &LaneBoundary, options: &CollocationOptions| {
+        run(source, start, &point(1), options).map(|result| result.report)
+    };
+
+    // Start values.
+    let start = system.start(&source, &lanes(1), 18);
+    let report = shortfall(&source, &start, &options(20)).unwrap();
+    assert_eq!(report.shortfall, Some(Shortfall::StartValues));
+    let digits = report.start_digits.unwrap().ceil() as u32 + 1;
+    let start = system.start(&source, &lanes(1), digits);
+    assert!(shortfall(&source, &start, &options(20)).unwrap().target_met);
+
+    // Points: one cell may not be divided and has a few points too few.
+    let few = |max_points| CollocationOptions {
+        max_points,
+        max_cells: 1,
+        ..options(20)
+    };
+    let missed = (40..=66)
+        .filter_map(|points| shortfall(&source, &exact, &few(points)).ok())
+        .filter(|report| !report.target_met)
+        .collect::<Vec<_>>();
+    assert!(!missed.is_empty());
+    for report in &missed {
+        assert_eq!(report.shortfall, Some(Shortfall::Points), "{report:?}");
+    }
+    assert!(shortfall(&source, &exact, &few(120)).unwrap().target_met);
+    let divided = CollocationOptions {
+        max_cells: 16,
+        ..few(40)
+    };
+    assert!(shortfall(&source, &exact, &divided).unwrap().target_met);
+
+    // Samples: errors of 1e-21 that the supplier does not mention.
+    let noisy = system.faulty_source(system.walls(), |x, _, matrix| {
+        for (index, entry) in matrix.iter_mut().flatten().enumerate() {
+            let counter = x.to_f64().to_bits() ^ ((index as u64) << 52) ^ index as u64;
+            *entry *= Float::with_val(BITS, 1e-21) * sign(counter) + 1u32;
+        }
+        0
+    });
+    let report = shortfall(&noisy, &exact, &options(20)).unwrap();
+    assert_eq!(report.shortfall, Some(Shortfall::Samples), "{report:?}");
+}
+
+#[test]
+fn an_error_of_a_sample_names_its_point() {
+    let source = SampleSource::new(
+        "failing",
+        BlockPattern::new(1, vec![(0, 0)]).unwrap(),
+        vec![],
+        |_: &Line, _: &LaneSet, x: &Rational, _, _: &mut SampleValues| {
+            if *x == 1 {
+                return Err(Error::Numerical("no value".into()));
+            }
+            Ok(SampleReport::default())
+        },
+    );
+    let start = LaneBoundary::supplied(
+        &source,
+        point(0),
+        lanes(1),
+        vec![vec![Complex::with_val(BITS, 1)]],
+        60,
+    );
+    let error = run(&source, &start, &point(1), &options(20)).unwrap_err();
+    assert!(
+        error.to_string().contains("sample at x = 1: no value"),
+        "{error}"
+    );
+}
+
+#[test]
 fn too_few_guard_digits_are_replaced() {
     // Expected: without guard digits the growth of the rounding errors costs the
     // target; the repetition with longer numbers meets it.

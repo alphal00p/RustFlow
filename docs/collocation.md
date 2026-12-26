@@ -59,6 +59,20 @@ function; for small functions next to large ones factors of `1e8` and more occur
 `required_start_digits` gives the digits that the start values need before the transport
 is made.
 
+## If the target is missed
+
+The transport adds points, divides the way and repeats itself with more digits before it
+gives up. `shortfall` in the report then says what is left to do:
+
+| `shortfall` | Cause | What to do |
+|---|---|---|
+| `StartValues` | errors of the start values, enlarged on the way | give start values with `start_digits` digits |
+| `Points` | the errors still fell when the points ran out | raise `max_points` or `max_cells`, or declare the missing wall |
+| `Samples` | noise of the samples or rounding | raise `guard_digits`; if the supplier does not follow the requested bits, better samples |
+
+A way on which the polynomials do not converge at all is refused with an error that names
+the place: most often a singular point is missing among the walls.
+
 ## What it cannot see
 
 * **A start value that is wrong in a way the equations allow.** Such an error is

@@ -9,6 +9,22 @@ use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parall
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Rational};
 
+/// What a transport that misses its target needs. More points and shorter cells
+/// were tried already, as far as the options allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortfall {
+    /// The errors of the start values are too large at the end: supply
+    /// [`CollocationReport::start_digits`] digits.
+    StartValues,
+    /// The errors still fell with more points when they ran out: raise
+    /// `max_points` or `max_cells`, or declare the wall that is missing.
+    Points,
+    /// More points do not help against rounding and errors of the samples: raise
+    /// `guard_digits` if the supplier follows the requested bits, otherwise it
+    /// has to give better samples.
+    Samples,
+}
+
 /// What one transport found out about itself. The lists have one number for
 /// every function: the worst lane at the end of the way, relative to the largest
 /// modulus of the function on the way. A function smaller than the resolution of
@@ -56,6 +72,8 @@ pub struct CollocationReport {
     /// target. An error of the start values that is larger than stated and that
     /// the equations allow stays invisible.
     pub target_met: bool,
+    /// What helps if the target was missed.
+    pub shortfall: Option<Shortfall>,
 }
 
 /// The result of [`transport`].
@@ -285,9 +303,18 @@ struct Sample {
     lost_bits: u32,
 }
 
+struct Solved {
+    cell: SolvedCell,
+    /// Digits per point.
+    rate: f64,
+    /// The reserve of points that it needed.
+    reserve: f64,
+    /// Whether the points ran out while the errors still fell.
+    short: bool,
+}
+
 enum Outcome {
-    /// The solution, its digits per point and the reserve that it needed.
-    Solved(SolvedCell, f64, f64),
+    Solved(Box<Solved>),
     Split,
 }
 
@@ -430,7 +457,8 @@ impl Run<'_> {
         let mut samples: Vec<SampleValues> = Vec::new();
         let more = (self.reserve / planned.rate).ceil() as usize;
         let mut count = (planned.points + more).min(largest);
-        let mut previous: Option<Quality> = None;
+        // The error and the number of points when the polynomials had converged.
+        let mut converged: Option<(f64, usize)> = None;
         loop {
             self.context.cancellation.check()?;
             let missing = samples.len()..count + checks;
@@ -447,9 +475,9 @@ impl Run<'_> {
             let quality = self.quality(&solutions, scales);
             let rate = (-quality.tail.log10() / count as f64).clamp(0.0, 9.9);
             let reserve = planned.rate * count as f64 + (2.0 * quality.own).log10();
-            let solved = |solutions| {
-                Ok(Outcome::Solved(
-                    SolvedCell {
+            let solved = |solutions, short| {
+                Ok(Outcome::Solved(Box::new(Solved {
+                    cell: SolvedCell {
                         cell: cell.clone(),
                         nodes,
                         words: self.words,
@@ -457,20 +485,23 @@ impl Run<'_> {
                     },
                     rate,
                     reserve,
-                ))
+                    short,
+                })))
             };
             if quality.own <= 0.5 * target || quality.hidden {
-                return solved(solutions);
+                return solved(solutions, false);
             }
-            // The polynomials have converged: neither more points nor shorter
-            // cells help against rounding, sample errors and errors of earlier
-            // cells.
-            let falling = previous.is_none_or(|before| quality.tail <= 0.3 * before.tail);
-            let converged = quality.tail <= if falling { 0.01 * whole } else { whole };
-            let may_split = may_split && !converged;
-            let stuck = previous.is_some_and(|before| quality.own > 0.3 * before.own);
-            if converged && stuck {
-                return solved(solutions);
+            // Rounding, sample errors and errors of earlier cells are noise: against
+            // them neither more points nor shorter cells help. It is left if the
+            // polynomials have converged and the errors have fallen, since the
+            // last coefficients reached the target, by less than half of what the
+            // points promise. Below one digit chance decides, not the points.
+            if quality.tail <= whole {
+                let (own, points) = *converged.get_or_insert((quality.own, count));
+                let promised = 0.5 * rate * (count - points) as f64;
+                if promised >= 1.0 && quality.own > own * 10_f64.powf(-promised) {
+                    return solved(solutions, false);
+                }
             }
             let missing = (quality.own / (0.3 * target)).log10().clamp(0.0, 1000.0);
             let extra = (missing / rate.max(0.1)).ceil() as usize + 1;
@@ -480,7 +511,7 @@ impl Run<'_> {
                     return Ok(Outcome::Split);
                 }
                 if quality.tail <= whole {
-                    return solved(solutions);
+                    return solved(solutions, true);
                 }
                 return Err(Error::Accuracy(format!(
                     "no convergence for x between {:.6e} and {:.6e} with {count} points ({rate:.2} digits per point): a singular point of the solution that is not among the walls lies on or next to the way",
@@ -488,7 +519,6 @@ impl Run<'_> {
                     cell.to.to_f64()
                 )));
             }
-            previous = Some(quality);
             count = (count + extra.clamp(3, 40)).min(largest);
         }
     }
@@ -625,6 +655,7 @@ pub fn transport(
     // what is missing at the end is the growth on the way.
     let missing = largest(&first.report.defect).log10() + f64::from(digits);
     if first.report.target_met
+        || first.report.shortfall == Some(Shortfall::Points)
         || !(-1.0..100.0).contains(&missing)
         || largest(&first.report.inherited) > 10_f64.powi(-digits)
     {
@@ -730,6 +761,7 @@ pub(super) fn transport_with(
     let mut cells: Vec<SolvedCell> = Vec::new();
     let mut slowest = f64::INFINITY;
     let mut reserve_digits = 0.0_f64;
+    let mut short = false;
     let mut work = Work::default();
     while let Some(planned) = waiting.pop() {
         let may_split = cells.len() + waiting.len() + 2 <= options.max_cells;
@@ -741,8 +773,15 @@ pub(super) fn transport_with(
                 });
                 waiting.extend([second, first]);
             }
-            Outcome::Solved(mut cell, rate, needed) => {
-                reserve_digits = reserve_digits.max(needed);
+            Outcome::Solved(solved) => {
+                let Solved {
+                    mut cell,
+                    rate,
+                    reserve,
+                    short: ran_out,
+                } = *solved;
+                short |= ran_out;
+                reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
                 state = cell.end();
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {
@@ -773,6 +812,7 @@ pub(super) fn transport_with(
         long_blocks: work.long_blocks,
         working_bits: bits,
         target_met: true,
+        shortfall: None,
     };
     let target = 10_f64.powi(-(options.digits as i32));
     for ((StartLane { point, .. }, lane), scales) in state.iter().zip(&last.lanes).zip(&scales) {
@@ -787,6 +827,17 @@ pub(super) fn transport_with(
             // Not true for a sum that is not a number.
             report.target_met &= tail + defect + inherited <= target;
         }
+    }
+    if !report.target_met {
+        let largest = |errors: &[f64]| errors.iter().copied().fold(0.0, worse);
+        let own = worse(largest(&report.defect), largest(&report.last_coefficients));
+        report.shortfall = Some(if largest(&report.inherited) >= own {
+            Shortfall::StartValues
+        } else if short {
+            Shortfall::Points
+        } else {
+            Shortfall::Samples
+        });
     }
     // The errors at the end are proportional to those of the start.
     let stated = start

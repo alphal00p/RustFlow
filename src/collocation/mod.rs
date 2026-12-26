@@ -44,7 +44,7 @@ pub use pattern::BlockPattern;
 pub use planner::{CollocationOptions, CollocationPlan, plan};
 pub use source::{ExplicitSource, SampleSource, TabulatedSource};
 pub use transport::{
-    CollocationReport, LaneTransport, LineSolution, required_start_digits, transport,
+    CollocationReport, LaneTransport, LineSolution, Shortfall, required_start_digits, transport,
 };
 
 /// Exact coordinates, real and imaginary part, by variable.
@@ -216,7 +216,8 @@ pub trait LineConnection: Sync {
     /// A supplier for which several points together are cheaper replaces this
     /// method and divides them as it likes, on up to `threads` threads. The
     /// values must not depend on the division: they are those of
-    /// [`Self::sample`], bit by bit. `out` holds zeros at the call. The supplier
+    /// [`Self::sample`], bit by bit. An error should name its point, as the one of
+    /// this default does. `out` holds zeros at the call. The supplier
     /// should check `context.cancellation` between its groups.
     fn sample_many(
         &self,
@@ -231,10 +232,25 @@ pub trait LineConnection: Sync {
         parallel::map(threads, points.len(), |index| {
             context.cancellation.check()?;
             let mut slot = slots[index].lock().unwrap_or_else(PoisonError::into_inner);
-            self.sample(&points[index], bits, &mut slot)
+            let x = &points[index];
+            self.sample(x, bits, &mut slot)
+                .map_err(|error| at_point(error, x))
         })
         .into_iter()
         .collect()
+    }
+}
+
+/// `error` with the point of the line at which it happened.
+fn at_point(error: Error, x: &Rational) -> Error {
+    let named = |why: String| format!("sample at x = {}: {why}", x.to_f64());
+    match error {
+        Error::InvalidInput(why) => Error::InvalidInput(named(why)),
+        Error::Unsupported(why) => Error::Unsupported(named(why)),
+        Error::Numerical(why) => Error::Numerical(named(why)),
+        Error::Limit(why) => Error::Limit(named(why)),
+        Error::Accuracy(why) => Error::Accuracy(named(why)),
+        other => other,
     }
 }
 
