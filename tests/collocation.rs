@@ -253,7 +253,7 @@ fn the_digits_of_the_start_are_known_in_advance() {
 /// point of the size `1e-12` at the distance `d` from the way.
 fn small_branch_point(distance: Rational) -> (SampleSource, LaneBoundary, Complex) {
     let square = |x: &Rational| {
-        let u = Rational::from(x - q(2, 5));
+        let u = x.clone() - q(2, 5);
         Rational::from(&u * &u) + Rational::from(&distance * &distance)
     };
     let value = |x: Rational| {
@@ -268,7 +268,7 @@ fn small_branch_point(distance: Rational) -> (SampleSource, LaneBoundary, Comple
         pattern,
         vec![],
         move |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
-            let u = Rational::from(x - q(2, 5));
+            let u = x.clone() - q(2, 5);
             let r = Rational::from(&u * &u) + Rational::from(&d * &d);
             if r == 0 {
                 return Ok(SampleReport {
@@ -436,6 +436,37 @@ fn values_of_other_equations_points_or_lanes_are_refused() {
     let mut broken = start.clone();
     broken.errors[0][0] = f64::NAN;
     assert!(refused(&broken));
+}
+
+#[test]
+fn functions_of_very_different_size_keep_their_relative_digits() {
+    // Expected: with the functions multiplied by 2^(+-400) the same relative
+    // values; every number has its own exponent.
+    let system = &systems()[1];
+    let powers = [400, -400, 0, 250, -120, 399];
+    let source = system.faulty_source(system.walls(), move |_, _, matrix| {
+        for (row, a) in matrix.iter_mut().zip(powers) {
+            for (entry, b) in row.iter_mut().zip(powers) {
+                *entry <<= a - b;
+            }
+        }
+        0
+    });
+    let mut start = system.start(&source, &lanes(1), 60);
+    for (value, power) in start.values[0].iter_mut().zip(powers) {
+        *value <<= power;
+    }
+    for (error, power) in start.errors[0].iter_mut().zip(powers) {
+        *error *= 2_f64.powi(power);
+    }
+    let result = run(&source, &start, &point(1), &options(20)).unwrap();
+    assert!(result.report.long_blocks == 0);
+    let exact = system.exact(&q(1, 1), &q(1, 101));
+    let scales = &system.scales(&lanes(1))[0];
+    for (c, power) in powers.into_iter().enumerate() {
+        let value = Complex::with_val(BITS, &result.boundary.values[0][c] >> power);
+        assert!(difference(&value, &exact[c]) < 1e-20 * scales[c], "{c}");
+    }
 }
 
 #[test]

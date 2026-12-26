@@ -318,6 +318,28 @@ impl<const K: usize, const W: usize> Sum<K, W> {
     }
 }
 
+/// `target[0] = sum_k values[places[k]] coefficients[first + k]` for coefficients
+/// of one word; returns a bound of the exponent of the largest term.
+pub(super) fn combination<const K: usize, const W: usize>(
+    values: &Words,
+    places: &[u32],
+    coefficients: &Words,
+    first: usize,
+    target: &mut Words,
+) -> i32 {
+    let terms = || places.iter().zip(first..);
+    let top = terms()
+        .map(|(&place, k)| largest_product(values, place as usize, coefficients, k))
+        .max()
+        .unwrap_or(ZERO);
+    let mut sum = Sum::<K, W>::below(top);
+    for (&place, k) in terms() {
+        sum.add_short(values, place as usize, coefficients, k, false);
+    }
+    sum.store(target, 0);
+    top
+}
+
 /// A bound of the exponent of `a[i] b[j]`, for [`Sum::below`].
 #[inline(always)]
 pub(super) fn largest_product(a: &Words, i: usize, b: &Words, j: usize) -> i32 {

@@ -1,4 +1,5 @@
 //! Suppliers of the matrix.
+use super::arithmetic::{Words, combination, dispatch, words_for};
 use super::{
     BlockPattern, ConnectionSource, LaneSet, Line, LineConnection, SampleReport, SampleValues, Wall,
 };
@@ -7,8 +8,9 @@ use crate::algebraic::{AlgebraicKinematicSystem, SquareRoot};
 use crate::kinematics::KinematicSystem;
 use crate::patch_kernel::{RationalSystem, scalar::KernelScalar};
 use crate::{Error, Result, RunContext};
-use rug::{Assign, Complex, Float, Integer, Rational};
+use rug::{Assign, Complex, Float, Integer, Rational, ops::NegAssign};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use symbolica::poly::factor::Factorize;
 use symbolica::prelude::{Atom, AtomCore, PolyVariable, Q, Symbol, Z, symbol};
@@ -28,8 +30,18 @@ trait Number: KernelScalar {
     /// `self += c x` for an integer `c`.
     fn add_multiple(&mut self, x: &Self, c: &Integer, scratch: &mut Self);
     fn scale(&mut self, c: &Rational);
-    /// `self + i other`.
-    fn combine(&self, other: &Self) -> Complex;
+    fn negate(&mut self);
+    /// Real and imaginary part.
+    fn split(&self) -> [Option<&Float>; 2];
+    fn from_parts(real: Float, imaginary: Float, bits: u32) -> Self;
+    /// Set an entry to `real + i imaginary`.
+    fn write(
+        real: &Self,
+        imaginary: &Self,
+        out: &mut SampleValues,
+        entry: usize,
+        lane: usize,
+    ) -> Result<()>;
 }
 
 impl Number for Float {
@@ -43,8 +55,23 @@ impl Number for Float {
     fn scale(&mut self, c: &Rational) {
         *self *= c;
     }
-    fn combine(&self, other: &Self) -> Complex {
-        Complex::with_val(self.prec(), (self, other))
+    fn negate(&mut self) {
+        self.neg_assign();
+    }
+    fn split(&self) -> [Option<&Float>; 2] {
+        [Some(self), None]
+    }
+    fn from_parts(real: Float, _: Float, bits: u32) -> Self {
+        Float::with_val(bits, real)
+    }
+    fn write(
+        real: &Self,
+        imaginary: &Self,
+        out: &mut SampleValues,
+        entry: usize,
+        lane: usize,
+    ) -> Result<()> {
+        out.set_parts(entry, lane, real, Some(imaginary))
     }
 }
 
@@ -59,9 +86,24 @@ impl Number for Complex {
     fn scale(&mut self, c: &Rational) {
         *self *= c;
     }
-    fn combine(&self, other: &Self) -> Complex {
-        let turned = other.clone().mul_i(false);
-        Complex::with_val(self.prec(), self + &turned)
+    fn negate(&mut self) {
+        self.neg_assign();
+    }
+    fn split(&self) -> [Option<&Float>; 2] {
+        [Some(self.real()), Some(self.imag())]
+    }
+    fn from_parts(real: Float, imaginary: Float, bits: u32) -> Self {
+        Complex::with_val(bits, (real, imaginary))
+    }
+    fn write(
+        real: &Self,
+        imaginary: &Self,
+        out: &mut SampleValues,
+        entry: usize,
+        lane: usize,
+    ) -> Result<()> {
+        let turned = imaginary.clone().mul_i(false);
+        out.set(entry, lane, &Complex::with_val(real.prec(), real + &turned))
     }
 }
 
@@ -74,6 +116,9 @@ struct Account<'a> {
     decide: bool,
     /// Largest number of cancelled bits.
     lost: u32,
+    /// The same without the sums that cancelled completely: the terms of later
+    /// sums can have lost that many.
+    before: u32,
     /// Which sums cancelled completely.
     cancelled: Vec<bool>,
 }
@@ -116,7 +161,10 @@ impl<N: Number> Watched<N> {
                 Some(size) => largest.saturating_sub(size).max(0) as u32,
                 None => bits,
             };
-            account.cancelled[index] = cancelled + 16 >= bits;
+            account.cancelled[index] = cancelled + account.before + 24 >= bits;
+            if !account.cancelled[index] {
+                account.before = account.before.max(cancelled);
+            }
             if account.decide && account.cancelled[index] {
                 self.sum.set_zero();
             } else {
@@ -526,6 +574,103 @@ impl LineConnection for RationalLine<'_> {
     }
 }
 
+/// Integer polynomials over one table of monomials.
+#[derive(Default)]
+struct Forms {
+    places: Vec<u32>,
+    coefficients: Words,
+    /// Terms of every polynomial, and those with a coefficient beyond one word.
+    ranges: Vec<Range<usize>>,
+    long: HashMap<usize, Vec<(u32, Integer)>>,
+}
+
+impl Forms {
+    fn new<'a>(polynomials: impl Iterator<Item = Option<&'a Polynomial>>) -> Self {
+        let mut forms = Self::default();
+        let mut short = Vec::new();
+        for (index, polynomial) in polynomials.enumerate() {
+            let first = short.len();
+            let terms = polynomial.map_or(Vec::new(), |polynomial| {
+                polynomial
+                    .terms
+                    .iter()
+                    .map(|(monomial, c)| (*monomial, integer(c)))
+                    .collect()
+            });
+            if terms.iter().any(|(_, c)| c.significant_bits() > 64) {
+                forms.long.insert(index, terms);
+            } else {
+                for (place, coefficient) in terms {
+                    forms.places.push(place);
+                    short.push(coefficient);
+                }
+            }
+            forms.ranges.push(first..short.len());
+        }
+        forms.coefficients = Words::new(1, short.len());
+        for (index, value) in short.iter().enumerate() {
+            forms.coefficients.set(index, &Float::with_val(64, value));
+        }
+        forms
+    }
+
+    /// The values of all polynomials from those of the monomials.
+    fn evaluate<N: Number>(&self, monomials: &[N], bits: u32, account: &mut Account<'_>) -> Vec<N> {
+        let words = words_for(bits);
+        let tables = words.map(|words| {
+            [0, 1].map(|part| {
+                monomials[0].split()[part].map(|_| {
+                    let mut table = Words::new(words, monomials.len());
+                    for (index, value) in monomials.iter().enumerate() {
+                        table.set(index, value.split()[part].expect("the same type"));
+                    }
+                    table
+                })
+            })
+        });
+        let mut scratch = N::zero(bits);
+        self.ranges
+            .iter()
+            .enumerate()
+            .map(|(index, range)| {
+                let mut sum = Watched::<N>::new(bits);
+                let long = self.long.get(&index);
+                if let (Some(words), Some(tables), None) = (words, &tables, long) {
+                    let mut target = Words::new(words, 1);
+                    let places = &self.places[range.clone()];
+                    let (coefficients, first) = (&self.coefficients, range.start);
+                    let [real, imaginary] = [&tables[0], &tables[1]].map(|table| {
+                        let Some(table) = table.as_ref().filter(|_| !places.is_empty()) else {
+                            return Float::new(bits);
+                        };
+                        let top = dispatch!(
+                            words,
+                            combination(table, places, coefficients, first, &mut target)
+                        );
+                        sum.largest = sum.largest.max(Some(top));
+                        target.float(0)
+                    });
+                    sum.sum = N::from_parts(real, imaginary, bits);
+                } else {
+                    let short = range
+                        .clone()
+                        .map(|k| (self.places[k], self.coefficients.float(k)))
+                        .map(|(place, c)| (place, c.to_integer().expect("finite")));
+                    for (place, coefficient) in long.into_iter().flatten().cloned().chain(short) {
+                        sum.sum.add_multiple(
+                            &monomials[place as usize],
+                            &coefficient,
+                            &mut scratch,
+                        );
+                        sum.see(&scratch);
+                    }
+                }
+                sum.finish(bits, account)
+            })
+            .collect()
+    }
+}
+
 /// The normal form of a connection in several variables on a line.
 struct ConnectionLine<'a> {
     connection: &'a ExactConnection,
@@ -535,11 +680,11 @@ struct ConnectionLine<'a> {
     lanes: Vec<Rational>,
     inside: bool,
     real: bool,
-    /// Integer coefficients of the factors and of the numerators in use.
-    factors: Vec<Vec<(u32, Integer)>>,
-    numerators: Vec<Vec<(u32, Integer)>>,
-    /// Distinct products of powers of factors.
-    products: Vec<Vec<(usize, u32)>>,
+    factors: Forms,
+    /// The numerators in use; the others are zero.
+    numerators: Forms,
+    /// Distinct products of powers of factors, and whether they are denominators.
+    products: Vec<(Vec<(usize, u32)>, bool)>,
     /// Entry of the pattern of every position.
     places: Vec<usize>,
     terms: Vec<LineTerm>,
@@ -621,13 +766,15 @@ impl<'a> ConnectionLine<'a> {
                 .as_ref()
                 .is_some_and(|[_, step]| step.0 != 0 || step.1 != 0)
         };
-        let mut products = vec![Vec::new()];
+        let mut products = vec![(Vec::new(), false)];
         let mut product_index = HashMap::from([(Vec::new(), 0)]);
-        let mut product = |powers: &Vec<(usize, u32)>| {
-            *product_index.entry(powers.clone()).or_insert_with(|| {
-                products.push(powers.clone());
+        let mut product = |powers: &Vec<(usize, u32)>, below: bool| {
+            let index = *product_index.entry(powers.clone()).or_insert_with(|| {
+                products.push((powers.clone(), false));
                 products.len() - 1
-            })
+            });
+            products[index].1 |= below;
+            index
         };
         let mut used = vec![false; connection.numerators.len()];
         let terms = connection
@@ -635,7 +782,6 @@ impl<'a> ConnectionLine<'a> {
             .iter()
             .map(|term| LineTerm {
                 constant: rational(&term.constant),
-                denominator: product(&term.denominator),
                 parts: term
                     .parts
                     .iter()
@@ -646,10 +792,11 @@ impl<'a> ConnectionLine<'a> {
                             part.variable,
                             integer(&part.multiplier),
                             part.numerator,
-                            product(&part.complement),
+                            product(&part.complement, false),
                         )
                     })
                     .collect(),
+                denominator: product(&term.denominator, true),
             })
             .collect::<Vec<_>>();
         let mut index = BTreeMap::new();
@@ -668,25 +815,20 @@ impl<'a> ConnectionLine<'a> {
         for (place, value) in index.values_mut().enumerate() {
             *value = place;
         }
-        let converted = |poly: &Polynomial| {
-            poly.terms
-                .iter()
-                .map(|(monomial, c)| (*monomial, integer(c)))
-                .collect::<Vec<_>>()
-        };
         Ok(Self {
             pattern: BlockPattern::new(connection.dimension, index.keys().copied().collect())?,
             coordinates,
             lanes: lanes.values.clone(),
             inside,
             real,
-            factors: connection.factors.iter().map(converted).collect(),
-            numerators: connection
-                .numerators
-                .iter()
-                .zip(&used)
-                .map(|(poly, &used)| if used { converted(poly) } else { Vec::new() })
-                .collect(),
+            factors: Forms::new(connection.factors.iter().map(Some)),
+            numerators: Forms::new(
+                connection
+                    .numerators
+                    .iter()
+                    .zip(&used)
+                    .map(|(polynomial, &used)| used.then_some(polynomial)),
+            ),
             products,
             places: place
                 .into_iter()
@@ -766,37 +908,25 @@ impl<'a> ConnectionLine<'a> {
             value.mul_ref(&coordinates[variable as usize]);
             monomials.push(value);
         }
-        let mut scratch = N::zero(bits);
-        let mut polynomial = |terms: &[(u32, Integer)], account: &mut Account<'_>| {
-            let mut sum = Watched::<N>::new(bits);
-            for (monomial, coefficient) in terms {
-                sum.sum
-                    .add_multiple(&monomials[*monomial as usize], coefficient, &mut scratch);
-                sum.see(&scratch);
-            }
-            sum.finish(bits, account)
-        };
-        let factors = self
-            .factors
-            .iter()
-            .map(|terms| polynomial(terms, account))
-            .collect::<Vec<_>>();
-        let numerators = self
-            .numerators
-            .iter()
-            .map(|terms| polynomial(terms, account))
-            .collect::<Vec<_>>();
+        let factors = self.factors.evaluate(&monomials, bits, account);
+        let numerators = self.numerators.evaluate(&monomials, bits, account);
+        // Values and inverses; no inverse for a zero.
         let products = self
             .products
             .iter()
-            .map(|powers| {
+            .map(|(powers, below)| {
                 let mut value = one.clone();
                 for &(factor, power) in powers {
                     for _ in 0..power {
                         value.mul_ref(&factors[factor]);
                     }
                 }
-                value
+                let inverse = (*below && value.size().is_some()).then(|| {
+                    let mut inverse = one.clone();
+                    inverse.div_ref(&value);
+                    inverse
+                });
+                (value, inverse)
             })
             .collect::<Vec<_>>();
         // Square roots: modulus and whether it is multiplied by i.
@@ -840,6 +970,7 @@ impl<'a> ConnectionLine<'a> {
             })
             .collect::<Vec<_>>();
         let mut values = vec![vec![None; connection.orders]; self.pattern.entries().len()];
+        let mut value = N::zero(bits);
         for (position, &place) in connection.positions.iter().zip(&self.places) {
             if place == usize::MAX {
                 continue;
@@ -847,34 +978,42 @@ impl<'a> ConnectionLine<'a> {
             let mut parts = [Watched::<N>::new(bits), Watched::<N>::new(bits)];
             for index in position.terms.clone() {
                 let (term, own) = (&connection.terms[index], &self.terms[index]);
-                if own.parts.is_empty() {
-                    continue;
-                }
-                let mut sum = Watched::<N>::new(bits);
+                let mut sum = (own.parts.len() > 1).then(|| Watched::<N>::new(bits));
                 for (variable, multiplier, numerator, complement) in &own.parts {
-                    let mut value = numerators[*numerator].clone();
+                    value.clone_from(&numerators[*numerator]);
                     if *complement != 0 {
-                        value.mul_ref(&products[*complement]);
+                        value.mul_ref(&products[*complement].0);
                     }
                     value.mul_ref(&steps[*variable]);
-                    if *multiplier != 1 {
+                    if *multiplier == -1 {
+                        value.negate();
+                    } else if *multiplier != 1 {
                         value.scale(&Rational::from(multiplier));
                     }
-                    sum.add(&value);
+                    if let Some(sum) = &mut sum {
+                        sum.add(&value);
+                    }
                 }
-                let mut value = sum.finish(bits, account);
+                if let Some(sum) = sum {
+                    value = sum.finish(bits, account);
+                } else if own.parts.is_empty() {
+                    continue;
+                }
                 if own.denominator != 0 {
-                    products[own.denominator].size()?;
-                    value.div_ref(&products[own.denominator]);
+                    value.mul_ref(products[own.denominator].1.as_ref()?);
                 }
                 let (root, turns) = &root_products[term.monomial];
                 if term.monomial != 0 {
                     value.mul_ref(root);
                 }
-                value.scale(&own.constant);
+                if own.constant == -1 {
+                    value.negate();
+                } else if own.constant != 1 {
+                    value.scale(&own.constant);
+                }
                 let turns = (turns + usize::from(term.imaginary)) % 4;
                 if turns >= 2 {
-                    value.scale(&Rational::from(-1));
+                    value.negate();
                 }
                 parts[turns % 2].add(&value);
             }
@@ -893,21 +1032,21 @@ impl<'a> ConnectionLine<'a> {
         let vanishing = self.vanishing.get_or_init(|| self.vanishing::<N>());
         let mut report = SampleReport::default();
         let mut store = |lane: usize, value: &Rational, table: &Vec<Vec<Option<[N; 2]>>>| {
+            let value = N::from_rational(value, &Rational::new(), bits);
             for (entry, orders) in table.iter().enumerate() {
                 // Horner's scheme in the parameter.
                 let mut sum = [N::zero(bits), N::zero(bits)];
                 for coefficient in orders.iter().rev() {
                     for (index, sum) in sum.iter_mut().enumerate() {
-                        if orders.len() > 1 {
-                            sum.scale(value);
+                        if orders.len() > 1 && sum.size().is_some() {
+                            sum.mul_ref(&value);
                         }
                         if let Some(coefficient) = coefficient {
                             sum.add_ref(&coefficient[index]);
                         }
                     }
                 }
-                let [real, imaginary] = &sum;
-                out.set(entry, lane, &real.combine(imaginary))?;
+                N::write(&sum[0], &sum[1], out, entry, lane)?;
             }
             Ok::<_, Error>(())
         };
