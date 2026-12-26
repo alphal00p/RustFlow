@@ -44,9 +44,12 @@ on the way, and `target_met` is true only if their sum is below the target:
   and the errors of the samples, carried to the end;
 * `inherited`: the errors of the start values, carried to the end.
 
-"Carried" means: four solutions with errors of random signs, the largest of them times
-8. These are estimates and no bounds. The factor applies in every cell, so with several
-cells the estimate is much too large. `growth` states how much the equations enlarge
+"Carried" means: four solutions with errors of random signs go through the whole way
+and take up the errors of every cell; the largest of them times 8 is stated. These are
+estimates and no bounds. If the target is missed at the end although every cell was good
+by itself, the transport is repeated once with more digits everywhere.
+
+`growth` states how much the equations enlarge
 relative errors of the start, function by function; for small functions next to large
 ones factors of `1e8` and more occur. `required_start_digits` gives the digits that the
 start values need before the transport is made.

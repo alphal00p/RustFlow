@@ -133,47 +133,140 @@ fn sign(counter: u64) -> i32 {
     }
 }
 
-#[test]
-fn stated_errors_cover_random_errors_of_start_values_and_samples() {
-    // Expected: the factor 8 on the largest of four random solves, fixed before
-    // these tests, covers the true error of every function in every case.
+/// A declared wall next to the way at which the solution is regular. It makes
+/// the planner divide the way.
+fn beside(place: Rational, distance: Rational) -> Wall {
+    Wall {
+        name: "beside".into(),
+        form: (Atom::var(parameter()) - Atom::num(place)).pow(2)
+            + Atom::num(Rational::from(&distance * &distance)),
+    }
+}
+
+/// Random relative errors 1e-22 of the start values or of the samples of 40
+/// systems; none of the 200 values may lie outside its stated error.
+fn random_errors_are_covered(in_samples: bool, divided: bool) {
     let lanes = lanes(1);
     let error = |counter| Float::with_val(BITS, 1e-22) * sign(counter) + 1u32;
-    let mut lines = Vec::new();
-    for in_samples in [false, true] {
-        let (mut violations, mut count, mut worst) = (0, 0, 0.0_f64);
-        for seed in 0..40 {
-            let system = Mixed::new(5, (q(-1, 3), q(7, 5)), seed % 5, vec![], 100 + seed as u32);
-            let source = system.faulty_source(system.walls(), move |x, _, matrix| {
-                if !in_samples {
-                    return 0;
-                }
-                let place = x.to_f64().to_bits();
-                for (index, entry) in matrix.iter_mut().flatten().enumerate() {
-                    *entry *= error(place ^ ((index as u64) << 52) ^ index as u64);
-                }
-                // 2^-73 instead of the 2^-125 of 24 + 10 digits.
-                52
-            });
-            let mut start = system.start(&source, &lanes, if in_samples { 60 } else { 22 });
-            if !in_samples {
-                for (index, value) in start.values[0].iter_mut().enumerate() {
-                    *value *= error((seed * 5 + index) as u64);
-                }
-            }
-            let plan = plan(&source, &start, &point(1), &options(20)).unwrap();
-            let result = transport(&source, &start, &plan, &RunContext::default()).unwrap();
-            let (above, functions, ratio) = compare(&system, &result.boundary, &q(1, 1));
-            violations += above;
-            count += functions;
-            worst = worst.max(ratio);
+    let (mut violations, mut count, mut worst, mut cells) = (0, 0, 0.0_f64, 0);
+    let mut samples = 0;
+    for seed in 0..40 {
+        let system = Mixed::new(5, (q(-1, 3), q(7, 5)), seed % 5, vec![], 100 + seed as u32);
+        let mut walls = system.walls();
+        if divided {
+            walls.push(beside(q(1, 2), q(1, 4)));
         }
-        println!(
-            "in samples {in_samples}: {violations} of {count} above the stated errors, largest ratio {worst:.2}"
-        );
-        lines.push((violations, count));
+        let source = system.faulty_source(walls, move |x, _, matrix| {
+            if !in_samples {
+                return 0;
+            }
+            let place = x.to_f64().to_bits();
+            for (index, entry) in matrix.iter_mut().flatten().enumerate() {
+                *entry *= error(place ^ ((index as u64) << 52) ^ index as u64);
+            }
+            // 2^-73 instead of the 2^-125 of 24 + 10 digits.
+            52
+        });
+        let mut start = system.start(&source, &lanes, if in_samples { 60 } else { 22 });
+        if !in_samples {
+            for (index, value) in start.values[0].iter_mut().enumerate() {
+                *value *= error((seed * 5 + index) as u64);
+            }
+        }
+        let plan = plan(&source, &start, &point(1), &options(20)).unwrap();
+        let result = transport(&source, &start, &plan, &RunContext::default()).unwrap();
+        let (above, functions, ratio) = compare(&system, &result.boundary, &q(1, 1));
+        violations += above;
+        count += functions;
+        worst = worst.max(ratio);
+        cells = cells.max(result.report.cells);
+        samples = samples.max(result.report.samples);
     }
-    assert_eq!(lines, [(0, 200), (0, 200)]);
+    println!(
+        "in samples {in_samples}, {cells} cells, {samples} samples: {violations} of {count} above the stated errors, largest ratio {worst:.2}"
+    );
+    assert_eq!((violations, count), (0, 200));
+    assert_eq!(cells > 1, divided);
+    // Samples that cannot become better are no reason to divide a cell: at most
+    // two passes with all points. The first version took 2126 and 5687 samples.
+    assert!(cells <= 3 && samples <= 2 * 122 * cells);
+}
+
+// Expected of the next four: the factor 8 on the largest of four random solves,
+// fixed before these tests, covers the true error of every function.
+
+#[test]
+fn stated_errors_cover_random_errors_of_start_values() {
+    random_errors_are_covered(false, false);
+}
+
+#[test]
+fn stated_errors_cover_random_errors_of_samples() {
+    random_errors_are_covered(true, false);
+}
+
+#[test]
+fn stated_errors_cover_random_errors_of_start_values_over_several_cells() {
+    random_errors_are_covered(false, true);
+}
+
+#[test]
+fn stated_errors_cover_random_errors_of_samples_over_several_cells() {
+    random_errors_are_covered(true, true);
+}
+
+/// The source and the exact start of the decaying solution of `y'' = k^2 y`.
+fn decay(k: i64, walls: Vec<Wall>) -> (SampleSource, LaneBoundary) {
+    let pattern = BlockPattern::new(2, vec![(0, 1), (1, 0)]).unwrap();
+    let source = SampleSource::new(
+        "decay",
+        pattern,
+        walls,
+        move |_: &Line, _: &LaneSet, _: &Rational, bits, out: &mut SampleValues| {
+            out.set_real(0, 0, &Float::with_val(bits, 1))?;
+            out.set_real(1, 0, &Float::with_val(bits, k * k))?;
+            Ok(SampleReport::default())
+        },
+    );
+    let start = vec![vec![
+        Complex::with_val(BITS, 1),
+        Complex::with_val(BITS, -k),
+    ]];
+    let mut start = LaneBoundary::supplied(&source, point(0), lanes(1), start, 60);
+    start.errors = vec![vec![0.0; 2]];
+    (source, start)
+}
+
+#[test]
+fn exact_input_reaches_many_digits_over_several_cells() {
+    // Expected: exact samples and start values give 32 digits, also where the
+    // other solution grows by exp(40) and the way has several cells. The first
+    // version stated defects of 2e-28 and 2e-31 here, with true errors below
+    // 1e-40: a cell did not know how much the rest of the way enlarges its
+    // error, and the factor of the estimate entered in every cell.
+    let check = |result: &LaneTransport, cells: usize| {
+        let report = &result.report;
+        println!(
+            "{} cells, {} samples, {} bits, defect {:?}",
+            report.cells, report.samples, report.working_bits, report.defect
+        );
+        assert!(report.target_met && report.cells >= cells, "{report:?}");
+    };
+    let (source, start) = decay(40, vec![beside(q(1, 2), q(1, 20))]);
+    let result = run(&source, &start, &point(1), &options(32)).unwrap();
+    check(&result, 4);
+    let exact = Complex::with_val(BITS, Float::with_val(BITS, -40).exp());
+    assert!(difference(&result.boundary.values[0][0], &exact) <= result.boundary.errors[0][0]);
+
+    let system = &systems()[3];
+    let mut walls = system.walls();
+    walls.extend([beside(q(1, 4), q(1, 50)), beside(q(3, 4), q(1, 50))]);
+    let source = system.source(walls);
+    let mut start = system.start(&source, &lanes(1), 60);
+    start.errors = vec![vec![0.0; system.n]];
+    let result = run(&source, &start, &point(1), &options(32)).unwrap();
+    check(&result, 8);
+    assert_eq!(compare(system, &result.boundary, &q(1, 1)).0, 0);
 }
 
 #[test]

@@ -650,6 +650,10 @@ pub(super) struct Problem<'a> {
     pub(super) start: &'a [Complex],
     pub(super) inherited: &'a [f64],
     pub(super) earlier: &'a [f64],
+    /// The same errors as [`Probes`] at the start.
+    pub(super) probes: &'a Probes,
+    /// Number of the cell, for signs of its own.
+    pub(super) cell: usize,
     /// Working bits.
     pub(super) bits: u32,
     /// Relative error of the samples.
@@ -670,11 +674,39 @@ pub(super) struct Solution {
     pub(super) tail: Vec<f64>,
     /// Largest modulus over the nodes, by component.
     pub(super) scale: Vec<f64>,
+    /// The probes at every node, `[(component * nodes + node) * 2 PROBES + probe]`;
+    /// dropped when the next cell has its start.
+    pub(super) probes: Probes,
     pub(super) work: Work,
 }
 
+/// Real and imaginary parts of solutions of the equations for errors of random
+/// signs, `[component * 2 PROBES + probe]`: first [`PROBES`] for the errors of
+/// the boundary, then as many for all others.
+pub(super) type Probes = [Vec<f64>; 2];
+
+/// The probes at the start of the way for errors of the boundary.
+pub(super) fn first_probes(errors: &[f64]) -> Probes {
+    let real = errors
+        .iter()
+        .enumerate()
+        .flat_map(|(component, error)| {
+            (0..2 * PROBES).map(move |probe| {
+                let seed = ((component * 2 * PROBES + probe) as u64) << 24;
+                if probe < PROBES {
+                    error * sign(seed)
+                } else {
+                    0.0
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let imaginary = vec![0.0; real.len()];
+    [real, imaginary]
+}
+
 /// Signs that do not depend on anything but their place.
-fn sign(seed: u64) -> f64 {
+pub(super) fn sign(seed: u64) -> f64 {
     let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -720,6 +752,7 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         defect: state.defect,
         tail: state.tail,
         scale: state.scale,
+        probes: state.errors,
         work: state.work,
     })
 }
@@ -732,7 +765,7 @@ struct State<'a, const K: usize, const W: usize> {
     /// Real and imaginary parts of the propagated random errors:
     /// `[(component * n + node) * 2 PROBES + probe]`, first those of the
     /// boundary, then the others.
-    errors: [Vec<f64>; 2],
+    errors: Probes,
     inherited: Vec<f64>,
     defect: Vec<f64>,
     tail: Vec<f64>,
@@ -1063,7 +1096,9 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
     }
 
     /// Carry errors of random signs through a block: those of the boundary, and
-    /// those of earlier cells, defects, samples and rounding.
+    /// those of earlier cells, defects, samples and rounding. The probes go
+    /// through all cells as solutions of the equations; the factor for errors
+    /// that add up enters the stated errors only, once and not in every cell.
     fn propagate(&mut self, block: &Block, factorisation: &Factorisation, defects: &[f64]) {
         const COUNT: usize = 2 * PROBES;
         let problem = self.problem;
@@ -1071,16 +1106,12 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         let (n, m) = (grid.len(), block.components.len());
         let size = factorisation.size;
         let rounding = scaled(1.0, 2 - problem.bits as i32);
+        let own_signs = (problem.cell as u64) << 48;
         let mut right = [vec![0.0; size * COUNT], vec![0.0; size * COUNT]];
         for (c, &component) in block.components.iter().enumerate() {
-            for probe in 0..COUNT {
-                let error = if probe < PROBES {
-                    problem.inherited[component]
-                } else {
-                    problem.earlier[component]
-                };
-                let seed = ((component * COUNT + probe) as u64) << 24;
-                self.errors[0][component * n * COUNT + probe] = error * sign(seed);
+            for (errors, start) in self.errors.iter_mut().zip(problem.probes) {
+                errors[component * n * COUNT..][..COUNT]
+                    .copy_from_slice(&start[component * COUNT..][..COUNT]);
             }
             self.inherited[component * n] = problem.inherited[component];
             self.defect[component * n] = problem.earlier[component];
@@ -1096,9 +1127,11 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                     let mut value = -coupling * self.errors[0][component * n * COUNT + probe];
                     if probe >= PROBES {
                         let seed = (((component * COUNT + probe) as u64) << 24) | i as u64;
-                        value += own * sign(seed);
+                        value += own * sign(seed ^ own_signs);
                     }
                     right[0][row * COUNT + probe] = value;
+                    right[1][row * COUNT + probe] =
+                        -coupling * self.errors[1][component * n * COUNT + probe];
                 }
             }
         }
@@ -1141,7 +1174,8 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 let row = (i - 1) * m + c;
                 for probe in PROBES..COUNT {
                     let seed = ((row * COUNT + probe) as u64) | (1 << 60);
-                    right[0][row * COUNT + probe] += error * problem.sample_error * sign(seed);
+                    right[0][row * COUNT + probe] +=
+                        error * problem.sample_error * sign(seed ^ own_signs);
                 }
             }
         }

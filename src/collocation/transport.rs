@@ -2,7 +2,9 @@
 use super::arithmetic::{Words, dispatch, words_for};
 use super::grid::{Cell, Grid};
 use super::planner::{CollocationPlan, PlannedCell, cell_points, first_points, halves};
-use super::solver::{Check, Layout, Problem, Solution, Work, solve};
+use super::solver::{
+    Check, Layout, PROBES, Probes, Problem, Solution, Work, first_probes, sign, solve,
+};
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Rational};
@@ -153,6 +155,48 @@ impl SolvedCell {
     }
 }
 
+impl SolvedCell {
+    /// The start of the next cell. The probes are taken out of the solution.
+    fn end(&mut self) -> Start {
+        const COUNT: usize = 2 * PROBES;
+        let to = self.cell.to.clone();
+        let points = self.at(&to);
+        let n = self.nodes.len();
+        // The end is a node, unless the matrix has a pole there.
+        let weights = match self.nodes.iter().position(|node| *node == to) {
+            Some(end) => (0..n).map(|j| f64::from(u8::from(j == end))).collect(),
+            None => {
+                let grid = Grid::new(&self.cell, &self.nodes, self.words);
+                let (weights, _) = grid.between(&self.cell, &to);
+                weights.iter().map(|w| w.to_f64()).collect::<Vec<_>>()
+            }
+        };
+        self.lanes
+            .iter_mut()
+            .zip(points)
+            .map(|(lane, point)| {
+                let nodes = std::mem::take(&mut lane.probes);
+                let mut probes = nodes.map(|errors| {
+                    (0..lane.tail.len() * COUNT)
+                        .map(|index| {
+                            let (component, probe) = (index / COUNT, index % COUNT);
+                            let along = errors[component * n * COUNT + probe..].iter();
+                            let along = along.step_by(COUNT).zip(&weights);
+                            along.map(|(error, weight)| error * weight).sum()
+                        })
+                        .collect::<Vec<f64>>()
+                });
+                for (index, error) in probes[0].iter_mut().enumerate() {
+                    if index % COUNT >= PROBES {
+                        *error += lane.tail[index / COUNT] * sign((index as u64) << 24);
+                    }
+                }
+                StartLane { point, probes }
+            })
+            .collect()
+    }
+}
+
 impl LineSolution {
     /// Values and errors at any point `0 <= x <= 1` of the line, without another
     /// sample of the matrix.
@@ -190,8 +234,14 @@ impl LineSolution {
     }
 }
 
-/// Start values of a cell with both kinds of errors, by lane.
-type Start = Vec<Point>;
+/// Start values of a cell with their errors.
+struct StartLane {
+    point: Point,
+    probes: Probes,
+}
+
+/// The start of a cell, by lane.
+type Start = Vec<StartLane>;
 
 /// Everything that stays the same for all cells.
 struct Run<'a> {
@@ -203,6 +253,9 @@ struct Run<'a> {
     bits: u32,
     /// Factorise in long arithmetic from the start.
     long: bool,
+    /// Digits by which the cells have to be better than the target, because
+    /// the equations enlarge their errors on the rest of the way.
+    reserve: f64,
     samples: usize,
     lost_bits: u32,
 }
@@ -347,6 +400,7 @@ impl Run<'_> {
     /// Solve one cell, with more points until the errors are below the target.
     fn cell(
         &mut self,
+        number: usize,
         planned: &PlannedCell,
         start: &Start,
         scales: &[Vec<f64>],
@@ -362,9 +416,11 @@ impl Run<'_> {
             ));
         }
         let may_split = may_split && self.connection.points().is_none();
-        let target = 10_f64.powi(-(options.digits as i32));
+        let whole = 10_f64.powi(-(options.digits as i32));
+        let target = whole * 10_f64.powf(-self.reserve);
         let mut samples: Vec<SampleValues> = Vec::new();
-        let mut count = planned.points.min(largest);
+        let more = (self.reserve / planned.rate).ceil() as usize;
+        let mut count = (planned.points + more).min(largest);
         let mut previous: Option<Quality> = None;
         loop {
             self.context.cancellation.check()?;
@@ -378,7 +434,7 @@ impl Run<'_> {
             }
             let mut nodes = vec![cell.from.clone()];
             nodes.extend_from_slice(&points[..count]);
-            let solutions = self.solve(cell, &nodes, &points[count..], &samples, start)?;
+            let solutions = self.solve(number, cell, &nodes, &points[count..], &samples, start)?;
             let quality = self.quality(&solutions, scales);
             let rate = (-quality.tail.log10() / count as f64).clamp(0.0, 9.9);
             let solved = |solutions| {
@@ -395,10 +451,14 @@ impl Run<'_> {
             if quality.own <= 0.5 * target || quality.hidden {
                 return solved(solutions);
             }
-            // The polynomials have converged: more points do not help against
-            // rounding, sample errors and errors of earlier cells.
+            // The polynomials have converged: neither more points nor shorter
+            // cells help against rounding, sample errors and errors of earlier
+            // cells.
+            let falling = previous.is_none_or(|before| quality.tail <= 0.3 * before.tail);
+            let converged = quality.tail <= if falling { 0.01 * whole } else { whole };
+            let may_split = may_split && !converged;
             let stuck = previous.is_some_and(|before| quality.own > 0.3 * before.own);
-            if quality.tail <= 0.01 * target && stuck {
+            if converged && stuck {
                 return solved(solutions);
             }
             let missing = (quality.own / (0.3 * target)).log10().clamp(0.0, 1000.0);
@@ -408,7 +468,7 @@ impl Run<'_> {
                 if may_split {
                     return Ok(Outcome::Split);
                 }
-                if quality.tail <= target {
+                if quality.tail <= whole {
                     return solved(solutions);
                 }
                 return Err(Error::Accuracy(format!(
@@ -424,6 +484,7 @@ impl Run<'_> {
 
     fn solve(
         &self,
+        number: usize,
         cell: &Cell,
         nodes: &[Rational],
         after: &[Rational],
@@ -468,9 +529,11 @@ impl Run<'_> {
                 checks: &checks,
                 lane,
                 lanes,
-                start: &start[lane].values,
-                inherited: &start[lane].inherited,
-                earlier: &start[lane].defect,
+                start: &start[lane].point.values,
+                inherited: &start[lane].point.inherited,
+                earlier: &start[lane].point.defect,
+                probes: &start[lane].probes,
+                cell: number,
                 bits: self.bits,
                 sample_error: super::arithmetic::scaled(
                     1.0,
@@ -531,9 +594,10 @@ fn validate(
 /// happen is refused with [`Error::Accuracy`], or the report states
 /// `target_met: false` if only the start values or the arithmetic are too poor.
 ///
-/// Errors of the samples and of the rounding grow on the way like those of the
-/// start values. Where `guard_digits` turn out to be too few for that, the whole
-/// transport is repeated once with as many more as were missing, if the supplier
+/// Errors of the samples, of the rounding and of the polynomials of one cell grow
+/// on the rest of the way like those of the start values. Where they miss the
+/// target at the end, the whole transport is repeated once with as many more
+/// digits in the arithmetic and in every cell as were missing, if the supplier
 /// can give them.
 ///
 /// The result is the same, bit by bit, for every number of threads.
@@ -543,11 +607,11 @@ pub fn transport(
     plan: &CollocationPlan,
     context: &RunContext,
 ) -> Result<LaneTransport> {
-    let first = transport_with(source, start, plan, context, false)?;
+    let first = transport_with(source, start, plan, context, false, 0.0)?;
     let digits = plan.options.digits as i32;
     let largest = |errors: &[f64]| errors.iter().copied().fold(0.0, worse);
-    // The polynomials have converged, or the transport would have been refused:
-    // what is left of the defects comes from the arithmetic and the samples.
+    // Every cell was good by itself, or the transport would have been refused:
+    // what is missing at the end is the growth on the way.
     let missing = largest(&first.report.defect).log10() + f64::from(digits);
     if first.report.target_met
         || !(-1.0..100.0).contains(&missing)
@@ -560,7 +624,14 @@ pub fn transport(
     if longer.options.validate().is_err() {
         return Ok(first);
     }
-    match transport_with(source, start, &longer, context, false) {
+    match transport_with(
+        source,
+        start,
+        &longer,
+        context,
+        false,
+        missing.max(0.0) + 1.0,
+    ) {
         Ok(mut second) => {
             second.report.samples += first.report.samples;
             Ok(second)
@@ -603,6 +674,7 @@ pub(super) fn transport_with(
     plan: &CollocationPlan,
     context: &RunContext,
     long: bool,
+    reserve: f64,
 ) -> Result<LaneTransport> {
     validate(source, start, plan)?;
     let options = &plan.options;
@@ -621,6 +693,7 @@ pub(super) fn transport_with(
         words: words_for(bits).expect("validated with the options"),
         bits,
         long,
+        reserve,
         samples: 0,
         lost_bits: 0,
     };
@@ -628,10 +701,13 @@ pub(super) fn transport_with(
         .values
         .iter()
         .zip(&start.errors)
-        .map(|(values, errors)| Point {
-            values: values.clone(),
-            inherited: errors.clone(),
-            defect: vec![0.0; errors.len()],
+        .map(|(values, errors)| StartLane {
+            point: Point {
+                values: values.clone(),
+                inherited: errors.clone(),
+                defect: vec![0.0; errors.len()],
+            },
+            probes: first_probes(errors),
         })
         .collect::<Vec<_>>();
     let mut scales = start
@@ -645,7 +721,7 @@ pub(super) fn transport_with(
     let mut work = Work::default();
     while let Some(planned) = waiting.pop() {
         let may_split = cells.len() + waiting.len() + 2 <= options.max_cells;
-        match run.cell(&planned, &state, &scales, may_split)? {
+        match run.cell(cells.len(), &planned, &state, &scales, may_split)? {
             Outcome::Split => {
                 let [first, second] = halves(&planned.cell, &plan.zeros).map(|(cell, rate)| {
                     let points = first_points(rate, options);
@@ -653,9 +729,9 @@ pub(super) fn transport_with(
                 });
                 waiting.extend([second, first]);
             }
-            Outcome::Solved(cell, rate) => {
+            Outcome::Solved(mut cell, rate) => {
                 slowest = slowest.min(rate);
-                state = cell.at(&cell.cell.to);
+                state = cell.end();
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {
                     work.corrections = work.corrections.max(lane.work.corrections);
                     work.long_blocks += lane.work.long_blocks;
@@ -685,7 +761,7 @@ pub(super) fn transport_with(
         target_met: true,
     };
     let target = 10_f64.powi(-(options.digits as i32));
-    for ((point, lane), scales) in state.iter().zip(&last.lanes).zip(&scales) {
+    for ((StartLane { point, .. }, lane), scales) in state.iter().zip(&last.lanes).zip(&scales) {
         let scales = judged(scales, run.resolution());
         for (c, &scale) in scales.iter().enumerate() {
             let tail = ratio(lane.tail[c], scale);
