@@ -9,7 +9,7 @@ use crate::patch_kernel::{RationalSystem, scalar::KernelScalar};
 use crate::{Error, Result, RunContext};
 use rug::{Assign, Complex, Float, Integer, Rational};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use symbolica::poly::factor::Factorize;
 use symbolica::prelude::{Atom, AtomCore, PolyVariable, Q, Symbol, Z, symbol};
 
@@ -18,6 +18,8 @@ use symbolica::prelude::{Atom, AtomCore, PolyVariable, Q, Symbol, Z, symbol};
 const MARGIN: u32 = 40;
 /// Bits beyond the request that decide that a sum of cancelling terms is zero.
 const RESOLUTION: u32 = 1 << 12;
+/// Bits at which the sums that vanish on a whole line are found.
+const VANISHING: u32 = 640;
 
 /// Real or complex numbers of the evaluations.
 trait Number: KernelScalar {
@@ -63,6 +65,19 @@ impl Number for Complex {
     }
 }
 
+/// The sums of one evaluation, in their order.
+#[derive(Default)]
+struct Account<'a> {
+    /// Which sums are known to vanish.
+    vanishing: &'a [bool],
+    /// Whether complete cancellation means zero.
+    decide: bool,
+    /// Largest number of cancelled bits.
+    lost: u32,
+    /// Which sums cancelled completely.
+    cancelled: Vec<bool>,
+}
+
 /// A sum with the size of its largest term, which gives the bits that
 /// cancellations cost.
 struct Watched<N> {
@@ -87,35 +102,48 @@ impl<N: Number> Watched<N> {
         self.sum.add_ref(term);
     }
 
-    /// The sum; `lost` becomes the largest number of cancelled bits. A sum that
-    /// cancels to the resolution of `bits` is zero if `decide`.
-    fn finish(mut self, bits: u32, decide: bool, lost: &mut u32) -> N {
+    /// The sum. One that cancels to the resolution of `bits` is zero if the
+    /// account decides so.
+    fn finish(mut self, bits: u32, account: &mut Account<'_>) -> N {
+        let index = account.cancelled.len();
+        account.cancelled.push(false);
+        if account.vanishing.get(index) == Some(&true) {
+            self.sum.set_zero();
+            return self.sum;
+        }
         if let Some(largest) = self.largest {
             let cancelled = match self.sum.size() {
                 Some(size) => largest.saturating_sub(size).max(0) as u32,
                 None => bits,
             };
-            if decide && cancelled + 16 >= bits {
+            account.cancelled[index] = cancelled + 16 >= bits;
+            if account.decide && account.cancelled[index] {
                 self.sum.set_zero();
             } else {
-                *lost = (*lost).max(cancelled);
+                account.lost = account.lost.max(cancelled);
             }
         }
         self.sum
     }
 }
 
-/// Repeat `evaluate(bits, decide, lost)` with more bits until cancellations
+/// Repeat `evaluate(bits, account)` with more bits until cancellations
 /// leave `bits` good ones. `None` stands for a pole.
 fn resolved<T>(
     bits: u32,
-    evaluate: impl Fn(u32, bool, &mut u32) -> Option<T>,
+    vanishing: &[bool],
+    evaluate: impl Fn(u32, &mut Account<'_>) -> Option<T>,
 ) -> (Option<T>, SampleReport) {
     let mut working = bits + MARGIN;
     loop {
         let decide = working > bits + RESOLUTION;
-        let mut lost = 0;
-        let result = evaluate(working, decide, &mut lost);
+        let mut account = Account {
+            vanishing,
+            decide,
+            ..Default::default()
+        };
+        let result = evaluate(working, &mut account);
+        let lost = account.lost;
         let needed = bits + lost + 8;
         if needed <= working || decide {
             let report = SampleReport {
@@ -416,8 +444,7 @@ impl<'a> RationalLine<'a> {
         &self,
         x: &Rational,
         bits: u32,
-        decide: bool,
-        lost: &mut u32,
+        account: &mut Account<'_>,
     ) -> Option<Vec<Vec<N>>> {
         let part = |a: &Rational, b: &Rational| Rational::from(b * x) + a;
         let at = N::from_rational(
@@ -444,7 +471,7 @@ impl<'a> RationalLine<'a> {
                         sum.see(&scratch);
                     }
                 }
-                values.push(sum.finish(bits, decide, lost));
+                values.push(sum.finish(bits, account));
             }
             result.push(
                 system
@@ -470,8 +497,8 @@ impl<'a> RationalLine<'a> {
         bits: u32,
         out: &mut SampleValues,
     ) -> Result<SampleReport> {
-        let (values, report) = resolved(bits, |bits, decide, lost| {
-            self.evaluate::<N>(x, bits, decide, lost)
+        let (values, report) = resolved(bits, &[], |bits, account| {
+            self.evaluate::<N>(x, bits, account)
         });
         let Some(values) = values else {
             return Ok(report);
@@ -516,6 +543,8 @@ struct ConnectionLine<'a> {
     /// Entry of the pattern of every position.
     places: Vec<usize>,
     terms: Vec<LineTerm>,
+    /// Which sums of an evaluation vanish on the whole line.
+    vanishing: OnceLock<Vec<bool>>,
 }
 
 struct LineTerm {
@@ -665,7 +694,37 @@ impl<'a> ConnectionLine<'a> {
                 .collect(),
             terms,
             connection,
+            vanishing: OnceLock::new(),
         })
+    }
+
+    /// The sums that cancel completely at two points without a meaning, for all
+    /// lanes: without this knowledge every sample would look for their digits.
+    /// Empty if one of the points is a pole.
+    fn vanishing<N: Number>(&self) -> Vec<bool> {
+        let none = [Rational::new()];
+        let lanes = if self.inside { &self.lanes[..] } else { &none };
+        let mut result: Option<Vec<bool>> = None;
+        for x in [(271_829, 1_000_003), (577_217, 1_000_033)] {
+            for lane in lanes {
+                let mut account = Account::default();
+                if self
+                    .evaluate::<N>(&Rational::from(x), lane, VANISHING, &mut account)
+                    .is_none()
+                {
+                    return Vec::new();
+                }
+                match &mut result {
+                    None => result = Some(account.cancelled),
+                    Some(all) => {
+                        for (all, one) in all.iter_mut().zip(account.cancelled) {
+                            *all &= one;
+                        }
+                    }
+                }
+            }
+        }
+        result.unwrap_or_default()
     }
 
     /// `values[entry][order]`, real and imaginary part, at one point and for
@@ -675,8 +734,7 @@ impl<'a> ConnectionLine<'a> {
         x: &Rational,
         lane: &Rational,
         bits: u32,
-        decide: bool,
-        lost: &mut u32,
+        account: &mut Account<'_>,
     ) -> Option<Vec<Vec<Option<[N; 2]>>>> {
         let connection = self.connection;
         let zero = Rational::new();
@@ -709,24 +767,24 @@ impl<'a> ConnectionLine<'a> {
             monomials.push(value);
         }
         let mut scratch = N::zero(bits);
-        let mut polynomial = |terms: &[(u32, Integer)], lost: &mut u32| {
+        let mut polynomial = |terms: &[(u32, Integer)], account: &mut Account<'_>| {
             let mut sum = Watched::<N>::new(bits);
             for (monomial, coefficient) in terms {
                 sum.sum
                     .add_multiple(&monomials[*monomial as usize], coefficient, &mut scratch);
                 sum.see(&scratch);
             }
-            sum.finish(bits, decide, lost)
+            sum.finish(bits, account)
         };
         let factors = self
             .factors
             .iter()
-            .map(|terms| polynomial(terms, lost))
+            .map(|terms| polynomial(terms, account))
             .collect::<Vec<_>>();
         let numerators = self
             .numerators
             .iter()
-            .map(|terms| polynomial(terms, lost))
+            .map(|terms| polynomial(terms, account))
             .collect::<Vec<_>>();
         let products = self
             .products
@@ -804,7 +862,7 @@ impl<'a> ConnectionLine<'a> {
                     }
                     sum.add(&value);
                 }
-                let mut value = sum.finish(bits, decide, lost);
+                let mut value = sum.finish(bits, account);
                 if own.denominator != 0 {
                     products[own.denominator].size()?;
                     value.div_ref(&products[own.denominator]);
@@ -820,7 +878,7 @@ impl<'a> ConnectionLine<'a> {
                 }
                 parts[turns % 2].add(&value);
             }
-            let [real, imaginary] = parts.map(|part| part.finish(bits, decide, lost));
+            let [real, imaginary] = parts.map(|part| part.finish(bits, account));
             values[place][position.order] = Some([real, imaginary]);
         }
         Some(values)
@@ -832,6 +890,7 @@ impl<'a> ConnectionLine<'a> {
         bits: u32,
         out: &mut SampleValues,
     ) -> Result<SampleReport> {
+        let vanishing = self.vanishing.get_or_init(|| self.vanishing::<N>());
         let mut report = SampleReport::default();
         let mut store = |lane: usize, value: &Rational, table: &Vec<Vec<Option<[N; 2]>>>| {
             for (entry, orders) in table.iter().enumerate() {
@@ -854,8 +913,8 @@ impl<'a> ConnectionLine<'a> {
         };
         if self.inside {
             for (lane, value) in self.lanes.iter().enumerate() {
-                let (table, one) = resolved(bits, |bits, decide, lost| {
-                    self.evaluate::<N>(x, value, bits, decide, lost)
+                let (table, one) = resolved(bits, vanishing, |bits, account| {
+                    self.evaluate::<N>(x, value, bits, account)
                 });
                 let Some(table) = table else {
                     return Ok(one);
@@ -864,8 +923,8 @@ impl<'a> ConnectionLine<'a> {
                 store(lane, value, &table)?;
             }
         } else {
-            let (table, one) = resolved(bits, |bits, decide, lost| {
-                self.evaluate::<N>(x, &Rational::new(), bits, decide, lost)
+            let (table, one) = resolved(bits, vanishing, |bits, account| {
+                self.evaluate::<N>(x, &Rational::new(), bits, account)
             });
             report = one;
             let Some(table) = table else {

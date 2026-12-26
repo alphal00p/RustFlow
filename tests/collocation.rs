@@ -1,0 +1,748 @@
+//! Collocation transport: exact solutions, planted faults and other engines.
+#![cfg(feature = "native")]
+#[path = "common/collocation.rs"]
+mod common;
+use common::*;
+use rug::{Complex, Float, Rational};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use symbolica::prelude::*;
+use symbolica_amflow::algebraic::{AlgebraicKinematicSystem, SquareRoot};
+use symbolica_amflow::collocation::*;
+use symbolica_amflow::kinematics::KinematicSystem;
+use symbolica_amflow::patch_kernel::{
+    PatchSpec, PlannedPath, RationalSystem, Transport, TransportConfig, TransportOutcome,
+};
+use symbolica_amflow::{Error, RunContext};
+
+/// The systems of the tests: 0, 12, 36 and 52 false poles, those of the last at
+/// distances down to 0.01 from the way.
+fn systems() -> Vec<Mixed> {
+    let far = || (q(-1, 2), q(13, 5));
+    let near = |r: i64| (q(r, 10), q(1, 100));
+    vec![
+        Mixed::new(6, far(), 0, vec![], 1),
+        Mixed::new(6, far(), 2, vec![], 2),
+        Mixed::new(6, far(), 6, vec![], 3),
+        Mixed::new(4, far(), 11, vec![near(3), near(5), near(8), near(9)], 4),
+    ]
+}
+
+/// `(violations, functions, largest true / stated error)` against the exact
+/// solution at `x`.
+fn compare(system: &Mixed, result: &LaneBoundary, x: &Rational) -> (usize, usize, f64) {
+    let (mut violations, mut count, mut worst) = (0, 0, 0.0_f64);
+    for (lane, value) in result.lanes.values.iter().enumerate() {
+        for (c, exact) in system.exact(x, value).iter().enumerate() {
+            let error = difference(&result.values[lane][c], exact);
+            violations += usize::from(error > result.errors[lane][c]);
+            worst = worst.max(error / result.errors[lane][c]);
+            count += 1;
+        }
+    }
+    (violations, count, worst)
+}
+
+#[test]
+fn false_poles_do_not_limit_the_transport() {
+    // Expected: the target is met, no true error above the stated one.
+    let lanes = lanes(3);
+    for system in systems() {
+        let source = system.source(system.walls());
+        let start = system.start(&source, &lanes, 60);
+        let result = run(&source, &start, &point(1), &options(24)).unwrap();
+        let (violations, count, worst) = compare(&system, &result.boundary, &q(1, 1));
+        let report = &result.report;
+        println!(
+            "{} false poles: {} samples, {:.2} digits per point, {} corrections, true/stated {worst:.1e}, met {}",
+            system.poles(),
+            report.samples,
+            report.digits_per_point,
+            report.corrections,
+            report.target_met
+        );
+        assert!(report.target_met, "{report:?}");
+        assert_eq!((violations, count), (0, 3 * system.n));
+        for (lane, scales) in system.scales(&lanes).iter().enumerate() {
+            let exact = system.exact(&q(1, 1), &lanes.values[lane]);
+            for ((value, exact), scale) in
+                result.boundary.values[lane].iter().zip(&exact).zip(scales)
+            {
+                assert!(difference(value, exact) <= 1e-24 * scale);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_false_pole_on_the_way_is_harmless_also_at_a_node() {
+    // Expected: as without it, with the node moved a little.
+    let ends = (q(-1, 2), q(13, 5));
+    let regular = Mixed::new(4, ends.clone(), 1, vec![], 5);
+    let source = regular.source(regular.walls());
+    let start = regular.start(&source, &lanes(1), 60);
+    let node = plan(&source, &start, &point(1), &options(20))
+        .unwrap()
+        .points(0)[3]
+        .clone();
+    assert!(node > 0 && node < 1);
+    let system = Mixed::new(4, ends, 1, vec![(node.clone(), Rational::new())], 5);
+    assert!(system.matrix(&node, &q(1, 101)).is_none());
+    let source = system.source(system.walls());
+    let start = system.start(&source, &lanes(1), 60);
+    let plan = plan(&source, &start, &point(1), &options(20)).unwrap();
+    assert!(plan.points(0).contains(&node));
+    let result = transport(&source, &start, &plan, &RunContext::default()).unwrap();
+    assert!(result.report.target_met, "{:?}", result.report);
+    assert_eq!(compare(&system, &result.boundary, &q(1, 1)).0, 0);
+}
+
+#[test]
+fn events_inside_the_line_come_from_the_same_solution() {
+    let lanes = lanes(2);
+    let system = &systems()[2];
+    let source = system.source(system.walls());
+    let start = system.start(&source, &lanes, 60);
+    let result = run(&source, &start, &point(1), &options(24)).unwrap();
+    let mut violations = 0;
+    for k in 0..=40 {
+        let x = q(k, 40);
+        let inside = result.solution.at(&x).unwrap();
+        assert_eq!(inside.point, point(x.clone()));
+        violations += compare(system, &inside, &x).0;
+        for (lane, scales) in system.scales(&lanes).iter().enumerate() {
+            let exact = system.exact(&x, &lanes.values[lane]);
+            for ((value, exact), scale) in inside.values[lane].iter().zip(&exact).zip(scales) {
+                assert!(difference(value, exact) <= 1e-22 * scale, "x = {x}");
+            }
+        }
+    }
+    assert_eq!(violations, 0);
+    assert!(result.solution.at(&q(41, 40)).is_err());
+}
+
+/// A deterministic sign, from a counter.
+fn sign(counter: u64) -> i32 {
+    let mixed = (counter + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = (mixed ^ (mixed >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    if (mixed ^ (mixed >> 32)) & 1 == 0 {
+        1
+    } else {
+        -1
+    }
+}
+
+#[test]
+fn stated_errors_cover_random_errors_of_start_values_and_samples() {
+    // Expected: the factor 8 on the largest of four random solves, fixed before
+    // these tests, covers the true error of every function in every case.
+    let lanes = lanes(1);
+    let error = |counter| Float::with_val(BITS, 1e-22) * sign(counter) + 1u32;
+    let mut lines = Vec::new();
+    for in_samples in [false, true] {
+        let (mut violations, mut count, mut worst) = (0, 0, 0.0_f64);
+        for seed in 0..40 {
+            let system = Mixed::new(5, (q(-1, 3), q(7, 5)), seed % 5, vec![], 100 + seed as u32);
+            let source = system.faulty_source(system.walls(), move |x, _, matrix| {
+                if !in_samples {
+                    return 0;
+                }
+                let place = x.to_f64().to_bits();
+                for (index, entry) in matrix.iter_mut().flatten().enumerate() {
+                    *entry *= error(place ^ ((index as u64) << 52) ^ index as u64);
+                }
+                // 2^-73 instead of the 2^-125 of 24 + 10 digits.
+                52
+            });
+            let mut start = system.start(&source, &lanes, if in_samples { 60 } else { 22 });
+            if !in_samples {
+                for (index, value) in start.values[0].iter_mut().enumerate() {
+                    *value *= error((seed * 5 + index) as u64);
+                }
+            }
+            let plan = plan(&source, &start, &point(1), &options(20)).unwrap();
+            let result = transport(&source, &start, &plan, &RunContext::default()).unwrap();
+            let (above, functions, ratio) = compare(&system, &result.boundary, &q(1, 1));
+            violations += above;
+            count += functions;
+            worst = worst.max(ratio);
+        }
+        println!(
+            "in samples {in_samples}: {violations} of {count} above the stated errors, largest ratio {worst:.2}"
+        );
+        lines.push((violations, count));
+    }
+    assert_eq!(lines, [(0, 200), (0, 200)]);
+}
+
+#[test]
+fn too_few_guard_digits_are_replaced() {
+    // Expected: without guard digits the growth of the rounding errors costs the
+    // target; the repetition with longer numbers meets it.
+    let system = &systems()[3];
+    let source = system.source(system.walls());
+    let start = system.start(&source, &lanes(1), 60);
+    let options = CollocationOptions {
+        guard_digits: 0,
+        ..options(24)
+    };
+    let result = run(&source, &start, &point(1), &options).unwrap();
+    println!("{} bits", result.report.working_bits);
+    assert!(result.report.target_met);
+    assert_eq!(result.report.growth.len(), system.n);
+    assert_eq!(compare(system, &result.boundary, &q(1, 1)).0, 0);
+}
+
+#[test]
+fn a_small_solution_next_to_a_growing_one_needs_long_factors() {
+    // y_1' = y_2, y_2' = 1600 y_1 with y_1 = exp(-40 x); the other solution grows
+    // by exp(40) = 2e17. Expected: binary64 factors do not suffice, the long ones
+    // do, and the growth is reported.
+    let pattern = BlockPattern::new(2, vec![(0, 1), (1, 0)]).unwrap();
+    let source = SampleSource::new(
+        "decay",
+        pattern,
+        vec![],
+        |_: &Line, _: &LaneSet, _: &Rational, bits, out: &mut SampleValues| {
+            out.set_real(0, 0, &Float::with_val(bits, 1))?;
+            out.set_real(1, 0, &Float::with_val(bits, 1600))?;
+            Ok(SampleReport::default())
+        },
+    );
+    let start = vec![vec![
+        Complex::with_val(BITS, 1),
+        Complex::with_val(BITS, -40),
+    ]];
+    let start = LaneBoundary::supplied(&source, point(0), lanes(1), start, 60);
+    let options = CollocationOptions {
+        guard_digits: 30,
+        max_cells: 1,
+        ..options(20)
+    };
+    let result = run(&source, &start, &point(1), &options).unwrap();
+    let report = &result.report;
+    println!("{report:?}");
+    assert!(report.target_met && report.long_blocks > 0);
+    assert!(
+        report
+            .growth
+            .iter()
+            .all(|growth| (1e16..1e20).contains(growth))
+    );
+    let exact = Complex::with_val(BITS, Float::with_val(BITS, -40).exp());
+    let error = difference(&result.boundary.values[0][0], &exact);
+    assert!(error <= result.boundary.errors[0][0] && error < 1e-20);
+}
+
+#[test]
+fn the_digits_of_the_start_are_known_in_advance() {
+    let system = &systems()[1];
+    let source = system.source(system.walls());
+    let start = system.start(&source, &lanes(1), 60);
+    let plan = plan(&source, &start, &point(1), &options(24)).unwrap();
+    let context = RunContext::default();
+    let early = required_start_digits(&source, &start, &plan, &context).unwrap();
+    let late = transport(&source, &start, &plan, &context)
+        .unwrap()
+        .report
+        .start_digits;
+    assert!((early - late.unwrap()).abs() < 0.7, "{early} {late:?}");
+}
+
+/// `Y = (1, 1 + 1e-12 w)` with `w = ((x - 2/5)^2 + d^2)^(1/4)`: a true branch
+/// point of the size `1e-12` at the distance `d` from the way.
+fn small_branch_point(distance: Rational) -> (SampleSource, LaneBoundary, Complex) {
+    let square = |x: &Rational| {
+        let u = Rational::from(x - q(2, 5));
+        Rational::from(&u * &u) + Rational::from(&distance * &distance)
+    };
+    let value = |x: Rational| {
+        let w = Float::with_val(BITS, square(&x)).sqrt().sqrt();
+        Complex::with_val(BITS, w * Float::with_val(BITS, 1e-12) + 1u32)
+    };
+    let (first, last) = (value(Rational::new()), value(q(1, 1)));
+    let d = distance.clone();
+    let pattern = BlockPattern::new(2, vec![(1, 0), (1, 1)]).unwrap();
+    let source = SampleSource::new(
+        "small branch point",
+        pattern,
+        vec![],
+        move |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
+            let u = Rational::from(x - q(2, 5));
+            let r = Rational::from(&u * &u) + Rational::from(&d * &d);
+            if r == 0 {
+                return Ok(SampleReport {
+                    pole: true,
+                    ..Default::default()
+                });
+            }
+            let slope = Float::with_val(bits, u / (r * 2));
+            out.set_real(1, 0, &slope)?;
+            out.set_real(0, 0, &-slope)?;
+            Ok(SampleReport::default())
+        },
+    );
+    let one = Complex::with_val(BITS, 1);
+    let start = LaneBoundary::supplied(&source, point(0), lanes(1), vec![vec![one, first]], 60);
+    (source, start, last)
+}
+
+#[test]
+fn a_small_true_branch_point_on_the_way_is_refused() {
+    // Expected: no convergence and a refusal, whatever the number of cells.
+    let (source, start, _) = small_branch_point(Rational::new());
+    for max_cells in [1, 16] {
+        let options = CollocationOptions {
+            max_cells,
+            ..options(20)
+        };
+        let error = run(&source, &start, &point(1), &options).unwrap_err();
+        assert!(matches!(error, Error::Accuracy(_)), "{error}");
+    }
+    // Below its size there is nothing to see.
+    let result = run(&source, &start, &point(1), &options(8)).unwrap();
+    assert!(result.report.target_met);
+}
+
+#[test]
+fn a_true_branch_point_next_to_the_way_is_refused_or_resolved() {
+    // Expected: without a division of the way a refusal; with it the target may
+    // be met, but then the value must be right.
+    for distance in [q(1, 1000), q(1, 30)] {
+        let (source, start, last) = small_branch_point(distance);
+        for max_cells in [1, 16] {
+            let options = CollocationOptions {
+                max_cells,
+                ..options(20)
+            };
+            match run(&source, &start, &point(1), &options) {
+                Err(Error::Accuracy(_)) => {}
+                Err(error) => panic!("{error}"),
+                Ok(result) => {
+                    let error = difference(&result.boundary.values[0][1], &last);
+                    println!(
+                        "{max_cells} cells allowed, {} used: {error:.1e}",
+                        result.report.cells
+                    );
+                    assert!(error <= result.boundary.errors[0][1]);
+                    assert!(!result.report.target_met || error < 1e-20);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wall_on_the_way_is_refused_by_name_and_without_it_by_convergence() {
+    let system = Mixed::new(3, (q(-1, 2), q(13, 5)), 1, vec![], 6);
+    let source = system.source(system.walls());
+    let start = system.start(&source, &lanes(1), 60);
+    for target in [q(3, 1), q(13, 5)] {
+        let error = plan(&source, &start, &point(target), &options(20)).unwrap_err();
+        assert!(error.to_string().contains("wall b"), "{error}");
+    }
+    let blind = system.source(vec![]);
+    let error = run(&blind, &start, &point(3), &options(20)).unwrap_err();
+    assert!(matches!(error, Error::Accuracy(_)), "{error}");
+}
+
+#[test]
+fn one_wrong_entry_at_one_point_is_covered_by_the_stated_error() {
+    // Expected: a change by 1e-15 at the end, which every plan uses, is never
+    // hidden: the way is refused, or the stated error covers the change.
+    let system = &systems()[1];
+    let good = system.source(system.walls());
+    let start = system.start(&good, &lanes(1), 60);
+    for place in [
+        q(1, 1),
+        plan(&good, &start, &point(1), &options(20))
+            .unwrap()
+            .points(0)[7]
+            .clone(),
+    ] {
+        let bad = system.faulty_source(system.walls(), move |x, _, matrix| {
+            if *x == place {
+                matrix[2][3] *= Float::with_val(BITS, 1e-15) + 1u32;
+            }
+            0
+        });
+        for max_cells in [1, 16] {
+            let options = CollocationOptions {
+                max_cells,
+                ..options(20)
+            };
+            match run(&bad, &start, &point(1), &options) {
+                Err(Error::Accuracy(_)) => {}
+                Err(error) => panic!("{error}"),
+                Ok(result) => {
+                    let (violations, _, worst) = compare(system, &result.boundary, &q(1, 1));
+                    println!("met {}, true/stated {worst:.1e}", result.report.target_met);
+                    assert_eq!(violations, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrong_start_value_is_seen_from_a_second_start_only() {
+    // Expected: target_met, although the end is wrong by about 1e-15. The
+    // documentation states this limit.
+    let system = &systems()[1];
+    let source = system.source(system.walls());
+    let mut start = system.start(&source, &lanes(1), 60);
+    start.values[0][0] *= Float::with_val(BITS, 1e-15) + 1u32;
+    let wrong = run(&source, &start, &point(1), &options(20)).unwrap();
+    assert!(wrong.report.target_met);
+    assert!(compare(system, &wrong.boundary, &q(1, 1)).0 > 0);
+    let second = system.boundary(&source, &lanes(1), &q(-1, 4), 60);
+    let right = run(&source, &second, &point(1), &options(20)).unwrap();
+    assert!(right.report.target_met);
+    let seen = (0..system.n).any(|c| {
+        difference(&right.boundary.values[0][c], &wrong.boundary.values[0][c])
+            > 100.0 * (right.boundary.errors[0][c] + wrong.boundary.errors[0][c])
+    });
+    assert!(seen);
+}
+
+#[test]
+fn values_of_other_equations_points_or_lanes_are_refused() {
+    let system = &systems()[0];
+    let source = system.source(system.walls());
+    let lanes = lanes(2);
+    let start = system.start(&source, &lanes, 60);
+    let plan = plan(&source, &start, &point(1), &options(10)).unwrap();
+    let refused = |start: &LaneBoundary| {
+        matches!(
+            transport(&source, start, &plan, &RunContext::default()),
+            Err(Error::InvalidInput(_))
+        )
+    };
+    assert!(!refused(&start));
+    let mut exchanged = start.clone();
+    exchanged.values.swap(0, 1);
+    exchanged.errors.swap(0, 1);
+    exchanged.lanes.values.swap(0, 1);
+    assert!(refused(&exchanged));
+    let mut elsewhere = start.clone();
+    elsewhere.point = point(q(1, 9));
+    assert!(refused(&elsewhere));
+    let mut other = start.clone();
+    other.identity.push('x');
+    assert!(refused(&other));
+    let mut short = start.clone();
+    short.values[1].pop();
+    assert!(refused(&short));
+    let mut broken = start.clone();
+    broken.errors[0][0] = f64::NAN;
+    assert!(refused(&broken));
+}
+
+#[test]
+fn every_number_of_threads_gives_the_same_bits() {
+    let system = &systems()[3];
+    let source = system.source(system.walls());
+    let start = system.start(&source, &lanes(4), 40);
+    let results = [1, 2, 5].map(|threads| {
+        let options = CollocationOptions {
+            threads,
+            ..options(24)
+        };
+        run(&source, &start, &point(1), &options).unwrap()
+    });
+    for other in &results[1..] {
+        assert_eq!(other.boundary.values, results[0].boundary.values);
+        assert_eq!(other.boundary.errors, results[0].boundary.errors);
+        assert_eq!(other.report, results[0].report);
+        let x = q(3, 7);
+        let [a, b] = [other, &results[0]].map(|r| r.solution.at(&x).unwrap());
+        assert_eq!((a.values, a.errors), (b.values, b.errors));
+    }
+}
+
+#[test]
+fn stored_samples_choose_the_points() {
+    let system = &systems()[1];
+    let source = system.source(system.walls());
+    let start = system.start(&source, &lanes(2), 60);
+    let options = options(20);
+    let plan = plan(&source, &start, &point(1), &options).unwrap();
+    let line = Line {
+        from: point(0),
+        to: point(1),
+    };
+    // In any order, and some more than the transport needs.
+    let mut points = plan.points(10);
+    points.sort_unstable();
+    let table = TabulatedSource::record(&source, &line, &lanes(2), points, 160).unwrap();
+    let result = run(&table, &start, &point(1), &options).unwrap();
+    assert!(result.report.target_met);
+    assert_eq!(compare(system, &result.boundary, &q(1, 1)).0, 0);
+    // Another line, other lanes and more bits than stored.
+    assert!(run(&table, &start, &point(q(1, 2)), &options).is_err());
+    let exchanged = LaneSet {
+        values: lanes(2).values.into_iter().rev().collect(),
+        ..lanes(2)
+    };
+    let other = system.start(&source, &exchanged, 60);
+    assert!(run(&table, &other, &point(1), &options).is_err());
+    let more = CollocationOptions {
+        digits: 50,
+        ..options.clone()
+    };
+    assert!(matches!(
+        run(&table, &start, &point(1), &more),
+        Err(Error::Accuracy(_))
+    ));
+    let few = TabulatedSource::record(
+        &source,
+        &line,
+        &lanes(2),
+        plan.points(0)[..12].to_vec(),
+        160,
+    );
+    assert!(!run(&few.unwrap(), &start, &point(1), &options).is_ok_and(|r| r.report.target_met));
+}
+
+fn atom(text: &str) -> Atom {
+    Atom::parse(text, "collocation_test", Default::default()).unwrap()
+}
+
+fn symbol(text: &str) -> Symbol {
+    match atom(text).as_view() {
+        AtomView::Var(v) => v.get_symbol(),
+        _ => panic!("{text}"),
+    }
+}
+
+#[test]
+fn several_variables_and_a_pole_in_the_lane_parameter() {
+    // F = s^eps (1 + s + t)^(1 / (10 eps)), Y = (F, t F, s F + t).
+    let (s, t) = (symbol("s"), symbol("t"));
+    let matrix = |rows: [[&str; 4]; 4]| {
+        rows.iter()
+            .map(|row| row.iter().map(|e| atom(e)).collect())
+            .collect::<Vec<Vec<Atom>>>()
+    };
+    let ds = "eps/s+1/(10*eps*(1+s+t))";
+    let dt = "1/(10*eps*(1+s+t))";
+    let whole = format!("1+s*({ds})");
+    let part = format!("s*({dt})");
+    let system = KinematicSystem {
+        epsilon: lane_parameter(),
+        derivatives: BTreeMap::from([
+            (
+                s,
+                matrix([
+                    [ds, "0", "0", "0"],
+                    ["0", ds, "0", "0"],
+                    [&whole, "0", "0", "0"],
+                    ["0", "0", "0", "0"],
+                ]),
+            ),
+            (
+                t,
+                matrix([
+                    [dt, "0", "0", "0"],
+                    ["1", dt, "0", "0"],
+                    [&part, "0", "0", "1"],
+                    ["0", "0", "0", "0"],
+                ]),
+            ),
+        ]),
+    };
+    let walls = [("s", "s"), ("sum", "1+s+t")].map(|(name, form)| Wall {
+        name: name.into(),
+        form: atom(form),
+    });
+    let source = ExplicitSource::from_kinematic(&system, walls.into(), 1).unwrap();
+    let place = |a: Rational, b: Rational| ExactPoint::real([(s, a), (t, b)]);
+    let exact = |a: Rational, b: Rational, eps: &Rational| {
+        let f = |x: &Rational| Float::with_val(BITS, x);
+        let sum = Rational::from(&a + &b) + 1;
+        let power = Rational::from(eps * 10).recip();
+        let value = (f(&a).ln() * eps + f(&sum).ln() * power).exp();
+        let second = Float::with_val(BITS, &value * &b);
+        let third = Float::with_val(BITS, &value * &a) + &b;
+        [value, second, third, Float::with_val(BITS, 1)]
+            .map(|x| Complex::with_val(BITS, x))
+            .to_vec()
+    };
+    let lanes = LaneSet {
+        parameter: lane_parameter(),
+        values: vec![q(1, 7), q(-1, 11), q(3, 100)],
+    };
+    let values = |a: Rational, b: Rational| {
+        lanes
+            .values
+            .iter()
+            .map(|eps| exact(a.clone(), b.clone(), eps))
+            .collect::<Vec<_>>()
+    };
+    let start = LaneBoundary::supplied(
+        &source,
+        place(q(1, 3), q(2, 1)),
+        lanes.clone(),
+        values(q(1, 3), q(2, 1)),
+        60,
+    );
+    let result = run(&source, &start, &place(q(5, 2), q(-1, 2)), &options(25)).unwrap();
+    assert!(result.report.target_met, "{:?}", result.report);
+    for (lane, exact) in values(q(5, 2), q(-1, 2)).iter().enumerate() {
+        for (c, exact) in exact.iter().enumerate() {
+            assert!(
+                difference(&result.boundary.values[lane][c], exact)
+                    <= result.boundary.errors[lane][c] + 1e-60
+            );
+        }
+    }
+    // A wall in two variables, met between two allowed points.
+    let error = plan(&source, &start, &place(q(-1, 5), q(2, 1)), &options(25)).unwrap_err();
+    assert!(error.to_string().contains("wall s"), "{error}");
+    let complex = Line {
+        from: start.point.clone(),
+        to: ExactPoint(BTreeMap::from([
+            (s, (q(-1, 1), q(1, 1))),
+            (t, (q(1, 1), q(-1, 3))),
+        ])),
+    };
+    let result = run(&source, &start, &complex.to, &options(25)).unwrap();
+    assert!(result.report.target_met);
+    let log = |re: Rational, im: Rational| Complex::with_val(BITS, (re, im)).ln();
+    for (lane, eps) in lanes.values.iter().enumerate() {
+        let power = Rational::from(eps * 10).recip();
+        let sum = log(q(-1, 1), q(1, 1)) * eps + log(q(1, 1), q(2, 3)) * power;
+        assert!(
+            difference(&result.boundary.values[lane][0], &sum.exp())
+                <= result.boundary.errors[lane][0]
+        );
+    }
+}
+
+#[test]
+fn square_roots_take_their_principal_values_and_are_walls() {
+    // Y = (1, eps log((1 + r) / (1 - r))), r = sqrt(s).
+    let s = symbol("s");
+    let root = symbol("r");
+    let system = AlgebraicKinematicSystem {
+        epsilon: lane_parameter(),
+        derivatives: BTreeMap::from([(
+            s,
+            vec![
+                vec![Atom::new(), Atom::new()],
+                vec![atom("eps/(r*(1-s))"), Atom::new()],
+            ],
+        )]),
+        roots: vec![SquareRoot {
+            symbol: root,
+            radicand: atom("s"),
+        }],
+    };
+    let walls = vec![Wall {
+        name: "one".into(),
+        form: atom("1-s"),
+    }];
+    let source = ExplicitSource::from_algebraic(&system, walls, 1).unwrap();
+    assert_eq!(source.walls().len(), 2);
+    let place = |a: Rational| ExactPoint::real([(s, a)]);
+    let exact = |a: &Rational| {
+        let r = Complex::with_val(BITS, a).sqrt();
+        let quotient = Complex::with_val(BITS, &r + 1u32) / (Complex::with_val(BITS, -&r) + 1u32);
+        vec![Complex::with_val(BITS, 1), quotient.ln() / 10u32]
+    };
+    let lanes = LaneSet {
+        parameter: lane_parameter(),
+        values: vec![q(1, 10)],
+    };
+    for (from, to) in [(q(1, 9), q(4, 5)), (q(-3, 1), q(-1, 7))] {
+        let start = LaneBoundary::supplied(
+            &source,
+            place(from.clone()),
+            lanes.clone(),
+            vec![exact(&from)],
+            60,
+        );
+        let result = run(&source, &start, &place(to.clone()), &options(25)).unwrap();
+        assert!(result.report.target_met);
+        assert!(
+            difference(&result.boundary.values[0][1], &exact(&to)[1])
+                <= result.boundary.errors[0][1]
+        );
+        let error = plan(&source, &start, &place(-to), &options(25)).unwrap_err();
+        assert!(
+            error.to_string().contains("branch points of the root"),
+            "{error}"
+        );
+    }
+}
+
+/// The 27-integral system of `docs/performance.md` with exact epsilon.
+fn paper_system() -> RationalSystem {
+    let text = include_str!("../fixtures/performance/paper27-eta-eps-1-2700.json");
+    let document: Value = serde_json::from_str(text).unwrap();
+    let matrix = document["matrix"].as_array().unwrap();
+    let rules = BTreeMap::from([(atom("eps"), Atom::num((1, 2700)))]);
+    let rows = matrix
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .unwrap()
+                .iter()
+                .map(|e| symbolica_amflow::family::substitute(&atom(e.as_str().unwrap()), &rules))
+                .collect()
+        })
+        .collect::<Vec<Vec<Atom>>>();
+    RationalSystem::from_matrix_atoms(&rows, symbol("eta")).unwrap()
+}
+
+#[test]
+fn a_regular_segment_agrees_with_the_patch_kernel_to_thirty_digits() {
+    let system = paper_system();
+    let n = system.dim;
+    let vector = (0..n as i64)
+        .map(|j| Complex::with_val(400, (j + 1, j % 5 - 2)))
+        .collect::<Vec<_>>();
+    // From -512 i to -256 i with four patches of the older kernel.
+    let zero = Rational::new();
+    let mut centre = q(-512, 1);
+    let patches = [q(96, 1), q(80, 1), q(48, 1), q(32, 1)]
+        .into_iter()
+        .map(|step| {
+            let patch = PatchSpec {
+                centre: (zero.clone(), centre.clone()),
+                step: (zero.clone(), step.clone()),
+                order: 160,
+            };
+            centre += step;
+            patch
+        })
+        .collect();
+    assert_eq!(centre, -256);
+    let path = PlannedPath {
+        offset: zero.clone(),
+        patches,
+    };
+    let older = Transport::new(&system, &path, TransportConfig::generic(320)).unwrap();
+    let mut state = older.initial_state(&vector).unwrap();
+    let cancel = Default::default();
+    let outcome = older
+        .run(&mut state, 4, &vector, &cancel, None, |_| {})
+        .unwrap();
+    assert_eq!(outcome, TransportOutcome::Completed);
+
+    let lanes = LaneSet {
+        parameter: symbol("eps"),
+        values: vec![q(1, 2700)],
+    };
+    let eta = symbol("eta");
+    let source = ExplicitSource::from_rational(eta, lanes.clone(), vec![system], vec![]).unwrap();
+    let place = |y: i64| ExactPoint(BTreeMap::from([(eta, (Rational::new(), q(y, 1)))]));
+    let start = LaneBoundary::supplied(&source, place(-512), lanes, vec![vector], 60);
+    let result = run(&source, &start, &place(-256), &options(32)).unwrap();
+    println!("{:?}", result.report);
+    assert!(result.report.target_met);
+    for (value, other) in result.boundary.values[0].iter().zip(&state.y) {
+        let size = Float::with_val(53, other.abs_ref()).to_f64();
+        assert!(difference(value, other) <= 1e-30 * size);
+    }
+}

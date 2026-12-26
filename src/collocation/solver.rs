@@ -20,6 +20,8 @@ const PROBE_FACTOR: f64 = 8.0;
 /// Bits that every correction must gain.
 const LEAST_GAIN: i32 = 3;
 const MAX_CORRECTIONS: usize = 400;
+/// Words of a long factorisation beyond those of the values.
+const LONG_WORDS: usize = 2;
 
 /// One coupled block with its entries inside and those to blocks before it.
 struct Block {
@@ -274,7 +276,7 @@ impl Factorisation {
             real_form(block, samples, lane, lanes)
         };
         let factors = if long {
-            Factors::Long(Self::long_matrix(block, grid, samples, lane))
+            Factors::Long(Self::long_matrix(block, grid, samples, lane, &scales))
         } else {
             let complex = turned.is_none();
             let mut real = vec![0.0; size * size];
@@ -341,10 +343,11 @@ impl Factorisation {
         grid: &Grid,
         samples: &[&SampleValues],
         lane: usize,
+        scales: &[i32],
     ) -> Vec<Complex> {
         let (n, m) = (grid.len(), block.components.len());
         let size = (n - 1) * m;
-        let bits = 64 * grid.derivative.words() as u32;
+        let bits = 64 * (grid.derivative.words() + LONG_WORDS) as u32;
         let mut matrix = vec![Complex::new(bits); size * size];
         for i in 1..n {
             for c in 0..m {
@@ -356,6 +359,11 @@ impl Factorisation {
             for &(c, column, entry) in &block.inside {
                 matrix[((i - 1) * m + c) * size + (i - 1) * m + column] -=
                     samples[i - 1].get(entry, lane);
+            }
+        }
+        for (row, &scale) in matrix.chunks_exact_mut(size).zip(scales) {
+            for value in row {
+                *value >>= scale;
             }
         }
         matrix
@@ -821,6 +829,23 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
             }
         }
         let mut residual = self.right_hand_side(block);
+        if let Factors::Long(matrix) = &factorisation.factors {
+            // Corrections in binary64 would lose what the long factors keep.
+            let mut x = factorisation
+                .order
+                .iter()
+                .map(|&row| {
+                    let value = Complex::with_val(matrix[0].prec(), residual.get(row));
+                    value >> factorisation.scales[row]
+                })
+                .collect::<Vec<_>>();
+            substitute_long(matrix, &mut x);
+            for (row, value) in x.iter().enumerate() {
+                let place = block.components[row % m] * n + row / m + 1;
+                self.values.set(place, value);
+            }
+            return Some(1);
+        }
         let mut one = Words::new(K, 1);
         one.set_binary64(0, 1.0, 0);
         let mut delta = Vector::new(1, size);
